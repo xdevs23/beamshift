@@ -20,6 +20,7 @@ use beamshift_core::ledger::{
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::schedule::ScheduleId;
 use beamshift_core::subagent::{SubagentId, SubagentStatus};
+use beamshift_core::worktree::WorktreeId;
 use beamshift_ledger::agency::QueuedRecord;
 
 use crate::manager_catalog::{ConversationConfig, effort_to_wire};
@@ -90,14 +91,23 @@ pub fn latest_conversation_config_for_harness(
 
 #[must_use]
 pub fn conversation_to_dto(conversation: Conversation) -> ManagerConversationDto {
-    conversation_to_dto_with_summary(conversation, None, false)
+    conversation_to_dto_with_details(conversation, None, false, None)
 }
 
 #[must_use]
-pub fn conversation_to_dto_with_summary(
+pub fn conversation_to_dto_with_worktree(
+    conversation: Conversation,
+    worktree_branch: Option<String>,
+) -> ManagerConversationDto {
+    conversation_to_dto_with_details(conversation, None, false, worktree_branch)
+}
+
+#[must_use]
+pub fn conversation_to_dto_with_details(
     conversation: Conversation,
     summary: Option<&ConversationSummary>,
     is_running: bool,
+    worktree_branch: Option<String>,
 ) -> ManagerConversationDto {
     let last_activity_at =
         Some(summary.map_or(conversation.created_at, |item| item.last_activity_at));
@@ -113,6 +123,8 @@ pub fn conversation_to_dto_with_summary(
         preview: summary.map_or_else(String::new, |item| item.preview.clone()),
         last_activity_at,
         is_running,
+        worktree_id: conversation.worktree_id.map(WorktreeId::into_inner),
+        worktree_branch,
     }
 }
 

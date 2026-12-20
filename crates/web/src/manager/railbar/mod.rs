@@ -20,6 +20,7 @@ use leptos::html::Input;
 use leptos::prelude::*;
 use web_sys::{HtmlElement, HtmlInputElement};
 
+use crate::chat_role::ChatSurfaceRole;
 use crate::manager::composer::ComposerPopover;
 use crate::manager::railbar::chat_list::ChatListProps;
 use crate::manager::railbar::delete_flow::ConfirmDeleteInput;
@@ -32,6 +33,7 @@ pub(in crate::manager) use crate::manager::railbar::state::focus_composer_input;
 use crate::manager::railbar::state::hidden_ids_for_project;
 use crate::manager::railbar::tree::{FilterMode, build_grouped_tree};
 use crate::manager::schedules::SchedulesControlCtx;
+use crate::manager::session_controls::CodingSessionControlsCtx;
 
 pub(in crate::manager) fn focus_html_element<E>(
     node_ref: &NodeRef<E>,
@@ -85,10 +87,12 @@ pub(super) struct RailbarActions {
 
 #[derive(Clone, Copy)]
 pub(super) struct RailbarCtx {
+    pub(super) role: ChatSurfaceRole,
     pub(super) project_id: Memo<String>,
     pub(super) conversations: Memo<Vec<ManagerConversationDto>>,
     pub(super) active_conversation: Memo<Option<ManagerConversationDto>>,
-    pub(super) schedules: SchedulesControlCtx,
+    pub(super) schedules: Option<SchedulesControlCtx>,
+    pub(super) session_controls: StoredValue<Option<CodingSessionControlsCtx>>,
     pub(super) composer_popover: RwSignal<ComposerPopover>,
     pub(super) toggling_board_notifications_id: Memo<Option<i64>>,
     pub(super) deleting_conversation_ids: Memo<HashSet<i64>>,
@@ -104,6 +108,10 @@ impl RailbarCtx {
 
     pub(super) fn actions(self) -> RailbarActions {
         self.actions.get_value()
+    }
+
+    pub(super) fn session_controls(self) -> Option<CodingSessionControlsCtx> {
+        self.session_controls.get_value()
     }
 }
 
@@ -259,6 +267,7 @@ fn derive_railbar_view(ctx: RailbarCtx, state: RailbarState) -> RailbarDerivedVi
         transferring_conversation_id: ctx.transferring_conversation_id,
         renaming_conversation_ids: title_ctx.renaming_conversation_ids,
         any_busy,
+        supports_transfer: ctx.role.supports_transfer(),
         calendar_bounds: state.calendar_bounds.read_only(),
         delete_flow: state.delete_flow,
         rename_flow: state.rename_flow,
@@ -326,7 +335,7 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
 
         <aside
             class=dock_cls
-            aria-label="Project Manager chats"
+            aria-label=ctx.role.railbar_aria_label()
             on:click=move |event| {
                 event.stop_propagation();
                 ctx.actions().on_dismiss_stage_popovers.run(());

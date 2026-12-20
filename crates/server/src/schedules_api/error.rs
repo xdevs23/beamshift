@@ -122,7 +122,8 @@ impl SchedulesApiError {
                 | LedgerError::UnsettledForkPrefix { .. }
                 | LedgerError::ConversationBusy { .. }
                 | LedgerError::QueueFull { .. }
-                | LedgerError::SameProjectTransfer { .. },
+                | LedgerError::SameProjectTransfer { .. }
+                | LedgerError::WorktreeNotFound { .. },
             )
             | StoreError::Schedule(
                 ScheduleStoreError::ClaimLimitOverflow { .. }

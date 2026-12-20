@@ -60,13 +60,14 @@ use crate::auth::{BrowserAuthState, require_browser_auth};
 use crate::bus::ChangeHub;
 use crate::harness_policy::HarnessPolicy;
 use crate::harness_policy::test_support::test_harness_policy;
-use crate::manager_api::{ManagerApiError, load_conversation_response};
+use crate::manager_api::{ManagerApiError, load_conversation_response_for_kind};
 use crate::manager_catalog::{ConversationConfig, config_block};
 use crate::manager_records::blocks_to_dtos;
 use crate::mcp_auth::McpAuthError;
 use crate::mcp_tools::subagent::types::SubagentSummaryOutput;
 use crate::subagent_manager::test_support::{TestSubagentRuntime, TestSubagentRuntimeError};
 use crate::subagent_manager::{SpawnSubagentRequest, SubagentRuntimeError};
+use beamshift_core::ledger::ConversationKind;
 
 const LIVE_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -594,12 +595,13 @@ async fn list_subagents_and_manager_snapshot_include_latest_activity()
     );
     assert!(completed_dto.latest_activity.is_none());
 
-    let snapshot = load_conversation_response(
+    let snapshot = load_conversation_response_for_kind(
         &server.store,
         &server.runtime.manager_runner,
         &server.runtime.manager_vms,
         &server.harnesses,
         server.project_a.clone(),
+        ConversationKind::Manager,
         Some(server.primary_chat.as_i64()),
     )
     .await?;
@@ -834,12 +836,13 @@ async fn routes_enforce_auth_project_conversation_and_subagent_ledger_isolation(
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(err.code, "conversation_not_found");
 
-    let snapshot = load_conversation_response(
+    let snapshot = load_conversation_response_for_kind(
         &server.store,
         &server.runtime.manager_runner,
         &server.runtime.manager_vms,
         &server.harnesses,
         server.project_a.clone(),
+        ConversationKind::Manager,
         Some(server.primary_chat.as_i64()),
     )
     .await?;

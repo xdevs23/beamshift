@@ -12,7 +12,7 @@ use beamshift_contracts::{
 };
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
-    ConversationId, LedgerStore, TitleSource, TitleWriteGuard, TitleWriteOutcome,
+    ConversationId, ConversationKind, LedgerStore, TitleSource, TitleWriteGuard, TitleWriteOutcome,
     normalize_manual_conversation_title,
 };
 use beamshift_core::project::ProjectId;
@@ -23,7 +23,9 @@ use crate::bus::ChangeHub;
 use crate::routes::ServerContext;
 use crate::title_generator::{TitleGenerator, TitleRegenerateError};
 
-use super::{ManagerApiError, ensure_project_exists, run_storage};
+use super::{
+    ManagerApiError, ensure_project_exists, load_project_conversation_by_kind, run_storage,
+};
 
 #[derive(Clone)]
 pub struct TitleApiState {
@@ -56,12 +58,52 @@ where
             "/api/projects/{id}/manager/conversations/{conv_id}/title/regenerate",
             post(regenerate_title),
         )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/title",
+            patch(rename_session_conversation),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/title/regenerate",
+            post(regenerate_session_title),
+        )
 }
 
 async fn rename_conversation(
     State(state): State<TitleApiState>,
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Json(payload): Json<RenameManagerConversationRequest>,
+) -> Result<Json<RenameManagerConversationResponse>, ManagerApiError> {
+    rename_conversation_for_kind(
+        state,
+        project_id,
+        raw_conv_id,
+        ConversationKind::Manager,
+        payload,
+    )
+    .await
+}
+
+async fn rename_session_conversation(
+    State(state): State<TitleApiState>,
+    Path((project_id, raw_conv_id)): Path<(String, i64)>,
+    Json(payload): Json<RenameManagerConversationRequest>,
+) -> Result<Json<RenameManagerConversationResponse>, ManagerApiError> {
+    rename_conversation_for_kind(
+        state,
+        project_id,
+        raw_conv_id,
+        ConversationKind::Coding,
+        payload,
+    )
+    .await
+}
+
+async fn rename_conversation_for_kind(
+    state: TitleApiState,
+    project_id: String,
+    raw_conv_id: i64,
+    kind: ConversationKind,
+    payload: RenameManagerConversationRequest,
 ) -> Result<Json<RenameManagerConversationResponse>, ManagerApiError> {
     let title = normalize_manual_conversation_title(&payload.title)
         .map_err(ManagerApiError::InvalidTitle)?;
@@ -71,6 +113,12 @@ async fn rename_conversation(
 
     run_storage(&state.store, move |store| {
         ensure_project_exists(store, &project_id)?;
+        drop(load_project_conversation_by_kind(
+            store,
+            &project_id,
+            kind,
+            conv_id,
+        )?);
         match store
             .append_title_block(
                 conv_id,
@@ -103,11 +151,27 @@ async fn regenerate_title(
     State(state): State<TitleApiState>,
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
 ) -> Result<Json<RegenerateManagerTitleResponse>, ManagerApiError> {
+    regenerate_title_for_kind(state, project_id, raw_conv_id, ConversationKind::Manager).await
+}
+
+async fn regenerate_session_title(
+    State(state): State<TitleApiState>,
+    Path((project_id, raw_conv_id)): Path<(String, i64)>,
+) -> Result<Json<RegenerateManagerTitleResponse>, ManagerApiError> {
+    regenerate_title_for_kind(state, project_id, raw_conv_id, ConversationKind::Coding).await
+}
+
+async fn regenerate_title_for_kind(
+    state: TitleApiState,
+    project_id: String,
+    raw_conv_id: i64,
+    kind: ConversationKind,
+) -> Result<Json<RegenerateManagerTitleResponse>, ManagerApiError> {
     let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
     let title = state
         .title_generator
-        .regenerate_title(&project_id, conv_id)
+        .regenerate_title(&project_id, conv_id, kind)
         .await
         .map_err(map_regenerate_error)?;
     Ok(Json(RegenerateManagerTitleResponse {

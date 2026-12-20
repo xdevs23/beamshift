@@ -14,12 +14,13 @@ use web_sys::KeyboardEvent;
 
 use super::rich_copy::RichCopyButton;
 use crate::attachment_blocks::{AttachmentBlockItem, AttachmentBlockList};
+use crate::chat_role::ChatSurfaceRole;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconArrowRight, IconBell, IconCheck, IconChevronRight, IconClock, IconGitFork,
     IconLayers, IconMessageSquare, IconPencil, IconPlay, IconRefreshCw, IconShield, IconStop,
 };
-use crate::manager::attachments::manager_conversation_attachments_base_url;
+use crate::manager::attachments::conversation_attachments_base_url;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
 use crate::manager::chain_summary::CollapsibleTool;
 use crate::manager::exploration::{ActivityChainRow, StandaloneToolRow, ToolChainRow};
@@ -344,6 +345,7 @@ enum AssistantSegment {
 
 #[component]
 pub fn ManagerThreadView(
+    role: ChatSurfaceRole,
     blocks: Memo<Vec<ManagerBlockDto>>,
     streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
     active_working: Memo<bool>,
@@ -351,6 +353,7 @@ pub fn ManagerThreadView(
     background_work_label: Memo<Option<String>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
     conversation_id: Memo<Option<i64>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
@@ -369,7 +372,7 @@ pub fn ManagerThreadView(
     let attachment_base_url = Memo::new(move |_| {
         let pid = project_id.get();
         let cid = conversation_id.get()?;
-        (!pid.is_empty()).then(|| manager_conversation_attachments_base_url(&pid, cid))
+        (!pid.is_empty()).then(|| conversation_attachments_base_url(role, &pid, cid))
     });
     let turns = Memo::new(move |_| {
         blocks.with(|block_list| streaming_tails.with(|tails| build_turns(block_list, tails)))
@@ -399,6 +402,7 @@ pub fn ManagerThreadView(
         <div class=container_cls>
             <For each=move || turn_keys.get() key=|key| key.clone() let:turn_key>
                 <KeyedTurnSlot
+                    role=role
                     turn_key=turn_key
                     turns=turns
                     active_working=active_working
@@ -406,6 +410,7 @@ pub fn ManagerThreadView(
                     background_work_label=background_work_label
                     project_id=project_id
                     project_root=project_root
+                    worktree_id=worktree_id
                     attachment_base_url=attachment_base_url
                     ui=ui
                     callbacks=callbacks
@@ -600,6 +605,7 @@ fn turn_has_active_indicator(turn: &TurnItem) -> bool {
 
 #[component]
 fn KeyedTurnSlot(
+    role: ChatSurfaceRole,
     turn_key: String,
     turns: Memo<Vec<TurnItem>>,
     active_working: Memo<bool>,
@@ -607,6 +613,7 @@ fn KeyedTurnSlot(
     background_work_label: Memo<Option<String>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
     attachment_base_url: Memo<Option<String>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
@@ -645,6 +652,7 @@ fn KeyedTurnSlot(
                     ..
                 } => view! {
                     <UserMessageItem
+                        role=role
                         block_id=block_id
                         prev_block_id=prev_block_id
                         branch_prev_block_id=branch_prev_block_id
@@ -652,6 +660,7 @@ fn KeyedTurnSlot(
                         attachments=attachments
                         project_id=project_id
                         project_root=project_root
+                        worktree_id=worktree_id
                         attachment_base_url=attachment_base_url
                         ui=ui
                         callbacks=callbacks
@@ -673,6 +682,7 @@ fn KeyedTurnSlot(
                         background_work_label=background_work_label
                         project_id=project_id
                         project_root=project_root
+                        worktree_id=worktree_id
                         ui=ui
                         recovery_ctx=recovery_ctx
                         on_open_task=callbacks.open_task
@@ -733,6 +743,7 @@ fn KeyedTurnSlot(
                         delivered_at=delivered_at
                         project_id=project_id
                         project_root=project_root
+                        worktree_id=worktree_id
                     />
                 }
                 .into_any(),
@@ -950,6 +961,7 @@ fn BoardNotificationDivider(
     delivered_at: i64,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
 ) -> impl IntoView {
     let change_label = if event_count == 1 {
         String::from("1 change")
@@ -1002,10 +1014,11 @@ fn BoardNotificationDivider(
                     {move || {
                         let pid = project_id.get();
                         let root = project_root.get();
+                        let wt_id = worktree_id.get();
                         body.with_value(|raw| {
                             render_markdown(
                                 raw,
-                                MarkdownFileScope::manager(&pid, &root),
+                                MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
                                 "text-[13px] leading-[1.55] text-text gap-1.5 [&_p]:leading-[1.55]",
                             )
                         })
@@ -1214,6 +1227,7 @@ where
 
 #[component]
 fn UserMessageItem(
+    role: ChatSurfaceRole,
     block_id: i64,
     prev_block_id: Option<i64>,
     branch_prev_block_id: Option<i64>,
@@ -1221,6 +1235,7 @@ fn UserMessageItem(
     attachments: Vec<AttachmentBlockDto>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
     attachment_base_url: Memo<Option<String>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
@@ -1244,12 +1259,14 @@ fn UserMessageItem(
                 fallback=move || {
                     view! {
                         <UserBubbleDisplay
+                            role=role
                             block_id=block_id
                             branch_prev_block_id=branch_prev_block_id
                             original=original
                             attachments=stored_attachments
                             project_id=project_id
                             project_root=project_root
+                            worktree_id=worktree_id
                             attachment_base_url=attachment_base_url
                             fork_open=fork_open
                             ui=ui
@@ -1273,12 +1290,14 @@ fn UserMessageItem(
 
 #[component]
 fn UserBubbleDisplay(
+    role: ChatSurfaceRole,
     block_id: i64,
     branch_prev_block_id: Option<i64>,
     original: StoredValue<String>,
     attachments: StoredValue<Vec<AttachmentBlockDto>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
     attachment_base_url: Memo<Option<String>>,
     fork_open: Memo<bool>,
     ui: SpineUiState,
@@ -1307,10 +1326,11 @@ fn UserBubbleDisplay(
                 {move || {
                     let pid = project_id.get();
                     let root = project_root.get();
+                    let wt_id = worktree_id.get();
                     original.with_value(|raw| {
                         render_markdown(
                             raw,
-                            MarkdownFileScope::manager(&pid, &root),
+                            MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
                             "text-[14px] leading-[1.6] text-text-strong gap-2 [&_p]:leading-[1.7]",
                         )
                     })
@@ -1330,7 +1350,7 @@ fn UserBubbleDisplay(
                                 <button
                                     type="button"
                                     disabled=disabled
-                                    title="Send this unanswered message to the Project Manager"
+                                    title=role.run_turn_tooltip()
                                     class="h-7 px-2.5 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] font-medium bg-surface text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] hover:bg-hover cursor-pointer disabled:opacity-55 disabled:cursor-default transition-colors"
                                     on:click=move |event| {
                                         event.stop_propagation();
@@ -1570,6 +1590,7 @@ fn AssistantTurnItem(
     background_work_label: Memo<Option<String>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
     ui: SpineUiState,
     recovery_ctx: SpineRecoveryCtx,
     on_open_task: Callback<i64>,
@@ -1578,8 +1599,6 @@ fn AssistantTurnItem(
 ) -> impl IntoView {
     let has_copy = !copy_text.trim().is_empty();
 
-    let pid = project_id.get_untracked();
-    let root = project_root.get_untracked();
     let segment_count = segments.len();
     let ends_with_spine = matches!(segments.last(), Some(AssistantSegment::Spine(_)));
 
@@ -1600,6 +1619,7 @@ fn AssistantTurnItem(
                                 expanded=ui.expanded
                                 project_id=project_id
                                 project_root=project_root
+                                worktree_id=worktree_id
                                 recovery_ctx=recovery_ctx
                                 on_open_task=on_open_task
                                 subagents=subagents
@@ -1608,11 +1628,16 @@ fn AssistantTurnItem(
                         .into_any(),
                         AssistantSegment::Prose { content, streaming } => view! {
                             <div class="min-w-0">
-                                {render_markdown_prose(
-                                    &content,
-                                    MarkdownFileScope::manager(&pid, &root),
-                                    streaming,
-                                )}
+                                {move || {
+                                    let pid = project_id.get();
+                                    let root = project_root.get();
+                                    let wt_id = worktree_id.get();
+                                    render_markdown_prose(
+                                        &content,
+                                        MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
+                                        streaming,
+                                    )
+                                }}
                             </div>
                         }
                         .into_any(),
@@ -1650,6 +1675,7 @@ fn SpineRun(
     expanded: RwSignal<HashSet<ExpandKey>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
     recovery_ctx: SpineRecoveryCtx,
     on_open_task: Callback<i64>,
     subagents: Option<SubagentSpineContext>,
@@ -1720,6 +1746,7 @@ fn SpineRun(
                                         expanded=expanded
                                         project_id=project_id
                                         project_root=project_root
+                                        worktree_id=worktree_id
                                         on_open_task=on_open_task
                                         subagent_ctx=sub_ctx
                                     />
@@ -1733,6 +1760,7 @@ fn SpineRun(
                                         expanded=expanded
                                         project_id=project_id
                                         project_root=project_root
+                                        worktree_id=worktree_id
                                         on_open_task=on_open_task
                                     />
                                 }
@@ -1795,6 +1823,7 @@ fn SpawnToolOrSubagentCard(
     expanded: RwSignal<HashSet<ExpandKey>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
     on_open_task: Callback<i64>,
     subagent_ctx: SubagentSpineContext,
 ) -> impl IntoView {
@@ -1816,6 +1845,7 @@ fn SpawnToolOrSubagentCard(
                         expanded=expanded
                         project_id=project_id
                         project_root=project_root
+                        worktree_id=worktree_id
                         on_open_task=on_open_task
                     />
                 }

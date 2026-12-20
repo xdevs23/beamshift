@@ -11,7 +11,7 @@ use web_sys::{
     HtmlTextAreaElement, KeyboardEvent,
 };
 
-use crate::url_state::{SheetView, Stage, UrlState};
+use crate::url_state::{SheetView, UrlState};
 use crate::voice::VoiceController;
 use crate::voice_capture::warn_browser_failure;
 
@@ -122,8 +122,8 @@ fn hotkey_tab(
     active_tab_id: Memo<Option<String>>,
     document: &Document,
 ) -> Option<String> {
-    let on_terminal = url_state
-        .with_untracked(|state| state.stage() == Stage::Terminal && state.view == SheetView::None);
+    let on_terminal =
+        url_state.with_untracked(|state| state.is_terminal_mode() && state.view == SheetView::None);
     if !on_terminal
         || document
             .active_element()

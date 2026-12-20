@@ -201,6 +201,7 @@ fn delete_worktree_protects_primary_and_allows_secondary() -> Result<(), Worktre
         &project.id,
         &WorktreeId::new("wt-primary"),
         &[],
+        &std::collections::HashSet::new(),
         true,
     );
     let Err(err) = primary_err else {
@@ -228,6 +229,7 @@ fn delete_worktree_protects_primary_and_allows_secondary() -> Result<(), Worktre
         &project.id,
         &secondary.worktree.id,
         &[],
+        &std::collections::HashSet::new(),
         false,
     )?;
     assert_eq!(store.get_worktree(&secondary.worktree.id)?, None);
@@ -518,5 +520,42 @@ fn rollback_paths_preserve_preexisting_branch_and_avoid_orphaning_rows()
     );
     assert!(Path::new(&stuck_rollback.path).is_dir());
     assert!(store.get_worktree(&stuck_rollback.worktree_id)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn delete_worktree_rejects_worktree_mounted_by_active_coding_vm() -> Result<(), WorktreeApiTestError>
+{
+    let dir = TempDir::new("beamshift-wt-active-coding")?;
+    let (store, project) = setup_managed_project(&dir, "main", true)?;
+    let secondary = resolve_or_create_for_session_blocking(
+        &dir.path,
+        &store,
+        &project,
+        None,
+        Some("feat/live-coding"),
+        false,
+    )?;
+
+    let mut active_coding_worktrees = std::collections::HashSet::new();
+    assert!(active_coding_worktrees.insert(secondary.worktree.id.clone()));
+
+    let outcome = delete_worktree_blocking(
+        &dir.path,
+        &store,
+        &project.id,
+        &secondary.worktree.id,
+        &[],
+        &active_coding_worktrees,
+        true,
+    );
+    let Err(err) = outcome else {
+        return Err(WorktreeApiTestError::ExpectedFailure(
+            "expected active coding VM worktree deletion to fail",
+        ));
+    };
+    assert_eq!(err.status_code(), StatusCode::CONFLICT);
+    assert_eq!(err.error_code(), "worktree_in_use");
+    assert!(store.get_worktree(&secondary.worktree.id)?.is_some());
     Ok(())
 }

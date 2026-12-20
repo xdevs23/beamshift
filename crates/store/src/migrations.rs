@@ -1077,4 +1077,88 @@ pub const MIGRATIONS: &[Migration] = &[
             ON block_title(source_block_id);",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(34),
+        name: "add_coding_conversation_kind_and_worktree",
+        sql: "CREATE TEMP TABLE _conversations_seq_backup (
+            seq INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO _conversations_seq_backup (seq)
+        SELECT MAX(seq) FROM (
+            SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'conversations'), 0) AS seq
+            UNION ALL
+            SELECT COALESCE((SELECT MAX(id) FROM conversations), 0) AS seq
+        );
+        CREATE TABLE conversations_next (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            parent_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
+            inherited_block_count INTEGER NOT NULL DEFAULT 0,
+            last_processed_block_id INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            board_notifications_enabled INTEGER NOT NULL DEFAULT 0 CHECK (board_notifications_enabled IN (0, 1)),
+            board_notifications_cursor INTEGER NOT NULL DEFAULT 0 CHECK (board_notifications_cursor >= 0),
+            conversation_kind TEXT NOT NULL DEFAULT 'manager' CHECK (conversation_kind IN ('manager', 'coding', 'subagent')),
+            owner_conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+            worktree_id TEXT REFERENCES project_worktrees(id) ON DELETE SET NULL
+        ) STRICT;
+        INSERT INTO conversations_next (
+            id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+            created_at, board_notifications_enabled, board_notifications_cursor,
+            conversation_kind, owner_conversation_id, worktree_id
+        )
+        SELECT
+            id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+            created_at, board_notifications_enabled, board_notifications_cursor,
+            conversation_kind, owner_conversation_id, NULL
+        FROM conversations;
+        DROP TABLE conversations;
+        ALTER TABLE conversations_next RENAME TO conversations;
+        DELETE FROM sqlite_sequence WHERE name = 'conversations';
+        INSERT INTO sqlite_sequence (name, seq)
+        SELECT 'conversations', seq FROM _conversations_seq_backup WHERE seq > 0;
+        DROP TABLE _conversations_seq_backup;
+        CREATE INDEX idx_conversations_project ON conversations(project_id);
+        CREATE INDEX idx_conversations_parent ON conversations(parent_id);
+        CREATE UNIQUE INDEX idx_conversations_board_notifications_project
+            ON conversations(project_id)
+            WHERE board_notifications_enabled = 1;
+        CREATE INDEX idx_conversations_owner
+            ON conversations(owner_conversation_id)
+            WHERE owner_conversation_id IS NOT NULL;
+        CREATE INDEX idx_conversations_project_kind
+            ON conversations(project_id, conversation_kind, id);
+        CREATE INDEX idx_conversations_worktree
+            ON conversations(worktree_id)
+            WHERE worktree_id IS NOT NULL;
+        CREATE TRIGGER trg_conversations_kind_insert
+        BEFORE INSERT ON conversations
+        WHEN NOT (
+            (NEW.conversation_kind = 'manager' AND NEW.owner_conversation_id IS NULL AND NEW.worktree_id IS NULL)
+            OR (NEW.conversation_kind = 'coding' AND NEW.owner_conversation_id IS NULL)
+            OR (NEW.conversation_kind = 'subagent' AND NEW.owner_conversation_id IS NOT NULL AND NEW.worktree_id IS NULL)
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'invalid conversation_kind, owner_conversation_id, and worktree_id combination');
+        END;
+        CREATE TRIGGER trg_conversations_kind_update
+        BEFORE UPDATE ON conversations
+        WHEN NOT (
+            (NEW.conversation_kind = 'manager' AND NEW.owner_conversation_id IS NULL AND NEW.worktree_id IS NULL)
+            OR (NEW.conversation_kind = 'coding' AND NEW.owner_conversation_id IS NULL)
+            OR (NEW.conversation_kind = 'subagent' AND NEW.owner_conversation_id IS NOT NULL AND NEW.worktree_id IS NULL)
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'invalid conversation_kind, owner_conversation_id, and worktree_id combination');
+        END;
+        CREATE TRIGGER trg_conversations_clear_draft_pending
+        BEFORE DELETE ON conversations
+        BEGIN
+            UPDATE board_drafts
+            SET pending_rejection_event_seq = NULL
+            WHERE last_touched_conversation_id = OLD.id
+              AND pending_rejection_event_seq IS NOT NULL;
+        END;",
+        disables_foreign_keys: true,
+    },
 ];

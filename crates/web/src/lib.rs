@@ -32,6 +32,7 @@ mod board_state;
 mod board_subtasks;
 mod board_task_type;
 mod browser;
+mod chat_role;
 mod client_state;
 mod clipboard;
 mod dashboard;
@@ -89,16 +90,17 @@ use web_sys::KeyboardEvent;
 use attachments::AttachmentController;
 use board::BoardStage;
 use browser::ProjectFormSheet;
-use client_state::setup_project_ui_tracking;
+use client_state::{SessionsMode, setup_project_ui_tracking};
 use dashboard::{DashboardDeps, DashboardStage};
 use harness_consent::{HarnessConsentCtx, HarnessUnlockDialog, setup_harness_consent_loader};
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
 use hotbar::{HotbarDeps, HotbarDragGhost, setup_hotbar};
-use manager::ManagerMaterializerCtx;
+use manager::{CodingSessionViewProps, HeadlessChatLaunchCtx, ManagerMaterializerCtx};
 use session_actions::{
     SessionActionDeps, build_close_tab_callback, build_open_session_callback,
     build_select_project_callback, build_select_session_callback, build_stop_vm_callback,
-    reconcile_url_with_tabs, setup_vanished_vm_tracking, setup_vm_reattach,
+    open_project_sessions_in_mode, reconcile_url_with_tabs, setup_vanished_vm_tracking,
+    setup_vm_reattach,
 };
 use sessions::{
     SessionEntry, SessionRequest, Workspace, collect_sessions, current_unix_secs, is_vm_detached,
@@ -108,7 +110,7 @@ use shell::{
     WorkspaceSplit,
 };
 use socket::{ConnectionState, RevSignals, SocketHandle};
-use stages::{ManagerStage, SupervisionStage, TerminalEmptyStage};
+use stages::{ManagerStage, SessionsChatStage, SupervisionStage, TerminalEmptyStage};
 use styles::POP_SHEET;
 use switcher::{
     LaunchTarget, PaneView, RowBudget, SwitcherCtx, SwitcherDialog, SwitcherDialogs, SwitcherPane,
@@ -252,6 +254,16 @@ fn App() -> impl IntoView {
     });
 
     let switcher_dialog = RwSignal::new(Option::<SwitcherDialog>::None);
+    let on_close_overlays = Callback::new(move |()| {
+        set_open_popover.set(PopoverKind::None);
+        switcher_dialog.set(None);
+    });
+    let headless_launch = HeadlessChatLaunchCtx::new(set_url_state, on_close_overlays);
+    provide_context(headless_launch);
+    let clear_stale_headless_launch = Effect::new(move |_| {
+        url_state.with(|state| headless_launch.clear_if_stale_for_url(state));
+    });
+    on_cleanup(move || clear_stale_headless_launch.stop());
     let session_deps = SessionActionDeps {
         url_state,
         set_url_state,
@@ -439,8 +451,17 @@ fn App() -> impl IntoView {
         })
     });
 
-    let voice = VoiceController::new(current_stage, active_tab_id, voice_rev);
-    let attachments = AttachmentController::new(current_stage, active_tab_id, show_toast);
+    let in_terminal_mode = Memo::new(move |_| url_state.with(UrlState::is_terminal_mode));
+    let sessions_mode = Memo::new(move |_| {
+        if in_terminal_mode.get() {
+            SessionsMode::Terminal
+        } else {
+            SessionsMode::Chat
+        }
+    });
+    let terminal_count = Memo::new(move |_| tabs.get().len() + detached_vms.get().len());
+    let voice = VoiceController::new(in_terminal_mode, active_tab_id, voice_rev);
+    let attachments = AttachmentController::new(in_terminal_mode, active_tab_id, show_toast);
     install_voice_hotkey(voice, url_state, active_tab_id);
 
     setup_title_sync(url_state, workspace, active_scratch);
@@ -544,7 +565,7 @@ fn App() -> impl IntoView {
         active_scratch,
         tabs,
         active_tab,
-        detached_vms,
+        terminal_count,
         open_task_count,
         url_state,
         set_url_state,
@@ -562,6 +583,33 @@ fn App() -> impl IntoView {
     let on_worktrees_changed = Callback::new(move |()| {
         set_worktrees_rev.update(|rev| *rev = rev.wrapping_add(1));
     });
+
+    let on_select_sessions_mode = Callback::new(move |mode: SessionsMode| {
+        set_open_popover.set(PopoverKind::None);
+        let Some(pid) = active_project_id.get_untracked() else {
+            return;
+        };
+        tabs.with_untracked(|list| {
+            set_url_state.update(|current| {
+                current.close_sheet();
+                open_project_sessions_in_mode(current, pid, mode, list);
+            });
+        });
+    });
+
+    let on_switch_to_headless_chat = Callback::new(move |()| {
+        on_select_sessions_mode.run(SessionsMode::Chat);
+    });
+
+    let coding_session_props = CodingSessionViewProps {
+        url_state,
+        is_managed_git: is_managed_git_project,
+        worktrees: active_worktrees,
+        sessions_mode,
+        terminal_count,
+        on_worktrees_changed,
+        on_select_sessions_mode,
+    };
 
     let worktree_launcher = WorktreeLauncherCtx {
         project_id: active_project_id,
@@ -586,6 +634,8 @@ fn App() -> impl IntoView {
         active_tab_id,
         active_vm_id,
         detached_vms,
+        terminal_count,
+        sessions_mode,
         url_state,
         set_url_state,
         open_popover,
@@ -596,6 +646,7 @@ fn App() -> impl IntoView {
         open_tab: on_open_tab,
         attach_vm: on_attach_vm,
         close_tab: on_close_tab,
+        on_select_sessions_mode,
     };
 
     let stage_deps = WorkspaceStageDeps {
@@ -610,6 +661,7 @@ fn App() -> impl IntoView {
         has_project,
         is_managed_git_project,
         has_detached_vms,
+        coding_session_props,
         board,
         ledger_rev,
         catalog_rev,
@@ -630,6 +682,7 @@ fn App() -> impl IntoView {
         open_add_project,
         open_edit_project,
         open_session,
+        on_switch_to_headless_chat,
         toggle_new_tab,
         show_toast,
     };
@@ -682,6 +735,7 @@ struct WorkspaceStageDeps {
     has_project: Memo<bool>,
     is_managed_git_project: Memo<bool>,
     has_detached_vms: Memo<bool>,
+    coding_session_props: CodingSessionViewProps,
     board: ReadSignal<Option<BoardSnapshot>>,
     ledger_rev: ReadSignal<u64>,
     catalog_rev: ReadSignal<u64>,
@@ -702,6 +756,7 @@ struct WorkspaceStageDeps {
     open_add_project: Callback<()>,
     open_edit_project: Callback<ProjectRecord>,
     open_session: Callback<SessionRequest>,
+    on_switch_to_headless_chat: Callback<()>,
     toggle_new_tab: Callback<()>,
     show_toast: Callback<(String, bool)>,
 }
@@ -712,6 +767,7 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
         deps.url_state
             .with(|state| matches!(state.target, WorkspaceTarget::None))
     });
+    let in_headless_chat = Memo::new(move |_| deps.url_state.with(UrlState::is_headless_chat_mode));
     let dashboard_deps = DashboardDeps {
         active_project_id: deps.active_project_id,
         theme: deps.theme,
@@ -765,30 +821,52 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
                     <SupervisionStage on_backdrop_click=deps.close_popovers />
                 }
                 .into_any(),
-                Stage::Terminal => view! {
+                Stage::Sessions => view! {
                     <Show
-                        when=move || deps.active_tab_id.get().is_some()
+                        when=move || in_headless_chat.get()
                         fallback=move || view! {
-                            <TerminalEmptyStage
-                                has_project=deps.has_project
-                                is_managed_git_project=deps.is_managed_git_project
-                                has_detached_vms=deps.has_detached_vms
-                                worktree_launcher=deps.worktree_launcher
-                                on_toggle_new_tab=deps.toggle_new_tab
-                                on_backdrop_click=deps.close_popovers
-                            />
+                            <Show
+                                when=move || deps.active_tab_id.get().is_some()
+                                fallback=move || view! {
+                                    <TerminalEmptyStage
+                                        has_project=deps.has_project
+                                        is_managed_git_project=deps.is_managed_git_project
+                                        has_detached_vms=deps.has_detached_vms
+                                        worktree_launcher=deps.worktree_launcher
+                                        on_switch_to_chat=deps.on_switch_to_headless_chat
+                                        on_toggle_new_tab=deps.toggle_new_tab
+                                        on_backdrop_click=deps.close_popovers
+                                    />
+                                }
+                            >
+                                <TerminalStage
+                                    tab_id=deps.active_tab_id
+                                    theme=deps.theme
+                                    reconnect_rev=deps.terminal_sync_rev
+                                    on_backdrop_click=deps.close_popovers
+                                    on_toast=deps.show_toast
+                                    voice=deps.voice
+                                    attachments=deps.attachments
+                                    term_bar=deps.term_bar
+                                    worktree_launcher=deps.worktree_launcher
+                                />
+                            </Show>
                         }
                     >
-                        <TerminalStage
-                            tab_id=deps.active_tab_id
-                            theme=deps.theme
-                            reconnect_rev=deps.terminal_sync_rev
+                        <SessionsChatStage
+                            projects_loaded=deps.projects_loaded
+                            projects=deps.recent_projects
+                            active_project=deps.active_project
+                            ledger_rev=deps.ledger_rev
+                            catalog_rev=deps.catalog_rev
+                            set_url_state=deps.set_url_state
+                            show_toast=deps.show_toast
+                            voice_model=deps.voice.model
                             on_backdrop_click=deps.close_popovers
-                            on_toast=deps.show_toast
-                            voice=deps.voice
-                            attachments=deps.attachments
-                            term_bar=deps.term_bar
-                            worktree_launcher=deps.worktree_launcher
+                            on_select_project=deps.select_project
+                            on_open_switcher=deps.open_switcher
+                            on_add_project=deps.open_add_project
+                            session_props=deps.coding_session_props
                         />
                     </Show>
                 }
@@ -806,7 +884,7 @@ fn ToastBanner(
     view! {
         <Show when=move || toast.get().is_some()>
             {move || {
-                let is_terminal = url_state.with(UrlState::stage) == Stage::Terminal;
+                let is_terminal = url_state.with(UrlState::is_terminal_mode);
                 toast.get().map(|item| {
                     let placement = if is_terminal {
                         "bottom-[72px] max-md:bottom-auto max-md:top-[calc(var(--mobile-top-bar-h)+7px)] [@media(pointer:coarse)]:bottom-auto [@media(pointer:coarse)]:top-[calc(var(--mobile-top-bar-h)+7px)]"
@@ -1021,10 +1099,10 @@ fn setup_vms_loader(
         });
     };
 
-    let in_terminal = Memo::new(move |_| current_stage.get() == Stage::Terminal);
+    let in_sessions = Memo::new(move |_| current_stage.get() == Stage::Sessions);
     let _loader = Effect::new(move |_| {
         tabs_rev.track();
-        in_terminal.track();
+        in_sessions.track();
         load(false);
     });
 

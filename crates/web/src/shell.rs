@@ -8,6 +8,7 @@ use leptos::prelude::*;
 
 use crate::attachments::AttachmentController;
 use crate::attachments_ui::AttachFilesDesktop;
+use crate::client_state::SessionsMode;
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::host_commands::{HostCommandRail, HostCommandsCtx};
 use crate::hotbar::{HotbarCtx, ProjectHotbar};
@@ -16,11 +17,12 @@ use crate::icons::{
     IconMessageSquare, IconMonitor, IconMoon, IconPlus, IconRadar, IconShield, IconSquareDashed,
     IconStop, IconSun, IconTerminal,
 };
+use crate::manager::SessionsModeSwitcher;
 use crate::project_display::{
     BranchPill, BranchPillStyle, find_tab_worktree_branch, find_worktree_for_path,
     host_shell_label, is_non_shell_entrypoint, worktree_branch_label,
 };
-use crate::session_actions::pick_project_tab;
+use crate::session_actions::open_project_sessions_in_saved_mode;
 use crate::sessions::Workspace;
 use crate::socket::{ConnectionState, SocketHandle, SocketInitError};
 use crate::styles::{
@@ -82,7 +84,7 @@ pub struct TopIslandsCtx {
     pub active_scratch: Memo<Option<ScratchSummary>>,
     pub tabs: Memo<Vec<TabSummary>>,
     pub active_tab: Memo<Option<TabSummary>>,
-    pub detached_vms: Memo<Vec<RunningVmSummary>>,
+    pub terminal_count: Memo<usize>,
     pub open_task_count: Memo<usize>,
     pub url_state: ReadSignal<UrlState>,
     pub set_url_state: WriteSignal<UrlState>,
@@ -106,6 +108,8 @@ pub struct TerminalBarCtx {
     pub active_tab_id: Memo<Option<String>>,
     pub active_vm_id: Memo<Option<String>>,
     pub detached_vms: Memo<Vec<RunningVmSummary>>,
+    pub terminal_count: Memo<usize>,
+    pub sessions_mode: Memo<SessionsMode>,
     pub url_state: ReadSignal<UrlState>,
     pub set_url_state: WriteSignal<UrlState>,
     pub open_popover: ReadSignal<PopoverKind>,
@@ -116,6 +120,7 @@ pub struct TerminalBarCtx {
     pub open_tab: Callback<OpenTabAction>,
     pub attach_vm: Callback<String>,
     pub close_tab: Callback<String>,
+    pub on_select_sessions_mode: Callback<SessionsMode>,
 }
 
 #[component]
@@ -153,7 +158,8 @@ const fn mobile_terminal_bar_surface_class(shared_row: bool) -> &'static str {
 #[component]
 pub fn TopIslands(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
     let active_vm_id = Memo::new(move |_| {
-        (ctx.url_state.with(UrlState::stage) == Stage::Terminal)
+        ctx.url_state
+            .with(UrlState::is_terminal_mode)
             .then(|| ctx.active_tab.get().and_then(|tab| tab.vm_id))
             .flatten()
     });
@@ -431,7 +437,6 @@ fn MobileTopIsland(
 fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
     let has_project = Memo::new(move |_| matches!(ctx.workspace.get(), Workspace::Project(_)));
     let in_scratch = Memo::new(move |_| ctx.workspace.get() == Workspace::Scratch);
-    let terminal_count = Memo::new(move |_| ctx.tabs.get().len() + ctx.detached_vms.get().len());
 
     let pick_stage = move |target: Stage| {
         ctx.set_open_popover.set(PopoverKind::None);
@@ -440,28 +445,38 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
             Workspace::Project(project) => Some(project.id),
             Workspace::Empty => None,
         };
-        let fallback_tab = if target == Stage::Terminal {
-            project_id
-                .as_deref()
-                .and_then(|id| ctx.tabs.with_untracked(|list| pick_project_tab(list, id)))
-        } else {
-            None
-        };
+        if target == Stage::Sessions {
+            let Some(project_id) = project_id else {
+                ctx.set_url_state.update(UrlState::close_sheet);
+                return;
+            };
+            let already_in_sessions = ctx.url_state.with_untracked(|state| {
+                state.stage() == Stage::Sessions && state.project_id() == Some(project_id.as_str())
+            });
+            if already_in_sessions {
+                ctx.set_url_state.update(UrlState::close_sheet);
+                return;
+            }
+            ctx.tabs.with_untracked(|list| {
+                ctx.set_url_state.update(|current| {
+                    current.close_sheet();
+                    open_project_sessions_in_saved_mode(current, project_id, list);
+                });
+            });
+            return;
+        }
         ctx.set_url_state.update(|current| {
             current.close_sheet();
             let Some(project_id) = project_id else {
                 return;
             };
             current.enter_project_stage(project_id, target);
-            if target == Stage::Terminal && current.project_tab().is_none() {
-                current.set_project_tab(fallback_tab);
-            }
         });
     };
 
     let stage_active = move |target: Stage| {
         let allowed = match target {
-            Stage::Terminal => has_project.get() || in_scratch.get(),
+            Stage::Sessions => has_project.get() || in_scratch.get(),
             Stage::Manager | Stage::Board | Stage::Supervision => has_project.get(),
         };
         allowed && ctx.url_state.with(UrlState::stage) == target
@@ -508,15 +523,15 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
         <button
             type="button"
             disabled=move || !has_project.get() && !in_scratch.get()
-            class=move || pill_cls(Stage::Terminal)
-            aria-current=move || current_attr(Stage::Terminal)
-            on:click=move |_| pick_stage(Stage::Terminal)
+            class=move || pill_cls(Stage::Sessions)
+            aria-current=move || current_attr(Stage::Sessions)
+            on:click=move |_| pick_stage(Stage::Sessions)
         >
             <IconTerminal class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
-            <span>"Terminal"</span>
-            <Show when=move || terminal_count.get() != 0>
+            <span>{Stage::Sessions.label()}</span>
+            <Show when=move || ctx.terminal_count.get() != 0>
                 <span class=STAGE_COUNT_BADGE>
-                    {move || terminal_count.get()}
+                    {move || ctx.terminal_count.get()}
                 </span>
             </Show>
         </button>
@@ -544,8 +559,7 @@ pub fn BottomDock(
     attachments: AttachmentController,
     voice: VoiceController,
 ) -> impl IntoView {
-    let in_terminal =
-        Memo::new(move |_| term_bar.url_state.with(UrlState::stage) == Stage::Terminal);
+    let in_terminal = Memo::new(move |_| term_bar.url_state.with(UrlState::is_terminal_mode));
     let desktop_dock_cls = move || {
         let popover = term_bar.open_popover.get();
         let layer = match popover {
@@ -574,64 +588,12 @@ pub fn BottomDock(
             </div>
 
             <Show when=move || in_terminal.get()>
-                <div
-                    data-switcher-floor=""
-                    class="flex-initial min-w-0 max-w-[min(max(50vw,440px),100%)] pointer-events-auto flex items-center gap-2"
-                >
-                    <div class="relative min-w-0 flex-1">
-                        <Show when=move || term_bar.open_popover.get() == PopoverKind::NewTab>
-                            <NewTabLauncherPopover
-                                is_managed_git_project=term_bar.active_is_managed_git
-                                worktree_launcher=worktree_launcher
-                                vm_catalog=term_bar.vm_catalog
-                                vm_loading=term_bar.vm_loading
-                                on_open_tab=term_bar.open_tab
-                                worktree_placement="absolute right-0 bottom-[calc(100%+10px)] w-[368px] max-h-[calc(100vh-180px-var(--kb-inset,0px))] z-50"
-                                local_placement="absolute right-0 bottom-[calc(100%+10px)] w-[310px] z-50"
-                            />
-                        </Show>
-
-                        <div
-                            aria-label="Terminal tabs"
-                            class=format!("flex items-center gap-1 p-[5px] max-w-full {ISLAND}")
-                        >
-                            <div
-                                class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
-                                role="tablist"
-                                aria-label="Terminal tabs"
-                            >
-                                <TabListItems
-                                    tabs=term_bar.tabs
-                                    detached_vms=term_bar.detached_vms
-                                    active_worktrees=term_bar.active_worktrees
-                                    vm_catalog=term_bar.vm_catalog
-                                    active_tab_id=term_bar.active_tab_id
-                                    set_url_state=term_bar.set_url_state
-                                    on_attach_vm=term_bar.attach_vm
-                                    on_close_tab=term_bar.close_tab
-                                />
-                            </div>
-                            <span class="w-px h-4 bg-border-strong mx-0.5 flex-none" aria-hidden="true"></span>
-                            <button
-                                type="button"
-                                aria-label="Open terminal tab"
-                                disabled=move || !term_bar.can_open_session.get()
-                                aria-expanded=move || if term_bar.open_popover.get() == PopoverKind::NewTab { "true" } else { "false" }
-                                class="h-9 px-2.5 rounded-[9px] inline-flex items-center gap-1.5 text-xs font-medium text-text-muted hover:bg-active hover:text-text-strong aria-[expanded=true]:bg-active aria-[expanded=true]:text-text-strong disabled:opacity-45 flex-none transition-colors cursor-pointer disabled:cursor-default"
-                                on:click=move |_| term_bar.toggle_new_tab.run(())
-                            >
-                                <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
-                                <span>"New"</span>
-                            </button>
-                        </div>
-                    </div>
-
-                    <Show when=move || term_bar.active_tab_id.get().is_some()>
-                        <AttachFilesDesktop attachments=attachments active_tab_id=term_bar.active_tab_id />
-                        <VoiceCompanionDesktop voice=voice active_tab_id=term_bar.active_tab_id />
-                    </Show>
-                </div>
-
+                <DesktopTerminalDock
+                    term_bar=term_bar
+                    worktree_launcher=worktree_launcher
+                    attachments=attachments
+                    voice=voice
+                />
                 <div class="flex-1 basis-0 min-w-0" aria-hidden="true"></div>
             </Show>
         </div>
@@ -639,6 +601,85 @@ pub fn BottomDock(
         <Show when=move || in_terminal.get() && term_bar.active_tab_id.get().is_none()>
             <MobileTerminalBar ctx=term_bar worktree_launcher=worktree_launcher />
         </Show>
+    }
+}
+
+#[component]
+fn DesktopTerminalDock(
+    term_bar: TerminalBarCtx,
+    worktree_launcher: WorktreeLauncherCtx,
+    attachments: AttachmentController,
+    voice: VoiceController,
+) -> impl IntoView {
+    let has_project = Memo::new(move |_| term_bar.url_state.with(|s| s.project_id().is_some()));
+
+    view! {
+        <div
+            data-switcher-floor=""
+            class="flex-initial min-w-0 max-w-[min(max(50vw,440px),100%)] pointer-events-auto flex items-center gap-2"
+        >
+            <div class="relative min-w-0 flex-1">
+                <Show when=move || term_bar.open_popover.get() == PopoverKind::NewTab>
+                    <NewTabLauncherPopover
+                        is_managed_git_project=term_bar.active_is_managed_git
+                        worktree_launcher=worktree_launcher
+                        vm_catalog=term_bar.vm_catalog
+                        vm_loading=term_bar.vm_loading
+                        on_open_tab=term_bar.open_tab
+                        worktree_placement="absolute right-0 bottom-[calc(100%+10px)] w-[368px] max-h-[calc(100vh-180px-var(--kb-inset,0px))] z-50"
+                        local_placement="absolute right-0 bottom-[calc(100%+10px)] w-[310px] z-50"
+                    />
+                </Show>
+
+                <div
+                    aria-label="Terminal tabs"
+                    class=format!("flex items-center gap-1 p-[5px] max-w-full {ISLAND}")
+                >
+                    <Show when=move || has_project.get()>
+                        <SessionsModeSwitcher
+                            active_mode=term_bar.sessions_mode
+                            terminal_count=term_bar.terminal_count
+                            on_select_mode=term_bar.on_select_sessions_mode
+                            compact=true
+                        />
+                        <span class="w-px h-4 bg-border-strong mx-0.5 flex-none" aria-hidden="true"></span>
+                    </Show>
+                    <div
+                        class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
+                        role="tablist"
+                        aria-label="Terminal tabs"
+                    >
+                        <TabListItems
+                            tabs=term_bar.tabs
+                            detached_vms=term_bar.detached_vms
+                            active_worktrees=term_bar.active_worktrees
+                            vm_catalog=term_bar.vm_catalog
+                            active_tab_id=term_bar.active_tab_id
+                            set_url_state=term_bar.set_url_state
+                            on_attach_vm=term_bar.attach_vm
+                            on_close_tab=term_bar.close_tab
+                        />
+                    </div>
+                    <span class="w-px h-4 bg-border-strong mx-0.5 flex-none" aria-hidden="true"></span>
+                    <button
+                        type="button"
+                        aria-label="Open terminal tab"
+                        disabled=move || !term_bar.can_open_session.get()
+                        aria-expanded=move || if term_bar.open_popover.get() == PopoverKind::NewTab { "true" } else { "false" }
+                        class="h-9 px-2.5 rounded-[9px] inline-flex items-center gap-1.5 text-xs font-medium text-text-muted hover:bg-active hover:text-text-strong aria-[expanded=true]:bg-active aria-[expanded=true]:text-text-strong disabled:opacity-45 flex-none transition-colors cursor-pointer disabled:cursor-default"
+                        on:click=move |_| term_bar.toggle_new_tab.run(())
+                    >
+                        <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
+                        <span>"New"</span>
+                    </button>
+                </div>
+            </div>
+
+            <Show when=move || term_bar.active_tab_id.get().is_some()>
+                <AttachFilesDesktop attachments=attachments active_tab_id=term_bar.active_tab_id />
+                <VoiceCompanionDesktop voice=voice active_tab_id=term_bar.active_tab_id />
+            </Show>
+        </div>
     }
 }
 
@@ -660,6 +701,8 @@ pub fn MobileTerminalBarIsland(
     worktree_launcher: WorktreeLauncherCtx,
     #[prop(optional, into)] shared_row: Signal<bool>,
 ) -> impl IntoView {
+    let has_project = Memo::new(move |_| ctx.url_state.with(|s| s.project_id().is_some()));
+
     view! {
         <div class=move || mobile_terminal_bar_surface_class(shared_row.get())>
             <Show when=move || ctx.open_popover.get() == PopoverKind::NewTab>
@@ -671,6 +714,15 @@ pub fn MobileTerminalBarIsland(
                     on_open_tab=ctx.open_tab
                     worktree_placement="absolute right-2.5 bottom-[calc(100%+8px)] w-[min(368px,calc(100cqw-20px))] max-h-[calc(100vh-150px-var(--kb-inset,0px))] z-50 !bg-surface"
                     local_placement="absolute right-2.5 bottom-[calc(100%+8px)] w-[min(310px,calc(100cqw-20px))] z-50"
+                />
+            </Show>
+
+            <Show when=move || has_project.get()>
+                <SessionsModeSwitcher
+                    active_mode=ctx.sessions_mode
+                    terminal_count=ctx.terminal_count
+                    on_select_mode=ctx.on_select_sessions_mode
+                    compact=true
                 />
             </Show>
 

@@ -10,16 +10,19 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
+use crate::chat_role::ChatSurfaceRole;
 use crate::manager::spine::{BranchIntoDraftRequest, SpineCallbacks, SpineUiState};
 
 use super::find_subagent_by_id;
 
 #[derive(Clone, Copy)]
 pub struct SubagentDrawerCtx {
+    pub role: ChatSurfaceRole,
     pub inspected_id: RwSignal<Option<i64>>,
     pub detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
     pub project_id: Memo<String>,
     pub project_root: Memo<String>,
+    pub worktree_id: Memo<Option<String>>,
     pub conversation_id: Memo<Option<i64>>,
     pub subagents: Memo<Vec<ManagerSubagentDto>>,
     pub ledger_rev: ReadSignal<u64>,
@@ -147,7 +150,7 @@ fn spawn_detail_fetch_loop(
             generation,
         };
         loop {
-            let outcome = api::fetch_manager_subagent_detail(&pid, conv_id, subagent_id).await;
+            let outcome = api::fetch_subagent_detail(ctx.role, &pid, conv_id, subagent_id).await;
             let same_generation = signals
                 .loader_state
                 .try_get_value()

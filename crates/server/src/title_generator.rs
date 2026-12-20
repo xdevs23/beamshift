@@ -43,6 +43,7 @@ use crate::manager_conversation::{
     ConversationServiceError, ensure_manager_harness_allowed, ensure_project_exists,
 };
 use crate::manager_records::active_conversation_config;
+use crate::manager_runner::ManagerRunnerError;
 use crate::manager_vm::ManagerVmLeaseError;
 
 pub use deriver::AgentdTitleDeriver;
@@ -79,12 +80,14 @@ pub(crate) enum TitleDeriveError {
     SessionKey(InvalidSessionKey),
     UnexpectedToolUse { name: String },
     TurnFailed { message: String },
+    LaunchMode(Box<ManagerRunnerError>),
     TurnCancelled,
     ConnectionClosed,
     EmptyOutput,
     Store(StoreError),
     Task(JoinError),
     ProjectNotFound,
+    ConversationNotFound,
 }
 
 impl fmt::Display for TitleDeriveError {
@@ -100,6 +103,9 @@ impl fmt::Display for TitleDeriveError {
             Self::TurnFailed { message } => {
                 write!(formatter, "title derivation turn failed: {message}")
             }
+            Self::LaunchMode(err) => {
+                write!(formatter, "title derivation launch mode failed: {err}")
+            }
             Self::TurnCancelled => formatter.write_str("title derivation turn was cancelled"),
             Self::ConnectionClosed => {
                 formatter.write_str("agentd connection closed during title derivation")
@@ -108,6 +114,7 @@ impl fmt::Display for TitleDeriveError {
             Self::Store(err) => write!(formatter, "title derivation store read failed: {err}"),
             Self::Task(err) => write!(formatter, "title derivation task failed: {err}"),
             Self::ProjectNotFound => formatter.write_str("project not found"),
+            Self::ConversationNotFound => formatter.write_str("conversation not found"),
         }
     }
 }
@@ -118,6 +125,7 @@ impl Error for TitleDeriveError {
             Self::VmLease(source) => Some(source),
             Self::Agentd(source) => Some(source),
             Self::SessionKey(source) => Some(source),
+            Self::LaunchMode(source) => Some(source.as_ref()),
             Self::Store(source) => Some(source),
             Self::Task(source) => Some(source),
             Self::VmNotWarm
@@ -126,7 +134,8 @@ impl Error for TitleDeriveError {
             | Self::TurnCancelled
             | Self::ConnectionClosed
             | Self::EmptyOutput
-            | Self::ProjectNotFound => None,
+            | Self::ProjectNotFound
+            | Self::ConversationNotFound => None,
         }
     }
 }
@@ -830,12 +839,13 @@ impl TitleGenerator {
         &self,
         project_id: &ProjectId,
         conv_id: ConversationId,
+        expected_kind: ConversationKind,
     ) -> Result<String, TitleRegenerateError> {
         if self.shutdown.is_cancelled() {
             return Err(TitleRegenerateError::ShuttingDown);
         }
         let prepared = self
-            .prepare_regeneration(project_id.clone(), conv_id)
+            .prepare_regeneration(project_id.clone(), conv_id, expected_kind)
             .await?;
         let guard = self
             .try_acquire_in_flight(conv_id)
@@ -889,6 +899,7 @@ impl TitleGenerator {
         &self,
         project_id: ProjectId,
         conv_id: ConversationId,
+        expected_kind: ConversationKind,
     ) -> Result<PreparedTitleDerivation, TitleRegenerateError> {
         let store = Arc::clone(&self.store);
         let harnesses = Arc::clone(&self.harnesses);
@@ -897,7 +908,7 @@ impl TitleGenerator {
             let Some(conv) = store
                 .get_conversation(conv_id)
                 .map_err(TitleRegenerateError::Store)?
-                .filter(|c| c.project_id == project_id && c.kind == ConversationKind::Manager)
+                .filter(|c| c.project_id == project_id && c.kind == expected_kind)
             else {
                 return Err(TitleRegenerateError::ConversationNotFound {
                     id: conv_id.as_i64(),

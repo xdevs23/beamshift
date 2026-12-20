@@ -1010,14 +1010,28 @@
                 esac
                 printf 'share\t%s\t%s\tro\n' "$path" "$mount_point"
               }
+              emit_rw_share() {
+                local path="$1"
+                local mount_point="$2"
+                case "$path" in
+                  *$'\t'*|*$'\n'*|*$'\r'*)
+                    echo "beamshift-manager-launch: refusing mount path with control characters for $mount_point" >&2
+                    return 0
+                    ;;
+                esac
+                printf 'share\t%s\t%s\trw\n' "$path" "$mount_point"
+              }
               if [ -n "''${BEAMSHIFT_MANAGER_GIT_DIR-}" ] && [ -d "$BEAMSHIFT_MANAGER_GIT_DIR" ]; then
                 emit_ro_share "$BEAMSHIFT_MANAGER_GIT_DIR" /repo.git
               fi
               if [ -n "''${BEAMSHIFT_MANAGER_PROJECT_DIR-}" ] && [ -d "$BEAMSHIFT_MANAGER_PROJECT_DIR" ]; then
                 emit_ro_share "$BEAMSHIFT_MANAGER_PROJECT_DIR" /project
               fi
+              if [ -n "''${BEAMSHIFT_CODING_PROJECT_DIR-}" ] && [ -d "$BEAMSHIFT_CODING_PROJECT_DIR" ]; then
+                emit_rw_share "$BEAMSHIFT_CODING_PROJECT_DIR" "$BEAMSHIFT_CODING_PROJECT_DIR"
+              fi
               if [ -n "''${BEAMSHIFT_MANAGER_SESSION_DIR-}" ] && [ -d "$BEAMSHIFT_MANAGER_SESSION_DIR" ]; then
-                printf 'share\t%s\t%s\trw\n' "$BEAMSHIFT_MANAGER_SESSION_DIR" "$BEAMSHIFT_MANAGER_SESSION_DIR"
+                emit_rw_share "$BEAMSHIFT_MANAGER_SESSION_DIR" "$BEAMSHIFT_MANAGER_SESSION_DIR"
               fi
             '';
           };

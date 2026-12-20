@@ -208,6 +208,7 @@ pub fn MilestoneToolRow(
     expanded: RwSignal<HashSet<ExpandKey>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
     on_open_task: Callback<i64>,
 ) -> impl IntoView {
     let stable_id = tool.stable_id();
@@ -289,6 +290,7 @@ pub fn MilestoneToolRow(
                             expanded=expanded
                             project_id=project_id
                             project_root=project_root
+                            worktree_id=worktree_id
                             on_open_task=on_open_task
                         />
                     </Show>
@@ -345,6 +347,7 @@ fn MilestoneToolBody(
     expanded: RwSignal<HashSet<ExpandKey>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
     on_open_task: Callback<i64>,
 ) -> impl IntoView {
     let body = data.get_value();
@@ -353,21 +356,9 @@ fn MilestoneToolBody(
     } else {
         "px-3 py-2.5 border-t border-border flex flex-col gap-2.5 min-w-0"
     };
-    let pid = project_id.get_untracked();
-    let root = project_root.get_untracked();
     let has_structured = body.has_structured_body();
-    let draft_card = (body.draft_path.is_some() || body.draft_id.is_some()).then(|| {
-        render_draft_card(
-            body.draft_id,
-            body.draft_kind,
-            body.draft_path.as_deref(),
-            body.task_id,
-            &pid,
-            &root,
-        )
-    });
-    let quote_section =
-        (!body.quotes.is_empty()).then(|| render_quotes_section(&body.quotes, &pid, &root));
+    let has_draft_card = body.draft_path.is_some() || body.draft_id.is_some();
+    let has_quotes = !body.quotes.is_empty();
 
     view! {
         <div class=wrap_cls>
@@ -376,8 +367,30 @@ fn MilestoneToolBody(
                     {desc}
                 </p>
             })}
-            {quote_section}
-            {draft_card}
+            {has_quotes.then_some(move || {
+                let pid = project_id.get();
+                let root = project_root.get();
+                let wt_id = worktree_id.get();
+                data.with_value(|stored| {
+                    render_quotes_section(&stored.quotes, &pid, &root, wt_id.as_deref())
+                })
+            })}
+            {has_draft_card.then_some(move || {
+                let pid = project_id.get();
+                let root = project_root.get();
+                let wt_id = worktree_id.get();
+                data.with_value(|stored| {
+                    render_draft_card(
+                        stored.draft_id,
+                        stored.draft_kind,
+                        stored.draft_path.as_deref(),
+                        stored.task_id,
+                        &pid,
+                        &root,
+                        wt_id.as_deref(),
+                    )
+                })
+            })}
             {render_milestone_output(body.is_error, has_structured, body.formatted_output.as_deref())}
             <div class="flex items-center gap-1.5 flex-wrap">
                 {body.task_id.map(|id| {
@@ -479,6 +492,7 @@ fn render_quotes_section(
     quotes: &[String],
     project_id: &str,
     project_root: &str,
+    worktree_id: Option<&str>,
 ) -> impl IntoView + use<> {
     let count = quotes.len();
     let heading = if count == 1 {
@@ -491,7 +505,7 @@ fn render_quotes_section(
         .map(|quote| {
             view! {
                 <div class="border-l-2 border-border-strong pl-2.5 text-[13px] leading-[1.55] text-text">
-                    {render_inline_markdown(quote, MarkdownFileScope::manager(project_id, project_root))}
+                    {render_inline_markdown(quote, MarkdownFileScope::chat(project_id, project_root, worktree_id))}
                 </div>
             }
             .into_any()
@@ -513,12 +527,16 @@ fn draft_card_href(
     draft_path: Option<&str>,
     project_id: &str,
     project_root: &str,
+    worktree_id: Option<&str>,
 ) -> Option<String> {
     if let Some(id) = draft_id.filter(|&id| id > 0) {
         return Some(api::draft_content_url(id));
     }
     draft_path.and_then(|path| {
-        safe_project_file_href(path, MarkdownFileScope::manager(project_id, project_root))
+        safe_project_file_href(
+            path,
+            MarkdownFileScope::chat(project_id, project_root, worktree_id),
+        )
     })
 }
 
@@ -541,6 +559,7 @@ fn render_draft_card(
     task_id: Option<i64>,
     project_id: &str,
     project_root: &str,
+    worktree_id: Option<&str>,
 ) -> impl IntoView + use<> {
     let valid_draft_id = draft_id.filter(|&id| id > 0);
     let file_name = match (draft_path, valid_draft_id) {
@@ -549,7 +568,13 @@ fn render_draft_card(
         (None, None) => String::from("Draft"),
     };
     let subtitle = draft_card_subtitle(draft_kind, task_id);
-    let safe_href = draft_card_href(valid_draft_id, draft_path, project_id, project_root);
+    let safe_href = draft_card_href(
+        valid_draft_id,
+        draft_path,
+        project_id,
+        project_root,
+        worktree_id,
+    );
 
     view! {
         <div class="flex items-center gap-3 px-3 py-2.5 rounded-[9px] bg-well min-w-0">
@@ -815,7 +840,7 @@ pub(super) mod tests {
     #[test]
     fn draft_card_href_prefers_managed_draft_endpoint_and_falls_back_to_project_file() {
         assert_eq!(
-            draft_card_href(Some(42), Some("drafts/card.html"), "proj-1", "/repo"),
+            draft_card_href(Some(42), Some("drafts/card.html"), "proj-1", "/repo", None),
             Some(String::from("/api/drafts/42/content"))
         );
         assert_eq!(
@@ -823,27 +848,52 @@ pub(super) mod tests {
                 Some(42),
                 Some("/workspace/drafts/card.html"),
                 "proj-1",
-                "/repo"
+                "/repo",
+                None
             ),
             Some(String::from("/api/drafts/42/content"))
         );
         assert_eq!(
-            draft_card_href(Some(42), None, "proj-1", "/repo"),
+            draft_card_href(Some(42), None, "proj-1", "/repo", None),
             Some(String::from("/api/drafts/42/content"))
         );
         assert_eq!(
-            draft_card_href(None, Some("drafts/card.html"), "proj-1", "/repo"),
+            draft_card_href(None, Some("drafts/card.html"), "proj-1", "/repo", None),
             Some(String::from("/api/projects/proj-1/files/drafts/card.html"))
         );
         assert_eq!(
-            draft_card_href(None, Some("/workspace/drafts/card.html"), "proj-1", "/repo"),
+            draft_card_href(
+                None,
+                Some("drafts/card.html"),
+                "proj-1",
+                "/repo/wt-2",
+                Some("wt-2")
+            ),
+            Some(String::from(
+                "/api/projects/proj-1/worktrees/wt-2/files/drafts/card.html"
+            ))
+        );
+        assert_eq!(
+            draft_card_href(
+                None,
+                Some("/workspace/drafts/card.html"),
+                "proj-1",
+                "/repo",
+                None
+            ),
             None
         );
-        assert_eq!(draft_card_href(None, None, "proj-1", "/repo"), None);
-        assert_eq!(draft_card_href(Some(0), None, "proj-1", "/repo"), None);
-        assert_eq!(draft_card_href(Some(-3), None, "proj-1", "/repo"), None);
+        assert_eq!(draft_card_href(None, None, "proj-1", "/repo", None), None);
         assert_eq!(
-            draft_card_href(Some(0), Some("drafts/card.html"), "proj-1", "/repo"),
+            draft_card_href(Some(0), None, "proj-1", "/repo", None),
+            None
+        );
+        assert_eq!(
+            draft_card_href(Some(-3), None, "proj-1", "/repo", None),
+            None
+        );
+        assert_eq!(
+            draft_card_href(Some(0), Some("drafts/card.html"), "proj-1", "/repo", None),
             Some(String::from("/api/projects/proj-1/files/drafts/card.html"))
         );
     }

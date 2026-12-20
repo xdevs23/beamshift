@@ -5,7 +5,7 @@ use std::error::Error;
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{SessionKey, StartSessionSpec};
 use beamshift_contracts::HarnessId;
-use beamshift_core::ledger::{CompactionCause, ConversationId};
+use beamshift_core::ledger::{CompactionCause, ConversationId, ConversationKind};
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
 use beamshift_harness::ForkSupport;
 use tokio_util::sync::CancellationToken;
@@ -13,12 +13,13 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::AgentdBridgeError;
+use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
 use crate::manager_vm::ManagerVmLease;
 
 use super::error::ManagerRunnerError;
 use super::prompt::{
-    ResolvedTurnConfig, SessionSeed, first_trailing_user_block_id, manager_system_prompt,
-    resolve_prior_harness_config,
+    ResolvedTurnConfig, SessionSeed, coding_system_prompt, first_trailing_user_block_id,
+    manager_system_prompt, resolve_prior_harness_config,
 };
 use super::{
     ManagerRunner, StartedPeerSession, TurnContext, TurnId, compacting_history_status,
@@ -102,6 +103,12 @@ pub(super) fn plan_peer_session_start<'a>(
         return PeerSessionPlan::Resume(prev_sid);
     }
 
+    if ctx.existing_session.is_some() {
+        return PeerSessionPlan::Fresh {
+            seed: SessionSeed::PriorTranscript,
+        };
+    }
+
     PeerSessionPlan::Fresh {
         seed: SessionSeed::ContinueNative,
     }
@@ -110,8 +117,8 @@ pub(super) fn plan_peer_session_start<'a>(
 struct SessionPaths<'a> {
     cwd: &'a str,
     session_dir: &'a str,
-    has_git_repo: bool,
-    has_project_dir: bool,
+    system_prompt: String,
+    disable_subagents: bool,
 }
 
 struct SessionLaunch<'a> {
@@ -120,6 +127,48 @@ struct SessionLaunch<'a> {
     peer_id: Uuid,
     paths: &'a SessionPaths<'a>,
     cancel: &'a CancellationToken,
+}
+
+fn resolve_peer_session_paths(
+    kind: ConversationKind,
+    lease: &ManagerVmLease,
+) -> Result<(String, String, String, bool), ManagerRunnerError> {
+    let session_dir = lease
+        .session_dir
+        .to_str()
+        .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "session" })?
+        .to_owned();
+    let (cwd, system_prompt, disable_subagents) = match kind {
+        ConversationKind::Coding => {
+            let project_dir = lease
+                .mounted_project_dir
+                .as_deref()
+                .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
+            let cwd = project_dir
+                .to_str()
+                .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "project" })?
+                .to_owned();
+            let attachments_dir = lease.workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR);
+            let attachments_str =
+                attachments_dir
+                    .to_str()
+                    .ok_or(ManagerRunnerError::InvalidPathEncoding {
+                        kind: "attachments",
+                    })?;
+            let prompt = coding_system_prompt(&cwd, attachments_str);
+            (cwd, prompt, false)
+        }
+        ConversationKind::Manager | ConversationKind::Subagent => {
+            let cwd = lease
+                .workspace_dir
+                .to_str()
+                .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "workspace" })?
+                .to_owned();
+            let prompt = manager_system_prompt(lease.has_git_dir(), lease.has_project_dir());
+            (cwd, prompt, true)
+        }
+    };
+    Ok((session_dir, cwd, system_prompt, disable_subagents))
 }
 
 impl ManagerRunner {
@@ -155,21 +204,13 @@ impl ManagerRunner {
             }
         }
 
-        let cwd = lease
-            .workspace_dir
-            .to_str()
-            .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "workspace" })?
-            .to_owned();
-        let session_dir = lease
-            .session_dir
-            .to_str()
-            .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "session" })?
-            .to_owned();
+        let (session_dir, cwd, system_prompt, disable_subagents) =
+            resolve_peer_session_paths(ctx.conversation.kind, lease)?;
         let paths = SessionPaths {
             cwd: &cwd,
             session_dir: &session_dir,
-            has_git_repo: lease.has_git_dir(),
-            has_project_dir: lease.has_project_dir(),
+            system_prompt,
+            disable_subagents,
         };
         let launch = SessionLaunch {
             conv_id,
@@ -638,12 +679,9 @@ fn build_start_session_spec(
         resume_session_id: resume_session_id.map(|id| id.as_str().to_owned()),
         model: config.model.clone(),
         reasoning_effort: config.effort,
-        system_prompt_append: Some(manager_system_prompt(
-            paths.has_git_repo,
-            paths.has_project_dir,
-        )),
+        system_prompt_append: Some(paths.system_prompt.clone()),
         mcp_config_path: None,
-        disable_subagents: true,
+        disable_subagents: paths.disable_subagents,
         disable_tools: false,
     }
 }
@@ -691,7 +729,7 @@ mod tests {
     use crate::manager_runner::error::ManagerRunnerError;
     use crate::manager_runner::prompt::{ResolvedTurnConfig, SessionSeed};
     use crate::manager_runner::{ManagerRunner, TurnContext};
-    use crate::manager_vm::{ManagerVmLease, ManagerVmPool, ManagerVmPoolConfig};
+    use crate::manager_vm::{ManagerVmLease, ManagerVmPool, ManagerVmPoolConfig, VmLaunchMode};
     use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
 
     enum SessionTestError {
@@ -1025,8 +1063,10 @@ mod tests {
         Ok(TurnContext {
             conversation: conv.clone(),
             blocks,
-            git_dir: None,
-            project_dir: None,
+            vm_launch_mode: VmLaunchMode::Manager {
+                git_dir: None,
+                project_dir: None,
+            },
             existing_session: Some(ManagerSessionRecord {
                 conversation_id: conv.id,
                 harness: cc.clone(),
@@ -1313,6 +1353,7 @@ mod tests {
                 id: ConversationId::new(2),
                 project_id: ProjectId::new("proj-fork"),
                 kind: beamshift_core::ledger::ConversationKind::Manager,
+                worktree_id: None,
                 parent_id: Some(ConversationId::new(1)),
                 inherited_block_count: 2,
                 last_processed_block_id: 2,
@@ -1352,8 +1393,10 @@ mod tests {
                     },
                 },
             ],
-            git_dir: None,
-            project_dir: None,
+            vm_launch_mode: VmLaunchMode::Manager {
+                git_dir: None,
+                project_dir: None,
+            },
             existing_session: None,
             parent_session: Some(ManagerSessionRecord {
                 conversation_id: ConversationId::new(1),
@@ -1621,6 +1664,35 @@ mod tests {
                 session_id: &existing_sid,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn build_start_session_spec_for_coding_uses_project_cwd_and_enables_subagents()
+    -> Result<(), SessionTestError> {
+        let harness = HarnessId::parse("pi")?;
+        let config = ResolvedTurnConfig {
+            harness: harness.clone(),
+            model: String::from("pi-coding"),
+            effort: ReasoningEffortLevel::High,
+        };
+        let prompt = super::coding_system_prompt(
+            "/work/wt-1",
+            "/data/manager-workspaces/conv-7/attachments",
+        );
+        let paths = super::SessionPaths {
+            cwd: "/work/wt-1",
+            session_dir: "/data/sessions/conv-7",
+            system_prompt: prompt.clone(),
+            disable_subagents: false,
+        };
+        let spec = super::build_start_session_spec(&config, &paths, None);
+        assert_eq!(spec.harness, harness);
+        assert_eq!(spec.cwd, "/work/wt-1");
+        assert_eq!(spec.session_dir, "/data/sessions/conv-7");
+        assert!(!spec.disable_subagents);
+        assert!(!spec.disable_tools);
+        assert_eq!(spec.system_prompt_append, Some(prompt));
         Ok(())
     }
 }

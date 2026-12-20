@@ -165,7 +165,8 @@ fn assert_trigger_abort(result: &rusqlite::Result<usize>, expected_message: &str
 }
 
 fn assert_migration_28_constraints(conn: &Connection, run: &beamshift_core::subagent::SubagentRun) {
-    let expected_trigger_msg = "invalid conversation_kind and owner_conversation_id combination";
+    let expected_trigger_msg =
+        "invalid conversation_kind, owner_conversation_id, and worktree_id combination";
     for sql in [
         "INSERT INTO conversations
             (project_id, parent_id, inherited_block_count, last_processed_block_id,
@@ -240,7 +241,7 @@ fn migration_28_upgrades_v27_db_and_enforces_subagent_constraints() -> Result<()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(33));
+    assert_eq!(status.schema_version, SchemaVersion::new(34));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v27");

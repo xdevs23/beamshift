@@ -3,8 +3,11 @@
 use std::iter;
 
 use beamshift_contracts::ProjectRecord;
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
+
+use crate::api::encode_path_segment;
 
 const RECENT_PROJECTS_KEY: &str = "beamshift:recent-projects";
 
@@ -14,7 +17,8 @@ pub enum Stage {
     #[default]
     Manager,
     Board,
-    Terminal,
+    #[serde(alias = "terminal")]
+    Sessions,
     Supervision,
 }
 
@@ -24,8 +28,22 @@ impl Stage {
         match self {
             Self::Manager => "Manager",
             Self::Board => "Board",
-            Self::Terminal => "Terminal",
+            Self::Sessions => "Sessions",
             Self::Supervision => "Supervision",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionsView {
+    Chat { conversation_id: Option<i64> },
+    Terminal { tab: Option<String> },
+}
+
+impl Default for SessionsView {
+    fn default() -> Self {
+        Self::Chat {
+            conversation_id: None,
         }
     }
 }
@@ -49,7 +67,7 @@ pub enum WorkspaceTarget {
     Project {
         id: String,
         stage: Stage,
-        tab: Option<String>,
+        sessions_view: SessionsView,
         board_item: Option<BoardItem>,
     },
     Scratch {
@@ -62,7 +80,9 @@ impl WorkspaceTarget {
         Self::Project {
             id,
             stage,
-            tab: None,
+            sessions_view: SessionsView::Chat {
+                conversation_id: None,
+            },
             board_item: None,
         }
     }
@@ -137,7 +157,7 @@ impl UrlState {
             WorkspaceTarget::Project {
                 id,
                 stage,
-                tab,
+                sessions_view,
                 board_item,
             } => {
                 let encoded_project = encode_segment(id);
@@ -153,11 +173,22 @@ impl UrlState {
                         None => format!("/p/{encoded_project}/board"),
                     },
                     Stage::Supervision => format!("/p/{encoded_project}/supervision"),
-                    Stage::Terminal => match tab {
-                        Some(tab_id) => {
-                            format!("/p/{encoded_project}/terminal/{}", encode_segment(tab_id))
+                    Stage::Sessions => match sessions_view {
+                        SessionsView::Chat {
+                            conversation_id: Some(cid),
+                        } => format!("/p/{encoded_project}/sessions/chat/{cid}"),
+                        SessionsView::Chat {
+                            conversation_id: None,
+                        } => format!("/p/{encoded_project}/sessions"),
+                        SessionsView::Terminal { tab: Some(tab_id) } => {
+                            format!(
+                                "/p/{encoded_project}/sessions/terminal/{}",
+                                encode_segment(tab_id)
+                            )
                         }
-                        None => format!("/p/{encoded_project}/terminal"),
+                        SessionsView::Terminal { tab: None } => {
+                            format!("/p/{encoded_project}/sessions/terminal")
+                        }
                     },
                 }
             }
@@ -169,7 +200,57 @@ impl UrlState {
         match &self.target {
             WorkspaceTarget::None => Stage::Manager,
             WorkspaceTarget::Project { stage, .. } => *stage,
-            WorkspaceTarget::Scratch { .. } => Stage::Terminal,
+            WorkspaceTarget::Scratch { .. } => Stage::Sessions,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_terminal_mode(&self) -> bool {
+        matches!(
+            &self.target,
+            WorkspaceTarget::Scratch { .. }
+                | WorkspaceTarget::Project {
+                    stage: Stage::Sessions,
+                    sessions_view: SessionsView::Terminal { .. },
+                    ..
+                }
+        )
+    }
+
+    #[must_use]
+    pub const fn is_headless_chat_mode(&self) -> bool {
+        matches!(
+            &self.target,
+            WorkspaceTarget::Project {
+                stage: Stage::Sessions,
+                sessions_view: SessionsView::Chat { .. },
+                ..
+            }
+        )
+    }
+
+    #[must_use]
+    pub const fn sessions_chat_conversation_id(&self) -> Option<i64> {
+        match &self.target {
+            WorkspaceTarget::Project {
+                stage: Stage::Sessions,
+                sessions_view: SessionsView::Chat { conversation_id },
+                ..
+            } => *conversation_id,
+            WorkspaceTarget::None
+            | WorkspaceTarget::Project { .. }
+            | WorkspaceTarget::Scratch { .. } => None,
+        }
+    }
+
+    pub const fn set_sessions_chat_conversation_id(&mut self, next_id: Option<i64>) {
+        if let WorkspaceTarget::Project {
+            stage: Stage::Sessions,
+            sessions_view: SessionsView::Chat { conversation_id },
+            ..
+        } = &mut self.target
+        {
+            *conversation_id = next_id;
         }
     }
 
@@ -184,8 +265,13 @@ impl UrlState {
     #[must_use]
     pub fn project_tab(&self) -> Option<&str> {
         match &self.target {
-            WorkspaceTarget::Project { tab, .. } => tab.as_deref(),
-            WorkspaceTarget::None | WorkspaceTarget::Scratch { .. } => None,
+            WorkspaceTarget::Project {
+                sessions_view: SessionsView::Terminal { tab },
+                ..
+            } => tab.as_deref(),
+            WorkspaceTarget::None
+            | WorkspaceTarget::Project { .. }
+            | WorkspaceTarget::Scratch { .. } => None,
         }
     }
 
@@ -212,12 +298,30 @@ impl UrlState {
     }
 
     pub fn set_project_tab(&mut self, tab_id: Option<String>) {
-        if let WorkspaceTarget::Project { tab, .. } = &mut self.target {
-            *tab = tab_id;
+        if let WorkspaceTarget::Project {
+            stage,
+            sessions_view,
+            board_item,
+            ..
+        } = &mut self.target
+        {
+            match tab_id {
+                Some(tab) => {
+                    *stage = Stage::Sessions;
+                    *sessions_view = SessionsView::Terminal { tab: Some(tab) };
+                    *board_item = None;
+                }
+                None => {
+                    if let SessionsView::Terminal { tab } = sessions_view {
+                        *tab = None;
+                    }
+                }
+            }
         }
     }
 
     pub fn enter_project_stage(&mut self, project_id: String, next_stage: Stage) {
+        let preserve_terminal = self.is_terminal_mode();
         match &mut self.target {
             WorkspaceTarget::Project {
                 id,
@@ -233,22 +337,50 @@ impl UrlState {
             WorkspaceTarget::None
             | WorkspaceTarget::Project { .. }
             | WorkspaceTarget::Scratch { .. } => {
-                self.target = WorkspaceTarget::project(project_id, next_stage);
+                let sessions_view = if preserve_terminal {
+                    SessionsView::Terminal { tab: None }
+                } else {
+                    SessionsView::default()
+                };
+                self.target = WorkspaceTarget::Project {
+                    id: project_id,
+                    stage: next_stage,
+                    sessions_view,
+                    board_item: None,
+                };
             }
         }
     }
 
     pub fn switch_project(&mut self, project_id: Option<String>) {
-        self.target = project_id.map_or(WorkspaceTarget::None, |id| {
-            WorkspaceTarget::project(id, self.stage())
+        let stage = self.stage();
+        let sessions_view = if self.is_terminal_mode() {
+            SessionsView::Terminal { tab: None }
+        } else {
+            SessionsView::default()
+        };
+        self.target = project_id.map_or(WorkspaceTarget::None, |id| WorkspaceTarget::Project {
+            id,
+            stage,
+            sessions_view,
+            board_item: None,
         });
+    }
+
+    pub fn open_project_headless_chat(&mut self, project_id: String, conversation_id: Option<i64>) {
+        self.target = WorkspaceTarget::Project {
+            id: project_id,
+            stage: Stage::Sessions,
+            sessions_view: SessionsView::Chat { conversation_id },
+            board_item: None,
+        };
     }
 
     pub fn open_project_terminal(&mut self, project_id: String, tab: Option<String>) {
         self.target = WorkspaceTarget::Project {
             id: project_id,
-            stage: Stage::Terminal,
-            tab,
+            stage: Stage::Sessions,
+            sessions_view: SessionsView::Terminal { tab },
             board_item: None,
         };
     }
@@ -295,17 +427,42 @@ fn parse_project_target(id: String, rest: &[&str]) -> WorkspaceTarget {
         ["board", item @ ..] => WorkspaceTarget::Project {
             id,
             stage: Stage::Board,
-            tab: None,
+            sessions_view: SessionsView::default(),
             board_item: parse_board_item(item),
         },
         ["supervision"] => WorkspaceTarget::project(id, Stage::Supervision),
-        ["terminal"] => WorkspaceTarget::project(id, Stage::Terminal),
-        ["terminal", encoded_tab] => WorkspaceTarget::Project {
+        ["sessions"] | ["sessions", "chat"] => WorkspaceTarget::Project {
             id,
-            stage: Stage::Terminal,
-            tab: decode_segment(encoded_tab),
+            stage: Stage::Sessions,
+            sessions_view: SessionsView::Chat {
+                conversation_id: None,
+            },
             board_item: None,
         },
+        ["sessions", "chat", raw_cid] => WorkspaceTarget::Project {
+            id,
+            stage: Stage::Sessions,
+            sessions_view: SessionsView::Chat {
+                conversation_id: raw_cid.parse().ok(),
+            },
+            board_item: None,
+        },
+        ["sessions", "terminal"] | ["terminal"] => WorkspaceTarget::Project {
+            id,
+            stage: Stage::Sessions,
+            sessions_view: SessionsView::Terminal { tab: None },
+            board_item: None,
+        },
+        ["sessions", "terminal", encoded_tab] | ["terminal", encoded_tab] => {
+            WorkspaceTarget::Project {
+                id,
+                stage: Stage::Sessions,
+                sessions_view: SessionsView::Terminal {
+                    tab: decode_segment(encoded_tab),
+                },
+                board_item: None,
+            }
+        }
         _ => WorkspaceTarget::project(id, Stage::Manager),
     }
 }
@@ -319,16 +476,13 @@ fn parse_board_item(segments: &[&str]) -> Option<BoardItem> {
 }
 
 fn encode_segment(value: &str) -> String {
-    js_sys::encode_uri_component(value)
-        .as_string()
-        .unwrap_or_else(|| value.to_owned())
+    encode_path_segment(value)
 }
 
 fn decode_segment(raw: &str) -> Option<String> {
-    let decoded = js_sys::decode_uri_component(raw)
-        .ok()
-        .and_then(|val| val.as_string())
-        .unwrap_or_else(|| raw.to_owned());
+    let decoded = percent_decode_str(raw)
+        .decode_utf8()
+        .map_or_else(|_| raw.to_owned(), std::borrow::Cow::into_owned);
     (!decoded.is_empty()).then_some(decoded)
 }
 
@@ -381,13 +535,133 @@ pub fn order_projects_by_recent(
 
 #[cfg(test)]
 mod tests {
-    use super::Stage;
+    use super::{SessionsView, Stage, UrlState, WorkspaceTarget};
 
     #[test]
-    fn stage_labels_cover_all_stages() {
+    fn stage_labels_and_legacy_terminal_alias() -> Result<(), serde_json::Error> {
         assert_eq!(Stage::Manager.label(), "Manager");
         assert_eq!(Stage::Board.label(), "Board");
-        assert_eq!(Stage::Terminal.label(), "Terminal");
+        assert_eq!(Stage::Sessions.label(), "Sessions");
         assert_eq!(Stage::Supervision.label(), "Supervision");
+
+        let parsed_legacy: Stage = serde_json::from_str(r#""terminal""#)?;
+        assert_eq!(parsed_legacy, Stage::Sessions);
+        assert_eq!(serde_json::to_string(&Stage::Sessions)?, r#""sessions""#);
+        Ok(())
+    }
+
+    #[test]
+    fn sessions_canonical_and_legacy_routes_parse_and_serialize() {
+        let chat_default = UrlState::parse_path("/p/proj-1/sessions");
+        assert_eq!(chat_default.stage(), Stage::Sessions);
+        assert!(chat_default.is_headless_chat_mode());
+        assert!(!chat_default.is_terminal_mode());
+        assert_eq!(chat_default.sessions_chat_conversation_id(), None);
+        assert_eq!(chat_default.to_path(), "/p/proj-1/sessions");
+
+        let chat_explicit_empty = UrlState::parse_path("/p/proj-1/sessions/chat");
+        assert_eq!(chat_explicit_empty, chat_default);
+
+        let chat_selected = UrlState::parse_path("/p/proj-1/sessions/chat/42");
+        assert_eq!(chat_selected.stage(), Stage::Sessions);
+        assert!(chat_selected.is_headless_chat_mode());
+        assert!(!chat_selected.is_terminal_mode());
+        assert_eq!(chat_selected.sessions_chat_conversation_id(), Some(42));
+        assert_eq!(chat_selected.to_path(), "/p/proj-1/sessions/chat/42");
+
+        let chat_bad_id = UrlState::parse_path("/p/proj-1/sessions/chat/not-a-number");
+        assert!(chat_bad_id.is_headless_chat_mode());
+        assert_eq!(chat_bad_id.sessions_chat_conversation_id(), None);
+        assert_eq!(chat_bad_id.to_path(), "/p/proj-1/sessions");
+
+        let term_empty = UrlState::parse_path("/p/proj-1/sessions/terminal");
+        assert_eq!(term_empty.stage(), Stage::Sessions);
+        assert!(term_empty.is_terminal_mode());
+        assert!(!term_empty.is_headless_chat_mode());
+        assert_eq!(term_empty.project_tab(), None);
+        assert_eq!(term_empty.to_path(), "/p/proj-1/sessions/terminal");
+
+        let term_tab = UrlState::parse_path("/p/proj-1/sessions/terminal/tab%201");
+        assert_eq!(term_tab.stage(), Stage::Sessions);
+        assert!(term_tab.is_terminal_mode());
+        assert_eq!(term_tab.project_tab(), Some("tab 1"));
+        assert_eq!(term_tab.to_path(), "/p/proj-1/sessions/terminal/tab%201");
+
+        let legacy_term_empty = UrlState::parse_path("/p/proj-1/terminal");
+        assert_eq!(legacy_term_empty, term_empty);
+        assert_eq!(legacy_term_empty.to_path(), "/p/proj-1/sessions/terminal");
+
+        let legacy_term_tab = UrlState::parse_path("/p/proj-1/terminal/tab%201");
+        assert_eq!(legacy_term_tab, term_tab);
+        assert_eq!(
+            legacy_term_tab.to_path(),
+            "/p/proj-1/sessions/terminal/tab%201"
+        );
+
+        let scratch = UrlState::parse_path("/scratch/tab-9");
+        assert_eq!(scratch.stage(), Stage::Sessions);
+        assert!(scratch.is_terminal_mode());
+        assert!(!scratch.is_headless_chat_mode());
+        assert_eq!(scratch.scratch_tab(), Some("tab-9"));
+        assert_eq!(scratch.to_path(), "/scratch/tab-9");
+    }
+
+    #[test]
+    fn url_state_helpers_switch_between_chat_and_terminal_modes() {
+        let mut state = UrlState::parse_path("/p/proj-1");
+        assert_eq!(state.stage(), Stage::Manager);
+        assert!(!state.is_terminal_mode());
+        assert!(!state.is_headless_chat_mode());
+
+        state.open_project_headless_chat(String::from("proj-1"), Some(7));
+        assert!(state.is_headless_chat_mode());
+        assert_eq!(state.sessions_chat_conversation_id(), Some(7));
+        assert_eq!(state.to_path(), "/p/proj-1/sessions/chat/7");
+
+        state.set_sessions_chat_conversation_id(None);
+        assert_eq!(state.to_path(), "/p/proj-1/sessions");
+
+        state.open_project_terminal(String::from("proj-1"), Some(String::from("t-1")));
+        assert!(state.is_terminal_mode());
+        assert_eq!(state.project_tab(), Some("t-1"));
+        assert_eq!(state.to_path(), "/p/proj-1/sessions/terminal/t-1");
+        assert!(matches!(
+            state.target,
+            WorkspaceTarget::Project {
+                stage: Stage::Sessions,
+                sessions_view: SessionsView::Terminal { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn url_state_preserves_terminal_mode_and_updates_project_tab() {
+        let mut from_terminal = UrlState::parse_path("/p/proj-1/sessions/terminal/tab-1");
+        from_terminal.switch_project(Some(String::from("proj-2")));
+        assert!(from_terminal.is_terminal_mode());
+        assert_eq!(from_terminal.project_tab(), None);
+        assert_eq!(from_terminal.to_path(), "/p/proj-2/sessions/terminal");
+
+        let mut from_scratch = UrlState::parse_path("/scratch/tab-9");
+        from_scratch.enter_project_stage(String::from("proj-2"), Stage::Sessions);
+        assert!(from_scratch.is_terminal_mode());
+        assert_eq!(from_scratch.project_tab(), None);
+        assert_eq!(from_scratch.to_path(), "/p/proj-2/sessions/terminal");
+
+        let mut from_chat = UrlState::parse_path("/p/proj-1/sessions/chat/4");
+        from_chat.set_project_tab(None);
+        assert!(from_chat.is_headless_chat_mode());
+        assert_eq!(from_chat.sessions_chat_conversation_id(), Some(4));
+
+        from_chat.set_project_tab(Some(String::from("tab-2")));
+        assert!(from_chat.is_terminal_mode());
+        assert_eq!(from_chat.project_tab(), Some("tab-2"));
+        assert_eq!(from_chat.to_path(), "/p/proj-1/sessions/terminal/tab-2");
+
+        from_chat.set_project_tab(None);
+        assert!(from_chat.is_terminal_mode());
+        assert_eq!(from_chat.project_tab(), None);
+        assert_eq!(from_chat.to_path(), "/p/proj-1/sessions/terminal");
     }
 }

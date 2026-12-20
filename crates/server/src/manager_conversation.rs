@@ -6,10 +6,12 @@ use std::sync::Arc;
 
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel, normalize_custom_model_slug};
 use beamshift_core::ledger::{
-    Block, CasOutcome, Conversation, ConversationId, LedgerStore, NewBlock, ObservedState,
+    Block, CasOutcome, Conversation, ConversationId, ConversationKind, LedgerStore, NewBlock,
+    ObservedState,
 };
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::project::{ProjectId, ProjectStore};
+use beamshift_core::worktree::WorktreeId;
 use beamshift_ledger::agency::{send_admissible, unresumed_interrupt};
 use beamshift_store::{LedgerError, SqliteStore, StoreError};
 use tokio::sync::Mutex;
@@ -179,9 +181,10 @@ fn latest_allowed_project_config(
     store: &SqliteStore,
     catalog: &AllowedCatalog<'_>,
     project_id: &ProjectId,
+    kind: ConversationKind,
 ) -> Result<Option<ConversationConfig>, ConversationServiceError> {
     let stored = store
-        .latest_project_conversation_config(project_id)
+        .latest_project_conversation_config_by_kind(project_id, kind)
         .map_err(ConversationServiceError::Store)?;
     let Some(config) = stored.and_then(stored_config_to_conversation_config) else {
         return Ok(None);
@@ -198,11 +201,12 @@ fn resolve_initial_config(
     store: &SqliteStore,
     catalog: &AllowedCatalog<'_>,
     project_id: &ProjectId,
+    kind: ConversationKind,
     selection: &SelectionOverride,
 ) -> Result<ConversationConfig, ConversationServiceError> {
     validate_selection_override(catalog, selection)?;
     let fallback = if selection.harness.is_none() && selection.model.is_none() {
-        latest_allowed_project_config(store, catalog, project_id)?
+        latest_allowed_project_config(store, catalog, project_id, kind)?
     } else {
         None
     };
@@ -230,15 +234,32 @@ pub(crate) fn resolve_initial_config_block(
     store: &SqliteStore,
     catalog: &AllowedCatalog<'_>,
     project_id: &ProjectId,
+    kind: ConversationKind,
     selection: &SelectionOverride,
 ) -> Result<NewBlock, ConversationServiceError> {
-    resolve_initial_config(store, catalog, project_id, selection).map(config_block)
+    resolve_initial_config(store, catalog, project_id, kind, selection).map(config_block)
 }
 
 pub(crate) fn resolve_project_conversation_config(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
     project_id: &ProjectId,
+    selection: &SelectionOverride,
+) -> Result<ConversationConfig, ConversationServiceError> {
+    resolve_project_conversation_config_for_kind(
+        store,
+        harnesses,
+        project_id,
+        ConversationKind::Manager,
+        selection,
+    )
+}
+
+pub(crate) fn resolve_project_conversation_config_for_kind(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    project_id: &ProjectId,
+    kind: ConversationKind,
     selection: &SelectionOverride,
 ) -> Result<ConversationConfig, ConversationServiceError> {
     ensure_project_exists(store, project_id)?;
@@ -248,7 +269,7 @@ pub(crate) fn resolve_project_conversation_config(
         allowed: &allowed,
         models: &models,
     };
-    resolve_initial_config(store, &catalog, project_id, selection)
+    resolve_initial_config(store, &catalog, project_id, kind, selection)
 }
 
 pub(crate) fn prepare_project_conversation_config(
@@ -260,15 +281,24 @@ pub(crate) fn prepare_project_conversation_config(
     resolve_project_conversation_config(store, harnesses, project_id, selection).map(config_block)
 }
 
-pub(crate) fn commit_create_conversation(
+pub(crate) fn commit_create_conversation_for_kind(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
     project_id: &ProjectId,
+    kind: ConversationKind,
+    worktree_id: Option<&WorktreeId>,
     selection: &SelectionOverride,
 ) -> Result<Conversation, ConversationServiceError> {
-    let cfg_block = prepare_project_conversation_config(store, harnesses, project_id, selection)?;
+    let cfg_block =
+        resolve_project_conversation_config_for_kind(store, harnesses, project_id, kind, selection)
+            .map(config_block)?;
     let (conversation, _) = store
-        .create_conversation_with_settled_blocks(project_id, &[cfg_block])
+        .create_conversation_with_settled_blocks_for_kind(
+            project_id,
+            kind,
+            worktree_id,
+            &[cfg_block],
+        )
         .map_err(ConversationServiceError::Store)?;
     Ok(conversation)
 }

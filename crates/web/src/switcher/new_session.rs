@@ -12,8 +12,10 @@ use super::rows::{
 use super::{LaunchTarget, PaneEntry, SwitcherCtx, SwitcherPane};
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::icons::{
-    IconArrowLeft, IconChevronDown, IconChevronRight, IconGitBranch, IconLock, IconPlus,
+    IconArrowLeft, IconChevronDown, IconChevronRight, IconGitBranch, IconLock, IconMessageSquare,
+    IconPlus,
 };
+use crate::manager::{HeadlessChatLaunchCtx, WorktreeChoice};
 use crate::project_display::{
     default_project_worktree, host_shell_label, is_managed_git, project_hover_title,
     project_subtitle, worktree_branch_label,
@@ -236,32 +238,21 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoVie
         <div class="flex-none px-2.5 pt-1 pb-1.5 flex flex-col gap-0.5 min-w-0">
             <div class="flex items-center justify-between gap-2 min-w-0">
                 <h3 class="font-display text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong">"Choose harness"</h3>
-                {is_managed.then(|| {
-                    view! {
-                        <button
-                            type="button"
-                            data-nav=""
-                            role="switch"
-                            aria-checked=move || if create_worktree.get() { "true" } else { "false" }
-                            class=move || {
-                                if create_worktree.get() {
-                                    "flex-none h-6 px-2 rounded-md inline-flex items-center gap-1 text-[11px] font-medium bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent transition-colors cursor-pointer"
-                                } else {
-                                    "flex-none h-6 px-2 rounded-md inline-flex items-center gap-1 text-[11px] font-medium text-text-muted hover:bg-hover hover:text-text-strong focus-visible:bg-hover focus-visible:text-text-strong focus-visible:outline-none shadow-[inset_0_0_0_1px_var(--border)] transition-colors cursor-pointer"
-                                }
-                            }
-                            title="Launch in a new isolated worktree"
-                            on:click=move |_| create_worktree.update(|flag| *flag = !*flag)
-                        >
-                            <IconPlus class="!w-3 !h-3 flex-none" />
-                            <span>"New worktree"</span>
-                        </button>
-                    }
-                })}
+                {is_managed.then(|| view! { <NewWorktreeSwitch create_worktree=create_worktree /> })}
             </div>
             <span class="font-mono text-[11px] text-text-faint truncate">{folder}</span>
         </div>
         <div class=PANE_SCROLL>
+            {match &target {
+                LaunchTarget::Project(project) => Some(view! {
+                    <HeadlessChatLaunchRow
+                        project_id=project.id.clone()
+                        is_managed=is_managed
+                        create_worktree=create_worktree
+                    />
+                }),
+                LaunchTarget::Scratch => None,
+            }}
             {move || {
                 let Some(catalog) = ctx.vm_catalog.get() else {
                     let note = if ctx.vm_loading.get() {
@@ -281,6 +272,69 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoVie
             }}
         </div>
     }
+}
+
+#[component]
+fn NewWorktreeSwitch(create_worktree: RwSignal<bool>) -> impl IntoView {
+    view! {
+        <button
+            type="button"
+            data-nav=""
+            role="switch"
+            aria-checked=move || if create_worktree.get() { "true" } else { "false" }
+            class=move || {
+                if create_worktree.get() {
+                    "flex-none h-6 px-2 rounded-md inline-flex items-center gap-1 text-[11px] font-medium bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent transition-colors cursor-pointer"
+                } else {
+                    "flex-none h-6 px-2 rounded-md inline-flex items-center gap-1 text-[11px] font-medium text-text-muted hover:bg-hover hover:text-text-strong focus-visible:bg-hover focus-visible:text-text-strong focus-visible:outline-none shadow-[inset_0_0_0_1px_var(--border)] transition-colors cursor-pointer"
+                }
+            }
+            title="Launch in a new isolated worktree"
+            on:click=move |_| create_worktree.update(|flag| *flag = !*flag)
+        >
+            <IconPlus class="!w-3 !h-3 flex-none" />
+            <span>"New worktree"</span>
+        </button>
+    }
+}
+
+#[component]
+fn HeadlessChatLaunchRow(
+    project_id: String,
+    is_managed: bool,
+    create_worktree: RwSignal<bool>,
+) -> impl IntoView {
+    use_context::<HeadlessChatLaunchCtx>().map(|lc| {
+        view! {
+            <button
+                type="button"
+                data-nav=""
+                class="flex-none w-full min-h-[38px] max-md:min-h-11 pl-2 pr-2.5 rounded-[9px] flex items-center gap-2.5 text-left hover:bg-hover focus-visible:bg-hover focus-visible:outline-none transition-colors cursor-pointer"
+                on:click=move |_| {
+                    let worktree = if is_managed && create_worktree.get_untracked() {
+                        WorktreeChoice::CreateNew { branch: None }
+                    } else {
+                        WorktreeChoice::Default
+                    };
+                    lc.launch(project_id.clone(), worktree);
+                }
+            >
+                <span
+                    class="w-5 h-5 flex-none rounded-md grid place-items-center text-brand-text bg-hover shadow-[inset_0_0_0_1px_var(--border)]"
+                    aria-hidden="true"
+                >
+                    <IconMessageSquare class="!w-3 !h-3" />
+                </span>
+                <span class="flex-1 min-w-0 text-[13.5px] font-medium text-text-strong truncate">
+                    "Headless chat"
+                </span>
+                <span class="flex-none font-mono text-[11.5px] text-text-muted whitespace-nowrap">
+                    "coding session"
+                </span>
+            </button>
+            <div class=HAIRLINE></div>
+        }
+    })
 }
 
 fn managed_project_launch_note(

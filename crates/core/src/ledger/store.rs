@@ -8,39 +8,107 @@ use crate::ledger::block::{
 };
 use crate::ledger::conversation::{
     BoardNotificationAppendOutcome, BoardNotificationCursorUpdate, CasOutcome, Conversation,
-    ConversationId, ConversationSummary, CursorAdvance, ForkContinuation, MovedConversation,
-    ObservedState, StandingGrant, StandingMode, TitleWriteGuard, TitleWriteOutcome,
+    ConversationId, ConversationKind, ConversationSummary, CursorAdvance, ForkContinuation,
+    MovedConversation, ObservedState, StandingGrant, StandingMode, TitleWriteGuard,
+    TitleWriteOutcome,
 };
 use crate::ledger::streaming::{StreamId, StreamingDelta, StreamingTail};
 use crate::project::ProjectId;
+use crate::worktree::WorktreeId;
 
 pub trait LedgerStore: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
-    fn create_conversation(&self, project_id: &ProjectId) -> Result<Conversation, Self::Error>;
+    fn create_conversation_with_blocks_for_kind(
+        &self,
+        project_id: &ProjectId,
+        kind: ConversationKind,
+        worktree_id: Option<&WorktreeId>,
+        blocks: &[NewBlock],
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error>;
+
+    fn create_conversation_with_settled_blocks_for_kind(
+        &self,
+        project_id: &ProjectId,
+        kind: ConversationKind,
+        worktree_id: Option<&WorktreeId>,
+        blocks: &[NewBlock],
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error>;
+
+    fn create_conversation_for_kind(
+        &self,
+        project_id: &ProjectId,
+        kind: ConversationKind,
+        worktree_id: Option<&WorktreeId>,
+    ) -> Result<Conversation, Self::Error> {
+        self.create_conversation_with_blocks_for_kind(project_id, kind, worktree_id, &[])
+            .map(|(conversation, _)| conversation)
+    }
+
+    fn create_conversation(&self, project_id: &ProjectId) -> Result<Conversation, Self::Error> {
+        self.create_conversation_for_kind(project_id, ConversationKind::Manager, None)
+    }
 
     fn create_conversation_with_blocks(
         &self,
         project_id: &ProjectId,
         blocks: &[NewBlock],
-    ) -> Result<(Conversation, Vec<BlockId>), Self::Error>;
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error> {
+        self.create_conversation_with_blocks_for_kind(
+            project_id,
+            ConversationKind::Manager,
+            None,
+            blocks,
+        )
+    }
 
     fn create_conversation_with_settled_blocks(
         &self,
         project_id: &ProjectId,
         blocks: &[NewBlock],
-    ) -> Result<(Conversation, Vec<BlockId>), Self::Error>;
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error> {
+        self.create_conversation_with_settled_blocks_for_kind(
+            project_id,
+            ConversationKind::Manager,
+            None,
+            blocks,
+        )
+    }
 
-    fn delete_empty_conversation(&self, id: ConversationId) -> Result<bool, Self::Error>;
+    fn delete_empty_conversation_by_kind(
+        &self,
+        kind: ConversationKind,
+        id: ConversationId,
+    ) -> Result<bool, Self::Error>;
+
+    fn delete_empty_conversation(&self, id: ConversationId) -> Result<bool, Self::Error> {
+        self.delete_empty_conversation_by_kind(ConversationKind::Manager, id)
+    }
 
     fn get_conversation(&self, id: ConversationId) -> Result<Option<Conversation>, Self::Error>;
 
-    fn list_conversations(&self, project_id: &ProjectId) -> Result<Vec<Conversation>, Self::Error>;
+    fn list_conversations_by_kind(
+        &self,
+        project_id: &ProjectId,
+        kind: ConversationKind,
+    ) -> Result<Vec<Conversation>, Self::Error>;
+
+    fn list_conversations(&self, project_id: &ProjectId) -> Result<Vec<Conversation>, Self::Error> {
+        self.list_conversations_by_kind(project_id, ConversationKind::Manager)
+    }
+
+    fn list_conversation_summaries_by_kind(
+        &self,
+        project_id: &ProjectId,
+        kind: ConversationKind,
+    ) -> Result<Vec<ConversationSummary>, Self::Error>;
 
     fn list_conversation_summaries(
         &self,
         project_id: &ProjectId,
-    ) -> Result<Vec<ConversationSummary>, Self::Error>;
+    ) -> Result<Vec<ConversationSummary>, Self::Error> {
+        self.list_conversation_summaries_by_kind(project_id, ConversationKind::Manager)
+    }
 
     fn list_all_conversations(&self) -> Result<Vec<Conversation>, Self::Error>;
 
@@ -57,11 +125,27 @@ pub trait LedgerStore: Send + Sync {
         guard: TitleWriteGuard,
     ) -> Result<TitleWriteOutcome, Self::Error>;
 
+    fn delete_conversation_by_kind(
+        &self,
+        project_id: &ProjectId,
+        kind: ConversationKind,
+        id: ConversationId,
+    ) -> Result<bool, Self::Error>;
+
     fn delete_conversation(
         &self,
         project_id: &ProjectId,
         id: ConversationId,
-    ) -> Result<bool, Self::Error>;
+    ) -> Result<bool, Self::Error> {
+        self.delete_conversation_by_kind(project_id, ConversationKind::Manager, id)
+    }
+
+    fn set_conversation_worktree(
+        &self,
+        project_id: &ProjectId,
+        id: ConversationId,
+        worktree_id: &WorktreeId,
+    ) -> Result<Option<Conversation>, Self::Error>;
 
     fn move_conversation(
         &self,
@@ -98,10 +182,18 @@ pub trait LedgerStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<Block>, Self::Error>;
 
+    fn latest_project_conversation_config_by_kind(
+        &self,
+        project_id: &ProjectId,
+        kind: ConversationKind,
+    ) -> Result<Option<StoredConversationConfig>, Self::Error>;
+
     fn latest_project_conversation_config(
         &self,
         project_id: &ProjectId,
-    ) -> Result<Option<StoredConversationConfig>, Self::Error>;
+    ) -> Result<Option<StoredConversationConfig>, Self::Error> {
+        self.latest_project_conversation_config_by_kind(project_id, ConversationKind::Manager)
+    }
 
     fn find_conversation_attachment_display_name(
         &self,

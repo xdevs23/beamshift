@@ -12,6 +12,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::chat_role::ChatSurfaceRole;
 use crate::clipboard::write_text_to_clipboard;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
@@ -160,6 +161,7 @@ pub(super) fn DrawerSubmittedResult(
     detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
 ) -> impl IntoView {
     let copied = RwSignal::new(false);
     let result_data = Memo::new(move |_| {
@@ -211,6 +213,7 @@ pub(super) fn DrawerSubmittedResult(
                 };
                 let pid = project_id.get();
                 let root = project_root.get();
+                let wt_id = worktree_id.get();
                 let has_summary = !summary.trim().is_empty();
                 view! {
                     <section class="rounded-[12px] bg-card-bg border border-card-border overflow-hidden flex flex-col">
@@ -250,7 +253,7 @@ pub(super) fn DrawerSubmittedResult(
                             <div class="min-w-0">
                                 {render_markdown(
                                     &content,
-                                    MarkdownFileScope::manager(&pid, &root),
+                                    MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
                                     "text-[13.5px] leading-[1.6] text-text gap-2 [&_p]:leading-[1.65]",
                                 )}
                             </div>
@@ -354,6 +357,7 @@ pub(super) fn DrawerChildSubagents(
 
 #[component]
 pub(super) fn DrawerTranscriptSection(
+    role: ChatSurfaceRole,
     loading: ReadSignal<bool>,
     detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
     blocks: Memo<Vec<ManagerBlockDto>>,
@@ -363,6 +367,7 @@ pub(super) fn DrawerTranscriptSection(
     background_work_label: Memo<Option<String>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
     conversation_id: Memo<Option<i64>>,
     spine_ui: SpineUiState,
     callbacks: SpineCallbacks,
@@ -392,6 +397,7 @@ pub(super) fn DrawerTranscriptSection(
                 >
                     <div class="min-w-0 rounded-[12px] bg-surface/55 shadow-[inset_0_0_0_1px_var(--border)]">
                         <ManagerThreadView
+                            role=role
                             blocks=blocks
                             streaming_tails=streaming_tails
                             active_working=active_working
@@ -399,6 +405,7 @@ pub(super) fn DrawerTranscriptSection(
                             background_work_label=background_work_label
                             project_id=project_id
                             project_root=project_root
+                            worktree_id=worktree_id
                             conversation_id=conversation_id
                             ui=spine_ui
                             callbacks=callbacks

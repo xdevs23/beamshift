@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
 use beamshift_contracts::{ApiErrorResponse, ManagerAttachmentUploadResponse};
-use beamshift_core::ledger::{ConversationId, LedgerStore};
+use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_store::SqliteStore;
 use tokio::task;
@@ -180,11 +180,51 @@ pub async fn serve_conversation_attachment(
     AxumPath((project_id, raw_conv_id, name)): AxumPath<(String, i64, String)>,
     Query(query): Query<AttachmentDownloadQuery>,
 ) -> Result<Response, ManagerAttachmentApiError> {
+    serve_conversation_attachment_for_kind(
+        state,
+        project_id,
+        raw_conv_id,
+        name,
+        query,
+        ConversationKind::Manager,
+    )
+    .await
+}
+
+pub async fn serve_session_conversation_attachment(
+    State(state): State<ManagerAttachmentServeState>,
+    AxumPath((project_id, raw_conv_id, name)): AxumPath<(String, i64, String)>,
+    Query(query): Query<AttachmentDownloadQuery>,
+) -> Result<Response, ManagerAttachmentApiError> {
+    serve_conversation_attachment_for_kind(
+        state,
+        project_id,
+        raw_conv_id,
+        name,
+        query,
+        ConversationKind::Coding,
+    )
+    .await
+}
+
+async fn serve_conversation_attachment_for_kind(
+    state: ManagerAttachmentServeState,
+    project_id: String,
+    raw_conv_id: i64,
+    name: String,
+    query: AttachmentDownloadQuery,
+    expected_kind: ConversationKind,
+) -> Result<Response, ManagerAttachmentApiError> {
     let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
-    let display_name =
-        resolve_conversation_attachment_display_name(&state.store, &project_id, conv_id, &name)
-            .await?;
+    let display_name = resolve_conversation_attachment_display_name(
+        &state.store,
+        &project_id,
+        conv_id,
+        expected_kind,
+        &name,
+    )
+    .await?;
 
     let workspace_dir = workspace_dir_for(&state.data_dir, conv_id);
     let attachments_dir = task::spawn_blocking(move || {
@@ -238,6 +278,7 @@ async fn resolve_conversation_attachment_display_name(
     store: &Arc<SqliteStore>,
     project_id: &ProjectId,
     conv_id: ConversationId,
+    expected_kind: ConversationKind,
     storage_name: &str,
 ) -> Result<String, ManagerAttachmentApiError> {
     let store = Arc::clone(store);
@@ -250,7 +291,7 @@ async fn resolve_conversation_attachment_display_name(
                 error!(%err, "failed to look up conversation for attachment serving");
                 ManagerAttachmentApiError::Storage
             })?
-            .filter(|conv| conv.project_id == pid)
+            .filter(|conv| conv.project_id == pid && conv.kind == expected_kind)
         else {
             return Err(ManagerAttachmentApiError::ConversationNotFound);
         };

@@ -813,7 +813,11 @@ async fn explicit_regenerate_validates_prose_consent_and_truncates_overlong_outp
 
     let empty = fixture.store.create_conversation(&fixture.project_id)?;
     let empty_err = generator
-        .regenerate_title(&fixture.project_id, empty.id)
+        .regenerate_title(
+            &fixture.project_id,
+            empty.id,
+            beamshift_core::ledger::ConversationKind::Manager,
+        )
         .await;
     assert!(matches!(empty_err, Err(TitleRegenerateError::NoProse)));
 
@@ -834,7 +838,11 @@ async fn explicit_regenerate_validates_prose_consent_and_truncates_overlong_outp
     )?;
     assert_eq!(unconsented_ids.len(), 2);
     let consent_err = generator
-        .regenerate_title(&fixture.project_id, unconsented_conv.id)
+        .regenerate_title(
+            &fixture.project_id,
+            unconsented_conv.id,
+            beamshift_core::ledger::ConversationKind::Manager,
+        )
         .await;
     assert!(matches!(
         consent_err,
@@ -863,7 +871,11 @@ async fn explicit_regenerate_validates_prose_consent_and_truncates_overlong_outp
     )?;
     assert_eq!(long_ids.len(), 3);
     let regenerated = generator
-        .regenerate_title(&fixture.project_id, long_conv.id)
+        .regenerate_title(
+            &fixture.project_id,
+            long_conv.id,
+            beamshift_core::ledger::ConversationKind::Manager,
+        )
         .await?;
     assert!(regenerated.chars().count() <= MAX_CONVERSATION_TITLE_CHARS);
     assert!(!regenerated.is_empty());

@@ -12,7 +12,8 @@ use beamshift_contracts::{
 };
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
-    Block, BlockId, BlockPayload, CasOutcome, Conversation, ConversationId, LedgerStore,
+    Block, BlockId, BlockPayload, CasOutcome, Conversation, ConversationId, ConversationKind,
+    LedgerStore,
 };
 use beamshift_core::manager_session::ManagerSessionStore;
 use beamshift_core::project::ProjectId;
@@ -29,7 +30,7 @@ use crate::routes::ServerContext;
 
 use super::{
     ManagerApiError, ensure_manager_harness_allowed, ensure_project_exists,
-    load_allowed_catalog_models, load_project_conversation, run_storage,
+    load_allowed_catalog_models, load_project_conversation_by_kind, run_storage,
 };
 
 #[derive(Clone)]
@@ -56,10 +57,15 @@ where
     S: Clone + Send + Sync + 'static,
     RecoverApiState: FromRef<S>,
 {
-    Router::new().route(
-        "/api/projects/{id}/manager/conversations/{conv_id}/recover",
-        post(recover_conversation),
-    )
+    Router::new()
+        .route(
+            "/api/projects/{id}/manager/conversations/{conv_id}/recover",
+            post(recover_conversation),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/recover",
+            post(recover_session_conversation),
+        )
 }
 
 enum RecoveryCommitOutcome {
@@ -119,9 +125,10 @@ pub async fn recover_conversation(
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Json(payload): Json<RecoverManagerTurnRequest>,
 ) -> Result<(StatusCode, Json<RecoverManagerTurnResponse>), ManagerApiError> {
-    let response = recover_project_conversation(
+    let response = recover_project_conversation_for_kind(
         &state,
         ProjectId::new(project_id),
+        ConversationKind::Manager,
         ConversationId::new(raw_conv_id),
         payload,
     )
@@ -129,9 +136,34 @@ pub async fn recover_conversation(
     Ok((StatusCode::OK, Json(response)))
 }
 
-async fn recover_project_conversation(
+pub async fn recover_session_conversation(
+    State(state): State<RecoverApiState>,
+    Path((project_id, raw_conv_id)): Path<(String, i64)>,
+    Json(payload): Json<RecoverManagerTurnRequest>,
+) -> Result<(StatusCode, Json<RecoverManagerTurnResponse>), ManagerApiError> {
+    let response = recover_project_conversation_for_kind(
+        &state,
+        ProjectId::new(project_id),
+        ConversationKind::Coding,
+        ConversationId::new(raw_conv_id),
+        payload,
+    )
+    .await?;
+    Ok((StatusCode::OK, Json(response)))
+}
+
+struct RecoveryCommitInput<'a> {
+    project_id: &'a ProjectId,
+    kind: ConversationKind,
+    conv_id: ConversationId,
+    mode: RecoverManagerTurnMode,
+    target_block_id: BlockId,
+}
+
+async fn recover_project_conversation_for_kind(
     state: &RecoverApiState,
     project_id: ProjectId,
+    kind: ConversationKind,
     conv_id: ConversationId,
     request: RecoverManagerTurnRequest,
 ) -> Result<RecoverManagerTurnResponse, ManagerApiError> {
@@ -151,10 +183,13 @@ async fn recover_project_conversation(
                     store,
                     &harnesses_for_recover,
                     &runner_for_storage,
-                    &recover_project_id,
-                    conv_id,
-                    mode,
-                    target_block_id,
+                    &RecoveryCommitInput {
+                        project_id: &recover_project_id,
+                        kind,
+                        conv_id,
+                        mode,
+                        target_block_id,
+                    },
                 )
             })
             .await?;
@@ -182,13 +217,19 @@ fn commit_turn_recovery(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
     manager_runner: &ManagerRunner,
-    project_id: &ProjectId,
-    conv_id: ConversationId,
-    mode: RecoverManagerTurnMode,
-    target_block_id: BlockId,
+    input: &RecoveryCommitInput<'_>,
 ) -> Result<RecoveryCommitOutcome, ManagerApiError> {
+    let RecoveryCommitInput {
+        project_id,
+        kind,
+        conv_id,
+        mode,
+        target_block_id,
+    } = *input;
     ensure_project_exists(store, project_id)?;
-    drop(load_project_conversation(store, project_id, conv_id)?);
+    drop(load_project_conversation_by_kind(
+        store, project_id, kind, conv_id,
+    )?);
 
     if manager_runner.is_turn_running(conv_id) {
         return Err(ManagerApiError::TurnAlreadyRunning {
@@ -207,7 +248,7 @@ fn commit_turn_recovery(
 
     let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
     for _ in 0..MAX_CAS_ATTEMPTS {
-        let conversation = load_project_conversation(store, project_id, conv_id)?;
+        let conversation = load_project_conversation_by_kind(store, project_id, kind, conv_id)?;
         let blocks = store
             .list_blocks(conv_id)
             .map_err(|err| ManagerApiError::from_store(&err))?;
@@ -306,14 +347,29 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio_util::sync::CancellationToken;
 
+    use crate::manager_api::ManagerApiError;
     use crate::manager_api::delete_conversation_tests::{
         DeleteTestError, TestManagerFixture, create_test_project,
-    };
-    use crate::manager_api::{
-        ManagerApiError, fork_project_conversation_continuation, load_conversation_response,
+        fork_project_conversation_continuation, load_conversation_response,
     };
 
-    use super::{RecoverApiState, recover_project_conversation, recover_routes};
+    use super::{RecoverApiState, recover_project_conversation_for_kind, recover_routes};
+
+    async fn recover_project_conversation(
+        state: &RecoverApiState,
+        project_id: beamshift_core::project::ProjectId,
+        conv_id: beamshift_core::ledger::ConversationId,
+        request: RecoverManagerTurnRequest,
+    ) -> Result<RecoverManagerTurnResponse, ManagerApiError> {
+        recover_project_conversation_for_kind(
+            state,
+            project_id,
+            beamshift_core::ledger::ConversationKind::Manager,
+            conv_id,
+            request,
+        )
+        .await
+    }
 
     fn recover_state(fixture: &TestManagerFixture) -> RecoverApiState {
         RecoverApiState {

@@ -168,8 +168,9 @@ fn prepare_summary_stmt<'conn>(
 pub fn read_conversation_summaries(
     connection: &Connection,
     project_id: &ProjectId,
+    kind: ConversationKind,
 ) -> Result<Vec<ConversationSummary>, StoreError> {
-    let manager_kind = ConversationKind::Manager.spelling();
+    let kind_spelling = kind.spelling();
     let title_kind = BlockKind::Title.spelling();
     let user_role = Role::User.spelling();
     let assistant_role = Role::Assistant.spelling();
@@ -178,7 +179,7 @@ pub fn read_conversation_summaries(
         connection,
         "list conversation summaries",
         SUMMARY_BASE_SQL,
-        params![project_id.as_str(), manager_kind, title_kind],
+        params![project_id.as_str(), kind_spelling, title_kind],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -256,6 +257,7 @@ pub fn read_conversation_summaries(
 pub fn read_latest_project_conversation_config(
     connection: &Connection,
     project_id: &ProjectId,
+    kind: ConversationKind,
 ) -> Result<Option<StoredConversationConfig>, StoreError> {
     let stored: Option<(String, String, String)> = connection
         .query_row(
@@ -263,10 +265,10 @@ pub fn read_latest_project_conversation_config(
              FROM conversations AS conv
              JOIN conversation_blocks AS cb ON cb.conversation_id = conv.id
              JOIN block_conversation_config AS c ON c.block_id = cb.block_id
-             WHERE conv.project_id = ?1 AND conv.conversation_kind = 'manager'
+             WHERE conv.project_id = ?1 AND conv.conversation_kind = ?2
              ORDER BY c.block_id DESC
              LIMIT 1;",
-            params![project_id.as_str()],
+            params![project_id.as_str(), kind.spelling()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()

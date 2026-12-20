@@ -12,6 +12,7 @@ use web_sys::{EventTarget, FocusEvent, HtmlElement, HtmlTextAreaElement, Keyboar
 
 use super::new_chat::ComposerFocusTransition;
 use super::{cancel_animation_frame, schedule_animation_frame};
+use crate::chat_role::ChatSurfaceRole;
 
 use crate::attachment_drop::DragDropState;
 use crate::client_state::ManagerModelPrefs;
@@ -233,10 +234,19 @@ fn install_composer_effects(
     });
 }
 
+#[derive(Clone, Copy)]
+struct ComposerReadiness {
+    has_payload: Memo<bool>,
+    has_model: Memo<bool>,
+    send_block: Memo<Option<&'static str>>,
+    updating_worktree: Memo<bool>,
+}
+
 fn derive_composer_readiness(
     signals: ComposerSignals,
     active_model: Memo<Option<ManagerModelDto>>,
-) -> (Memo<bool>, Memo<bool>, Memo<Option<&'static str>>) {
+    updating_worktree: Memo<bool>,
+) -> ComposerReadiness {
     let has_payload = Memo::new(move |_| {
         !signals.draft_text.with(|text| text.trim().is_empty())
             || !signals.quotes.with(Vec::is_empty)
@@ -249,11 +259,21 @@ fn derive_composer_readiness(
             signals.attachments.has_failed(),
         )
     });
-    (has_payload, has_model, send_block)
+    ComposerReadiness {
+        has_payload,
+        has_model,
+        send_block,
+        updating_worktree,
+    }
 }
 
 #[component]
-pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> impl IntoView {
+pub fn ManagerComposer(
+    role: ChatSurfaceRole,
+    signals: ComposerSignals,
+    updating_worktree: Memo<bool>,
+    actions: ComposerActions,
+) -> impl IntoView {
     let shell_ref = NodeRef::<Div>::new();
     let textarea_ref = NodeRef::<Textarea>::new();
     install_textarea_sync(textarea_ref, signals.draft_text, actions.dictation);
@@ -263,19 +283,11 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
     let drop_state = DragDropState::new();
     install_composer_effects(signals, active_model, drop_state);
 
-    let (has_payload, has_model, send_block) = derive_composer_readiness(signals, active_model);
+    let readiness = derive_composer_readiness(signals, active_model, updating_worktree);
     let consent = use_context::<HarnessConsentCtx>();
 
     let on_keydown = Callback::new(move |event: KeyboardEvent| {
-        handle_composer_keydown(
-            &event,
-            consent,
-            signals,
-            actions,
-            has_payload,
-            has_model,
-            send_block,
-        );
+        handle_composer_keydown(&event, consent, signals, actions, readiness);
     });
 
     view! {
@@ -325,6 +337,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
             <DictationLiveBanner dictation=actions.dictation draft_text=signals.draft_text />
 
             <ComposerTextarea
+                role=role
                 textarea_ref=textarea_ref
                 draft_text=signals.draft_text
                 dictation=actions.dictation
@@ -342,9 +355,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
                 />
                 <ComposerRightBar
                     activity=signals.activity
-                    has_payload=has_payload
-                    has_model=has_model
-                    send_block=send_block
+                    readiness=readiness
                     sending=signals.sending
                     stopping=signals.stopping
                     deleting_active=signals.deleting_active
@@ -358,6 +369,7 @@ pub fn ManagerComposer(signals: ComposerSignals, actions: ComposerActions) -> im
 
 #[component]
 fn ComposerTextarea(
+    role: ChatSurfaceRole,
     textarea_ref: NodeRef<Textarea>,
     draft_text: RwSignal<String>,
     dictation: ManagerDictation,
@@ -371,12 +383,12 @@ fn ComposerTextarea(
                 node_ref=textarea_ref
                 data-manager-composer-input="true"
                 rows="1"
-                aria-label="Message to Project Manager"
+                aria-label=role.composer_aria_label()
                 placeholder=move || {
                     if dictation.phase.get().is_active() {
                         "Listening…"
                     } else {
-                        "Message the Project Manager…"
+                        role.composer_placeholder()
                     }
                 }
                 class="block w-full min-h-[46px] max-h-[150px] border-0 outline-none resize-none bg-transparent text-text-strong placeholder:text-text-muted text-[14px] leading-[1.55] px-4 pt-3 pb-2 overflow-y-auto disabled:opacity-55 disabled:cursor-default"
@@ -434,9 +446,7 @@ fn handle_composer_keydown(
     consent: Option<HarnessConsentCtx>,
     signals: ComposerSignals,
     actions: ComposerActions,
-    has_payload: Memo<bool>,
-    has_model: Memo<bool>,
-    send_block: Memo<Option<&'static str>>,
+    readiness: ComposerReadiness,
 ) {
     if consent.is_some_and(|ctx| ctx.is_unlock_open()) || signals.deleting_active.get_untracked() {
         return;
@@ -449,16 +459,17 @@ fn handle_composer_keydown(
         && !event.alt_key()
     {
         event.prevent_default();
-        if let Some(reason) = send_block.get_untracked() {
+        if let Some(reason) = readiness.send_block.get_untracked() {
             actions.show_toast.run((
                 String::from(reason),
                 signals.attachments.has_failed_untracked(),
             ));
             return;
         }
-        if has_payload.get_untracked()
-            && has_model.get_untracked()
+        if readiness.has_payload.get_untracked()
+            && readiness.has_model.get_untracked()
             && !signals.sending.get_untracked()
+            && !readiness.updating_worktree.get_untracked()
         {
             actions.send.run(());
         }
@@ -1062,9 +1073,7 @@ fn EffortTriggerButton(
 #[component]
 fn ComposerRightBar(
     activity: Memo<ComposerActivity>,
-    has_payload: Memo<bool>,
-    has_model: Memo<bool>,
-    send_block: Memo<Option<&'static str>>,
+    readiness: ComposerReadiness,
     sending: Memo<bool>,
     stopping: ReadSignal<bool>,
     deleting_active: Memo<bool>,
@@ -1076,6 +1085,13 @@ fn ComposerRightBar(
             "Stop response"
         } else {
             "Stop background work"
+        }
+    };
+    let send_label = move || {
+        if readiness.updating_worktree.get() {
+            "Updating worktree…"
+        } else {
+            readiness.send_block.get().unwrap_or("Send message")
         }
     };
 
@@ -1097,14 +1113,15 @@ fn ComposerRightBar(
                 <button
                     type="button"
                     disabled=move || {
-                        !has_payload.get()
-                            || !has_model.get()
+                        !readiness.has_payload.get()
+                            || !readiness.has_model.get()
                             || sending.get()
-                            || send_block.get().is_some()
+                            || readiness.send_block.get().is_some()
                             || deleting_active.get()
+                            || readiness.updating_worktree.get()
                     }
-                    aria-label=move || send_block.get().unwrap_or("Send message")
-                    title=move || send_block.get().unwrap_or("Send message")
+                    aria-label=send_label
+                    title=send_label
                     class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] hover:bg-surface-hi disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-55 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                     on:mousedown=move |event| event.prevent_default()
                     on:click=move |_| on_send.run(())

@@ -11,7 +11,6 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{BinaryType, CloseEvent, MessageEvent, WebSocket};
 
 use crate::socket::same_origin_websocket_url;
-use crate::url_state::Stage;
 use crate::voice_capture::{
     CaptureError, CaptureFrame, CaptureGuard, begin_capture, warn_browser_failure,
 };
@@ -100,7 +99,7 @@ pub struct VoiceController {
 
 impl VoiceController {
     pub fn new(
-        stage: Memo<Stage>,
+        in_terminal: Memo<bool>,
         active_tab_id: Memo<Option<String>>,
         voice_rev: ReadSignal<u64>,
     ) -> Self {
@@ -118,15 +117,18 @@ impl VoiceController {
             session: StoredValue::new_local(None),
             last_session_id: StoredValue::new(0),
         };
-        let _cancels_when_terminal_target_changes =
-            Effect::new(move |previous: Option<(Stage, Option<String>)>| {
-                let target = (stage.get(), active_tab_id.get());
+        let cancel_on_target_change =
+            Effect::new(move |previous: Option<(bool, Option<String>)>| {
+                let target = (in_terminal.get(), active_tab_id.get());
                 if previous.is_some_and(|before| before != target) {
                     controller.cancel();
                 }
                 target
             });
-        on_cleanup(move || controller.cancel());
+        on_cleanup(move || {
+            cancel_on_target_change.stop();
+            controller.cancel();
+        });
         controller
     }
 

@@ -246,6 +246,7 @@ pub fn SubagentInspectDrawer(ctx: SubagentDrawerCtx) -> impl IntoView {
                             detail=ctx.detail
                             project_id=ctx.project_id
                             project_root=ctx.project_root
+                            worktree_id=ctx.worktree_id
                         />
                         <DrawerFailureBanner subagent=state.summary_subagent />
                         <DrawerTaskPrompt detail=ctx.detail />
@@ -256,6 +257,7 @@ pub fn SubagentInspectDrawer(ctx: SubagentDrawerCtx) -> impl IntoView {
                             on_stop=ctx.on_stop
                         />
                         <DrawerTranscriptSection
+                            role=ctx.role
                             loading=loading
                             detail=ctx.detail
                             blocks=state.blocks
@@ -265,6 +267,7 @@ pub fn SubagentInspectDrawer(ctx: SubagentDrawerCtx) -> impl IntoView {
                             background_work_label=state.empty_bg_label
                             project_id=ctx.project_id
                             project_root=ctx.project_root
+                            worktree_id=ctx.worktree_id
                             conversation_id=state.empty_conv_id
                             spine_ui=spine_ui
                             callbacks=state.read_only_callbacks

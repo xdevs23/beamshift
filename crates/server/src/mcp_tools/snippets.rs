@@ -69,6 +69,8 @@ async fn resolve_snippet_source(
                     format!("PM chat #{}", run.parent_conversation_id.as_i64())
                 }))
         }
-        McpSubject::Tab(_) | McpSubject::Vm(_) => Ok(String::new()),
+        McpSubject::Tab(_) | McpSubject::Vm(_) | McpSubject::CodingConversation(_) => {
+            Ok(String::new())
+        }
     }
 }

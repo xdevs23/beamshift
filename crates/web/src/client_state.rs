@@ -9,13 +9,21 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use web_sys::Storage;
 
+use crate::chat_role::ChatSurfaceRole;
 use crate::url_state::{Stage, UrlState};
 
 const PROJECT_UI_KEY_PREFIX: &str = "beamshift:project-ui:";
-const MANAGER_DRAFT_KEY_PREFIX: &str = "beamshift:manager-draft:";
 const MANAGER_MODEL_PREFS_KEY: &str = "beamshift:manager-model-prefs";
 const MANAGER_RAIL_MODE_KEY: &str = "beamshift:manager-rail-mode";
 const MAX_RECENT_MODELS: usize = 5;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionsMode {
+    #[default]
+    Chat,
+    Terminal,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagerRailMode {
@@ -167,10 +175,34 @@ pub struct ActiveTabMemory {
     vm_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectUiState {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum StoredStage {
+    #[default]
+    Manager,
+    Board,
+    Sessions,
+    Terminal,
+    Supervision,
+}
+
+impl StoredStage {
+    const fn into_stage(self) -> Stage {
+        match self {
+            Self::Manager => Stage::Manager,
+            Self::Board => Stage::Board,
+            Self::Sessions | Self::Terminal => Stage::Sessions,
+            Self::Supervision => Stage::Supervision,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StoredProjectUiState {
     #[serde(default, deserialize_with = "default_when_malformed")]
-    stage: Stage,
+    stage: StoredStage,
+    #[serde(default, deserialize_with = "optional_when_malformed")]
+    sessions_mode: Option<SessionsMode>,
     #[serde(default, deserialize_with = "default_when_malformed")]
     last_tab_id: Option<String>,
     #[serde(default, deserialize_with = "default_when_malformed")]
@@ -183,6 +215,53 @@ pub struct ProjectUiState {
     manager_new_chat: bool,
     #[serde(default, deserialize_with = "default_when_malformed")]
     manager_selection: Option<ManagerConversationSettingsDto>,
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    session_conversation_id: Option<i64>,
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    session_new_chat: bool,
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    session_selection: Option<ManagerConversationSettingsDto>,
+}
+
+impl From<StoredProjectUiState> for ProjectUiState {
+    fn from(raw: StoredProjectUiState) -> Self {
+        let sessions_mode = raw.sessions_mode.unwrap_or(match raw.stage {
+            StoredStage::Terminal => SessionsMode::Terminal,
+            StoredStage::Manager
+            | StoredStage::Board
+            | StoredStage::Sessions
+            | StoredStage::Supervision => SessionsMode::Chat,
+        });
+        Self {
+            stage: raw.stage.into_stage(),
+            sessions_mode,
+            last_tab_id: raw.last_tab_id,
+            last_vm_id: raw.last_vm_id,
+            open_vm_ids: raw.open_vm_ids,
+            manager_conversation_id: raw.manager_conversation_id,
+            manager_new_chat: raw.manager_new_chat,
+            manager_selection: raw.manager_selection,
+            session_conversation_id: raw.session_conversation_id,
+            session_new_chat: raw.session_new_chat,
+            session_selection: raw.session_selection,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredProjectUiState")]
+pub struct ProjectUiState {
+    stage: Stage,
+    sessions_mode: SessionsMode,
+    last_tab_id: Option<String>,
+    last_vm_id: Option<String>,
+    open_vm_ids: Vec<String>,
+    manager_conversation_id: Option<i64>,
+    manager_new_chat: bool,
+    manager_selection: Option<ManagerConversationSettingsDto>,
+    session_conversation_id: Option<i64>,
+    session_new_chat: bool,
+    session_selection: Option<ManagerConversationSettingsDto>,
 }
 
 impl ProjectUiState {
@@ -215,6 +294,14 @@ impl ProjectUiState {
         self.stage = stage;
     }
 
+    pub const fn sessions_mode(&self) -> SessionsMode {
+        self.sessions_mode
+    }
+
+    pub const fn set_sessions_mode(&mut self, mode: SessionsMode) {
+        self.sessions_mode = mode;
+    }
+
     pub fn last_vm_id(&self) -> Option<&str> {
         self.last_vm_id.as_deref()
     }
@@ -223,39 +310,79 @@ impl ProjectUiState {
         &self.open_vm_ids
     }
 
-    pub const fn manager_target(&self) -> PersistedManagerTarget {
-        if self.manager_new_chat {
+    pub const fn chat_target(&self, role: ChatSurfaceRole) -> PersistedManagerTarget {
+        let (new_chat, conversation_id) = match role {
+            ChatSurfaceRole::Manager => (self.manager_new_chat, self.manager_conversation_id),
+            ChatSurfaceRole::CodingSession => (self.session_new_chat, self.session_conversation_id),
+        };
+        if new_chat {
             PersistedManagerTarget::NewChat
-        } else if let Some(conversation_id) = self.manager_conversation_id {
-            PersistedManagerTarget::Selected(conversation_id)
+        } else if let Some(cid) = conversation_id {
+            PersistedManagerTarget::Selected(cid)
         } else {
             PersistedManagerTarget::Latest
         }
     }
 
-    pub const fn manager_conversation_id(&self) -> Option<i64> {
-        self.manager_conversation_id
+    pub const fn chat_conversation_id(&self, role: ChatSurfaceRole) -> Option<i64> {
+        match role {
+            ChatSurfaceRole::Manager => self.manager_conversation_id,
+            ChatSurfaceRole::CodingSession => self.session_conversation_id,
+        }
     }
 
-    pub const fn set_manager_conversation_id(&mut self, conversation_id: Option<i64>) {
-        self.manager_conversation_id = conversation_id;
-        self.manager_new_chat = false;
+    pub const fn set_chat_conversation_id(
+        &mut self,
+        role: ChatSurfaceRole,
+        conversation_id: Option<i64>,
+    ) {
+        match role {
+            ChatSurfaceRole::Manager => {
+                self.manager_conversation_id = conversation_id;
+                self.manager_new_chat = false;
+            }
+            ChatSurfaceRole::CodingSession => {
+                self.session_conversation_id = conversation_id;
+                self.session_new_chat = false;
+            }
+        }
     }
 
-    pub const fn set_manager_new_chat(&mut self) {
-        self.manager_conversation_id = None;
-        self.manager_new_chat = true;
+    pub const fn set_chat_new_chat(&mut self, role: ChatSurfaceRole) {
+        match role {
+            ChatSurfaceRole::Manager => {
+                self.manager_conversation_id = None;
+                self.manager_new_chat = true;
+            }
+            ChatSurfaceRole::CodingSession => {
+                self.session_conversation_id = None;
+                self.session_new_chat = true;
+            }
+        }
     }
 
-    pub const fn manager_selection(&self) -> Option<&ManagerConversationSettingsDto> {
-        self.manager_selection.as_ref()
+    pub const fn chat_selection(
+        &self,
+        role: ChatSurfaceRole,
+    ) -> Option<&ManagerConversationSettingsDto> {
+        match role {
+            ChatSurfaceRole::Manager => self.manager_selection.as_ref(),
+            ChatSurfaceRole::CodingSession => self.session_selection.as_ref(),
+        }
     }
 
-    pub fn set_manager_selection(&mut self, selection: ManagerConversationSettingsDto) {
+    pub fn set_chat_selection(
+        &mut self,
+        role: ChatSurfaceRole,
+        selection: ManagerConversationSettingsDto,
+    ) {
         if selection.model.trim().is_empty() {
             return;
         }
-        self.manager_selection = Some(selection);
+        match role {
+            ChatSurfaceRole::Manager => self.manager_selection = Some(selection),
+            ChatSurfaceRole::CodingSession => self.session_selection = Some(selection),
+        }
     }
 
     pub fn pick_tab(&self, tabs: &[TabSummary], project_id: &str) -> Option<String> {
@@ -352,20 +479,35 @@ pub fn setup_project_ui_tracking(
         active_project.with(|active| active.as_ref().map(|project| project.id.clone()))
     });
 
-    let _stage_tracking = Effect::new(move |_| {
+    let stage_tracking = Effect::new(move |_| {
         let Some(project_id) = active_project_id.get() else {
             return;
         };
-        let stage = url_state.with(UrlState::stage);
-        ProjectUiState::update(&project_id, |state| state.stage = stage);
+        let (stage, next_sessions_mode) = url_state.with(|state| {
+            let mode = if state.is_headless_chat_mode() {
+                Some(SessionsMode::Chat)
+            } else if state.is_terminal_mode() {
+                Some(SessionsMode::Terminal)
+            } else {
+                None
+            };
+            (state.stage(), mode)
+        });
+        ProjectUiState::update(&project_id, |state| {
+            state.stage = stage;
+            if let Some(mode) = next_sessions_mode {
+                state.set_sessions_mode(mode);
+            }
+        });
     });
 
-    let _active_tab_tracking = Effect::new(move |_| {
+    let active_tab_tracking = Effect::new(move |_| {
         let Some(project_id) = active_project_id.get() else {
             return;
         };
         let Some(tab_id) = url_state.with(|state| {
-            (state.stage() == Stage::Terminal)
+            state
+                .is_terminal_mode()
                 .then(|| state.project_tab().map(str::to_owned))
                 .flatten()
         }) else {
@@ -377,7 +519,7 @@ pub fn setup_project_ui_tracking(
         ProjectUiState::update(&project_id, |state| state.remember_active_tab(&tab));
     });
 
-    let _open_vm_tracking = Effect::new(move |_| {
+    let open_vm_tracking = Effect::new(move |_| {
         let Some(project_id) = active_project_id.get() else {
             return;
         };
@@ -395,44 +537,64 @@ pub fn setup_project_ui_tracking(
             }
         });
     });
+
+    on_cleanup(move || {
+        stage_tracking.stop();
+        active_tab_tracking.stop();
+        open_vm_tracking.stop();
+    });
 }
 
-pub fn load_manager_draft(project_id: &str, conversation_id: Option<i64>) -> String {
+pub fn load_chat_draft(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    conversation_id: Option<i64>,
+) -> String {
     if project_id.is_empty() {
         return String::new();
     }
     local_storage()
         .and_then(|storage| {
             storage
-                .get_item(&manager_draft_key(project_id, conversation_id))
+                .get_item(&chat_draft_key(role, project_id, conversation_id))
                 .ok()
                 .flatten()
         })
         .unwrap_or_default()
 }
 
-pub fn save_manager_draft(project_id: &str, conversation_id: Option<i64>, text: &str) {
+pub fn save_chat_draft(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    conversation_id: Option<i64>,
+    text: &str,
+) {
     if project_id.is_empty() {
         return;
     }
     let Some(storage) = local_storage() else {
         return;
     };
-    let key = manager_draft_key(project_id, conversation_id);
+    let key = chat_draft_key(role, project_id, conversation_id);
     let outcome = if text.is_empty() {
         storage.remove_item(&key)
     } else {
         storage.set_item(&key, text)
     };
     if let Err(error) = outcome {
-        leptos::logging::warn!("could not update manager draft: {error:?}");
+        leptos::logging::warn!("could not update chat draft: {error:?}");
     }
 }
 
-fn manager_draft_key(project_id: &str, conversation_id: Option<i64>) -> String {
+pub(crate) fn chat_draft_key(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    conversation_id: Option<i64>,
+) -> String {
+    let prefix = role.draft_key_prefix();
     match conversation_id {
-        Some(id) => format!("{MANAGER_DRAFT_KEY_PREFIX}{project_id}:{id}"),
-        None => format!("{MANAGER_DRAFT_KEY_PREFIX}{project_id}:new"),
+        Some(id) => format!("{prefix}{project_id}:{id}"),
+        None => format!("{prefix}{project_id}:new"),
     }
 }
 
@@ -442,6 +604,24 @@ fn storage_key(project_id: &str) -> String {
 
 fn local_storage() -> Option<Storage> {
     web_sys::window().and_then(|window| window.local_storage().ok().flatten())
+}
+
+fn optional_when_malformed<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value(raw).map_or_else(
+        |error| {
+            leptos::logging::warn!("ignoring unreadable stored field: {error}");
+            None
+        },
+        Some,
+    ))
 }
 
 fn default_when_malformed<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -475,37 +655,80 @@ mod tests {
         HarnessId, InvalidHarnessId, ManagerConversationSettingsDto, ReasoningEffortLevel,
     };
 
-    use super::{PersistedManagerTarget, ProjectUiState};
+    use super::{PersistedManagerTarget, ProjectUiState, SessionsMode, chat_draft_key};
+    use crate::chat_role::ChatSurfaceRole;
+    use crate::url_state::Stage;
 
     #[test]
-    fn project_ui_state_round_trips_new_chat_and_selected_targets() -> Result<(), serde_json::Error>
-    {
+    fn project_ui_state_round_trips_new_chat_and_selected_targets_independently()
+    -> Result<(), serde_json::Error> {
         let mut state = ProjectUiState::default();
-        assert_eq!(state.manager_target(), PersistedManagerTarget::Latest);
+        assert_eq!(
+            state.chat_target(ChatSurfaceRole::Manager),
+            PersistedManagerTarget::Latest
+        );
+        assert_eq!(
+            state.chat_target(ChatSurfaceRole::CodingSession),
+            PersistedManagerTarget::Latest
+        );
 
-        state.set_manager_new_chat();
-        assert_eq!(state.manager_target(), PersistedManagerTarget::NewChat);
-        assert_eq!(state.manager_conversation_id(), None);
+        state.set_chat_new_chat(ChatSurfaceRole::Manager);
+        state.set_chat_conversation_id(ChatSurfaceRole::CodingSession, Some(91));
+        assert_eq!(
+            state.chat_target(ChatSurfaceRole::Manager),
+            PersistedManagerTarget::NewChat
+        );
+        assert_eq!(
+            state.chat_target(ChatSurfaceRole::CodingSession),
+            PersistedManagerTarget::Selected(91)
+        );
         let encoded_new = serde_json::to_string(&state)?;
         let decoded_new: ProjectUiState = serde_json::from_str(&encoded_new)?;
         assert_eq!(
-            decoded_new.manager_target(),
+            decoded_new.chat_target(ChatSurfaceRole::Manager),
             PersistedManagerTarget::NewChat
         );
-        assert_eq!(decoded_new.manager_conversation_id(), None);
+        assert_eq!(
+            decoded_new.chat_target(ChatSurfaceRole::CodingSession),
+            PersistedManagerTarget::Selected(91)
+        );
 
-        state.set_manager_conversation_id(Some(42));
-        assert_eq!(state.manager_target(), PersistedManagerTarget::Selected(42));
+        state.set_chat_conversation_id(ChatSurfaceRole::Manager, Some(42));
+        state.set_chat_new_chat(ChatSurfaceRole::CodingSession);
         let encoded_selected = serde_json::to_string(&state)?;
         let decoded_selected: ProjectUiState = serde_json::from_str(&encoded_selected)?;
         assert_eq!(
-            decoded_selected.manager_target(),
+            decoded_selected.chat_target(ChatSurfaceRole::Manager),
             PersistedManagerTarget::Selected(42)
         );
+        assert_eq!(
+            decoded_selected.chat_target(ChatSurfaceRole::CodingSession),
+            PersistedManagerTarget::NewChat
+        );
 
-        state.set_manager_conversation_id(None);
-        assert_eq!(state.manager_target(), PersistedManagerTarget::Latest);
+        state.set_chat_conversation_id(ChatSurfaceRole::Manager, None);
+        state.set_chat_conversation_id(ChatSurfaceRole::CodingSession, None);
+        assert_eq!(
+            state.chat_target(ChatSurfaceRole::Manager),
+            PersistedManagerTarget::Latest
+        );
+        assert_eq!(
+            state.chat_target(ChatSurfaceRole::CodingSession),
+            PersistedManagerTarget::Latest
+        );
         Ok(())
+    }
+
+    #[test]
+    fn chat_draft_keys_are_namespaced_by_role() {
+        assert_ne!(
+            chat_draft_key(ChatSurfaceRole::Manager, "proj-1", None),
+            chat_draft_key(ChatSurfaceRole::CodingSession, "proj-1", None)
+        );
+        assert_ne!(
+            chat_draft_key(ChatSurfaceRole::Manager, "proj-1", Some(7)),
+            chat_draft_key(ChatSurfaceRole::CodingSession, "proj-1", Some(7))
+        );
     }
 
     enum SelectionTestError {
@@ -535,53 +758,97 @@ mod tests {
     }
 
     #[test]
-    fn project_ui_state_round_trips_manager_selection_and_recovers_malformed_json()
+    fn project_ui_state_round_trips_role_selections_and_recovers_malformed_json()
     -> Result<(), SelectionTestError> {
         let cc = HarnessId::parse("cc")?;
+        let pi = HarnessId::parse("pi")?;
         let mut state = ProjectUiState::default();
-        assert_eq!(state.manager_selection(), None);
+        assert_eq!(state.chat_selection(ChatSurfaceRole::Manager), None);
+        assert_eq!(state.chat_selection(ChatSurfaceRole::CodingSession), None);
 
-        state.set_manager_selection(ManagerConversationSettingsDto {
-            harness: cc.clone(),
-            model: String::from("   "),
-            reasoning_effort: ReasoningEffortLevel::High,
-        });
-        assert_eq!(state.manager_selection(), None);
+        state.set_chat_selection(
+            ChatSurfaceRole::Manager,
+            ManagerConversationSettingsDto {
+                harness: cc.clone(),
+                model: String::from("   "),
+                reasoning_effort: ReasoningEffortLevel::High,
+            },
+        );
+        assert_eq!(state.chat_selection(ChatSurfaceRole::Manager), None);
 
-        let selection = ManagerConversationSettingsDto {
+        let manager_selection = ManagerConversationSettingsDto {
             harness: cc,
             model: String::from("deepseek/deepseek-v4.1-flash-1214"),
             reasoning_effort: ReasoningEffortLevel::XHigh,
         };
-        state.set_manager_selection(selection.clone());
+        let session_selection = ManagerConversationSettingsDto {
+            harness: pi,
+            model: String::from("pi-coder"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+        };
+        state.set_chat_selection(ChatSurfaceRole::Manager, manager_selection.clone());
+        state.set_chat_selection(ChatSurfaceRole::CodingSession, session_selection.clone());
         let encoded = serde_json::to_string(&state)?;
         let decoded: ProjectUiState = serde_json::from_str(&encoded)?;
-        assert_eq!(decoded.manager_selection(), Some(&selection));
+        assert_eq!(
+            decoded.chat_selection(ChatSurfaceRole::Manager),
+            Some(&manager_selection)
+        );
+        assert_eq!(
+            decoded.chat_selection(ChatSurfaceRole::CodingSession),
+            Some(&session_selection)
+        );
 
         let malformed = r#"{"stage":"manager","manager_conversation_id":11,"manager_selection":{"harness":"","model":123}}"#;
         let parsed: ProjectUiState = serde_json::from_str(malformed)?;
         assert_eq!(
-            parsed.manager_target(),
+            parsed.chat_target(ChatSurfaceRole::Manager),
             PersistedManagerTarget::Selected(11)
         );
-        assert_eq!(parsed.manager_selection(), None);
+        assert_eq!(parsed.chat_selection(ChatSurfaceRole::Manager), None);
         Ok(())
     }
 
     #[test]
-    fn project_ui_state_deserializes_legacy_json_without_manager_new_chat()
+    fn project_ui_state_deserializes_legacy_terminal_stage_and_persists_sessions_mode()
     -> Result<(), serde_json::Error> {
+        let legacy_terminal = r#"{"stage":"terminal","last_tab_id":"tab-7"}"#;
+        let parsed_terminal: ProjectUiState = serde_json::from_str(legacy_terminal)?;
+        assert_eq!(parsed_terminal.stage(), Stage::Sessions);
+        assert_eq!(parsed_terminal.sessions_mode(), SessionsMode::Terminal);
+
+        let sessions_without_mode = r#"{"stage":"sessions"}"#;
+        let parsed_sessions: ProjectUiState = serde_json::from_str(sessions_without_mode)?;
+        assert_eq!(parsed_sessions.stage(), Stage::Sessions);
+        assert_eq!(parsed_sessions.sessions_mode(), SessionsMode::Chat);
+
+        let fresh_empty: ProjectUiState = serde_json::from_str("{}")?;
+        assert_eq!(fresh_empty.stage(), Stage::Manager);
+        assert_eq!(fresh_empty.sessions_mode(), SessionsMode::Chat);
+
+        let explicit_chat_override = r#"{"stage":"terminal","sessions_mode":"chat"}"#;
+        let parsed_override: ProjectUiState = serde_json::from_str(explicit_chat_override)?;
+        assert_eq!(parsed_override.stage(), Stage::Sessions);
+        assert_eq!(parsed_override.sessions_mode(), SessionsMode::Chat);
+
+        let mut persisted = parsed_sessions;
+        persisted.set_sessions_mode(SessionsMode::Terminal);
+        let encoded = serde_json::to_string(&persisted)?;
+        let decoded: ProjectUiState = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded.stage(), Stage::Sessions);
+        assert_eq!(decoded.sessions_mode(), SessionsMode::Terminal);
+
         let legacy_selected = r#"{"stage":"manager","manager_conversation_id":17}"#;
         let parsed_selected: ProjectUiState = serde_json::from_str(legacy_selected)?;
         assert_eq!(
-            parsed_selected.manager_target(),
+            parsed_selected.chat_target(ChatSurfaceRole::Manager),
             PersistedManagerTarget::Selected(17)
         );
 
         let legacy_empty = r#"{"stage":"board"}"#;
         let parsed_empty: ProjectUiState = serde_json::from_str(legacy_empty)?;
         assert_eq!(
-            parsed_empty.manager_target(),
+            parsed_empty.chat_target(ChatSurfaceRole::Manager),
             PersistedManagerTarget::Latest
         );
 
@@ -589,7 +856,7 @@ mod tests {
             r#"{"stage":"manager","manager_conversation_id":9,"manager_new_chat":"nope"}"#;
         let parsed_malformed: ProjectUiState = serde_json::from_str(malformed_flag)?;
         assert_eq!(
-            parsed_malformed.manager_target(),
+            parsed_malformed.chat_target(ChatSurfaceRole::Manager),
             PersistedManagerTarget::Selected(9)
         );
         Ok(())

@@ -13,7 +13,8 @@ use beamshift_contracts::{
 use leptos::prelude::{LocalStorage, StoredValue, UpdateValue, WithValue};
 
 use super::{DraftKey, ThreadTarget};
-use crate::client_state::{PersistedManagerTarget, load_manager_draft, save_manager_draft};
+use crate::chat_role::ChatSurfaceRole;
+use crate::client_state::{PersistedManagerTarget, load_chat_draft, save_chat_draft};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ComposerFocusTransition {
@@ -67,15 +68,16 @@ pub(super) fn plan_draft_migration(
 }
 
 pub(super) fn migrate_new_chat_draft_storage(
+    role: ChatSurfaceRole,
     project_id: &str,
     conversation_id: i64,
     live_draft: Option<&str>,
     origin_draft: &str,
     clear_new_chat_slot: bool,
 ) {
-    let existing_target = load_manager_draft(project_id, Some(conversation_id));
+    let existing_target = load_chat_draft(role, project_id, Some(conversation_id));
     let migrated = if clear_new_chat_slot {
-        let stored_new = load_manager_draft(project_id, None);
+        let stored_new = load_chat_draft(role, project_id, None);
         let fallback = if stored_new.is_empty() {
             origin_draft
         } else {
@@ -86,10 +88,10 @@ pub(super) fn migrate_new_chat_draft_storage(
         plan_draft_migration(None, origin_draft, &existing_target)
     };
     if let Some(text) = migrated {
-        save_manager_draft(project_id, Some(conversation_id), &text);
+        save_chat_draft(role, project_id, Some(conversation_id), &text);
     }
     if clear_new_chat_slot {
-        save_manager_draft(project_id, None, "");
+        save_chat_draft(role, project_id, None, "");
     }
 }
 
@@ -342,23 +344,25 @@ struct InFlightEntry {
 pub(super) struct MaterializationTracker {
     next_attempt: u64,
     next_join_id: u64,
-    in_flight: HashMap<String, InFlightEntry>,
-    skip_dictation_cancel_for: Option<i64>,
+    in_flight: HashMap<(ChatSurfaceRole, String), InFlightEntry>,
+    skip_dictation_cancel_for: Option<(ChatSurfaceRole, i64)>,
 }
 
 impl MaterializationTracker {
-    pub(super) fn is_in_flight(&self, project_id: &str) -> bool {
-        self.in_flight.contains_key(project_id)
+    pub(super) fn is_in_flight(&self, role: ChatSurfaceRole, project_id: &str) -> bool {
+        self.in_flight.contains_key(&(role, project_id.to_owned()))
     }
 
     pub(super) fn begin(
         &mut self,
+        role: ChatSurfaceRole,
         project_id: &str,
         origin_persisted: PersistedManagerTarget,
         origin_draft: String,
         settings: Option<ManagerConversationSettingsDto>,
     ) -> Option<(u64, MaterializationHandle)> {
-        if self.in_flight.contains_key(project_id) {
+        let key = (role, project_id.to_owned());
+        if self.in_flight.contains_key(&key) {
             return None;
         }
         self.next_attempt = self.next_attempt.wrapping_add(1);
@@ -371,7 +375,7 @@ impl MaterializationTracker {
             slot: Rc::clone(&slot),
         };
         drop(self.in_flight.insert(
-            project_id.to_owned(),
+            key,
             InFlightEntry {
                 attempt,
                 origin_persisted,
@@ -386,10 +390,11 @@ impl MaterializationTracker {
 
     pub(super) fn join_in_flight(
         &mut self,
+        role: ChatSurfaceRole,
         project_id: &str,
         current_persisted: PersistedManagerTarget,
     ) -> Option<JoinedMaterialization> {
-        let entry = self.in_flight.get(project_id)?;
+        let entry = self.in_flight.get(&(role, project_id.to_owned()))?;
         if entry.origin_persisted != current_persisted {
             return None;
         }
@@ -409,32 +414,47 @@ impl MaterializationTracker {
         })
     }
 
-    pub(super) fn claim_for_send(&mut self, project_id: &str) -> Option<MaterializationWaiter> {
-        let entry = self.in_flight.get(project_id)?;
+    pub(super) fn claim_for_send(
+        &mut self,
+        role: ChatSurfaceRole,
+        project_id: &str,
+    ) -> Option<MaterializationWaiter> {
+        let entry = self.in_flight.get(&(role, project_id.to_owned()))?;
         entry.slot.borrow_mut().owner = MaterializationOwner::Send;
         Some(entry.waiter.clone())
     }
 
-    pub(super) fn detach_for_new_chat(&mut self, project_id: &str) -> bool {
-        self.in_flight.remove(project_id).is_some()
+    pub(super) fn detach_for_new_chat(&mut self, role: ChatSurfaceRole, project_id: &str) -> bool {
+        self.in_flight
+            .remove(&(role, project_id.to_owned()))
+            .is_some()
     }
 
-    pub(super) fn finish(&mut self, project_id: &str, attempt: u64) {
+    pub(super) fn finish(&mut self, role: ChatSurfaceRole, project_id: &str, attempt: u64) {
+        let key = (role, project_id.to_owned());
         let matches = self
             .in_flight
-            .get(project_id)
+            .get(&key)
             .is_some_and(|entry| entry.attempt == attempt);
         if matches {
-            drop(self.in_flight.remove(project_id));
+            drop(self.in_flight.remove(&key));
         }
     }
 
-    pub(super) fn mark_materialized_transition(&mut self, conversation_id: i64) {
-        self.skip_dictation_cancel_for = Some(conversation_id);
+    pub(super) fn mark_materialized_transition(
+        &mut self,
+        role: ChatSurfaceRole,
+        conversation_id: i64,
+    ) {
+        self.skip_dictation_cancel_for = Some((role, conversation_id));
     }
 
-    pub(super) fn take_skip_dictation_cancel(&mut self, conversation_id: i64) -> bool {
-        if self.skip_dictation_cancel_for == Some(conversation_id) {
+    pub(super) fn take_skip_dictation_cancel(
+        &mut self,
+        role: ChatSurfaceRole,
+        conversation_id: i64,
+    ) -> bool {
+        if self.skip_dictation_cancel_for == Some((role, conversation_id)) {
             self.skip_dictation_cancel_for = None;
             true
         } else {
@@ -455,14 +475,15 @@ impl ManagerMaterializerCtx {
         }
     }
 
-    pub(super) fn is_in_flight(self, project_id: &str) -> bool {
+    pub(super) fn is_in_flight(self, role: ChatSurfaceRole, project_id: &str) -> bool {
         self.tracker
-            .try_with_value(|tracker| tracker.is_in_flight(project_id))
+            .try_with_value(|tracker| tracker.is_in_flight(role, project_id))
             .unwrap_or(false)
     }
 
     pub(super) fn begin(
         self,
+        role: ChatSurfaceRole,
         project_id: &str,
         origin_persisted: PersistedManagerTarget,
         origin_draft: String,
@@ -470,37 +491,42 @@ impl ManagerMaterializerCtx {
     ) -> Option<(u64, MaterializationHandle)> {
         self.tracker
             .try_update_value(|tracker| {
-                tracker.begin(project_id, origin_persisted, origin_draft, settings)
+                tracker.begin(role, project_id, origin_persisted, origin_draft, settings)
             })
             .flatten()
     }
 
     pub(super) fn join_in_flight(
         self,
+        role: ChatSurfaceRole,
         project_id: &str,
         current_persisted: PersistedManagerTarget,
     ) -> Option<JoinedMaterialization> {
         self.tracker
-            .try_update_value(|tracker| tracker.join_in_flight(project_id, current_persisted))
+            .try_update_value(|tracker| tracker.join_in_flight(role, project_id, current_persisted))
             .flatten()
     }
 
-    pub(super) fn claim_for_send(self, project_id: &str) -> Option<MaterializationWaiter> {
+    pub(super) fn claim_for_send(
+        self,
+        role: ChatSurfaceRole,
+        project_id: &str,
+    ) -> Option<MaterializationWaiter> {
         self.tracker
-            .try_update_value(|tracker| tracker.claim_for_send(project_id))
+            .try_update_value(|tracker| tracker.claim_for_send(role, project_id))
             .flatten()
     }
 
-    pub(super) fn detach_for_new_chat(self, project_id: &str) -> bool {
+    pub(super) fn detach_for_new_chat(self, role: ChatSurfaceRole, project_id: &str) -> bool {
         self.tracker
-            .try_update_value(|tracker| tracker.detach_for_new_chat(project_id))
+            .try_update_value(|tracker| tracker.detach_for_new_chat(role, project_id))
             .unwrap_or(false)
     }
 
-    pub(super) fn finish(self, project_id: &str, attempt: u64) {
+    pub(super) fn finish(self, role: ChatSurfaceRole, project_id: &str, attempt: u64) {
         if self
             .tracker
-            .try_update_value(|tracker| tracker.finish(project_id, attempt))
+            .try_update_value(|tracker| tracker.finish(role, project_id, attempt))
             .is_none()
         {
             web_sys::console::debug_1(&wasm_bindgen::JsValue::from_str(
@@ -509,10 +535,10 @@ impl ManagerMaterializerCtx {
         }
     }
 
-    pub(super) fn mark_materialized_transition(self, conversation_id: i64) {
+    pub(super) fn mark_materialized_transition(self, role: ChatSurfaceRole, conversation_id: i64) {
         if self
             .tracker
-            .try_update_value(|tracker| tracker.mark_materialized_transition(conversation_id))
+            .try_update_value(|tracker| tracker.mark_materialized_transition(role, conversation_id))
             .is_none()
         {
             web_sys::console::debug_1(&wasm_bindgen::JsValue::from_str(
@@ -521,9 +547,13 @@ impl ManagerMaterializerCtx {
         }
     }
 
-    pub(super) fn take_skip_dictation_cancel(self, conversation_id: i64) -> bool {
+    pub(super) fn take_skip_dictation_cancel(
+        self,
+        role: ChatSurfaceRole,
+        conversation_id: i64,
+    ) -> bool {
         self.tracker
-            .try_update_value(|tracker| tracker.take_skip_dictation_cancel(conversation_id))
+            .try_update_value(|tracker| tracker.take_skip_dictation_cancel(role, conversation_id))
             .unwrap_or(false)
     }
 }
@@ -543,6 +573,7 @@ mod tests {
         merge_failed_send_draft, plan_draft_migration, plan_materialization_completion,
         plan_unmounted_send_persistence, should_materialize_on_blur,
     };
+    use crate::chat_role::ChatSurfaceRole;
     use crate::client_state::PersistedManagerTarget;
     use crate::manager::{DraftKey, ThreadTarget};
 
@@ -559,6 +590,8 @@ mod tests {
             preview: String::new(),
             last_activity_at: Some(100),
             is_running: false,
+            worktree_id: None,
+            worktree_branch: None,
         }
     }
 
@@ -845,17 +878,21 @@ mod tests {
     #[test]
     fn materialization_tracker_deduplicates_blurs_and_coordinates_join_detach_and_send() {
         let mut tracker = MaterializationTracker::default();
+        let role = ChatSurfaceRole::Manager;
         let started = tracker.begin(
+            role,
             "proj-1",
             PersistedManagerTarget::NewChat,
             String::from("first draft"),
             None,
         );
         assert!(started.is_some());
-        assert!(tracker.is_in_flight("proj-1"));
+        assert!(tracker.is_in_flight(role, "proj-1"));
+        assert!(!tracker.is_in_flight(ChatSurfaceRole::CodingSession, "proj-1"));
         assert!(
             tracker
                 .begin(
+                    role,
                     "proj-1",
                     PersistedManagerTarget::NewChat,
                     String::from("dup"),
@@ -869,21 +906,21 @@ mod tests {
         };
         assert!(
             tracker
-                .join_in_flight("proj-1", PersistedManagerTarget::Selected(9))
+                .join_in_flight(role, "proj-1", PersistedManagerTarget::Selected(9))
                 .is_none()
         );
-        let joined = tracker.join_in_flight("proj-1", PersistedManagerTarget::NewChat);
+        let joined = tracker.join_in_flight(role, "proj-1", PersistedManagerTarget::NewChat);
         assert!(joined.is_some());
         let Some(mut joined) = joined else {
             return;
         };
         assert_eq!(joined.origin_draft, "first draft");
 
-        let waiter = tracker.claim_for_send("proj-1");
+        let waiter = tracker.claim_for_send(role, "proj-1");
         assert!(waiter.is_some());
         assert!(
             tracker
-                .join_in_flight("proj-1", PersistedManagerTarget::NewChat)
+                .join_in_flight(role, "proj-1", PersistedManagerTarget::NewChat)
                 .is_none()
         );
         let Some(mut send_waiter) = waiter else {
@@ -896,8 +933,8 @@ mod tests {
         assert_eq!(Pin::new(&mut send_waiter).poll(&mut cx), Poll::Pending);
 
         let created = sample_conversation(42);
-        tracker.finish("proj-1", attempt);
-        assert!(!tracker.is_in_flight("proj-1"));
+        tracker.finish(role, "proj-1", attempt);
+        assert!(!tracker.is_in_flight(role, "proj-1"));
         let owner = handle.resolve(created.clone());
         assert_eq!(owner, MaterializationOwner::Send);
         let expected = MaterializationOutcome::Created {
@@ -917,7 +954,9 @@ mod tests {
     #[test]
     fn materialization_tracker_transfers_ownership_to_remounted_view_and_supports_detach() {
         let mut tracker = MaterializationTracker::default();
+        let role = ChatSurfaceRole::Manager;
         let Some((attempt_one, handle_one)) = tracker.begin(
+            role,
             "proj-1",
             PersistedManagerTarget::NewChat,
             String::from("draft one"),
@@ -926,30 +965,31 @@ mod tests {
             return;
         };
         let Some(mut first_join) =
-            tracker.join_in_flight("proj-1", PersistedManagerTarget::NewChat)
+            tracker.join_in_flight(role, "proj-1", PersistedManagerTarget::NewChat)
         else {
             return;
         };
         let Some(mut second_join) =
-            tracker.join_in_flight("proj-1", PersistedManagerTarget::NewChat)
+            tracker.join_in_flight(role, "proj-1", PersistedManagerTarget::NewChat)
         else {
             return;
         };
         assert_ne!(first_join.join_id, second_join.join_id);
 
-        assert!(tracker.detach_for_new_chat("proj-1"));
-        assert!(!tracker.is_in_flight("proj-1"));
-        assert!(!tracker.detach_for_new_chat("proj-1"));
+        assert!(tracker.detach_for_new_chat(role, "proj-1"));
+        assert!(!tracker.is_in_flight(role, "proj-1"));
+        assert!(!tracker.detach_for_new_chat(role, "proj-1"));
 
         let second_attempt = tracker.begin(
+            role,
             "proj-1",
             PersistedManagerTarget::NewChat,
             String::from("draft two"),
             None,
         );
         assert!(second_attempt.is_some());
-        tracker.finish("proj-1", attempt_one);
-        assert!(tracker.is_in_flight("proj-1"));
+        tracker.finish(role, "proj-1", attempt_one);
+        assert!(tracker.is_in_flight(role, "proj-1"));
 
         let created = sample_conversation(77);
         let owner = handle_one.resolve(created.clone());

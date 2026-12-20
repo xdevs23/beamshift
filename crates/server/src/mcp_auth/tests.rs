@@ -391,7 +391,7 @@ async fn broker_provisions_authenticates_and_revokes_tab_and_manager_sessions()
     assert_eq!(mgr_principal.role, McpRole::ProjectManager);
     assert_eq!(mgr_principal.sub, McpSubject::ManagerConversation(conv_id));
 
-    broker.revoke_manager_conversation(conv_id).await;
+    broker.revoke_conversation(conv_id).await;
     assert!(!mgr_file.exists());
     assert!(matches!(
         broker.authenticate(&mgr_cfg.token),
@@ -714,7 +714,7 @@ async fn subagent_provision_authenticates_attenuated_principal_and_rejects_escal
         BTreeSet::from([TaskStatus::Done])
     );
 
-    broker.revoke_manager_conversation(parent_conv).await;
+    broker.revoke_conversation(parent_conv).await;
     credentials.shutdown().await;
     Ok(())
 }
@@ -837,7 +837,7 @@ async fn subagent_revocation_and_parent_manager_cascade() -> Result<(), Subagent
     ));
     assert!(broker.authenticate(&sub1_cfg.token).is_ok());
 
-    broker.revoke_manager_conversation(parent_conv).await;
+    broker.revoke_conversation(parent_conv).await;
     assert!(!parent_file.exists() && !sub1_file.exists() && !sub2_file.exists());
     for token in [&parent_cfg.token, &sub1_cfg.token, &sub2_cfg.token] {
         assert!(matches!(
@@ -850,7 +850,7 @@ async fn subagent_revocation_and_parent_manager_cascade() -> Result<(), Subagent
     assert!(broker.authenticate(&other_cfg.token).is_ok());
     assert!(broker.authenticate(&other_sub_cfg.token).is_ok());
 
-    broker.revoke_manager_conversation(other_conv).await;
+    broker.revoke_conversation(other_conv).await;
     credentials.shutdown().await;
     Ok(())
 }
@@ -1095,7 +1095,7 @@ async fn revoking_depth_one_subagent_recursively_revokes_depth_two_child()
     assert!(broker.authenticate(&sibling_cfg.token).is_ok());
     assert!(broker.authenticate(&parent_cfg.token).is_ok());
 
-    broker.revoke_manager_conversation(parent_conv).await;
+    broker.revoke_conversation(parent_conv).await;
     credentials.shutdown().await;
     Ok(())
 }
@@ -1192,7 +1192,7 @@ async fn provision_subagent_rejects_revoked_parent_and_mismatched_parent_ownersh
     assert!(matches!(tab_parent, Err(McpAuthError::InvalidClaims)));
     assert!(!subagent_dir.join("subagent-44.json").exists());
 
-    broker.revoke_manager_conversation(conv_a).await;
+    broker.revoke_conversation(conv_a).await;
     let revoked_parent = broker
         .provision_subagent_in_dir(
             &default_subagent_request(parent_a, conv_a, 45, "AfterRevoke"),
@@ -1203,7 +1203,7 @@ async fn provision_subagent_rejects_revoked_parent_and_mismatched_parent_ownersh
     assert!(!subagent_dir.join("subagent-45.json").exists());
 
     broker.release_tab(&tab_id).await;
-    broker.revoke_manager_conversation(conv_b).await;
+    broker.revoke_conversation(conv_b).await;
     credentials.shutdown().await;
     Ok(())
 }
@@ -1282,7 +1282,46 @@ async fn provision_subagent_rejects_symlinked_config_dir_and_target_file()
     ));
     assert_eq!(fs::read(&victim_file)?, b"original");
 
-    broker.revoke_manager_conversation(conv_id).await;
+    broker.revoke_conversation(conv_id).await;
     credentials.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn coding_conversation_token_uses_manual_session_role_and_revokes()
+-> Result<(), Box<dyn Error>> {
+    let dir = std::env::temp_dir().join(format!("beamshift-mcp-coding-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir)?;
+    let credentials = GuestCredentials::start(dir.clone()).await?;
+    let broker = McpTokenBroker::new(
+        String::from("http://127.0.0.1:4100/api/mcp"),
+        test_signing_key(0x55),
+        credentials.handle(),
+    );
+    let conv_id = ConversationId::new(88);
+    let project_id = ProjectId::new("proj-coding-mcp");
+
+    let config_path = broker
+        .provision_coding_conversation(conv_id, &project_id)
+        .await?;
+    let config: McpBridgeConfig = serde_json::from_slice(&fs::read(&config_path)?)?;
+    assert_eq!(config.notify_enabled, Some(false));
+
+    let principal = broker.authenticate(&config.token)?;
+    assert_eq!(principal.sub, McpSubject::CodingConversation(conv_id));
+    assert_eq!(principal.role, McpRole::ManualSession);
+    assert_eq!(principal.project_id, project_id);
+
+    broker.revoke_conversation(conv_id).await;
+    assert!(matches!(
+        broker.authenticate(&config.token),
+        Err(McpAuthError::Revoked)
+    ));
+    assert!(!config_path.exists());
+
+    credentials.shutdown().await;
+    if let Err(err) = fs::remove_dir_all(&dir) {
+        tracing::warn!(path = %dir.display(), %err, "failed to clean coding MCP test dir");
+    }
     Ok(())
 }

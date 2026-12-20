@@ -10,7 +10,8 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{self, ClientApiError};
-use crate::client_state::{ActiveTabMemory, ProjectUiState};
+use crate::chat_role::ChatSurfaceRole;
+use crate::client_state::{ActiveTabMemory, ProjectUiState, SessionsMode};
 use crate::float_convert::float_to_u16;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::sessions::{SessionEntry, SessionOwner, SessionRequest, SessionTarget};
@@ -104,20 +105,64 @@ pub fn build_select_session_callback(
     })
 }
 
+pub fn open_project_sessions_in_mode(
+    url_state: &mut UrlState,
+    project_id: String,
+    mode: SessionsMode,
+    tabs: &[TabSummary],
+) {
+    let saved = ProjectUiState::load(&project_id);
+    open_project_sessions_with_mode(url_state, project_id, &saved, mode, tabs);
+}
+
+pub fn open_project_sessions_in_saved_mode(
+    url_state: &mut UrlState,
+    project_id: String,
+    tabs: &[TabSummary],
+) {
+    let saved = ProjectUiState::load(&project_id);
+    open_project_sessions_with_mode(url_state, project_id, &saved, saved.sessions_mode(), tabs);
+}
+
+fn open_project_sessions_with_mode(
+    url_state: &mut UrlState,
+    project_id: String,
+    saved: &ProjectUiState,
+    mode: SessionsMode,
+    tabs: &[TabSummary],
+) {
+    match mode {
+        SessionsMode::Terminal => {
+            let fallback_tab = saved.pick_tab(tabs, &project_id);
+            url_state.open_project_terminal(project_id, fallback_tab);
+        }
+        SessionsMode::Chat => {
+            let saved_conv_id = saved.chat_conversation_id(ChatSurfaceRole::CodingSession);
+            url_state.open_project_headless_chat(project_id, saved_conv_id);
+        }
+    }
+}
+
 pub fn build_select_project_callback(deps: SessionActionDeps) -> Callback<String> {
     Callback::new(move |project_id: String| {
         deps.set_open_popover.set(PopoverKind::None);
         let saved = ProjectUiState::load(&project_id);
         let stage = saved.stage();
-        let tab = (stage == Stage::Terminal)
-            .then(|| {
-                deps.all_tabs
-                    .with_untracked(|tabs| saved.pick_tab(tabs, &project_id))
-            })
-            .flatten();
-        deps.set_url_state.update(|current| {
-            current.enter_project_stage(project_id, stage);
-            current.set_project_tab(tab);
+        deps.all_tabs.with_untracked(|tabs| {
+            deps.set_url_state.update(|current| match stage {
+                Stage::Sessions => {
+                    open_project_sessions_with_mode(
+                        current,
+                        project_id,
+                        &saved,
+                        saved.sessions_mode(),
+                        tabs,
+                    );
+                }
+                Stage::Manager | Stage::Board | Stage::Supervision => {
+                    current.enter_project_stage(project_id, stage);
+                }
+            });
         });
         close_overlays(deps);
     })
@@ -236,7 +281,7 @@ pub fn reconcile_url_with_tabs(deps: SessionActionDeps, active_project: Option<P
                 .any(|tab| tab.id == wanted && tab.owner.project_id() == Some(project.id.as_str()))
         })
     });
-    let in_terminal = current.stage() == Stage::Terminal;
+    let in_terminal = current.is_terminal_mode();
     if !tab_valid && in_terminal && is_resume_vm_pending(deps, &project.id, &saved) {
         return;
     }
@@ -407,7 +452,7 @@ async fn reattach_vm(
 fn is_awaiting_terminal_tab(deps: SessionActionDeps, project_id: &str) -> bool {
     let (viewing_terminal, wanted_tab) = deps.url_state.with_untracked(|state| {
         (
-            state.project_id() == Some(project_id) && state.stage() == Stage::Terminal,
+            state.project_id() == Some(project_id) && state.is_terminal_mode(),
             state.project_tab().map(str::to_owned),
         )
     });

@@ -336,7 +336,12 @@ fn attach_railbar_shortcuts(state: RailbarState, ctx: RailbarCtx) -> Option<Shor
         if event.default_prevented() {
             return;
         }
-        let has_higher_surface = ctx.schedules.open.get_untracked()
+        let has_higher_surface = ctx
+            .schedules
+            .is_some_and(|schedules| schedules.open.get_untracked())
+            || ctx
+                .session_controls()
+                .is_some_and(|ctrl| ctrl.worktree_menu_open.get_untracked())
             || ctx.composer_popover.get_untracked() != ComposerPopover::None
             || has_open_modal_dialog();
         let key = event.key();

@@ -523,7 +523,9 @@ impl SessionRegistry {
                 }
                 Ok(Some(*parent_subagent_id))
             }
-            McpSubject::Tab(_) | McpSubject::Vm(_) => Err(McpAuthError::InvalidClaims),
+            McpSubject::Tab(_) | McpSubject::Vm(_) | McpSubject::CodingConversation(_) => {
+                Err(McpAuthError::InvalidClaims)
+            }
         }
     }
 
@@ -790,18 +792,49 @@ impl McpTokenBroker {
         conv_id: ConversationId,
         project_id: &ProjectId,
     ) -> Result<PathBuf, McpAuthError> {
+        self.provision_conversation_session(
+            conv_id,
+            project_id,
+            McpSubject::ManagerConversation(conv_id),
+            McpRole::ProjectManager,
+            String::from("Project Manager"),
+        )
+        .await
+    }
+
+    pub async fn provision_coding_conversation(
+        &self,
+        conv_id: ConversationId,
+        project_id: &ProjectId,
+    ) -> Result<PathBuf, McpAuthError> {
+        self.provision_conversation_session(
+            conv_id,
+            project_id,
+            McpSubject::CodingConversation(conv_id),
+            McpRole::ManualSession,
+            String::from("Coding Session"),
+        )
+        .await
+    }
+
+    async fn provision_conversation_session(
+        &self,
+        conv_id: ConversationId,
+        project_id: &ProjectId,
+        subject: McpSubject,
+        role: McpRole,
+        author_label: String,
+    ) -> Result<PathBuf, McpAuthError> {
         let jti = Uuid::new_v4().to_string();
-        let subject = McpSubject::ManagerConversation(conv_id);
-        let role = McpRole::ProjectManager;
         let principal = McpPrincipal::for_role(
             jti.clone(),
             subject.clone(),
             project_id.clone(),
             role,
-            String::from("Project Manager"),
+            author_label,
         );
         let token = mint_jwt(&self.signing_key, &principal)?;
-        let payload = encode_config_json(&self.mcp_url, role != McpRole::ProjectManager, &token)?;
+        let payload = encode_config_json(&self.mcp_url, false, &token)?;
         let provisioned = self
             .credentials
             .provision_host_file(
@@ -1029,7 +1062,7 @@ impl McpTokenBroker {
             .await;
     }
 
-    pub async fn revoke_manager_conversation(&self, conv_id: ConversationId) {
+    pub async fn revoke_conversation(&self, conv_id: ConversationId) {
         let subagent_config_paths =
             lock_unpoison(&self.registry).revoke_manager_conversation(conv_id);
         remove_subagent_config_files(subagent_config_paths).await;

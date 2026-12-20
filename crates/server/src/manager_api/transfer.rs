@@ -14,7 +14,9 @@ use beamshift_contracts::{
     TransferManagerConversationResponse,
 };
 use beamshift_core::change::ChangeTopic;
-use beamshift_core::ledger::{Conversation, ConversationId, DemotedQueuedMessage, LedgerStore};
+use beamshift_core::ledger::{
+    Conversation, ConversationId, ConversationKind, DemotedQueuedMessage, LedgerStore,
+};
 use beamshift_core::project::ProjectId;
 use beamshift_store::SqliteStore;
 use tokio::sync::{Mutex, Notify};
@@ -257,6 +259,7 @@ async fn fork_project_conversation_runtime(
             runtime.store,
             runtime.manager_vms,
             &target_project_id,
+            forked.kind,
             forked.id,
         )
         .await;
@@ -276,6 +279,7 @@ pub(crate) async fn rollback_failed_fork(
     store: &Arc<SqliteStore>,
     manager_vms: &Arc<ManagerVmPool>,
     target_project_id: &ProjectId,
+    kind: ConversationKind,
     forked_id: ConversationId,
 ) {
     if let Err(err) = manager_vms
@@ -291,7 +295,7 @@ pub(crate) async fn rollback_failed_fork(
     let project_id = target_project_id.clone();
     if let Err(err) = run_storage(store, move |store| {
         store
-            .delete_conversation(&project_id, forked_id)
+            .delete_conversation_by_kind(&project_id, kind, forked_id)
             .map(|_| ())
             .map_err(|store_err| ManagerApiError::from_store(&store_err))
     })

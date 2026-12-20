@@ -2,14 +2,12 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use beamshift_agent_protocol::{HarnessTurnEvent, SessionKey, StartSessionSpec};
-use beamshift_core::ledger::ConversationId;
+use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::manager_session::TurnId;
-use beamshift_core::project::{ProjectId, ProjectSourceKind, ProjectStore};
-use beamshift_core::worktree::WorktreeStore;
+use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_store::SqliteStore;
 use tokio::sync::mpsc;
 use tokio::task;
@@ -18,8 +16,8 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBroker, RunTurnParams};
-use crate::manager_runner::{ManagerRunner, resolve_project_dir, resolve_project_git_dir};
-use crate::manager_vm::{ManagerVmPool, ProjectMountDir};
+use crate::manager_runner::{ManagerRunner, resolve_vm_launch_mode};
+use crate::manager_vm::{ManagerVmLeaseError, ManagerVmPool, VmLaunchMode};
 
 use super::{
     TITLE_DERIVE_INSTRUCTION, TitleDeriveError, TitleDeriveFuture, TitleDeriveRequest, TitleDeriver,
@@ -68,17 +66,10 @@ impl AgentdTitleDeriver {
         if request.require_warm_vm {
             return Err(TitleDeriveError::VmNotWarm);
         }
-        let (git_dir, project_dir) = self.load_project_mounts(&request.project_id).await?;
+        let launch_mode = self.load_launch_mode(conv_id, &request.project_id).await?;
         let lease = self
             .manager_vms
-            .acquire_vm(
-                conv_id,
-                &request.project_id,
-                git_dir.as_deref(),
-                project_dir.as_ref(),
-                cancel,
-                None,
-            )
+            .acquire_vm(conv_id, &request.project_id, &launch_mode, cancel, None)
             .await
             .map_err(TitleDeriveError::VmLease)?;
         let guard = VmBusyGuard::new(
@@ -89,10 +80,11 @@ impl AgentdTitleDeriver {
         Ok((lease.peer_id, guard))
     }
 
-    async fn load_project_mounts(
+    async fn load_launch_mode(
         &self,
+        conv_id: ConversationId,
         project_id: &ProjectId,
-    ) -> Result<(Option<PathBuf>, Option<ProjectMountDir>), TitleDeriveError> {
+    ) -> Result<VmLaunchMode, TitleDeriveError> {
         let store = Arc::clone(&self.store);
         let project_id = project_id.clone();
         task::spawn_blocking(move || {
@@ -100,15 +92,28 @@ impl AgentdTitleDeriver {
                 .get_project(&project_id)
                 .map_err(TitleDeriveError::Store)?
                 .ok_or(TitleDeriveError::ProjectNotFound)?;
-            let primary_worktree = match project.source_kind {
-                ProjectSourceKind::ManagedGit => store
-                    .get_primary_worktree(&project.id)
-                    .map_err(TitleDeriveError::Store)?,
-                ProjectSourceKind::Local => None,
-            };
-            let git_dir = resolve_project_git_dir(&project);
-            let project_dir = resolve_project_dir(&project, primary_worktree.as_ref());
-            Ok((git_dir, project_dir))
+            let conversation = store
+                .get_conversation(conv_id)
+                .map_err(TitleDeriveError::Store)?
+                .ok_or(TitleDeriveError::ConversationNotFound)?;
+            resolve_vm_launch_mode(
+                &store,
+                &project,
+                conv_id,
+                conversation.kind,
+                conversation.worktree_id.as_ref(),
+            )
+            .map_err(|err| match err {
+                crate::manager_runner::ManagerRunnerError::LoadPrimaryWorktree { source }
+                | crate::manager_runner::ManagerRunnerError::LoadWorktrees { source }
+                | crate::manager_runner::ManagerRunnerError::PersistWorktree { source } => {
+                    TitleDeriveError::Store(source)
+                }
+                crate::manager_runner::ManagerRunnerError::CodingProjectDirMissing { path } => {
+                    TitleDeriveError::VmLease(ManagerVmLeaseError::InvalidCodingProjectDir { path })
+                }
+                other => TitleDeriveError::LaunchMode(Box::new(other)),
+            })
         })
         .await
         .map_err(TitleDeriveError::Task)?

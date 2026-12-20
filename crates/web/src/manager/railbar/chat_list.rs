@@ -18,6 +18,7 @@ use crate::manager::railbar::tree::{
     conversation_title, format_chat_age,
 };
 use crate::manager::railbar::{focus_and_select_input, focus_html_element};
+use crate::project_display::{BranchPill, BranchPillStyle};
 use crate::spinner::Spinner;
 
 #[derive(Clone, Copy)]
@@ -27,6 +28,7 @@ pub(super) struct ChatListProps {
     pub(super) transferring_conversation_id: Memo<Option<i64>>,
     pub(super) renaming_conversation_ids: Memo<HashSet<i64>>,
     pub(super) any_busy: Memo<bool>,
+    pub(super) supports_transfer: bool,
     pub(super) calendar_bounds: ReadSignal<Option<LocalCalendarBounds>>,
     pub(super) delete_flow: RailbarDeleteController,
     pub(super) rename_flow: RailbarRenameController,
@@ -126,6 +128,17 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
         Memo::new(move |_| props.transferring_conversation_id.get() == Some(conv_id));
     let is_unread = Memo::new(move |_| current_entry.with(|entry| entry.is_unread));
     let is_running = Memo::new(move |_| current_entry.with(|entry| entry.conversation.is_running));
+    let worktree_branch = Memo::new(move |_| {
+        current_entry.with(|entry| {
+            entry
+                .conversation
+                .worktree_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|branch| !branch.is_empty())
+                .map(str::to_owned)
+        })
+    });
 
     let focus_confirm = Effect::new(move |_| {
         if is_confirming.get() && confirm_delete_ref.get().is_some() {
@@ -303,6 +316,16 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                             })
                                         }}
                                     </span>
+                                    {move || {
+                                        worktree_branch.get().map(|branch| {
+                                            view! {
+                                                <BranchPill
+                                                    branch=branch
+                                                    style=BranchPillStyle::SessionRow
+                                                />
+                                            }
+                                        })
+                                    }}
                                 </span>
                                 <span class=preview_cls>
                                     {move || {
@@ -445,28 +468,32 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                                 <Spinner class="!w-[13px] !h-[13px]" />
                                             </Show>
                                         </button>
-                                        <button
-                                            type="button"
-                                            aria-haspopup="dialog"
-                                            class=format!(
-                                                "{action_btn_size} rounded-[7px] grid place-items-center text-text-muted hover:bg-dock-active hover:text-text-strong transition-colors duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
-                                            )
-                                            aria-label=format!("Move chat #{conv_id}")
-                                            title="Move or fork chat"
-                                            disabled=move || props.any_busy.get()
-                                            on:click=move |event: MouseEvent| {
-                                                event.stop_propagation();
-                                                props.delete_flow.clear_confirm_without_focus();
-                                                props.on_transfer.run(conv_id);
+                                        {props.supports_transfer.then(|| {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    aria-haspopup="dialog"
+                                                    class=format!(
+                                                        "{action_btn_size} rounded-[7px] grid place-items-center text-text-muted hover:bg-dock-active hover:text-text-strong transition-colors duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                                    )
+                                                    aria-label=format!("Move chat #{conv_id}")
+                                                    title="Move or fork chat"
+                                                    disabled=move || props.any_busy.get()
+                                                    on:click=move |event: MouseEvent| {
+                                                        event.stop_propagation();
+                                                        props.delete_flow.clear_confirm_without_focus();
+                                                        props.on_transfer.run(conv_id);
+                                                    }
+                                                >
+                                                    <Show
+                                                        when=move || is_transferring.get()
+                                                        fallback=|| view! { <IconArrowUpRight class="!w-[13px] !h-[13px]" /> }
+                                                    >
+                                                        <Spinner class="!w-[13px] !h-[13px]" />
+                                                    </Show>
+                                                </button>
                                             }
-                                        >
-                                            <Show
-                                                when=move || is_transferring.get()
-                                                fallback=|| view! { <IconArrowUpRight class="!w-[13px] !h-[13px]" /> }
-                                            >
-                                                <Spinner class="!w-[13px] !h-[13px]" />
-                                            </Show>
-                                        </button>
+                                        })}
                                         <button
                                             node_ref=delete_trigger_ref
                                             type="button"

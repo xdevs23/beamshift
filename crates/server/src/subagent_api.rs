@@ -16,7 +16,7 @@ use beamshift_contracts::{
     ManagerStreamingTailDto, ManagerSubagentDetailResponse, ManagerSubagentDto,
     ManagerSubagentListResponse, StopManagerSubagentResponse, first_non_empty_line,
 };
-use beamshift_core::ledger::{ConversationId, LedgerStore};
+use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{SubagentId, SubagentRun, SubagentStatus, SubagentStore};
@@ -25,7 +25,7 @@ use tracing::error;
 
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_api::{
-    ManagerApiError, ensure_project_exists, load_project_conversation, run_storage,
+    ManagerApiError, ensure_project_exists, load_project_conversation_by_kind, run_storage,
 };
 use crate::manager_catalog::effort_to_wire;
 use crate::manager_records::{blocks_to_dtos, streaming_tail_to_dto, subagent_status_to_dto};
@@ -68,6 +68,18 @@ where
         .route(
             "/api/projects/{id}/manager/conversations/{conv_id}/subagents/{subagent_id}/stop",
             post(stop_subagent),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/subagents",
+            get(list_session_subagents),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/subagents/{subagent_id}",
+            get(get_session_subagent_detail),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/subagents/{subagent_id}/stop",
+            post(stop_session_subagent),
         )
 }
 
@@ -150,12 +162,28 @@ pub async fn list_subagents(
     State(state): State<SubagentApiState>,
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
 ) -> Result<Json<ManagerSubagentListResponse>, SubagentApiError> {
+    list_subagents_for_kind(state, project_id, raw_conv_id, ConversationKind::Manager).await
+}
+
+pub async fn list_session_subagents(
+    State(state): State<SubagentApiState>,
+    Path((project_id, raw_conv_id)): Path<(String, i64)>,
+) -> Result<Json<ManagerSubagentListResponse>, SubagentApiError> {
+    list_subagents_for_kind(state, project_id, raw_conv_id, ConversationKind::Coding).await
+}
+
+async fn list_subagents_for_kind(
+    state: SubagentApiState,
+    project_id: String,
+    raw_conv_id: i64,
+    kind: ConversationKind,
+) -> Result<Json<ManagerSubagentListResponse>, SubagentApiError> {
     let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
     let harnesses = Arc::clone(&state.harnesses);
     let subagents = run_storage(&state.store, move |store| {
         ensure_project_exists(store, &project_id)?;
-        let conv = load_project_conversation(store, &project_id, conv_id)?;
+        let conv = load_project_conversation_by_kind(store, &project_id, kind, conv_id)?;
         let mcp_schema_prefixes = harnesses.mcp_schema_path_prefixes();
         load_conversation_subagent_dtos(store, &project_id, conv.id, &mcp_schema_prefixes)
     })
@@ -167,6 +195,37 @@ pub async fn get_subagent_detail(
     State(state): State<SubagentApiState>,
     Path((project_id, raw_conv_id, raw_subagent_id)): Path<(String, i64, i64)>,
 ) -> Result<Json<ManagerSubagentDetailResponse>, SubagentApiError> {
+    get_subagent_detail_for_kind(
+        state,
+        project_id,
+        raw_conv_id,
+        raw_subagent_id,
+        ConversationKind::Manager,
+    )
+    .await
+}
+
+pub async fn get_session_subagent_detail(
+    State(state): State<SubagentApiState>,
+    Path((project_id, raw_conv_id, raw_subagent_id)): Path<(String, i64, i64)>,
+) -> Result<Json<ManagerSubagentDetailResponse>, SubagentApiError> {
+    get_subagent_detail_for_kind(
+        state,
+        project_id,
+        raw_conv_id,
+        raw_subagent_id,
+        ConversationKind::Coding,
+    )
+    .await
+}
+
+async fn get_subagent_detail_for_kind(
+    state: SubagentApiState,
+    project_id: String,
+    raw_conv_id: i64,
+    raw_subagent_id: i64,
+    kind: ConversationKind,
+) -> Result<Json<ManagerSubagentDetailResponse>, SubagentApiError> {
     let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
     let subagent_id = SubagentId::new(raw_subagent_id);
@@ -174,7 +233,7 @@ pub async fn get_subagent_detail(
 
     let outcome = run_storage(&state.store, move |store| {
         ensure_project_exists(store, &project_id)?;
-        let conv = load_project_conversation(store, &project_id, conv_id)?;
+        let conv = load_project_conversation_by_kind(store, &project_id, kind, conv_id)?;
         let maybe_run = store
             .get_subagent(subagent_id)
             .map_err(|err| ManagerApiError::from_store(&err))?;
@@ -240,6 +299,37 @@ pub async fn stop_subagent(
     State(state): State<SubagentApiState>,
     Path((project_id, raw_conv_id, raw_subagent_id)): Path<(String, i64, i64)>,
 ) -> Result<Json<StopManagerSubagentResponse>, SubagentApiError> {
+    stop_subagent_for_kind(
+        state,
+        project_id,
+        raw_conv_id,
+        raw_subagent_id,
+        ConversationKind::Manager,
+    )
+    .await
+}
+
+pub async fn stop_session_subagent(
+    State(state): State<SubagentApiState>,
+    Path((project_id, raw_conv_id, raw_subagent_id)): Path<(String, i64, i64)>,
+) -> Result<Json<StopManagerSubagentResponse>, SubagentApiError> {
+    stop_subagent_for_kind(
+        state,
+        project_id,
+        raw_conv_id,
+        raw_subagent_id,
+        ConversationKind::Coding,
+    )
+    .await
+}
+
+async fn stop_subagent_for_kind(
+    state: SubagentApiState,
+    project_id: String,
+    raw_conv_id: i64,
+    raw_subagent_id: i64,
+    kind: ConversationKind,
+) -> Result<Json<StopManagerSubagentResponse>, SubagentApiError> {
     let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
     let subagent_id = SubagentId::new(raw_subagent_id);
@@ -247,7 +337,7 @@ pub async fn stop_subagent(
     let owned_project = project_id.clone();
     let conv = run_storage(&state.store, move |store| {
         ensure_project_exists(store, &owned_project)?;
-        load_project_conversation(store, &owned_project, conv_id)
+        load_project_conversation_by_kind(store, &owned_project, kind, conv_id)
     })
     .await?;
 

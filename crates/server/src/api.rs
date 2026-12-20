@@ -16,7 +16,7 @@ use beamshift_contracts::{
     TabSummary, UpdateProjectRequest, VmCatalogResponse,
 };
 use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
-use beamshift_core::ledger::{ConversationId, LedgerStore};
+use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::project::{
     NewProject, Project, ProjectId, ProjectSourceKind, ProjectStore, ProjectUpdate,
 };
@@ -77,6 +77,7 @@ pub struct DeleteProjectQuery {
     pub force: Option<u8>,
 }
 
+#[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     code: &'static str,
@@ -148,6 +149,11 @@ impl ApiError {
     #[must_use]
     pub(crate) const fn error_code(&self) -> &'static str {
         self.code
+    }
+
+    #[must_use]
+    pub(crate) fn message(&self) -> &str {
+        &self.message
     }
 
     fn from_fs(err: &FsBrowseError) -> Self {
@@ -642,10 +648,20 @@ fn verify_project_deletable_and_list_conversations(
             ));
         }
     }
-    let conversations = store
-        .list_conversations(&project.id)
-        .map_err(ApiError::from_store)?;
-    Ok(conversations.into_iter().map(|conv| conv.id).collect())
+    let mut conversation_ids: Vec<ConversationId> = store
+        .list_conversations_by_kind(&project.id, ConversationKind::Manager)
+        .map_err(ApiError::from_store)?
+        .into_iter()
+        .map(|conv| conv.id)
+        .collect();
+    conversation_ids.extend(
+        store
+            .list_conversations_by_kind(&project.id, ConversationKind::Coding)
+            .map_err(ApiError::from_store)?
+            .into_iter()
+            .map(|conv| conv.id),
+    );
+    Ok(conversation_ids)
 }
 
 async fn remove_deleted_project_dirs(data_dir: PathBuf, project: Project) {

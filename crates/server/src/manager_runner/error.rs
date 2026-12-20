@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::path::PathBuf;
 
 use beamshift_contracts::HarnessId;
 use beamshift_store::StoreError;
@@ -28,7 +29,18 @@ pub enum ManagerRunnerError {
     LoadPrimaryWorktree {
         source: StoreError,
     },
+    LoadWorktrees {
+        source: StoreError,
+    },
+    PersistWorktree {
+        source: StoreError,
+    },
+    CodingProjectDirMissing {
+        path: PathBuf,
+    },
+    CodingWorktreeMissing,
     ProjectNotFound,
+    ConversationNotFound,
     LoadSession {
         source: StoreError,
     },
@@ -93,9 +105,28 @@ impl fmt::Display for ManagerRunnerError {
             Self::LoadPrimaryWorktree { source } => {
                 write!(formatter, "Failed to load primary worktree: {source}")
             }
+            Self::LoadWorktrees { source } => {
+                write!(formatter, "Failed to load project worktrees: {source}")
+            }
+            Self::PersistWorktree { source } => {
+                write!(
+                    formatter,
+                    "Failed to persist conversation worktree: {source}"
+                )
+            }
+            Self::CodingProjectDirMissing { path } => {
+                write!(
+                    formatter,
+                    "Project directory {} is missing on disk.",
+                    path.display()
+                )
+            }
+            Self::CodingWorktreeMissing => formatter
+                .write_str("No existing worktree directory is available on disk for this session."),
             Self::ProjectNotFound => {
                 formatter.write_str("Project not found for manager conversation.")
             }
+            Self::ConversationNotFound => formatter.write_str("Conversation not found."),
             Self::LoadSession { source } => {
                 write!(formatter, "Failed to load manager session state: {source}")
             }
@@ -161,6 +192,8 @@ impl Error for ManagerRunnerError {
             | Self::LoadParentBlocks { source }
             | Self::LoadProject { source }
             | Self::LoadPrimaryWorktree { source }
+            | Self::LoadWorktrees { source }
+            | Self::PersistWorktree { source }
             | Self::LoadSession { source }
             | Self::LoadParentSession { source }
             | Self::LoadCatalog { source }
@@ -171,6 +204,9 @@ impl Error for ManagerRunnerError {
             Self::AcquireVm { source } => Some(source),
             Self::Agentd { source, .. } => Some(source),
             Self::ProjectNotFound
+            | Self::ConversationNotFound
+            | Self::CodingProjectDirMissing { .. }
+            | Self::CodingWorktreeMissing
             | Self::UnknownHarness { .. }
             | Self::HarnessConsentRequired { .. }
             | Self::InvalidPathEncoding { .. }

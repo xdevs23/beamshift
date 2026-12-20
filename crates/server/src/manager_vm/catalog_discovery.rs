@@ -26,7 +26,8 @@ use crate::agentd_bridge::{AgentdBridgeError, DISCOVERY_PREFIX, persist_catalog_
 
 use super::{
     BootPeerTarget, ManagerVmLeaseError, ManagerVmPool, StderrDrainHandle, VmLauncherEnv,
-    abort_stderr_drain, prepare_private_directory, spawn_stderr_drain, terminate_launcher_child,
+    VmLauncherMode, abort_stderr_drain, prepare_private_directory, spawn_stderr_drain,
+    terminate_launcher_child,
 };
 
 #[derive(Debug, Clone)]
@@ -464,8 +465,10 @@ impl ManagerVmPool {
         let mut spawned_child = match self.spawn_vm_launcher(VmLauncherEnv {
             workspace_dir: &workspace_dir,
             session_dir: None,
-            git_dir: None,
-            project_dir: None,
+            mode: VmLauncherMode::Manager {
+                git_dir: None,
+                project_dir: None,
+            },
             mcp_host_file: None,
             agentd_host_file: &agentd_host_file,
         }) {

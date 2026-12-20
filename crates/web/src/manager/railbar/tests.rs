@@ -49,6 +49,8 @@ fn chat(
         preview: preview.to_owned(),
         last_activity_at: Some(last_activity_at),
         is_running,
+        worktree_id: None,
+        worktree_branch: None,
     }
 }
 

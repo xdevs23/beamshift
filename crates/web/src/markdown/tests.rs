@@ -66,7 +66,7 @@ fn autolinks_bare_urls_with_delimiters_apostrophes_uppercase_ipv6_and_unicode() 
         "„https://example.com“, and ",
         "https://example.net/cjk。次の文",
     );
-    let nodes = parse_markdown(md, MarkdownFileScope::manager("proj-1", "/repo"));
+    let nodes = parse_markdown(md, MarkdownFileScope::chat("proj-1", "/repo", None));
     assert_eq!(
         nodes,
         vec![MdNode::Paragraph(vec![
@@ -117,7 +117,7 @@ fn autolinks_project_file_paths_for_local_and_managed_git_primary_worktree() {
         "file:///project/%2e%2e/secret, ",
         "file:///etc/passwd, and /etc/passwd.",
     );
-    let nodes = parse_markdown(md, MarkdownFileScope::manager("proj-1", "/repo"));
+    let nodes = parse_markdown(md, MarkdownFileScope::chat("proj-1", "/repo", None));
     assert_eq!(
         nodes,
         vec![MdNode::Paragraph(vec![
@@ -183,7 +183,7 @@ fn autolinks_project_file_paths_for_local_and_managed_git_primary_worktree() {
 
     let managed_primary = parse_markdown(
         "Edit crates/web/src/lib.rs:5 or /project/Cargo.toml:12",
-        MarkdownFileScope::manager("proj-managed", "/data/repos/proj-managed.git"),
+        MarkdownFileScope::chat("proj-managed", "/data/repos/proj-managed.git", None),
     );
     assert_eq!(
         managed_primary,
@@ -259,7 +259,7 @@ fn rejects_bare_domains_noise_and_unsafe_schemes_in_prose() {
         "javascript:alert(1), data:text/html,hello, vbscript:msgbox(1), ",
         "file:///project/%2e%2e/secret, file:///etc/passwd, and /etc/passwd.",
     );
-    let nodes = parse_markdown(md, MarkdownFileScope::manager("proj-1", "/repo"));
+    let nodes = parse_markdown(md, MarkdownFileScope::chat("proj-1", "/repo", None));
     assert_eq!(nodes, vec![MdNode::Paragraph(vec![text(md)])]);
 }
 
@@ -275,7 +275,7 @@ fn autolinks_standalone_inline_code_spans_including_bare_filenames_without_mangl
         "`text/html`, `example.com/index.html`, `foo/bar.rs()`, ",
         "`javascript:alert(1)`, `file:///etc/passwd`.",
     );
-    let nodes = parse_markdown(md, MarkdownFileScope::manager("proj-1", "/repo"));
+    let nodes = parse_markdown(md, MarkdownFileScope::chat("proj-1", "/repo", None));
     assert_eq!(
         nodes,
         vec![MdNode::Paragraph(vec![
@@ -337,7 +337,7 @@ fn does_not_autolink_image_alt_text() {
         "Before ![see https://example.com and crates/web/src/lib.rs](img.png) ",
         "and ![formatted *https://example.org* `Cargo.toml`](img2.png) after.",
     );
-    let nodes = parse_markdown(md, MarkdownFileScope::manager("proj-1", "/repo"));
+    let nodes = parse_markdown(md, MarkdownFileScope::chat("proj-1", "/repo", None));
     assert_eq!(
         nodes,
         vec![MdNode::Paragraph(vec![
@@ -358,7 +358,7 @@ fn never_double_wraps_existing_markdown_links_or_autolinks() {
         "<https://example.com/auto> ",
         "[https://example.com/blocked](javascript:alert(1))",
     );
-    let nodes = parse_markdown(md, MarkdownFileScope::manager("proj-1", "/repo"));
+    let nodes = parse_markdown(md, MarkdownFileScope::chat("proj-1", "/repo", None));
     assert!(!has_nested_link(&nodes, false));
     assert_eq!(
         nodes,
@@ -388,7 +388,7 @@ fn leaves_fenced_code_blocks_and_raw_html_attributes_untouched() {
         "```\n\n",
         "Raw <a href=\"https://example.com\">raw</a> and <img src=\"crates/web/src/logo.png\">",
     );
-    let nodes = parse_markdown(md, MarkdownFileScope::manager("proj-1", "/repo"));
+    let nodes = parse_markdown(md, MarkdownFileScope::chat("proj-1", "/repo", None));
     assert_eq!(
         nodes,
         vec![
@@ -418,7 +418,7 @@ fn autolinks_inside_headings_lists_blockquotes_tables_and_emphasis() {
         "| --- |\n",
         "| /project/Cargo.toml |\n",
     );
-    let nodes = parse_markdown(md, MarkdownFileScope::manager("proj-1", "/repo"));
+    let nodes = parse_markdown(md, MarkdownFileScope::chat("proj-1", "/repo", None));
     assert_eq!(
         nodes,
         vec![
@@ -461,7 +461,7 @@ fn autolinks_inside_headings_lists_blockquotes_tables_and_emphasis() {
 fn respects_vm_mount_scope_empty_project_id_and_project_root_precedence() {
     let nodes = parse_markdown(
         "See https://example.com and crates/web/src/lib.rs",
-        MarkdownFileScope::manager("", "/repo"),
+        MarkdownFileScope::chat("", "/repo", None),
     );
     assert_eq!(
         nodes,
@@ -475,14 +475,14 @@ fn respects_vm_mount_scope_empty_project_id_and_project_root_precedence() {
     assert_eq!(
         safe_project_file_href(
             "/project/sub/src/lib.rs:8",
-            MarkdownFileScope::manager("proj-1", "/project/sub"),
+            MarkdownFileScope::chat("proj-1", "/project/sub", None),
         ),
         Some(String::from("/api/projects/proj-1/files/src/lib.rs#L8"))
     );
     assert_eq!(
         safe_project_file_href(
             "/project/Cargo.toml:12",
-            MarkdownFileScope::manager("proj-1", ""),
+            MarkdownFileScope::chat("proj-1", "", None),
         ),
         Some(String::from("/api/projects/proj-1/files/Cargo.toml#L12"))
     );
@@ -506,7 +506,7 @@ fn respects_vm_mount_scope_empty_project_id_and_project_root_precedence() {
 
 #[test]
 fn safe_project_file_href_validates_roots_locations_and_rejects_escapes() {
-    let scope = MarkdownFileScope::manager("proj-1", "/repo");
+    let scope = MarkdownFileScope::chat("proj-1", "/repo", None);
     assert_eq!(
         safe_project_file_href("crates/web/src/manager/spine.rs:42", scope),
         Some(String::from(

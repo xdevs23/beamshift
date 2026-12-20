@@ -25,7 +25,7 @@ use beamshift_contracts::{
     ManagerRunStatusDto,
 };
 use beamshift_core::change::ChangeTopic;
-use beamshift_core::ledger::{ConversationId, LedgerStore};
+use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
 use beamshift_core::project::ProjectId;
 use beamshift_core::worktree::WorktreeId;
@@ -74,6 +74,33 @@ pub(crate) enum ProjectMountDir {
     ManagedWorktree {
         worktree_id: WorktreeId,
         path: PathBuf,
+    },
+}
+
+impl ProjectMountDir {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Local(path) | Self::ManagedWorktree { path, .. } => path,
+        }
+    }
+
+    pub(crate) const fn worktree_id(&self) -> Option<&WorktreeId> {
+        match self {
+            Self::Local(_) => None,
+            Self::ManagedWorktree { worktree_id, .. } => Some(worktree_id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VmLaunchMode {
+    Manager {
+        git_dir: Option<PathBuf>,
+        project_dir: Option<ProjectMountDir>,
+    },
+    Coding {
+        project_dir: ProjectMountDir,
+        git_dir: Option<PathBuf>,
     },
 }
 
@@ -167,6 +194,7 @@ impl Error for ManagerVmError {
 pub enum ManagerVmLeaseError {
     LauncherNotConfigured,
     Cancelled,
+    InvalidCodingProjectDir { path: PathBuf },
     PrepareDirectory { path: PathBuf, source: io::Error },
     ProvisionMcp { source: McpAuthError },
     ProvisionAgentd { source: AgentdBridgeError },
@@ -185,6 +213,13 @@ impl fmt::Display for ManagerVmLeaseError {
                 formatter.write_str("manager VM launcher is not configured")
             }
             Self::Cancelled => formatter.write_str("manager VM launch cancelled"),
+            Self::InvalidCodingProjectDir { path } => {
+                write!(
+                    formatter,
+                    "coding session project directory {} is missing or invalid",
+                    path.display()
+                )
+            }
             Self::PrepareDirectory { path, .. } => {
                 write!(
                     formatter,
@@ -250,6 +285,7 @@ impl Error for ManagerVmLeaseError {
             Self::BlockingTask { source } => Some(source),
             Self::LauncherNotConfigured
             | Self::Cancelled
+            | Self::InvalidCodingProjectDir { .. }
             | Self::LauncherExited { .. }
             | Self::LauncherExitedWithoutPeer { .. } => None,
         }
@@ -306,25 +342,82 @@ pub(super) enum BootPeerTarget {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum VmLauncherMode<'a> {
+    Manager {
+        git_dir: Option<&'a Path>,
+        project_dir: Option<&'a Path>,
+    },
+    Coding {
+        project_dir: &'a Path,
+        git_dir: Option<&'a Path>,
+    },
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct VmLauncherEnv<'a> {
     pub(super) workspace_dir: &'a Path,
     pub(super) session_dir: Option<&'a Path>,
-    pub(super) git_dir: Option<&'a Path>,
-    pub(super) project_dir: Option<&'a Path>,
+    pub(super) mode: VmLauncherMode<'a>,
     pub(super) mcp_host_file: Option<&'a Path>,
     pub(super) agentd_host_file: &'a Path,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ValidatedMounts {
-    git_dir: Option<PathBuf>,
-    project_dir: Option<PathBuf>,
+enum ValidatedLaunchMode {
+    Manager {
+        git_dir: Option<PathBuf>,
+        project_dir: Option<PathBuf>,
+    },
+    Coding {
+        worktree_id: Option<WorktreeId>,
+        project_dir: PathBuf,
+        git_dir: Option<PathBuf>,
+    },
+}
+
+impl ValidatedLaunchMode {
+    fn as_launcher_mode(&self) -> VmLauncherMode<'_> {
+        match self {
+            Self::Manager {
+                git_dir,
+                project_dir,
+            } => VmLauncherMode::Manager {
+                git_dir: git_dir.as_deref(),
+                project_dir: project_dir.as_deref(),
+            },
+            Self::Coding {
+                project_dir,
+                git_dir,
+                ..
+            } => VmLauncherMode::Coding {
+                project_dir,
+                git_dir: git_dir.as_deref(),
+            },
+        }
+    }
+
+    fn mounted_git_dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::Manager { git_dir, .. } | Self::Coding { git_dir, .. } => git_dir.clone(),
+        }
+    }
+
+    fn mounted_project_dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::Manager { project_dir, .. } => project_dir.clone(),
+            Self::Coding { project_dir, .. } => Some(project_dir.clone()),
+        }
+    }
+
+    const fn is_coding(&self) -> bool {
+        matches!(self, Self::Coding { .. })
+    }
 }
 
 struct ColdBootRequest<'a> {
     conv_id: ConversationId,
     project_id: &'a ProjectId,
-    mounts: ValidatedMounts,
+    launch_mode: ValidatedLaunchMode,
     workspace_dir: PathBuf,
     session_dir: PathBuf,
     cancel: &'a CancellationToken,
@@ -340,8 +433,7 @@ struct ManagedVmEntry {
     vm_id: Option<VmId>,
     child: Option<Child>,
     stderr_drain: Option<StderrDrainHandle>,
-    mounted_git_dir: Option<PathBuf>,
-    mounted_project_dir: Option<PathBuf>,
+    launch_mode: Option<ValidatedLaunchMode>,
     busy: bool,
     last_active_at: Instant,
 }
@@ -531,12 +623,11 @@ impl ManagerVmPool {
         outcome
     }
 
-    pub async fn acquire_vm(
+    pub(crate) async fn acquire_vm(
         &self,
         conv_id: ConversationId,
         project_id: &ProjectId,
-        git_dir: Option<&Path>,
-        project_dir: Option<&ProjectMountDir>,
+        launch_mode: &VmLaunchMode,
         cancel: &CancellationToken,
         status_sink: Option<BootStatusSink>,
     ) -> Result<ManagerVmLease, ManagerVmLeaseError> {
@@ -547,9 +638,7 @@ impl ManagerVmPool {
             return Err(ManagerVmLeaseError::Cancelled);
         }
 
-        let validated_mounts = self
-            .validate_mounts(project_id, git_dir, project_dir)
-            .await?;
+        let validated_mode = self.validate_launch_mode(project_id, launch_mode).await?;
         if cancel.is_cancelled() || self.shutdown.is_cancelled() {
             return Err(ManagerVmLeaseError::Cancelled);
         }
@@ -562,7 +651,7 @@ impl ManagerVmPool {
         };
 
         if let Some(lease) = self
-            .try_acquire_warm_vm_locked(conv_id, &workspace_dir, &session_dir, &validated_mounts)
+            .try_acquire_warm_vm_locked(conv_id, &workspace_dir, &session_dir, &validated_mode)
             .await
         {
             drop(conv_guard);
@@ -584,7 +673,7 @@ impl ManagerVmPool {
             .cold_boot_vm_locked(ColdBootRequest {
                 conv_id,
                 project_id,
-                mounts: validated_mounts,
+                launch_mode: validated_mode,
                 workspace_dir,
                 session_dir,
                 cancel,
@@ -599,24 +688,44 @@ impl ManagerVmPool {
         outcome
     }
 
-    async fn validate_mounts(
+    async fn validate_launch_mode(
         &self,
         project_id: &ProjectId,
-        git_dir: Option<&Path>,
-        project_dir: Option<&ProjectMountDir>,
-    ) -> Result<ValidatedMounts, ManagerVmLeaseError> {
+        launch_mode: &VmLaunchMode,
+    ) -> Result<ValidatedLaunchMode, ManagerVmLeaseError> {
         let project_id = project_id.clone();
-        let git_dir = git_dir.map(Path::to_path_buf);
-        let project_dir = project_dir.cloned();
+        let launch_mode = launch_mode.clone();
         let data_dir = self.data_dir.clone();
-        task::spawn_blocking(move || ValidatedMounts {
-            git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
-            project_dir: project_dir
-                .as_ref()
-                .and_then(|dir| validate_project_mount(dir, &project_id, &data_dir)),
+        task::spawn_blocking(move || match launch_mode {
+            VmLaunchMode::Manager {
+                git_dir,
+                project_dir,
+            } => Ok(ValidatedLaunchMode::Manager {
+                git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
+                project_dir: project_dir
+                    .as_ref()
+                    .and_then(|dir| validate_project_mount(dir, &project_id, &data_dir)),
+            }),
+            VmLaunchMode::Coding {
+                project_dir,
+                git_dir,
+            } => {
+                let worktree_id = project_dir.worktree_id().cloned();
+                let validated_project_dir =
+                    validate_project_mount(&project_dir, &project_id, &data_dir).ok_or_else(
+                        || ManagerVmLeaseError::InvalidCodingProjectDir {
+                            path: project_dir.path().to_path_buf(),
+                        },
+                    )?;
+                Ok(ValidatedLaunchMode::Coding {
+                    worktree_id,
+                    project_dir: validated_project_dir,
+                    git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
+                })
+            }
         })
         .await
-        .map_err(|source| ManagerVmLeaseError::BlockingTask { source })
+        .map_err(|source| ManagerVmLeaseError::BlockingTask { source })?
     }
 
     async fn cold_boot_vm_locked(
@@ -626,13 +735,14 @@ impl ManagerVmPool {
         let ColdBootRequest {
             conv_id,
             project_id,
-            mounts,
+            launch_mode,
             workspace_dir,
             session_dir,
             cancel,
             status_sink,
         } = request;
-        self.reserve_booting_entry(conv_id).await;
+        self.reserve_booting_entry(conv_id, launch_mode.clone())
+            .await;
         emit_boot_status(
             status_sink.as_ref(),
             ManagerRunStatusDto {
@@ -644,7 +754,13 @@ impl ManagerVmPool {
         );
 
         let (mcp_host_file, agentd_host_file) = match self
-            .prepare_cold_boot(conv_id, project_id, &workspace_dir, &session_dir)
+            .prepare_cold_boot(
+                conv_id,
+                project_id,
+                launch_mode.is_coding(),
+                &workspace_dir,
+                &session_dir,
+            )
             .await
         {
             Ok(files) => files,
@@ -658,8 +774,7 @@ impl ManagerVmPool {
             VmLauncherEnv {
                 workspace_dir: &workspace_dir,
                 session_dir: Some(&session_dir),
-                git_dir: mounts.git_dir.as_deref(),
-                project_dir: mounts.project_dir.as_deref(),
+                mode: launch_mode.as_launcher_mode(),
                 mcp_host_file: Some(&mcp_host_file),
                 agentd_host_file: &agentd_host_file,
             },
@@ -702,8 +817,10 @@ impl ManagerVmPool {
         }
 
         let vm_id = discover_booted_vm_id(conv_id, &workspace_dir).await;
+        let mounted_git_dir = launch_mode.mounted_git_dir();
+        let mounted_project_dir = launch_mode.mounted_project_dir();
 
-        self.record_booted_entry(conv_id, vm_id.clone(), child, stderr_drain, mounts.clone())
+        self.record_booted_entry(conv_id, vm_id.clone(), child, stderr_drain, launch_mode)
             .await;
         if let Some(ref discovered_vm_id) = vm_id {
             self.persist_vm_id(conv_id, discovered_vm_id).await;
@@ -714,9 +831,67 @@ impl ManagerVmPool {
             vm_id,
             workspace_dir,
             session_dir,
-            mounted_git_dir: mounts.git_dir,
-            mounted_project_dir: mounts.project_dir,
+            mounted_git_dir,
+            mounted_project_dir,
         })
+    }
+
+    pub async fn active_coding_worktree_ids(&self) -> HashSet<WorktreeId> {
+        let mut active = HashSet::new();
+        let mut unknown_conv_ids = Vec::new();
+        {
+            let guard = self.vms.lock().await;
+            for (&conv_id, entry) in guard.iter() {
+                match entry.launch_mode.as_ref() {
+                    Some(ValidatedLaunchMode::Coding {
+                        worktree_id: Some(id),
+                        ..
+                    }) => active.extend([id.clone()]),
+                    None => unknown_conv_ids.push(conv_id),
+                    Some(
+                        ValidatedLaunchMode::Manager { .. }
+                        | ValidatedLaunchMode::Coding {
+                            worktree_id: None, ..
+                        },
+                    ) => {}
+                }
+            }
+        }
+        if !unknown_conv_ids.is_empty() {
+            let store = Arc::clone(&self.store);
+            match task::spawn_blocking(move || {
+                let mut resolved = Vec::new();
+                for conv_id in unknown_conv_ids {
+                    match store.get_conversation(conv_id) {
+                        Ok(Some(conv)) if conv.kind == ConversationKind::Coding => {
+                            if let Some(worktree_id) = conv.worktree_id {
+                                resolved.push(worktree_id);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(
+                                conversation_id = conv_id.as_i64(),
+                                error = &err as &dyn Error,
+                                "failed to inspect adopted VM conversation while collecting active coding worktrees"
+                            );
+                        }
+                    }
+                }
+                resolved
+            })
+            .await
+            {
+                Ok(resolved) => active.extend(resolved),
+                Err(err) => {
+                    warn!(
+                        error = &err as &dyn Error,
+                        "failed to join task inspecting adopted VM conversations"
+                    );
+                }
+            }
+        }
+        active
     }
 
     pub async fn mark_busy(&self, conv_id: ConversationId) {
@@ -814,10 +989,12 @@ impl ManagerVmPool {
         let (has_git_mount, has_project_mount) = {
             let guard = self.vms.lock().await;
             guard.get(&conv_id).map_or((false, false), |entry| {
-                (
-                    entry.mounted_git_dir.is_some(),
-                    entry.mounted_project_dir.is_some(),
-                )
+                entry.launch_mode.as_ref().map_or((false, false), |mode| {
+                    (
+                        mode.mounted_git_dir().is_some(),
+                        mode.mounted_project_dir().is_some(),
+                    )
+                })
             })
         };
         ActiveConversationVmPaths {
@@ -966,8 +1143,7 @@ impl ManagerVmPool {
                             vm_id: session.vm_id,
                             child: None,
                             stderr_drain: None,
-                            mounted_git_dir: None,
-                            mounted_project_dir: None,
+                            launch_mode: None,
                             busy: false,
                             last_active_at: now,
                         },
@@ -1348,15 +1524,14 @@ impl ManagerVmPool {
         conv_id: ConversationId,
         workspace_dir: &Path,
         session_dir: &Path,
-        mounts: &ValidatedMounts,
+        launch_mode: &ValidatedLaunchMode,
     ) -> Option<ManagerVmLease> {
         let mut needs_cleanup = false;
         {
             let mut guard = self.vms.lock().await;
             if let Some(entry) = guard.get_mut(&conv_id) {
-                let mounts_match = entry.mounted_project_dir == mounts.project_dir
-                    && entry.mounted_git_dir == mounts.git_dir;
-                if mounts_match
+                let mode_matches = entry.launch_mode.as_ref() == Some(launch_mode);
+                if mode_matches
                     && let Some(peer_id) = self.agentd.connected_peer_for_conversation(conv_id)
                 {
                     entry.busy = true;
@@ -1366,14 +1541,14 @@ impl ManagerVmPool {
                         vm_id: entry.vm_id.clone(),
                         workspace_dir: workspace_dir.to_path_buf(),
                         session_dir: session_dir.to_path_buf(),
-                        mounted_git_dir: entry.mounted_git_dir.clone(),
-                        mounted_project_dir: entry.mounted_project_dir.clone(),
+                        mounted_git_dir: launch_mode.mounted_git_dir(),
+                        mounted_project_dir: launch_mode.mounted_project_dir(),
                     });
                 }
-                if !mounts_match {
+                if !mode_matches {
                     info!(
                         conversation_id = conv_id.as_i64(),
-                        "manager VM mounts changed; evicting warm VM for fresh boot"
+                        "VM launch mode or mounts changed; evicting warm VM for fresh boot"
                     );
                 }
                 needs_cleanup = true;
@@ -1394,7 +1569,11 @@ impl ManagerVmPool {
         None
     }
 
-    async fn reserve_booting_entry(&self, conv_id: ConversationId) {
+    async fn reserve_booting_entry(
+        &self,
+        conv_id: ConversationId,
+        launch_mode: ValidatedLaunchMode,
+    ) {
         let mut guard = self.vms.lock().await;
         if guard
             .insert(
@@ -1403,8 +1582,7 @@ impl ManagerVmPool {
                     vm_id: None,
                     child: None,
                     stderr_drain: None,
-                    mounted_git_dir: None,
-                    mounted_project_dir: None,
+                    launch_mode: Some(launch_mode),
                     busy: true,
                     last_active_at: Instant::now(),
                 },
@@ -1437,7 +1615,7 @@ impl ManagerVmPool {
         vm_id: Option<VmId>,
         child: Option<Child>,
         stderr_drain: Option<StderrDrainHandle>,
-        mounts: ValidatedMounts,
+        launch_mode: ValidatedLaunchMode,
     ) {
         let has_vm_id = vm_id.is_some();
         let inserted_new = {
@@ -1449,8 +1627,7 @@ impl ManagerVmPool {
                         vm_id,
                         child,
                         stderr_drain,
-                        mounted_git_dir: mounts.git_dir,
-                        mounted_project_dir: mounts.project_dir,
+                        launch_mode: Some(launch_mode),
                         busy: true,
                         last_active_at: Instant::now(),
                     },
@@ -1617,6 +1794,7 @@ impl ManagerVmPool {
         &self,
         conv_id: ConversationId,
         project_id: &ProjectId,
+        is_coding: bool,
         workspace_dir: &Path,
         session_dir: &Path,
     ) -> Result<(PathBuf, PathBuf), ManagerVmLeaseError> {
@@ -1630,15 +1808,20 @@ impl ManagerVmPool {
         .await
         .map_err(|source| ManagerVmLeaseError::BlockingTask { source })??;
 
-        let mcp_host_file = self
-            .mcp_auth
-            .provision_manager_conversation(conv_id, project_id)
-            .await
-            .map_err(|source| ManagerVmLeaseError::ProvisionMcp { source })?;
+        let mcp_host_file = if is_coding {
+            self.mcp_auth
+                .provision_coding_conversation(conv_id, project_id)
+                .await
+        } else {
+            self.mcp_auth
+                .provision_manager_conversation(conv_id, project_id)
+                .await
+        }
+        .map_err(|source| ManagerVmLeaseError::ProvisionMcp { source })?;
         let agentd_host_file = match self.agentd.provision_conversation(conv_id).await {
             Ok(path) => path,
             Err(source) => {
-                self.mcp_auth.revoke_manager_conversation(conv_id).await;
+                self.mcp_auth.revoke_conversation(conv_id).await;
                 return Err(ManagerVmLeaseError::ProvisionAgentd { source });
             }
         };
@@ -1673,46 +1856,14 @@ impl ManagerVmPool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .env("BEAMSHIFT_AGENTD_HOST_FILE", env.agentd_host_file)
-            .env("ULTRA_VM_APPROVAL_SOCKET", &self.deny_socket_path)
-            .env_remove("BEAMSHIFT_CLIPBOARD_HOST_FILE")
-            .env_remove("BEAMSHIFT_GIT_REPO_DIR")
             .kill_on_drop(false);
         let configured = if launcher.allow_unfree {
             configured.env("NIXPKGS_ALLOW_UNFREE", "1")
         } else {
             configured
         };
-        let configured = match env.session_dir {
-            Some(path) => configured.env("BEAMSHIFT_MANAGER_SESSION_DIR", path),
-            None => configured.env_remove("BEAMSHIFT_MANAGER_SESSION_DIR"),
-        };
-        let configured = match env.mcp_host_file {
-            Some(path) => configured.env("BEAMSHIFT_MCP_HOST_FILE", path),
-            None => configured.env_remove("BEAMSHIFT_MCP_HOST_FILE"),
-        };
-        let configured = match env.git_dir {
-            Some(path) if path_has_control_chars(path) => {
-                warn!(
-                    path = %path.display(),
-                    "refusing to pass BEAMSHIFT_MANAGER_GIT_DIR with control characters"
-                );
-                configured.env_remove("BEAMSHIFT_MANAGER_GIT_DIR")
-            }
-            Some(path) => configured.env("BEAMSHIFT_MANAGER_GIT_DIR", path),
-            None => configured.env_remove("BEAMSHIFT_MANAGER_GIT_DIR"),
-        };
-        let configured = match env.project_dir {
-            Some(path) if path_has_control_chars(path) => {
-                warn!(
-                    path = %path.display(),
-                    "refusing to pass BEAMSHIFT_MANAGER_PROJECT_DIR with control characters"
-                );
-                configured.env_remove("BEAMSHIFT_MANAGER_PROJECT_DIR")
-            }
-            Some(path) => configured.env("BEAMSHIFT_MANAGER_PROJECT_DIR", path),
-            None => configured.env_remove("BEAMSHIFT_MANAGER_PROJECT_DIR"),
-        };
+        let configured =
+            apply_launcher_env(configured, &self.data_dir, &self.deny_socket_path, env);
         let child = configured
             .spawn()
             .map_err(|source| ManagerVmLeaseError::SpawnLauncher {
@@ -1753,7 +1904,7 @@ impl ManagerVmPool {
         }
 
         self.agentd.revoke_conversation(conv_id).await;
-        self.mcp_auth.revoke_manager_conversation(conv_id).await;
+        self.mcp_auth.revoke_conversation(conv_id).await;
 
         let (registry_verified, vm_ids) = self
             .lookup_eviction_vm_ids(conv_id, tracked_vm_id.as_ref())
@@ -1889,8 +2040,7 @@ impl ManagerVmPool {
                     vm_id: Some(vm_id),
                     child: None,
                     stderr_drain: None,
-                    mounted_git_dir: None,
-                    mounted_project_dir: None,
+                    launch_mode: None,
                     busy: false,
                     last_active_at: Instant::now(),
                 },
@@ -1970,6 +2120,74 @@ impl ManagerVmPool {
                 );
                 false
             }
+        }
+    }
+}
+
+fn set_or_remove_guarded_path_env<'a>(
+    command: &'a mut Command,
+    var_name: &str,
+    path: Option<&Path>,
+) -> &'a mut Command {
+    match path {
+        Some(dir) if path_has_control_chars(dir) => {
+            warn!(
+                var_name,
+                path = %dir.display(),
+                "refusing to pass mount path environment variable with control characters"
+            );
+            command.env_remove(var_name)
+        }
+        Some(dir) => command.env(var_name, dir),
+        None => command.env_remove(var_name),
+    }
+}
+
+fn apply_launcher_env<'a>(
+    command: &'a mut Command,
+    data_dir: &Path,
+    deny_socket_path: &Path,
+    env: VmLauncherEnv<'_>,
+) -> &'a mut Command {
+    let command = command
+        .env("BEAMSHIFT_AGENTD_HOST_FILE", env.agentd_host_file)
+        .env_remove("BEAMSHIFT_CLIPBOARD_HOST_FILE");
+    let command = match env.session_dir {
+        Some(path) => command.env("BEAMSHIFT_MANAGER_SESSION_DIR", path),
+        None => command.env_remove("BEAMSHIFT_MANAGER_SESSION_DIR"),
+    };
+    let command = match env.mcp_host_file {
+        Some(path) => command.env("BEAMSHIFT_MCP_HOST_FILE", path),
+        None => command.env_remove("BEAMSHIFT_MCP_HOST_FILE"),
+    };
+    match env.mode {
+        VmLauncherMode::Manager {
+            git_dir,
+            project_dir,
+        } => {
+            let command = command
+                .env("ULTRA_VM_APPROVAL_SOCKET", deny_socket_path)
+                .env_remove("BEAMSHIFT_GIT_REPO_DIR")
+                .env_remove("BEAMSHIFT_CODING_PROJECT_DIR");
+            let command =
+                set_or_remove_guarded_path_env(command, "BEAMSHIFT_MANAGER_GIT_DIR", git_dir);
+            set_or_remove_guarded_path_env(command, "BEAMSHIFT_MANAGER_PROJECT_DIR", project_dir)
+        }
+        VmLauncherMode::Coding {
+            project_dir,
+            git_dir,
+        } => {
+            let hostdo_socket = RunDirectory::new(data_dir).hostdo_socket_path();
+            let command = command
+                .env("ULTRA_VM_APPROVAL_SOCKET", hostdo_socket)
+                .env_remove("BEAMSHIFT_MANAGER_GIT_DIR")
+                .env_remove("BEAMSHIFT_MANAGER_PROJECT_DIR");
+            let command = set_or_remove_guarded_path_env(
+                command,
+                "BEAMSHIFT_CODING_PROJECT_DIR",
+                Some(project_dir),
+            );
+            set_or_remove_guarded_path_env(command, "BEAMSHIFT_GIT_REPO_DIR", git_dir)
         }
     }
 }
@@ -2680,8 +2898,7 @@ pub(crate) mod test_support {
                 vm_id,
                 child: None,
                 stderr_drain: None,
-                mounted_git_dir: None,
-                mounted_project_dir: None,
+                launch_mode: None,
                 busy,
                 last_active_at: Instant::now(),
             },
@@ -2697,5 +2914,118 @@ pub(crate) mod test_support {
     pub(crate) async fn is_vm_busy(pool: &ManagerVmPool, conv_id: ConversationId) -> Option<bool> {
         let guard = pool.vms.lock().await;
         guard.get(&conv_id).map(|entry| entry.busy)
+    }
+}
+
+#[cfg(test)]
+mod launch_mode_tests {
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+    use std::path::PathBuf;
+
+    use beamshift_daemon_protocol::run_dir::RunDirectory;
+    use tokio::process::Command;
+
+    use super::{VmLauncherEnv, VmLauncherMode, apply_launcher_env};
+
+    fn collect_envs(cmd: &Command) -> HashMap<OsString, Option<OsString>> {
+        cmd.as_std()
+            .get_envs()
+            .map(|(key, val)| (key.to_os_string(), val.map(OsStr::to_os_string)))
+            .collect()
+    }
+
+    #[test]
+    fn launcher_env_configures_coding_mode_rw_project_git_repo_and_hostdo_socket() {
+        let data_dir = PathBuf::from("/tmp/beamshift-data");
+        let deny_socket = data_dir.join("run/manager-hostdo-deny.sock");
+        let workspace_dir = data_dir.join("manager-workspaces/conv-11");
+        let session_dir = data_dir.join("sessions/conv-11");
+        let worktree_dir = data_dir.join("worktrees/proj-1/wt-1");
+        let git_dir = data_dir.join("repos/proj-1.git");
+        let mcp_file = data_dir.join("credentials/mcp/conv-11.json");
+        let agentd_file = data_dir.join("credentials/agentd/conv-11.json");
+
+        let mut coding_cmd = Command::new("true");
+        let coding_cmd = apply_launcher_env(
+            &mut coding_cmd,
+            &data_dir,
+            &deny_socket,
+            VmLauncherEnv {
+                workspace_dir: &workspace_dir,
+                session_dir: Some(&session_dir),
+                mode: VmLauncherMode::Coding {
+                    project_dir: &worktree_dir,
+                    git_dir: Some(&git_dir),
+                },
+                mcp_host_file: Some(&mcp_file),
+                agentd_host_file: &agentd_file,
+            },
+        );
+        let coding_envs = collect_envs(coding_cmd);
+        let expected_hostdo = RunDirectory::new(&data_dir).hostdo_socket_path();
+        assert_eq!(
+            coding_envs.get(OsStr::new("ULTRA_VM_APPROVAL_SOCKET")),
+            Some(&Some(expected_hostdo.into_os_string()))
+        );
+        assert_eq!(
+            coding_envs.get(OsStr::new("BEAMSHIFT_CODING_PROJECT_DIR")),
+            Some(&Some(worktree_dir.into_os_string()))
+        );
+        assert_eq!(
+            coding_envs.get(OsStr::new("BEAMSHIFT_GIT_REPO_DIR")),
+            Some(&Some(git_dir.clone().into_os_string()))
+        );
+        assert_eq!(
+            coding_envs.get(OsStr::new("BEAMSHIFT_MANAGER_SESSION_DIR")),
+            Some(&Some(session_dir.clone().into_os_string()))
+        );
+        assert_eq!(
+            coding_envs.get(OsStr::new("BEAMSHIFT_MANAGER_PROJECT_DIR")),
+            Some(&None)
+        );
+        assert_eq!(
+            coding_envs.get(OsStr::new("BEAMSHIFT_MANAGER_GIT_DIR")),
+            Some(&None)
+        );
+
+        let mut manager_cmd = Command::new("true");
+        let project_ro = PathBuf::from("/tmp/local-proj");
+        let manager_cmd = apply_launcher_env(
+            &mut manager_cmd,
+            &data_dir,
+            &deny_socket,
+            VmLauncherEnv {
+                workspace_dir: &workspace_dir,
+                session_dir: Some(&session_dir),
+                mode: VmLauncherMode::Manager {
+                    git_dir: Some(&git_dir),
+                    project_dir: Some(&project_ro),
+                },
+                mcp_host_file: Some(&mcp_file),
+                agentd_host_file: &agentd_file,
+            },
+        );
+        let manager_envs = collect_envs(manager_cmd);
+        assert_eq!(
+            manager_envs.get(OsStr::new("ULTRA_VM_APPROVAL_SOCKET")),
+            Some(&Some(deny_socket.into_os_string()))
+        );
+        assert_eq!(
+            manager_envs.get(OsStr::new("BEAMSHIFT_MANAGER_PROJECT_DIR")),
+            Some(&Some(project_ro.into_os_string()))
+        );
+        assert_eq!(
+            manager_envs.get(OsStr::new("BEAMSHIFT_MANAGER_GIT_DIR")),
+            Some(&Some(git_dir.into_os_string()))
+        );
+        assert_eq!(
+            manager_envs.get(OsStr::new("BEAMSHIFT_CODING_PROJECT_DIR")),
+            Some(&None)
+        );
+        assert_eq!(
+            manager_envs.get(OsStr::new("BEAMSHIFT_GIT_REPO_DIR")),
+            Some(&None)
+        );
     }
 }

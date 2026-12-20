@@ -22,6 +22,7 @@ pub enum McpSubject {
     Tab(TabId),
     Vm(String),
     ManagerConversation(ConversationId),
+    CodingConversation(ConversationId),
     Subagent(SubagentId),
 }
 
@@ -31,6 +32,7 @@ impl fmt::Display for McpSubject {
             Self::Tab(tab_id) => write!(formatter, "tab:{}", tab_id.as_str()),
             Self::Vm(vm_id) => write!(formatter, "vm:{vm_id}"),
             Self::ManagerConversation(conv_id) => write!(formatter, "manager:{}", conv_id.as_i64()),
+            Self::CodingConversation(conv_id) => write!(formatter, "coding:{}", conv_id.as_i64()),
             Self::Subagent(subagent_id) => write!(formatter, "subagent:{}", subagent_id.as_i64()),
         }
     }
@@ -63,6 +65,11 @@ impl FromStr for McpSubject {
             && let Ok(id) = raw_id.parse::<i64>()
         {
             return Ok(Self::ManagerConversation(ConversationId::new(id)));
+        }
+        if let Some(raw_id) = raw.strip_prefix("coding:")
+            && let Ok(id) = raw_id.parse::<i64>()
+        {
+            return Ok(Self::CodingConversation(ConversationId::new(id)));
         }
         if let Some(raw_id) = raw.strip_prefix("subagent:")
             && let Ok(id) = raw_id.parse::<i64>()
@@ -933,6 +940,16 @@ mod tests {
         assert_eq!("subagent:42".parse::<McpSubject>()?, subject);
         assert!("subagent:".parse::<McpSubject>().is_err());
         assert!("subagent:abc".parse::<McpSubject>().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn coding_conversation_subject_round_trips() -> Result<(), super::McpSubjectParseError> {
+        let subject = McpSubject::CodingConversation(ConversationId::new(19));
+        assert_eq!(subject.to_string(), "coding:19");
+        assert_eq!("coding:19".parse::<McpSubject>()?, subject);
+        assert!("coding:".parse::<McpSubject>().is_err());
+        assert!("coding:abc".parse::<McpSubject>().is_err());
         Ok(())
     }
 

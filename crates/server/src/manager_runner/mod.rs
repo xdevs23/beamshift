@@ -8,17 +8,15 @@ pub(crate) mod liveness_tests;
 mod prompt;
 mod session;
 
+pub(crate) use error::ManagerRunnerError;
 pub(crate) use liveness::BackgroundWorkFuture;
 pub use liveness::{BackgroundWorkController, WakeEligibility, WakeEligibilityError};
-pub(crate) use prompt::{
-    format_subagent_notification, resolve_project_dir, resolve_project_git_dir,
-};
+pub(crate) use prompt::{format_subagent_notification, resolve_vm_launch_mode};
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::future::Future;
 use std::io;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
@@ -28,15 +26,14 @@ use beamshift_contracts::{
 };
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
-    Block, BlockId, BlockPayload, Conversation, ConversationId, LedgerStore, NewBlock, StreamId,
-    StreamableBlockKind, StreamingDelta,
+    Block, BlockId, BlockPayload, Conversation, ConversationId, ConversationKind, LedgerStore,
+    NewBlock, StreamId, StreamableBlockKind, StreamingDelta,
 };
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::{
     HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId,
 };
-use beamshift_core::project::{ProjectSourceKind, ProjectStore};
-use beamshift_core::worktree::WorktreeStore;
+use beamshift_core::project::ProjectStore;
 use beamshift_ledger::agency::{
     Agency, SessionActor, SessionError, WorkRequest, interrupted_recovery_batch, ratchet,
     turn_error_batch, unresolved_tool_error_batch, unresumed_interrupt,
@@ -57,10 +54,9 @@ use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::filter_allowed_models;
 use crate::manager_vm::{
     BootStatusSink, EvictMatchingVmOutcome, ManagerVmLease, ManagerVmLeaseError, ManagerVmPool,
-    ProjectMountDir, VmOwnership,
+    VmLaunchMode, VmOwnership,
 };
 
-use error::ManagerRunnerError;
 use events::CANCELLED_TOOL_ERROR;
 use prompt::{
     ResolvedTurnConfig, TrailingUserPrompt, build_turn_attachments, build_turn_prompt_for_mode,
@@ -122,8 +118,7 @@ struct ScheduledTurn {
 struct TurnContext {
     conversation: Conversation,
     blocks: Vec<Block>,
-    git_dir: Option<PathBuf>,
-    project_dir: Option<ProjectMountDir>,
+    vm_launch_mode: VmLaunchMode,
     existing_session: Option<ManagerSessionRecord>,
     parent_session: Option<ManagerSessionRecord>,
     parent_last_block_id: Option<BlockId>,
@@ -447,24 +442,7 @@ impl ManagerRunner {
                 {
                     return (StopOwningVmOutcome::NotOwned, false);
                 }
-                let had_active_work =
-                    self.is_turn_running(conv_id) || self.has_background_work(conv_id);
-                if had_active_work {
-                    self.cancel_turn_locked(conv_id).await;
-                    if let Some(recovered) = self
-                        .run_store_op(conv_id, "recover conversation on VM stop", move |store| {
-                            recover_conversation_blocks(store, conv_id, CANCELLED_TOOL_ERROR, true)
-                        })
-                        .await
-                        && recovered
-                    {
-                        debug!(
-                            conversation_id = conv_id.as_i64(),
-                            "recovered interrupted manager conversation during VM stop"
-                        );
-                    }
-                }
-                self.forget_peer_sessions(conv_id);
+                let had_active_work = self.stop_active_work_for_vm_eviction(conv_id).await;
                 let outcome = match self
                     .manager_vms
                     .evict_conversation_if_vm(conv_id, expected_vm_id)
@@ -488,6 +466,27 @@ impl ManagerRunner {
             self.board_notify.notify_one();
         }
         outcome
+    }
+
+    async fn stop_active_work_for_vm_eviction(&self, conv_id: ConversationId) -> bool {
+        let had_active_work = self.is_turn_running(conv_id) || self.has_background_work(conv_id);
+        if had_active_work {
+            self.cancel_turn_locked(conv_id).await;
+            if let Some(recovered) = self
+                .run_store_op(conv_id, "recover conversation on VM stop", move |store| {
+                    recover_conversation_blocks(store, conv_id, CANCELLED_TOOL_ERROR, true)
+                })
+                .await
+                && recovered
+            {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    "recovered interrupted conversation during VM stop"
+                );
+            }
+        }
+        self.forget_peer_sessions(conv_id);
+        had_active_work
     }
 
     fn forget_peer_sessions(&self, conv_id: ConversationId) {
@@ -1118,8 +1117,7 @@ impl ManagerRunner {
             .acquire_vm(
                 conv_id,
                 &ctx.conversation.project_id,
-                ctx.git_dir.as_deref(),
-                ctx.project_dir.as_ref(),
+                &ctx.vm_launch_mode,
                 turn_cancel,
                 Some(status_sink),
             )
@@ -1400,7 +1398,7 @@ impl ManagerRunner {
         trailing_prompt: &mut TrailingUserPrompt,
         turn_cancel: &CancellationToken,
     ) -> Result<(), ManagerRunnerError> {
-        if turn_cancel.is_cancelled() {
+        if ctx.conversation.kind != ConversationKind::Manager || turn_cancel.is_cancelled() {
             return Ok(());
         }
         let store = Arc::clone(&self.store);
@@ -1474,6 +1472,9 @@ impl ManagerRunner {
             else {
                 return Ok(None);
             };
+            if !conversation.kind.is_user_facing() {
+                return Ok(None);
+            }
             let blocks = store
                 .list_blocks(conv_id)
                 .map_err(|source| ManagerRunnerError::LoadBlocks { source })?;
@@ -1483,6 +1484,13 @@ impl ManagerRunner {
             else {
                 return Err(ManagerRunnerError::ProjectNotFound);
             };
+            let vm_launch_mode = resolve_vm_launch_mode(
+                &store,
+                &project,
+                conv_id,
+                conversation.kind,
+                conversation.worktree_id.as_ref(),
+            )?;
             let existing_session = store
                 .get_manager_session(conv_id)
                 .map_err(|source| ManagerRunnerError::LoadSession { source })?;
@@ -1506,20 +1514,10 @@ impl ManagerRunner {
                 .list_catalog_models()
                 .map_err(|source| ManagerRunnerError::LoadCatalog { source })?;
             let models = filter_allowed_models(&harnesses, raw_models, &allowed_harnesses);
-            let primary_worktree = if project.source_kind == ProjectSourceKind::ManagedGit {
-                store
-                    .get_primary_worktree(&project.id)
-                    .map_err(|source| ManagerRunnerError::LoadPrimaryWorktree { source })?
-            } else {
-                None
-            };
-            let git_dir = resolve_project_git_dir(&project);
-            let project_dir = resolve_project_dir(&project, primary_worktree.as_ref());
             Ok(Some(TurnContext {
                 conversation,
                 blocks,
-                git_dir,
-                project_dir,
+                vm_launch_mode,
                 existing_session,
                 parent_session,
                 parent_last_block_id,

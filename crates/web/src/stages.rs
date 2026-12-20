@@ -6,7 +6,7 @@ use leptos::prelude::*;
 use crate::icons::{
     IconChevronRight, IconFolder, IconMessageSquare, IconPlus, IconRadar, IconSearch, IconTerminal,
 };
-use crate::manager::ManagerChatView;
+use crate::manager::{CodingSessionChatView, CodingSessionViewProps, ManagerChatView};
 use crate::project_display::{ProjectSubtitleRow, project_hover_title, project_subtitle};
 use crate::styles::{BTN, BTN_PRIMARY, ROW_BTN, STAGE_CARD, STAGE_ICON_BOX};
 use crate::tiles::{TileSize, project_tile};
@@ -24,22 +24,15 @@ enum SupervisionFilter {
 }
 
 #[component]
-pub fn ManagerStage(
+fn ProjectGatedStage(
     projects_loaded: ReadSignal<bool>,
     projects: Memo<Vec<ProjectRecord>>,
     active_project: Memo<Option<ProjectRecord>>,
-    ledger_rev: ReadSignal<u64>,
-    catalog_rev: ReadSignal<u64>,
-    schedules_rev: ReadSignal<u64>,
-    set_url_state: WriteSignal<UrlState>,
-    show_toast: Callback<(String, bool)>,
-    voice_model: VoiceModelStatus,
     on_backdrop_click: Callback<()>,
     on_select_project: Callback<String>,
-    on_register_project: Callback<ProjectRecord>,
     on_open_switcher: Callback<()>,
     on_add_project: Callback<()>,
-    on_edit_project: Callback<ProjectRecord>,
+    children: ChildrenFn,
 ) -> impl IntoView {
     let has_active_project = Memo::new(move |_| active_project.with(Option::is_some));
 
@@ -82,21 +75,54 @@ pub fn ManagerStage(
                     }
                 }
             >
-                <ManagerChatView
-                    projects=projects
-                    active_project=active_project
-                    ledger_rev=ledger_rev
-                    catalog_rev=catalog_rev
-                    schedules_rev=schedules_rev
-                    set_url_state=set_url_state
-                    show_toast=show_toast
-                    voice_model=voice_model
-                    on_select_project=on_select_project
-                    on_register_project=on_register_project
-                    on_edit_project=on_edit_project
-                />
+                {children()}
             </Show>
         </main>
+    }
+}
+
+#[component]
+pub fn ManagerStage(
+    projects_loaded: ReadSignal<bool>,
+    projects: Memo<Vec<ProjectRecord>>,
+    active_project: Memo<Option<ProjectRecord>>,
+    ledger_rev: ReadSignal<u64>,
+    catalog_rev: ReadSignal<u64>,
+    schedules_rev: ReadSignal<u64>,
+    set_url_state: WriteSignal<UrlState>,
+    show_toast: Callback<(String, bool)>,
+    voice_model: VoiceModelStatus,
+    on_backdrop_click: Callback<()>,
+    on_select_project: Callback<String>,
+    on_register_project: Callback<ProjectRecord>,
+    on_open_switcher: Callback<()>,
+    on_add_project: Callback<()>,
+    on_edit_project: Callback<ProjectRecord>,
+) -> impl IntoView {
+    view! {
+        <ProjectGatedStage
+            projects_loaded=projects_loaded
+            projects=projects
+            active_project=active_project
+            on_backdrop_click=on_backdrop_click
+            on_select_project=on_select_project
+            on_open_switcher=on_open_switcher
+            on_add_project=on_add_project
+        >
+            <ManagerChatView
+                projects=projects
+                active_project=active_project
+                ledger_rev=ledger_rev
+                catalog_rev=catalog_rev
+                schedules_rev=schedules_rev
+                set_url_state=set_url_state
+                show_toast=show_toast
+                voice_model=voice_model
+                on_select_project=on_select_project
+                on_register_project=on_register_project
+                on_edit_project=on_edit_project
+            />
+        </ProjectGatedStage>
     }
 }
 
@@ -282,53 +308,108 @@ pub fn SupervisionStage(on_backdrop_click: Callback<()>) -> impl IntoView {
 }
 
 #[component]
+pub fn SessionsChatStage(
+    projects_loaded: ReadSignal<bool>,
+    projects: Memo<Vec<ProjectRecord>>,
+    active_project: Memo<Option<ProjectRecord>>,
+    ledger_rev: ReadSignal<u64>,
+    catalog_rev: ReadSignal<u64>,
+    set_url_state: WriteSignal<UrlState>,
+    show_toast: Callback<(String, bool)>,
+    voice_model: VoiceModelStatus,
+    on_backdrop_click: Callback<()>,
+    on_select_project: Callback<String>,
+    on_open_switcher: Callback<()>,
+    on_add_project: Callback<()>,
+    session_props: CodingSessionViewProps,
+) -> impl IntoView {
+    view! {
+        <ProjectGatedStage
+            projects_loaded=projects_loaded
+            projects=projects
+            active_project=active_project
+            on_backdrop_click=on_backdrop_click
+            on_select_project=on_select_project
+            on_open_switcher=on_open_switcher
+            on_add_project=on_add_project
+        >
+            <CodingSessionChatView
+                active_project=active_project
+                ledger_rev=ledger_rev
+                catalog_rev=catalog_rev
+                set_url_state=set_url_state
+                show_toast=show_toast
+                voice_model=voice_model
+                session_props=session_props
+            />
+        </ProjectGatedStage>
+    }
+}
+
+#[component]
 pub fn TerminalEmptyStage(
     has_project: Memo<bool>,
     is_managed_git_project: Memo<bool>,
     has_detached_vms: Memo<bool>,
     worktree_launcher: WorktreeLauncherCtx,
+    on_switch_to_chat: Callback<()>,
     on_toggle_new_tab: Callback<()>,
     on_backdrop_click: Callback<()>,
 ) -> impl IntoView {
     view! {
         <main
-            class="fixed inset-0 z-[1] grid place-items-center px-6 pt-20 @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+7px)] pb-24 max-md:px-4 max-md:pb-[calc(56px+env(safe-area-inset-bottom,0px))] overflow-y-auto"
+            class="fixed inset-0 z-[1] flex flex-col items-center px-6 pt-20 @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+7px)] pb-24 max-md:px-4 max-md:pb-[calc(56px+env(safe-area-inset-bottom,0px))] overflow-y-auto"
             on:click=move |_| on_backdrop_click.run(())
         >
-            <Show
-                when=move || is_managed_git_project.get()
-                fallback=move || view! {
-                    <div class=STAGE_CARD>
-                        <div class=STAGE_ICON_BOX aria-hidden="true">
-                            <IconTerminal />
+            <div class="flex-1 grid place-items-center w-full">
+                <Show
+                    when=move || is_managed_git_project.get()
+                    fallback=move || view! {
+                        <div class=STAGE_CARD>
+                            <div class=STAGE_ICON_BOX aria-hidden="true">
+                                <IconTerminal />
+                            </div>
+                            <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No open terminals"</h1>
+                            <p class="text-[13.5px] text-text-muted max-w-[34ch] leading-relaxed">
+                                {move || if has_detached_vms.get() {
+                                    "Pick a running VM below to attach, or start a new terminal for this project."
+                                } else {
+                                    "Start a local shell, launch an isolated microVM session, or switch to headless chat."
+                                }}
+                            </p>
+                            <div class="mt-2 flex items-center justify-center gap-2 flex-wrap">
+                                <button
+                                    type="button"
+                                    class=BTN_PRIMARY
+                                    disabled=move || !has_project.get()
+                                    on:click=move |event| {
+                                        event.stop_propagation();
+                                        on_toggle_new_tab.run(());
+                                    }
+                                >
+                                    <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
+                                    <span>"New terminal"</span>
+                                </button>
+                                <Show when=move || has_project.get()>
+                                    <button
+                                        type="button"
+                                        class=BTN
+                                        on:click=move |event| {
+                                            event.stop_propagation();
+                                            on_switch_to_chat.run(());
+                                        }
+                                    >
+                                        <IconMessageSquare class="!w-3.5 !h-3.5" />
+                                        <span>"Open headless chat"</span>
+                                    </button>
+                                </Show>
+                            </div>
                         </div>
-                        <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No open terminals"</h1>
-                        <p class="text-[13.5px] text-text-muted max-w-[34ch] leading-relaxed">
-                            {move || if has_detached_vms.get() {
-                                "Pick a running VM below to attach, or start a new terminal for this project."
-                            } else {
-                                "Start a local shell or launch an isolated microVM session for this project."
-                            }}
-                        </p>
-                        <div class="mt-2">
-                            <button
-                                type="button"
-                                class=BTN_PRIMARY
-                                disabled=move || !has_project.get()
-                                on:click=move |event| {
-                                    event.stop_propagation();
-                                    on_toggle_new_tab.run(());
-                                }
-                            >
-                                <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
-                                <span>"New terminal"</span>
-                            </button>
-                        </div>
-                    </div>
-                }
-            >
-                <WorktreeLauncherCard ctx=worktree_launcher />
-            </Show>
+                    }
+                >
+                    <WorktreeLauncherCard ctx=worktree_launcher />
+                </Show>
+            </div>
         </main>
     }
 }

@@ -7,13 +7,16 @@ use std::path::{Component, Path, PathBuf};
 use beamshift_agent_protocol::TurnAttachment;
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel, RecoverManagerTurnMode};
 use beamshift_core::attachment::StoredAttachment;
-use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role, StatusKind};
+use beamshift_core::ledger::{
+    Block, BlockId, BlockPayload, ConversationId, ConversationKind, LedgerStore, Role, StatusKind,
+};
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::project::{Project, ProjectSourceKind};
 use beamshift_core::schedule::{DEFAULT_VM_TIMEZONE, MIN_RECURRING_INTERVAL_SECS, ScheduleId};
 use beamshift_core::subagent::{SubagentId, SubagentStatus};
-use beamshift_core::worktree::ProjectWorktree;
+use beamshift_core::worktree::{ProjectWorktree, WorktreeId, WorktreeStore};
 use beamshift_ledger::agency::Agency;
+use beamshift_store::SqliteStore;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tracing::{debug, warn};
@@ -22,7 +25,8 @@ use crate::harness_policy::HarnessPolicy;
 use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
 use crate::manager_catalog::{ConversationConfig, effort_to_wire, resolve_config};
 use crate::manager_records::{active_conversation_config, latest_conversation_config_for_harness};
-use crate::manager_vm::{MANAGER_PROJECT_MOUNT_PATH, ProjectMountDir};
+use crate::manager_vm::{MANAGER_PROJECT_MOUNT_PATH, ProjectMountDir, VmLaunchMode};
+use crate::worktrees_api::select_default_session_worktree;
 
 use super::TurnContext;
 use super::error::ManagerRunnerError;
@@ -247,6 +251,104 @@ pub(crate) fn resolve_project_dir(
             })
         }
     }
+}
+
+pub(crate) fn resolve_vm_launch_mode(
+    store: &SqliteStore,
+    project: &Project,
+    conv_id: ConversationId,
+    kind: ConversationKind,
+    worktree_id: Option<&WorktreeId>,
+) -> Result<VmLaunchMode, ManagerRunnerError> {
+    match kind {
+        ConversationKind::Manager | ConversationKind::Subagent => {
+            let primary_worktree = match project.source_kind {
+                ProjectSourceKind::ManagedGit => store
+                    .get_primary_worktree(&project.id)
+                    .map_err(|source| ManagerRunnerError::LoadPrimaryWorktree { source })?,
+                ProjectSourceKind::Local => None,
+            };
+            let git_dir = resolve_project_git_dir(project);
+            let project_dir = resolve_project_dir(project, primary_worktree.as_ref());
+            Ok(VmLaunchMode::Manager {
+                git_dir,
+                project_dir,
+            })
+        }
+        ConversationKind::Coding => {
+            resolve_coding_vm_launch_mode(store, project, conv_id, worktree_id)
+        }
+    }
+}
+
+fn resolve_coding_vm_launch_mode(
+    store: &SqliteStore,
+    project: &Project,
+    conv_id: ConversationId,
+    worktree_id: Option<&WorktreeId>,
+) -> Result<VmLaunchMode, ManagerRunnerError> {
+    match project.source_kind {
+        ProjectSourceKind::Local => {
+            let path = PathBuf::from(project.root_path.trim());
+            if path.as_os_str().is_empty() || !path.is_dir() {
+                return Err(ManagerRunnerError::CodingProjectDirMissing { path });
+            }
+            Ok(VmLaunchMode::Coding {
+                project_dir: ProjectMountDir::Local(path),
+                git_dir: None,
+            })
+        }
+        ProjectSourceKind::ManagedGit => {
+            let bare_repo = project
+                .managed_git_dir()
+                .filter(|path| path.is_dir())
+                .map(Path::to_path_buf)
+                .ok_or_else(|| ManagerRunnerError::CodingProjectDirMissing {
+                    path: PathBuf::from(&project.root_path),
+                })?;
+            let target = if let Some(wt_id) = worktree_id {
+                store
+                    .get_worktree(wt_id)
+                    .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
+                    .filter(|wt| {
+                        wt.project_id == project.id
+                            && !wt.path.trim().is_empty()
+                            && Path::new(&wt.path).is_dir()
+                    })
+                    .ok_or(ManagerRunnerError::CodingWorktreeMissing)?
+            } else {
+                let existing_worktrees: Vec<ProjectWorktree> = store
+                    .list_worktrees(&project.id)
+                    .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
+                    .into_iter()
+                    .filter(|wt| !wt.path.trim().is_empty() && Path::new(&wt.path).is_dir())
+                    .collect();
+                let selected = select_default_session_worktree(&existing_worktrees)
+                    .cloned()
+                    .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
+                let updated = store
+                    .set_conversation_worktree(&project.id, conv_id, &selected.id)
+                    .map_err(|source| ManagerRunnerError::PersistWorktree { source })?;
+                if updated.is_none() {
+                    return Err(ManagerRunnerError::ConversationNotFound);
+                }
+                selected
+            };
+            Ok(VmLaunchMode::Coding {
+                project_dir: ProjectMountDir::ManagedWorktree {
+                    worktree_id: target.id,
+                    path: PathBuf::from(target.path),
+                },
+                git_dir: Some(bare_repo),
+            })
+        }
+    }
+}
+
+pub(super) fn coding_system_prompt(project_dir: &str, attachments_dir: &str) -> String {
+    format!(
+        "Your read-write project working directory is `{project_dir}`. User-uploaded attachments for this session are stored in `{attachments_dir}`."
+    )
 }
 
 pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -> String {
@@ -1067,7 +1169,9 @@ mod tests {
     use super::{manager_system_prompt, resolve_project_dir};
     use crate::fs_browse::{FsBrowseError, validate_project_directory};
     use crate::harness_policy::test_support::test_harness_policy;
-    use crate::manager_vm::{ProjectMountDir, validate_project_mount, validate_project_mount_dir};
+    use crate::manager_vm::{
+        ProjectMountDir, VmLaunchMode, validate_project_mount, validate_project_mount_dir,
+    };
 
     #[derive(Debug)]
     enum PromptTestError {
@@ -1362,6 +1466,7 @@ mod tests {
                 id: ConversationId::new(1),
                 project_id: ProjectId::new("proj-test"),
                 kind: ConversationKind::Manager,
+                worktree_id: None,
                 parent_id: None,
                 inherited_block_count: 0,
                 last_processed_block_id: 0,
@@ -1370,8 +1475,10 @@ mod tests {
                 board_notifications_cursor: 0,
             },
             blocks: Vec::new(),
-            git_dir: None,
-            project_dir: None,
+            vm_launch_mode: VmLaunchMode::Manager {
+                git_dir: None,
+                project_dir: None,
+            },
             existing_session: Some(ManagerSessionRecord {
                 conversation_id: ConversationId::new(1),
                 harness: cc.clone(),
@@ -2049,6 +2156,7 @@ mod tests {
                 id: ConversationId::new(1),
                 project_id: ProjectId::new("proj-test"),
                 kind: ConversationKind::Manager,
+                worktree_id: None,
                 parent_id: None,
                 inherited_block_count: 0,
                 last_processed_block_id: 0,
@@ -2066,8 +2174,10 @@ mod tests {
                     reasoning_effort: ReasoningEffort::High,
                 },
             }],
-            git_dir: None,
-            project_dir: None,
+            vm_launch_mode: VmLaunchMode::Manager {
+                git_dir: None,
+                project_dir: None,
+            },
             existing_session: None,
             parent_session: None,
             parent_last_block_id: None,
@@ -2582,6 +2692,193 @@ mod tests {
         let native_prompt =
             build_turn_prompt_for_mode(&blocks, &trailing, &SessionSeed::ContinueNative, None);
         assert_eq!(native_prompt, "create tracking task and spawn reviewer");
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_vm_launch_mode_for_coding_local_and_system_prompt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+        use std::path::PathBuf;
+
+        use beamshift_core::ledger::{ConversationId, ConversationKind};
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+        use beamshift_store::SqliteStore;
+        use uuid::Uuid;
+
+        use super::{coding_system_prompt, resolve_vm_launch_mode};
+        use crate::manager_runner::error::ManagerRunnerError;
+        use crate::manager_vm::ProjectMountDir;
+
+        let root = std::env::temp_dir().join(format!("beamshift-coding-local-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let store = SqliteStore::open(&root)?;
+
+        let local_dir = root.join("local-app");
+        fs::create_dir_all(&local_dir)?;
+        let local_project = store.create_project(&NewProject {
+            id: ProjectId::new("proj-local"),
+            name: String::from("Local"),
+            root_path: local_dir.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        let local_mode = resolve_vm_launch_mode(
+            &store,
+            &local_project,
+            ConversationId::new(1),
+            ConversationKind::Coding,
+            None,
+        )?;
+        assert_eq!(
+            local_mode,
+            VmLaunchMode::Coding {
+                project_dir: ProjectMountDir::Local(local_dir),
+                git_dir: None,
+            }
+        );
+
+        let missing_local = Project {
+            root_path: root.join("does-not-exist").to_string_lossy().into_owned(),
+            ..local_project
+        };
+        assert!(matches!(
+            resolve_vm_launch_mode(
+                &store,
+                &missing_local,
+                ConversationId::new(1),
+                ConversationKind::Coding,
+                None,
+            ),
+            Err(ManagerRunnerError::CodingProjectDirMissing { .. })
+        ));
+
+        let prompt =
+            coding_system_prompt("/work/repo", "/data/manager-workspaces/conv-3/attachments");
+        assert!(prompt.contains("/work/repo"));
+        assert!(prompt.contains("/data/manager-workspaces/conv-3/attachments"));
+
+        if let Err(err) = fs::remove_dir_all(&root) {
+            tracing::warn!(path = %PathBuf::from(&root).display(), %err, "cleanup failed");
+        }
+        Ok(())
+    }
+
+    fn create_test_worktree(
+        store: &beamshift_store::SqliteStore,
+        project_id: &beamshift_core::project::ProjectId,
+        id: &str,
+        name: &str,
+        path: &std::path::Path,
+        is_primary: bool,
+    ) -> Result<beamshift_core::worktree::ProjectWorktree, Box<dyn std::error::Error>> {
+        use beamshift_core::worktree::{NewProjectWorktree, WorktreeId, WorktreeStore};
+
+        std::fs::create_dir_all(path)?;
+        Ok(store.create_worktree(&NewProjectWorktree {
+            id: WorktreeId::new(id),
+            project_id: project_id.clone(),
+            name: String::from(name),
+            branch: Some(String::from(name)),
+            path: path.to_string_lossy().into_owned(),
+            is_primary,
+        })?)
+    }
+
+    #[test]
+    fn resolve_vm_launch_mode_for_coding_managed_worktree_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+
+        use beamshift_core::ledger::{ConversationKind, LedgerStore};
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+        use beamshift_core::worktree::WorktreeStore;
+        use beamshift_store::SqliteStore;
+        use uuid::Uuid;
+
+        use super::resolve_vm_launch_mode;
+        use crate::manager_runner::error::ManagerRunnerError;
+        use crate::manager_vm::ProjectMountDir;
+
+        let root = std::env::temp_dir().join(format!("beamshift-coding-mode-{}", Uuid::new_v4()));
+        let bare_dir = root.join("repos/proj-git.git");
+        let primary_dir = root.join("worktrees/proj-git/wt-primary");
+        let feat_dir = root.join("worktrees/proj-git/wt-feat");
+        fs::create_dir_all(&bare_dir)?;
+        let store = SqliteStore::open(&root)?;
+        let managed = store.create_project(&NewProject {
+            id: ProjectId::new("proj-git"),
+            name: String::from("Managed"),
+            root_path: bare_dir.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::ManagedGit,
+            remote_url: None,
+        })?;
+        let primary = create_test_worktree(
+            &store,
+            &managed.id,
+            "wt-primary",
+            "main",
+            &primary_dir,
+            true,
+        )?;
+        let feat =
+            create_test_worktree(&store, &managed.id, "wt-feat", "feat/x", &feat_dir, false)?;
+        let conv = store.create_conversation_for_kind(
+            &managed.id,
+            ConversationKind::Coding,
+            Some(&feat.id),
+        )?;
+        let resolve = |wt_id| {
+            resolve_vm_launch_mode(&store, &managed, conv.id, ConversationKind::Coding, wt_id)
+        };
+
+        assert_eq!(
+            resolve(Some(&feat.id))?,
+            VmLaunchMode::Coding {
+                project_dir: ProjectMountDir::ManagedWorktree {
+                    worktree_id: feat.id.clone(),
+                    path: feat_dir.clone(),
+                },
+                git_dir: Some(bare_dir.clone()),
+            }
+        );
+
+        fs::remove_dir_all(&feat_dir)?;
+        assert!(matches!(
+            resolve(Some(&feat.id)),
+            Err(ManagerRunnerError::CodingWorktreeMissing)
+        ));
+
+        assert!(store.delete_worktree(&feat.id)?);
+        let cleared = store
+            .get_conversation(conv.id)?
+            .ok_or("missing conversation")?;
+        assert_eq!(cleared.worktree_id, None);
+
+        assert_eq!(
+            resolve(None)?,
+            VmLaunchMode::Coding {
+                project_dir: ProjectMountDir::ManagedWorktree {
+                    worktree_id: primary.id.clone(),
+                    path: primary_dir.clone(),
+                },
+                git_dir: Some(bare_dir),
+            }
+        );
+        let persisted = store
+            .get_conversation(conv.id)?
+            .ok_or("missing conversation")?;
+        assert_eq!(persisted.worktree_id, Some(primary.id));
+
+        fs::remove_dir_all(&primary_dir)?;
+        assert!(matches!(
+            resolve(None),
+            Err(ManagerRunnerError::CodingWorktreeMissing)
+        ));
+
+        if let Err(err) = fs::remove_dir_all(&root) {
+            tracing::warn!(path = %root.display(), %err, "cleanup failed");
+        }
         Ok(())
     }
 }

@@ -20,6 +20,7 @@ use crate::manager::railbar::{
     RailbarCtx, RailbarState, focus_and_select_input, focus_html_element, hidden_ids_for_project,
 };
 use crate::manager::schedules::SchedulesControl;
+use crate::manager::session_controls::{SessionWorktreeSelector, SessionsModeSwitcher};
 use crate::spinner::Spinner;
 
 #[component]
@@ -54,7 +55,10 @@ pub(in crate::manager) fn StageUtilityBar(
 
     let close_siblings_for_vm_control = Callback::new(move |()| {
         state.close_mobile_drawer(false);
-        close_siblings_for_stop_vm(ctx.schedules.open, ctx.composer_popover);
+        if let Some(session_controls) = ctx.session_controls() {
+            session_controls.worktree_menu_open.set(false);
+        }
+        close_siblings_for_stop_vm(ctx.schedules.map(|s| s.open), ctx.composer_popover);
     });
 
     view! {
@@ -63,6 +67,9 @@ pub(in crate::manager) fn StageUtilityBar(
             on:click=move |event| {
                 event.stop_propagation();
                 owning_vm.confirm_open.set(false);
+                if let Some(session_controls) = ctx.session_controls() {
+                    session_controls.worktree_menu_open.set(false);
+                }
                 ctx.composer_popover.set(ComposerPopover::None);
             }
         >
@@ -86,12 +93,30 @@ pub(in crate::manager) fn StageUtilityBar(
                     state=state
                     active_conv_id=active_conv_id
                 />
-                <BoardNotificationsToggle
-                    ctx=ctx
-                    state=state
-                    confirm_vm_open=owning_vm.confirm_open
-                />
-                <SchedulesControl ctx=ctx.schedules />
+                {ctx.role.supports_board_notifications().then(|| {
+                    view! {
+                        <BoardNotificationsToggle
+                            ctx=ctx
+                            state=state
+                            confirm_vm_open=owning_vm.confirm_open
+                        />
+                    }
+                })}
+                {ctx.schedules.map(|schedules| {
+                    view! { <SchedulesControl ctx=schedules /> }
+                })}
+                {ctx.session_controls().map(|session_controls| {
+                    view! {
+                        <>
+                            <SessionWorktreeSelector ctx=session_controls />
+                            <SessionsModeSwitcher
+                                active_mode=session_controls.sessions_mode
+                                terminal_count=session_controls.terminal_count
+                                on_select_mode=session_controls.on_select_sessions_mode
+                            />
+                        </>
+                    }
+                })}
             </div>
         </div>
     }
@@ -253,7 +278,12 @@ fn StageTitleHeader(
                                 aria-expanded=move || if state.mobile_drawer_open.get() { "true" } else { "false" }
                                 aria-label="Open chats"
                                 on:click=move |_| {
-                                    ctx.schedules.open.set(false);
+                                    if let Some(schedules) = ctx.schedules {
+                                        schedules.open.set(false);
+                                    }
+                                    if let Some(session_controls) = ctx.session_controls() {
+                                        session_controls.worktree_menu_open.set(false);
+                                    }
                                     confirm_vm_open.set(false);
                                     ctx.composer_popover.set(ComposerPopover::None);
                                     state.mobile_drawer_open.update(|open| *open = !*open);
@@ -478,7 +508,9 @@ fn BoardNotificationsToggle(
                         return;
                     }
                     state.close_mobile_drawer(false);
-                    ctx.schedules.open.set(false);
+                    if let Some(schedules) = ctx.schedules {
+                        schedules.open.set(false);
+                    }
                     confirm_vm_open.set(false);
                     ctx.composer_popover.set(ComposerPopover::None);
                     if let Some((cid, enabled)) = active_state.get_untracked() {

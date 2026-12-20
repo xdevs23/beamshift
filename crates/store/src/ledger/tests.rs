@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use beamshift_core::board::{BoardStore, NewTask, TaskStatus};
 use beamshift_core::ledger::{
     BlockId, BlockPayload, BlockRef, BoardNotificationAppendOutcome, BoardNotificationCursorUpdate,
-    CompactionCause, ConversationId, CursorAdvance, DemotedQueuedMessage, ForkContinuation,
-    LedgerStore, NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind,
+    CompactionCause, Conversation, ConversationId, CursorAdvance, DemotedQueuedMessage,
+    ForkContinuation, LedgerStore, NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind,
     StoredConversationConfig, StreamId, StreamingDelta, StreamingKind, TitleSource,
     TitleWriteGuard, TitleWriteOutcome,
 };
@@ -1079,7 +1079,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(33));
+    assert_eq!(status.schema_version, SchemaVersion::new(34));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);
@@ -1203,7 +1203,7 @@ fn migration_26_upgrades_v25_db_and_scheduled_wake_preserves_history_on_schedule
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(33));
+    assert_eq!(status.schema_version, SchemaVersion::new(34));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v25");
@@ -1329,7 +1329,7 @@ fn migration_27_upgrades_v26_db_and_board_notification_block_round_trips_and_cas
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(33));
+    assert_eq!(status.schema_version, SchemaVersion::new(34));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v26");
@@ -1797,7 +1797,7 @@ fn migration_29_upgrades_v28_db_and_subagent_notification_round_trips_and_nullif
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(33));
+    assert_eq!(status.schema_version, SchemaVersion::new(34));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v28");
@@ -2356,7 +2356,7 @@ fn title_block_roundtrip_latest_precedence_and_fork_isolation() -> Result<(), Le
 
     let dir = TempDirGuard::new("title-blocks")?;
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(33));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(34));
 
     let project_id = ProjectId::new("proj-titles");
     let project = store.create_project(&NewProject {
@@ -2617,5 +2617,451 @@ fn append_title_block_keeps_unsettled_conversation_unsettled() -> Result<(), Led
         .get_conversation(unsettled_conv.id)?
         .ok_or(LedgerTestError::MissingConversation(unsettled_conv.id))?;
     assert_eq!(still_unsettled.last_processed_block_id, 0);
+    Ok(())
+}
+
+fn seed_pre_v34_conversation_db(db_path: &std::path::Path) -> Result<(), LedgerTestError> {
+    use beamshift_core::store::SchemaVersion;
+
+    use crate::migrations::MIGRATIONS;
+    use crate::{apply_migrations, configure_connection};
+
+    let mut conn = Connection::open(db_path)?;
+    configure_connection(&conn)?;
+    let pre_v34: Vec<_> = MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version < SchemaVersion::new(34))
+        .copied()
+        .collect();
+    apply_migrations(&mut conn, &pre_v34)?;
+
+    let statements = [
+        "INSERT INTO projects (id, name, root_path, source_kind, created_at, updated_at)
+         VALUES ('proj-m34', 'M34', '/tmp/repos/m34.git', 'managed_git', 10, 10);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+             created_at, board_notifications_enabled, board_notifications_cursor,
+             conversation_kind, owner_conversation_id)
+         VALUES (5, 'proj-m34', NULL, 0, 0, 100, 1, 0, 'manager', NULL);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+             created_at, board_notifications_enabled, board_notifications_cursor,
+             conversation_kind, owner_conversation_id)
+         VALUES (6, 'proj-m34', NULL, 0, 0, 101, 0, 0, 'subagent', 5);",
+        "INSERT INTO tasks (id, project_id, title, created_at, updated_at)
+         VALUES (1, 'proj-m34', 'Task 1', 10, 10);",
+        "INSERT INTO board_events
+            (seq, project_id, task_id, kind, actor_kind, actor_label, summary, created_at)
+         VALUES (1, 'proj-m34', 1, 'draft_decided', 'user', 'User', 'Rejected', 20);",
+        "INSERT INTO board_drafts
+            (id, project_id, task_id, kind, title, file_path, status, feedback,
+             created_at, updated_at, decided_at, last_touched_conversation_id,
+             pending_rejection_event_seq)
+         VALUES (1, 'proj-m34', 1, 'design', 'Plan', 'plan.html', 'rejected', 'Revise',
+                 10, 20, 20, 5, 1);",
+    ];
+    for sql in statements {
+        assert_eq!(conn.execute(sql, [])?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_v34_preserves_conversations_sequence_and_draft_clear_trigger()
+-> Result<(), LedgerTestError> {
+    use beamshift_core::board::BoardStore;
+    use beamshift_core::ledger::ConversationKind;
+    use beamshift_core::store::{Database, SchemaVersion};
+
+    let dir = TempDirGuard::new("migration-v34")?;
+    let db_path = dir.path.join("state.db");
+    seed_pre_v34_conversation_db(&db_path)?;
+
+    let store = SqliteStore::open(&dir.path)?;
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(34));
+
+    let manager = store
+        .get_conversation(ConversationId::new(5))?
+        .ok_or(LedgerTestError::MissingConversation(ConversationId::new(5)))?;
+    assert_eq!(manager.kind, ConversationKind::Manager);
+    assert_eq!(manager.worktree_id, None);
+    assert!(manager.board_notifications_enabled);
+
+    let subagent = store
+        .get_conversation(ConversationId::new(6))?
+        .ok_or(LedgerTestError::MissingConversation(ConversationId::new(6)))?;
+    assert_eq!(subagent.kind, ConversationKind::Subagent);
+    assert_eq!(subagent.worktree_id, None);
+
+    let next = store.create_conversation(&ProjectId::new("proj-m34"))?;
+    assert!(next.id.as_i64() > 6);
+
+    assert_eq!(
+        store
+            .list_pending_draft_rejections_for_conversation(ConversationId::new(5))?
+            .len(),
+        1
+    );
+    assert!(store.delete_conversation(&ProjectId::new("proj-m34"), ConversationId::new(5))?);
+    assert!(
+        store
+            .list_pending_draft_rejections_for_conversation(ConversationId::new(5))?
+            .is_empty()
+    );
+    let conn = Connection::open(&db_path)?;
+    let (touched, pending): (Option<i64>, Option<i64>) = conn.query_row(
+        "SELECT last_touched_conversation_id, pending_rejection_event_seq
+         FROM board_drafts WHERE id = 1;",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(touched, None);
+    assert_eq!(pending, None);
+    Ok(())
+}
+
+struct WorktreeLifecycleFixture {
+    dir: TempDirGuard,
+    store: SqliteStore,
+    proj_a: ProjectId,
+    wt_a: beamshift_core::worktree::ProjectWorktree,
+    wt_b: beamshift_core::worktree::ProjectWorktree,
+    wt_other: beamshift_core::worktree::ProjectWorktree,
+}
+
+fn setup_worktree_lifecycle_fixture(
+    label: &str,
+) -> Result<WorktreeLifecycleFixture, LedgerTestError> {
+    use beamshift_core::worktree::{NewProjectWorktree, WorktreeId, WorktreeStore};
+
+    let dir = TempDirGuard::new(label)?;
+    let store = SqliteStore::open(&dir.path)?;
+    let proj_a = ProjectId::new("proj-git-a");
+    let proj_b = ProjectId::new("proj-git-b");
+    for (pid, name, path) in [
+        (&proj_a, "Git A", "/tmp/repos/git-a.git"),
+        (&proj_b, "Git B", "/tmp/repos/git-b.git"),
+    ] {
+        let created = store.create_project(&NewProject {
+            id: pid.clone(),
+            name: String::from(name),
+            root_path: String::from(path),
+            source_kind: ProjectSourceKind::ManagedGit,
+            remote_url: None,
+        })?;
+        assert_eq!(created.id, *pid);
+    }
+
+    let wt_a = store.create_worktree(&NewProjectWorktree {
+        id: WorktreeId::new("wt-a"),
+        project_id: proj_a.clone(),
+        name: String::from("main"),
+        branch: Some(String::from("main")),
+        path: String::from("/tmp/wt/git-a/main"),
+        is_primary: true,
+    })?;
+    let wt_b = store.create_worktree(&NewProjectWorktree {
+        id: WorktreeId::new("wt-b"),
+        project_id: proj_a.clone(),
+        name: String::from("feat/one"),
+        branch: Some(String::from("feat/one")),
+        path: String::from("/tmp/wt/git-a/feat-one"),
+        is_primary: false,
+    })?;
+    let wt_other = store.create_worktree(&NewProjectWorktree {
+        id: WorktreeId::new("wt-other"),
+        project_id: proj_b,
+        name: String::from("main"),
+        branch: Some(String::from("main")),
+        path: String::from("/tmp/wt/git-b/main"),
+        is_primary: true,
+    })?;
+
+    Ok(WorktreeLifecycleFixture {
+        dir,
+        store,
+        proj_a,
+        wt_a,
+        wt_b,
+        wt_other,
+    })
+}
+
+fn create_coding_and_manager_pair(
+    fx: &WorktreeLifecycleFixture,
+) -> Result<(Conversation, Conversation), LedgerTestError> {
+    use beamshift_core::ledger::ConversationKind;
+
+    let (coding, coding_ids) = fx.store.create_conversation_with_settled_blocks_for_kind(
+        &fx.proj_a,
+        ConversationKind::Coding,
+        Some(&fx.wt_a.id),
+        &[NewBlock::hidden(BlockPayload::ConversationConfig {
+            harness: String::from("pi"),
+            model: String::from("coding-model"),
+            reasoning_effort: ReasoningEffort::High,
+        })],
+    )?;
+    assert_eq!(coding.kind, ConversationKind::Coding);
+    assert_eq!(coding.worktree_id, Some(fx.wt_a.id.clone()));
+    assert!(!coding.board_notifications_enabled);
+    assert_eq!(coding.board_notifications_cursor, 0);
+    assert_eq!(coding_ids.len(), 1);
+
+    let (manager, manager_ids) = fx.store.create_conversation_with_settled_blocks(
+        &fx.proj_a,
+        &[NewBlock::hidden(BlockPayload::ConversationConfig {
+            harness: String::from("pi"),
+            model: String::from("manager-model"),
+            reasoning_effort: ReasoningEffort::Medium,
+        })],
+    )?;
+    assert_eq!(manager.kind, ConversationKind::Manager);
+    assert_eq!(manager.worktree_id, None);
+    assert!(manager.board_notifications_enabled);
+    assert_eq!(manager_ids.len(), 1);
+
+    Ok((coding, manager))
+}
+
+fn assert_conversation_kind_isolation(
+    fx: &WorktreeLifecycleFixture,
+    coding: &Conversation,
+    manager: &Conversation,
+) -> Result<(), LedgerTestError> {
+    use beamshift_core::ledger::ConversationKind;
+
+    assert_eq!(
+        fx.store
+            .list_conversations_by_kind(&fx.proj_a, ConversationKind::Manager)?
+            .len(),
+        1
+    );
+    assert_eq!(
+        fx.store
+            .list_conversations_by_kind(&fx.proj_a, ConversationKind::Coding)?
+            .len(),
+        1
+    );
+    assert_eq!(fx.store.list_all_conversations()?.len(), 2);
+    assert_eq!(
+        fx.store
+            .latest_project_conversation_config_by_kind(&fx.proj_a, ConversationKind::Manager)?
+            .map(|cfg| cfg.model),
+        Some(String::from("manager-model"))
+    );
+    assert_eq!(
+        fx.store
+            .latest_project_conversation_config_by_kind(&fx.proj_a, ConversationKind::Coding)?
+            .map(|cfg| cfg.model),
+        Some(String::from("coding-model"))
+    );
+
+    assert!(!fx.store.delete_conversation_by_kind(
+        &fx.proj_a,
+        ConversationKind::Manager,
+        coding.id
+    )?);
+    assert!(!fx.store.delete_conversation_by_kind(
+        &fx.proj_a,
+        ConversationKind::Coding,
+        manager.id
+    )?);
+    assert_eq!(
+        fx.store
+            .set_board_notifications_for_project(&fx.proj_a, coding.id, true)?,
+        None
+    );
+    Ok(())
+}
+
+fn assert_worktree_triggers_reject_invalid_rows(
+    fx: &WorktreeLifecycleFixture,
+    manager_id: ConversationId,
+) -> Result<(), LedgerTestError> {
+    let conn = Connection::open(fx.dir.path.join("state.db"))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    assert!(
+        conn.execute(
+            "INSERT INTO conversations
+                (project_id, created_at, conversation_kind, worktree_id)
+             VALUES ('proj-git-a', 1, 'manager', 'wt-a');",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE conversations SET worktree_id = 'wt-a' WHERE id = ?1;",
+            [manager_id.as_i64()],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO conversations
+                (project_id, created_at, conversation_kind, owner_conversation_id, worktree_id)
+             VALUES ('proj-git-a', 1, 'subagent', ?1, 'wt-a');",
+            [manager_id.as_i64()],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO conversations
+                (project_id, created_at, conversation_kind, owner_conversation_id)
+             VALUES ('proj-git-a', 1, 'coding', ?1);",
+            [manager_id.as_i64()],
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn coding_conversations_worktree_lifecycle_triggers_and_kind_isolation()
+-> Result<(), LedgerTestError> {
+    use beamshift_core::worktree::WorktreeStore;
+
+    let fx = setup_worktree_lifecycle_fixture("coding-conv-lifecycle")?;
+    let (coding, manager) = create_coding_and_manager_pair(&fx)?;
+    assert_conversation_kind_isolation(&fx, &coding, &manager)?;
+
+    assert_eq!(
+        fx.store
+            .set_conversation_worktree(&fx.proj_a, manager.id, &fx.wt_a.id)?,
+        None
+    );
+    let foreign_wt = fx
+        .store
+        .set_conversation_worktree(&fx.proj_a, coding.id, &fx.wt_other.id);
+    assert!(matches!(
+        foreign_wt,
+        Err(StoreError::Ledger(LedgerError::WorktreeNotFound { .. }))
+    ));
+
+    let pi = HarnessId::parse("pi")?;
+    let prior_sid = HarnessSessionId::new("wt-a-native-session");
+    let persisted = fx
+        .store
+        .upsert_manager_session(coding.id, &pi, Some(&prior_sid), None)?;
+    assert_eq!(persisted.harness_session_id, Some(prior_sid));
+
+    let switched = fx
+        .store
+        .set_conversation_worktree(&fx.proj_a, coding.id, &fx.wt_b.id)?
+        .ok_or(LedgerTestError::MissingConversation(coding.id))?;
+    assert_eq!(switched.worktree_id, Some(fx.wt_b.id.clone()));
+    let after_switch_session = fx
+        .store
+        .get_manager_session(coding.id)?
+        .ok_or(LedgerTestError::MissingConversation(coding.id))?;
+    assert_eq!(after_switch_session.harness_session_id, None);
+
+    assert_worktree_triggers_reject_invalid_rows(&fx, manager.id)?;
+
+    assert!(fx.store.delete_worktree(&fx.wt_b.id)?);
+    let after_wt_delete = fx
+        .store
+        .get_conversation(coding.id)?
+        .ok_or(LedgerTestError::MissingConversation(coding.id))?;
+    assert_eq!(after_wt_delete.worktree_id, None);
+    Ok(())
+}
+
+#[test]
+fn coding_conversation_fork_and_title_generation_cover_coding_kind() -> Result<(), LedgerTestError>
+{
+    use beamshift_core::ledger::ConversationKind;
+    use beamshift_core::worktree::{NewProjectWorktree, WorktreeId, WorktreeStore};
+
+    let dir = TempDirGuard::new("coding-fork-title")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = ProjectId::new("proj-coding-fork");
+    let created_project = store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("Coding Fork"),
+        root_path: String::from("/tmp/repos/coding-fork.git"),
+        source_kind: ProjectSourceKind::ManagedGit,
+        remote_url: None,
+    })?;
+    assert_eq!(created_project.id, project_id);
+
+    let wt = store.create_worktree(&NewProjectWorktree {
+        id: WorktreeId::new("wt-coding-1"),
+        project_id: project_id.clone(),
+        name: String::from("feat/fork"),
+        branch: Some(String::from("feat/fork")),
+        path: String::from("/tmp/wt/coding-fork/feat"),
+        is_primary: false,
+    })?;
+
+    let (coding_parent, parent_ids) = store.create_conversation_with_settled_blocks_for_kind(
+        &project_id,
+        ConversationKind::Coding,
+        Some(&wt.id),
+        &[
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Refactor auth middleware"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("Done refactoring auth middleware."),
+                queued_from: None,
+            }),
+        ],
+    )?;
+    assert_eq!(parent_ids.len(), 2);
+
+    let untitled = store.list_untitled_conversations_ready_for_title()?;
+    assert_eq!(untitled.len(), 1);
+    assert_eq!(untitled[0].id, coding_parent.id);
+    assert_eq!(untitled[0].kind, ConversationKind::Coding);
+
+    let title_outcome = store.append_title_block(
+        coding_parent.id,
+        Some(&project_id),
+        "Auth middleware refactor",
+        TitleSource::Auto,
+        Some(parent_ids[0]),
+        TitleWriteGuard::OnlyIfUntitled,
+    )?;
+    let title_block_id = expect_title_written(title_outcome, "coding auto title write")?;
+    assert!(title_block_id.as_i64() > parent_ids[1].as_i64());
+    assert!(
+        store
+            .list_untitled_conversations_ready_for_title()?
+            .is_empty()
+    );
+
+    let summaries =
+        store.list_conversation_summaries_by_kind(&project_id, ConversationKind::Coding)?;
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(
+        summaries[0].title.as_deref(),
+        Some("Auth middleware refactor")
+    );
+
+    let full_fork = store.fork_conversation(coding_parent.id)?;
+    assert_eq!(full_fork.kind, ConversationKind::Coding);
+    assert_eq!(full_fork.worktree_id, Some(wt.id.clone()));
+    assert_eq!(full_fork.parent_id, Some(coding_parent.id));
+
+    let (cont_fork, appended) = store.fork_continuation(
+        coding_parent.id,
+        ForkContinuation::Edit {
+            up_to_block_id: Some(parent_ids[1]),
+            blocks: vec![NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("Try another approach"),
+                queued_from: None,
+            })],
+        },
+    )?;
+    assert_eq!(cont_fork.kind, ConversationKind::Coding);
+    assert_eq!(cont_fork.worktree_id, Some(wt.id));
+    assert_eq!(appended.len(), 1);
     Ok(())
 }

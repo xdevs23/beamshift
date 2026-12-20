@@ -737,7 +737,7 @@ impl SubagentManager {
                 .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
                 .map_err(SubagentRuntimeError::Store)?
             }
-            McpSubject::Tab(_) | McpSubject::Vm(_) => {
+            McpSubject::Tab(_) | McpSubject::Vm(_) | McpSubject::CodingConversation(_) => {
                 return Err(SubagentRuntimeError::RequiresManagerOrSubagentSession);
             }
         };
@@ -1396,7 +1396,7 @@ impl SubagentManager {
                     child_depth,
                 })
             }
-            McpSubject::Tab(_) | McpSubject::Vm(_) => {
+            McpSubject::Tab(_) | McpSubject::Vm(_) | McpSubject::CodingConversation(_) => {
                 Err(SubagentRuntimeError::RequiresManagerOrSubagentSession)
             }
         }
@@ -1807,7 +1807,7 @@ fn require_manage_access(principal: &McpPrincipal) -> Result<(), SubagentRuntime
     }
     match principal.sub {
         McpSubject::ManagerConversation(_) | McpSubject::Subagent(_) => Ok(()),
-        McpSubject::Tab(_) | McpSubject::Vm(_) => {
+        McpSubject::Tab(_) | McpSubject::Vm(_) | McpSubject::CodingConversation(_) => {
             Err(SubagentRuntimeError::RequiresManagerOrSubagentSession)
         }
     }
@@ -1820,7 +1820,7 @@ fn is_owned_by_principal(run: &SubagentRun, principal: &McpPrincipal) -> bool {
     match principal.sub {
         McpSubject::ManagerConversation(conv_id) => run.parent_conversation_id == conv_id,
         McpSubject::Subagent(caller_id) => run.parent_subagent_id == Some(caller_id),
-        McpSubject::Tab(_) | McpSubject::Vm(_) => false,
+        McpSubject::Tab(_) | McpSubject::Vm(_) | McpSubject::CodingConversation(_) => false,
     }
 }
 

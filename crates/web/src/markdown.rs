@@ -39,11 +39,15 @@ impl<'a> MarkdownFileScope<'a> {
     }
 
     #[must_use]
-    pub const fn manager(project_id: &'a str, project_root: &'a str) -> Self {
+    pub const fn chat(
+        project_id: &'a str,
+        project_root: &'a str,
+        worktree_id: Option<&'a str>,
+    ) -> Self {
         Self {
             project_id,
             project_root,
-            worktree_id: None,
+            worktree_id,
             allow_vm_mount: true,
         }
     }

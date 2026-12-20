@@ -5,22 +5,62 @@ use std::fmt;
 
 #[derive(Debug)]
 pub enum LedgerError {
-    ConversationNotFound { id: i64 },
-    InvalidStoredValue { column: &'static str, raw: String },
-    InvalidRenderVersion { raw: i64 },
-    InvalidBoardNotificationEventCount { raw: i64 },
-    InvalidSizeBytes { raw: i64 },
-    SizeBytesOverflow { raw: u64 },
-    AttachmentPositionOverflow { raw: usize },
-    MissingBlockContent { block_id: i64 },
-    ForwardBatchReference { index: usize },
-    ReferenceOutsideConversation { conversation_id: i64, block_id: i64 },
-    BlockAlreadyAnswered { conversation_id: i64 },
-    BlockNotStreamable { block_type: &'static str },
-    UnsettledForkPrefix { conversation_id: i64, block_id: i64 },
-    ConversationBusy { conversation_id: i64 },
-    QueueFull { conversation_id: i64, limit: usize },
-    SameProjectTransfer { project_id: String },
+    ConversationNotFound {
+        id: i64,
+    },
+    InvalidStoredValue {
+        column: &'static str,
+        raw: String,
+    },
+    InvalidRenderVersion {
+        raw: i64,
+    },
+    InvalidBoardNotificationEventCount {
+        raw: i64,
+    },
+    InvalidSizeBytes {
+        raw: i64,
+    },
+    SizeBytesOverflow {
+        raw: u64,
+    },
+    AttachmentPositionOverflow {
+        raw: usize,
+    },
+    MissingBlockContent {
+        block_id: i64,
+    },
+    ForwardBatchReference {
+        index: usize,
+    },
+    ReferenceOutsideConversation {
+        conversation_id: i64,
+        block_id: i64,
+    },
+    BlockAlreadyAnswered {
+        conversation_id: i64,
+    },
+    BlockNotStreamable {
+        block_type: &'static str,
+    },
+    UnsettledForkPrefix {
+        conversation_id: i64,
+        block_id: i64,
+    },
+    ConversationBusy {
+        conversation_id: i64,
+    },
+    QueueFull {
+        conversation_id: i64,
+        limit: usize,
+    },
+    SameProjectTransfer {
+        project_id: String,
+    },
+    WorktreeNotFound {
+        project_id: String,
+        worktree_id: String,
+    },
 }
 
 impl fmt::Display for LedgerError {
@@ -93,6 +133,13 @@ impl fmt::Display for LedgerError {
             Self::SameProjectTransfer { project_id } => write!(
                 formatter,
                 "conversation already belongs to project {project_id}"
+            ),
+            Self::WorktreeNotFound {
+                project_id,
+                worktree_id,
+            } => write!(
+                formatter,
+                "worktree {worktree_id} not found in project {project_id}"
             ),
         }
     }

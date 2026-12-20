@@ -151,10 +151,12 @@ fn short_vm_id(vm_id: &str) -> String {
 }
 
 pub(in crate::manager) fn close_siblings_for_stop_vm(
-    schedules_open: RwSignal<bool>,
+    schedules_open: Option<RwSignal<bool>>,
     composer_popover: RwSignal<ComposerPopover>,
 ) {
-    schedules_open.set(false);
+    if let Some(open) = schedules_open {
+        open.set(false);
+    }
     composer_popover.set(ComposerPopover::None);
 }
 

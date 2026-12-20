@@ -14,7 +14,6 @@ use web_sys::{File, ProgressEvent, XmlHttpRequest};
 
 use crate::api::{ClientApiError, encode_path_segment, parse_server_error};
 use crate::float_convert::float_to_u32;
-use crate::url_state::Stage;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AttachmentPhase {
@@ -81,7 +80,7 @@ pub struct AttachmentController {
 
 impl AttachmentController {
     pub fn new(
-        stage: Memo<Stage>,
+        in_terminal: Memo<bool>,
         active_tab_id: Memo<Option<String>>,
         show_toast: Callback<(String, bool)>,
     ) -> Self {
@@ -95,9 +94,9 @@ impl AttachmentController {
             last_terminal_id: StoredValue::new(0),
             show_toast,
         };
-        let _cancels_when_terminal_target_changes =
-            Effect::new(move |previous: Option<(Stage, Option<String>)>| {
-                let target = (stage.get(), active_tab_id.get());
+        let cancel_on_target_change =
+            Effect::new(move |previous: Option<(bool, Option<String>)>| {
+                let target = (in_terminal.get(), active_tab_id.get());
                 if previous.is_some_and(|before| before != target)
                     && controller.take_batch().is_some()
                 {
@@ -105,7 +104,10 @@ impl AttachmentController {
                 }
                 target
             });
-        on_cleanup(move || controller.cancel());
+        on_cleanup(move || {
+            cancel_on_target_change.stop();
+            controller.cancel();
+        });
         controller
     }
 

@@ -373,6 +373,8 @@ mod tests {
             preview: String::new(),
             last_activity_at: Some(100),
             is_running: false,
+            worktree_id: None,
+            worktree_branch: None,
         };
         ManagerConversationResponse {
             conversations: vec![conv.clone()],
@@ -451,24 +453,34 @@ mod tests {
         let agy = HarnessId::parse("agy")?;
         let pi = HarnessId::parse("pi")?;
 
+        let role = crate::chat_role::ChatSurfaceRole::Manager;
         let mut project_a = ProjectUiState::default();
-        project_a.set_manager_selection(ManagerConversationSettingsDto {
-            harness: cc.clone(),
-            model: String::from("claude-opus-4-6"),
-            reasoning_effort: ReasoningEffortLevel::XHigh,
-        });
+        project_a.set_chat_selection(
+            role,
+            ManagerConversationSettingsDto {
+                harness: cc.clone(),
+                model: String::from("claude-opus-4-6"),
+                reasoning_effort: ReasoningEffortLevel::XHigh,
+            },
+        );
         let mut project_b = ProjectUiState::default();
-        project_b.set_manager_selection(ManagerConversationSettingsDto {
-            harness: agy.clone(),
-            model: String::from("gemini-4-neon"),
-            reasoning_effort: ReasoningEffortLevel::Low,
-        });
+        project_b.set_chat_selection(
+            role,
+            ManagerConversationSettingsDto {
+                harness: agy.clone(),
+                model: String::from("gemini-4-neon"),
+                reasoning_effort: ReasoningEffortLevel::Low,
+            },
+        );
         let project_fresh = ProjectUiState::default();
 
         assert_eq!(
-            resolve_new_chat_selection(project_a.manager_selection(), None, Some(&catalog), |_| {
-                None
-            }),
+            resolve_new_chat_selection(
+                project_a.chat_selection(role),
+                None,
+                Some(&catalog),
+                |_| { None }
+            ),
             Some(ManagerConversationSettingsDto {
                 harness: cc,
                 model: String::from("claude-opus-4-6"),
@@ -476,9 +488,12 @@ mod tests {
             })
         );
         assert_eq!(
-            resolve_new_chat_selection(project_b.manager_selection(), None, Some(&catalog), |_| {
-                None
-            }),
+            resolve_new_chat_selection(
+                project_b.chat_selection(role),
+                None,
+                Some(&catalog),
+                |_| { None }
+            ),
             Some(ManagerConversationSettingsDto {
                 harness: agy,
                 model: String::from("gemini-4-neon"),
@@ -487,7 +502,7 @@ mod tests {
         );
         assert_eq!(
             resolve_new_chat_selection(
-                project_fresh.manager_selection(),
+                project_fresh.chat_selection(role),
                 None,
                 Some(&catalog),
                 |_| None

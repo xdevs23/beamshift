@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -134,11 +135,20 @@ pub async fn delete_worktree(
         .list_tabs(Some(&pid))
         .await
         .map_err(|err| ApiError::from_daemon(&err))?;
+    let active_coding_worktrees = context.manager_vms.active_coding_worktree_ids().await;
 
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
     let result = task::spawn_blocking(move || -> Result<(), ApiError> {
-        delete_worktree_blocking(&data_dir, store.as_ref(), &pid, &wt_id, &live_tabs, force)
+        delete_worktree_blocking(
+            &data_dir,
+            store.as_ref(),
+            &pid,
+            &wt_id,
+            &live_tabs,
+            &active_coding_worktrees,
+            force,
+        )
     })
     .await
     .map_err(|_| ApiError::internal("worktree deletion task failed"))?;
@@ -154,6 +164,7 @@ fn delete_worktree_blocking(
     pid: &ProjectId,
     wt_id: &WorktreeId,
     live_tabs: &[TabMeta],
+    active_coding_worktrees: &HashSet<WorktreeId>,
     force: bool,
 ) -> Result<(), ApiError> {
     let project = store
@@ -175,7 +186,9 @@ fn delete_worktree_blocking(
         ));
     }
 
-    if worktree_has_active_session(&worktree.path, live_tabs, store)? {
+    if active_coding_worktrees.contains(&worktree.id)
+        || worktree_has_active_session(&worktree.path, live_tabs, store)?
+    {
         return Err(ApiError::conflict(
             "worktree_in_use",
             "Close active terminals and stop running VMs in this worktree before deleting it.",
@@ -351,7 +364,9 @@ fn heal_missing_primary_worktree(
     Ok(())
 }
 
-fn select_default_session_worktree(worktrees: &[ProjectWorktree]) -> Option<&ProjectWorktree> {
+pub(crate) fn select_default_session_worktree(
+    worktrees: &[ProjectWorktree],
+) -> Option<&ProjectWorktree> {
     worktrees
         .iter()
         .filter(|wt| wt.is_primary || Path::new(&wt.path).is_dir())

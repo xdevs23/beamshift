@@ -13,6 +13,7 @@ mod pickers;
 mod railbar;
 mod rich_copy;
 mod schedules;
+mod session_controls;
 mod spine;
 mod spine_chains;
 mod subagents;
@@ -23,13 +24,14 @@ mod transfer_modal;
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    CreateManagerConversationRequest, ForkManagerContinuationKind, ForkManagerContinuationRequest,
-    HarnessId, ManagerBlockDto, ManagerCatalogResponse, ManagerConversationDto,
-    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerModelDto,
-    ManagerOwningVmDto, ManagerQueuedMessageDto, ManagerRunStatusDto, ManagerStreamingTailDto,
-    ManagerSubagentDetailResponse, ManagerSubagentDto, ManagerTurnRecoveryDto, ProjectRecord,
-    ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
-    SendManagerMessageRequest, UpdateManagerSettingsRequest,
+    CreateManagerConversationRequest, CreateWorktreeRequest, ForkManagerContinuationKind,
+    ForkManagerContinuationRequest, HarnessId, ManagerBlockDto, ManagerCatalogResponse,
+    ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
+    ManagerModelDto, ManagerOwningVmDto, ManagerQueuedMessageDto, ManagerRunStatusDto,
+    ManagerStreamingTailDto, ManagerSubagentDetailResponse, ManagerSubagentDto,
+    ManagerTurnRecoveryDto, ProjectRecord, ProjectWorktreeRecord, ReasoningEffortLevel,
+    RecoverManagerTurnMode, RecoverManagerTurnRequest, SendManagerMessageRequest,
+    UpdateManagerSettingsRequest, UpdateSessionWorktreeRequest,
 };
 use leptos::html::Div;
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
@@ -41,13 +43,16 @@ use web_sys::{Element, Event, EventTarget, Node, ResizeObserver};
 
 use crate::api::{self, ClientApiError};
 use crate::attachment_blocks::QueuedAttachmentBadges;
+use crate::chat_role::ChatSurfaceRole;
 use crate::client_state::{
-    ManagerModelPrefs, PersistedManagerTarget, ProjectUiState, load_manager_draft,
-    save_manager_draft,
+    ManagerModelPrefs, PersistedManagerTarget, ProjectUiState, SessionsMode, load_chat_draft,
+    save_chat_draft,
 };
 use crate::harness_consent::HarnessConsentCtx;
-use crate::icons::{IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote};
-use crate::manager::attachments::new_manager_attachments;
+use crate::icons::{
+    IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote, IconTerminal,
+};
+use crate::manager::attachments::new_chat_attachments;
 use crate::manager::composer::{
     ComposerActions, ComposerActivity, ComposerPopover, ComposerSignals, ManagerComposer,
 };
@@ -59,7 +64,7 @@ use crate::manager::model_selection::{
 pub use crate::manager::new_chat::ManagerMaterializerCtx;
 use crate::manager::new_chat::{
     ComposerDraftContent, ComposerFocusTransition, MaterializationCompletion,
-    MaterializationOutcome, MaterializationOwner, NewChatActivityBlock,
+    MaterializationOutcome, MaterializationOwner, MaterializationWaiter, NewChatActivityBlock,
     append_conversation_to_snapshot, apply_materialized_conversation_to_snapshot,
     merge_failed_send_draft, migrate_new_chat_draft_storage, plan_materialization_completion,
     plan_unmounted_send_persistence, should_materialize_on_blur,
@@ -67,9 +72,13 @@ use crate::manager::new_chat::{
 use crate::manager::owning_vm::OwningVmControlCtx;
 use crate::manager::railbar::{
     RailbarActions, RailbarCtx, RailbarDockAndDrawer, RailbarState, RailbarTitleCtx,
-    StageUtilityBar,
+    StageUtilityBar, focus_composer_input,
 };
 use crate::manager::schedules::SchedulesControlCtx;
+use crate::manager::session_controls::CodingSessionControlsCtx;
+pub use crate::manager::session_controls::{
+    HeadlessChatLaunchCtx, SessionsModeSwitcher, WorktreeChoice,
+};
 use crate::manager::spine::{
     BranchIntoDraftRequest, ManagerThreadView, SpineCallbacks, SpineUiState,
     build_branch_into_draft_kind, build_rerun_fork_kind,
@@ -81,6 +90,7 @@ use crate::manager::transfer_modal::{
     ConversationTransferModal, TransferCompleted, TransferModalCtx, TransferMode,
     focus_manager_post_transfer,
 };
+use crate::project_display::worktree_branch_label;
 use crate::staged_attachments::{
     StagedAttachmentController, StagedSendAttachments, send_block_reason,
 };
@@ -179,6 +189,55 @@ struct ThreadSignals {
 }
 
 #[derive(Clone, Copy)]
+pub struct CodingSessionViewProps {
+    pub url_state: ReadSignal<UrlState>,
+    pub is_managed_git: Memo<bool>,
+    pub worktrees: Memo<Vec<ProjectWorktreeRecord>>,
+    pub sessions_mode: Memo<SessionsMode>,
+    pub terminal_count: Memo<usize>,
+    pub on_worktrees_changed: Callback<()>,
+    pub on_select_sessions_mode: Callback<SessionsMode>,
+}
+
+#[derive(Clone, Copy)]
+struct ManagerOnlyProps {
+    projects: Memo<Vec<ProjectRecord>>,
+    schedules_rev: ReadSignal<u64>,
+    on_select_project: Callback<String>,
+    on_register_project: Callback<ProjectRecord>,
+    on_edit_project: Callback<ProjectRecord>,
+}
+
+#[derive(Clone, Copy)]
+enum ChatSurfaceProps {
+    Manager(ManagerOnlyProps),
+    CodingSession(CodingSessionViewProps),
+}
+
+impl ChatSurfaceProps {
+    const fn role(self) -> ChatSurfaceRole {
+        match self {
+            Self::Manager(_) => ChatSurfaceRole::Manager,
+            Self::CodingSession(_) => ChatSurfaceRole::CodingSession,
+        }
+    }
+
+    const fn manager_props(self) -> Option<ManagerOnlyProps> {
+        match self {
+            Self::Manager(props) => Some(props),
+            Self::CodingSession(_) => None,
+        }
+    }
+
+    const fn session_props(self) -> Option<CodingSessionViewProps> {
+        match self {
+            Self::Manager(_) => None,
+            Self::CodingSession(props) => Some(props),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct ResetTargets {
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     set_stopping: WriteSignal<bool>,
@@ -187,6 +246,8 @@ struct ResetTargets {
     attachments: StagedAttachmentController,
     open_popover: RwSignal<ComposerPopover>,
     schedules_menu_open: RwSignal<bool>,
+    worktree_menu_open: RwSignal<bool>,
+    pending_worktree: RwSignal<WorktreeChoice>,
     stop_vm_confirm_open: RwSignal<bool>,
     transfer_modal_conv_id: RwSignal<Option<i64>>,
     inspected_subagent_id: RwSignal<Option<i64>>,
@@ -201,7 +262,10 @@ struct ResetTargets {
 
 #[derive(Clone, Copy)]
 struct ActionCtx {
+    role: ChatSurfaceRole,
+    session_props: Option<CodingSessionViewProps>,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
     thread: ThreadSignals,
     model: ManagerModelState,
     composer: ComposerSignals,
@@ -212,6 +276,11 @@ struct ActionCtx {
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
     schedules_menu_open: RwSignal<bool>,
+    worktree_menu_open: RwSignal<bool>,
+    pending_worktree: RwSignal<WorktreeChoice>,
+    updating_worktree_projects: RwSignal<HashMap<String, usize>>,
+    updating_worktree: Memo<bool>,
+    materialized_from_epoch: StoredValue<Option<(String, u64, i64)>>,
     stop_vm_confirm_open: RwSignal<bool>,
     transfer_modal_conv_id: RwSignal<Option<i64>>,
     inspected_subagent_id: RwSignal<Option<i64>>,
@@ -259,6 +328,7 @@ fn derive_project_memos(
 
 #[derive(Clone, Copy)]
 struct ComposerSignalsInit {
+    role: ChatSurfaceRole,
     project_id: Memo<String>,
     catalog: ReadSignal<Option<ManagerCatalogResponse>>,
     catalog_refreshing: ReadSignal<bool>,
@@ -272,7 +342,7 @@ struct ComposerSignalsInit {
 }
 
 fn build_composer_signals(init: ComposerSignalsInit) -> ComposerSignals {
-    let attachments = new_manager_attachments(init.project_id, init.show_toast);
+    let attachments = new_chat_attachments(init.role, init.project_id, init.show_toast);
     ComposerSignals {
         catalog: init.catalog,
         catalog_refreshing: init.catalog_refreshing,
@@ -292,16 +362,104 @@ fn build_composer_signals(init: ComposerSignalsInit) -> ComposerSignals {
     }
 }
 
-impl ActionCtx {
-    fn init(
-        active_project: Memo<Option<ProjectRecord>>,
-        ledger_rev: ReadSignal<u64>,
-        catalog_rev: ReadSignal<u64>,
-        voice_model: VoiceModelStatus,
-        show_toast: Callback<(String, bool)>,
-    ) -> (Self, ManagerDictation) {
-        let (project_id, project_root) = derive_project_memos(active_project);
+#[derive(Clone, Copy)]
+struct ActionCtxInit {
+    role: ChatSurfaceRole,
+    session_props: Option<CodingSessionViewProps>,
+    active_project: Memo<Option<ProjectRecord>>,
+    ledger_rev: ReadSignal<u64>,
+    catalog_rev: ReadSignal<u64>,
+    set_url_state: WriteSignal<UrlState>,
+    voice_model: VoiceModelStatus,
+    show_toast: Callback<(String, bool)>,
+}
 
+struct ActionCtxParts {
+    role: ChatSurfaceRole,
+    session_props: Option<CodingSessionViewProps>,
+    project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
+    thread: ThreadSignals,
+    model: ManagerModelState,
+    composer: ComposerSignals,
+    draft_key: Memo<Option<DraftKey>>,
+    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+    set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+    thread_target: RwSignal<ThreadTarget>,
+    thread_epoch: RwSignal<u64>,
+    initial_worktree: WorktreeChoice,
+    materializer: ManagerMaterializerCtx,
+    sending_targets: RwSignal<HashSet<(String, ThreadTarget)>>,
+    awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
+    deleting_targets: RwSignal<HashSet<(String, i64)>>,
+    transferring_targets: RwSignal<HashSet<(String, i64)>>,
+    set_stopping: WriteSignal<bool>,
+    set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
+    catalog_load_seq: ReadSignal<u64>,
+    set_catalog_load_seq: WriteSignal<u64>,
+    set_catalog_refreshing: WriteSignal<bool>,
+    local_refresh: ReadSignal<u64>,
+    set_local_refresh: WriteSignal<u64>,
+    consent: Option<HarnessConsentCtx>,
+    show_toast: Callback<(String, bool)>,
+}
+
+fn resolve_initial_session_state(
+    role: ChatSurfaceRole,
+    session_props: Option<CodingSessionViewProps>,
+    initial_pid: &str,
+    initial_ui: &ProjectUiState,
+    materializer: ManagerMaterializerCtx,
+) -> (ThreadTarget, WorktreeChoice, Option<HeadlessChatLaunchCtx>) {
+    let launch_ctx = (role == ChatSurfaceRole::CodingSession)
+        .then(use_context::<HeadlessChatLaunchCtx>)
+        .flatten();
+    let initial_launch = launch_ctx.and_then(|lc| lc.take_for_project(initial_pid));
+    let url_initial_cid = session_props
+        .filter(|_| role.syncs_url_conversation_id())
+        .and_then(|sp| {
+            sp.url_state
+                .with_untracked(UrlState::sessions_chat_conversation_id)
+        });
+    if let Some(req) = initial_launch {
+        if !initial_pid.is_empty() {
+            ProjectUiState::update(initial_pid, |state| state.set_chat_new_chat(role));
+            if materializer.detach_for_new_chat(role, initial_pid) {
+                save_chat_draft(role, initial_pid, None, "");
+            }
+        }
+        return (ThreadTarget::NewChat, req.worktree, launch_ctx);
+    }
+    let target = url_initial_cid.map_or_else(
+        || ThreadTarget::from_persisted(initial_ui.chat_target(role)),
+        ThreadTarget::Selected,
+    );
+    (target, WorktreeChoice::Default, launch_ctx)
+}
+
+fn derive_effective_project_root(
+    base_project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
+    session_props: Option<CodingSessionViewProps>,
+) -> Memo<String> {
+    Memo::new(move |_| {
+        if let Some(sp) = session_props
+            && let Some(wt_id) = worktree_id.get()
+            && let Some(wt_path) = sp.worktrees.with(|list| {
+                list.iter()
+                    .find(|wt| wt.id == wt_id)
+                    .map(|wt| wt.path.clone())
+            })
+        {
+            return wt_path;
+        }
+        base_project_root.get()
+    })
+}
+
+impl ActionCtx {
+    fn init(init: ActionCtxInit) -> (Self, ManagerDictation) {
+        let (project_id, base_project_root) = derive_project_memos(init.active_project);
         let (catalog, set_catalog) = signal(Option::<ManagerCatalogResponse>::None);
         let (catalog_load_seq, set_catalog_load_seq) = signal(0_u64);
         let (catalog_refreshing, set_catalog_refreshing) = signal(false);
@@ -311,15 +469,21 @@ impl ActionCtx {
         let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
         let deleting_targets = RwSignal::new(HashSet::<(String, i64)>::new());
         let transferring_targets = RwSignal::new(HashSet::<(String, i64)>::new());
-        let loader_state = StoredValue::new(LoaderState::new());
-        let materializer =
-            use_context::<ManagerMaterializerCtx>().unwrap_or_else(ManagerMaterializerCtx::new);
         let (stopping, set_stopping) = signal(false);
 
         let consent = use_context::<HarnessConsentCtx>();
-        let initial_ui = load_project_ui_state(&project_id.get_untracked());
-        let thread_target =
-            RwSignal::new(ThreadTarget::from_persisted(initial_ui.manager_target()));
+        let materializer =
+            use_context::<ManagerMaterializerCtx>().unwrap_or_else(ManagerMaterializerCtx::new);
+        let initial_pid = project_id.get_untracked();
+        let initial_ui = load_project_ui_state(&initial_pid);
+        let (initial_target, initial_worktree, launch_ctx) = resolve_initial_session_state(
+            init.role,
+            init.session_props,
+            &initial_pid,
+            &initial_ui,
+            materializer,
+        );
+        let thread_target = RwSignal::new(initial_target);
         let thread_epoch = RwSignal::new(0_u64);
         let sending = derive_sending_memo(project_id, thread_target, sending_targets);
         let conversation_busy = derive_conversation_busy(
@@ -329,10 +493,9 @@ impl ActionCtx {
             deleting_targets,
             transferring_targets,
         );
-        let model = ManagerModelState::new(initial_ui.manager_selection(), consent);
+        let model = ManagerModelState::new(initial_ui.chat_selection(init.role), consent);
         let draft_text = RwSignal::new(String::new());
-        let dictation = ManagerDictation::new(voice_model, draft_text, show_toast);
-        let draft_key = derive_draft_key(project_id, thread_target, snapshot);
+        let dictation = ManagerDictation::new(init.voice_model, draft_text, init.show_toast);
         let thread = derive_thread_signals(
             project_id,
             thread_target,
@@ -340,7 +503,11 @@ impl ActionCtx {
             sending,
             awaiting_run_snapshot,
         );
+        let worktree_id = derive_session_worktree_id(init.role, thread.active_conversation);
+        let project_root =
+            derive_effective_project_root(base_project_root, worktree_id, init.session_props);
         let composer = build_composer_signals(ComposerSignalsInit {
+            role: init.role,
             project_id,
             catalog,
             catalog_refreshing,
@@ -350,39 +517,27 @@ impl ActionCtx {
             sending,
             stopping,
             deleting_active: conversation_busy,
-            show_toast,
+            show_toast: init.show_toast,
         });
-        let ctx = Self {
+        let ctx = Self::assemble(&ActionCtxParts {
+            role: init.role,
+            session_props: init.session_props,
             project_root,
+            worktree_id,
             thread,
             model,
             composer,
-            draft_key,
-            spine_ui: SpineUiState::new(),
+            draft_key: derive_draft_key(project_id, thread_target, snapshot),
             snapshot,
             set_snapshot,
             thread_target,
             thread_epoch,
-            schedules_menu_open: RwSignal::new(false),
-            stop_vm_confirm_open: RwSignal::new(false),
-            transfer_modal_conv_id: RwSignal::new(None),
-            inspected_subagent_id: RwSignal::new(None),
-            inspected_subagent_detail: RwSignal::new(None),
-            stopping_subagent_ids: RwSignal::new(HashSet::new()),
-            stopping_vm_ids: RwSignal::new(HashSet::new()),
-            quote_popover: RwSignal::new(None),
-            pinned_to_bottom: RwSignal::new(true),
+            initial_worktree,
+            materializer,
             sending_targets,
-            recovering_targets: RwSignal::new(HashMap::new()),
             awaiting_run_snapshot,
             deleting_targets,
             transferring_targets,
-            toggling_board_notifications: RwSignal::new(HashSet::new()),
-            renaming_targets: RwSignal::new(HashSet::new()),
-            regenerating_title_targets: RwSignal::new(HashSet::new()),
-            deleted_conversations: RwSignal::new(HashSet::new()),
-            loader_state,
-            materializer,
             set_stopping,
             set_catalog,
             catalog_load_seq,
@@ -391,34 +546,91 @@ impl ActionCtx {
             local_refresh,
             set_local_refresh,
             consent,
-            show_toast,
-        };
+            show_toast: init.show_toast,
+        });
         ctx.wire_effects(
             dictation,
-            set_snapshot,
-            ledger_rev,
-            catalog_rev,
-            local_refresh,
+            init.ledger_rev,
+            init.catalog_rev,
+            init.set_url_state,
+            launch_ctx,
         );
         (ctx, dictation)
+    }
+
+    fn assemble(parts: &ActionCtxParts) -> Self {
+        let updating_worktree_projects = RwSignal::new(HashMap::<String, usize>::new());
+        let updating_worktree =
+            derive_project_counter_active(parts.thread.project_id, updating_worktree_projects);
+        Self {
+            role: parts.role,
+            session_props: parts.session_props,
+            project_root: parts.project_root,
+            worktree_id: parts.worktree_id,
+            thread: parts.thread,
+            model: parts.model,
+            composer: parts.composer,
+            draft_key: parts.draft_key,
+            spine_ui: SpineUiState::new(),
+            snapshot: parts.snapshot,
+            set_snapshot: parts.set_snapshot,
+            thread_target: parts.thread_target,
+            thread_epoch: parts.thread_epoch,
+            schedules_menu_open: RwSignal::new(false),
+            worktree_menu_open: RwSignal::new(false),
+            pending_worktree: RwSignal::new(parts.initial_worktree.clone()),
+            updating_worktree_projects,
+            updating_worktree,
+            materialized_from_epoch: StoredValue::new(None),
+            stop_vm_confirm_open: RwSignal::new(false),
+            transfer_modal_conv_id: RwSignal::new(None),
+            inspected_subagent_id: RwSignal::new(None),
+            inspected_subagent_detail: RwSignal::new(None),
+            stopping_subagent_ids: RwSignal::new(HashSet::new()),
+            stopping_vm_ids: RwSignal::new(HashSet::new()),
+            quote_popover: RwSignal::new(None),
+            pinned_to_bottom: RwSignal::new(true),
+            sending_targets: parts.sending_targets,
+            recovering_targets: RwSignal::new(HashMap::new()),
+            awaiting_run_snapshot: parts.awaiting_run_snapshot,
+            deleting_targets: parts.deleting_targets,
+            transferring_targets: parts.transferring_targets,
+            toggling_board_notifications: RwSignal::new(HashSet::new()),
+            renaming_targets: RwSignal::new(HashSet::new()),
+            regenerating_title_targets: RwSignal::new(HashSet::new()),
+            deleted_conversations: RwSignal::new(HashSet::new()),
+            loader_state: StoredValue::new(LoaderState::new()),
+            materializer: parts.materializer,
+            set_stopping: parts.set_stopping,
+            set_catalog: parts.set_catalog,
+            catalog_load_seq: parts.catalog_load_seq,
+            set_catalog_load_seq: parts.set_catalog_load_seq,
+            set_catalog_refreshing: parts.set_catalog_refreshing,
+            local_refresh: parts.local_refresh,
+            set_local_refresh: parts.set_local_refresh,
+            consent: parts.consent,
+            show_toast: parts.show_toast,
+        }
     }
 
     fn wire_effects(
         &self,
         dictation: ManagerDictation,
-        set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
         ledger_rev: ReadSignal<u64>,
         catalog_rev: ReadSignal<u64>,
-        local_refresh: ReadSignal<u64>,
+        set_url_state: WriteSignal<UrlState>,
+        launch_ctx: Option<HeadlessChatLaunchCtx>,
     ) {
         let reset_targets = ResetTargets {
-            set_snapshot,
+            set_snapshot: self.set_snapshot,
             set_stopping: self.set_stopping,
             awaiting_run_snapshot: self.awaiting_run_snapshot,
             quotes: self.composer.quotes,
             attachments: self.composer.attachments,
             open_popover: self.composer.open_popover,
             schedules_menu_open: self.schedules_menu_open,
+            worktree_menu_open: self.worktree_menu_open,
+            pending_worktree: self.pending_worktree,
             stop_vm_confirm_open: self.stop_vm_confirm_open,
             transfer_modal_conv_id: self.transfer_modal_conv_id,
             inspected_subagent_id: self.inspected_subagent_id,
@@ -431,10 +643,11 @@ impl ActionCtx {
             spine_ui: self.spine_ui,
         };
         let loader = ConversationLoaderCtx {
+            role: self.role,
             project_id: self.thread.project_id,
             thread_target: self.thread_target,
             thread_epoch: self.thread_epoch,
-            set_snapshot,
+            set_snapshot: self.set_snapshot,
             awaiting_run_snapshot: self.awaiting_run_snapshot,
             deleted_conversations: self.deleted_conversations,
             catalog: self.composer.catalog,
@@ -443,39 +656,29 @@ impl ActionCtx {
             show_toast: self.show_toast,
             state: self.loader_state,
         };
-        setup_catalog_loader(
-            self.thread.project_id,
-            self.set_catalog,
-            self.set_catalog_load_seq,
-            catalog_rev,
-            self.model,
-            self.consent,
-            self.show_toast,
-        );
-        setup_pending_harness_selection(
-            self.composer.catalog,
-            self.catalog_load_seq,
-            self.model,
-            self.thread,
-            self.consent,
-            self.set_local_refresh,
-            self.show_toast,
-        );
+        setup_catalog_loader(self, catalog_rev);
+        setup_pending_harness_selection(self);
         setup_consent_model_fallback(self.composer.catalog, self.model, self.consent);
-        setup_project_reset(self, dictation, &reset_targets);
-        setup_thread_dictation_cancel(self.thread_target, self.materializer, dictation);
+        setup_project_reset_and_launch(self, dictation, &reset_targets, launch_ctx);
+        setup_thread_dictation_cancel(self.role, self.thread_target, self.materializer, dictation);
         setup_conversation_busy_composer_reset(
             self.composer.deleting_active,
             self.composer.open_popover,
             dictation,
         );
-        setup_conversation_loader(loader, ledger_rev, local_refresh);
+        setup_conversation_loader(loader, ledger_rev, self.local_refresh);
         setup_draft_sync(
+            self.role,
             self.draft_key,
             self.composer.draft_text,
             self.deleting_targets,
             self.deleted_conversations,
         );
+        if let Some(sp) = self.session_props
+            && self.role.syncs_url_conversation_id()
+        {
+            setup_session_url_sync(self, sp.url_state, set_url_state);
+        }
         let initial_pid = self.thread.project_id.get_untracked();
         if !initial_pid.is_empty() {
             join_in_flight_materialization(self, &initial_pid);
@@ -484,6 +687,7 @@ impl ActionCtx {
 
     fn build_schedules_ctx(&self, schedules_rev: ReadSignal<u64>) -> SchedulesControlCtx {
         let schedules_menu_open = self.schedules_menu_open;
+        let worktree_menu_open = self.worktree_menu_open;
         let stop_vm_confirm_open = self.stop_vm_confirm_open;
         let open_popover = self.composer.open_popover;
         SchedulesControlCtx {
@@ -494,10 +698,109 @@ impl ActionCtx {
             open: schedules_menu_open,
             on_open_toggle: Callback::new(move |()| {
                 stop_vm_confirm_open.set(false);
+                worktree_menu_open.set(false);
                 open_popover.set(ComposerPopover::None);
                 schedules_menu_open.update(|open| *open = !*open);
             }),
         }
+    }
+
+    fn build_session_controls_ctx(&self) -> Option<CodingSessionControlsCtx> {
+        let sp = self.session_props?;
+        if !self.role.supports_worktree_selector() {
+            return None;
+        }
+        let ctx = *self;
+        let worktree_disabled_running = Memo::new(move |_| {
+            ctx.composer.sending.get()
+                || (ctx.thread.active_conversation.with(Option::is_some)
+                    && ctx.thread.activity.get().is_active())
+        });
+        let worktree_switch_disabled = Memo::new(move |_| {
+            ctx.updating_worktree.get()
+                || ctx.composer.deleting_active.get()
+                || worktree_disabled_running.get()
+        });
+        let on_select_existing_worktree = Callback::new(move |wt_id: String| {
+            let pid = ctx.thread.project_id.get_untracked();
+            if pid.is_empty()
+                || ctx.updating_worktree.get_untracked()
+                || ctx.composer.sending.get_untracked()
+            {
+                return;
+            }
+            let Some(conv) = ctx.thread.active_conversation.get_untracked() else {
+                ctx.pending_worktree.set(WorktreeChoice::Existing(wt_id));
+                return;
+            };
+            if conv.worktree_id.as_deref() == Some(wt_id.as_str())
+                || ctx.thread.activity.get_untracked().is_active()
+            {
+                return;
+            }
+            spawn_session_worktree_update(
+                &ctx,
+                sp.on_worktrees_changed,
+                pid,
+                conv.id,
+                UpdateSessionWorktreeRequest {
+                    worktree_id: Some(wt_id),
+                    branch: None,
+                    create_worktree: false,
+                },
+            );
+        });
+
+        let on_create_worktree = Callback::new(move |branch: Option<String>| {
+            let pid = ctx.thread.project_id.get_untracked();
+            if pid.is_empty()
+                || ctx.updating_worktree.get_untracked()
+                || ctx.composer.sending.get_untracked()
+            {
+                return;
+            }
+            let active_conv = ctx.thread.active_conversation.get_untracked();
+            if active_conv.is_some() && ctx.thread.activity.get_untracked().is_active() {
+                return;
+            }
+            if let Some(conv) = active_conv {
+                spawn_session_worktree_update(
+                    &ctx,
+                    sp.on_worktrees_changed,
+                    pid,
+                    conv.id,
+                    UpdateSessionWorktreeRequest {
+                        worktree_id: None,
+                        branch,
+                        create_worktree: true,
+                    },
+                );
+            } else {
+                spawn_new_chat_worktree_create(&ctx, sp.on_worktrees_changed, pid, branch);
+            }
+        });
+
+        Some(CodingSessionControlsCtx {
+            is_managed_git: sp.is_managed_git,
+            worktrees: sp.worktrees,
+            active_conversation: self.thread.active_conversation,
+            pending_worktree: self.pending_worktree,
+            worktree_menu_open: self.worktree_menu_open,
+            updating_worktree: self.updating_worktree,
+            worktree_switch_disabled,
+            worktree_disabled_running,
+            sessions_mode: sp.sessions_mode,
+            terminal_count: sp.terminal_count,
+            on_select_existing_worktree,
+            on_create_worktree,
+            on_select_sessions_mode: sp.on_select_sessions_mode,
+            on_before_open_worktree_menu: Callback::new(move |()| {
+                ctx.schedules_menu_open.set(false);
+                ctx.stop_vm_confirm_open.set(false);
+                ctx.composer.open_popover.set(ComposerPopover::None);
+                sp.on_worktrees_changed.run(());
+            }),
+        })
     }
 
     fn build_owning_vm_ctx(&self) -> OwningVmControlCtx {
@@ -557,7 +860,7 @@ impl ActionCtx {
     fn build_railbar_ctx(
         &self,
         dictation: ManagerDictation,
-        schedules_rev: ReadSignal<u64>,
+        schedules_rev: Option<ReadSignal<u64>>,
     ) -> RailbarCtx {
         let ctx = *self;
         let toggling_board_notifications_id = Memo::new(move |_| {
@@ -625,6 +928,7 @@ impl ActionCtx {
             on_commit_delete: self.build_commit_delete_callback(dictation),
             on_keepalive_delete: self.build_keepalive_delete_callback(dictation),
             on_dismiss_stage_popovers: Callback::new(move |()| {
+                ctx.worktree_menu_open.set(false);
                 dismiss_all_stage_popovers(
                     ctx.schedules_menu_open,
                     ctx.stop_vm_confirm_open,
@@ -634,10 +938,12 @@ impl ActionCtx {
             show_toast: self.show_toast,
         });
         RailbarCtx {
+            role: self.role,
             project_id: self.thread.project_id,
             conversations: self.thread.conversations,
             active_conversation: self.thread.active_conversation,
-            schedules: self.build_schedules_ctx(schedules_rev),
+            schedules: schedules_rev.map(|rev| self.build_schedules_ctx(rev)),
+            session_controls: StoredValue::new(self.build_session_controls_ctx()),
             composer_popover: self.composer.open_popover,
             toggling_board_notifications_id,
             deleting_conversation_ids,
@@ -690,13 +996,70 @@ pub fn ManagerChatView(
     on_register_project: Callback<ProjectRecord>,
     on_edit_project: Callback<ProjectRecord>,
 ) -> impl IntoView {
-    let (ctx, dictation) = ActionCtx::init(
+    view! {
+        <ChatSessionView
+            surface=ChatSurfaceProps::Manager(ManagerOnlyProps {
+                projects,
+                schedules_rev,
+                on_select_project,
+                on_register_project,
+                on_edit_project,
+            })
+            active_project=active_project
+            ledger_rev=ledger_rev
+            catalog_rev=catalog_rev
+            set_url_state=set_url_state
+            show_toast=show_toast
+            voice_model=voice_model
+        />
+    }
+}
+
+#[component]
+pub fn CodingSessionChatView(
+    active_project: Memo<Option<ProjectRecord>>,
+    ledger_rev: ReadSignal<u64>,
+    catalog_rev: ReadSignal<u64>,
+    set_url_state: WriteSignal<UrlState>,
+    show_toast: Callback<(String, bool)>,
+    voice_model: VoiceModelStatus,
+    session_props: CodingSessionViewProps,
+) -> impl IntoView {
+    view! {
+        <ChatSessionView
+            surface=ChatSurfaceProps::CodingSession(session_props)
+            active_project=active_project
+            ledger_rev=ledger_rev
+            catalog_rev=catalog_rev
+            set_url_state=set_url_state
+            show_toast=show_toast
+            voice_model=voice_model
+        />
+    }
+}
+
+#[component]
+fn ChatSessionView(
+    surface: ChatSurfaceProps,
+    active_project: Memo<Option<ProjectRecord>>,
+    ledger_rev: ReadSignal<u64>,
+    catalog_rev: ReadSignal<u64>,
+    set_url_state: WriteSignal<UrlState>,
+    show_toast: Callback<(String, bool)>,
+    voice_model: VoiceModelStatus,
+) -> impl IntoView {
+    let role = surface.role();
+    let manager_props = surface.manager_props();
+    let (ctx, dictation) = ActionCtx::init(ActionCtxInit {
+        role,
+        session_props: surface.session_props(),
         active_project,
         ledger_rev,
         catalog_rev,
+        set_url_state,
         voice_model,
         show_toast,
-    );
+    });
     let composer_actions = ctx.build_composer_actions(dictation);
     let spine_callbacks = ctx.build_spine_callbacks(set_url_state);
     let on_stop_subagent = ctx.build_stop_subagent_callback();
@@ -721,10 +1084,12 @@ pub fn ManagerChatView(
             .with(|pending| pending.get(&(pid, cid)).copied())
     });
     let subagent_drawer_ctx = SubagentDrawerCtx {
+        role,
         inspected_id: ctx.inspected_subagent_id,
         detail: ctx.inspected_subagent_detail,
         project_id: ctx.thread.project_id,
         project_root: ctx.project_root,
+        worktree_id: ctx.worktree_id,
         conversation_id: active_conv_id,
         subagents: ctx.thread.subagents,
         ledger_rev,
@@ -735,12 +1100,20 @@ pub fn ManagerChatView(
         show_toast: ctx.show_toast,
     };
     let on_withdraw_queued =
-        build_withdraw_callback(ctx.thread, ctx.set_local_refresh, ctx.show_toast);
-    let railbar_ctx = ctx.build_railbar_ctx(dictation, schedules_rev);
+        build_withdraw_callback(role, ctx.thread, ctx.set_local_refresh, ctx.show_toast);
+    let railbar_ctx =
+        ctx.build_railbar_ctx(dictation, manager_props.map(|props| props.schedules_rev));
     let owning_vm_ctx = ctx.build_owning_vm_ctx();
     let railbar_state = RailbarState::new(railbar_ctx);
-    let transfer_modal_ctx =
-        ctx.build_transfer_modal_ctx(projects, dictation, on_register_project, on_select_project);
+    let transfer_modal_ctx = manager_props.map(|props| {
+        ctx.build_transfer_modal_ctx(
+            props.projects,
+            dictation,
+            props.on_register_project,
+            props.on_select_project,
+        )
+    });
+    let on_edit_project = manager_props.map(|props| props.on_edit_project);
 
     let stage_cls = move || manager_stage_class(railbar_state.collapsed.get());
 
@@ -748,6 +1121,7 @@ pub fn ManagerChatView(
         <div
             class=stage_cls
             on:click=move |_| {
+                ctx.worktree_menu_open.set(false);
                 dismiss_all_stage_popovers(
                     ctx.schedules_menu_open,
                     ctx.stop_vm_confirm_open,
@@ -762,9 +1136,11 @@ pub fn ManagerChatView(
             <RailbarDockAndDrawer ctx=railbar_ctx state=railbar_state />
             <StageUtilityBar ctx=railbar_ctx state=railbar_state owning_vm=owning_vm_ctx />
             <ScrollableThreadPane
+                role=role
                 active_project=active_project
                 thread=ctx.thread
                 project_root=ctx.project_root
+                worktree_id=ctx.worktree_id
                 pinned_to_bottom=ctx.pinned_to_bottom
                 quotes=ctx.composer.quotes
                 quote_popover=ctx.quote_popover
@@ -783,13 +1159,54 @@ pub fn ManagerChatView(
                             on_withdraw=on_withdraw_queued
                         />
                     </Show>
-                    <ManagerComposer signals=ctx.composer actions=composer_actions />
+                    <ManagerComposer
+                        role=role
+                        signals=ctx.composer
+                        updating_worktree=ctx.updating_worktree
+                        actions=composer_actions
+                    />
                 </div>
             </div>
-            <ConversationTransferModal ctx=transfer_modal_ctx />
+            {transfer_modal_ctx.map(|modal_ctx| {
+                view! { <ConversationTransferModal ctx=modal_ctx /> }
+            })}
             <SubagentInspectDrawer ctx=subagent_drawer_ctx />
         </div>
     }
+}
+
+fn derive_project_counter_active(
+    project_id: Memo<String>,
+    counts: RwSignal<HashMap<String, usize>>,
+) -> Memo<bool> {
+    Memo::new(move |_| {
+        let current_project = project_id.get();
+        counts.with(|pending| pending.get(&current_project).copied().unwrap_or(0) > 0)
+    })
+}
+
+fn begin_worktree_update(counts: RwSignal<HashMap<String, usize>>, pid: &str) {
+    counts.update(|pending| {
+        let entry = pending.entry(pid.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    });
+}
+
+fn end_worktree_update(counts: RwSignal<HashMap<String, usize>>, pid: &str) {
+    if counts.is_disposed() {
+        return;
+    }
+    counts.maybe_update(|pending| {
+        let Some(count) = pending.get_mut(pid) else {
+            return false;
+        };
+        if *count <= 1 {
+            pending.remove(pid).is_some()
+        } else {
+            *count -= 1;
+            true
+        }
+    });
 }
 
 fn derive_sending_memo(
@@ -878,11 +1295,15 @@ fn load_project_ui_state(pid: &str) -> ProjectUiState {
     }
 }
 
-fn load_project_selection(pid: &str) -> Option<ManagerConversationSettingsDto> {
-    load_project_ui_state(pid).manager_selection().cloned()
+fn load_project_selection(
+    role: ChatSurfaceRole,
+    pid: &str,
+) -> Option<ManagerConversationSettingsDto> {
+    load_project_ui_state(pid).chat_selection(role).cloned()
 }
 
 fn remember_project_selection(
+    role: ChatSurfaceRole,
     pid: &str,
     harness: &HarnessId,
     model: &str,
@@ -892,11 +1313,14 @@ fn remember_project_selection(
         return;
     }
     ProjectUiState::update(pid, |state| {
-        state.set_manager_selection(ManagerConversationSettingsDto {
-            harness: harness.clone(),
-            model: model.to_owned(),
-            reasoning_effort,
-        });
+        state.set_chat_selection(
+            role,
+            ManagerConversationSettingsDto {
+                harness: harness.clone(),
+                model: model.to_owned(),
+                reasoning_effort,
+            },
+        );
     });
 }
 
@@ -997,6 +1421,7 @@ fn cancel_animation_frame(slot: StoredValue<Option<AnimationFrameRequestHandle>,
 }
 
 fn apply_loaded_catalog(
+    role: ChatSurfaceRole,
     loaded: ManagerCatalogResponse,
     project_id: Memo<String>,
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
@@ -1012,7 +1437,7 @@ fn apply_loaded_catalog(
         return;
     };
     let pid = project_id.try_get_untracked().unwrap_or_default();
-    let stored = load_project_selection(&pid);
+    let stored = load_project_selection(role, &pid);
     let next = reconcile_catalog_selection(
         current_harness.as_ref(),
         &current_model,
@@ -1033,15 +1458,151 @@ fn apply_loaded_catalog(
     }
 }
 
-fn setup_catalog_loader(
-    project_id: Memo<String>,
-    set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
-    set_catalog_load_seq: WriteSignal<u64>,
-    catalog_rev: ReadSignal<u64>,
-    model_state: ManagerModelState,
-    consent: Option<HarnessConsentCtx>,
-    show_toast: Callback<(String, bool)>,
+fn derive_session_worktree_id(
+    role: ChatSurfaceRole,
+    active_conversation: Memo<Option<ManagerConversationDto>>,
+) -> Memo<Option<String>> {
+    Memo::new(move |_| {
+        (role == ChatSurfaceRole::CodingSession)
+            .then(|| {
+                active_conversation
+                    .with(|conv| conv.as_ref().and_then(|item| item.worktree_id.clone()))
+            })
+            .flatten()
+    })
+}
+
+fn worktree_reconciliation_request(
+    choice: &WorktreeChoice,
+    created_worktree_id: Option<&str>,
+) -> Option<UpdateSessionWorktreeRequest> {
+    match choice {
+        WorktreeChoice::Default => None,
+        WorktreeChoice::Existing(wt_id) => {
+            (created_worktree_id != Some(wt_id.as_str())).then(|| UpdateSessionWorktreeRequest {
+                worktree_id: Some(wt_id.clone()),
+                branch: None,
+                create_worktree: false,
+            })
+        }
+        WorktreeChoice::CreateNew { branch } => Some(UpdateSessionWorktreeRequest {
+            worktree_id: None,
+            branch: branch.clone(),
+            create_worktree: true,
+        }),
+    }
+}
+
+fn spawn_session_worktree_update(
+    ctx: &ActionCtx,
+    on_worktrees_changed: Callback<()>,
+    pid: String,
+    conv_id: i64,
+    req: UpdateSessionWorktreeRequest,
 ) {
+    let ctx = *ctx;
+    begin_worktree_update(ctx.updating_worktree_projects, &pid);
+    spawn_local(async move {
+        let outcome = api::update_session_worktree(&pid, conv_id, &req).await;
+        end_worktree_update(ctx.updating_worktree_projects, &pid);
+        let same_project =
+            ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+        match outcome {
+            Ok(_) => {
+                on_worktrees_changed.run(());
+                if same_project && !ctx.set_local_refresh.is_disposed() {
+                    ctx.set_local_refresh
+                        .update(|rev| *rev = rev.wrapping_add(1));
+                }
+            }
+            Err(err) => {
+                if same_project {
+                    ctx.show_toast.run((err.to_string(), true));
+                }
+            }
+        }
+    });
+}
+
+fn spawn_new_chat_worktree_create(
+    ctx: &ActionCtx,
+    on_worktrees_changed: Callback<()>,
+    pid: String,
+    branch: Option<String>,
+) {
+    let ctx = *ctx;
+    let origin_epoch = ctx.thread_epoch.get_untracked();
+    begin_worktree_update(ctx.updating_worktree_projects, &pid);
+    spawn_local(async move {
+        let outcome =
+            api::create_project_worktree(&pid, &CreateWorktreeRequest { name: None, branch }).await;
+        end_worktree_update(ctx.updating_worktree_projects, &pid);
+        let same_project =
+            ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+        match outcome {
+            Ok(created) => {
+                let label = worktree_branch_label(&created).to_owned();
+                on_worktrees_changed.run(());
+                if same_project {
+                    let same_epoch = ctx.thread_epoch.try_get_untracked() == Some(origin_epoch);
+                    let active_conv = ctx.thread.active_conversation.try_get_untracked().flatten();
+                    if same_epoch && active_conv.is_none() {
+                        if !ctx.pending_worktree.is_disposed() {
+                            ctx.pending_worktree
+                                .set(WorktreeChoice::Existing(created.id));
+                        }
+                    } else if let Some(conv) = active_conv {
+                        let was_origin_materialized = ctx
+                            .materialized_from_epoch
+                            .try_with_value(|slot| {
+                                slot.as_ref().is_some_and(|(mat_pid, mat_epoch, mat_id)| {
+                                    mat_pid == &pid
+                                        && *mat_epoch == origin_epoch
+                                        && *mat_id == conv.id
+                                })
+                            })
+                            .unwrap_or(false);
+                        if was_origin_materialized
+                            && !ctx
+                                .thread
+                                .activity
+                                .try_get_untracked()
+                                .is_some_and(ComposerActivity::is_active)
+                        {
+                            spawn_session_worktree_update(
+                                &ctx,
+                                on_worktrees_changed,
+                                pid,
+                                conv.id,
+                                UpdateSessionWorktreeRequest {
+                                    worktree_id: Some(created.id),
+                                    branch: None,
+                                    create_worktree: false,
+                                },
+                            );
+                        }
+                    }
+                    ctx.show_toast
+                        .run((format!("Created worktree {label}"), false));
+                }
+            }
+            Err(err) => {
+                if same_project {
+                    ctx.show_toast.run((err.to_string(), true));
+                }
+            }
+        }
+    });
+}
+
+fn setup_catalog_loader(ctx: &ActionCtx, catalog_rev: ReadSignal<u64>) {
+    let role = ctx.role;
+    let project_id = ctx.thread.project_id;
+    let set_catalog = ctx.set_catalog;
+    let set_catalog_load_seq = ctx.set_catalog_load_seq;
+    let model_state = ctx.model;
+    let consent = ctx.consent;
+    let show_toast = ctx.show_toast;
     let req_seq = RwSignal::new(0_u64);
     let load_catalog = Effect::new(move |_| {
         catalog_rev.track();
@@ -1055,6 +1616,7 @@ fn setup_catalog_loader(
             match outcome {
                 Ok(loaded) => {
                     apply_loaded_catalog(
+                        role,
                         loaded,
                         project_id,
                         set_catalog,
@@ -1074,15 +1636,12 @@ fn setup_catalog_loader(
     on_cleanup(move || load_catalog.stop());
 }
 
-fn setup_pending_harness_selection(
-    catalog: ReadSignal<Option<ManagerCatalogResponse>>,
-    catalog_load_seq: ReadSignal<u64>,
-    model: ManagerModelState,
-    thread: ThreadSignals,
-    consent: Option<HarnessConsentCtx>,
-    set_local_refresh: WriteSignal<u64>,
-    show_toast: Callback<(String, bool)>,
-) {
+fn setup_pending_harness_selection(ctx: &ActionCtx) {
+    let ctx = *ctx;
+    let catalog = ctx.composer.catalog;
+    let catalog_load_seq = ctx.catalog_load_seq;
+    let model = ctx.model;
+    let consent = ctx.consent;
     let select_unlocked = Effect::new(move |prev: Option<Option<(HarnessId, u64)>>| {
         let target = model.pending_select_harness.get()?;
         let seq = catalog_load_seq.get();
@@ -1090,7 +1649,7 @@ fn setup_pending_harness_selection(
             Some((prev_target, baseline)) if prev_target == target => baseline,
             _ => seq,
         };
-        if consent.is_some_and(|ctx| ctx.is_loaded() && !ctx.is_allowed(&target)) {
+        if consent.is_some_and(|c| c.is_loaded() && !c.is_allowed(&target)) {
             model.pending_select_harness.set(None);
             return None;
         }
@@ -1121,17 +1680,9 @@ fn setup_pending_harness_selection(
             model
                 .prefs
                 .update(|prefs| prefs.record_recent(picked.harness.clone(), &picked.id));
-            let pid = thread.project_id.get_untracked();
-            remember_project_selection(&pid, &picked.harness, &picked.id, next_effort);
-            persist_conversation_settings(
-                thread,
-                picked.harness,
-                picked.id,
-                next_effort,
-                consent,
-                set_local_refresh,
-                show_toast,
-            );
+            let pid = ctx.thread.project_id.get_untracked();
+            remember_project_selection(ctx.role, &pid, &picked.harness, &picked.id, next_effort);
+            persist_conversation_settings(&ctx, picked.harness, picked.id, next_effort);
             return None;
         }
         if seq > baseline_seq && !discovering {
@@ -1173,15 +1724,56 @@ fn try_switch_thread_target(
     true
 }
 
-fn setup_project_reset(ctx: &ActionCtx, dictation: ManagerDictation, targets: &ResetTargets) {
+fn enter_new_chat(ctx: &ActionCtx, pid: &str, worktree: WorktreeChoice) {
+    if !pid.is_empty() {
+        ProjectUiState::update(pid, |state| state.set_chat_new_chat(ctx.role));
+        if ctx.materializer.detach_for_new_chat(ctx.role, pid) {
+            save_chat_draft(ctx.role, pid, None, "");
+            ctx.composer.draft_text.set(String::new());
+            ctx.composer.quotes.set(Vec::new());
+            ctx.composer.attachments.clear();
+        }
+    }
+    ctx.pending_worktree.set(worktree);
+    ctx.spine_ui.reset();
+    switch_thread_target(ctx.thread_target, ctx.thread_epoch, ThreadTarget::NewChat);
+    let stored = load_project_selection(ctx.role, pid);
+    let next = ctx.snapshot.with_untracked(|snap| {
+        let snapshot_fallback = snapshot_fallback_for_project(snap.as_ref(), pid);
+        ctx.composer.catalog.with_untracked(|cat| {
+            resolve_new_chat_selection(
+                stored.as_ref(),
+                snapshot_fallback,
+                cat.as_ref(),
+                consent_allows_untracked(ctx.consent),
+            )
+        })
+    });
+    if let Some(resolved) = next {
+        apply_model_selection_if_alive(ctx.model, Some(resolved));
+    }
+}
+
+fn setup_project_reset_and_launch(
+    ctx: &ActionCtx,
+    dictation: ManagerDictation,
+    targets: &ResetTargets,
+    launch_ctx: Option<HeadlessChatLaunchCtx>,
+) {
     let ctx = *ctx;
     let targets = *targets;
     let project_id = ctx.thread.project_id;
-    let reset_effect = Effect::new(move |previous: Option<String>| {
+    let reset_and_launch = Effect::new(move |previous: Option<String>| {
         let pid = project_id.get();
-        if let Some(prev) = previous
-            && prev != pid
-        {
+        if let Some(lc) = launch_ctx {
+            lc.track_pending();
+        }
+        let project_changed = previous.as_deref().is_some_and(|prev| prev != pid);
+        let pending_launch = (!pid.is_empty())
+            .then(|| launch_ctx.and_then(|lc| lc.take_for_project(&pid)))
+            .flatten();
+
+        if project_changed {
             dictation.cancel();
             targets.set_snapshot.set(None);
             targets.set_stopping.set(false);
@@ -1194,6 +1786,7 @@ fn setup_project_reset(ctx: &ActionCtx, dictation: ManagerDictation, targets: &R
             targets.attachments.reset_for_project_switch(&pid);
             targets.open_popover.set(ComposerPopover::None);
             targets.schedules_menu_open.set(false);
+            targets.worktree_menu_open.set(false);
             targets.stop_vm_confirm_open.set(false);
             targets.transfer_modal_conv_id.set(None);
             targets.inspected_subagent_id.set(None);
@@ -1207,13 +1800,19 @@ fn setup_project_reset(ctx: &ActionCtx, dictation: ManagerDictation, targets: &R
             targets.pinned_to_bottom.set(true);
             targets.spine_ui.reset();
             ctx.model.pending_select_harness.set(None);
+            if let Some(req) = pending_launch {
+                enter_new_chat(&ctx, &pid, req.worktree);
+                request_animation_frame(focus_composer_input);
+                return pid;
+            }
+            targets.pending_worktree.set(WorktreeChoice::Default);
             let next_ui = load_project_ui_state(&pid);
             let next_model = if pid.is_empty() {
                 None
             } else {
                 ctx.composer.catalog.with_untracked(|cat| {
                     resolve_new_chat_selection(
-                        next_ui.manager_selection(),
+                        next_ui.chat_selection(ctx.role),
                         None,
                         cat.as_ref(),
                         consent_allows_untracked(ctx.consent),
@@ -1223,22 +1822,117 @@ fn setup_project_reset(ctx: &ActionCtx, dictation: ManagerDictation, targets: &R
             if !apply_model_selection(ctx.model, next_model) {
                 return pid;
             }
-            let saved = next_ui.manager_target();
-            switch_thread_target(
-                targets.thread_target,
-                targets.thread_epoch,
-                ThreadTarget::from_persisted(saved),
+            let url_cid = ctx
+                .session_props
+                .filter(|_| ctx.role.syncs_url_conversation_id())
+                .and_then(|sp| {
+                    sp.url_state
+                        .with_untracked(UrlState::sessions_chat_conversation_id)
+                });
+            let next_target = url_cid.map_or_else(
+                || ThreadTarget::from_persisted(next_ui.chat_target(ctx.role)),
+                ThreadTarget::Selected,
             );
+            switch_thread_target(targets.thread_target, targets.thread_epoch, next_target);
             if !pid.is_empty() {
                 join_in_flight_materialization(&ctx, &pid);
             }
+        } else if let Some(req) = pending_launch {
+            enter_new_chat(&ctx, &pid, req.worktree);
+            request_animation_frame(focus_composer_input);
         }
         pid
     });
-    on_cleanup(move || reset_effect.stop());
+    on_cleanup(move || reset_and_launch.stop());
+}
+
+fn resolve_inbound_url_thread_target(
+    prev_url_cid: Option<i64>,
+    current_url_cid: Option<i64>,
+    current_target: ThreadTarget,
+    active_conversation_id: Option<i64>,
+) -> Option<ThreadTarget> {
+    if prev_url_cid == current_url_cid {
+        return None;
+    }
+    match current_url_cid {
+        Some(cid) => match current_target {
+            ThreadTarget::Selected(selected) if selected == cid => None,
+            ThreadTarget::Latest if active_conversation_id == Some(cid) => None,
+            ThreadTarget::Latest | ThreadTarget::Selected(_) | ThreadTarget::NewChat => {
+                Some(ThreadTarget::Selected(cid))
+            }
+        },
+        None => match current_target {
+            ThreadTarget::Selected(_) => Some(ThreadTarget::Latest),
+            ThreadTarget::Latest | ThreadTarget::NewChat => None,
+        },
+    }
+}
+
+fn setup_session_url_sync(
+    ctx: &ActionCtx,
+    url_state: ReadSignal<UrlState>,
+    set_url_state: WriteSignal<UrlState>,
+) {
+    let ctx = *ctx;
+    let inbound_sync = Effect::new(move |prev: Option<(Option<String>, Option<i64>)>| {
+        let current = url_state.with(|state| {
+            (
+                state.project_id().map(str::to_owned),
+                state.sessions_chat_conversation_id(),
+            )
+        });
+        if let Some((prev_pid, prev_cid)) = prev
+            && prev_pid == current.0
+            && current.0.as_deref() == Some(ctx.thread.project_id.get_untracked().as_str())
+        {
+            let current_target = ctx.thread_target.get_untracked();
+            let active_cid = ctx
+                .thread
+                .active_conversation
+                .with_untracked(|conv| conv.as_ref().map(|item| item.id));
+            if let Some(next_target) =
+                resolve_inbound_url_thread_target(prev_cid, current.1, current_target, active_cid)
+            {
+                ctx.spine_ui.reset();
+                switch_thread_target(ctx.thread_target, ctx.thread_epoch, next_target);
+            }
+        }
+        current
+    });
+    let outbound_sync = Effect::new(move |_| {
+        let pid = ctx.thread.project_id.get();
+        if pid.is_empty() {
+            return;
+        }
+        let target = ctx.thread_target.get();
+        let active_cid = ctx
+            .thread
+            .active_conversation
+            .with(|conv| conv.as_ref().map(|item| item.id));
+        let desired_cid = match target {
+            ThreadTarget::NewChat => None,
+            ThreadTarget::Selected(cid) => Some(cid),
+            ThreadTarget::Latest => active_cid,
+        };
+        let needs_update = url_state.with_untracked(|state| {
+            state.is_headless_chat_mode()
+                && state.project_id() == Some(pid.as_str())
+                && state.sessions_chat_conversation_id() != desired_cid
+        });
+        if needs_update {
+            set_url_state.update(|state| state.set_sessions_chat_conversation_id(desired_cid));
+        }
+    });
+    on_cleanup(move || {
+        inbound_sync.stop();
+        outbound_sync.stop();
+    });
 }
 
 fn setup_thread_dictation_cancel(
+    role: ChatSurfaceRole,
     thread_target: RwSignal<ThreadTarget>,
     materializer: ManagerMaterializerCtx,
     dictation: ManagerDictation,
@@ -1248,7 +1942,7 @@ fn setup_thread_dictation_cancel(
         if previous.is_some_and(|prev| prev != current) {
             let skip_cancel = matches!(
                 current,
-                ThreadTarget::Selected(id) if materializer.take_skip_dictation_cancel(id)
+                ThreadTarget::Selected(id) if materializer.take_skip_dictation_cancel(role, id)
             );
             if !skip_cancel {
                 dictation.cancel();
@@ -1405,13 +2099,13 @@ fn apply_conversation_snapshot(
     let active_id = resp.active_conversation.as_ref().map(|conv| conv.id);
     if target != ThreadTarget::NewChat {
         ProjectUiState::update(pid, |state| {
-            state.set_manager_conversation_id(active_id);
+            state.set_chat_conversation_id(ctx.role, active_id);
         });
     }
     let Some(current_effort) = ctx.model_state.effort.try_get_untracked() else {
         return false;
     };
-    let stored = load_project_selection(pid);
+    let stored = load_project_selection(ctx.role, pid);
     let Some(plan) = ctx.catalog.try_with_untracked(|cat| {
         plan_snapshot_selection(
             target,
@@ -1426,7 +2120,13 @@ fn apply_conversation_snapshot(
     };
     if let Some(next) = plan.selection {
         if plan.persist_to_project {
-            remember_project_selection(pid, &next.harness, &next.model, next.reasoning_effort);
+            remember_project_selection(
+                ctx.role,
+                pid,
+                &next.harness,
+                &next.model,
+                next.reasoning_effort,
+            );
         }
         if !apply_model_selection(ctx.model_state, Some(next)) {
             return false;
@@ -1521,6 +2221,7 @@ impl Drop for FetchInFlightGuard {
 
 #[derive(Clone, Copy)]
 struct ConversationLoaderCtx {
+    role: ChatSurfaceRole,
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
@@ -1550,7 +2251,7 @@ fn spawn_conversation_fetch_loop(
             generation,
         };
         loop {
-            let outcome = api::fetch_manager_conversation(&pid, requested_id).await;
+            let outcome = api::fetch_conversation(ctx.role, &pid, requested_id).await;
             let same_generation = ctx
                 .state
                 .try_get_value()
@@ -1569,7 +2270,7 @@ fn spawn_conversation_fetch_loop(
                 Err(ClientApiError::Server { status: 404, .. }) if requested_id.is_some() => {
                     clear_awaiting_snapshot(ctx.awaiting_run_snapshot, &pid, target, requested_id);
                     ProjectUiState::update(&pid, |state| {
-                        state.set_manager_conversation_id(None);
+                        state.set_chat_conversation_id(ctx.role, None);
                     });
                     update_loader_state(ctx.state, |slot| slot.mark_idle_if_generation(generation));
                     switch_thread_target(ctx.thread_target, ctx.thread_epoch, ThreadTarget::Latest);
@@ -1671,6 +2372,7 @@ fn derive_draft_key(
 }
 
 fn setup_draft_sync(
+    role: ChatSurfaceRole,
     draft_key: Memo<Option<DraftKey>>,
     draft_text: RwSignal<String>,
     deleting_targets: RwSignal<HashSet<(String, i64)>>,
@@ -1681,7 +2383,7 @@ fn setup_draft_sync(
         let prev_key = loaded_key.flatten();
         if current_key != prev_key {
             let next_text = current_key.as_ref().map_or_else(String::new, |key| {
-                load_manager_draft(&key.project_id, key.conversation_id)
+                load_chat_draft(role, &key.project_id, key.conversation_id)
             });
             if draft_text.get_untracked() != next_text {
                 draft_text.set(next_text);
@@ -1700,7 +2402,7 @@ fn setup_draft_sync(
                 )
             });
             if !blocked_by_delete {
-                save_manager_draft(&key.project_id, key.conversation_id, &text);
+                save_chat_draft(role, &key.project_id, key.conversation_id, &text);
             }
         }
         current_key
@@ -1944,40 +2646,39 @@ fn derive_thread_signals(
 }
 
 fn persist_conversation_settings(
-    thread: ThreadSignals,
+    ctx: &ActionCtx,
     harness: HarnessId,
     model: String,
     effort: ReasoningEffortLevel,
-    consent: Option<HarnessConsentCtx>,
-    set_local_refresh: WriteSignal<u64>,
-    show_toast: Callback<(String, bool)>,
 ) {
-    let Some(conv) = thread.active_conversation.get_untracked() else {
+    let ctx = *ctx;
+    let Some(conv) = ctx.thread.active_conversation.get_untracked() else {
         return;
     };
-    let pid = thread.project_id.get_untracked();
+    let pid = ctx.thread.project_id.get_untracked();
     let req = UpdateManagerSettingsRequest {
         harness: harness.clone(),
         model,
         reasoning_effort: effort,
     };
     spawn_local(async move {
-        let outcome = api::update_manager_settings(&pid, conv.id, &req).await;
-        if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
+        let outcome = api::update_conversation_settings(ctx.role, &pid, conv.id, &req).await;
+        if ctx.thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
             return;
         }
         match outcome {
             Ok(_) => {
-                if set_local_refresh.is_disposed() {
+                if ctx.set_local_refresh.is_disposed() {
                     return;
                 }
-                set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                ctx.set_local_refresh
+                    .update(|rev| *rev = rev.wrapping_add(1));
             }
             Err(err) => {
-                if !consent
-                    .is_some_and(|ctx| ctx.handle_consent_required_error(&err, Some(harness), None))
-                {
-                    show_toast.run((err.to_string(), true));
+                if !ctx.consent.is_some_and(|consent_ctx| {
+                    consent_ctx.handle_consent_required_error(&err, Some(harness), None)
+                }) {
+                    ctx.show_toast.run((err.to_string(), true));
                 }
             }
         }
@@ -1986,12 +2687,9 @@ fn persist_conversation_settings(
 
 impl ActionCtx {
     fn build_composer_actions(&self, dictation: ManagerDictation) -> ComposerActions {
-        let thread = self.thread;
+        let ctx = *self;
         let model = self.model;
         let open_popover = self.composer.open_popover;
-        let consent = self.consent;
-        let set_local_refresh = self.set_local_refresh;
-        let show_toast = self.show_toast;
 
         let select_model = Callback::new(move |picked: ManagerModelDto| {
             let current_effort = model.effort.get_untracked();
@@ -2007,18 +2705,10 @@ impl ActionCtx {
             model
                 .prefs
                 .update(|prefs| prefs.record_recent(picked.harness.clone(), &picked.id));
-            let pid = thread.project_id.get_untracked();
-            remember_project_selection(&pid, &picked.harness, &picked.id, next_effort);
+            let pid = ctx.thread.project_id.get_untracked();
+            remember_project_selection(ctx.role, &pid, &picked.harness, &picked.id, next_effort);
             open_popover.set(ComposerPopover::None);
-            persist_conversation_settings(
-                thread,
-                picked.harness,
-                picked.id,
-                next_effort,
-                consent,
-                set_local_refresh,
-                show_toast,
-            );
+            persist_conversation_settings(&ctx, picked.harness, picked.id, next_effort);
         });
 
         let select_effort = Callback::new(move |next_effort: ReasoningEffortLevel| {
@@ -2029,21 +2719,14 @@ impl ActionCtx {
             if let Some(harness) = h
                 && !m.is_empty()
             {
-                let pid = thread.project_id.get_untracked();
-                remember_project_selection(&pid, &harness, &m, next_effort);
-                persist_conversation_settings(
-                    thread,
-                    harness,
-                    m,
-                    next_effort,
-                    consent,
-                    set_local_refresh,
-                    show_toast,
-                );
+                let pid = ctx.thread.project_id.get_untracked();
+                remember_project_selection(ctx.role, &pid, &harness, &m, next_effort);
+                persist_conversation_settings(&ctx, harness, m, next_effort);
             }
         });
 
         let schedules_menu_open = self.schedules_menu_open;
+        let worktree_menu_open = self.worktree_menu_open;
         let stop_vm_confirm_open = self.stop_vm_confirm_open;
 
         ComposerActions {
@@ -2055,13 +2738,15 @@ impl ActionCtx {
             stop: self.build_stop_callback(dictation),
             composer_blur: self.build_composer_blur_callback(dictation),
             close_stage_popovers: Callback::new(move |()| {
+                worktree_menu_open.set(false);
                 close_stage_popovers(schedules_menu_open, stop_vm_confirm_open);
             }),
-            show_toast,
+            show_toast: self.show_toast,
         }
     }
 
     fn build_refresh_catalog_callback(&self) -> Callback<()> {
+        let role = self.role;
         let project_id = self.thread.project_id;
         let model = self.model;
         let consent = self.consent;
@@ -2083,6 +2768,7 @@ impl ActionCtx {
                 match outcome {
                     Ok(loaded) => {
                         apply_loaded_catalog(
+                            role,
                             loaded,
                             project_id,
                             set_catalog,
@@ -2116,6 +2802,7 @@ impl ActionCtx {
         Callback::new(move |()| {
             if ctx.composer.sending.get_untracked()
                 || ctx.composer.deleting_active.get_untracked()
+                || ctx.updating_worktree.get_untracked()
                 || send_block_reason(
                     ctx.composer.attachments.has_uploading_untracked(),
                     ctx.composer.attachments.has_failed_untracked(),
@@ -2147,8 +2834,7 @@ impl ActionCtx {
             let draft = ctx.composer.draft_text.get_untracked();
             let quotes = ctx.composer.quotes.get_untracked();
             let content = compose_message_content(&quotes, &draft);
-            let has_ready_attachments = ctx.composer.attachments.has_ready_untracked();
-            if content.trim().is_empty() && !has_ready_attachments {
+            if content.trim().is_empty() && !ctx.composer.attachments.has_ready_untracked() {
                 return;
             }
             let staged_attachments = ctx.composer.attachments.take_ready_for_send();
@@ -2161,44 +2847,36 @@ impl ActionCtx {
             let origin_draft_key = ctx.draft_key.get_untracked();
             let pending_materialization = target_conv_id
                 .is_none()
-                .then(|| ctx.materializer.claim_for_send(&pid))
+                .then(|| ctx.materializer.claim_for_send(ctx.role, &pid))
                 .flatten();
-            let h = ctx.model.harness.get_untracked();
-            let m = ctx.model.model_id.get_untracked();
-            let e = ctx.model.effort.get_untracked();
-            let req = SendManagerMessageRequest {
-                conversation_id: target_conv_id,
-                content,
-                attachment_ids,
-                harness: h,
-                model: (!m.is_empty()).then_some(m),
-                reasoning_effort: (e != ReasoningEffortLevel::Unknown).then_some(e),
-            };
+            let req = build_send_request(&ctx, target_conv_id, content, attachment_ids);
+            let session_worktree_fields = capture_session_worktree_fields(&ctx, target_conv_id);
             ctx.composer.draft_text.set(String::new());
             if let Some(key) = &origin_draft_key {
-                save_manager_draft(&key.project_id, key.conversation_id, "");
+                save_chat_draft(ctx.role, &key.project_id, key.conversation_id, "");
             }
             ctx.composer.quotes.set(Vec::new());
             ctx.sending_targets
                 .maybe_update(|pending| pending.insert((pid.clone(), origin_thread)));
             ctx.composer.open_popover.set(ComposerPopover::None);
+            ctx.worktree_menu_open.set(false);
             spawn_local(async move {
-                let mut req = req;
-                let mut materialized_conv = None;
-                if let Some(waiter) = pending_materialization
-                    && let MaterializationOutcome::Created { conversation, .. } = waiter.await
-                {
-                    req.conversation_id = Some(conversation.id);
-                    materialized_conv = Some(conversation);
-                }
-                let outcome = api::send_manager_message(&pid, &req).await;
+                let (mut req, materialized_conv, outcome) = dispatch_conversation_send(
+                    &ctx,
+                    &pid,
+                    origin_epoch,
+                    req,
+                    pending_materialization,
+                    session_worktree_fields,
+                )
+                .await;
                 let origin = SendOrigin {
                     project_id: &pid,
                     thread: origin_thread,
                     epoch: origin_epoch,
                     draft_key: origin_draft_key.as_ref(),
                     materialized: materialized_conv,
-                    requested_harness: req.harness,
+                    requested_harness: req.harness.take(),
                 };
                 handle_send_outcome(&ctx, origin, saved, outcome);
             });
@@ -2206,6 +2884,7 @@ impl ActionCtx {
     }
 
     fn build_stop_callback(&self, dictation: ManagerDictation) -> Callback<()> {
+        let role = self.role;
         let thread = self.thread;
         let composer = self.composer;
         let draft_key = self.draft_key;
@@ -2237,7 +2916,7 @@ impl ActionCtx {
             };
             set_stopping.set(true);
             spawn_local(async move {
-                let outcome = api::stop_manager_conversation(&pid, conv.id).await;
+                let outcome = api::stop_conversation(role, &pid, conv.id).await;
                 let same_project =
                     thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
                 let same_conversation =
@@ -2258,13 +2937,13 @@ impl ActionCtx {
                                 composer
                                     .draft_text
                                     .try_get_untracked()
-                                    .unwrap_or_else(|| load_manager_draft(&pid, Some(conv.id)))
+                                    .unwrap_or_else(|| load_chat_draft(role, &pid, Some(conv.id)))
                             } else {
-                                load_manager_draft(&pid, Some(conv.id))
+                                load_chat_draft(role, &pid, Some(conv.id))
                             };
                             let (merged, added_prefix_utf16) =
                                 prepend_demoted_messages(&existing, &resp.demoted_messages);
-                            save_manager_draft(&pid, Some(conv.id), &merged);
+                            save_chat_draft(role, &pid, Some(conv.id), &merged);
                             if same_conversation && !composer.draft_text.is_disposed() {
                                 let merged_utf16 = merged.encode_utf16().count();
                                 composer.draft_text.set(merged);
@@ -2347,6 +3026,7 @@ impl ActionCtx {
         kind: ForkManagerContinuationKind,
         draft_branch: Option<DraftBranchPayload>,
     ) {
+        let role = self.role;
         let thread = self.thread;
         let model = self.model;
         let composer = self.composer;
@@ -2375,18 +3055,18 @@ impl ActionCtx {
             reasoning_effort: (e != ReasoningEffortLevel::Unknown).then_some(e),
         };
         spawn_local(async move {
-            let outcome = api::fork_manager_conversation(&pid, conv.id, &req).await;
+            let outcome = api::fork_conversation(role, &pid, conv.id, &req).await;
             if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
                 return;
             }
             match outcome {
                 Ok(resp) => {
                     if let Some(draft) = draft_branch.as_ref() {
-                        save_manager_draft(&pid, Some(resp.conversation.id), &draft.content);
+                        save_chat_draft(role, &pid, Some(resp.conversation.id), &draft.content);
                     }
                     if thread_epoch.try_get_untracked() == Some(origin_epoch) {
                         ProjectUiState::update(&pid, |state| {
-                            state.set_manager_conversation_id(Some(resp.conversation.id));
+                            state.set_chat_conversation_id(role, Some(resp.conversation.id));
                         });
                         if spine_ui.expanded.try_get_untracked().is_some() {
                             spine_ui.reset();
@@ -2433,6 +3113,7 @@ impl ActionCtx {
     }
 
     fn build_recover_turn_callback(&self) -> Callback<(i64, RecoverManagerTurnMode)> {
+        let role = self.role;
         let thread = self.thread;
         let model = self.model;
         let awaiting_run_snapshot = self.awaiting_run_snapshot;
@@ -2472,7 +3153,7 @@ impl ActionCtx {
                     target_block_id,
                 };
                 spawn_local(async move {
-                    let outcome = api::recover_manager_conversation(&pid, conv.id, &req).await;
+                    let outcome = api::recover_conversation(role, &pid, conv.id, &req).await;
                     if !recovering_targets.is_disposed() {
                         recovering_targets.maybe_update(|pending| pending.remove(&key).is_some());
                     }
@@ -2509,6 +3190,7 @@ impl ActionCtx {
     }
 
     fn build_stop_subagent_callback(&self) -> Callback<i64> {
+        let role = self.role;
         let thread = self.thread;
         let set_snapshot = self.set_snapshot;
         let inspected_detail = self.inspected_subagent_detail;
@@ -2525,7 +3207,7 @@ impl ActionCtx {
             }
             stopping_ids.maybe_update(|set| set.insert(subagent_id));
             spawn_local(async move {
-                let outcome = api::stop_manager_subagent(&pid, conv.id, subagent_id).await;
+                let outcome = api::stop_subagent(role, &pid, conv.id, subagent_id).await;
                 let same_project =
                     thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
                 let same_conversation = same_project
@@ -2570,7 +3252,7 @@ impl ActionCtx {
         Callback::new(move |cid: i64| {
             let pid = ctx.thread.project_id.get_untracked();
             ProjectUiState::update(&pid, |state| {
-                state.set_manager_conversation_id(Some(cid));
+                state.set_chat_conversation_id(ctx.role, Some(cid));
             });
             ctx.spine_ui.reset();
             switch_thread_target(
@@ -2585,33 +3267,7 @@ impl ActionCtx {
         let ctx = *self;
         Callback::new(move |()| {
             let pid = ctx.thread.project_id.get_untracked();
-            let was_new_chat = ctx.thread_target.get_untracked() == ThreadTarget::NewChat;
-            if !pid.is_empty() {
-                ProjectUiState::update(&pid, ProjectUiState::set_manager_new_chat);
-                if was_new_chat && ctx.materializer.detach_for_new_chat(&pid) {
-                    save_manager_draft(&pid, None, "");
-                    ctx.composer.draft_text.set(String::new());
-                    ctx.composer.quotes.set(Vec::new());
-                    ctx.composer.attachments.clear();
-                }
-            }
-            ctx.spine_ui.reset();
-            switch_thread_target(ctx.thread_target, ctx.thread_epoch, ThreadTarget::NewChat);
-            let stored = load_project_selection(&pid);
-            let next = ctx.snapshot.with_untracked(|snap| {
-                let snapshot_fallback = snapshot_fallback_for_project(snap.as_ref(), &pid);
-                ctx.composer.catalog.with_untracked(|cat| {
-                    resolve_new_chat_selection(
-                        stored.as_ref(),
-                        snapshot_fallback,
-                        cat.as_ref(),
-                        consent_allows_untracked(ctx.consent),
-                    )
-                })
-            });
-            if let Some(resolved) = next {
-                apply_model_selection_if_alive(ctx.model, Some(resolved));
-            }
+            enter_new_chat(&ctx, &pid, WorktreeChoice::Default);
         })
     }
 
@@ -2630,7 +3286,7 @@ impl ActionCtx {
             ctx.deleting_targets
                 .maybe_update(|pending| pending.insert((pid.clone(), cid)));
             spawn_local(async move {
-                let outcome = api::delete_manager_conversation(&pid, cid).await;
+                let outcome = api::delete_conversation(ctx.role, &pid, cid).await;
                 if !ctx.deleting_targets.is_disposed() {
                     ctx.deleting_targets
                         .maybe_update(|pending| pending.remove(&(pid.clone(), cid)));
@@ -2665,7 +3321,7 @@ impl ActionCtx {
             if pid.is_empty() {
                 return;
             }
-            api::delete_manager_conversation_keepalive(&pid, cid);
+            api::delete_conversation_keepalive(ctx.role, &pid, cid);
             let same_project =
                 ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
             apply_deleted_conversation(&ctx, dictation, &pid, cid, same_project, false);
@@ -2780,7 +3436,7 @@ impl ActionCtx {
         let ctx = *self;
         Callback::new(move |(cid, title): (i64, String)| {
             ctx.run_title_mutation(ctx.renaming_targets, cid, move |pid, conv_id| async move {
-                api::rename_manager_conversation(&pid, conv_id, &title)
+                api::rename_conversation(ctx.role, &pid, conv_id, &title)
                     .await
                     .map(|response| response.title)
             });
@@ -2794,7 +3450,7 @@ impl ActionCtx {
                 ctx.regenerating_title_targets,
                 cid,
                 move |pid, conv_id| async move {
-                    api::regenerate_manager_title(&pid, conv_id)
+                    api::regenerate_conversation_title(ctx.role, &pid, conv_id)
                         .await
                         .map(|response| response.title)
                 },
@@ -2840,19 +3496,20 @@ fn apply_transferred_conversation(
             project_id: source_pid.clone(),
             conversation_id: Some(completed.source_conv_id),
         };
-        let existing_draft = if ctx.draft_key.try_get_untracked().flatten().as_ref()
-            == Some(&source_key)
-        {
-            ctx.composer
-                .draft_text
-                .try_get_untracked()
-                .unwrap_or_else(|| load_manager_draft(&source_pid, Some(completed.source_conv_id)))
-        } else {
-            load_manager_draft(&source_pid, Some(completed.source_conv_id))
-        };
+        let existing_draft =
+            if ctx.draft_key.try_get_untracked().flatten().as_ref() == Some(&source_key) {
+                ctx.composer
+                    .draft_text
+                    .try_get_untracked()
+                    .unwrap_or_else(|| {
+                        load_chat_draft(ctx.role, &source_pid, Some(completed.source_conv_id))
+                    })
+            } else {
+                load_chat_draft(ctx.role, &source_pid, Some(completed.source_conv_id))
+            };
         let merged_draft = merge_moved_draft(&existing_draft, &completed.demoted_messages);
         if !merged_draft.is_empty() {
-            save_manager_draft(&target_pid, Some(target_conv_id), &merged_draft);
+            save_chat_draft(ctx.role, &target_pid, Some(target_conv_id), &merged_draft);
         }
         if !completed.demoted_attachments.is_empty() {
             if completed.should_navigate {
@@ -2878,7 +3535,7 @@ fn apply_transferred_conversation(
     if completed.should_navigate {
         ProjectUiState::update(&target_pid, |state| {
             state.set_stage(Stage::Manager);
-            state.set_manager_conversation_id(Some(target_conv_id));
+            state.set_chat_conversation_id(ctx.role, Some(target_conv_id));
         });
         if !ctx.transfer_modal_conv_id.is_disposed()
             && ctx.transfer_modal_conv_id.get_untracked() == Some(completed.source_conv_id)
@@ -2955,7 +3612,7 @@ fn apply_deleted_conversation(
         ctx.deleted_conversations
             .maybe_update(|deleted| deleted.insert((pid.to_owned(), cid)));
     }
-    save_manager_draft(pid, Some(cid), "");
+    save_chat_draft(ctx.role, pid, Some(cid), "");
     if !ctx.awaiting_run_snapshot.is_disposed() {
         ctx.awaiting_run_snapshot
             .maybe_update(|pending| pending.remove(&(pid.to_owned(), cid)));
@@ -2970,8 +3627,8 @@ fn apply_deleted_conversation(
     }
     if !same_project || ctx.set_snapshot.is_disposed() {
         ProjectUiState::update(pid, |state| {
-            if state.manager_conversation_id() == Some(cid) {
-                state.set_manager_conversation_id(None);
+            if state.chat_conversation_id(ctx.role) == Some(cid) {
+                state.set_chat_conversation_id(ctx.role, None);
             }
         });
         return;
@@ -3015,7 +3672,7 @@ fn apply_deleted_conversation(
             .flatten();
 
         ProjectUiState::update(pid, |state| {
-            state.set_manager_conversation_id(next_conv_id);
+            state.set_chat_conversation_id(ctx.role, next_conv_id);
         });
 
         ctx.set_snapshot.update(|snap| {
@@ -3029,8 +3686,8 @@ fn apply_deleted_conversation(
         switch_thread_target(ctx.thread_target, ctx.thread_epoch, next_target);
     } else {
         ProjectUiState::update(pid, |state| {
-            if state.manager_conversation_id() == Some(cid) {
-                state.set_manager_conversation_id(None);
+            if state.chat_conversation_id(ctx.role) == Some(cid) {
+                state.set_chat_conversation_id(ctx.role, None);
             }
         });
         ctx.set_snapshot.update(|snap| {
@@ -3080,7 +3737,10 @@ fn join_in_flight_materialization(ctx: &ActionCtx, pid: &str) {
         return;
     };
     let origin_persisted = current_target.to_persisted();
-    let Some(joined) = ctx.materializer.join_in_flight(pid, origin_persisted) else {
+    let Some(joined) = ctx
+        .materializer
+        .join_in_flight(ctx.role, pid, origin_persisted)
+    else {
         return;
     };
     let ctx = *ctx;
@@ -3119,7 +3779,7 @@ fn current_new_chat_block(
         NewChatActivityBlock::Deleting
     } else if dictating {
         NewChatActivityBlock::Dictating
-    } else if ctx.materializer.is_in_flight(pid) {
+    } else if ctx.materializer.is_in_flight(ctx.role, pid) {
         NewChatActivityBlock::AlreadyMaterializing
     } else {
         NewChatActivityBlock::None
@@ -3135,6 +3795,16 @@ fn build_create_conversation_selection(
     let harness = ctx.model.harness.try_get_untracked()?;
     let model = ctx.model.model_id.try_get_untracked()?;
     let effort = ctx.model.effort.try_get_untracked()?;
+    let (worktree_id, branch, create_worktree) = match (ctx.role, ctx.session_props) {
+        (ChatSurfaceRole::CodingSession, Some(sp)) => {
+            let managed = sp.is_managed_git.try_get_untracked().unwrap_or(false);
+            let choice = ctx.pending_worktree.try_get_untracked().unwrap_or_default();
+            sp.worktrees
+                .try_with_untracked(|list| choice.to_create_worktree_fields(managed, list))
+                .unwrap_or((None, None, false))
+        }
+        _ => (None, None, false),
+    };
     let allowed = harness.as_ref().is_some_and(|hid| {
         !model.is_empty()
             && ctx.consent.is_none_or(|consent_ctx| {
@@ -3153,11 +3823,22 @@ fn build_create_conversation_selection(
                 harness: Some(harness),
                 model: Some(model),
                 reasoning_effort,
+                worktree_id,
+                branch,
+                create_worktree,
             },
             settings,
         ))
     } else {
-        Some((CreateManagerConversationRequest::default(), None))
+        Some((
+            CreateManagerConversationRequest {
+                worktree_id,
+                branch,
+                create_worktree,
+                ..CreateManagerConversationRequest::default()
+            },
+            None,
+        ))
     }
 }
 
@@ -3166,6 +3847,14 @@ fn materialize_new_chat(
     dictation: ManagerDictation,
     focus: ComposerFocusTransition,
 ) {
+    if ctx.role == ChatSurfaceRole::CodingSession
+        && ctx
+            .pending_worktree
+            .try_with_untracked(WorktreeChoice::creates_new_worktree)
+            == Some(true)
+    {
+        return;
+    }
     let Some(draft_key) = ctx.draft_key.try_get_untracked() else {
         return;
     };
@@ -3190,17 +3879,20 @@ fn materialize_new_chat(
         return;
     };
     let origin_persisted = origin_thread.to_persisted();
-    let Some((attempt, handle)) =
-        ctx.materializer
-            .begin(&pid, origin_persisted, draft.clone(), settings.clone())
-    else {
+    let Some((attempt, handle)) = ctx.materializer.begin(
+        ctx.role,
+        &pid,
+        origin_persisted,
+        draft.clone(),
+        settings.clone(),
+    ) else {
         return;
     };
-    save_manager_draft(&pid, None, &draft);
+    save_chat_draft(ctx.role, &pid, None, &draft);
     let ctx = *ctx;
     spawn_local(async move {
-        let outcome = api::create_manager_conversation(&pid, &req).await;
-        ctx.materializer.finish(&pid, attempt);
+        let outcome = api::create_conversation(ctx.role, &pid, &req).await;
+        ctx.materializer.finish(ctx.role, &pid, attempt);
         match outcome {
             Ok(resp) => {
                 let created = resp.conversation;
@@ -3240,7 +3932,7 @@ fn apply_materialized_conversation(
     let live_project = ctx.thread.project_id.try_get_untracked();
     let live_target = ctx.thread_target.try_get_untracked();
     let live_epoch = ctx.thread_epoch.try_get_untracked();
-    let saved_persisted = ProjectUiState::load(pid).manager_target();
+    let saved_persisted = ProjectUiState::load(pid).chat_target(ctx.role);
 
     match plan_materialization_completion(
         pid,
@@ -3252,8 +3944,10 @@ fn apply_materialized_conversation(
         saved_persisted,
     ) {
         MaterializationCompletion::ActivateInView => {
+            let created_worktree_id = created.worktree_id.clone();
             let live_draft = ctx.composer.draft_text.try_get_untracked();
             migrate_new_chat_draft_storage(
+                ctx.role,
                 pid,
                 created_id,
                 live_draft.as_deref(),
@@ -3261,24 +3955,35 @@ fn apply_materialized_conversation(
                 true,
             );
             ProjectUiState::update(pid, |state| {
-                state.set_manager_conversation_id(Some(created_id));
+                state.set_chat_conversation_id(ctx.role, Some(created_id));
             });
-            ctx.materializer.mark_materialized_transition(created_id);
+            ctx.materializer
+                .mark_materialized_transition(ctx.role, created_id);
             if !ctx.set_snapshot.is_disposed() {
                 ctx.set_snapshot.update(|snap| {
                     apply_materialized_conversation_to_snapshot(snap, created, settings);
                 });
+            }
+            let prev_epoch = ctx.thread_epoch.try_get_untracked().unwrap_or(0);
+            if !ctx.materialized_from_epoch.is_disposed() {
+                ctx.materialized_from_epoch.set_value(Some((
+                    pid.to_owned(),
+                    prev_epoch,
+                    created_id,
+                )));
             }
             switch_thread_target(
                 ctx.thread_target,
                 ctx.thread_epoch,
                 ThreadTarget::Selected(created_id),
             );
+            reconcile_materialized_worktree(ctx, pid, created_id, created_worktree_id.as_deref());
         }
         MaterializationCompletion::KeepCurrentView {
             clear_new_chat_slot,
         } => {
             migrate_new_chat_draft_storage(
+                ctx.role,
                 pid,
                 created_id,
                 None,
@@ -3298,13 +4003,42 @@ fn apply_materialized_conversation(
         MaterializationCompletion::PersistDetached {
             update_persisted_target,
         } => {
-            migrate_new_chat_draft_storage(pid, created_id, None, origin_draft, true);
+            migrate_new_chat_draft_storage(ctx.role, pid, created_id, None, origin_draft, true);
             if update_persisted_target {
                 ProjectUiState::update(pid, |state| {
-                    state.set_manager_conversation_id(Some(created_id));
+                    state.set_chat_conversation_id(ctx.role, Some(created_id));
                 });
             }
         }
+    }
+}
+
+fn reconcile_materialized_worktree(
+    ctx: &ActionCtx,
+    pid: &str,
+    created_id: i64,
+    created_worktree_id: Option<&str>,
+) {
+    if ctx.role != ChatSurfaceRole::CodingSession {
+        return;
+    }
+    let Some(sp) = ctx.session_props else {
+        return;
+    };
+    let chosen = ctx.pending_worktree.try_get_untracked().unwrap_or_default();
+    if !ctx.pending_worktree.is_disposed() {
+        ctx.pending_worktree.set(WorktreeChoice::Default);
+    }
+    if !ctx.updating_worktree.try_get_untracked().unwrap_or(false)
+        && let Some(patch_req) = worktree_reconciliation_request(&chosen, created_worktree_id)
+    {
+        spawn_session_worktree_update(
+            ctx,
+            sp.on_worktrees_changed,
+            pid.to_owned(),
+            created_id,
+            patch_req,
+        );
     }
 }
 
@@ -3315,6 +4049,136 @@ struct SendOrigin<'a> {
     draft_key: Option<&'a DraftKey>,
     materialized: Option<ManagerConversationDto>,
     requested_harness: Option<HarnessId>,
+}
+
+struct SessionWorktreeCreateArgs {
+    choice: WorktreeChoice,
+    worktree_id: Option<String>,
+    branch: Option<String>,
+    create_worktree: bool,
+    on_worktrees_changed: Callback<()>,
+}
+
+fn build_send_request(
+    ctx: &ActionCtx,
+    target_conv_id: Option<i64>,
+    content: String,
+    attachment_ids: Vec<String>,
+) -> SendManagerMessageRequest {
+    let harness = ctx.model.harness.get_untracked();
+    let model = ctx.model.model_id.get_untracked();
+    let effort = ctx.model.effort.get_untracked();
+    SendManagerMessageRequest {
+        conversation_id: target_conv_id,
+        content,
+        harness,
+        model: (!model.is_empty()).then_some(model),
+        reasoning_effort: (effort != ReasoningEffortLevel::Unknown).then_some(effort),
+        attachment_ids,
+    }
+}
+
+fn capture_session_worktree_fields(
+    ctx: &ActionCtx,
+    target_conv_id: Option<i64>,
+) -> Option<SessionWorktreeCreateArgs> {
+    if ctx.role != ChatSurfaceRole::CodingSession || target_conv_id.is_some() {
+        return None;
+    }
+    let sp = ctx.session_props?;
+    let managed = sp.is_managed_git.try_get_untracked().unwrap_or(false);
+    let choice = ctx.pending_worktree.try_get_untracked().unwrap_or_default();
+    let (worktree_id, branch, create_worktree) = sp
+        .worktrees
+        .try_with_untracked(|list| choice.to_create_worktree_fields(managed, list))
+        .unwrap_or((None, None, false));
+    Some(SessionWorktreeCreateArgs {
+        choice,
+        worktree_id,
+        branch,
+        create_worktree,
+        on_worktrees_changed: sp.on_worktrees_changed,
+    })
+}
+
+fn reset_pending_worktree_if_same_origin(ctx: &ActionCtx, pid: &str, origin_epoch: u64) {
+    let same_project = ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid);
+    let same_epoch = ctx.thread_epoch.try_get_untracked() == Some(origin_epoch);
+    if same_project && same_epoch && !ctx.pending_worktree.is_disposed() {
+        ctx.pending_worktree.set(WorktreeChoice::Default);
+    }
+}
+
+async fn dispatch_conversation_send(
+    ctx: &ActionCtx,
+    pid: &str,
+    origin_epoch: u64,
+    mut req: SendManagerMessageRequest,
+    pending_materialization: Option<MaterializationWaiter>,
+    session_worktree_fields: Option<SessionWorktreeCreateArgs>,
+) -> (
+    SendManagerMessageRequest,
+    Option<ManagerConversationDto>,
+    Result<beamshift_contracts::SendManagerMessageResponse, ClientApiError>,
+) {
+    let mut materialized_conv = None;
+    if let Some(waiter) = pending_materialization
+        && let MaterializationOutcome::Created {
+            mut conversation, ..
+        } = waiter.await
+    {
+        req.conversation_id = Some(conversation.id);
+        if ctx.role == ChatSurfaceRole::CodingSession
+            && let Some(fields) = &session_worktree_fields
+            && let Some(patch_req) =
+                worktree_reconciliation_request(&fields.choice, conversation.worktree_id.as_deref())
+        {
+            match api::update_session_worktree(pid, conversation.id, &patch_req).await {
+                Ok(updated) => {
+                    if patch_req.create_worktree {
+                        fields.on_worktrees_changed.run(());
+                    }
+                    reset_pending_worktree_if_same_origin(ctx, pid, origin_epoch);
+                    conversation = updated.conversation;
+                }
+                Err(err) => return (req, Some(conversation), Err(err)),
+            }
+        }
+        materialized_conv = Some(conversation);
+    }
+    if ctx.role == ChatSurfaceRole::CodingSession && req.conversation_id.is_none() {
+        let (worktree_id, branch, create_worktree, on_worktrees_changed) =
+            match session_worktree_fields {
+                Some(fields) => (
+                    fields.worktree_id,
+                    fields.branch,
+                    fields.create_worktree,
+                    Some(fields.on_worktrees_changed),
+                ),
+                None => (None, None, false, None),
+            };
+        let create_req = CreateManagerConversationRequest {
+            harness: req.harness.clone(),
+            model: req.model.clone(),
+            reasoning_effort: req.reasoning_effort,
+            worktree_id,
+            branch,
+            create_worktree,
+        };
+        match api::create_conversation(ctx.role, pid, &create_req).await {
+            Ok(created) => {
+                if create_worktree && let Some(on_changed) = on_worktrees_changed {
+                    on_changed.run(());
+                }
+                reset_pending_worktree_if_same_origin(ctx, pid, origin_epoch);
+                req.conversation_id = Some(created.conversation.id);
+                materialized_conv = Some(created.conversation);
+            }
+            Err(err) => return (req, None, Err(err)),
+        }
+    }
+    let outcome = api::send_conversation_message(ctx.role, pid, &req).await;
+    (req, materialized_conv, outcome)
 }
 
 fn handle_send_outcome(
@@ -3348,11 +4212,11 @@ fn handle_send_outcome(
                 pid,
                 origin_thread.to_persisted(),
                 live_project.as_deref(),
-                ProjectUiState::load(pid).manager_target(),
+                ProjectUiState::load(pid).chat_target(ctx.role),
                 resp.conversation_id,
             ) {
                 ProjectUiState::update(pid, |state| {
-                    state.set_manager_conversation_id(Some(persist_id));
+                    state.set_chat_conversation_id(ctx.role, Some(persist_id));
                 });
                 return;
             }
@@ -3365,7 +4229,7 @@ fn handle_send_outcome(
             }
             if ctx.thread_epoch.try_get_untracked() == Some(origin.epoch) {
                 ProjectUiState::update(pid, |state| {
-                    state.set_manager_conversation_id(Some(resp.conversation_id));
+                    state.set_chat_conversation_id(ctx.role, Some(resp.conversation_id));
                 });
                 if !try_switch_thread_target(
                     ctx.thread_target,
@@ -3412,6 +4276,7 @@ fn handle_send_error(
         restore_failed_send_into_materialized(ctx, &origin, same_project, created, saved);
     } else {
         restore_failed_send_draft(
+            ctx.role,
             ctx.composer,
             ctx.draft_key,
             same_project,
@@ -3446,18 +4311,19 @@ fn restore_failed_send_into_materialized(
             .composer
             .draft_text
             .try_get_untracked()
-            .unwrap_or_else(|| load_manager_draft(pid, None));
+            .unwrap_or_else(|| load_chat_draft(ctx.role, pid, None));
         let merged = merge_failed_send_draft(&saved.draft, &live_draft);
-        let existing_target = load_manager_draft(pid, Some(created_id));
+        let existing_target = load_chat_draft(ctx.role, pid, Some(created_id));
         let target_draft = merge_failed_send_draft(&existing_target, &merged);
         if !target_draft.is_empty() {
-            save_manager_draft(pid, Some(created_id), &target_draft);
+            save_chat_draft(ctx.role, pid, Some(created_id), &target_draft);
         }
-        save_manager_draft(pid, None, "");
+        save_chat_draft(ctx.role, pid, None, "");
         ProjectUiState::update(pid, |state| {
-            state.set_manager_conversation_id(Some(created_id));
+            state.set_chat_conversation_id(ctx.role, Some(created_id));
         });
-        ctx.materializer.mark_materialized_transition(created_id);
+        ctx.materializer
+            .mark_materialized_transition(ctx.role, created_id);
         if !ctx.set_snapshot.is_disposed() {
             ctx.set_snapshot.update(|snap| {
                 apply_materialized_conversation_to_snapshot(snap, created, None);
@@ -3478,18 +4344,18 @@ fn restore_failed_send_into_materialized(
     let clear_new_chat_slot =
         !same_project || ctx.thread_target.try_get_untracked() != Some(ThreadTarget::NewChat);
     let pending_new = if clear_new_chat_slot {
-        load_manager_draft(pid, None)
+        load_chat_draft(ctx.role, pid, None)
     } else {
         String::new()
     };
     let merged = merge_failed_send_draft(&saved.draft, &pending_new);
-    let existing_target = load_manager_draft(pid, Some(created_id));
+    let existing_target = load_chat_draft(ctx.role, pid, Some(created_id));
     let target_draft = merge_failed_send_draft(&existing_target, &merged);
     if !target_draft.is_empty() {
-        save_manager_draft(pid, Some(created_id), &target_draft);
+        save_chat_draft(ctx.role, pid, Some(created_id), &target_draft);
     }
     if clear_new_chat_slot {
-        save_manager_draft(pid, None, "");
+        save_chat_draft(ctx.role, pid, None, "");
     }
     if same_project {
         if !ctx.set_snapshot.is_disposed() {
@@ -3503,8 +4369,8 @@ fn restore_failed_send_into_materialized(
         }
     } else {
         ProjectUiState::update(pid, |state| {
-            if state.manager_target() == origin.thread.to_persisted() {
-                state.set_manager_conversation_id(Some(created_id));
+            if state.chat_target(ctx.role) == origin.thread.to_persisted() {
+                state.set_chat_conversation_id(ctx.role, Some(created_id));
             }
         });
     }
@@ -3512,6 +4378,7 @@ fn restore_failed_send_into_materialized(
 }
 
 fn restore_failed_send_draft(
+    role: ChatSurfaceRole,
     composer: ComposerSignals,
     draft_key: Memo<Option<DraftKey>>,
     same_project: bool,
@@ -3523,9 +4390,9 @@ fn restore_failed_send_draft(
     } else {
         if let Some(key) = origin_draft_key
             && !saved.draft.is_empty()
-            && load_manager_draft(&key.project_id, key.conversation_id).is_empty()
+            && load_chat_draft(role, &key.project_id, key.conversation_id).is_empty()
         {
-            save_manager_draft(&key.project_id, key.conversation_id, &saved.draft);
+            save_chat_draft(role, &key.project_id, key.conversation_id, &saved.draft);
         }
         saved.attachments.discard_on_server();
     }
@@ -3556,6 +4423,7 @@ fn restore_composer_extras_after_failed_send(
 }
 
 fn build_withdraw_callback(
+    role: ChatSurfaceRole,
     thread: ThreadSignals,
     set_local_refresh: WriteSignal<u64>,
     show_toast: Callback<(String, bool)>,
@@ -3566,7 +4434,8 @@ fn build_withdraw_callback(
         };
         let pid = thread.project_id.get_untracked();
         spawn_local(async move {
-            let outcome = api::withdraw_manager_queued_message(&pid, conv.id, block_id).await;
+            let outcome =
+                api::withdraw_conversation_queued_message(role, &pid, conv.id, block_id).await;
             if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
                 return;
             }
@@ -3663,9 +4532,11 @@ fn install_scroll_resize_observer(
 
 #[component]
 fn ScrollableThreadPane(
+    role: ChatSurfaceRole,
     active_project: Memo<Option<ProjectRecord>>,
     thread: ThreadSignals,
     project_root: Memo<String>,
+    worktree_id: Memo<Option<String>>,
     pinned_to_bottom: RwSignal<bool>,
     quotes: RwSignal<Vec<String>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
@@ -3673,7 +4544,7 @@ fn ScrollableThreadPane(
     spine_callbacks: SpineCallbacks,
     recovering_mode: Memo<Option<RecoverManagerTurnMode>>,
     subagent_spine_ctx: SubagentSpineContext,
-    on_edit_project: Callback<ProjectRecord>,
+    on_edit_project: Option<Callback<ProjectRecord>>,
 ) -> impl IntoView {
     let scroll_ref = NodeRef::<Div>::new();
     let thread_ref = NodeRef::<Div>::new();
@@ -3770,7 +4641,8 @@ fn ScrollableThreadPane(
                     when=move || thread.has_messages.get()
                     fallback=move || {
                         view! {
-                            <ManagerEmptyState
+                            <ChatEmptyState
+                                role=role
                                 active_project=active_project
                                 on_edit_project=on_edit_project
                             />
@@ -3779,6 +4651,7 @@ fn ScrollableThreadPane(
                 >
                     <div node_ref=thread_ref class="min-w-0">
                         <ManagerThreadView
+                            role=role
                             blocks=thread.blocks
                             streaming_tails=thread.streaming_tails
                             active_working=thread.active_working
@@ -3786,6 +4659,7 @@ fn ScrollableThreadPane(
                             background_work_label=thread.background_work_label
                             project_id=thread.project_id
                             project_root=project_root
+                            worktree_id=worktree_id
                             conversation_id=Memo::new(move |_| {
                                 thread
                                     .active_conversation
@@ -3858,9 +4732,10 @@ fn ScrollableThreadPane(
 }
 
 #[component]
-fn ManagerEmptyState(
+fn ChatEmptyState(
+    role: ChatSurfaceRole,
     active_project: Memo<Option<ProjectRecord>>,
-    on_edit_project: Callback<ProjectRecord>,
+    on_edit_project: Option<Callback<ProjectRecord>>,
 ) -> impl IntoView {
     view! {
         <div class="min-h-full w-[min(680px,calc(100%-48px))] max-sm:w-[calc(100%-24px)] mx-auto flex flex-col items-center justify-center text-center gap-3 py-10">
@@ -3868,11 +4743,14 @@ fn ManagerEmptyState(
                 class="w-11 h-11 rounded-xl bg-surface shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] grid place-items-center text-brand-text"
                 aria-hidden="true"
             >
-                <IconMessageSquare class="!w-5 !h-5" />
+                {match role {
+                    ChatSurfaceRole::Manager => view! { <IconMessageSquare class="!w-5 !h-5" /> }.into_any(),
+                    ChatSurfaceRole::CodingSession => view! { <IconTerminal class="!w-5 !h-5" /> }.into_any(),
+                }}
             </div>
             <div class="flex flex-col items-center gap-1.5 max-w-full">
                 <h1 class="font-display text-[20px] font-semibold tracking-[-0.018em] text-text-strong">
-                    "Project Manager"
+                    {role.empty_state_heading()}
                 </h1>
                 <div class="inline-flex items-center gap-2 max-w-full flex-wrap justify-center">
                     <span class="text-[13.5px] font-medium text-text truncate max-w-[260px]">
@@ -3888,23 +4766,27 @@ fn ManagerEmptyState(
                 </div>
             </div>
             <p class="text-[13.5px] text-text-muted max-w-[44ch] leading-relaxed">
-                "Plan milestones, inspect code, and organize Board tasks with the Project Manager."
+                {role.empty_state_description()}
             </p>
-            <div class="pt-1">
-                <button
-                    type="button"
-                    class=BTN
-                    on:click=move |event| {
-                        event.stop_propagation();
-                        if let Some(current) = active_project.get_untracked() {
-                            on_edit_project.run(current);
-                        }
-                    }
-                >
-                    <IconPencil class="!w-3.5 !h-3.5" />
-                    <span>"Configure project"</span>
-                </button>
-            </div>
+            {on_edit_project.map(|edit_project| {
+                view! {
+                    <div class="pt-1">
+                        <button
+                            type="button"
+                            class=BTN
+                            on:click=move |event| {
+                                event.stop_propagation();
+                                if let Some(current) = active_project.get_untracked() {
+                                    edit_project.run(current);
+                                }
+                            }
+                        >
+                            <IconPencil class="!w-3.5 !h-3.5" />
+                            <span>"Configure project"</span>
+                        </button>
+                    </div>
+                }
+            })}
         </div>
     }
 }
@@ -4079,9 +4961,10 @@ mod tests {
     use leptos::prelude::*;
 
     use super::{
-        DeleteFailureRecovery, ThreadTarget, apply_stop_vm_snapshot_outcome, close_stage_popovers,
-        dismiss_all_stage_popovers, merge_moved_draft, plan_delete_failure_recovery,
-        prune_conversation_from_list, resolve_owning_vm,
+        DeleteFailureRecovery, ThreadTarget, WorktreeChoice, apply_stop_vm_snapshot_outcome,
+        close_stage_popovers, dismiss_all_stage_popovers, merge_moved_draft,
+        plan_delete_failure_recovery, prune_conversation_from_list,
+        resolve_inbound_url_thread_target, resolve_owning_vm, worktree_reconciliation_request,
     };
     use crate::client_state::PersistedManagerTarget;
     use crate::manager::composer::{ComposerPopover, toggle_composer_popover};
@@ -4100,6 +4983,8 @@ mod tests {
             preview: String::new(),
             last_activity_at: Some(1_000),
             is_running: false,
+            worktree_id: None,
+            worktree_branch: None,
         }
     }
 
@@ -4331,7 +5216,7 @@ mod tests {
             let stop_vm_confirm_open = RwSignal::new(false);
             let composer_popover = RwSignal::new(ComposerPopover::Model);
 
-            close_siblings_for_stop_vm(schedules_open, composer_popover);
+            close_siblings_for_stop_vm(Some(schedules_open), composer_popover);
             stop_vm_confirm_open.set(true);
             assert!(!schedules_open.get_untracked());
             assert_eq!(composer_popover.get_untracked(), ComposerPopover::None);
@@ -4352,5 +5237,72 @@ mod tests {
             assert!(!stop_vm_confirm_open.get_untracked());
             assert_eq!(composer_popover.get_untracked(), ComposerPopover::None);
         });
+    }
+
+    #[test]
+    fn inbound_url_sync_preserves_latest_on_outbound_write_and_resets_selected_on_back() {
+        assert_eq!(
+            resolve_inbound_url_thread_target(None, Some(5), ThreadTarget::Latest, Some(5)),
+            None
+        );
+        assert_eq!(
+            resolve_inbound_url_thread_target(None, Some(9), ThreadTarget::Latest, Some(5)),
+            Some(ThreadTarget::Selected(9))
+        );
+        assert_eq!(
+            resolve_inbound_url_thread_target(Some(5), None, ThreadTarget::Selected(5), Some(5)),
+            Some(ThreadTarget::Latest)
+        );
+        assert_eq!(
+            resolve_inbound_url_thread_target(Some(5), None, ThreadTarget::NewChat, None),
+            None
+        );
+        assert_eq!(
+            resolve_inbound_url_thread_target(Some(5), None, ThreadTarget::Latest, Some(5)),
+            None
+        );
+        assert_eq!(
+            resolve_inbound_url_thread_target(Some(5), Some(8), ThreadTarget::Selected(5), Some(5)),
+            Some(ThreadTarget::Selected(8))
+        );
+        assert_eq!(
+            resolve_inbound_url_thread_target(Some(5), Some(5), ThreadTarget::Selected(5), Some(5)),
+            None
+        );
+    }
+
+    #[test]
+    fn worktree_reconciliation_only_patches_when_choice_diverges_from_created() {
+        assert_eq!(
+            worktree_reconciliation_request(&WorktreeChoice::Default, Some("wt-1")),
+            None
+        );
+        assert_eq!(
+            worktree_reconciliation_request(
+                &WorktreeChoice::Existing(String::from("wt-1")),
+                Some("wt-1"),
+            ),
+            None
+        );
+        let switched = worktree_reconciliation_request(
+            &WorktreeChoice::Existing(String::from("wt-2")),
+            Some("wt-1"),
+        );
+        assert!(switched.is_some_and(|req| {
+            req.worktree_id.as_deref() == Some("wt-2")
+                && req.branch.is_none()
+                && !req.create_worktree
+        }));
+        let created_new = worktree_reconciliation_request(
+            &WorktreeChoice::CreateNew {
+                branch: Some(String::from("feat/reconcile")),
+            },
+            Some("wt-1"),
+        );
+        assert!(created_new.is_some_and(|req| {
+            req.worktree_id.is_none()
+                && req.branch.as_deref() == Some("feat/reconcile")
+                && req.create_worktree
+        }));
     }
 }

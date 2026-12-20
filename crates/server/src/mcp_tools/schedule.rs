@@ -276,9 +276,12 @@ fn require_manager_schedule_access(
     require_permission(principal, McpPermission::SchedulesManageOwn)?;
     match principal.sub {
         McpSubject::ManagerConversation(conversation_id) => Ok(conversation_id),
-        McpSubject::Tab(_) | McpSubject::Vm(_) | McpSubject::Subagent(_) => Err(
-            ToolCallError::Schedule(ScheduleToolError::RequiresManagerSession),
-        ),
+        McpSubject::Tab(_)
+        | McpSubject::Vm(_)
+        | McpSubject::Subagent(_)
+        | McpSubject::CodingConversation(_) => Err(ToolCallError::Schedule(
+            ScheduleToolError::RequiresManagerSession,
+        )),
     }
 }
 

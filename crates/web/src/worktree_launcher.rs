@@ -10,9 +10,10 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api;
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::icons::{
-    IconChevronRight, IconClock, IconClose, IconGitBranch, IconLock, IconPlus, IconTerminal,
-    IconTrash,
+    IconChevronRight, IconClock, IconClose, IconGitBranch, IconLock, IconMessageSquare, IconPlus,
+    IconTerminal, IconTrash,
 };
+use crate::manager::{HeadlessChatLaunchCtx, WorktreeChoice};
 use crate::project_display::{
     find_tab_worktree, find_worktree_for_path, format_worktree_count, host_shell_label,
     is_non_shell_entrypoint, worktree_branch_label,
@@ -336,6 +337,7 @@ fn NewWorktreePane(
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     };
     let consent = use_context::<HarnessConsentCtx>();
+    let headless_launch = use_context::<HeadlessChatLaunchCtx>();
 
     view! {
         <div class="flex flex-col gap-1.5 min-h-0">
@@ -387,6 +389,34 @@ fn NewWorktreePane(
             <div class="h-px mx-1.5 bg-border flex-none"></div>
 
             <div class="flex flex-col gap-0.5 overflow-y-auto overscroll-contain max-h-[260px] [scrollbar-width:thin]">
+                {headless_launch.map(|launch_ctx| {
+                    view! {
+                        <button
+                            type="button"
+                            class="w-full min-h-[38px] max-md:min-h-11 px-2.5 rounded-[9px] flex items-center gap-2.5 text-left hover:enabled:bg-hover transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                            disabled=move || creating_wt.get()
+                            on:click=move |_| {
+                                if creating_wt.get_untracked() {
+                                    return;
+                                }
+                                let Some(pid) = ctx.project_id.get_untracked() else {
+                                    return;
+                                };
+                                let branch = draft_branch_arg();
+                                branch_draft.set(String::new());
+                                launch_ctx.launch(pid, WorktreeChoice::CreateNew { branch });
+                            }
+                        >
+                            <IconMessageSquare class="!w-3.5 !h-3.5 text-brand-text flex-none" />
+                            <span class="flex-1 min-w-0 text-[13.5px] font-medium text-text-strong truncate">
+                                "Headless chat"
+                            </span>
+                            <span class="flex-none font-mono text-[11.5px] text-text-muted whitespace-nowrap">
+                                "coding session"
+                            </span>
+                        </button>
+                    }
+                })}
                 {move || {
                     let catalog = ctx.vm_catalog.get();
                     let shell_label = host_shell_label(catalog.as_ref());
@@ -896,6 +926,7 @@ fn SelectedWorktreeHarnessBar(
         deleting_wt_id.with(|deleting| deleting.as_deref() == Some(selected_id.as_str()))
     });
     let consent = use_context::<HarnessConsentCtx>();
+    let headless_launch = use_context::<HeadlessChatLaunchCtx>();
 
     view! {
         <div class="flex flex-col gap-1.5 p-0.5">
@@ -905,6 +936,27 @@ fn SelectedWorktreeHarnessBar(
                     {move || branch_label.get().unwrap_or_default()}
                 </span>
             </div>
+            {headless_launch.map(|launch_ctx| {
+                view! {
+                    <button
+                        type="button"
+                        class="w-full min-h-[34px] max-md:min-h-11 px-2.5 rounded-lg bg-surface-hi hover:enabled:bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] inline-flex items-center justify-center gap-1.5 text-[12.5px] font-medium text-text-strong transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                        disabled=move || is_deleting_selected.get()
+                        on:click=move |_| {
+                            let Some(pid) = ctx.project_id.get_untracked() else {
+                                return;
+                            };
+                            let Some(wt_id) = selected_wt_id.get_untracked() else {
+                                return;
+                            };
+                            launch_ctx.launch(pid, WorktreeChoice::Existing(wt_id));
+                        }
+                    >
+                        <IconMessageSquare class="!w-3.5 !h-3.5 text-brand-text flex-none" />
+                        <span>"Headless chat"</span>
+                    </button>
+                }
+            })}
             {move || {
                 if ctx.vm_loading.get() && ctx.vm_catalog.with(Option::is_none) {
                     Some(view! {

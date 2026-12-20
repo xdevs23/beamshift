@@ -7,22 +7,30 @@ use std::str::FromStr;
 use crate::attachment::StoredAttachment;
 use crate::ledger::block::{BlockId, NewBlock};
 use crate::project::ProjectId;
+use crate::worktree::WorktreeId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConversationKind {
     Manager,
+    Coding,
     Subagent,
 }
 
 impl ConversationKind {
-    pub const ALL: &'static [Self] = &[Self::Manager, Self::Subagent];
+    pub const ALL: &'static [Self] = &[Self::Manager, Self::Coding, Self::Subagent];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Manager => "manager",
+            Self::Coding => "coding",
             Self::Subagent => "subagent",
         }
+    }
+
+    #[must_use]
+    pub const fn is_user_facing(self) -> bool {
+        matches!(self, Self::Manager | Self::Coding)
     }
 }
 
@@ -51,6 +59,7 @@ impl FromStr for ConversationKind {
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw {
             "manager" => Ok(Self::Manager),
+            "coding" => Ok(Self::Coding),
             "subagent" => Ok(Self::Subagent),
             other => Err(ConversationKindParseError {
                 raw: other.to_owned(),
@@ -85,6 +94,7 @@ pub struct Conversation {
     pub id: ConversationId,
     pub project_id: ProjectId,
     pub kind: ConversationKind,
+    pub worktree_id: Option<WorktreeId>,
     pub parent_id: Option<ConversationId>,
     pub inherited_block_count: i64,
     pub last_processed_block_id: i64,

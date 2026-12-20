@@ -155,6 +155,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/api/files/share", post(file_share::create_file_share_link))
         .merge(board_routes())
         .merge(manager_routes())
+        .merge(session_routes())
         .merge(subagent_api::routes())
         .merge(schedules_api::routes())
         .route(
@@ -439,6 +440,58 @@ fn manager_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/projects/{id}/manager/conversations/{conv_id}/board-notifications",
             put(manager_api::set_board_notifications),
+        )
+}
+
+fn session_routes() -> Router<Arc<ServerContext>> {
+    Router::new()
+        .route(
+            "/api/projects/{id}/sessions/conversation",
+            get(manager_api::get_session_conversation),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations",
+            post(manager_api::create_session_conversation),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}",
+            delete(manager_api::delete_session_conversation),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/messages",
+            post(manager_api::send_session_message),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/stop",
+            post(manager_api::stop_session_conversation),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/fork",
+            post(manager_api::fork_session_conversation),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/settings",
+            patch(manager_api::update_session_settings),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/worktree",
+            patch(manager_api::update_session_worktree),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/queue/{block_id}",
+            delete(manager_api::withdraw_session_queued_message),
+        )
+        .route(
+            "/api/projects/{id}/sessions/attachments",
+            post(manager_attachments_api::upload_attachment),
+        )
+        .route(
+            "/api/projects/{id}/sessions/attachments/{attachment_id}",
+            delete(manager_attachments_api::delete_attachment),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/attachments/{name}",
+            get(manager_attachments_api::serve_session_conversation_attachment),
         )
 }
 

@@ -2150,6 +2150,7 @@ fn apply_launcher_env<'a>(
     env: VmLauncherEnv<'_>,
 ) -> &'a mut Command {
     let command = command
+        .env("ISOLATED_VM_DETACH", "1")
         .env("BEAMSHIFT_AGENTD_HOST_FILE", env.agentd_host_file)
         .env_remove("BEAMSHIFT_CLIPBOARD_HOST_FILE");
     let command = match env.session_dir {
@@ -2965,6 +2966,10 @@ mod launch_mode_tests {
         let coding_envs = collect_envs(coding_cmd);
         let expected_hostdo = RunDirectory::new(&data_dir).hostdo_socket_path();
         assert_eq!(
+            coding_envs.get(OsStr::new("ISOLATED_VM_DETACH")),
+            Some(&Some(OsString::from("1")))
+        );
+        assert_eq!(
             coding_envs.get(OsStr::new("ULTRA_VM_APPROVAL_SOCKET")),
             Some(&Some(expected_hostdo.into_os_string()))
         );
@@ -3007,6 +3012,10 @@ mod launch_mode_tests {
             },
         );
         let manager_envs = collect_envs(manager_cmd);
+        assert_eq!(
+            manager_envs.get(OsStr::new("ISOLATED_VM_DETACH")),
+            Some(&Some(OsString::from("1")))
+        );
         assert_eq!(
             manager_envs.get(OsStr::new("ULTRA_VM_APPROVAL_SOCKET")),
             Some(&Some(deny_socket.into_os_string()))

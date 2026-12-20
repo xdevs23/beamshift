@@ -9,7 +9,7 @@ use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{AgentErrorCode, AgentdToHost, SessionKey, StartSessionSpec};
 use beamshift_harness::{
     DriverError, DriverTurnEvent, HarnessLayer, LiveSessionHandle, SessionCommand,
-    SessionStartSpec, TurnEventSink, TurnRequest,
+    SessionStartSpec, SlashCommandDescriptor, SlashCommandRequest, TurnEventSink, TurnRequest,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{Id as TaskId, JoinError, JoinSet};
@@ -31,6 +31,16 @@ impl TurnEventSink for OutboundTurnSink {
                 session_key: self.session_key.clone(),
                 turn_id: event.turn_id,
                 event: event.event,
+            },
+        );
+    }
+
+    fn update_commands(&self, commands: Vec<SlashCommandDescriptor>) {
+        emit_event(
+            &self.outbound_tx,
+            AgentdToHost::SessionCommandsUpdated {
+                session_key: self.session_key.clone(),
+                commands,
             },
         );
     }
@@ -101,6 +111,11 @@ pub(crate) enum SessionWorkerCommand {
         request_id: String,
         request: TurnRequest,
     },
+    RunCommand {
+        seq: u64,
+        request_id: String,
+        request: SlashCommandRequest,
+    },
     ForkSession {
         seq: u64,
         request_id: String,
@@ -119,6 +134,7 @@ impl SessionWorkerCommand {
         match self {
             Self::StartSession { seq, .. }
             | Self::RunTurn { seq, .. }
+            | Self::RunCommand { seq, .. }
             | Self::ForkSession { seq, .. }
             | Self::CompactSession { seq, .. } => *seq,
         }
@@ -128,6 +144,7 @@ impl SessionWorkerCommand {
         match self {
             Self::StartSession { request_id, .. }
             | Self::RunTurn { request_id, .. }
+            | Self::RunCommand { request_id, .. }
             | Self::ForkSession { request_id, .. }
             | Self::CompactSession { request_id, .. } => request_id,
         }
@@ -805,6 +822,20 @@ async fn process_session_command(
             )
             .await;
         }
+        SessionWorkerCommand::RunCommand {
+            request_id,
+            request,
+            ..
+        } => {
+            handle_run_command(
+                request_id,
+                session_key,
+                request,
+                outbound_tx,
+                session.handle.as_ref(),
+            )
+            .await;
+        }
         SessionWorkerCommand::ForkSession {
             request_id,
             source_session_id,
@@ -947,6 +978,7 @@ async fn handle_start_session(
                     session_key: session_key.clone(),
                     session_id: started.session_id,
                     harness,
+                    commands: started.commands,
                 },
             );
         }
@@ -996,6 +1028,36 @@ async fn handle_run_turn(
             AgentErrorCode::TurnFailed,
             err.to_string(),
         ),
+    }
+}
+
+async fn handle_run_command(
+    request_id: String,
+    session_key: &SessionKey,
+    request: SlashCommandRequest,
+    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    active_session: Option<&LiveSessionHandle>,
+) {
+    let Some(session) = active_session else {
+        emit_command_error(
+            outbound_tx,
+            request_id,
+            AgentErrorCode::SessionNotActive,
+            "no active session".to_owned(),
+        );
+        return;
+    };
+    let turn_id = request.turn_id.clone();
+    match session.run_command(request).await {
+        Ok(()) => emit_event(
+            outbound_tx,
+            AgentdToHost::TurnAccepted {
+                request_id,
+                session_key: session_key.clone(),
+                turn_id,
+            },
+        ),
+        Err(err) => emit_command_error(outbound_tx, request_id, err.error_code(), err.to_string()),
     }
 }
 

@@ -1161,4 +1161,27 @@ pub const MIGRATIONS: &[Migration] = &[
         END;",
         disables_foreign_keys: true,
     },
+    Migration {
+        version: SchemaVersion::new(35),
+        name: "create_slash_command_tables",
+        sql: "CREATE TABLE block_slash_command (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            args TEXT NOT NULL,
+            harness TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE block_command_output (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            content TEXT NOT NULL,
+            is_error INTEGER NOT NULL DEFAULT 0 CHECK (is_error IN (0, 1))
+        ) STRICT;
+        CREATE TABLE manager_catalog_commands (
+            harness TEXT NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL,
+            argument_hint TEXT,
+            PRIMARY KEY (harness, name)
+        ) STRICT;",
+        disables_foreign_keys: false,
+    },
 ];

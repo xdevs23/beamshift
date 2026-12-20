@@ -5,27 +5,25 @@ use std::ffi::OsString;
 
 use beamshift_contracts::ReasoningEffortLevel;
 use beamshift_harness::{
-    ChildProcess, DriverError, HarnessModel, parse_effort_token, pick_preferred_effort,
-    sort_and_dedup_efforts,
+    ChildProcess, DriverError, HarnessDiscovery, HarnessModel, parse_effort_token,
+    pick_preferred_effort, sort_and_dedup_efforts,
 };
 
 use crate::protocol::{
     CodexModel, JsonRpcRequestOut, ModelListParams, ModelListResponse, initialize_app_server,
-    non_empty_trimmed, spawn_codex_app_server, wait_for_rpc_response,
+    non_empty_trimmed, query_codex_skills, spawn_codex_app_server, wait_for_rpc_response,
 };
 
-pub(crate) async fn discover_codex_models(
-    program: OsString,
-) -> Result<Vec<HarnessModel>, DriverError> {
+pub(crate) async fn discover_codex(program: OsString) -> Result<HarnessDiscovery, DriverError> {
     let mut child = spawn_codex_app_server(&program, None)?;
-    let outcome = discover_codex_models_from_child(&mut child).await;
+    let outcome = discover_codex_from_child(&mut child).await;
     child.terminate().await;
     outcome
 }
 
-async fn discover_codex_models_from_child(
+async fn discover_codex_from_child(
     child: &mut ChildProcess,
-) -> Result<Vec<HarnessModel>, DriverError> {
+) -> Result<HarnessDiscovery, DriverError> {
     let mut next_id = 1_u64;
     initialize_app_server(child, next_id).await?;
     next_id += 1;
@@ -63,7 +61,9 @@ async fn discover_codex_models_from_child(
         }
     }
 
-    Ok(parse_discovered_models(raw_models))
+    let models = parse_discovered_models(raw_models);
+    let (commands, _) = query_codex_skills(child, next_id, Vec::new()).await;
+    Ok(HarnessDiscovery { models, commands })
 }
 
 #[must_use]

@@ -9,11 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, TurnAttachment};
-use beamshift_contracts::{HarnessId, InvalidHarnessId, ReasoningEffortLevel};
+use beamshift_contracts::{
+    HarnessId, InvalidHarnessId, ReasoningEffortLevel, SlashCommandDescriptor,
+};
 use beamshift_harness::{
     DriverError, DriverTurnEvent, ForkSupport, HarnessDriver, HarnessLayer, HarnessLayerError,
     HarnessManifest, HarnessManifestEntry, HarnessManifestError, ImagePromptSupport,
-    SessionCommand, SessionStartSpec, TurnEventSink, TurnRequest, prepare_turn_local_images,
+    SessionCommand, SessionStartSpec, SlashCommandRequest, TurnEventSink, TurnRequest,
+    compact_command_descriptor, prepare_turn_local_images,
 };
 use beamshift_registry::Registry;
 use serde_json::{Value, json};
@@ -26,8 +29,9 @@ use crate::discovery::parse_discovered_models;
 use crate::events::{ActiveCodexTurn, TurnNotificationOutcome};
 use crate::mcp::{build_thread_config_from_path, parse_mcp_servers_json};
 use crate::protocol::{
-    CodexModel, CodexReasoningEffortOption, CodexUserInput, RpcRequestId, build_turn_input,
-    format_effort,
+    CodexModel, CodexReasoningEffortOption, CodexUserInput, ReviewTarget, RpcRequestId,
+    build_review_start_params, build_skill_turn_input, build_turn_input, format_effort,
+    parse_codex_skills, review_command_descriptor,
 };
 use crate::register::register;
 
@@ -416,16 +420,31 @@ while IFS= read -r line; do
       IFS= read -r _reply
       printf '%s\n' '{"id":2,"result":{"data":[{"id":"m-1","model":"m-1","displayName":"Model One","hidden":false,"isDefault":false,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium","description":"m"}]}],"nextCursor":"p2"}}'
       ;;
+    *'"method":"skills/list"'*)
+      printf '%s\n' '{"id":4,"result":{"data":[{"cwd":"","skills":[{"name":"ship-it","description":"Ship release","path":"/skills/ship-it/SKILL.md","enabled":true}]}]}}'
+      ;;
   esac
 done
 "#,
     )?;
 
     let manifest = manifest_for_binary(&script)?;
-    let models = CodexDriver::new().discover_models(&manifest).await?;
-    assert_eq!(models.len(), 2);
-    assert_eq!(models[0].id, "m-default");
-    assert_eq!(models[1].id, "m-1");
+    let discovery = CodexDriver::new().discover(&manifest).await?;
+    assert_eq!(discovery.models.len(), 2);
+    assert_eq!(discovery.models[0].id, "m-default");
+    assert_eq!(discovery.models[1].id, "m-1");
+    assert_eq!(
+        discovery.commands,
+        vec![
+            compact_command_descriptor(),
+            review_command_descriptor(),
+            SlashCommandDescriptor {
+                name: String::from("ship-it"),
+                description: String::from("Ship release"),
+                argument_hint: None,
+            },
+        ]
+    );
     Ok(())
 }
 
@@ -452,7 +471,7 @@ done
     )?;
 
     let manifest = manifest_for_binary(&script)?;
-    let result = CodexDriver::new().discover_models(&manifest).await;
+    let result = CodexDriver::new().discover(&manifest).await;
     assert!(matches!(result, Err(DriverError::Protocol { .. })));
     Ok(())
 }
@@ -844,34 +863,37 @@ while IFS= read -r line; do
     *'"method":"thread/resume"'*)
       printf '%s\n' '{{"id":2,"result":{{"thread":{{"id":"th-resumed"}}}}}}'
       ;;
+    *'"method":"skills/list"'*)
+      printf '%s\n' '{{"id":3,"result":{{"data":[]}}}}'
+      ;;
     *'"method":"turn/start"'*'"text":"cancel-me"'*)
-      printf '%s\n' '{{"id":3,"result":{{"turn":{{}}}}}}'
+      printf '%s\n' '{{"id":4,"result":{{"turn":{{}}}}}}'
       printf '\377invalid-utf8\n'
       printf '%s\n' '{{"method":"turn/started","params":{{"threadId":"th-resumed","turn":{{"id":"codex-turn-cancel"}}}}}}'
       ;;
     *'"method":"turn/interrupt"'*'"turnId":"codex-turn-cancel"'*)
-      printf '%s\n' '{{"id":4,"result":{{}}}}'
+      printf '%s\n' '{{"id":5,"result":{{}}}}'
       printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"th-resumed","turn":{{"id":"codex-turn-cancel","status":"interrupted"}}}}}}'
       ;;
     *'"method":"thread/fork"'*'"lastTurnId":"turn-anchor"'*)
-      printf '%s\n' '{{"id":5,"result":{{"thread":{{"id":"th-forked"}}}}}}'
+      printf '%s\n' '{{"id":6,"result":{{"thread":{{"id":"th-forked"}}}}}}'
       ;;
     *'"method":"thread/compact/start"'*'"threadId":"th-forked"'*)
-      printf '%s\n' '{{"id":6,"result":{{}}}}'
+      printf '%s\n' '{{"id":7,"result":{{}}}}'
       printf '%s\n' '{{"method":"item/completed","params":{{"threadId":"th-forked","item":{{"type":"contextCompaction","id":"cmp-direct"}}}}}}'
       ;;
     *'"method":"turn/start"'*'Summarize handoff'*'"type":"readOnly"'*)
-      printf '%s\n' '{{"id":7,"result":{{"turn":{{"id":"summary-turn"}}}}}}'
+      printf '%s\n' '{{"id":8,"result":{{"turn":{{"id":"summary-turn"}}}}}}'
       printf '%s\n' '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-forked","itemId":"sum-1","delta":"Handoff "}}}}'
       printf '%s\n' '{{"method":"item/completed","params":{{"threadId":"th-forked","item":{{"type":"agentMessage","id":"sum-1","text":"Handoff summary ready."}}}}}}'
       printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"th-forked","turn":{{"id":"summary-turn","status":"completed"}}}}}}'
       ;;
     *'"method":"turn/start"'*'Empty summary'*'"type":"readOnly"'*)
-      printf '%s\n' '{{"id":8,"result":{{"turn":{{"id":"empty-sum-turn"}}}}}}'
+      printf '%s\n' '{{"id":9,"result":{{"turn":{{"id":"empty-sum-turn"}}}}}}'
       printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"th-forked","turn":{{"id":"empty-sum-turn","status":"completed"}}}}}}'
       ;;
     *'"method":"turn/start"'*'"text":"crash-mid-turn"'*)
-      printf '%s\n' '{{"id":9,"result":{{"turn":{{"id":"codex-turn-crash"}}}}}}'
+      printf '%s\n' '{{"id":10,"result":{{"turn":{{"id":"codex-turn-crash"}}}}}}'
       printf '%s\n' '{{"id":99,"method":"item/commandExecution/requestApproval","params":{{}}}}'
       IFS= read -r approval_reply
       printf '%s\n' "$approval_reply" >> "$LOG"
@@ -1005,8 +1027,11 @@ while IFS= read -r line; do
     *'"method":"thread/start"'*)
       printf '%s\n' '{"id":2,"result":{"thread":{"id":"th-close"}}}'
       ;;
+    *'"method":"skills/list"'*)
+      printf '%s\n' '{"id":3,"result":{"data":[]}}'
+      ;;
     *'"method":"turn/start"'*)
-      printf '%s\n' '{"id":3,"result":{"turn":{"id":"ct-open"}}}'
+      printf '%s\n' '{"id":4,"result":{"turn":{"id":"ct-open"}}}'
       printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"th-close","itemId":"m-1","delta":"in flight"}}'
       printf '%s\n' '{"method":"item/started","params":{"threadId":"th-close","item":{"type":"commandExecution","id":"cmd-1","command":"sleep 99","cwd":"/tmp","status":"inProgress"}}}'
       ;;
@@ -1077,15 +1102,18 @@ while IFS= read -r line; do
     *'"method":"thread/start"'*)
       printf '%s\n' '{"id":2,"result":{"thread":{"id":"th-err"}}}'
       ;;
+    *'"method":"skills/list"'*)
+      printf '%s\n' '{"id":3,"result":{"data":[]}}'
+      ;;
     *'"method":"turn/start"'*)
-      printf '%s\n' '{"id":3,"result":{"turn":{"id":"ct-err"}}}'
+      printf '%s\n' '{"id":4,"result":{"turn":{"id":"ct-err"}}}'
       ;;
     *'"method":"turn/interrupt"'*'"turnId":"ct-err"'*)
-      printf '%s\n' '{"id":4,"error":{"code":-32000,"message":"interrupt failed"}}'
+      printf '%s\n' '{"id":5,"error":{"code":-32000,"message":"interrupt failed"}}'
       printf '%s\n' '{"method":"turn/completed","params":{"threadId":"th-err","turn":{"id":"ct-err","status":"completed"}}}'
       ;;
     *'"method":"thread/compact/start"'*)
-      printf '%s\n' '{"id":5,"result":{}}'
+      printf '%s\n' '{"id":6,"result":{}}'
       ;;
   esac
 done
@@ -1152,5 +1180,188 @@ done
     assert!(matches!(compact_result, Err(DriverError::Protocol { .. })));
 
     started.handle.close().await?;
+    Ok(())
+}
+
+#[test]
+fn parses_skills_list_builds_review_start_and_skill_inputs() -> Result<(), TestError> {
+    let value = json!({
+        "data": [{
+            "cwd": "/workspace",
+            "skills": [
+                {
+                    "name": "audit",
+                    "description": "Long description",
+                    "shortDescription": "Audit code",
+                    "path": "/workspace/.codex/skills/audit/SKILL.md",
+                    "enabled": true
+                },
+                {
+                    "name": "disabled-skill",
+                    "description": "Should be skipped",
+                    "path": "/workspace/.codex/skills/disabled/SKILL.md",
+                    "enabled": false
+                }
+            ]
+        }]
+    });
+    let (commands, paths) = parse_codex_skills(value)?;
+    assert_eq!(
+        commands,
+        vec![
+            SlashCommandDescriptor {
+                name: String::from("audit"),
+                description: String::from("Audit code"),
+                argument_hint: None,
+            },
+            compact_command_descriptor(),
+            review_command_descriptor(),
+        ]
+    );
+    assert_eq!(
+        paths.get("audit").map(String::as_str),
+        Some("/workspace/.codex/skills/audit/SKILL.md")
+    );
+    assert!(!paths.contains_key("disabled-skill"));
+
+    let default_review = build_review_start_params("th-1", "   ");
+    assert_eq!(default_review.target, ReviewTarget::UncommittedChanges);
+    assert_eq!(default_review.delivery, "inline");
+
+    let custom_review = build_review_start_params("th-1", "check sql migrations");
+    assert_eq!(
+        custom_review.target,
+        ReviewTarget::Custom {
+            instructions: String::from("check sql migrations"),
+        }
+    );
+
+    assert_eq!(
+        build_skill_turn_input("audit", "/skills/audit/SKILL.md", ""),
+        vec![CodexUserInput::Skill {
+            name: String::from("audit"),
+            path: String::from("/skills/audit/SKILL.md"),
+        }]
+    );
+    assert_eq!(
+        build_skill_turn_input("audit", "/skills/audit/SKILL.md", "focus on auth"),
+        vec![
+            CodexUserInput::Skill {
+                name: String::from("audit"),
+                path: String::from("/skills/audit/SKILL.md"),
+            },
+            CodexUserInput::Text {
+                text: String::from("focus on auth"),
+            },
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_run_command_executes_review_and_skill_and_rejects_unknown() -> Result<(), TestError>
+{
+    let ws = TempWorkspace::new("codex-commands")?;
+    let log_path = ws.root.join("wire.log");
+    let script = ws.write_script(
+        "fake-codex",
+        &format!(
+            r#"#!/bin/sh
+LOG="{}"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"id":1,"result":{{"userAgent":"fake-codex"}}}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{{"id":2,"result":{{"thread":{{"id":"th-cmd"}}}}}}'
+      ;;
+    *'"method":"skills/list"'*)
+      printf '%s\n' '{{"id":3,"result":{{"data":[{{"cwd":"/w","skills":[{{"name":"audit","description":"Audit repo","path":"/skills/audit/SKILL.md","enabled":true}}]}}]}}}}'
+      ;;
+    *'"method":"review/start"'*)
+      printf '%s\n' '{{"id":4,"result":{{"turn":{{"id":"rev-1"}}}}}}'
+      printf '%s\n' '{{"method":"item/completed","params":{{"threadId":"th-cmd","item":{{"type":"agentMessage","id":"rm-1","text":"Looks clean"}}}}}}'
+      printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"th-cmd","turn":{{"id":"rev-1","status":"completed"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{{"id":5,"result":{{"turn":{{"id":"sk-1"}}}}}}'
+      printf '%s\n' '{{"method":"item/completed","params":{{"threadId":"th-cmd","item":{{"type":"agentMessage","id":"sm-1","text":"Audit done"}}}}}}'
+      printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"th-cmd","turn":{{"id":"sk-1","status":"completed"}}}}}}'
+      ;;
+  esac
+done
+"#,
+            log_path.display()
+        ),
+    )?;
+
+    let manifest = manifest_for_binary(&script)?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+    let started = CodexDriver::new()
+        .start_session(default_session_spec(&ws, None)?, &manifest, sink)
+        .await?;
+
+    let unknown = started
+        .handle
+        .run_command(SlashCommandRequest {
+            turn_id: String::from("t-unknown"),
+            name: String::from("nonexistent"),
+            args: String::new(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await;
+    assert!(matches!(
+        unknown,
+        Err(DriverError::CommandUnsupported { command, .. }) if command == "nonexistent"
+    ));
+
+    started
+        .handle
+        .run_command(SlashCommandRequest {
+            turn_id: String::from("t-review"),
+            name: String::from("review"),
+            args: String::from("check auth"),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+    while let Some(ev) = rx.recv().await {
+        if matches!(
+            ev.event,
+            HarnessTurnEvent::TurnCompleted { cancelled: false }
+        ) {
+            break;
+        }
+    }
+
+    started
+        .handle
+        .run_command(SlashCommandRequest {
+            turn_id: String::from("t-skill"),
+            name: String::from("audit"),
+            args: String::from("strict"),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+    while let Some(ev) = rx.recv().await {
+        if matches!(
+            ev.event,
+            HarnessTurnEvent::TurnCompleted { cancelled: false }
+        ) {
+            break;
+        }
+    }
+
+    started.handle.close().await?;
+    let wire_log = fs::read_to_string(&log_path)?;
+    assert!(wire_log.contains(r#""method":"review/start""#));
+    assert!(wire_log.contains(r#""type":"custom","instructions":"check auth""#));
+    assert!(wire_log.contains(r#""type":"skill","name":"audit","path":"/skills/audit/SKILL.md""#));
+    assert!(!wire_log.contains("nonexistent"));
     Ok(())
 }

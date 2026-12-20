@@ -3,6 +3,7 @@
 
 mod attachments;
 mod child_io;
+mod commands;
 mod descriptor;
 mod driver;
 mod effort;
@@ -17,12 +18,17 @@ pub use attachments::{
 };
 pub use beamshift_contracts::{HarnessId, InvalidHarnessId, MAX_HARNESS_ID_LEN};
 pub use child_io::ChildProcess;
+pub use commands::{
+    COMPACT_COMMAND_NAME, SlashCommandDescriptor, compact_command_descriptor,
+    format_slash_command_prompt, normalize_slash_command_name, normalize_slash_commands,
+};
 pub use descriptor::{
     ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessEntrypoint, ImagePromptSupport,
 };
 pub use driver::{
-    BoxFuture, DriverError, DriverTurnEvent, HarnessDriver, HarnessModel, LiveSessionHandle,
-    SessionCommand, SessionStartSpec, StartedSession, TurnEventSink, TurnRequest, reply_oneshot,
+    BoxFuture, DriverError, DriverTurnEvent, HarnessDiscovery, HarnessDriver, HarnessModel,
+    LiveSessionHandle, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
+    TurnEventSink, TurnRequest, reply_oneshot,
 };
 pub use effort::{parse_effort_token, pick_preferred_effort, sort_and_dedup_efforts};
 pub use layer::{DiscoveredHarnessModels, HarnessLayer, HarnessLayerError, HarnessProbeError};

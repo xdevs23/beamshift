@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use beamshift_core::HarnessId;
 use beamshift_core::ledger::ReasoningEffort;
-use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
+use beamshift_core::manager_catalog::{
+    CatalogCommand, CatalogModel, CatalogWriteGate, ManagerCatalogStore, SlashCommandDescriptor,
+};
 use rusqlite::{Transaction, params};
 use tracing::debug;
 
@@ -35,6 +37,37 @@ impl ManagerCatalogStore for SqliteStore {
                 return Ok(false);
             }
             replace_harness_models_tx(tx, &harness, &models, now)?;
+            Ok(true)
+        })
+    }
+
+    fn list_catalog_commands(&self) -> Result<Vec<CatalogCommand>, Self::Error> {
+        self.transact(query_catalog_commands)
+    }
+
+    fn list_harness_catalog_commands(
+        &self,
+        harness: &HarnessId,
+    ) -> Result<Vec<SlashCommandDescriptor>, Self::Error> {
+        let harness = harness.clone();
+        self.transact(move |tx| query_harness_catalog_commands(tx, &harness))
+    }
+
+    fn replace_harness_commands_if_allowed(
+        &self,
+        harness: &HarnessId,
+        gate: CatalogWriteGate,
+        commands: &[SlashCommandDescriptor],
+    ) -> Result<bool, Self::Error> {
+        let harness = harness.clone();
+        let commands = commands.to_vec();
+        self.transact(move |tx| {
+            if gate == CatalogWriteGate::RequireStoredConsent
+                && !crate::harness_consent::is_stored_harness_allowed_tx(tx, &harness)?
+            {
+                return Ok(false);
+            }
+            replace_harness_commands_tx(tx, &harness, &commands)?;
             Ok(true)
         })
     }
@@ -294,6 +327,157 @@ fn insert_model_efforts(
             });
         }
         effort_order += 1;
+    }
+    Ok(())
+}
+
+fn query_catalog_commands(tx: &Transaction<'_>) -> Result<Vec<CatalogCommand>, StoreError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT harness, name, description, argument_hint
+             FROM manager_catalog_commands
+             ORDER BY harness ASC, name ASC;",
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "prepare list_catalog_commands",
+            source,
+        })?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(|source| StoreError::Query {
+            operation: "list_catalog_commands",
+            source,
+        })?;
+
+    let mut commands = Vec::new();
+    for row in rows {
+        let (raw_harness, name, description, argument_hint) =
+            row.map_err(|source| StoreError::Query {
+                operation: "read catalog command row",
+                source,
+            })?;
+        let harness: HarnessId = raw_harness.parse().map_err(StoredValueError::HarnessId)?;
+        commands.push(CatalogCommand {
+            harness,
+            name,
+            description,
+            argument_hint,
+        });
+    }
+    Ok(commands)
+}
+
+fn query_harness_catalog_commands(
+    tx: &Transaction<'_>,
+    harness: &HarnessId,
+) -> Result<Vec<SlashCommandDescriptor>, StoreError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT name, description, argument_hint
+             FROM manager_catalog_commands
+             WHERE harness = ?1
+             ORDER BY name ASC;",
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "prepare list_harness_catalog_commands",
+            source,
+        })?;
+    let rows = stmt
+        .query_map(params![harness.as_str()], |row| {
+            Ok(SlashCommandDescriptor {
+                name: row.get(0)?,
+                description: row.get(1)?,
+                argument_hint: row.get(2)?,
+            })
+        })
+        .map_err(|source| StoreError::Query {
+            operation: "list_harness_catalog_commands",
+            source,
+        })?;
+
+    let mut commands = Vec::new();
+    for row in rows {
+        commands.push(row.map_err(|source| StoreError::Query {
+            operation: "read harness catalog command row",
+            source,
+        })?);
+    }
+    Ok(commands)
+}
+
+fn replace_harness_commands_tx(
+    tx: &Transaction<'_>,
+    harness: &HarnessId,
+    commands: &[SlashCommandDescriptor],
+) -> Result<(), StoreError> {
+    let harness_str = harness.as_str();
+    let deleted = tx
+        .execute(
+            "DELETE FROM manager_catalog_commands WHERE harness = ?1;",
+            params![harness_str],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "delete harness catalog commands",
+            source,
+        })?;
+    debug!(
+        harness = harness_str,
+        deleted, "cleared prior harness catalog commands"
+    );
+
+    let mut normalized: BTreeMap<&str, (&str, Option<&str>)> = BTreeMap::new();
+    for cmd in commands {
+        let Some(name) = beamshift_core::manager_catalog::normalize_slash_command_name(&cmd.name)
+        else {
+            continue;
+        };
+        let description = cmd.description.trim();
+        let argument_hint = cmd
+            .argument_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|hint| !hint.is_empty());
+        let (existing_desc, existing_hint) = normalized
+            .entry(name)
+            .or_insert((description, argument_hint));
+        if existing_desc.is_empty() && !description.is_empty() {
+            *existing_desc = description;
+        }
+        if existing_hint.is_none() && argument_hint.is_some() {
+            *existing_hint = argument_hint;
+        }
+    }
+
+    let mut insert = tx
+        .prepare(
+            "INSERT INTO manager_catalog_commands (harness, name, description, argument_hint)
+             VALUES (?1, ?2, ?3, ?4);",
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "prepare insert catalog command",
+            source,
+        })?;
+    for (name, (description, argument_hint)) in normalized {
+        let inserted = insert
+            .execute(params![harness_str, name, description, argument_hint])
+            .map_err(|source| StoreError::Query {
+                operation: "insert catalog command",
+                source,
+            })?;
+        if inserted != 1 {
+            return Err(StoreError::UnexpectedRowCount {
+                operation: "insert catalog command",
+                expected: 1,
+                actual: inserted,
+            });
+        }
     }
     Ok(())
 }

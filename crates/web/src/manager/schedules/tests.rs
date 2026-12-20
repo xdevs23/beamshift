@@ -540,6 +540,7 @@ fn override_options_enforce_consent_and_derive_default_model_efforts()
                 accent_css_var: String::from("--brand"),
                 nonfree: false,
                 allowed: true,
+                commands: Vec::new(),
             },
             ManagerHarnessDto {
                 id: cc.clone(),
@@ -550,6 +551,7 @@ fn override_options_enforce_consent_and_derive_default_model_efforts()
                 accent_css_var: String::from("--warn"),
                 nonfree: true,
                 allowed: true,
+                commands: Vec::new(),
             },
             ManagerHarnessDto {
                 id: agy.clone(),
@@ -560,6 +562,7 @@ fn override_options_enforce_consent_and_derive_default_model_efforts()
                 accent_css_var: String::from("--info"),
                 nonfree: true,
                 allowed: false,
+                commands: Vec::new(),
             },
         ],
         models: vec![

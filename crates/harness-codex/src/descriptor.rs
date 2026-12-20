@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use beamshift_harness::{
-    BoxFuture, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessDriver,
-    HarnessEntrypoint, HarnessManifest, HarnessModel, ImagePromptSupport, SessionStartSpec,
+    BoxFuture, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessDiscovery,
+    HarnessDriver, HarnessEntrypoint, HarnessManifest, ImagePromptSupport, SessionStartSpec,
     StartedSession, TurnEventSink, resolve_harness_program,
 };
 
-use crate::discovery::discover_codex_models;
+use crate::discovery::discover_codex;
 use crate::session::start_codex_session;
 
 const CODEX_ENTRYPOINTS: &[HarnessEntrypoint] = &[HarnessEntrypoint {
@@ -55,12 +55,12 @@ impl HarnessDriver for CodexDriver {
         &CODEX_DESCRIPTOR
     }
 
-    fn discover_models(
+    fn discover(
         &self,
         manifest: &HarnessManifest,
-    ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+    ) -> BoxFuture<'_, Result<HarnessDiscovery, DriverError>> {
         let program = resolve_harness_program(self.descriptor(), manifest);
-        Box::pin(discover_codex_models(program))
+        Box::pin(discover_codex(program))
     }
 
     fn start_session(

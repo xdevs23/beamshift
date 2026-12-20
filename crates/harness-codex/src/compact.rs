@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_harness::{DriverError, reply_oneshot};
+use std::sync::Arc;
+
+use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
+use beamshift_harness::{DriverError, TurnEventSink, reply_oneshot};
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tracing::warn;
 
 use crate::events::{decode_params, thread_matches};
 use crate::protocol::{RpcErrorPayload, RpcRequestId, TurnStartResponse, non_empty_trimmed};
+use crate::streams::emit_turn_event;
 use crate::tools::describe_tool_call;
 use crate::wire_items::{
     AgentMessageDeltaNotification, CodexThreadItem, CodexTurnError, CodexTurnStatus,
@@ -14,13 +18,70 @@ use crate::wire_items::{
     TurnStartedNotification,
 };
 
+pub(crate) enum CompactCompletion {
+    Reply(oneshot::Sender<Result<String, DriverError>>),
+    Turn {
+        turn_id: String,
+        events: Arc<dyn TurnEventSink>,
+    },
+}
+
+impl CompactCompletion {
+    pub(crate) fn complete(self, outcome: Result<String, DriverError>) {
+        match self {
+            Self::Reply(reply) => reply_oneshot(reply, outcome),
+            Self::Turn { turn_id, events } => match outcome {
+                Ok(_) => {
+                    emit_turn_event(
+                        events.as_ref(),
+                        &turn_id,
+                        HarnessTurnEvent::ContextCompacted {
+                            reason: CompactionReason::Manual,
+                        },
+                    );
+                    emit_turn_event(
+                        events.as_ref(),
+                        &turn_id,
+                        HarnessTurnEvent::TurnCompleted { cancelled: false },
+                    );
+                }
+                Err(err) => {
+                    emit_turn_event(
+                        events.as_ref(),
+                        &turn_id,
+                        HarnessTurnEvent::TurnFailed {
+                            message: err.to_string(),
+                        },
+                    );
+                }
+            },
+        }
+    }
+
+    pub(crate) fn cancel(self) {
+        match self {
+            Self::Reply(reply) => reply_oneshot(
+                reply,
+                Err(DriverError::Protocol {
+                    message: "Codex compaction was cancelled.".to_owned(),
+                }),
+            ),
+            Self::Turn { turn_id, events } => emit_turn_event(
+                events.as_ref(),
+                &turn_id,
+                HarnessTurnEvent::TurnCompleted { cancelled: true },
+            ),
+        }
+    }
+}
+
 pub(crate) struct CompactNativeState {
     pub(crate) rpc_id: Option<u64>,
     pub(crate) codex_turn_id: Option<String>,
     pub(crate) saw_turn_started: bool,
     pub(crate) saw_compaction: bool,
     pub(crate) last_error: Option<String>,
-    pub(crate) reply: oneshot::Sender<Result<String, DriverError>>,
+    pub(crate) completion: CompactCompletion,
 }
 
 pub(crate) struct CompactSummaryState {
@@ -29,7 +90,7 @@ pub(crate) struct CompactSummaryState {
     pub(crate) streamed_text: String,
     pub(crate) completed_text: String,
     pub(crate) last_error: Option<String>,
-    pub(crate) reply: oneshot::Sender<Result<String, DriverError>>,
+    pub(crate) completion: CompactCompletion,
 }
 
 pub(crate) enum CompactOperation {
@@ -39,32 +100,26 @@ pub(crate) enum CompactOperation {
 
 impl CompactOperation {
     #[must_use]
-    pub(crate) fn new_native(
-        rpc_id: u64,
-        reply: oneshot::Sender<Result<String, DriverError>>,
-    ) -> Self {
+    pub(crate) fn new_native(rpc_id: u64, completion: CompactCompletion) -> Self {
         Self::Native(CompactNativeState {
             rpc_id: Some(rpc_id),
             codex_turn_id: None,
             saw_turn_started: false,
             saw_compaction: false,
             last_error: None,
-            reply,
+            completion,
         })
     }
 
     #[must_use]
-    pub(crate) fn new_summary(
-        rpc_id: u64,
-        reply: oneshot::Sender<Result<String, DriverError>>,
-    ) -> Self {
+    pub(crate) fn new_summary(rpc_id: u64, completion: CompactCompletion) -> Self {
         Self::Summary(CompactSummaryState {
             rpc_id: Some(rpc_id),
             codex_turn_id: None,
             streamed_text: String::new(),
             completed_text: String::new(),
             last_error: None,
-            reply,
+            completion,
         })
     }
 
@@ -90,22 +145,19 @@ impl CompactOperation {
                 Ok(_) => {
                     state.rpc_id = None;
                     if state.saw_compaction && !state.saw_turn_started {
-                        reply_oneshot(state.reply, Ok(String::new()));
+                        state.completion.complete(Ok(String::new()));
                         None
                     } else {
                         Some(Self::Native(state))
                     }
                 }
                 Err(err) => {
-                    reply_oneshot(
-                        state.reply,
-                        Err(DriverError::Protocol {
-                            message: format!(
-                                "codex thread/compact/start failed ({}): {}",
-                                err.code, err.message
-                            ),
-                        }),
-                    );
+                    state.completion.complete(Err(DriverError::Protocol {
+                        message: format!(
+                            "codex thread/compact/start failed ({}): {}",
+                            err.code, err.message
+                        ),
+                    }));
                     None
                 }
             },
@@ -118,15 +170,12 @@ impl CompactOperation {
                     Some(Self::Summary(state))
                 }
                 Err(err) => {
-                    reply_oneshot(
-                        state.reply,
-                        Err(DriverError::Protocol {
-                            message: format!(
-                                "codex compaction summary turn failed ({}): {}",
-                                err.code, err.message
-                            ),
-                        }),
-                    );
+                    state.completion.complete(Err(DriverError::Protocol {
+                        message: format!(
+                            "codex compaction summary turn failed ({}): {}",
+                            err.code, err.message
+                        ),
+                    }));
                     None
                 }
             },
@@ -151,8 +200,15 @@ impl CompactOperation {
 
     pub(crate) fn fail(self, error: DriverError) {
         match self {
-            Self::Native(state) => reply_oneshot(state.reply, Err(error)),
-            Self::Summary(state) => reply_oneshot(state.reply, Err(error)),
+            Self::Native(state) => state.completion.complete(Err(error)),
+            Self::Summary(state) => state.completion.complete(Err(error)),
+        }
+    }
+
+    pub(crate) fn cancel(self) {
+        match self {
+            Self::Native(state) => state.completion.cancel(),
+            Self::Summary(state) => state.completion.cancel(),
         }
     }
 }
@@ -181,7 +237,7 @@ fn handle_native_notification(
                 && matches!(notif.item, CodexThreadItem::ContextCompaction { .. })
             {
                 if state.rpc_id.is_none() && !state.saw_turn_started {
-                    reply_oneshot(state.reply, Ok(String::new()));
+                    state.completion.complete(Ok(String::new()));
                     return None;
                 }
                 state.saw_compaction = true;
@@ -192,7 +248,7 @@ fn handle_native_notification(
                 && thread_matches(&notif.thread_id, active_thread_id)
             {
                 if state.rpc_id.is_none() && !state.saw_turn_started {
-                    reply_oneshot(state.reply, Ok(String::new()));
+                    state.completion.complete(Ok(String::new()));
                     return None;
                 }
                 state.saw_compaction = true;
@@ -216,7 +272,7 @@ fn handle_native_notification(
                     | CodexTurnStatus::InProgress
                     | CodexTurnStatus::Unknown => Ok(String::new()),
                 };
-                reply_oneshot(state.reply, outcome);
+                state.completion.complete(outcome);
                 return None;
             }
         }
@@ -292,7 +348,7 @@ fn handle_summary_notification(
                             message: "Codex compaction summary was empty.".to_owned(),
                         }),
                 };
-                reply_oneshot(state.reply, outcome);
+                state.completion.complete(outcome);
                 return None;
             }
         }

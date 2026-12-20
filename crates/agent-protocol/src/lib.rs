@@ -6,7 +6,7 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
-use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescriptor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub const AGENT_PROTOCOL_VERSION: u32 = 1;
@@ -40,15 +40,17 @@ pub enum AgentCapability {
     Fork,
     Compact,
     Multiplex,
+    SlashCommands,
 }
 
 impl AgentCapability {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Discover,
         Self::Session,
         Self::Fork,
         Self::Compact,
         Self::Multiplex,
+        Self::SlashCommands,
     ];
 
     #[must_use]
@@ -59,6 +61,7 @@ impl AgentCapability {
             Self::Fork => "fork",
             Self::Compact => "compact",
             Self::Multiplex => "multiplex",
+            Self::SlashCommands => "slash_commands",
         }
     }
 }
@@ -79,6 +82,7 @@ impl FromStr for AgentCapability {
             "fork" => Ok(Self::Fork),
             "compact" => Ok(Self::Compact),
             "multiplex" => Ok(Self::Multiplex),
+            "slash_commands" => Ok(Self::SlashCommands),
             other => Err(UnknownAgentCapability {
                 raw: other.to_owned(),
             }),
@@ -246,6 +250,7 @@ pub enum AgentErrorCode {
     TurnFailed,
     ForkUnsupported,
     CompactUnsupported,
+    CommandUnsupported,
     Internal,
     #[serde(other)]
     Unknown,
@@ -266,6 +271,8 @@ pub struct DiscoveredModel {
 pub struct DiscoveredHarness {
     pub id: HarnessId,
     pub models: Vec<DiscoveredModel>,
+    #[serde(default)]
+    pub commands: Vec<SlashCommandDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +346,10 @@ pub enum HarnessTurnEvent {
         #[serde(default)]
         reason: CompactionReason,
     },
+    CommandOutput {
+        content: String,
+        is_error: bool,
+    },
     TurnCompleted {
         cancelled: bool,
     },
@@ -401,6 +412,19 @@ pub enum HostToAgentd {
         #[serde(default)]
         reasoning_effort: Option<ReasoningEffortLevel>,
     },
+    RunCommand {
+        request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
+        turn_id: String,
+        name: String,
+        #[serde(default)]
+        args: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<ReasoningEffortLevel>,
+    },
     CancelTurn {
         request_id: String,
         #[serde(default = "SessionKey::primary")]
@@ -436,6 +460,7 @@ impl HostToAgentd {
             Self::DiscoverCatalog { .. } => None,
             Self::StartSession { session_key, .. }
             | Self::RunTurn { session_key, .. }
+            | Self::RunCommand { session_key, .. }
             | Self::CancelTurn { session_key, .. }
             | Self::ForkSession { session_key, .. }
             | Self::CompactSession { session_key, .. }
@@ -462,6 +487,13 @@ pub enum AgentdToHost {
         session_key: SessionKey,
         session_id: String,
         harness: HarnessId,
+        #[serde(default)]
+        commands: Vec<SlashCommandDescriptor>,
+    },
+    SessionCommandsUpdated {
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
+        commands: Vec<SlashCommandDescriptor>,
     },
     TurnAccepted {
         request_id: String,
@@ -505,11 +537,14 @@ mod tests {
     use std::error::Error;
     use std::fmt;
 
-    use beamshift_contracts::{HarnessId, InvalidHarnessId, ReasoningEffortLevel};
+    use beamshift_contracts::{
+        HarnessId, InvalidHarnessId, ReasoningEffortLevel, SlashCommandDescriptor,
+    };
 
     use super::{
-        AgentCapability, AgentdToHost, HarnessTurnEvent, HostToAgentd, InvalidSessionKey,
-        SessionKey, StartSessionSpec, TurnAttachment, UnknownAgentCapability, extract_request_id,
+        AgentCapability, AgentErrorCode, AgentdToHost, DiscoveredHarness, HarnessTurnEvent,
+        HostToAgentd, InvalidSessionKey, SessionKey, StartSessionSpec, TurnAttachment,
+        UnknownAgentCapability, extract_request_id,
     };
 
     #[derive(Debug)]
@@ -690,6 +725,19 @@ mod tests {
                 session_key: sub_key.clone(),
                 session_id: String::from("sess-1"),
                 harness,
+                commands: vec![SlashCommandDescriptor {
+                    name: String::from("compact"),
+                    description: String::from("Compact conversation context"),
+                    argument_hint: Some(String::from("[instructions]")),
+                }],
+            },
+            AgentdToHost::SessionCommandsUpdated {
+                session_key: sub_key.clone(),
+                commands: vec![SlashCommandDescriptor {
+                    name: String::from("review"),
+                    description: String::from("Review changes"),
+                    argument_hint: None,
+                }],
             },
             AgentdToHost::TurnAccepted {
                 request_id: String::from("r2"),
@@ -808,6 +856,78 @@ mod tests {
         );
         assert_eq!(extract_request_id(r#"{"request_id":""}"#), None);
         assert_eq!(extract_request_id("not-json"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn round_trips_slash_command_protocol_messages() -> Result<(), ProtocolTestError> {
+        let primary = SessionKey::primary();
+        let harness = HarnessId::parse("cc")?;
+        let command = SlashCommandDescriptor {
+            name: String::from("review"),
+            description: String::from("Review uncommitted changes"),
+            argument_hint: Some(String::from("[instructions]")),
+        };
+
+        let run_cmd = HostToAgentd::RunCommand {
+            request_id: String::from("cmd-1"),
+            session_key: primary.clone(),
+            turn_id: String::from("turn-9"),
+            name: String::from("review"),
+            args: String::from("check auth"),
+            model: Some(String::from("claude-sonnet-4-6")),
+            reasoning_effort: Some(ReasoningEffortLevel::High),
+        };
+        assert_eq!(run_cmd.session_key(), Some(&primary));
+        let decoded_cmd: HostToAgentd = serde_json::from_str(&serde_json::to_string(&run_cmd)?)?;
+        assert_eq!(decoded_cmd, run_cmd);
+
+        let cmd_out = AgentdToHost::TurnEvent {
+            session_key: primary.clone(),
+            turn_id: String::from("turn-9"),
+            event: HarnessTurnEvent::CommandOutput {
+                content: String::from("42% context used"),
+                is_error: false,
+            },
+        };
+        let decoded_out: AgentdToHost = serde_json::from_str(&serde_json::to_string(&cmd_out)?)?;
+        assert_eq!(decoded_out, cmd_out);
+
+        let catalog = AgentdToHost::CatalogResult {
+            request_id: String::from("cat-1"),
+            harnesses: vec![DiscoveredHarness {
+                id: harness,
+                models: Vec::new(),
+                commands: vec![command.clone()],
+            }],
+            errors: Vec::new(),
+        };
+        let decoded_cat: AgentdToHost = serde_json::from_str(&serde_json::to_string(&catalog)?)?;
+        assert_eq!(decoded_cat, catalog);
+
+        let updated = AgentdToHost::SessionCommandsUpdated {
+            session_key: primary,
+            commands: vec![command],
+        };
+        let decoded_upd: AgentdToHost = serde_json::from_str(&serde_json::to_string(&updated)?)?;
+        assert_eq!(decoded_upd, updated);
+
+        let unsupported = AgentdToHost::CommandError {
+            request_id: String::from("cmd-2"),
+            code: AgentErrorCode::CommandUnsupported,
+            message: String::from("unknown command"),
+        };
+        let decoded_err: AgentdToHost =
+            serde_json::from_str(&serde_json::to_string(&unsupported)?)?;
+        assert_eq!(decoded_err, unsupported);
+
+        let legacy_ready: AgentdToHost = serde_json::from_str(
+            r#"{"type":"session_ready","request_id":"r1","session_id":"s1","harness":"cc"}"#,
+        )?;
+        assert!(matches!(
+            legacy_ready,
+            AgentdToHost::SessionReady { commands, .. } if commands.is_empty()
+        ));
         Ok(())
     }
 }

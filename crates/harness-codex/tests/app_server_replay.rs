@@ -73,7 +73,7 @@ async fn replay_model_list_paginates_filters_hidden_and_orders_default_first()
 
     sandbox.assert_no_runner_error()?;
     let captured = sandbox.captured_lines()?;
-    assert_eq!(captured.len(), 4);
+    assert_eq!(captured.len(), 5);
     assert_initialize_handshake(&captured)?;
     assert_eq!(
         decode_line::<CapturedRequest<CapturedModelListParams>>(&captured[2])?,
@@ -93,6 +93,7 @@ async fn replay_model_list_paginates_filters_hidden_and_orders_default_first()
             },
         }
     );
+    assert!(captured[4].contains(r#""method":"skills/list""#));
     Ok(())
 }
 
@@ -223,13 +224,14 @@ async fn replay_streaming_reasoning_tools_and_agent_message() -> Result<(), Repl
 
     sandbox.assert_no_runner_error()?;
     let captured = sandbox.captured_lines()?;
-    assert_eq!(captured.len(), 4);
+    assert_eq!(captured.len(), 5);
     assert_initialize_handshake(&captured)?;
     assert_thread_start_line(&captured[2], &sandbox.project_cwd())?;
+    assert!(captured[3].contains(r#""method":"skills/list""#));
     assert_turn_start_line(
-        &captured[3],
+        &captured[4],
         ExpectedTurnStart {
-            id: 3,
+            id: 4,
             thread_id: "01941234-5678-7000-8000-000000000010",
             prompt: "Inspect workspace and run checks.",
             sandbox_policy: CapturedSandboxPolicy::DangerFullAccess,
@@ -319,22 +321,23 @@ async fn replay_turn_interrupt_closes_open_streams_and_tool_call() -> Result<(),
 
     sandbox.assert_no_runner_error()?;
     let captured = sandbox.captured_lines()?;
-    assert_eq!(captured.len(), 5);
+    assert_eq!(captured.len(), 6);
     assert_initialize_handshake(&captured)?;
     assert_thread_start_line(&captured[2], &sandbox.project_cwd())?;
+    assert!(captured[3].contains(r#""method":"skills/list""#));
     assert_turn_start_line(
-        &captured[3],
+        &captured[4],
         ExpectedTurnStart {
-            id: 3,
+            id: 4,
             thread_id: "01941234-5678-7000-8000-000000000020",
             prompt: "Run full workspace suite.",
             sandbox_policy: CapturedSandboxPolicy::DangerFullAccess,
         },
     )?;
     assert_eq!(
-        decode_line::<CapturedRequest<CapturedTurnInterruptParams>>(&captured[4])?,
+        decode_line::<CapturedRequest<CapturedTurnInterruptParams>>(&captured[5])?,
         CapturedRequest {
-            id: 4,
+            id: 5,
             method: "turn/interrupt".to_owned(),
             params: CapturedTurnInterruptParams {
                 thread_id: "01941234-5678-7000-8000-000000000020".to_owned(),
@@ -408,13 +411,14 @@ async fn replay_thread_fork_handles_latest_and_anchored_turn_ids() -> Result<(),
 
     sandbox.assert_no_runner_error()?;
     let captured = sandbox.captured_lines()?;
-    assert_eq!(captured.len(), 6);
+    assert_eq!(captured.len(), 7);
     assert_initialize_handshake(&captured)?;
     assert_thread_start_line(&captured[2], &sandbox.project_cwd())?;
+    assert!(captured[3].contains(r#""method":"skills/list""#));
     assert_eq!(
-        decode_line::<CapturedRequest<CapturedThreadForkParams>>(&captured[3])?,
+        decode_line::<CapturedRequest<CapturedThreadForkParams>>(&captured[4])?,
         CapturedRequest {
-            id: 3,
+            id: 4,
             method: "thread/fork".to_owned(),
             params: CapturedThreadForkParams {
                 thread_id: "01941234-5678-7000-8000-000000000030".to_owned(),
@@ -428,9 +432,9 @@ async fn replay_thread_fork_handles_latest_and_anchored_turn_ids() -> Result<(),
         }
     );
     assert_eq!(
-        decode_line::<CapturedRequest<CapturedThreadForkParams>>(&captured[4])?,
+        decode_line::<CapturedRequest<CapturedThreadForkParams>>(&captured[5])?,
         CapturedRequest {
-            id: 4,
+            id: 5,
             method: "thread/fork".to_owned(),
             params: CapturedThreadForkParams {
                 thread_id: "01941234-5678-7000-8000-000000000030".to_owned(),
@@ -444,9 +448,9 @@ async fn replay_thread_fork_handles_latest_and_anchored_turn_ids() -> Result<(),
         }
     );
     assert_turn_start_line(
-        &captured[5],
+        &captured[6],
         ExpectedTurnStart {
-            id: 5,
+            id: 6,
             thread_id: "01941234-5678-7000-8000-000000000032",
             prompt: "Continue on the forked thread.",
             sandbox_policy: CapturedSandboxPolicy::DangerFullAccess,
@@ -520,22 +524,23 @@ async fn replay_thread_compact_covers_deduplicated_auto_native_and_handoff()
 
     sandbox.assert_no_runner_error()?;
     let captured = sandbox.captured_lines()?;
-    assert_eq!(captured.len(), 6);
+    assert_eq!(captured.len(), 7);
     assert_initialize_handshake(&captured)?;
     assert_thread_start_line(&captured[2], &sandbox.project_cwd())?;
+    assert!(captured[3].contains(r#""method":"skills/list""#));
     assert_turn_start_line(
-        &captured[3],
+        &captured[4],
         ExpectedTurnStart {
-            id: 3,
+            id: 4,
             thread_id: "01941234-5678-7000-8000-000000000040",
             prompt: "Continue long conversation.",
             sandbox_policy: CapturedSandboxPolicy::DangerFullAccess,
         },
     )?;
     assert_eq!(
-        decode_line::<CapturedRequest<CapturedThreadCompactStartParams>>(&captured[4])?,
+        decode_line::<CapturedRequest<CapturedThreadCompactStartParams>>(&captured[5])?,
         CapturedRequest {
-            id: 4,
+            id: 5,
             method: "thread/compact/start".to_owned(),
             params: CapturedThreadCompactStartParams {
                 thread_id: "01941234-5678-7000-8000-000000000040".to_owned(),
@@ -543,9 +548,9 @@ async fn replay_thread_compact_covers_deduplicated_auto_native_and_handoff()
         }
     );
     assert_turn_start_line(
-        &captured[5],
+        &captured[6],
         ExpectedTurnStart {
-            id: 5,
+            id: 6,
             thread_id: "01941234-5678-7000-8000-000000000040",
             prompt: "Do not call any tools or run commands. Output only the summary.\n\nSummarize state for handoff.",
             sandbox_policy: CapturedSandboxPolicy::ReadOnly,
@@ -603,19 +608,20 @@ async fn replay_unexpected_approvals_declines_all_families_without_hanging()
 
     sandbox.assert_no_runner_error()?;
     let captured = sandbox.captured_lines()?;
-    assert_eq!(captured.len(), 13);
+    assert_eq!(captured.len(), 14);
     assert_initialize_handshake(&captured)?;
     assert_thread_start_line(&captured[2], &sandbox.project_cwd())?;
+    assert!(captured[3].contains(r#""method":"skills/list""#));
     assert_turn_start_line(
-        &captured[3],
+        &captured[4],
         ExpectedTurnStart {
-            id: 3,
+            id: 4,
             thread_id: "01941234-5678-7000-8000-000000000050",
             prompt: "Handle unexpected server requests.",
             sandbox_policy: CapturedSandboxPolicy::DangerFullAccess,
         },
     )?;
-    assert_all_approval_decline_replies(&captured[4..])?;
+    assert_all_approval_decline_replies(&captured[5..])?;
     Ok(())
 }
 
@@ -682,13 +688,14 @@ async fn replay_mid_turn_exit_closes_open_text_and_tool_call_and_fails_turn()
 
     sandbox.assert_no_runner_error()?;
     let captured = sandbox.captured_lines()?;
-    assert_eq!(captured.len(), 4);
+    assert_eq!(captured.len(), 5);
     assert_initialize_handshake(&captured)?;
     assert_thread_start_line(&captured[2], &sandbox.project_cwd())?;
+    assert!(captured[3].contains(r#""method":"skills/list""#));
     assert_turn_start_line(
-        &captured[3],
+        &captured[4],
         ExpectedTurnStart {
-            id: 3,
+            id: 4,
             thread_id: "01941234-5678-7000-8000-000000000060",
             prompt: "Build workspace.",
             sandbox_policy: CapturedSandboxPolicy::DangerFullAccess,

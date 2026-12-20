@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 
-use beamshift_contracts::ReasoningEffortLevel;
+use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
 use beamshift_harness::{
     ChildProcess, DriverError, PreparedLocalTurnAttachments, SessionStartSpec,
-    compose_turn_text_from_references,
+    compact_command_descriptor, compose_turn_text_from_references, normalize_slash_command_name,
+    normalize_slash_commands,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +24,25 @@ pub(crate) const SANDBOX_POLICY_READ_ONLY: &str = "readOnly";
 pub(crate) const REASONING_SUMMARY_AUTO: &str = "auto";
 pub(crate) const CODEX_COMPACT_PREFIX: &str =
     "Do not call any tools or run commands. Output only the summary.";
+pub(crate) const REVIEW_COMMAND_NAME: &str = "review";
+pub(crate) const REVIEW_DELIVERY_INLINE: &str = "inline";
+
+#[must_use]
+pub(crate) fn review_command_descriptor() -> SlashCommandDescriptor {
+    SlashCommandDescriptor {
+        name: String::from(REVIEW_COMMAND_NAME),
+        description: String::from("Review uncommitted changes or custom target"),
+        argument_hint: Some(String::from("[instructions]")),
+    }
+}
+
+#[must_use]
+pub(crate) fn codex_builtin_commands() -> Vec<SlashCommandDescriptor> {
+    normalize_slash_commands(
+        [compact_command_descriptor(), review_command_descriptor()],
+        true,
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -240,6 +261,155 @@ pub(crate) struct SandboxPolicyOut {
 pub(crate) enum CodexUserInput {
     Text { text: String },
     LocalImage { path: String },
+    Skill { name: String, path: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SkillsListParams {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cwds: Vec<String>,
+}
+
+const fn default_skill_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SkillsListResponse {
+    #[serde(default)]
+    pub(crate) data: Vec<SkillsListEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SkillsListEntry {
+    #[serde(default)]
+    pub(crate) skills: Vec<CodexSkillEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexSkillEntry {
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) description: String,
+    #[serde(default)]
+    pub(crate) short_description: Option<String>,
+    pub(crate) path: String,
+    #[serde(default = "default_skill_enabled")]
+    pub(crate) enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReviewStartParams {
+    pub(crate) thread_id: String,
+    pub(crate) target: ReviewTarget,
+    pub(crate) delivery: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(crate) enum ReviewTarget {
+    UncommittedChanges,
+    Custom { instructions: String },
+}
+
+#[must_use]
+pub(crate) fn build_review_start_params(thread_id: &str, args: &str) -> ReviewStartParams {
+    let target = match non_empty_trimmed(args) {
+        Some(instructions) => ReviewTarget::Custom { instructions },
+        None => ReviewTarget::UncommittedChanges,
+    };
+    ReviewStartParams {
+        thread_id: thread_id.to_owned(),
+        target,
+        delivery: REVIEW_DELIVERY_INLINE,
+    }
+}
+
+#[must_use]
+pub(crate) fn build_skill_turn_input(name: &str, path: &str, args: &str) -> Vec<CodexUserInput> {
+    let mut input = vec![CodexUserInput::Skill {
+        name: name.to_owned(),
+        path: path.to_owned(),
+    }];
+    if let Some(trimmed) = non_empty_trimmed(args) {
+        input.push(CodexUserInput::Text { text: trimmed });
+    }
+    input
+}
+
+pub(crate) fn parse_codex_skills(
+    value: Value,
+) -> Result<(Vec<SlashCommandDescriptor>, BTreeMap<String, String>), DriverError> {
+    let parsed: SkillsListResponse =
+        serde_json::from_value(value).map_err(|source| DriverError::Deserialize { source })?;
+    let mut descriptors = vec![compact_command_descriptor(), review_command_descriptor()];
+    let mut skill_paths = BTreeMap::new();
+    for bucket in parsed.data {
+        for entry in bucket.skills {
+            if !entry.enabled {
+                continue;
+            }
+            let Some(name) = normalize_slash_command_name(&entry.name) else {
+                continue;
+            };
+            let Some(path) = non_empty_trimmed(&entry.path) else {
+                continue;
+            };
+            let description = entry
+                .short_description
+                .as_deref()
+                .and_then(non_empty_trimmed)
+                .or_else(|| non_empty_trimmed(&entry.description))
+                .unwrap_or_default();
+            if name != beamshift_harness::COMPACT_COMMAND_NAME
+                && name != REVIEW_COMMAND_NAME
+                && !skill_paths.contains_key(name)
+            {
+                drop(skill_paths.insert(name.to_owned(), path));
+            }
+            descriptors.push(SlashCommandDescriptor {
+                name: name.to_owned(),
+                description,
+                argument_hint: None,
+            });
+        }
+    }
+    let commands = normalize_slash_commands(descriptors, true);
+    Ok((commands, skill_paths))
+}
+
+pub(crate) async fn query_codex_skills(
+    child: &mut ChildProcess,
+    request_id: u64,
+    cwds: Vec<String>,
+) -> (Vec<SlashCommandDescriptor>, BTreeMap<String, String>) {
+    let request = JsonRpcRequestOut {
+        id: request_id,
+        method: "skills/list",
+        params: SkillsListParams { cwds },
+    };
+    if let Err(err) = child.send_json(&request) {
+        tracing::warn!(error = %err, "failed to send codex skills/list request");
+        return (codex_builtin_commands(), BTreeMap::new());
+    }
+    match wait_for_rpc_response(child, request_id).await {
+        Ok(value) => match parse_codex_skills(value) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to parse codex skills/list response");
+                (codex_builtin_commands(), BTreeMap::new())
+            }
+        },
+        Err(err) => {
+            tracing::debug!(error = %err, "codex skills/list failed; using built-in commands only");
+            (codex_builtin_commands(), BTreeMap::new())
+        }
+    }
 }
 
 #[derive(Deserialize)]

@@ -8,7 +8,8 @@ use beamshift_agent_protocol::TurnAttachment;
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel, RecoverManagerTurnMode};
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
-    Block, BlockId, BlockPayload, ConversationId, ConversationKind, LedgerStore, Role, StatusKind,
+    Awaiting, Block, BlockId, BlockPayload, ConversationId, ConversationKind, LedgerStore, Role,
+    StatusKind,
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::project::{Project, ProjectSourceKind};
@@ -90,6 +91,17 @@ pub(super) struct TrailingUserPrompt {
     focus: TrailingTriggerFocus,
     had_partial_assistant_output: bool,
     completed_attempt_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TrailingSlashCommand {
+    pub(super) name: String,
+    pub(super) args: String,
+}
+
+pub(super) enum TurnTrigger {
+    Prompt(TrailingUserPrompt),
+    SlashCommand(TrailingSlashCommand),
 }
 
 fn ensure_turn_harness_usable(
@@ -387,6 +399,57 @@ pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -
 pub(super) fn first_trailing_user_block_id(blocks: &[Block]) -> Option<BlockId> {
     let trailing = trailing_trigger_segments(blocks)?;
     blocks.get(trailing.split_idx).map(|block| block.id)
+}
+
+pub(super) fn extract_trailing_turn_trigger(blocks: &[Block]) -> Option<TurnTrigger> {
+    if let Some(command) = extract_trailing_slash_command(blocks) {
+        return Some(TurnTrigger::SlashCommand(command));
+    }
+    extract_trailing_user_prompt(blocks).map(TurnTrigger::Prompt)
+}
+
+fn extract_trailing_slash_command(blocks: &[Block]) -> Option<TrailingSlashCommand> {
+    let mut in_retry = false;
+    for block in blocks.iter().rev() {
+        if block.frontier_transparent() {
+            continue;
+        }
+        match &block.payload {
+            BlockPayload::SlashCommand { name, args, .. } => {
+                if !in_retry && block.awaiting(blocks) != Some(Awaiting::Model) {
+                    return None;
+                }
+                return Some(TrailingSlashCommand {
+                    name: name.clone(),
+                    args: args.clone(),
+                });
+            }
+            BlockPayload::TurnRetry { .. } => {
+                in_retry = true;
+            }
+            BlockPayload::TurnError { .. }
+            | BlockPayload::Status {
+                kind: StatusKind::Interrupted { .. },
+            }
+            | BlockPayload::CommandOutput { .. }
+            | BlockPayload::ToolCall { .. }
+            | BlockPayload::ToolResult { .. }
+            | BlockPayload::ToolError { .. }
+            | BlockPayload::ApprovalRequest { .. }
+            | BlockPayload::ApprovalDecision { .. }
+            | BlockPayload::GateResponse { .. }
+            | BlockPayload::Text {
+                role: Role::Assistant,
+                ..
+            }
+            | BlockPayload::Attachment {
+                role: Role::Assistant,
+                ..
+            } if in_retry => {}
+            _ => return None,
+        }
+    }
+    None
 }
 
 pub(super) fn extract_trailing_user_prompt(blocks: &[Block]) -> Option<TrailingUserPrompt> {
@@ -806,7 +869,8 @@ impl TrailingScanCollector {
             },
             BlockPayload::ApprovalRequest { .. }
             | BlockPayload::ApprovalDecision { .. }
-            | BlockPayload::GateResponse { .. } => {
+            | BlockPayload::GateResponse { .. }
+            | BlockPayload::CommandOutput { .. } => {
                 matches!(self.state, TrailingScanState::ScanningFailedAttempt { .. })
             }
             BlockPayload::ToolCall { .. }
@@ -1144,6 +1208,22 @@ fn format_prior_transcript(blocks: &[Block]) -> String {
                     summary,
                     *notified_at,
                 ));
+            }
+            BlockPayload::SlashCommand { name, args, .. } => {
+                let trimmed_args = args.trim();
+                if trimmed_args.is_empty() {
+                    parts.push(format!("[User ran slash command: /{name}]"));
+                } else {
+                    parts.push(format!("[User ran slash command: /{name} {trimmed_args}]"));
+                }
+            }
+            BlockPayload::CommandOutput { content, is_error } if !content.trim().is_empty() => {
+                let label = if *is_error {
+                    "[Command error]"
+                } else {
+                    "[Command output]"
+                };
+                parts.push(format!("{label}\n{}", content.trim()));
             }
             _ => {}
         }

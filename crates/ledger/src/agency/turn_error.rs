@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_core::ledger::{
-    Block, BlockId, BlockPayload, BlockRef, Conversation, NewBlock, Role, StatusKind,
+    Awaiting, Block, BlockId, BlockPayload, BlockRef, Conversation, NewBlock, Role, StatusKind,
 };
+
+use crate::agency::Agency;
 
 use crate::agency::ledger_facts::is_call_resolved;
 use crate::agency::queue::unresumed_interrupt;
@@ -71,7 +73,8 @@ fn is_turn_trigger(block: &Block) -> bool {
         } | BlockPayload::Attachment {
             role: Role::User,
             ..
-        } | BlockPayload::ScheduledWake { .. }
+        } | BlockPayload::SlashCommand { .. }
+            | BlockPayload::ScheduledWake { .. }
             | BlockPayload::BoardNotification { .. }
             | BlockPayload::SubagentNotification { .. }
     )
@@ -121,6 +124,10 @@ pub fn recoverable_tail(conversation: &Conversation, blocks: &[Block]) -> Option
                 })
             }
         }
+        BlockPayload::SlashCommand { .. } => (frontier.awaiting(blocks) == Some(Awaiting::Model))
+            .then_some(RecoverableTail::UnansweredTrigger {
+                block_id: frontier.id,
+            }),
         BlockPayload::Text {
             role: Role::User | Role::Tool,
             ..

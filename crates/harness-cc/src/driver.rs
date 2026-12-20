@@ -6,14 +6,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
-use beamshift_contracts::ReasoningEffortLevel;
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescriptor};
 use beamshift_harness::{
-    BoxFuture, ChildProcess, DriverError, DriverTurnEvent, ForkSupport, HarnessCapabilities,
-    HarnessDescriptor, HarnessDriver, HarnessEntrypoint, HarnessManifest, HarnessModel,
-    ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments, SessionCommand,
-    SessionStartSpec, StartedSession, TurnEventSink, TurnRequest, compose_turn_text,
-    parse_effort_token, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
-    resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
+    BoxFuture, COMPACT_COMMAND_NAME, ChildProcess, DriverError, DriverTurnEvent, ForkSupport,
+    HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
+    HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments,
+    SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession, TurnEventSink,
+    TurnRequest, compose_turn_text, format_slash_command_prompt, normalize_slash_command_name,
+    normalize_slash_commands, parse_effort_token, pick_preferred_effort, prepare_turn_attachments,
+    reply_oneshot, resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -74,12 +75,12 @@ impl HarnessDriver for CcDriver {
         &CC_DESCRIPTOR
     }
 
-    fn discover_models(
+    fn discover(
         &self,
         manifest: &HarnessManifest,
-    ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+    ) -> BoxFuture<'_, Result<HarnessDiscovery, DriverError>> {
         let program = resolve_harness_program(self.descriptor(), manifest);
-        Box::pin(discover_claude_models(program))
+        Box::pin(discover_claude(program))
     }
 
     fn start_session(
@@ -228,6 +229,18 @@ struct ControlResponseEnvelope {
 struct ControlResponsePayload {
     #[serde(default)]
     models: Vec<ClaudeModelInfo>,
+    #[serde(default)]
+    commands: Vec<ClaudeCommandInfo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeCommandInfo {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    argument_hint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -350,7 +363,18 @@ const fn claude_effort_arg(level: ReasoningEffortLevel) -> Option<&'static str> 
     }
 }
 
-async fn discover_claude_models(program: OsString) -> Result<Vec<HarnessModel>, DriverError> {
+fn parse_claude_commands(commands: Vec<ClaudeCommandInfo>) -> Vec<SlashCommandDescriptor> {
+    normalize_slash_commands(
+        commands.into_iter().map(|entry| SlashCommandDescriptor {
+            name: entry.name,
+            description: entry.description,
+            argument_hint: entry.argument_hint,
+        }),
+        CC_DESCRIPTOR.capabilities.native_compact,
+    )
+}
+
+async fn discover_claude(program: OsString) -> Result<HarnessDiscovery, DriverError> {
     let mut command = Command::new(program);
     let configured = command.args([
         "-p",
@@ -380,13 +404,13 @@ async fn discover_claude_models(program: OsString) -> Result<Vec<HarnessModel>, 
     child.terminate().await;
     let (payload, _) = response?;
 
-    let models = payload
-        .map(|data| data.models)
-        .unwrap_or_default()
-        .into_iter()
-        .map(map_claude_model)
-        .collect();
-    Ok(models)
+    let (raw_models, raw_commands) = match payload {
+        Some(data) => (data.models, data.commands),
+        None => (Vec::new(), Vec::new()),
+    };
+    let models = raw_models.into_iter().map(map_claude_model).collect();
+    let commands = parse_claude_commands(raw_commands);
+    Ok(HarnessDiscovery { models, commands })
 }
 
 fn map_claude_model(info: ClaudeModelInfo) -> HarnessModel {
@@ -556,13 +580,15 @@ async fn start_claude_session(
         return Err(err);
     }
 
-    let seen_session_id = match wait_control_response(&mut child, &init_id).await {
-        Ok((_, sid)) => sid,
+    let (init_payload, seen_session_id) = match wait_control_response(&mut child, &init_id).await {
+        Ok(res) => res,
         Err(err) => {
             child.terminate().await;
             return Err(err);
         }
     };
+    let commands =
+        parse_claude_commands(init_payload.map(|data| data.commands).unwrap_or_default());
 
     let session_id = seen_session_id
         .filter(|sid| !sid.is_empty())
@@ -579,6 +605,7 @@ async fn start_claude_session(
         events,
         spec,
         session_id: session_id.clone(),
+        known_commands: commands.clone(),
         allow_inline_images,
         next_control_id: 2,
         active_turn: None,
@@ -586,6 +613,7 @@ async fn start_claude_session(
     let task = tokio::spawn(actor.run(cmd_rx));
     Ok(StartedSession {
         session_id,
+        commands,
         handle: LiveSessionHandle::new(cmd_tx, task),
     })
 }
@@ -858,6 +886,7 @@ struct ClaudeSessionActor {
     events: Arc<dyn TurnEventSink>,
     spec: SessionStartSpec,
     session_id: String,
+    known_commands: Vec<SlashCommandDescriptor>,
     allow_inline_images: bool,
     next_control_id: u64,
     active_turn: Option<ActiveClaudeTurn>,
@@ -905,6 +934,11 @@ impl ClaudeSessionActor {
                 reply_oneshot(reply, outcome);
                 false
             }
+            SessionCommand::RunCommand { request, reply } => {
+                let outcome = self.start_command(request).await;
+                reply_oneshot(reply, outcome);
+                false
+            }
             SessionCommand::CancelTurn { turn_id, reply } => {
                 let outcome = self.cancel_turn(&turn_id);
                 reply_oneshot(reply, outcome);
@@ -935,14 +969,14 @@ impl ClaudeSessionActor {
         }
     }
 
-    async fn start_turn(&mut self, request: TurnRequest) -> Result<(), DriverError> {
-        if self.active_turn.is_some() {
-            return Err(DriverError::TurnAlreadyRunning);
-        }
-        let next_model = request
-            .model
-            .filter(|model| !model.is_empty() && model != &self.spec.model);
-        if let Some(effort) = request.reasoning_effort
+    async fn apply_model_and_effort(
+        &mut self,
+        model: Option<String>,
+        reasoning_effort: Option<ReasoningEffortLevel>,
+        turn_id: &str,
+    ) -> Result<(), DriverError> {
+        let next_model = model.filter(|value| !value.is_empty() && value != &self.spec.model);
+        if let Some(effort) = reasoning_effort
             && effort != self.spec.reasoning_effort
         {
             let mut resumed_spec = self.spec.clone();
@@ -951,7 +985,7 @@ impl ClaudeSessionActor {
                 resumed_spec.model = model;
             }
             resumed_spec.resume_session_id = Some(self.session_id.clone());
-            self.restart_with_spec(resumed_spec, false, Some(&request.turn_id))
+            self.restart_with_spec(resumed_spec, false, Some(turn_id))
                 .await?;
         } else if let Some(model) = next_model {
             let req_id = self.alloc_control_id();
@@ -966,10 +1000,19 @@ impl ClaudeSessionActor {
             self.child.send_json(&control)?;
             let (_, seen_sid) = wait_control_response(&mut self.child, &req_id).await?;
             if let Some(sid) = seen_sid {
-                self.update_session_id(sid, Some(&request.turn_id));
+                self.update_session_id(sid, Some(turn_id));
             }
             self.spec.model = model;
         }
+        Ok(())
+    }
+
+    async fn start_turn(&mut self, request: TurnRequest) -> Result<(), DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        self.apply_model_and_effort(request.model, request.reasoning_effort, &request.turn_id)
+            .await?;
 
         let prepared = prepare_turn_attachments(
             Path::new(&self.spec.cwd),
@@ -978,6 +1021,49 @@ impl ClaudeSessionActor {
         )
         .await;
         let user_msg = build_user_message(&request.prompt, prepared);
+        self.child.send_json(&user_msg)?;
+        self.active_turn = Some(ActiveClaudeTurn {
+            turn_id: request.turn_id,
+            cancel_requested: false,
+            open_blocks: BTreeMap::new(),
+            saw_stream_events: false,
+        });
+        Ok(())
+    }
+
+    async fn start_command(&mut self, request: SlashCommandRequest) -> Result<(), DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        let command_name =
+            validate_claude_command(&self.spec.harness, &self.known_commands, &request.name)?;
+        if command_name == COMPACT_COMMAND_NAME {
+            let instructions = (!request.args.trim().is_empty()).then_some(request.args);
+            drop(self.compact_session(instructions).await?);
+            emit_turn_event(
+                self.events.as_ref(),
+                &request.turn_id,
+                HarnessTurnEvent::ContextCompacted {
+                    reason: CompactionReason::Manual,
+                },
+            );
+            emit_turn_event(
+                self.events.as_ref(),
+                &request.turn_id,
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            );
+            return Ok(());
+        }
+        self.apply_model_and_effort(request.model, request.reasoning_effort, &request.turn_id)
+            .await?;
+        let text = format_slash_command_prompt(&command_name, &request.args);
+        let user_msg = UserMessageOut {
+            kind: "user",
+            message: UserMessagePayload {
+                role: "user",
+                content: vec![UserContentBlock::Text { text }],
+            },
+        };
         self.child.send_json(&user_msg)?;
         self.active_turn = Some(ActiveClaudeTurn {
             turn_id: request.turn_id,
@@ -1060,8 +1146,8 @@ impl ClaudeSessionActor {
             new_child.terminate().await;
             return Err(err);
         }
-        let seen_sid = match wait_control_response(&mut new_child, &req_id).await {
-            Ok((_, sid)) => sid,
+        let (init_payload, seen_sid) = match wait_control_response(&mut new_child, &req_id).await {
+            Ok(res) => res,
             Err(err) => {
                 new_child.terminate().await;
                 return Err(err);
@@ -1070,6 +1156,12 @@ impl ClaudeSessionActor {
         let mut old_child = std::mem::replace(&mut self.child, new_child);
         old_child.terminate().await;
         self.spec = next_spec;
+        let updated_commands =
+            parse_claude_commands(init_payload.map(|data| data.commands).unwrap_or_default());
+        if updated_commands != self.known_commands {
+            self.known_commands.clone_from(&updated_commands);
+            self.events.update_commands(updated_commands);
+        }
         if let Some(sid) = seen_sid {
             self.update_session_id(sid, turn_id);
         }
@@ -1237,24 +1329,7 @@ impl ClaudeSessionActor {
         let Some(turn) = &self.active_turn else {
             return;
         };
-        for block in message.content.into_blocks() {
-            if block.kind != "tool_result" {
-                continue;
-            }
-            let Some(call_id) = block.tool_use_id else {
-                continue;
-            };
-            let content = extract_claude_tool_content(block.content);
-            let event = if block.is_error == Some(true) {
-                HarnessTurnEvent::ToolError {
-                    call_id,
-                    message: content,
-                }
-            } else {
-                HarnessTurnEvent::ToolResult { call_id, content }
-            };
-            emit_turn_event(self.events.as_ref(), &turn.turn_id, event);
-        }
+        emit_claude_user_message_events(message, &turn.turn_id, self.events.as_ref());
     }
 
     fn handle_assistant_fallback(&mut self, message: ClaudeMessageBody) {
@@ -1338,6 +1413,112 @@ impl ClaudeSessionActor {
     }
 }
 
+fn validate_claude_command(
+    harness: &HarnessId,
+    known_commands: &[SlashCommandDescriptor],
+    raw_name: &str,
+) -> Result<String, DriverError> {
+    let Some(name) = normalize_slash_command_name(raw_name) else {
+        return Err(DriverError::CommandUnsupported {
+            harness: harness.clone(),
+            command: raw_name.trim().to_owned(),
+            reason: String::from("invalid slash command name"),
+        });
+    };
+    if known_commands.iter().any(|cmd| cmd.name == name) {
+        Ok(name.to_owned())
+    } else {
+        Err(DriverError::CommandUnsupported {
+            harness: harness.clone(),
+            command: name.to_owned(),
+            reason: String::from("command is not available in this session"),
+        })
+    }
+}
+
+fn extract_local_command_outputs(text: &str) -> Vec<(String, bool)> {
+    const STDOUT_OPEN: &str = "<local-command-stdout>";
+    const STDOUT_CLOSE: &str = "</local-command-stdout>";
+    const STDERR_OPEN: &str = "<local-command-stderr>";
+    const STDERR_CLOSE: &str = "</local-command-stderr>";
+
+    let mut outputs = Vec::new();
+    let mut cursor = text;
+    while !cursor.is_empty() {
+        let next_stdout = cursor.find(STDOUT_OPEN);
+        let next_stderr = cursor.find(STDERR_OPEN);
+        let (pos, open_len, close_tag, is_error) = match (next_stdout, next_stderr) {
+            (Some(out_pos), Some(err_pos)) if out_pos <= err_pos => {
+                (out_pos, STDOUT_OPEN.len(), STDOUT_CLOSE, false)
+            }
+            (Some(_), Some(err_pos)) => (err_pos, STDERR_OPEN.len(), STDERR_CLOSE, true),
+            (Some(out_pos), None) => (out_pos, STDOUT_OPEN.len(), STDOUT_CLOSE, false),
+            (None, Some(err_pos)) => (err_pos, STDERR_OPEN.len(), STDERR_CLOSE, true),
+            (None, None) => break,
+        };
+        let after_open = &cursor[pos + open_len..];
+        let Some(close_pos) = after_open.find(close_tag) else {
+            break;
+        };
+        let inner = after_open[..close_pos].trim();
+        if !inner.is_empty() {
+            outputs.push((inner.to_owned(), is_error));
+        }
+        cursor = &after_open[close_pos + close_tag.len()..];
+    }
+    outputs
+}
+
+fn emit_claude_user_message_events(
+    message: ClaudeMessageBody,
+    turn_id: &str,
+    events: &dyn TurnEventSink,
+) {
+    match message.content {
+        ClaudeMessageContent::Text(text) => {
+            for (content, is_error) in extract_local_command_outputs(&text) {
+                emit_turn_event(
+                    events,
+                    turn_id,
+                    HarnessTurnEvent::CommandOutput { content, is_error },
+                );
+            }
+        }
+        ClaudeMessageContent::Blocks(blocks) => {
+            for block in blocks {
+                if block.kind == "text"
+                    && let Some(text) = block.text
+                {
+                    for (content, is_error) in extract_local_command_outputs(&text) {
+                        emit_turn_event(
+                            events,
+                            turn_id,
+                            HarnessTurnEvent::CommandOutput { content, is_error },
+                        );
+                    }
+                    continue;
+                }
+                if block.kind != "tool_result" {
+                    continue;
+                }
+                let Some(call_id) = block.tool_use_id else {
+                    continue;
+                };
+                let content = extract_claude_tool_content(block.content);
+                let event = if block.is_error == Some(true) {
+                    HarnessTurnEvent::ToolError {
+                        call_id,
+                        message: content,
+                    }
+                } else {
+                    HarnessTurnEvent::ToolResult { call_id, content }
+                };
+                emit_turn_event(events, turn_id, event);
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct ToolResultTextPart {
     #[serde(default)]
@@ -1398,15 +1579,18 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, TurnAttachment};
+    use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
     use beamshift_harness::{
-        DriverTurnEvent, MAX_INLINE_IMAGE_BYTES, TurnEventSink, prepare_turn_attachments,
+        DriverError, DriverTurnEvent, MAX_INLINE_IMAGE_BYTES, TurnEventSink,
+        compact_command_descriptor, prepare_turn_attachments,
     };
     use tokio::sync::mpsc;
     use uuid::Uuid;
 
     use super::{
         ActiveClaudeTurn, ClaudeContentBlock, ClaudeDelta, ClaudeIncoming, ClaudeStreamEvent,
-        build_user_message, emit_claude_compaction_event,
+        ControlResponsePayload, build_user_message, emit_claude_compaction_event,
+        emit_claude_user_message_events, parse_claude_commands, validate_claude_command,
     };
 
     struct ChannelSink(mpsc::UnboundedSender<DriverTurnEvent>);
@@ -1726,6 +1910,107 @@ mod tests {
         assert!(fallback_text.contains("spec.pdf"));
         assert!(fallback_text.contains("link.png"));
         assert!(fallback_text.contains("huge.png"));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_initialize_commands_and_injects_compact() -> Result<(), serde_json::Error> {
+        let payload: ControlResponsePayload = serde_json::from_str(
+            r#"{
+                "models": [],
+                "commands": [
+                    {"name": "/review", "description": "Review code", "argumentHint": "[files]"},
+                    {"name": "cost", "description": "Show session token usage"}
+                ]
+            }"#,
+        )?;
+        let commands = parse_claude_commands(payload.commands);
+        assert_eq!(
+            commands,
+            vec![
+                compact_command_descriptor(),
+                SlashCommandDescriptor {
+                    name: String::from("cost"),
+                    description: String::from("Show session token usage"),
+                    argument_hint: None,
+                },
+                SlashCommandDescriptor {
+                    name: String::from("review"),
+                    description: String::from("Review code"),
+                    argument_hint: Some(String::from("[files]")),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_local_command_stdout_and_stderr_from_synthetic_user_messages()
+    -> Result<(), serde_json::Error> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = ChannelSink(tx);
+
+        let text_msg: ClaudeIncoming = serde_json::from_str(
+            r#"{
+                "type": "user",
+                "isSynthetic": true,
+                "message": {
+                    "content": "<local-command-stdout>Total cost: $0.12</local-command-stdout><local-command-stderr>Warning: truncated</local-command-stderr>"
+                }
+            }"#,
+        )?;
+        if let Some(body) = text_msg.message {
+            emit_claude_user_message_events(body, "turn-1", &sink);
+        }
+
+        let blocks_msg: ClaudeIncoming = serde_json::from_str(
+            r#"{
+                "type": "user",
+                "isSynthetic": true,
+                "message": {
+                    "content": [
+                        {"type": "text", "text": "<local-command-stdout>\nContext: 38%\n</local-command-stdout>"}
+                    ]
+                }
+            }"#,
+        )?;
+        if let Some(body) = blocks_msg.message {
+            emit_claude_user_message_events(body, "turn-1", &sink);
+        }
+
+        assert_eq!(
+            drain_turn_events(&mut rx),
+            vec![
+                HarnessTurnEvent::CommandOutput {
+                    content: String::from("Total cost: $0.12"),
+                    is_error: false,
+                },
+                HarnessTurnEvent::CommandOutput {
+                    content: String::from("Warning: truncated"),
+                    is_error: true,
+                },
+                HarnessTurnEvent::CommandOutput {
+                    content: String::from("Context: 38%"),
+                    is_error: false,
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unknown_claude_slash_commands() -> Result<(), beamshift_contracts::InvalidHarnessId>
+    {
+        let harness = HarnessId::parse("cc")?;
+        let known = vec![compact_command_descriptor()];
+        assert_eq!(
+            validate_claude_command(&harness, &known, "/compact").ok(),
+            Some(String::from("compact"))
+        );
+        assert!(matches!(
+            validate_claude_command(&harness, &known, "/unknown-cmd"),
+            Err(DriverError::CommandUnsupported { command, .. }) if command == "unknown-cmd"
+        ));
         Ok(())
     }
 }

@@ -395,6 +395,28 @@ pub fn first_non_empty_line(raw: &str) -> Option<&str> {
     raw.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
+#[must_use]
+pub fn normalize_slash_command_name(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    if stripped.is_empty()
+        || stripped
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '/')
+    {
+        return None;
+    }
+    Some(stripped)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommandDescriptor {
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ManagerBlockPayloadDto {
@@ -488,6 +510,15 @@ pub enum ManagerBlockPayloadDto {
         status: ManagerSubagentStatus,
         summary: String,
         notified_at: i64,
+    },
+    SlashCommand {
+        name: String,
+        args: String,
+        harness: String,
+    },
+    CommandOutput {
+        content: String,
+        is_error: bool,
     },
     #[serde(other)]
     Unknown,
@@ -791,6 +822,8 @@ pub struct ManagerConversationResponse {
     pub recovery: Option<ManagerTurnRecoveryDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owning_vm: Option<ManagerOwningVmDto>,
+    #[serde(default)]
+    pub available_commands: Vec<SlashCommandDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -856,6 +889,27 @@ pub struct SendManagerMessageResponse {
     pub conversation_id: i64,
     pub block_id: i64,
     pub queued: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendSlashCommandRequest {
+    #[serde(default)]
+    pub conversation_id: Option<i64>,
+    pub name: String,
+    #[serde(default)]
+    pub args: String,
+    #[serde(default)]
+    pub harness: Option<HarnessId>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffortLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendSlashCommandResponse {
+    pub conversation: ManagerConversationDto,
+    pub command_block_id: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -935,6 +989,8 @@ pub struct ManagerHarnessDto {
     pub accent_css_var: String,
     pub nonfree: bool,
     pub allowed: bool,
+    #[serde(default)]
+    pub commands: Vec<SlashCommandDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -960,13 +1016,15 @@ pub struct ManagerCatalogResponse {
 mod tests {
     use super::{
         CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, MAX_CONVERSATION_TITLE_CHARS,
-        MAX_CUSTOM_MODEL_SLUG_LEN, ManagerConversationDto, ManagerConversationResponse,
-        ManagerOwningVmDto, ManagerOwningVmState, ManagerRecoveryTargetKind,
-        ManagerTurnRecoveryDto, ReasoningEffortLevel, RecoverManagerTurnMode,
-        RecoverManagerTurnRequest, RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
-        RenameManagerConversationRequest, RenameManagerConversationResponse, TitleRejection,
-        is_valid_custom_model_slug, normalize_auto_conversation_title, normalize_custom_model_slug,
-        normalize_manual_conversation_title,
+        MAX_CUSTOM_MODEL_SLUG_LEN, ManagerBlockPayloadDto, ManagerConversationDto,
+        ManagerConversationResponse, ManagerOwningVmDto, ManagerOwningVmState,
+        ManagerRecoveryTargetKind, ManagerTurnRecoveryDto, ReasoningEffortLevel,
+        RecoverManagerTurnMode, RecoverManagerTurnRequest, RecoverManagerTurnResponse,
+        RegenerateManagerTitleResponse, RenameManagerConversationRequest,
+        RenameManagerConversationResponse, SendSlashCommandRequest, SendSlashCommandResponse,
+        SlashCommandDescriptor, TitleRejection, is_valid_custom_model_slug,
+        normalize_auto_conversation_title, normalize_custom_model_slug,
+        normalize_manual_conversation_title, normalize_slash_command_name,
     };
 
     #[test]
@@ -1238,6 +1296,80 @@ mod tests {
         let decoded_regen: RegenerateManagerTitleResponse =
             serde_json::from_str(&serde_json::to_string(&regen_resp)?)?;
         assert_eq!(decoded_regen, regen_resp);
+        Ok(())
+    }
+
+    #[test]
+    fn slash_command_name_normalization_and_dto_round_trip() -> Result<(), serde_json::Error> {
+        assert_eq!(normalize_slash_command_name("compact"), Some("compact"));
+        assert_eq!(normalize_slash_command_name("/compact"), Some("compact"));
+        assert_eq!(
+            normalize_slash_command_name("  /skill:review-pr  "),
+            Some("skill:review-pr")
+        );
+        for invalid in ["", "   ", "/", " / ", "//compact", "a/b", "foo bar", "a\nb"] {
+            assert_eq!(normalize_slash_command_name(invalid), None);
+        }
+
+        let desc = SlashCommandDescriptor {
+            name: String::from("review"),
+            description: String::from("Review uncommitted changes"),
+            argument_hint: Some(String::from("[instructions]")),
+        };
+        let decoded_desc: SlashCommandDescriptor =
+            serde_json::from_str(&serde_json::to_string(&desc)?)?;
+        assert_eq!(decoded_desc, desc);
+
+        let req = SendSlashCommandRequest {
+            conversation_id: Some(9),
+            name: String::from("review"),
+            args: String::from("focus on auth"),
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        let decoded_req: SendSlashCommandRequest =
+            serde_json::from_str(&serde_json::to_string(&req)?)?;
+        assert_eq!(decoded_req, req);
+
+        let cmd_block = ManagerBlockPayloadDto::SlashCommand {
+            name: String::from("compact"),
+            args: String::new(),
+            harness: String::from("cc"),
+        };
+        let decoded_cmd: ManagerBlockPayloadDto =
+            serde_json::from_str(&serde_json::to_string(&cmd_block)?)?;
+        assert_eq!(decoded_cmd, cmd_block);
+
+        let out_block = ManagerBlockPayloadDto::CommandOutput {
+            content: String::from("Context usage: 42%"),
+            is_error: false,
+        };
+        let decoded_out: ManagerBlockPayloadDto =
+            serde_json::from_str(&serde_json::to_string(&out_block)?)?;
+        assert_eq!(decoded_out, out_block);
+
+        let resp = SendSlashCommandResponse {
+            conversation: ManagerConversationDto {
+                id: 9,
+                project_id: String::from("proj-1"),
+                parent_id: None,
+                inherited_block_count: 0,
+                last_processed_block_id: 0,
+                created_at: 100,
+                board_notifications_enabled: false,
+                title: None,
+                preview: String::new(),
+                last_activity_at: None,
+                is_running: false,
+                worktree_id: None,
+                worktree_branch: None,
+            },
+            command_block_id: 12,
+        };
+        let decoded_resp: SendSlashCommandResponse =
+            serde_json::from_str(&serde_json::to_string(&resp)?)?;
+        assert_eq!(decoded_resp, resp);
         Ok(())
     }
 }

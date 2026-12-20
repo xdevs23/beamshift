@@ -44,12 +44,12 @@ pub use manager::{
     ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
     RecoverManagerTurnResponse, RegenerateManagerTitleResponse, RenameManagerConversationRequest,
     RenameManagerConversationResponse, SendManagerMessageRequest, SendManagerMessageResponse,
-    SetManagerBoardNotificationsRequest, StopManagerConversationResponse,
-    StopManagerSubagentResponse, TitleRejection, TransferManagerConversationRequest,
-    TransferManagerConversationResponse, UpdateManagerSettingsRequest,
-    UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse, first_non_empty_line,
-    is_valid_custom_model_slug, normalize_auto_conversation_title, normalize_custom_model_slug,
-    normalize_manual_conversation_title,
+    SendSlashCommandRequest, SendSlashCommandResponse, SetManagerBoardNotificationsRequest,
+    SlashCommandDescriptor, StopManagerConversationResponse, StopManagerSubagentResponse,
+    TitleRejection, TransferManagerConversationRequest, TransferManagerConversationResponse,
+    UpdateManagerSettingsRequest, UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse,
+    first_non_empty_line, is_valid_custom_model_slug, normalize_auto_conversation_title,
+    normalize_custom_model_slug, normalize_manual_conversation_title, normalize_slash_command_name,
 };
 pub use schedules::{
     CreateScheduleActionRequest, CreateScheduleRequest, CreateScheduleTriggerRequest,

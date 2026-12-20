@@ -604,6 +604,7 @@ async fn accept_started_session(
             session_key: session_key.clone(),
             harness: fx.harness.clone(),
             session_id: session_id.to_owned(),
+            commands: Vec::new(),
         },
     )
     .await?;
@@ -934,6 +935,7 @@ async fn drive_exhausted_nudges(
                         session_key,
                         harness: fx.harness.clone(),
                         session_id: String::from("sess-nudge-fail"),
+                        commands: Vec::new(),
                     },
                 )
                 .await?;
@@ -1219,6 +1221,7 @@ async fn accept_two_subagent_principals(
                         session_key,
                         harness: fx.harness.clone(),
                         session_id: Uuid::new_v4().to_string(),
+                        commands: Vec::new(),
                     },
                 )
                 .await?;

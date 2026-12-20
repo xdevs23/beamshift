@@ -380,7 +380,7 @@ impl SubagentManager {
                 .map_err(SubagentRuntimeError::Store)?;
             let models = filter_allowed_models(&harnesses, all_models, &allowed);
             let consented_harnesses = harnesses
-                .manager_harness_dtos(&allowed)
+                .manager_harness_dtos(&allowed, &[])
                 .into_iter()
                 .filter(|entry| entry.allowed)
                 .map(|entry| ConsentedHarnessInfo {

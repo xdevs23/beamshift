@@ -404,6 +404,10 @@ fn manager_routes() -> Router<Arc<ServerContext>> {
             post(manager_api::send_message),
         )
         .route(
+            "/api/projects/{id}/manager/commands",
+            post(manager_api::send_command),
+        )
+        .route(
             "/api/projects/{id}/manager/conversations",
             post(manager_api::create_conversation),
         )
@@ -460,6 +464,10 @@ fn session_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/projects/{id}/sessions/conversations/{conv_id}/messages",
             post(manager_api::send_session_message),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/commands",
+            post(manager_api::send_session_command),
         )
         .route(
             "/api/projects/{id}/sessions/conversations/{conv_id}/stop",

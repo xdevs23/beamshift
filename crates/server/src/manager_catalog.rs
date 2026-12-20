@@ -8,7 +8,7 @@ use beamshift_contracts::{
     ManagerModelDto, ReasoningEffortLevel, normalize_custom_model_slug,
 };
 use beamshift_core::ledger::{BlockPayload, NewBlock, ReasoningEffort};
-use beamshift_core::manager_catalog::CatalogModel;
+use beamshift_core::manager_catalog::{CatalogCommand, CatalogModel};
 
 use crate::harness_policy::HarnessPolicy;
 
@@ -122,10 +122,11 @@ pub fn catalog_response(
     harnesses: &HarnessPolicy,
     allowed: &[HarnessId],
     models: &[CatalogModel],
+    commands: &[CatalogCommand],
     discovering_harnesses: Vec<HarnessId>,
 ) -> ManagerCatalogResponse {
     ManagerCatalogResponse {
-        harnesses: harnesses.manager_harness_dtos(allowed),
+        harnesses: harnesses.manager_harness_dtos(allowed, commands),
         models: models
             .iter()
             .map(|model| ManagerModelDto {

@@ -25,6 +25,7 @@ const EMPTY_RESPONSE_TURN_ERROR: &str =
     "Manager harness ended the turn without producing a response.";
 const UNFINISHED_TOOL_TURN_ERROR: &str =
     "Manager harness ended the turn with an unfinished tool call.";
+const SILENT_COMMAND_COMPLETED: &str = "Command completed.";
 
 enum ThinkingStreamState {
     Buffered(String),
@@ -49,11 +50,18 @@ pub(super) struct TurnStreamState {
     unresolved_tool_calls: BTreeMap<BlockId, String>,
     appended_any_block: bool,
     emitted_assistant_text_since_tool: bool,
+    is_slash_command: bool,
     failure_message: Option<String>,
     cancelled_by_harness: bool,
 }
 
 impl TurnStreamState {
+    fn for_turn(is_slash_command: bool) -> Self {
+        Self {
+            is_slash_command,
+            ..Self::default()
+        }
+    }
     fn start_thinking(&mut self, stream_id: &str) {
         if self
             .thinking_streams
@@ -121,9 +129,10 @@ impl ManagerRunner {
         config: &ResolvedTurnConfig,
         lease: &ManagerVmLease,
         mut event_rx: mpsc::Receiver<HarnessTurnEvent>,
+        is_slash_command: bool,
         turn_cancel: &CancellationToken,
     ) -> TurnStreamState {
-        let mut state = TurnStreamState::default();
+        let mut state = TurnStreamState::for_turn(is_slash_command);
         loop {
             let next_event = tokio::select! {
                 biased;
@@ -252,12 +261,41 @@ impl ManagerRunner {
                 self.apply_tool_event(conv_id, state, event).await;
             }
             HarnessTurnEvent::SessionUpdated { session_id } => {
-                self.record_peer_session(conv_id, config, lease, HarnessSessionId::new(session_id))
-                    .await;
+                self.record_peer_session(
+                    conv_id,
+                    config,
+                    lease,
+                    HarnessSessionId::new(session_id),
+                    None,
+                )
+                .await;
             }
             HarnessTurnEvent::ContextCompacted { reason } => {
                 self.record_context_compacted(conv_id, compaction_reason_to_cause(reason))
                     .await;
+                state.appended_any_block = true;
+            }
+            HarnessTurnEvent::CommandOutput { content, is_error } => {
+                let block = NewBlock::visible(BlockPayload::CommandOutput { content, is_error });
+                match self.append_blocks(conv_id, vec![block]).await {
+                    Ok(ids) if !ids.is_empty() => {
+                        state.appended_any_block = true;
+                        self.bus.push(ChangeTopic::Ledger);
+                    }
+                    Ok(_) => {
+                        warn!(
+                            conversation_id = conv_id.as_i64(),
+                            "appending command output block returned no block ids"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            conversation_id = conv_id.as_i64(),
+                            error = &err as &dyn Error,
+                            "failed to append command output block"
+                        );
+                    }
+                }
             }
             HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. } => {}
         }
@@ -499,6 +537,18 @@ impl ManagerRunner {
         if !state.unresolved_tool_calls.is_empty() {
             self.record_turn_error(conv_id, String::from(UNFINISHED_TOOL_TURN_ERROR))
                 .await;
+            return;
+        }
+
+        if state.is_slash_command {
+            if !state.appended_any_block {
+                let batch = vec![NewBlock::visible(BlockPayload::CommandOutput {
+                    content: String::from(SILENT_COMMAND_COMPLETED),
+                    is_error: false,
+                })];
+                self.append_blocks_logged(conv_id, batch, "silent slash command completion")
+                    .await;
+            }
             return;
         }
 

@@ -48,6 +48,8 @@ impl StoredSpelling for BlockKind {
         Self::BoardNotification,
         Self::SubagentNotification,
         Self::Title,
+        Self::SlashCommand,
+        Self::CommandOutput,
     ];
 
     fn spelling(self) -> &'static str {
@@ -71,6 +73,8 @@ impl StoredSpelling for BlockKind {
             Self::BoardNotification => "board_notification",
             Self::SubagentNotification => "subagent_notification",
             Self::Title => "title",
+            Self::SlashCommand => "slash_command",
+            Self::CommandOutput => "command_output",
         }
     }
 }

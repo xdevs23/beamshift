@@ -13,7 +13,7 @@ use beamshift_agent_protocol::{
     AGENT_PROTOCOL_VERSION, AgentCapability, AgentErrorCode, AgentdClientConfig, AgentdToHost,
     DiscoveredHarness, DiscoveredModel, HarnessDiscoveryError, HostToAgentd, extract_request_id,
 };
-use beamshift_harness::{HarnessId, HarnessLayer, TurnRequest};
+use beamshift_harness::{HarnessId, HarnessLayer, SlashCommandRequest, TurnRequest};
 use futures_util::{SinkExt, StreamExt};
 use http::HeaderValue;
 use http::header::AUTHORIZATION;
@@ -112,7 +112,11 @@ async fn discover_protocol_harnesses(
                     supported_efforts: model.supported_efforts,
                 })
                 .collect();
-            DiscoveredHarness { id, models }
+            DiscoveredHarness {
+                id,
+                models,
+                commands: entry.commands,
+            }
         })
         .collect();
     let errors = probe_errors
@@ -616,6 +620,29 @@ fn dispatch_session_command(command: HostToAgentd, sessions: &mut SessionRegistr
                 }
             });
         }
+        HostToAgentd::RunCommand {
+            request_id,
+            session_key,
+            turn_id,
+            name,
+            args,
+            model,
+            reasoning_effort,
+        } => {
+            sessions.dispatch_existing(&session_key, request_id, |seq, request_id| {
+                SessionWorkerCommand::RunCommand {
+                    seq,
+                    request_id,
+                    request: SlashCommandRequest {
+                        turn_id,
+                        name,
+                        args,
+                        model,
+                        reasoning_effort,
+                    },
+                }
+            });
+        }
         HostToAgentd::ForkSession {
             request_id,
             session_key,
@@ -661,10 +688,11 @@ mod tests {
     use beamshift_agent_protocol::StartSessionSpec;
     use beamshift_contracts::ReasoningEffortLevel;
     use beamshift_harness::{
-        BoxFuture, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessDriver,
-        HarnessId, HarnessLayer, HarnessLayerError, HarnessManifest, HarnessManifestEntry,
-        HarnessManifestError, HarnessModel, ImagePromptSupport, InvalidHarnessId, SessionStartSpec,
-        StartedSession, TurnEventSink, resolve_harness_program,
+        BoxFuture, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor,
+        HarnessDiscovery, HarnessDriver, HarnessId, HarnessLayer, HarnessLayerError,
+        HarnessManifest, HarnessManifestEntry, HarnessManifestError, HarnessModel,
+        ImagePromptSupport, InvalidHarnessId, SessionStartSpec, StartedSession, TurnEventSink,
+        resolve_harness_program,
     };
     use beamshift_registry::Registry;
 
@@ -764,10 +792,10 @@ mod tests {
             self.descriptor
         }
 
-        fn discover_models(
+        fn discover(
             &self,
             manifest: &HarnessManifest,
-        ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+        ) -> BoxFuture<'_, Result<HarnessDiscovery, DriverError>> {
             let program = resolve_harness_program(self.descriptor, manifest);
             if let Ok(mut guard) = self.observed_programs.lock() {
                 guard.push(program);
@@ -780,16 +808,19 @@ mod tests {
                         message: format!("{} probe failed", descriptor.id),
                     });
                 }
-                Ok(vec![HarnessModel {
-                    id: format!("{}-default", descriptor.id),
-                    name: descriptor.display_name.to_owned(),
-                    context: Some(String::from("200K")),
-                    default_effort: ReasoningEffortLevel::High,
-                    supported_efforts: vec![
-                        ReasoningEffortLevel::Medium,
-                        ReasoningEffortLevel::High,
-                    ],
-                }])
+                Ok(HarnessDiscovery {
+                    models: vec![HarnessModel {
+                        id: format!("{}-default", descriptor.id),
+                        name: descriptor.display_name.to_owned(),
+                        context: Some(String::from("200K")),
+                        default_effort: ReasoningEffortLevel::High,
+                        supported_efforts: vec![
+                            ReasoningEffortLevel::Medium,
+                            ReasoningEffortLevel::High,
+                        ],
+                    }],
+                    commands: Vec::new(),
+                })
             })
         }
 

@@ -17,7 +17,7 @@ use beamshift_agent_protocol::{
     AgentdToken, DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd,
     SessionKey, StartSessionSpec, TurnAttachment, extract_request_id,
 };
-use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescriptor};
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
 use beamshift_core::manager_session::{HarnessSessionId, TurnId};
@@ -55,6 +55,7 @@ pub enum AgentdBridgeError {
     Cancelled,
     ConnectionClosed,
     MultiplexUnsupported,
+    SlashCommandsUnsupported,
     CommandFailed {
         code: AgentErrorCode,
         message: String,
@@ -81,6 +82,9 @@ impl fmt::Display for AgentdBridgeError {
             Self::MultiplexUnsupported => {
                 formatter.write_str("agentd peer does not support multiplexed sessions")
             }
+            Self::SlashCommandsUnsupported => {
+                formatter.write_str("agentd peer does not support slash commands")
+            }
             Self::CommandFailed { code, message } => {
                 write!(formatter, "agentd command failed ({code:?}): {message}")
             }
@@ -104,6 +108,7 @@ impl Error for AgentdBridgeError {
             Self::Cancelled
             | Self::ConnectionClosed
             | Self::MultiplexUnsupported
+            | Self::SlashCommandsUnsupported
             | Self::CommandFailed { .. }
             | Self::UnexpectedReply => None,
         }
@@ -180,6 +185,21 @@ pub struct RunTurnParams {
     pub reasoning_effort: Option<ReasoningEffortLevel>,
 }
 
+pub struct RunCommandParams {
+    pub name: String,
+    pub args: String,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffortLevel>,
+}
+
+pub struct StartedAgentdSession {
+    pub session_id: HarnessSessionId,
+    pub commands: Vec<SlashCommandDescriptor>,
+}
+
+pub type SessionCommandsListener =
+    Arc<dyn Fn(ConversationId, Option<Vec<SlashCommandDescriptor>>) + Send + Sync>;
+
 enum PendingReply {
     Message(AgentdToHost),
     MalformedFrame,
@@ -196,6 +216,10 @@ struct PeerHandle {
 impl PeerHandle {
     fn supports_multiplex(&self) -> bool {
         self.capabilities.contains(&AgentCapability::Multiplex)
+    }
+
+    fn supports_slash_commands(&self) -> bool {
+        self.capabilities.contains(&AgentCapability::SlashCommands)
     }
 
     fn ensure_session_key_supported(
@@ -252,6 +276,7 @@ pub struct AgentdBroker {
     ws_url: String,
     credentials: GuestCredentialsHandle,
     state: StdMutex<BrokerState>,
+    commands_listener: StdMutex<Option<SessionCommandsListener>>,
     peer_connected: Notify,
 }
 
@@ -262,7 +287,23 @@ impl AgentdBroker {
             ws_url,
             credentials,
             state: StdMutex::new(BrokerState::default()),
+            commands_listener: StdMutex::new(None),
             peer_connected: Notify::new(),
+        }
+    }
+
+    pub fn set_commands_listener(&self, listener: SessionCommandsListener) {
+        *lock_unpoison(&self.commands_listener) = Some(listener);
+    }
+
+    fn notify_session_commands(
+        &self,
+        conv_id: ConversationId,
+        commands: Option<Vec<SlashCommandDescriptor>>,
+    ) {
+        let listener = lock_unpoison(&self.commands_listener).clone();
+        if let Some(callback) = listener {
+            callback(conv_id, commands);
         }
     }
 
@@ -761,7 +802,7 @@ impl AgentdBroker {
         session_key: &SessionKey,
         spec: StartSessionSpec,
         cancel: &CancellationToken,
-    ) -> Result<HarnessSessionId, AgentdBridgeError> {
+    ) -> Result<StartedAgentdSession, AgentdBridgeError> {
         let request_id = Uuid::new_v4().to_string();
         let command = HostToAgentd::StartSession {
             request_id: request_id.clone(),
@@ -775,8 +816,12 @@ impl AgentdBroker {
             AgentdToHost::SessionReady {
                 session_key: reply_key,
                 session_id,
+                commands,
                 ..
-            } if reply_key == *session_key => Ok(HarnessSessionId::new(session_id)),
+            } if reply_key == *session_key => Ok(StartedAgentdSession {
+                session_id: HarnessSessionId::new(session_id),
+                commands,
+            }),
             _ => Err(AgentdBridgeError::UnexpectedReply),
         }
     }
@@ -819,6 +864,65 @@ impl AgentdBroker {
             turn_id: turn_id.as_str().to_owned(),
             prompt: params.prompt,
             attachments: params.attachments,
+            model: params.model,
+            reasoning_effort: params.reasoning_effort,
+        };
+        match self
+            .send_request(peer_id, request_id, command, cancel)
+            .await?
+        {
+            AgentdToHost::TurnAccepted {
+                session_key: reply_key,
+                ..
+            } if reply_key == *session_key => {
+                cleanup.disarm();
+                Ok(event_rx)
+            }
+            _ => Err(AgentdBridgeError::UnexpectedReply),
+        }
+    }
+
+    pub async fn run_command(
+        &self,
+        peer_id: Uuid,
+        session_key: &SessionKey,
+        turn_id: &TurnId,
+        params: RunCommandParams,
+        cancel: &CancellationToken,
+    ) -> Result<mpsc::Receiver<HarnessTurnEvent>, AgentdBridgeError> {
+        let (event_tx, event_rx) = mpsc::channel(TURN_EVENT_CHANNEL_CAPACITY);
+        let subscriber_key = (session_key.clone(), turn_id.as_str().to_owned());
+        {
+            let mut guard = lock_unpoison(&self.state);
+            let Some(peer) = guard.peers.get_mut(&peer_id) else {
+                return Err(AgentdBridgeError::ConnectionClosed);
+            };
+            peer.ensure_session_key_supported(session_key)?;
+            if !peer.supports_slash_commands() {
+                return Err(AgentdBridgeError::SlashCommandsUnsupported);
+            }
+            if peer
+                .turn_subscribers
+                .insert(subscriber_key, event_tx)
+                .is_some()
+            {
+                warn!(%peer_id, %session_key, %turn_id, "replaced existing turn event subscriber");
+            }
+        }
+        let cleanup = TurnSubscriberGuard {
+            broker: self,
+            peer_id,
+            session_key: session_key.clone(),
+            turn_id: turn_id.clone(),
+            armed: true,
+        };
+        let request_id = Uuid::new_v4().to_string();
+        let command = HostToAgentd::RunCommand {
+            request_id: request_id.clone(),
+            session_key: session_key.clone(),
+            turn_id: turn_id.as_str().to_owned(),
+            name: params.name,
+            args: params.args,
             model: params.model,
             reasoning_effort: params.reasoning_effort,
         };
@@ -1065,10 +1169,20 @@ impl AgentdBroker {
     }
 
     fn unregister_connection(&self, peer_label: &str, conn_id: Uuid) {
-        let mut guard = lock_unpoison(&self.state);
-        if guard.peers.remove(&conn_id).is_some() {
-            debug!(peer = peer_label, %conn_id, "unregistered agentd websocket connection");
+        let removed_conv = {
+            let mut guard = lock_unpoison(&self.state);
+            guard
+                .peers
+                .remove(&conn_id)
+                .and_then(|peer| match peer.owner {
+                    PeerOwner::Conversation(conv_id) => Some(conv_id),
+                    PeerOwner::Tab { .. } | PeerOwner::Vm(_) | PeerOwner::Discovery(_) => None,
+                })
+        };
+        if let Some(conv_id) = removed_conv {
+            self.notify_session_commands(conv_id, None);
         }
+        debug!(peer = peer_label, %conn_id, "unregistered agentd websocket connection");
     }
 
     async fn handle_incoming(
@@ -1081,6 +1195,24 @@ impl AgentdBroker {
         match message {
             AgentdToHost::Hello { .. } => {
                 debug!(peer = peer_label, "ignoring duplicate agentd hello message");
+            }
+            AgentdToHost::SessionCommandsUpdated {
+                session_key,
+                commands,
+            } => {
+                if !session_key.is_primary() {
+                    return;
+                }
+                let conv_id = {
+                    let guard = lock_unpoison(&self.state);
+                    guard.peers.get(&conn_id).and_then(|peer| match peer.owner {
+                        PeerOwner::Conversation(conv_id) => Some(conv_id),
+                        PeerOwner::Tab { .. } | PeerOwner::Vm(_) | PeerOwner::Discovery(_) => None,
+                    })
+                };
+                if let Some(conv_id) = conv_id {
+                    self.notify_session_commands(conv_id, Some(commands));
+                }
             }
             AgentdToHost::TurnEvent {
                 session_key,
@@ -1425,21 +1557,28 @@ pub(crate) async fn persist_catalog_updates(
     let harnesses = Arc::clone(harnesses);
     task::spawn_blocking(move || -> Result<usize, AgentdBridgeError> {
         let mut updated_harnesses = 0usize;
-        for (harness, models) in updates {
+        for (harness, models, commands) in updates {
             let gate = if harnesses.is_nonfree(&harness) {
                 CatalogWriteGate::RequireStoredConsent
             } else {
                 CatalogWriteGate::Unconditional
             };
-            let persisted = store
-                .replace_harness_models_if_allowed(&harness, gate, &models)
+            let models_persisted = if models.is_empty() {
+                false
+            } else {
+                store
+                    .replace_harness_models_if_allowed(&harness, gate, &models)
+                    .map_err(AgentdBridgeError::Store)?
+            };
+            let commands_persisted = store
+                .replace_harness_commands_if_allowed(&harness, gate, &commands)
                 .map_err(AgentdBridgeError::Store)?;
-            if persisted {
+            if models_persisted || commands_persisted {
                 updated_harnesses += 1;
             } else {
                 debug!(
                     harness = %harness,
-                    "discarded discovered catalog models for revoked harness"
+                    "discarded discovered catalog updates for revoked harness"
                 );
             }
         }
@@ -1566,10 +1705,10 @@ async fn read_hello(
 fn build_catalog_updates(
     harnesses: &HarnessPolicy,
     discovered: Vec<DiscoveredHarness>,
-) -> Vec<(HarnessId, Vec<CatalogModel>)> {
+) -> Vec<(HarnessId, Vec<CatalogModel>, Vec<SlashCommandDescriptor>)> {
     let mut updates = Vec::new();
     for harness in discovered {
-        if harness.models.is_empty() {
+        if harness.models.is_empty() && harness.commands.is_empty() {
             continue;
         }
         let harness_id = harness.id;
@@ -1577,6 +1716,7 @@ fn build_catalog_updates(
             warn!(harness = %harness_id, "ignoring catalog models for unregistered harness");
             continue;
         }
+        let commands = harness.commands;
         let mut seen_ids = HashSet::new();
         let mut models = Vec::with_capacity(harness.models.len());
         for model in harness.models {
@@ -1648,8 +1788,8 @@ fn build_catalog_updates(
                 supported_efforts,
             });
         }
-        if !models.is_empty() {
-            updates.push((harness_id, models));
+        if !models.is_empty() || !commands.is_empty() {
+            updates.push((harness_id, models, commands));
         }
     }
     updates
@@ -1664,7 +1804,9 @@ fn reply_request_id(message: &AgentdToHost) -> Option<&str> {
         | AgentdToHost::CompactResult { request_id, .. }
         | AgentdToHost::SessionClosed { request_id, .. }
         | AgentdToHost::CommandError { request_id, .. } => Some(request_id.as_str()),
-        AgentdToHost::Hello { .. } | AgentdToHost::TurnEvent { .. } => None,
+        AgentdToHost::Hello { .. }
+        | AgentdToHost::SessionCommandsUpdated { .. }
+        | AgentdToHost::TurnEvent { .. } => None,
     }
 }
 
@@ -2031,6 +2173,7 @@ mod tests {
                     session_id: format!("sess-{}", session_key.as_str()),
                     session_key,
                     harness: spec.harness,
+                    commands: Vec::new(),
                 };
                 send_agentd_frame(sink, &reply).await?;
             }
@@ -2197,16 +2340,16 @@ mod tests {
         let cancel = CancellationToken::new();
         let peer_task = spawn_multiplex_echo_peer(ws_stream);
 
-        let primary_sid = server
+        let primary_started = server
             .broker
             .start_session(peer_id, &primary, test_start_spec("/w/p")?, &cancel)
             .await?;
-        let subagent_sid = server
+        let subagent_started = server
             .broker
             .start_session(peer_id, &sub1, test_start_spec("/w/s1")?, &cancel)
             .await?;
-        assert_eq!(primary_sid.as_str(), "sess-primary");
-        assert_eq!(subagent_sid.as_str(), "sess-subagent-1");
+        assert_eq!(primary_started.session_id.as_str(), "sess-primary");
+        assert_eq!(subagent_started.session_id.as_str(), "sess-subagent-1");
 
         let mut primary_rx = server
             .broker
@@ -2335,11 +2478,11 @@ mod tests {
             Err(AgentdBridgeError::MultiplexUnsupported)
         ));
 
-        let sid = server
+        let started = server
             .broker
             .start_session(peer_id, &primary, test_start_spec("/w/p")?, &cancel)
             .await?;
-        assert_eq!(sid.as_str(), "legacy-1");
+        assert_eq!(started.session_id.as_str(), "legacy-1");
         server.broker.send_close_session_nowait(peer_id, &primary)?;
 
         let seen_keys = peer_task.await??;
@@ -2387,6 +2530,7 @@ mod tests {
                                 session_key,
                                 session_id: String::from("sess-ok"),
                                 harness: spec.harness,
+                                commands: Vec::new(),
                             };
                             send_agentd_frame(&mut sink, &valid).await?;
                             break;
@@ -2409,11 +2553,11 @@ mod tests {
             Err(AgentdBridgeError::UnexpectedReply)
         ));
 
-        let sid = server
+        let started = server
             .broker
             .start_session(peer_id, &primary, test_start_spec("/w/ok")?, &cancel)
             .await?;
-        assert_eq!(sid.as_str(), "sess-ok");
+        assert_eq!(started.session_id.as_str(), "sess-ok");
 
         peer_task.await??;
         server.finish().await?;

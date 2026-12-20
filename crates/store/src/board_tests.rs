@@ -294,7 +294,7 @@ fn migration_20_upgrades_pre_v20_subtasks_and_enforces_constraints() -> Result<(
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(34));
+    assert_eq!(status.schema_version, SchemaVersion::new(35));
     assert!(status.foreign_keys_enabled);
 
     let board = store.load_board(&ProjectId::new("proj-m20"))?;
@@ -1451,7 +1451,7 @@ fn migration_23_migrates_comment_bodies_and_enforces_attachment_constraints()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(34));
+    assert_eq!(status.schema_version, SchemaVersion::new(35));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v22");
@@ -1999,7 +1999,7 @@ fn migration_31_defaults_existing_tasks_to_todo_and_enforces_check() -> Result<(
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(34));
+    assert_eq!(status.schema_version, SchemaVersion::new(35));
     assert!(status.foreign_keys_enabled);
 
     let loaded = store

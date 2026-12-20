@@ -6,13 +6,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
-use beamshift_contracts::ReasoningEffortLevel;
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescriptor};
 use beamshift_harness::{
-    BoxFuture, ChildProcess, DriverError, DriverTurnEvent, ForkSupport, HarnessCapabilities,
-    HarnessDescriptor, HarnessDriver, HarnessEntrypoint, HarnessManifest, HarnessModel,
-    ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments, SessionCommand,
-    SessionStartSpec, StartedSession, TurnEventSink, TurnRequest, compose_turn_text,
-    pick_preferred_effort, prepare_turn_attachments, reply_oneshot, resolve_harness_program,
+    BoxFuture, COMPACT_COMMAND_NAME, ChildProcess, DriverError, DriverTurnEvent, ForkSupport,
+    HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
+    HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments,
+    SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession, TurnEventSink,
+    TurnRequest, compose_turn_text, format_slash_command_prompt, normalize_slash_command_name,
+    normalize_slash_commands, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
+    resolve_harness_program,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -74,12 +76,12 @@ impl HarnessDriver for PiDriver {
         &PI_DESCRIPTOR
     }
 
-    fn discover_models(
+    fn discover(
         &self,
         manifest: &HarnessManifest,
-    ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+    ) -> BoxFuture<'_, Result<HarnessDiscovery, DriverError>> {
         let program = resolve_harness_program(self.descriptor(), manifest);
-        Box::pin(discover_pi_models(program))
+        Box::pin(discover_pi(program))
     }
 
     fn start_session(
@@ -183,6 +185,14 @@ struct CompactCommand {
     custom_instructions: Option<String>,
 }
 
+#[derive(Serialize)]
+struct ExtensionUiCancelResponse {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: String,
+    cancelled: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PiIncoming {
@@ -196,6 +206,12 @@ struct PiIncoming {
     error: Option<String>,
     #[serde(default)]
     data: Option<Value>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    notify_type: Option<String>,
     #[serde(default)]
     assistant_message_event: Option<PiAssistantEvent>,
     #[serde(default)]
@@ -299,6 +315,77 @@ struct PiCompactData {
     summary: String,
 }
 
+#[derive(Deserialize)]
+struct PiPromptResponseData {
+    #[serde(default)]
+    disposition: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PiCommandsData {
+    #[serde(default)]
+    commands: Vec<PiCommandEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiCommandEntry {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    argument_hint: Option<String>,
+}
+
+fn parse_pi_commands(data: Option<Value>) -> Result<Vec<SlashCommandDescriptor>, DriverError> {
+    let parsed: PiCommandsData = match data {
+        Some(value) => {
+            serde_json::from_value(value).map_err(|source| DriverError::Deserialize { source })?
+        }
+        None => PiCommandsData {
+            commands: Vec::new(),
+        },
+    };
+    Ok(normalize_slash_commands(
+        parsed
+            .commands
+            .into_iter()
+            .map(|entry| SlashCommandDescriptor {
+                name: entry.name,
+                description: entry.description,
+                argument_hint: entry.argument_hint,
+            }),
+        PI_DESCRIPTOR.capabilities.native_compact,
+    ))
+}
+
+async fn query_pi_commands(
+    child: &mut ChildProcess,
+    request_id: String,
+) -> Vec<SlashCommandDescriptor> {
+    let request = SimpleRpcCommand {
+        id: request_id.clone(),
+        kind: "get_commands",
+    };
+    if let Err(err) = child.send_json(&request) {
+        warn!(error = %err, "failed to send pi get_commands request");
+        return normalize_slash_commands(Vec::new(), PI_DESCRIPTOR.capabilities.native_compact);
+    }
+    match wait_pi_response(child, &request_id).await {
+        Ok(data) => match parse_pi_commands(data) {
+            Ok(commands) => commands,
+            Err(err) => {
+                warn!(error = %err, "failed to parse pi get_commands response");
+                normalize_slash_commands(Vec::new(), PI_DESCRIPTOR.capabilities.native_compact)
+            }
+        },
+        Err(err) => {
+            debug!(error = %err, "pi get_commands failed; defaulting to built-in commands");
+            normalize_slash_commands(Vec::new(), PI_DESCRIPTOR.capabilities.native_compact)
+        }
+    }
+}
+
 const fn pi_thinking_level(level: ReasoningEffortLevel) -> &'static str {
     match level {
         ReasoningEffortLevel::None | ReasoningEffortLevel::Unknown => "off",
@@ -387,16 +474,13 @@ async fn wait_pi_response(
     }
 }
 
-async fn discover_pi_models(program: OsString) -> Result<Vec<HarnessModel>, DriverError> {
+async fn discover_pi(program: OsString) -> Result<HarnessDiscovery, DriverError> {
     let mut command = Command::new(program);
     let configured = command.args([
         "--mode",
         "rpc",
         "--no-session",
         "--no-tools",
-        "--no-extensions",
-        "--no-skills",
-        "--no-prompt-templates",
         "--no-themes",
         "--no-mcp",
     ]);
@@ -413,8 +497,15 @@ async fn discover_pi_models(program: OsString) -> Result<Vec<HarnessModel>, Driv
     }
 
     let response = wait_pi_response(&mut child, &req_id).await;
+    let data = match response {
+        Ok(data) => data,
+        Err(err) => {
+            child.terminate().await;
+            return Err(err);
+        }
+    };
+    let commands = query_pi_commands(&mut child, "discover-commands-2".to_owned()).await;
     child.terminate().await;
-    let data = response?;
 
     let parsed: PiAvailableModelsData = match data {
         Some(value) => {
@@ -448,7 +539,7 @@ async fn discover_pi_models(program: OsString) -> Result<Vec<HarnessModel>, Driv
             }
         })
         .collect();
-    Ok(models)
+    Ok(HarnessDiscovery { models, commands })
 }
 
 fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
@@ -549,21 +640,30 @@ async fn start_pi_session(
         });
     };
 
+    let commands = if spec.disable_tools {
+        normalize_slash_commands(Vec::new(), PI_DESCRIPTOR.capabilities.native_compact)
+    } else {
+        query_pi_commands(&mut child, "commands-2".to_owned()).await
+    };
+
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let actor = PiSessionActor {
         child,
         events,
+        harness: spec.harness,
         cwd: spec.cwd,
         session_id: session_id.clone(),
+        known_commands: commands.clone(),
         allow_inline_images,
         current_model: spec.model,
         current_effort: spec.reasoning_effort,
-        next_rpc_id: 2,
+        next_rpc_id: 3,
         active_turn: None,
     };
     let task = tokio::spawn(actor.run(cmd_rx));
     Ok(StartedSession {
         session_id,
+        commands,
         handle: LiveSessionHandle::new(cmd_tx, task),
     })
 }
@@ -592,8 +692,10 @@ struct ActivePiTurn {
 struct PiSessionActor {
     child: ChildProcess,
     events: Arc<dyn TurnEventSink>,
+    harness: HarnessId,
     cwd: String,
     session_id: String,
+    known_commands: Vec<SlashCommandDescriptor>,
     allow_inline_images: bool,
     current_model: String,
     current_effort: ReasoningEffortLevel,
@@ -643,6 +745,11 @@ impl PiSessionActor {
                 reply_oneshot(reply, outcome);
                 false
             }
+            SessionCommand::RunCommand { request, reply } => {
+                let outcome = self.start_command(request).await;
+                reply_oneshot(reply, outcome);
+                false
+            }
             SessionCommand::CancelTurn { turn_id, reply } => {
                 let outcome = self.cancel_turn(&turn_id);
                 reply_oneshot(reply, outcome);
@@ -673,11 +780,12 @@ impl PiSessionActor {
         }
     }
 
-    async fn start_turn(&mut self, request: TurnRequest) -> Result<(), DriverError> {
-        if self.active_turn.is_some() {
-            return Err(DriverError::TurnAlreadyRunning);
-        }
-        if let Some(model) = request.model
+    async fn apply_model_and_effort(
+        &mut self,
+        model: Option<String>,
+        reasoning_effort: Option<ReasoningEffortLevel>,
+    ) -> Result<(), DriverError> {
+        if let Some(model) = model
             && !model.is_empty()
             && model != self.current_model
         {
@@ -694,7 +802,7 @@ impl PiSessionActor {
             debug!(?response, "pi model updated");
             self.current_model = model;
         }
-        if let Some(effort) = request.reasoning_effort
+        if let Some(effort) = reasoning_effort
             && effort != self.current_effort
         {
             let req_id = self.alloc_rpc_id("thinking");
@@ -708,6 +816,15 @@ impl PiSessionActor {
             debug!(?response, "pi thinking level updated");
             self.current_effort = effort;
         }
+        Ok(())
+    }
+
+    async fn start_turn(&mut self, request: TurnRequest) -> Result<(), DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        self.apply_model_and_effort(request.model, request.reasoning_effort)
+            .await?;
 
         let prepared = prepare_turn_attachments(
             Path::new(&self.cwd),
@@ -717,6 +834,49 @@ impl PiSessionActor {
         .await;
         let prompt_rpc_id = self.alloc_rpc_id("prompt");
         let cmd = build_prompt_command(prompt_rpc_id.clone(), &request.prompt, prepared);
+        self.child.send_json(&cmd)?;
+        self.active_turn = Some(ActivePiTurn {
+            turn_id: request.turn_id,
+            prompt_rpc_id,
+            cancel_requested: false,
+            tool_calls: BTreeMap::new(),
+            emitted_tool_ends: Vec::new(),
+        });
+        Ok(())
+    }
+
+    async fn start_command(&mut self, request: SlashCommandRequest) -> Result<(), DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        let command_name = validate_pi_command(&self.harness, &self.known_commands, &request.name)?;
+        if command_name == COMPACT_COMMAND_NAME {
+            let instructions = (!request.args.trim().is_empty()).then_some(request.args);
+            drop(self.compact_session(instructions).await?);
+            emit_turn_event(
+                self.events.as_ref(),
+                &request.turn_id,
+                HarnessTurnEvent::ContextCompacted {
+                    reason: CompactionReason::Manual,
+                },
+            );
+            emit_turn_event(
+                self.events.as_ref(),
+                &request.turn_id,
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            );
+            return Ok(());
+        }
+        self.apply_model_and_effort(request.model, request.reasoning_effort)
+            .await?;
+        let prompt_rpc_id = self.alloc_rpc_id("prompt");
+        let message = format_slash_command_prompt(&command_name, &request.args);
+        let cmd = PromptCommand {
+            id: prompt_rpc_id.clone(),
+            kind: "prompt",
+            message,
+            images: Vec::new(),
+        };
         self.child.send_json(&cmd)?;
         self.active_turn = Some(ActivePiTurn {
             turn_id: request.turn_id,
@@ -835,20 +995,10 @@ impl PiSessionActor {
         };
         match incoming.kind.as_str() {
             "response" => {
-                let failed_prompt = self.active_turn.as_ref().is_some_and(|turn| {
-                    incoming.id.as_deref() == Some(turn.prompt_rpc_id.as_str())
-                        && incoming.success == Some(false)
-                });
-                if failed_prompt && let Some(turn) = self.active_turn.take() {
-                    let message = incoming
-                        .error
-                        .unwrap_or_else(|| "pi prompt command failed".to_owned());
-                    emit_turn_event(
-                        self.events.as_ref(),
-                        &turn.turn_id,
-                        HarnessTurnEvent::TurnFailed { message },
-                    );
-                }
+                handle_pi_prompt_response(&incoming, &mut self.active_turn, self.events.as_ref());
+            }
+            "extension_ui_request" => {
+                self.handle_extension_ui_request(&incoming);
             }
             "message_update" => {
                 if let Some(event) = incoming.assistant_message_event {
@@ -887,6 +1037,28 @@ impl PiSessionActor {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_extension_ui_request(&self, incoming: &PiIncoming) {
+        let Some(method) = incoming.method.as_deref() else {
+            return;
+        };
+        if method == "notify" {
+            emit_pi_extension_notify(incoming, self.active_turn.as_ref(), self.events.as_ref());
+            return;
+        }
+        if matches!(method, "select" | "confirm" | "input" | "editor")
+            && let Some(req_id) = incoming.id.clone()
+        {
+            let reply = ExtensionUiCancelResponse {
+                kind: "extension_ui_response",
+                id: req_id,
+                cancelled: true,
+            };
+            if let Err(err) = self.child.send_json(&reply) {
+                warn!(error = %err, "failed to cancel interactive pi extension_ui_request");
+            }
         }
     }
 
@@ -1125,6 +1297,99 @@ impl PiSessionActor {
     }
 }
 
+fn validate_pi_command(
+    harness: &HarnessId,
+    known_commands: &[SlashCommandDescriptor],
+    raw_name: &str,
+) -> Result<String, DriverError> {
+    let Some(name) = normalize_slash_command_name(raw_name) else {
+        return Err(DriverError::CommandUnsupported {
+            harness: harness.clone(),
+            command: raw_name.trim().to_owned(),
+            reason: String::from("invalid slash command name"),
+        });
+    };
+    if known_commands.iter().any(|cmd| cmd.name == name) {
+        Ok(name.to_owned())
+    } else {
+        Err(DriverError::CommandUnsupported {
+            harness: harness.clone(),
+            command: name.to_owned(),
+            reason: String::from("command is not available in this session"),
+        })
+    }
+}
+
+fn handle_pi_prompt_response(
+    incoming: &PiIncoming,
+    active_turn: &mut Option<ActivePiTurn>,
+    events: &dyn TurnEventSink,
+) {
+    let matches_prompt = active_turn
+        .as_ref()
+        .is_some_and(|turn| incoming.id.as_deref() == Some(turn.prompt_rpc_id.as_str()));
+    if !matches_prompt {
+        return;
+    }
+    if incoming.success == Some(false) {
+        if let Some(turn) = active_turn.take() {
+            let message = incoming
+                .error
+                .clone()
+                .unwrap_or_else(|| "pi prompt command failed".to_owned());
+            emit_turn_event(
+                events,
+                &turn.turn_id,
+                HarnessTurnEvent::TurnFailed { message },
+            );
+        }
+        return;
+    }
+    let handled_immediately = incoming
+        .data
+        .as_ref()
+        .and_then(|val| serde_json::from_value::<PiPromptResponseData>(val.clone()).ok())
+        .and_then(|data| data.disposition)
+        .as_deref()
+        == Some("handled");
+    if handled_immediately && let Some(turn) = active_turn.take() {
+        emit_turn_event(
+            events,
+            &turn.turn_id,
+            HarnessTurnEvent::TurnCompleted {
+                cancelled: turn.cancel_requested,
+            },
+        );
+    }
+}
+
+fn emit_pi_extension_notify(
+    incoming: &PiIncoming,
+    active_turn: Option<&ActivePiTurn>,
+    events: &dyn TurnEventSink,
+) {
+    let Some(turn) = active_turn else {
+        return;
+    };
+    let Some(message) = incoming
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return;
+    };
+    let is_error = incoming.notify_type.as_deref() == Some("error");
+    emit_turn_event(
+        events,
+        &turn.turn_id,
+        HarnessTurnEvent::CommandOutput {
+            content: message.to_owned(),
+            is_error,
+        },
+    );
+}
+
 fn split_provider_model(model: &str) -> Result<(&str, &str), DriverError> {
     let Some((provider, model_id)) = model.split_once('/') else {
         return Err(DriverError::Protocol {
@@ -1222,13 +1487,20 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, TurnAttachment};
+    use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
     use beamshift_harness::{
-        DriverTurnEvent, MAX_INLINE_IMAGE_BYTES, TurnEventSink, prepare_turn_attachments,
+        DriverError, DriverTurnEvent, MAX_INLINE_IMAGE_BYTES, TurnEventSink,
+        compact_command_descriptor, prepare_turn_attachments,
     };
+    use serde_json::json;
     use tokio::sync::mpsc;
     use uuid::Uuid;
 
-    use super::{ActivePiTurn, PiIncoming, build_prompt_command, emit_pi_compaction_event};
+    use super::{
+        ActivePiTurn, PiIncoming, build_prompt_command, emit_pi_compaction_event,
+        emit_pi_extension_notify, handle_pi_prompt_response, parse_pi_commands,
+        validate_pi_command,
+    };
 
     struct ChannelSink(mpsc::UnboundedSender<DriverTurnEvent>);
 
@@ -1424,6 +1696,84 @@ mod tests {
         assert!(msg.contains("spec.pdf"));
         assert!(msg.contains("link.png"));
         assert!(msg.contains("huge.png"));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_get_commands_and_rejects_unknown_pi_commands()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let data = json!({
+            "commands": [
+                {
+                    "name": "fix-tests",
+                    "description": "Fix failing tests",
+                    "source": "prompt"
+                },
+                {
+                    "name": "skill:deploy",
+                    "description": "Deploy service",
+                    "source": "skill"
+                }
+            ]
+        });
+        let commands = parse_pi_commands(Some(data))?;
+        assert_eq!(
+            commands,
+            vec![
+                compact_command_descriptor(),
+                SlashCommandDescriptor {
+                    name: String::from("fix-tests"),
+                    description: String::from("Fix failing tests"),
+                    argument_hint: None,
+                },
+                SlashCommandDescriptor {
+                    name: String::from("skill:deploy"),
+                    description: String::from("Deploy service"),
+                    argument_hint: None,
+                },
+            ]
+        );
+
+        let harness = HarnessId::parse("pi")?;
+        assert_eq!(
+            validate_pi_command(&harness, &commands, "/fix-tests").ok(),
+            Some(String::from("fix-tests"))
+        );
+        assert!(matches!(
+            validate_pi_command(&harness, &commands, "nope"),
+            Err(DriverError::CommandUnsupported { command, .. }) if command == "nope"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn handles_non_agent_extension_command_disposition_and_notify_output()
+    -> Result<(), serde_json::Error> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = ChannelSink(tx);
+        let mut active_turn = Some(new_turn());
+
+        let notify: PiIncoming = serde_json::from_str(
+            r#"{"type":"extension_ui_request","id":"ui-1","method":"notify","message":"Session stats: 3 turns","notifyType":"info"}"#,
+        )?;
+        emit_pi_extension_notify(&notify, active_turn.as_ref(), &sink);
+
+        let response: PiIncoming = serde_json::from_str(
+            r#"{"type":"response","id":"prompt-2","command":"prompt","success":true,"data":{"disposition":"handled"}}"#,
+        )?;
+        handle_pi_prompt_response(&response, &mut active_turn, &sink);
+
+        assert!(active_turn.is_none());
+        assert_eq!(
+            drain_turn_events(&mut rx),
+            vec![
+                HarnessTurnEvent::CommandOutput {
+                    content: String::from("Session stats: 3 turns"),
+                    is_error: false,
+                },
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ]
+        );
         Ok(())
     }
 }

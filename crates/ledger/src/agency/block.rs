@@ -24,6 +24,23 @@ impl Agency for Block {
             | BlockPayload::BoardNotification { .. }
             | BlockPayload::SubagentNotification { .. }
             | BlockPayload::TurnRetry { .. } => Some(Awaiting::Model),
+            BlockPayload::SlashCommand { name, .. } => {
+                let compacted_after = name == "compact"
+                    && ledger.iter().any(|candidate| {
+                        candidate.id > self.id
+                            && matches!(
+                                candidate.payload,
+                                BlockPayload::Status {
+                                    kind: StatusKind::Compacted { .. }
+                                }
+                            )
+                    });
+                if compacted_after {
+                    Some(Awaiting::User)
+                } else {
+                    Some(Awaiting::Model)
+                }
+            }
             BlockPayload::Text {
                 role: Role::Assistant,
                 ..
@@ -32,6 +49,7 @@ impl Agency for Block {
                 role: Role::Assistant,
                 ..
             }
+            | BlockPayload::CommandOutput { .. }
             | BlockPayload::Status {
                 kind: StatusKind::Interrupted { .. },
             }

@@ -329,6 +329,7 @@ mod tests {
                     accent_css_var: String::from("--pi"),
                     nonfree: false,
                     allowed: true,
+                    commands: Vec::new(),
                 },
                 ManagerHarnessDto {
                     id: cc,
@@ -339,6 +340,7 @@ mod tests {
                     accent_css_var: String::from("--cc"),
                     nonfree: true,
                     allowed: cc_allowed,
+                    commands: Vec::new(),
                 },
                 ManagerHarnessDto {
                     id: agy,
@@ -349,6 +351,7 @@ mod tests {
                     accent_css_var: String::from("--agy"),
                     nonfree: true,
                     allowed: agy_allowed,
+                    commands: Vec::new(),
                 },
             ],
             models,
@@ -385,6 +388,7 @@ mod tests {
             queued_parked_by_stop: false,
             settings,
             latest_project_settings,
+            available_commands: Vec::new(),
             is_running: false,
             has_background_work: false,
             run_status: None,

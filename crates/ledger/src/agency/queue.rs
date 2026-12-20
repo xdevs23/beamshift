@@ -169,7 +169,8 @@ fn unresumed_interrupt_in_own(own: &[&Block], active: &[QueuedRecord]) -> Option
                 } | BlockPayload::Attachment {
                     role: Role::User,
                     ..
-                } | BlockPayload::TurnRetry { .. }
+                } | BlockPayload::SlashCommand { .. }
+                    | BlockPayload::TurnRetry { .. }
             )
     });
     let queued_after = active.iter().any(|record| record.block_id > interrupt.id);

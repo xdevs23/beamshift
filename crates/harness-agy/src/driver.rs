@@ -5,15 +5,17 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use beamshift_agent_protocol::HarnessTurnEvent;
-use beamshift_contracts::ReasoningEffortLevel;
+use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
+use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
 use beamshift_harness::{
-    BoxFuture, ChildProcess, DriverError, DriverTurnEvent, ForkSupport, HarnessCapabilities,
-    HarnessDescriptor, HarnessDriver, HarnessEntrypoint, HarnessId, HarnessManifest, HarnessModel,
-    ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments, SessionCommand,
-    SessionStartSpec, StartedSession, TurnEventSink, TurnRequest, compose_turn_text,
-    parse_effort_token, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
-    resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
+    BoxFuture, COMPACT_COMMAND_NAME, ChildProcess, DriverError, DriverTurnEvent, ForkSupport,
+    HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
+    HarnessId, HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle,
+    PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
+    TurnEventSink, TurnRequest, compose_turn_text, format_slash_command_prompt,
+    normalize_slash_command_name, normalize_slash_commands, parse_effort_token,
+    pick_preferred_effort, prepare_turn_attachments, reply_oneshot, resolve_harness_program,
+    resolve_mcp_config_path, sort_and_dedup_efforts,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -69,12 +71,12 @@ impl HarnessDriver for AgyDriver {
         &AGY_DESCRIPTOR
     }
 
-    fn discover_models(
+    fn discover(
         &self,
         manifest: &HarnessManifest,
-    ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+    ) -> BoxFuture<'_, Result<HarnessDiscovery, DriverError>> {
         let program = resolve_harness_program(self.descriptor(), manifest);
-        Box::pin(discover_agy_models(program))
+        Box::pin(discover_agy(program))
     }
 
     fn start_session(
@@ -406,6 +408,46 @@ struct SessionUpdateBody {
     raw_input: Option<Value>,
     #[serde(default)]
     raw_output: Option<Value>,
+    #[serde(default)]
+    available_commands: Option<Vec<AcpAvailableCommand>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpAvailableCommand {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    input: Option<AcpCommandInput>,
+}
+
+#[derive(Deserialize)]
+struct AcpCommandInput {
+    #[serde(default)]
+    hint: Option<String>,
+}
+
+fn parse_acp_available_commands(commands: Vec<AcpAvailableCommand>) -> Vec<SlashCommandDescriptor> {
+    normalize_slash_commands(
+        commands.into_iter().map(|entry| SlashCommandDescriptor {
+            name: entry.name,
+            description: entry.description,
+            argument_hint: entry.input.and_then(|input| input.hint),
+        }),
+        AGY_DESCRIPTOR.capabilities.native_compact,
+    )
+}
+
+fn extract_available_commands_update(params: &Value) -> Option<Vec<SlashCommandDescriptor>> {
+    let parsed: SessionUpdateParams = serde_json::from_value(params.clone()).ok()?;
+    if parsed.update.session_update != "available_commands_update" {
+        return None;
+    }
+    parsed
+        .update
+        .available_commands
+        .map(parse_acp_available_commands)
 }
 
 #[derive(Deserialize)]
@@ -616,6 +658,7 @@ async fn rpc_call<P: Serialize>(
     id: u64,
     method: &'static str,
     params: P,
+    captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
 ) -> Result<Value, DriverError> {
     let request = JsonRpcRequest {
         jsonrpc: "2.0",
@@ -636,9 +679,14 @@ async fn rpc_call<P: Serialize>(
         }
         let incoming: JsonRpcIncoming =
             serde_json::from_str(&line).map_err(|source| DriverError::Deserialize { source })?;
-        if incoming.method.is_some() {
+        if let Some(incoming_method) = incoming.method.as_deref() {
             if incoming.id.is_some() {
                 reply_server_request(child, incoming)?;
+            } else if incoming_method == "session/update"
+                && let Some(params) = incoming.params.as_ref()
+                && let Some(commands) = extract_available_commands_update(params)
+            {
+                *captured_commands = Some(commands);
             }
             continue;
         }
@@ -772,11 +820,12 @@ impl Drop for EphemeralDir {
     }
 }
 
-async fn discover_agy_models(program: OsString) -> Result<Vec<HarnessModel>, DriverError> {
+async fn discover_agy(program: OsString) -> Result<HarnessDiscovery, DriverError> {
     let temp_dir = EphemeralDir::create().await?;
     let cwd = temp_dir.as_str()?.to_owned();
 
     let mut child = spawn_agy(&program, Some(&cwd), false)?;
+    let mut captured_commands = None;
     let init_params = InitializeParams {
         protocol_version: 1,
         client_info: ClientInfo {
@@ -785,7 +834,14 @@ async fn discover_agy_models(program: OsString) -> Result<Vec<HarnessModel>, Dri
         },
         client_capabilities: EmptyObject {},
     };
-    let init_result = rpc_call(&mut child, 1, "initialize", init_params).await;
+    let init_result = rpc_call(
+        &mut child,
+        1,
+        "initialize",
+        init_params,
+        &mut captured_commands,
+    )
+    .await;
     if let Err(err) = init_result {
         child.terminate().await;
         return Err(err);
@@ -796,13 +852,24 @@ async fn discover_agy_models(program: OsString) -> Result<Vec<HarnessModel>, Dri
         mcp_servers: Vec::new(),
         meta: None,
     };
-    let session_result = rpc_call(&mut child, 2, "session/new", session_params).await;
+    let session_result = rpc_call(
+        &mut child,
+        2,
+        "session/new",
+        session_params,
+        &mut captured_commands,
+    )
+    .await;
     child.terminate().await;
     let raw_value = session_result?;
 
     let parsed: SessionNewResult =
         serde_json::from_value(raw_value).map_err(|source| DriverError::Deserialize { source })?;
-    Ok(parse_discovered_agy_models(&parsed))
+    let models = parse_discovered_agy_models(&parsed);
+    let commands = captured_commands.unwrap_or_else(|| {
+        normalize_slash_commands(Vec::new(), AGY_DESCRIPTOR.capabilities.native_compact)
+    });
+    Ok(HarnessDiscovery { models, commands })
 }
 
 fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<HarnessModel> {
@@ -965,6 +1032,7 @@ async fn open_or_resume_agy_session(
     child: &mut ChildProcess,
     spec: &SessionStartSpec,
     next_rpc_id: &mut u64,
+    captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
 ) -> Result<Value, DriverError> {
     if let Some(resume_id) = &spec.resume_session_id {
         let load_params = SessionResumeParams {
@@ -975,7 +1043,15 @@ async fn open_or_resume_agy_session(
         };
         let load_id = *next_rpc_id;
         *next_rpc_id += 1;
-        match rpc_call(child, load_id, "session/load", load_params).await {
+        match rpc_call(
+            child,
+            load_id,
+            "session/load",
+            load_params,
+            captured_commands,
+        )
+        .await
+        {
             Ok(value) => return Ok(value),
             Err(load_err) => {
                 warn!(
@@ -993,7 +1069,14 @@ async fn open_or_resume_agy_session(
         };
         let resume_rpc_id = *next_rpc_id;
         *next_rpc_id += 1;
-        return rpc_call(child, resume_rpc_id, "session/resume", resume_params).await;
+        return rpc_call(
+            child,
+            resume_rpc_id,
+            "session/resume",
+            resume_params,
+            captured_commands,
+        )
+        .await;
     }
 
     let new_params = SessionNewParams {
@@ -1003,7 +1086,7 @@ async fn open_or_resume_agy_session(
     };
     let new_id = *next_rpc_id;
     *next_rpc_id += 1;
-    rpc_call(child, new_id, "session/new", new_params).await
+    rpc_call(child, new_id, "session/new", new_params, captured_commands).await
 }
 
 async fn configure_agy_session(
@@ -1012,6 +1095,7 @@ async fn configure_agy_session(
     spec: &SessionStartSpec,
     initial_effort: Option<ReasoningEffortLevel>,
     next_rpc_id: &mut u64,
+    captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
 ) -> Result<Option<ReasoningEffortLevel>, DriverError> {
     if !spec.model.is_empty() {
         let set_model_id = *next_rpc_id;
@@ -1021,7 +1105,14 @@ async fn configure_agy_session(
             config_id: "model",
             value: spec.model.clone(),
         };
-        let response = rpc_call(child, set_model_id, "session/set_config_option", params).await?;
+        let response = rpc_call(
+            child,
+            set_model_id,
+            "session/set_config_option",
+            params,
+            captured_commands,
+        )
+        .await?;
         debug!(?response, "agy initial model configured");
     }
 
@@ -1034,7 +1125,15 @@ async fn configure_agy_session(
             config_id: "thought_level",
             value: effort_str.to_owned(),
         };
-        match rpc_call(child, set_effort_id, "session/set_config_option", params).await {
+        match rpc_call(
+            child,
+            set_effort_id,
+            "session/set_config_option",
+            params,
+            captured_commands,
+        )
+        .await
+        {
             Ok(response) => {
                 debug!(?response, "agy initial thought_level configured");
                 applied_effort = Some(spec.reasoning_effort);
@@ -1055,6 +1154,7 @@ async fn start_agy_session(
 ) -> Result<StartedSession, DriverError> {
     let mut child = spawn_agy(&program, Some(&spec.cwd), true)?;
     let mut next_rpc_id: u64 = 1;
+    let mut captured_commands = None;
 
     let init_params = InitializeParams {
         protocol_version: 1,
@@ -1064,7 +1164,15 @@ async fn start_agy_session(
         },
         client_capabilities: EmptyObject {},
     };
-    let init_value = match rpc_call(&mut child, next_rpc_id, "initialize", init_params).await {
+    let init_value = match rpc_call(
+        &mut child,
+        next_rpc_id,
+        "initialize",
+        init_params,
+        &mut captured_commands,
+    )
+    .await
+    {
         Ok(value) => value,
         Err(err) => {
             child.terminate().await;
@@ -1078,7 +1186,13 @@ async fn start_agy_session(
         ImagePromptSupport::Unsupported => false,
     };
 
-    let session_value = match open_or_resume_agy_session(&mut child, &spec, &mut next_rpc_id).await
+    let session_value = match open_or_resume_agy_session(
+        &mut child,
+        &spec,
+        &mut next_rpc_id,
+        &mut captured_commands,
+    )
+    .await
     {
         Ok(value) => value,
         Err(err) => {
@@ -1112,6 +1226,7 @@ async fn start_agy_session(
         &spec,
         initial_effort,
         &mut next_rpc_id,
+        &mut captured_commands,
     )
     .await
     {
@@ -1122,6 +1237,10 @@ async fn start_agy_session(
         }
     };
 
+    let commands = captured_commands.unwrap_or_else(|| {
+        normalize_slash_commands(Vec::new(), AGY_DESCRIPTOR.capabilities.native_compact)
+    });
+
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let actor = AgySessionActor {
         child,
@@ -1129,6 +1248,7 @@ async fn start_agy_session(
         harness: spec.harness,
         cwd: spec.cwd,
         session_id: session_id.clone(),
+        known_commands: commands.clone(),
         supports_image_prompt,
         current_model: spec.model,
         current_effort,
@@ -1138,6 +1258,7 @@ async fn start_agy_session(
     let task = tokio::spawn(actor.run(cmd_rx));
     Ok(StartedSession {
         session_id,
+        commands,
         handle: LiveSessionHandle::new(cmd_tx, task),
     })
 }
@@ -1248,6 +1369,7 @@ struct AgySessionActor {
     harness: HarnessId,
     cwd: String,
     session_id: String,
+    known_commands: Vec<SlashCommandDescriptor>,
     supports_image_prompt: bool,
     current_model: String,
     current_effort: Option<ReasoningEffortLevel>,
@@ -1297,6 +1419,11 @@ impl AgySessionActor {
                 reply_oneshot(reply, outcome);
                 false
             }
+            SessionCommand::RunCommand { request, reply } => {
+                let outcome = self.start_command(request).await;
+                reply_oneshot(reply, outcome);
+                false
+            }
             SessionCommand::CancelTurn { turn_id, reply } => {
                 let outcome = self.cancel_turn(&turn_id);
                 reply_oneshot(reply, outcome);
@@ -1327,11 +1454,20 @@ impl AgySessionActor {
         }
     }
 
-    async fn start_turn(&mut self, request: TurnRequest) -> Result<(), DriverError> {
-        if self.active_turn.is_some() {
-            return Err(DriverError::TurnAlreadyRunning);
+    fn update_known_commands(&mut self, commands: Vec<SlashCommandDescriptor>) {
+        if commands != self.known_commands {
+            self.known_commands.clone_from(&commands);
+            self.events.update_commands(commands);
         }
-        if let Some(model) = request.model
+    }
+
+    async fn apply_model_and_effort(
+        &mut self,
+        model: Option<String>,
+        reasoning_effort: Option<ReasoningEffortLevel>,
+    ) -> Result<(), DriverError> {
+        let mut captured_commands = None;
+        if let Some(model) = model
             && !model.is_empty()
             && model != self.current_model
         {
@@ -1341,12 +1477,18 @@ impl AgySessionActor {
                 config_id: "model",
                 value: model.clone(),
             };
-            let response =
-                rpc_call(&mut self.child, rpc_id, "session/set_config_option", params).await?;
+            let response = rpc_call(
+                &mut self.child,
+                rpc_id,
+                "session/set_config_option",
+                params,
+                &mut captured_commands,
+            )
+            .await?;
             debug!(?response, "agy model config updated");
             self.current_model = model;
         }
-        if let Some(effort) = request.reasoning_effort
+        if let Some(effort) = reasoning_effort
             && self.current_effort != Some(effort)
             && let Some(effort_str) = agy_effort_value(effort)
         {
@@ -1356,7 +1498,15 @@ impl AgySessionActor {
                 config_id: "thought_level",
                 value: effort_str.to_owned(),
             };
-            match rpc_call(&mut self.child, rpc_id, "session/set_config_option", params).await {
+            match rpc_call(
+                &mut self.child,
+                rpc_id,
+                "session/set_config_option",
+                params,
+                &mut captured_commands,
+            )
+            .await
+            {
                 Ok(response) => {
                     debug!(?response, "agy thought_level updated");
                     self.current_effort = Some(effort);
@@ -1366,6 +1516,18 @@ impl AgySessionActor {
                 }
             }
         }
+        if let Some(commands) = captured_commands {
+            self.update_known_commands(commands);
+        }
+        Ok(())
+    }
+
+    async fn start_turn(&mut self, request: TurnRequest) -> Result<(), DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        self.apply_model_and_effort(request.model, request.reasoning_effort)
+            .await?;
 
         let prepared = prepare_turn_attachments(
             Path::new(&self.cwd),
@@ -1380,6 +1542,53 @@ impl AgySessionActor {
             &request.prompt,
             prepared,
         );
+        self.child.send_json(&prompt_req)?;
+        self.active_turn = Some(ActiveAgyTurn {
+            turn_id: request.turn_id,
+            prompt_rpc_id,
+            cancel_requested: false,
+            open_stream: None,
+            stream_seq: 0,
+        });
+        Ok(())
+    }
+
+    async fn start_command(&mut self, request: SlashCommandRequest) -> Result<(), DriverError> {
+        if self.active_turn.is_some() {
+            return Err(DriverError::TurnAlreadyRunning);
+        }
+        let command_name =
+            validate_agy_command(&self.harness, &self.known_commands, &request.name)?;
+        if command_name == COMPACT_COMMAND_NAME {
+            let instructions = (!request.args.trim().is_empty()).then_some(request.args);
+            drop(self.compact_session(instructions).await?);
+            emit_turn_event(
+                self.events.as_ref(),
+                &request.turn_id,
+                HarnessTurnEvent::ContextCompacted {
+                    reason: CompactionReason::Manual,
+                },
+            );
+            emit_turn_event(
+                self.events.as_ref(),
+                &request.turn_id,
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            );
+            return Ok(());
+        }
+        self.apply_model_and_effort(request.model, request.reasoning_effort)
+            .await?;
+        let text = format_slash_command_prompt(&command_name, &request.args);
+        let prompt_rpc_id = self.alloc_rpc_id();
+        let prompt_req = JsonRpcRequest {
+            jsonrpc: "2.0",
+            id: prompt_rpc_id,
+            method: "session/prompt",
+            params: SessionPromptParams {
+                session_id: self.session_id.clone(),
+                prompt: vec![PromptContentBlock::Text { text }],
+            },
+        };
         self.child.send_json(&prompt_req)?;
         self.active_turn = Some(ActiveAgyTurn {
             turn_id: request.turn_id,
@@ -1433,7 +1642,18 @@ impl AgySessionActor {
             session_id: target_id,
             cwd: self.cwd.clone(),
         };
-        let value = rpc_call(&mut self.child, rpc_id, "session/fork", params).await?;
+        let mut captured_commands = None;
+        let value = rpc_call(
+            &mut self.child,
+            rpc_id,
+            "session/fork",
+            params,
+            &mut captured_commands,
+        )
+        .await?;
+        if let Some(commands) = captured_commands {
+            self.update_known_commands(commands);
+        }
         let parsed: SessionForkResult =
             serde_json::from_value(value).map_err(|source| DriverError::Deserialize { source })?;
         self.session_id.clone_from(&parsed.session_id);
@@ -1446,7 +1666,19 @@ impl AgySessionActor {
             session_id: self.session_id.clone(),
             cwd: self.cwd.clone(),
         };
-        match rpc_call(&mut self.child, rpc_id, "session/fork", params).await {
+        let mut captured_commands = None;
+        let result = rpc_call(
+            &mut self.child,
+            rpc_id,
+            "session/fork",
+            params,
+            &mut captured_commands,
+        )
+        .await;
+        if let Some(commands) = captured_commands {
+            self.update_known_commands(commands);
+        }
+        match result {
             Ok(value) => match serde_json::from_value::<SessionForkResult>(value) {
                 Ok(parsed) if !parsed.session_id.is_empty() => parsed.session_id,
                 Ok(_) => {
@@ -1625,9 +1857,6 @@ impl AgySessionActor {
     }
 
     fn handle_session_update(&mut self, params: Value) {
-        let Some(turn) = &mut self.active_turn else {
-            return;
-        };
         let parsed: SessionUpdateParams = match serde_json::from_value(params) {
             Ok(update) => update,
             Err(err) => {
@@ -1636,6 +1865,15 @@ impl AgySessionActor {
             }
         };
         let update = parsed.update;
+        if update.session_update == "available_commands_update" {
+            if let Some(commands) = update.available_commands {
+                self.update_known_commands(parse_acp_available_commands(commands));
+            }
+            return;
+        }
+        let Some(turn) = &mut self.active_turn else {
+            return;
+        };
         match update.session_update.as_str() {
             "agent_message_chunk" => {
                 if let Some(text) = extract_chunk_text(update.content) {
@@ -1731,6 +1969,29 @@ impl AgySessionActor {
         let id = self.next_rpc_id;
         self.next_rpc_id += 1;
         id
+    }
+}
+
+fn validate_agy_command(
+    harness: &HarnessId,
+    known_commands: &[SlashCommandDescriptor],
+    raw_name: &str,
+) -> Result<String, DriverError> {
+    let Some(name) = normalize_slash_command_name(raw_name) else {
+        return Err(DriverError::CommandUnsupported {
+            harness: harness.clone(),
+            command: raw_name.trim().to_owned(),
+            reason: String::from("invalid slash command name"),
+        });
+    };
+    if known_commands.iter().any(|cmd| cmd.name == name) {
+        Ok(name.to_owned())
+    } else {
+        Err(DriverError::CommandUnsupported {
+            harness: harness.clone(),
+            command: name.to_owned(),
+            reason: String::from("command is not available in this session"),
+        })
     }
 }
 
@@ -2058,13 +2319,16 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use beamshift_agent_protocol::TurnAttachment;
-    use beamshift_harness::{MAX_INLINE_IMAGE_BYTES, prepare_turn_attachments};
+    use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
+    use beamshift_harness::{
+        DriverError, MAX_INLINE_IMAGE_BYTES, compact_command_descriptor, prepare_turn_attachments,
+    };
     use serde_json::json;
     use uuid::Uuid;
 
     use super::{
-        build_session_prompt_request, extract_tool_output, normalize_acp_tool_call,
-        parse_supports_image_prompt,
+        build_session_prompt_request, extract_available_commands_update, extract_tool_output,
+        normalize_acp_tool_call, parse_supports_image_prompt, validate_agy_command,
     };
 
     struct WireTestWorkspace {
@@ -2455,6 +2719,57 @@ mod tests {
         assert!(text.contains("spec.pdf"));
         assert!(text.contains("link.png"));
         assert!(text.contains("huge.png"));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_acp_available_commands_update_and_rejects_unknown_commands()
+    -> Result<(), beamshift_contracts::InvalidHarnessId> {
+        let params = json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    {
+                        "name": "plan",
+                        "description": "Draft a plan",
+                        "input": { "hint": "[goal]" }
+                    },
+                    {
+                        "name": "/status",
+                        "description": "Show session status"
+                    }
+                ]
+            }
+        });
+        let commands = extract_available_commands_update(&params);
+        assert_eq!(
+            commands,
+            Some(vec![
+                compact_command_descriptor(),
+                SlashCommandDescriptor {
+                    name: String::from("plan"),
+                    description: String::from("Draft a plan"),
+                    argument_hint: Some(String::from("[goal]")),
+                },
+                SlashCommandDescriptor {
+                    name: String::from("status"),
+                    description: String::from("Show session status"),
+                    argument_hint: None,
+                },
+            ])
+        );
+
+        let harness = HarnessId::parse("agy")?;
+        let known = commands.unwrap_or_default();
+        assert_eq!(
+            validate_agy_command(&harness, &known, "/plan").ok(),
+            Some(String::from("plan"))
+        );
+        assert!(matches!(
+            validate_agy_command(&harness, &known, "missing"),
+            Err(DriverError::CommandUnsupported { command, .. }) if command == "missing"
+        ));
         Ok(())
     }
 }

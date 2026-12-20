@@ -1482,6 +1482,7 @@ fn resolve_harness_dtos(
                 accent_css_var: entry.accent_css_var,
                 nonfree: entry.nonfree,
                 allowed: entry.allowed,
+                commands: Vec::new(),
             })
             .collect()
     })
@@ -1723,6 +1724,7 @@ mod tests {
             accent_css_var: String::from("--brand"),
             nonfree,
             allowed,
+            commands: Vec::new(),
         }
     }
 

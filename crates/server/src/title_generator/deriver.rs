@@ -148,7 +148,7 @@ impl AgentdTitleDeriver {
             closed: false,
         };
 
-        let session_id = self
+        let started = self
             .agentd
             .start_session(peer_id, &session_key, spec, cancel)
             .await
@@ -156,7 +156,7 @@ impl AgentdTitleDeriver {
         debug!(
             conversation_id = request.conversation_id.as_i64(),
             %session_key,
-            session_id = session_id.as_str(),
+            session_id = started.session_id.as_str(),
             "started ephemeral title derivation session"
         );
 
@@ -403,7 +403,8 @@ pub(super) async fn collect_turn_text(
             | HarnessTurnEvent::ThinkingDelta { .. }
             | HarnessTurnEvent::ThinkingEnd { .. }
             | HarnessTurnEvent::SessionUpdated { .. }
-            | HarnessTurnEvent::ContextCompacted { .. } => {}
+            | HarnessTurnEvent::ContextCompacted { .. }
+            | HarnessTurnEvent::CommandOutput { .. } => {}
         }
     }
 

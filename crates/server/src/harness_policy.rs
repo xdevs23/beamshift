@@ -5,9 +5,12 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use beamshift_contracts::{HarnessConsentEntryDto, HarnessId, ManagerHarnessDto, VmEntrypoint};
+use beamshift_contracts::{
+    HarnessConsentEntryDto, HarnessId, ManagerHarnessDto, SlashCommandDescriptor, VmEntrypoint,
+};
 use beamshift_core::harness_consent::{HarnessConsentStore, StoredHarnessConsent};
-use beamshift_harness::{ForkSupport, HarnessDescriptor, HarnessLayer};
+use beamshift_core::manager_catalog::CatalogCommand;
+use beamshift_harness::{ForkSupport, HarnessDescriptor, HarnessLayer, normalize_slash_commands};
 use beamshift_store::{SqliteStore, StoreError};
 
 use crate::api::ApiError;
@@ -104,6 +107,12 @@ impl HarnessPolicy {
     pub fn fork_support(&self, id: &HarnessId) -> ForkSupport {
         self.descriptor(id)
             .map_or(ForkSupport::Unsupported, |desc| desc.capabilities.fork)
+    }
+
+    #[must_use]
+    pub fn supports_native_compact(&self, id: &HarnessId) -> bool {
+        self.descriptor(id)
+            .is_some_and(|desc| desc.capabilities.native_compact)
     }
 
     #[must_use]
@@ -283,7 +292,11 @@ impl HarnessPolicy {
     }
 
     #[must_use]
-    pub fn manager_harness_dtos(&self, allowed: &[HarnessId]) -> Vec<ManagerHarnessDto> {
+    pub fn manager_harness_dtos(
+        &self,
+        allowed: &[HarnessId],
+        catalog_commands: &[CatalogCommand],
+    ) -> Vec<ManagerHarnessDto> {
         let mut out = Vec::new();
         for descriptor in self.layer.descriptors() {
             let Ok(id) = descriptor.harness_id() else {
@@ -291,6 +304,17 @@ impl HarnessPolicy {
             };
             let nonfree = self.is_nonfree(&id);
             let is_allowed = !nonfree || allowed.contains(&id);
+            let commands = normalize_slash_commands(
+                catalog_commands
+                    .iter()
+                    .filter(|cmd| cmd.harness == id)
+                    .map(|cmd| SlashCommandDescriptor {
+                        name: cmd.name.clone(),
+                        description: cmd.description.clone(),
+                        argument_hint: cmd.argument_hint.clone(),
+                    }),
+                descriptor.capabilities.native_compact,
+            );
             out.push(ManagerHarnessDto {
                 id,
                 display_name: descriptor.display_name.to_owned(),
@@ -300,6 +324,7 @@ impl HarnessPolicy {
                 accent_css_var: descriptor.accent_css_var.to_owned(),
                 nonfree,
                 allowed: is_allowed,
+                commands,
             });
         }
         out
@@ -312,9 +337,9 @@ pub(crate) mod test_support {
     use std::sync::Arc;
 
     use beamshift_harness::{
-        BoxFuture, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessDriver,
-        HarnessEntrypoint, HarnessLayer, HarnessLayerError, HarnessManifest, HarnessModel,
-        ImagePromptSupport, SessionStartSpec, StartedSession, TurnEventSink,
+        BoxFuture, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor,
+        HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessLayer, HarnessLayerError,
+        HarnessManifest, ImagePromptSupport, SessionStartSpec, StartedSession, TurnEventSink,
     };
     use beamshift_registry::Registry;
 
@@ -422,12 +447,12 @@ pub(crate) mod test_support {
             self.descriptor
         }
 
-        fn discover_models(
+        fn discover(
             &self,
             manifest: &HarnessManifest,
-        ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+        ) -> BoxFuture<'_, Result<HarnessDiscovery, DriverError>> {
             assert_eq!(manifest.binary_for(self.descriptor), None);
-            Box::pin(async { Ok(Vec::new()) })
+            Box::pin(async { Ok(HarnessDiscovery::default()) })
         }
 
         fn start_session(

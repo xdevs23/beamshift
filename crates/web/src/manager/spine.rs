@@ -2445,6 +2445,8 @@ impl TurnBuilder {
             | ManagerBlockPayloadDto::ScheduledWake { .. }
             | ManagerBlockPayloadDto::BoardNotification { .. }
             | ManagerBlockPayloadDto::SubagentNotification { .. }
+            | ManagerBlockPayloadDto::SlashCommand { .. }
+            | ManagerBlockPayloadDto::CommandOutput { .. }
             | ManagerBlockPayloadDto::Unknown => {}
         }
     }

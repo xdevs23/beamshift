@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use beamshift_contracts::{HarnessId, InvalidHarnessId};
+use beamshift_contracts::{HarnessId, InvalidHarnessId, SlashCommandDescriptor};
 use beamshift_registry::{DuplicateRegistration, LayerRegistry, Registry};
 use futures_util::future::join_all;
 
@@ -55,6 +55,7 @@ impl Error for HarnessLayerError {
 pub struct DiscoveredHarnessModels {
     pub id: HarnessId,
     pub models: Vec<HarnessModel>,
+    pub commands: Vec<SlashCommandDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,10 +160,11 @@ impl HarnessLayer {
                         harness: harness_id,
                     });
                 };
-                match driver.discover_models(manifest).await {
-                    Ok(models) => Ok(DiscoveredHarnessModels {
+                match driver.discover(manifest).await {
+                    Ok(discovery) => Ok(DiscoveredHarnessModels {
                         id: harness_id,
-                        models,
+                        models: discovery.models,
+                        commands: discovery.commands,
                     }),
                     Err(err) => Err(HarnessProbeError {
                         harness: harness_id,
@@ -204,8 +206,8 @@ mod tests {
         ForkSupport, HarnessCapabilities, HarnessDescriptor, ImagePromptSupport,
     };
     use crate::driver::{
-        BoxFuture, DriverError, DriverTurnEvent, HarnessDriver, HarnessModel, SessionStartSpec,
-        StartedSession, TurnEventSink,
+        BoxFuture, DriverError, DriverTurnEvent, HarnessDiscovery, HarnessDriver, HarnessModel,
+        SessionStartSpec, StartedSession, TurnEventSink,
     };
     use crate::manifest::{HarnessManifest, HarnessManifestEntry, HarnessManifestError};
     use crate::process::{is_descriptor_available, resolve_harness_program};
@@ -371,23 +373,26 @@ mod tests {
             self.available
         }
 
-        fn discover_models(
+        fn discover(
             &self,
             manifest: &HarnessManifest,
-        ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+        ) -> BoxFuture<'_, Result<HarnessDiscovery, DriverError>> {
             assert_eq!(manifest.binary_for(self.descriptor), None);
             let calls = Arc::clone(&self.discover_calls);
             let descriptor = self.descriptor;
             Box::pin(async move {
                 let prior = calls.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(prior, 0);
-                Ok(vec![HarnessModel {
-                    id: format!("{}-model", descriptor.id),
-                    name: descriptor.display_name.to_owned(),
-                    context: None,
-                    default_effort: ReasoningEffortLevel::Medium,
-                    supported_efforts: vec![ReasoningEffortLevel::Medium],
-                }])
+                Ok(HarnessDiscovery {
+                    models: vec![HarnessModel {
+                        id: format!("{}-model", descriptor.id),
+                        name: descriptor.display_name.to_owned(),
+                        context: None,
+                        default_effort: ReasoningEffortLevel::Medium,
+                        supported_efforts: vec![ReasoningEffortLevel::Medium],
+                    }],
+                    commands: Vec::new(),
+                })
             })
         }
 
@@ -468,23 +473,26 @@ mod tests {
             self.descriptor
         }
 
-        fn discover_models(
+        fn discover(
             &self,
             manifest: &HarnessManifest,
-        ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
+        ) -> BoxFuture<'_, Result<HarnessDiscovery, DriverError>> {
             let program = resolve_harness_program(self.descriptor, manifest);
             if let Ok(mut guard) = self.discovered_programs.lock() {
                 guard.push(program);
             }
             let descriptor = self.descriptor;
             Box::pin(async move {
-                Ok(vec![HarnessModel {
-                    id: format!("{}-model", descriptor.id),
-                    name: descriptor.display_name.to_owned(),
-                    context: None,
-                    default_effort: ReasoningEffortLevel::Medium,
-                    supported_efforts: vec![ReasoningEffortLevel::Medium],
-                }])
+                Ok(HarnessDiscovery {
+                    models: vec![HarnessModel {
+                        id: format!("{}-model", descriptor.id),
+                        name: descriptor.display_name.to_owned(),
+                        context: None,
+                        default_effort: ReasoningEffortLevel::Medium,
+                        supported_efforts: vec![ReasoningEffortLevel::Medium],
+                    }],
+                    commands: Vec::new(),
+                })
             })
         }
 

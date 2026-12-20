@@ -1079,7 +1079,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(34));
+    assert_eq!(status.schema_version, SchemaVersion::new(35));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);
@@ -1203,7 +1203,7 @@ fn migration_26_upgrades_v25_db_and_scheduled_wake_preserves_history_on_schedule
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(34));
+    assert_eq!(status.schema_version, SchemaVersion::new(35));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v25");
@@ -1329,7 +1329,7 @@ fn migration_27_upgrades_v26_db_and_board_notification_block_round_trips_and_cas
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(34));
+    assert_eq!(status.schema_version, SchemaVersion::new(35));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v26");
@@ -1797,7 +1797,7 @@ fn migration_29_upgrades_v28_db_and_subagent_notification_round_trips_and_nullif
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(34));
+    assert_eq!(status.schema_version, SchemaVersion::new(35));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v28");
@@ -2356,7 +2356,7 @@ fn title_block_roundtrip_latest_precedence_and_fork_isolation() -> Result<(), Le
 
     let dir = TempDirGuard::new("title-blocks")?;
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(34));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(35));
 
     let project_id = ProjectId::new("proj-titles");
     let project = store.create_project(&NewProject {
@@ -2678,7 +2678,7 @@ fn migration_v34_preserves_conversations_sequence_and_draft_clear_trigger()
     seed_pre_v34_conversation_db(&db_path)?;
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(34));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(35));
 
     let manager = store
         .get_conversation(ConversationId::new(5))?
@@ -3063,5 +3063,132 @@ fn coding_conversation_fork_and_title_generation_cover_coding_kind() -> Result<(
     assert_eq!(cont_fork.kind, ConversationKind::Coding);
     assert_eq!(cont_fork.worktree_id, Some(wt.id));
     assert_eq!(appended.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn slash_command_blocks_and_catalog_commands_round_trip() -> Result<(), LedgerTestError> {
+    use beamshift_core::manager_catalog::{
+        CatalogCommand, CatalogWriteGate, ManagerCatalogStore, SlashCommandDescriptor,
+    };
+
+    let dir = TempDirGuard::new("slash-commands-store")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = ProjectId::new("proj-slash");
+    drop(store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("Slash Test"),
+        root_path: String::from("/tmp/slash-test"),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?);
+    let conversation = store.create_conversation(&project_id)?;
+
+    let ids = store.append_blocks(
+        conversation.id,
+        &[
+            NewBlock::visible(BlockPayload::SlashCommand {
+                name: String::from("review"),
+                args: String::from("check auth"),
+                harness: String::from("codex"),
+            }),
+            NewBlock::visible(BlockPayload::CommandOutput {
+                content: String::from("No issues found."),
+                is_error: false,
+            }),
+            NewBlock::visible(BlockPayload::CommandOutput {
+                content: String::from("Warning: dirty tree"),
+                is_error: true,
+            }),
+        ],
+    )?;
+    assert_eq!(ids.len(), 3);
+
+    let blocks = store.list_blocks(conversation.id)?;
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(
+        blocks[0].payload,
+        BlockPayload::SlashCommand {
+            name: String::from("review"),
+            args: String::from("check auth"),
+            harness: String::from("codex"),
+        }
+    );
+    assert_eq!(
+        blocks[1].payload,
+        BlockPayload::CommandOutput {
+            content: String::from("No issues found."),
+            is_error: false,
+        }
+    );
+    assert_eq!(
+        blocks[2].payload,
+        BlockPayload::CommandOutput {
+            content: String::from("Warning: dirty tree"),
+            is_error: true,
+        }
+    );
+
+    let cc = HarnessId::parse("cc")?;
+    let saved = store.replace_harness_commands_if_allowed(
+        &cc,
+        CatalogWriteGate::Unconditional,
+        &[
+            SlashCommandDescriptor {
+                name: String::from("/review"),
+                description: String::from("Review changes"),
+                argument_hint: Some(String::from("[instructions]")),
+            },
+            SlashCommandDescriptor {
+                name: String::from("compact"),
+                description: String::from("Compact conversation context"),
+                argument_hint: None,
+            },
+        ],
+    )?;
+    assert!(saved);
+
+    let harness_cmds = store.list_harness_catalog_commands(&cc)?;
+    assert_eq!(
+        harness_cmds,
+        vec![
+            SlashCommandDescriptor {
+                name: String::from("compact"),
+                description: String::from("Compact conversation context"),
+                argument_hint: None,
+            },
+            SlashCommandDescriptor {
+                name: String::from("review"),
+                description: String::from("Review changes"),
+                argument_hint: Some(String::from("[instructions]")),
+            },
+        ]
+    );
+    let all_cmds = store.list_catalog_commands()?;
+    assert_eq!(
+        all_cmds,
+        vec![
+            CatalogCommand {
+                harness: cc.clone(),
+                name: String::from("compact"),
+                description: String::from("Compact conversation context"),
+                argument_hint: None,
+            },
+            CatalogCommand {
+                harness: cc.clone(),
+                name: String::from("review"),
+                description: String::from("Review changes"),
+                argument_hint: Some(String::from("[instructions]")),
+            },
+        ]
+    );
+
+    let blocked = store.replace_harness_commands_if_allowed(
+        &cc,
+        CatalogWriteGate::RequireStoredConsent,
+        &[],
+    )?;
+    assert!(!blocked);
+    assert_eq!(store.list_harness_catalog_commands(&cc)?.len(), 2);
     Ok(())
 }

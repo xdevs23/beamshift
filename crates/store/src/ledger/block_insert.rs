@@ -152,6 +152,12 @@ const INSERT_SUBAGENT_NOTIFICATION: &str = "INSERT INTO block_subagent_notificat
 const INSERT_TITLE: &str = "INSERT INTO block_title
     (block_id, title, source, source_block_id)
     VALUES (?1, ?2, ?3, ?4);";
+const INSERT_SLASH_COMMAND: &str = "INSERT INTO block_slash_command
+    (block_id, name, args, harness)
+    VALUES (?1, ?2, ?3, ?4);";
+const INSERT_COMMAND_OUTPUT: &str = "INSERT INTO block_command_output
+    (block_id, content, is_error)
+    VALUES (?1, ?2, ?3);";
 
 fn insert_content(
     conn: &Connection,
@@ -192,7 +198,9 @@ fn insert_content(
         | BlockPayload::ScheduledWake { .. }
         | BlockPayload::BoardNotification { .. }
         | BlockPayload::SubagentNotification { .. }
-        | BlockPayload::Title { .. } => insert_metadata(conn, id, payload),
+        | BlockPayload::Title { .. }
+        | BlockPayload::SlashCommand { .. }
+        | BlockPayload::CommandOutput { .. } => insert_metadata(conn, id, payload),
     }?;
     if inserted != 1 {
         return Err(StoreError::UnexpectedRowCount {
@@ -285,6 +293,14 @@ fn insert_metadata(
                 &source_block_id.map(BlockId::as_i64),
             ],
         ),
+        BlockPayload::SlashCommand {
+            name,
+            args,
+            harness,
+        } => insert_row(conn, INSERT_SLASH_COMMAND, &[&id, name, args, harness]),
+        BlockPayload::CommandOutput { content, is_error } => {
+            insert_row(conn, INSERT_COMMAND_OUTPUT, &[&id, content, is_error])
+        }
         BlockPayload::Text { .. }
         | BlockPayload::Attachment { .. }
         | BlockPayload::Thinking { .. }

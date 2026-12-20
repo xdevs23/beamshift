@@ -197,7 +197,7 @@ fn latest_allowed_project_config(
     Ok(Some(config))
 }
 
-fn resolve_initial_config(
+pub(crate) fn resolve_initial_config(
     store: &SqliteStore,
     catalog: &AllowedCatalog<'_>,
     project_id: &ProjectId,

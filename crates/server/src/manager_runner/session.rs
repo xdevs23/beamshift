@@ -4,7 +4,7 @@ use std::error::Error;
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{SessionKey, StartSessionSpec};
-use beamshift_contracts::HarnessId;
+use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
 use beamshift_core::ledger::{CompactionCause, ConversationId, ConversationKind};
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
 use beamshift_harness::ForkSupport;
@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::agentd_bridge::AgentdBridgeError;
+use crate::agentd_bridge::{AgentdBridgeError, StartedAgentdSession};
 use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
 use crate::manager_vm::ManagerVmLease;
 
@@ -31,6 +31,7 @@ const HANDOFF_COMPACT_INSTRUCTIONS: &str = "Summarize this conversation so anoth
 pub(super) struct PreparedPeerSession {
     pub(super) seed: SessionSeed,
     pub(super) commit_session_id: Option<HarnessSessionId>,
+    pub(super) discovered_commands: Option<Vec<SlashCommandDescriptor>>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -200,6 +201,7 @@ impl ManagerRunner {
                 return Ok(PreparedPeerSession {
                     seed: SessionSeed::ContinueNative,
                     commit_session_id: None,
+                    discovered_commands: None,
                 });
             }
         }
@@ -280,9 +282,10 @@ impl ManagerRunner {
             )
             .await
         {
-            Ok(session_id) => Ok(PreparedPeerSession {
+            Ok(started) => Ok(PreparedPeerSession {
                 seed: SessionSeed::ContinueNative,
-                commit_session_id: Some(session_id),
+                commit_session_id: Some(started.session_id),
+                discovered_commands: Some(started.commands),
             }),
             Err(AgentdBridgeError::Cancelled) => {
                 self.abort_cancelled_peer_session(launch.peer_id);
@@ -312,12 +315,13 @@ impl ManagerRunner {
             starting_harness_status(config.harness.clone()),
         );
         let fresh_spec = build_start_session_spec(config, launch.paths, None);
-        let session_id = self
+        let started = self
             .start_agentd_session(launch.peer_id, fresh_spec, launch.cancel)
             .await?;
         Ok(PreparedPeerSession {
             seed,
-            commit_session_id: Some(session_id),
+            commit_session_id: Some(started.session_id),
+            discovered_commands: Some(started.commands),
         })
     }
 
@@ -363,11 +367,11 @@ impl ManagerRunner {
             )
             .await
         {
-            Ok(resumed_sid) => {
+            Ok(started) => {
                 debug!(
                     conversation_id = conv_id.as_i64(),
                     from_harness = ?source.harness,
-                    resumed_session_id = %resumed_sid,
+                    resumed_session_id = %started.session_id,
                     "resumed prior harness session for handoff compaction"
                 );
                 Ok(true)
@@ -483,7 +487,8 @@ impl ManagerRunner {
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(started) => {
+                    let commands = started.commands;
                     self.agentd
                         .fork_session(
                             launch.peer_id,
@@ -493,14 +498,16 @@ impl ManagerRunner {
                             launch.cancel,
                         )
                         .await
+                        .map(|forked_sid| (forked_sid, commands))
                 }
                 Err(err) => Err(err),
             };
             match native_fork {
-                Ok(forked_sid) => {
+                Ok((forked_sid, commands)) => {
                     return Ok(PreparedPeerSession {
                         seed: SessionSeed::ContinueNative,
                         commit_session_id: Some(forked_sid),
+                        discovered_commands: Some(commands),
                     });
                 }
                 Err(AgentdBridgeError::Cancelled) => {
@@ -526,7 +533,7 @@ impl ManagerRunner {
         peer_id: Uuid,
         spec: StartSessionSpec,
         turn_cancel: &CancellationToken,
-    ) -> Result<HarnessSessionId, ManagerRunnerError> {
+    ) -> Result<StartedAgentdSession, ManagerRunnerError> {
         self.agentd
             .start_session(peer_id, &SessionKey::primary(), spec, turn_cancel)
             .await
@@ -562,6 +569,7 @@ impl ManagerRunner {
         config: &ResolvedTurnConfig,
         lease: &ManagerVmLease,
         session_id: HarnessSessionId,
+        discovered_commands: Option<Vec<SlashCommandDescriptor>>,
     ) {
         {
             let mut guard = lock_unpoison(&self.peer_sessions);
@@ -583,6 +591,9 @@ impl ManagerRunner {
                 );
             }
         }
+        if let Some(commands) = discovered_commands {
+            self.set_live_session_commands(conv_id, config.harness.clone(), commands);
+        }
         self.persist_manager_session(
             conv_id,
             config.harness.clone(),
@@ -593,10 +604,11 @@ impl ManagerRunner {
     }
 
     pub(super) fn forget_peer_session(&self, peer_id: Uuid) {
-        if lock_unpoison(&self.peer_sessions)
+        let removed_conv = lock_unpoison(&self.peer_sessions)
             .remove(&peer_id)
-            .is_some()
-        {
+            .map(|session| session.conv_id);
+        if let Some(conv_id) = removed_conv {
+            self.clear_live_session_commands(conv_id);
             debug!(%peer_id, "cleared cached manager peer session");
         }
     }
@@ -1121,6 +1133,7 @@ mod tests {
                             session_key,
                             session_id: format!("sess-{session_seq}"),
                             harness: spec.harness,
+                            commands: Vec::new(),
                         }
                     }
                     HostToAgentd::CompactSession {
@@ -1306,6 +1319,7 @@ mod tests {
                 &config,
                 &lease,
                 event_rx,
+                false,
                 &cancel,
             )
             .await;

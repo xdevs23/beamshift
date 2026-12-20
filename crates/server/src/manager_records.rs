@@ -332,6 +332,18 @@ fn payload_to_dto(
         BlockPayload::ScheduledWake { .. }
         | BlockPayload::BoardNotification { .. }
         | BlockPayload::SubagentNotification { .. } => autonomous_trigger_to_dto(payload)?,
+        BlockPayload::SlashCommand {
+            name,
+            args,
+            harness,
+        } => ManagerBlockPayloadDto::SlashCommand {
+            name,
+            args,
+            harness,
+        },
+        BlockPayload::CommandOutput { content, is_error } => {
+            ManagerBlockPayloadDto::CommandOutput { content, is_error }
+        }
         BlockPayload::GateResponse { .. }
         | BlockPayload::QueuedUserMessage { .. }
         | BlockPayload::QueuedRemoved { .. }
@@ -394,7 +406,9 @@ fn autonomous_trigger_to_dto(payload: BlockPayload) -> Option<ManagerBlockPayloa
         | BlockPayload::TurnError { .. }
         | BlockPayload::TurnRetry { .. }
         | BlockPayload::ConversationConfig { .. }
-        | BlockPayload::Title { .. } => None,
+        | BlockPayload::Title { .. }
+        | BlockPayload::SlashCommand { .. }
+        | BlockPayload::CommandOutput { .. } => None,
     }
 }
 

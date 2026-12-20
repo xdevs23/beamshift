@@ -10,7 +10,7 @@ use std::string::FromUtf8Error;
 use std::sync::Arc;
 
 use beamshift_agent_protocol::{AgentErrorCode, HarnessTurnEvent, TurnAttachment};
-use beamshift_contracts::ReasoningEffortLevel;
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescriptor};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -19,7 +19,6 @@ use tracing::warn;
 use crate::descriptor::HarnessDescriptor;
 use crate::manifest::HarnessManifest;
 use crate::process::is_descriptor_available;
-use beamshift_contracts::HarnessId;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -54,6 +53,11 @@ pub enum DriverError {
         harness: HarnessId,
         reason: &'static str,
     },
+    CommandUnsupported {
+        harness: HarnessId,
+        command: String,
+        reason: String,
+    },
     SignalFailed {
         source: nix::errno::Errno,
     },
@@ -65,6 +69,7 @@ impl DriverError {
         match self {
             Self::SpawnFailed { .. } => AgentErrorCode::HarnessUnavailable,
             Self::ForkUnsupported { .. } => AgentErrorCode::ForkUnsupported,
+            Self::CommandUnsupported { .. } => AgentErrorCode::CommandUnsupported,
             Self::SessionClosed => AgentErrorCode::SessionNotActive,
             Self::TurnAlreadyRunning => AgentErrorCode::InvalidRequest,
             Self::Io { .. }
@@ -124,6 +129,16 @@ impl fmt::Display for DriverError {
                     "session fork is not supported by {harness}: {reason}"
                 )
             }
+            Self::CommandUnsupported {
+                harness,
+                command,
+                reason,
+            } => {
+                write!(
+                    formatter,
+                    "slash command '/{command}' is not supported by {harness}: {reason}"
+                )
+            }
             Self::SignalFailed { source } => {
                 write!(formatter, "failed to signal harness process: {source}")
             }
@@ -141,7 +156,8 @@ impl Error for DriverError {
             Self::Protocol { .. }
             | Self::SessionClosed
             | Self::TurnAlreadyRunning
-            | Self::ForkUnsupported { .. } => None,
+            | Self::ForkUnsupported { .. }
+            | Self::CommandUnsupported { .. } => None,
         }
     }
 }
@@ -154,6 +170,12 @@ pub struct HarnessModel {
     pub context: Option<String>,
     pub default_effort: ReasoningEffortLevel,
     pub supported_efforts: Vec<ReasoningEffortLevel>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HarnessDiscovery {
+    pub models: Vec<HarnessModel>,
+    pub commands: Vec<SlashCommandDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +202,15 @@ pub struct TurnRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashCommandRequest {
+    pub turn_id: String,
+    pub name: String,
+    pub args: String,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffortLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverTurnEvent {
     pub turn_id: String,
     pub event: HarnessTurnEvent,
@@ -187,11 +218,19 @@ pub struct DriverTurnEvent {
 
 pub trait TurnEventSink: Send + Sync {
     fn emit(&self, event: DriverTurnEvent);
+
+    fn update_commands(&self, commands: Vec<SlashCommandDescriptor>) {
+        drop(commands);
+    }
 }
 
 pub enum SessionCommand {
     RunTurn {
         request: TurnRequest,
+        reply: oneshot::Sender<Result<(), DriverError>>,
+    },
+    RunCommand {
+        request: SlashCommandRequest,
         reply: oneshot::Sender<Result<(), DriverError>>,
     },
     CancelTurn {
@@ -235,6 +274,17 @@ impl LiveSessionHandle {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.commands
             .send(SessionCommand::RunTurn {
+                request,
+                reply: reply_tx,
+            })
+            .map_err(|_| DriverError::SessionClosed)?;
+        reply_rx.await.map_err(|_| DriverError::SessionClosed)?
+    }
+
+    pub async fn run_command(&self, request: SlashCommandRequest) -> Result<(), DriverError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.commands
+            .send(SessionCommand::RunCommand {
                 request,
                 reply: reply_tx,
             })
@@ -320,6 +370,7 @@ impl Drop for LiveSessionHandle {
 
 pub struct StartedSession {
     pub session_id: String,
+    pub commands: Vec<SlashCommandDescriptor>,
     pub handle: LiveSessionHandle,
 }
 
@@ -330,10 +381,10 @@ pub trait HarnessDriver: Send + Sync {
         is_descriptor_available(self.descriptor(), manifest)
     }
 
-    fn discover_models(
+    fn discover(
         &self,
         manifest: &HarnessManifest,
-    ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>>;
+    ) -> BoxFuture<'_, Result<HarnessDiscovery, DriverError>>;
 
     fn start_session(
         &self,

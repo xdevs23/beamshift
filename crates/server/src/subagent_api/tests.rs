@@ -1031,6 +1031,7 @@ async fn accept_live_session_and_turn(
             session_key: session_key.clone(),
             harness: harness.clone(),
             session_id: session_id.to_owned(),
+            commands: Vec::new(),
         },
     )
     .await?;

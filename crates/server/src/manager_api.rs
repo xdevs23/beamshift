@@ -18,13 +18,14 @@ use beamshift_contracts::{
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
     HarnessId, ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse,
     ManagerConversationSettingsDto, SendManagerMessageRequest, SendManagerMessageResponse,
-    SetManagerBoardNotificationsRequest, StopManagerConversationResponse,
-    UpdateManagerSettingsRequest, UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse,
+    SendSlashCommandRequest, SendSlashCommandResponse, SetManagerBoardNotificationsRequest,
+    SlashCommandDescriptor, StopManagerConversationResponse, UpdateManagerSettingsRequest,
+    UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse, normalize_slash_command_name,
 };
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
-    Block, BlockId, BlockPayload, BlockRef, CasOutcome, Conversation, ConversationId,
+    Awaiting, Block, BlockId, BlockPayload, BlockRef, CasOutcome, Conversation, ConversationId,
     ConversationKind, DemotedQueuedMessage, ForkContinuation, LedgerStore, NewBlock, ObservedState,
     Role, TitleRejection,
 };
@@ -32,6 +33,8 @@ use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::ManagerSessionStore;
 use beamshift_core::project::{Project, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::worktree::{WorktreeId, WorktreeStore};
+use beamshift_harness::normalize_slash_commands;
+use beamshift_ledger::agency::ratchet::{CursorPosition, evaluate as evaluate_ratchet};
 use beamshift_ledger::agency::{queued_state, send_admissible};
 use beamshift_store::{LedgerError, SqliteStore, StoreError};
 use serde::Deserialize;
@@ -88,6 +91,13 @@ pub enum ManagerApiError {
         block_id: i64,
     },
     EmptyMessage,
+    InvalidSlashCommand,
+    CommandBusy,
+    UnknownSlashCommand {
+        command: String,
+        harness_name: String,
+        none_available: bool,
+    },
     InvalidAttachmentId {
         id: String,
     },
@@ -257,6 +267,11 @@ impl ManagerApiError {
             Self::ConversationNotFound { .. } => (StatusCode::NOT_FOUND, "conversation_not_found"),
             Self::BlockNotFound { .. } => (StatusCode::NOT_FOUND, "block_not_found"),
             Self::EmptyMessage => (StatusCode::BAD_REQUEST, "empty_message"),
+            Self::InvalidSlashCommand => (StatusCode::BAD_REQUEST, "invalid_slash_command"),
+            Self::CommandBusy => (StatusCode::CONFLICT, "turn_already_running"),
+            Self::UnknownSlashCommand { .. } => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "unknown_slash_command")
+            }
             Self::InvalidAttachmentId { .. } => (StatusCode::BAD_REQUEST, "invalid_attachment_id"),
             Self::DuplicateAttachmentId { .. } => {
                 (StatusCode::BAD_REQUEST, "duplicate_attachment_id")
@@ -314,6 +329,21 @@ impl ManagerApiError {
                 block_id,
             } => format!("Block {block_id} not found in conversation {conversation_id}."),
             Self::EmptyMessage => String::from("Message content cannot be empty."),
+            Self::InvalidSlashCommand => String::from("Slash command name is invalid."),
+            Self::CommandBusy => {
+                String::from("Wait for the current turn to finish before running a slash command")
+            }
+            Self::UnknownSlashCommand {
+                command,
+                harness_name,
+                none_available,
+            } => {
+                if *none_available {
+                    format!("No slash commands are available for {harness_name}")
+                } else {
+                    format!("Unknown slash command '/{command}' for {harness_name}")
+                }
+            }
             Self::InvalidAttachmentId { id } => format!("Invalid attachment identifier {id}."),
             Self::DuplicateAttachmentId { id } => {
                 format!("Duplicate attachment identifier {id}.")
@@ -416,8 +446,12 @@ pub async fn get_catalog(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
     let harnesses = Arc::clone(&context.harnesses);
-    let (allowed, models) = run_storage(&context.store, move |store| {
-        load_allowed_catalog_models(store, &harnesses)
+    let (allowed, models, commands) = run_storage(&context.store, move |store| {
+        let (allowed, models) = load_allowed_catalog_models(store, &harnesses)?;
+        let commands = store
+            .list_catalog_commands()
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        Ok((allowed, models, commands))
     })
     .await?;
     let discovering = context.manager_vms.in_flight_discovery_harnesses();
@@ -425,6 +459,7 @@ pub async fn get_catalog(
         &context.harnesses,
         &allowed,
         &models,
+        &commands,
         discovering,
     )))
 }
@@ -459,8 +494,12 @@ pub async fn refresh_catalog(
         return Err(ManagerApiError::CatalogRefreshFailed);
     }
     let harnesses = Arc::clone(&context.harnesses);
-    let (allowed, models) = run_storage(&context.store, move |store| {
-        load_allowed_catalog_models(store, &harnesses)
+    let (allowed, models, commands) = run_storage(&context.store, move |store| {
+        let (allowed, models) = load_allowed_catalog_models(store, &harnesses)?;
+        let commands = store
+            .list_catalog_commands()
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        Ok((allowed, models, commands))
     })
     .await?;
     let discovering = context.manager_vms.in_flight_discovery_harnesses();
@@ -468,6 +507,7 @@ pub async fn refresh_catalog(
         &context.harnesses,
         &allowed,
         &models,
+        &commands,
         discovering,
     )))
 }
@@ -636,6 +676,21 @@ pub(crate) async fn load_conversation_response_for_kind(
             .and_then(stored_config_to_conversation_config)
             .map(config_to_dto);
         let active_id = active.as_ref().map(|conv| conv.id);
+        let available_commands = match payload
+            .settings
+            .as_ref()
+            .or(latest_project_settings.as_ref())
+            .map(|cfg| &cfg.harness)
+        {
+            Some(harness) => resolve_available_commands_for_harness(
+                store,
+                &manager_runner,
+                &harnesses,
+                active_id,
+                harness,
+            )?,
+            None => Vec::new(),
+        };
         let to_dto = |conv: Conversation| {
             let summary = summaries.get(&conv.id);
             let has_streaming_tails = summary.is_some_and(|item| item.has_streaming_tails);
@@ -662,6 +717,7 @@ pub(crate) async fn load_conversation_response_for_kind(
             queued_parked_by_stop: payload.queued_parked_by_stop,
             settings: payload.settings,
             latest_project_settings,
+            available_commands,
             is_running: payload.is_running,
             has_background_work: payload.has_background_work,
             run_status: payload.run_status,
@@ -901,6 +957,307 @@ async fn send_message_for_kind(
         .wake(ConversationId::new(response.conversation_id));
 
     Ok((StatusCode::CREATED, Json(response)))
+}
+
+pub async fn send_command(
+    State(context): State<Arc<ServerContext>>,
+    Path(project_id): Path<String>,
+    Json(payload): Json<SendSlashCommandRequest>,
+) -> Result<(StatusCode, Json<SendSlashCommandResponse>), ManagerApiError> {
+    let conversation_id = payload.conversation_id;
+    send_command_for_kind(
+        context,
+        ProjectId::new(project_id),
+        ConversationKind::Manager,
+        conversation_id,
+        payload,
+    )
+    .await
+}
+
+pub async fn send_session_command(
+    State(context): State<Arc<ServerContext>>,
+    Path((project_id, raw_conv_id)): Path<(String, i64)>,
+    Json(payload): Json<SendSlashCommandRequest>,
+) -> Result<(StatusCode, Json<SendSlashCommandResponse>), ManagerApiError> {
+    send_command_for_kind(
+        context,
+        ProjectId::new(project_id),
+        ConversationKind::Coding,
+        Some(raw_conv_id),
+        payload,
+    )
+    .await
+}
+
+fn resolve_available_commands_for_harness(
+    store: &SqliteStore,
+    manager_runner: &ManagerRunner,
+    harnesses: &HarnessPolicy,
+    conv_id: Option<ConversationId>,
+    harness: &HarnessId,
+) -> Result<Vec<SlashCommandDescriptor>, ManagerApiError> {
+    let include_compact = harnesses.supports_native_compact(harness);
+    if let Some(cid) = conv_id
+        && let Some(live) = manager_runner.live_session_commands(cid, harness)
+    {
+        return Ok(normalize_slash_commands(live, include_compact));
+    }
+    let catalog = store
+        .list_harness_catalog_commands(harness)
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    Ok(normalize_slash_commands(catalog, include_compact))
+}
+
+struct SendCommandInput<'a> {
+    project_id: &'a ProjectId,
+    kind: ConversationKind,
+    conversation_id: Option<i64>,
+    name: &'a str,
+    args: &'a str,
+    selection: &'a SelectionOverride,
+}
+
+async fn send_command_for_kind(
+    context: Arc<ServerContext>,
+    project_id: ProjectId,
+    kind: ConversationKind,
+    conversation_id: Option<i64>,
+    payload: SendSlashCommandRequest,
+) -> Result<(StatusCode, Json<SendSlashCommandResponse>), ManagerApiError> {
+    let normalized_name = normalize_slash_command_name(&payload.name)
+        .map(str::to_owned)
+        .ok_or(ManagerApiError::InvalidSlashCommand)?;
+    let trimmed_args = payload.args.trim().to_owned();
+    let selection = SelectionOverride {
+        harness: payload.harness,
+        model: payload.model,
+        reasoning_effort: payload.reasoning_effort,
+    };
+    let harnesses = Arc::clone(&context.harnesses);
+    let manager_runner = Arc::clone(&context.manager_runner);
+
+    let response = run_storage(&context.store, move |store| {
+        commit_send_command(
+            store,
+            &harnesses,
+            &manager_runner,
+            &SendCommandInput {
+                project_id: &project_id,
+                kind,
+                conversation_id,
+                name: &normalized_name,
+                args: &trimmed_args,
+                selection: &selection,
+            },
+        )
+    })
+    .await?;
+
+    context.bus.push(ChangeTopic::Ledger);
+    context
+        .manager_runner
+        .wake(ConversationId::new(response.conversation.id));
+
+    Ok((StatusCode::OK, Json(response)))
+}
+
+fn ensure_known_slash_command(
+    store: &SqliteStore,
+    manager_runner: &ManagerRunner,
+    harnesses: &HarnessPolicy,
+    conv_id: Option<ConversationId>,
+    harness: &HarnessId,
+    name: &str,
+) -> Result<(), ManagerApiError> {
+    let known =
+        resolve_available_commands_for_harness(store, manager_runner, harnesses, conv_id, harness)?;
+    if known.iter().any(|cmd| cmd.name == name) {
+        return Ok(());
+    }
+    Err(ManagerApiError::UnknownSlashCommand {
+        command: name.to_owned(),
+        harness_name: harnesses.display_name(harness).to_owned(),
+        none_available: known.is_empty(),
+    })
+}
+
+fn commit_send_command(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    manager_runner: &ManagerRunner,
+    input: &SendCommandInput<'_>,
+) -> Result<SendSlashCommandResponse, ManagerApiError> {
+    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
+    let catalog = AllowedCatalog {
+        harnesses,
+        allowed: &allowed,
+        models: &models,
+    };
+    validate_selection_override(&catalog, input.selection)?;
+    ensure_project_exists(store, input.project_id)?;
+
+    match input.conversation_id {
+        None => {
+            let initial_config = manager_conversation::resolve_initial_config(
+                store,
+                &catalog,
+                input.project_id,
+                input.kind,
+                input.selection,
+            )
+            .map_err(ManagerApiError::from_service)?;
+            ensure_known_slash_command(
+                store,
+                manager_runner,
+                harnesses,
+                None,
+                &initial_config.harness,
+                input.name,
+            )?;
+            let batch = [
+                config_block(initial_config.clone()),
+                NewBlock::visible(BlockPayload::SlashCommand {
+                    name: input.name.to_owned(),
+                    args: input.args.to_owned(),
+                    harness: initial_config.harness.as_str().to_owned(),
+                }),
+            ];
+            let (conversation, ids) = store
+                .create_conversation_with_blocks_for_kind(
+                    input.project_id,
+                    input.kind,
+                    None,
+                    &batch,
+                )
+                .map_err(|err| ManagerApiError::from_store(&err))?;
+            let command_block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
+            Ok(SendSlashCommandResponse {
+                conversation: conversation_to_dto(conversation),
+                command_block_id: command_block_id.as_i64(),
+            })
+        }
+        Some(raw_cid) => commit_existing_conversation_command(
+            store,
+            &catalog,
+            manager_runner,
+            ConversationId::new(raw_cid),
+            input,
+        ),
+    }
+}
+
+fn commit_existing_conversation_command(
+    store: &SqliteStore,
+    catalog: &AllowedCatalog<'_>,
+    manager_runner: &ManagerRunner,
+    conv_id: ConversationId,
+    input: &SendCommandInput<'_>,
+) -> Result<SendSlashCommandResponse, ManagerApiError> {
+    for _ in 0..MAX_CAS_ATTEMPTS {
+        let conversation =
+            load_project_conversation_by_kind(store, input.project_id, input.kind, conv_id)?;
+        let blocks = store
+            .list_blocks(conv_id)
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let streaming_tails = store
+            .list_streaming_tails(conv_id)
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let plan = evaluate_ratchet(&conversation, &blocks);
+        let conversation_idle = matches!(
+            plan.position,
+            CursorPosition::AtTail { frontier } if frontier != Some(Awaiting::Model)
+        );
+        if manager_runner.is_turn_running(conv_id)
+            || !streaming_tails.is_empty()
+            || !conversation_idle
+        {
+            return Err(ManagerApiError::CommandBusy);
+        }
+
+        let existing_config = active_conversation_config(&blocks);
+        let mut batch = Vec::new();
+        let effective_harness = if input.selection.is_present() {
+            let resolved = resolve_config(
+                catalog.harnesses,
+                catalog.models,
+                existing_config.as_ref(),
+                input.selection.harness.as_ref(),
+                input.selection.model.as_deref(),
+                input.selection.reasoning_effort,
+            )
+            .map_err(ManagerApiError::InvalidSelection)?;
+            ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &resolved.harness)?;
+            let harness = resolved.harness.clone();
+            batch.push(config_block(resolved));
+            harness
+        } else if let Some(active_cfg) = existing_config.as_ref() {
+            ensure_manager_harness_allowed(
+                catalog.harnesses,
+                catalog.allowed,
+                &active_cfg.harness,
+            )?;
+            active_cfg.harness.clone()
+        } else if let Some(session) = store
+            .get_manager_session(conv_id)
+            .map_err(|err| ManagerApiError::from_store(&err))?
+        {
+            ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &session.harness)?;
+            session.harness
+        } else {
+            let resolved = manager_conversation::resolve_initial_config(
+                store,
+                catalog,
+                input.project_id,
+                input.kind,
+                input.selection,
+            )
+            .map_err(ManagerApiError::from_service)?;
+            let harness = resolved.harness.clone();
+            batch.push(config_block(resolved));
+            harness
+        };
+
+        ensure_known_slash_command(
+            store,
+            manager_runner,
+            catalog.harnesses,
+            Some(conv_id),
+            &effective_harness,
+            input.name,
+        )?;
+
+        batch.push(NewBlock::visible(BlockPayload::SlashCommand {
+            name: input.name.to_owned(),
+            args: input.args.to_owned(),
+            harness: effective_harness.as_str().to_owned(),
+        }));
+        let observed = observed_state(&conversation, &blocks);
+        match store
+            .append_blocks_if_unchanged(conv_id, observed, &batch)
+            .map_err(|err| ManagerApiError::from_store(&err))?
+        {
+            CasOutcome::Appended(ids) => {
+                if ids.len() != batch.len() {
+                    return Err(ManagerApiError::Storage);
+                }
+                let command_block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
+                let worktree_branch = match conversation.worktree_id.as_ref() {
+                    Some(wt_id) => store
+                        .get_worktree(wt_id)
+                        .map_err(|err| ManagerApiError::from_store(&err))?
+                        .and_then(|wt| wt.branch),
+                    None => None,
+                };
+                return Ok(SendSlashCommandResponse {
+                    conversation: conversation_to_dto_with_worktree(conversation, worktree_branch),
+                    command_block_id: command_block_id.as_i64(),
+                });
+            }
+            CasOutcome::Stale { .. } => {}
+        }
+    }
+    Err(ManagerApiError::Conflict)
 }
 
 struct SendMessageInput<'a> {
@@ -6456,6 +6813,241 @@ mod session_routes_tests {
         let mgr_snap: ManagerConversationResponse = serde_json::from_str(&mgr_snap_body)?;
         assert_eq!(mgr_snap.conversations.len(), 1);
         assert_eq!(mgr_snap.conversations[0].id, mgr.conversation.id);
+
+        fx.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slash_command_routes_validate_persist_and_enforce_busy_and_kind_isolation()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_contracts::{
+            ManagerBlockPayloadDto, ManagerCatalogResponse, SendSlashCommandRequest,
+            SendSlashCommandResponse, SlashCommandDescriptor,
+        };
+        use beamshift_core::ledger::{ConversationId, LedgerStore};
+
+        let fx = SessionRouteFixture::new("beamshift-http-slash-cmd").await?;
+        let project = fx.create_local_project("proj-cmd")?;
+        let pi = HarnessId::parse("pi")?;
+        let seeded_cmds = fx.store.replace_harness_commands_if_allowed(
+            &pi,
+            CatalogWriteGate::Unconditional,
+            &[SlashCommandDescriptor {
+                name: String::from("review"),
+                description: String::from("Review changes"),
+                argument_hint: Some(String::from("[path]")),
+            }],
+        )?;
+        assert!(seeded_cmds);
+
+        let (cat_status, cat_body) = fx.request("GET", "/api/manager/catalog", None).await?;
+        assert_eq!(cat_status, StatusCode::OK);
+        let catalog: ManagerCatalogResponse = serde_json::from_str(&cat_body)?;
+        let pi_dto = catalog
+            .harnesses
+            .iter()
+            .find(|item| item.id == pi)
+            .ok_or(SessionRouteTestError::MissingActiveConversation)?;
+        assert!(pi_dto.commands.iter().any(|cmd| cmd.name == "review"));
+        assert!(pi_dto.commands.iter().any(|cmd| cmd.name == "compact"));
+
+        let (mgr_status, mgr_body) = fx
+            .request(
+                "POST",
+                &format!(
+                    "/api/projects/{}/manager/conversations",
+                    project.id.as_str()
+                ),
+                Some(&serde_json::to_string(&bare_create_request())?),
+            )
+            .await?;
+        assert_eq!(mgr_status, StatusCode::CREATED);
+        let mgr: CreateManagerConversationResponse = serde_json::from_str(&mgr_body)?;
+        let mgr_id = mgr.conversation.id;
+
+        let (cod_status, cod_body) = fx
+            .post_create_session(&project.id, &bare_create_request())
+            .await?;
+        assert_eq!(cod_status, StatusCode::CREATED);
+        let cod: CreateManagerConversationResponse = serde_json::from_str(&cod_body)?;
+        let cod_id = cod.conversation.id;
+
+        let (snap_status, snap_body) = fx
+            .request(
+                "GET",
+                &format!("/api/projects/{}/manager", project.id.as_str()),
+                None,
+            )
+            .await?;
+        assert_eq!(snap_status, StatusCode::OK);
+        let snap: ManagerConversationResponse = serde_json::from_str(&snap_body)?;
+        assert!(
+            snap.available_commands
+                .iter()
+                .any(|cmd| cmd.name == "review")
+        );
+
+        let blocks_before = fx.store.list_blocks(ConversationId::new(mgr_id))?.len();
+
+        let bad_req = SendSlashCommandRequest {
+            conversation_id: Some(mgr_id),
+            name: String::from(" /bad/name "),
+            args: String::new(),
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        let (bad_status, bad_body) = fx
+            .request(
+                "POST",
+                &format!("/api/projects/{}/manager/commands", project.id.as_str()),
+                Some(&serde_json::to_string(&bad_req)?),
+            )
+            .await?;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+        let bad_err: ApiErrorResponse = serde_json::from_str(&bad_body)?;
+        assert_eq!(bad_err.code, "invalid_slash_command");
+
+        let unknown_req = SendSlashCommandRequest {
+            conversation_id: Some(mgr_id),
+            name: String::from("/nonexistent"),
+            args: String::new(),
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        let (unknown_status, unknown_body) = fx
+            .request(
+                "POST",
+                &format!("/api/projects/{}/manager/commands", project.id.as_str()),
+                Some(&serde_json::to_string(&unknown_req)?),
+            )
+            .await?;
+        assert_eq!(unknown_status, StatusCode::UNPROCESSABLE_ENTITY);
+        let unknown_err: ApiErrorResponse = serde_json::from_str(&unknown_body)?;
+        assert_eq!(unknown_err.code, "unknown_slash_command");
+        assert!(unknown_err.message.contains("'/nonexistent'"));
+        assert_eq!(
+            fx.store.list_blocks(ConversationId::new(mgr_id))?.len(),
+            blocks_before
+        );
+
+        let wrong_kind_mgr = SendSlashCommandRequest {
+            conversation_id: Some(cod_id),
+            name: String::from("/review"),
+            args: String::new(),
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        let (wk_mgr_status, wk_mgr_body) = fx
+            .request(
+                "POST",
+                &format!("/api/projects/{}/manager/commands", project.id.as_str()),
+                Some(&serde_json::to_string(&wrong_kind_mgr)?),
+            )
+            .await?;
+        assert_eq!(wk_mgr_status, StatusCode::NOT_FOUND);
+        let wk_mgr_err: ApiErrorResponse = serde_json::from_str(&wk_mgr_body)?;
+        assert_eq!(wk_mgr_err.code, "conversation_not_found");
+
+        let wrong_kind_sess = SendSlashCommandRequest {
+            conversation_id: None,
+            name: String::from("/review"),
+            args: String::new(),
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        let (wk_sess_status, wk_sess_body) = fx
+            .request(
+                "POST",
+                &format!(
+                    "/api/projects/{}/sessions/conversations/{mgr_id}/commands",
+                    project.id.as_str()
+                ),
+                Some(&serde_json::to_string(&wrong_kind_sess)?),
+            )
+            .await?;
+        assert_eq!(wk_sess_status, StatusCode::NOT_FOUND);
+        let wk_sess_err: ApiErrorResponse = serde_json::from_str(&wk_sess_body)?;
+        assert_eq!(wk_sess_err.code, "conversation_not_found");
+
+        let valid_req = SendSlashCommandRequest {
+            conversation_id: Some(mgr_id),
+            name: String::from("/review"),
+            args: String::from("  src/main.rs  "),
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        let (ok_status, ok_body) = fx
+            .request(
+                "POST",
+                &format!("/api/projects/{}/manager/commands", project.id.as_str()),
+                Some(&serde_json::to_string(&valid_req)?),
+            )
+            .await?;
+        assert_eq!(ok_status, StatusCode::OK);
+        let ok_resp: SendSlashCommandResponse = serde_json::from_str(&ok_body)?;
+        assert_eq!(ok_resp.conversation.id, mgr_id);
+
+        let (after_status, after_body) = fx
+            .request(
+                "GET",
+                &format!("/api/projects/{}/manager", project.id.as_str()),
+                None,
+            )
+            .await?;
+        assert_eq!(after_status, StatusCode::OK);
+        let after_snap: ManagerConversationResponse = serde_json::from_str(&after_body)?;
+        assert!(after_snap.blocks.iter().any(|block| {
+            block.id == ok_resp.command_block_id
+                && block.payload
+                    == ManagerBlockPayloadDto::SlashCommand {
+                        name: String::from("review"),
+                        args: String::from("src/main.rs"),
+                        harness: String::from("pi"),
+                    }
+        }));
+
+        let (busy_status, busy_body) = fx
+            .request(
+                "POST",
+                &format!("/api/projects/{}/manager/commands", project.id.as_str()),
+                Some(&serde_json::to_string(&valid_req)?),
+            )
+            .await?;
+        assert_eq!(busy_status, StatusCode::CONFLICT);
+        let busy_err: ApiErrorResponse = serde_json::from_str(&busy_body)?;
+        assert_eq!(busy_err.code, "turn_already_running");
+        assert_eq!(
+            busy_err.message,
+            "Wait for the current turn to finish before running a slash command"
+        );
+
+        let session_valid_req = SendSlashCommandRequest {
+            conversation_id: None,
+            name: String::from("compact"),
+            args: String::from("focus on tests"),
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        let (sess_ok_status, sess_ok_body) = fx
+            .request(
+                "POST",
+                &format!(
+                    "/api/projects/{}/sessions/conversations/{cod_id}/commands",
+                    project.id.as_str()
+                ),
+                Some(&serde_json::to_string(&session_valid_req)?),
+            )
+            .await?;
+        assert_eq!(sess_ok_status, StatusCode::OK);
+        let sess_ok: SendSlashCommandResponse = serde_json::from_str(&sess_ok_body)?;
+        assert_eq!(sess_ok.conversation.id, cod_id);
 
         fx.finish().await;
         Ok(())

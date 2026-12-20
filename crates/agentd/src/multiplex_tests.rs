@@ -15,7 +15,7 @@ use beamshift_agent_protocol::{
 use beamshift_contracts::{HarnessId, InvalidHarnessId, ReasoningEffortLevel};
 use beamshift_harness::{
     BoxFuture, DriverError, DriverTurnEvent, ForkSupport, HarnessCapabilities, HarnessDescriptor,
-    HarnessDriver, HarnessLayer, HarnessLayerError, HarnessManifest, HarnessModel,
+    HarnessDiscovery, HarnessDriver, HarnessLayer, HarnessLayerError, HarnessManifest,
     ImagePromptSupport, LiveSessionHandle, SessionCommand, SessionStartSpec, StartedSession,
     TurnEventSink, reply_oneshot,
 };
@@ -225,11 +225,12 @@ impl HarnessDriver for ControlledDriver {
         &MOCK_DESCRIPTOR
     }
 
-    fn discover_models(
+    fn discover(
         &self,
-        _manifest: &HarnessManifest,
-    ) -> BoxFuture<'_, Result<Vec<HarnessModel>, DriverError>> {
-        Box::pin(async { Ok(Vec::new()) })
+        manifest: &HarnessManifest,
+    ) -> BoxFuture<'_, Result<HarnessDiscovery, DriverError>> {
+        assert_eq!(manifest.binary_for(self.descriptor()), None);
+        Box::pin(async { Ok(HarnessDiscovery::default()) })
     }
 
     fn start_session(
@@ -258,6 +259,7 @@ impl HarnessDriver for ControlledDriver {
             let task = tokio::spawn(run_mock_session(actor_sid, actor_state, events, cmd_rx));
             Ok(StartedSession {
                 session_id,
+                commands: Vec::new(),
                 handle: LiveSessionHandle::new(cmd_tx, task),
             })
         })
@@ -371,7 +373,7 @@ async fn handle_command_during_turn(
             reply_oneshot(reply, Ok(()));
             true
         }
-        SessionCommand::RunTurn { reply, .. } => {
+        SessionCommand::RunTurn { reply, .. } | SessionCommand::RunCommand { reply, .. } => {
             reply_oneshot(reply, Err(DriverError::TurnAlreadyRunning));
             *active_turn = Some(ActiveMockTurn {
                 turn_id: std::mem::take(&mut turn.turn_id),
@@ -421,6 +423,20 @@ async fn handle_idle_command(
                 prompt: request.prompt,
                 release_rx,
             });
+            false
+        }
+        SessionCommand::RunCommand { request, reply } => {
+            let outcome = match MOCK_DESCRIPTOR.harness_id() {
+                Ok(harness) => Err(DriverError::CommandUnsupported {
+                    harness,
+                    command: request.name,
+                    reason: String::from("not implemented in mock driver"),
+                }),
+                Err(_) => Err(DriverError::Protocol {
+                    message: format!("unsupported command {}", request.name),
+                }),
+            };
+            reply_oneshot(reply, outcome);
             false
         }
         SessionCommand::CancelTurn { reply, .. } => {

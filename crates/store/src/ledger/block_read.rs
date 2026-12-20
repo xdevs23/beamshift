@@ -43,6 +43,8 @@ const fn reader_for_kind(kind: BlockKind) -> ContentReader {
         BlockKind::BoardNotification => read_board_notifications,
         BlockKind::SubagentNotification => read_subagent_notifications,
         BlockKind::Title => read_titles,
+        BlockKind::SlashCommand => read_slash_commands,
+        BlockKind::CommandOutput => read_command_outputs,
     }
 }
 
@@ -1102,4 +1104,55 @@ fn read_titles(
         ))
     })
     .collect()
+}
+
+fn read_slash_commands(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    min_block_id: i64,
+) -> Result<Vec<StoredContent>, StoreError> {
+    query_rows(
+        connection,
+        "read slash command blocks",
+        "SELECT c.block_id, c.name, c.args, c.harness
+         FROM block_slash_command AS c
+         JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                BlockPayload::SlashCommand {
+                    name: row.get(1)?,
+                    args: row.get(2)?,
+                    harness: row.get(3)?,
+                },
+            ))
+        },
+    )
+}
+
+fn read_command_outputs(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    min_block_id: i64,
+) -> Result<Vec<StoredContent>, StoreError> {
+    query_rows(
+        connection,
+        "read command output blocks",
+        "SELECT c.block_id, c.content, c.is_error
+         FROM block_command_output AS c
+         JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2;",
+        params![conversation_id.as_i64(), min_block_id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                BlockPayload::CommandOutput {
+                    content: row.get(1)?,
+                    is_error: row.get(2)?,
+                },
+            ))
+        },
+    )
 }

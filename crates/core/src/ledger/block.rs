@@ -176,6 +176,8 @@ pub enum BlockKind {
     BoardNotification,
     SubagentNotification,
     Title,
+    SlashCommand,
+    CommandOutput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -216,7 +218,9 @@ impl StreamableBlockKind {
             | BlockKind::ScheduledWake
             | BlockKind::BoardNotification
             | BlockKind::SubagentNotification
-            | BlockKind::Title => None,
+            | BlockKind::Title
+            | BlockKind::SlashCommand
+            | BlockKind::CommandOutput => None,
         }
     }
 }
@@ -316,6 +320,15 @@ pub enum BlockPayload<R = BlockId> {
         source: TitleSource,
         source_block_id: Option<R>,
     },
+    SlashCommand {
+        name: String,
+        args: String,
+        harness: String,
+    },
+    CommandOutput {
+        content: String,
+        is_error: bool,
+    },
 }
 
 impl<R> BlockPayload<R> {
@@ -341,6 +354,8 @@ impl<R> BlockPayload<R> {
             Self::BoardNotification { .. } => BlockKind::BoardNotification,
             Self::SubagentNotification { .. } => BlockKind::SubagentNotification,
             Self::Title { .. } => BlockKind::Title,
+            Self::SlashCommand { .. } => BlockKind::SlashCommand,
+            Self::CommandOutput { .. } => BlockKind::CommandOutput,
         }
     }
 
@@ -440,6 +455,18 @@ impl<R> BlockPayload<R> {
                 summary,
                 notified_at,
             },
+            Self::SlashCommand {
+                name,
+                args,
+                harness,
+            } => BlockPayload::SlashCommand {
+                name,
+                args,
+                harness,
+            },
+            Self::CommandOutput { content, is_error } => {
+                BlockPayload::CommandOutput { content, is_error }
+            }
             other => try_map_linked_refs(other, resolve)?,
         })
     }

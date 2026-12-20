@@ -605,6 +605,7 @@ async fn apply_subagent_turn_event(
             .await;
         }
         HarnessTurnEvent::SessionUpdated { .. }
+        | HarnessTurnEvent::CommandOutput { .. }
         | HarnessTurnEvent::TurnCompleted { .. }
         | HarnessTurnEvent::TurnFailed { .. } => {}
     }
@@ -715,6 +716,7 @@ async fn apply_subagent_tool_event(
         | HarnessTurnEvent::ThinkingDelta { .. }
         | HarnessTurnEvent::ThinkingEnd { .. }
         | HarnessTurnEvent::ContextCompacted { .. }
+        | HarnessTurnEvent::CommandOutput { .. }
         | HarnessTurnEvent::SessionUpdated { .. }
         | HarnessTurnEvent::TurnCompleted { .. }
         | HarnessTurnEvent::TurnFailed { .. } => {}

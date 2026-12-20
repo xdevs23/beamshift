@@ -21,9 +21,11 @@ pub use child_io::ChildProcess;
 pub use commands::{
     COMPACT_COMMAND_NAME, SlashCommandDescriptor, compact_command_descriptor,
     format_slash_command_prompt, normalize_slash_command_name, normalize_slash_commands,
+    validate_advertised_command,
 };
 pub use descriptor::{
-    ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessEntrypoint, ImagePromptSupport,
+    CompactSupport, ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessEntrypoint,
+    ImagePromptSupport,
 };
 pub use driver::{
     BoxFuture, DriverError, DriverTurnEvent, HarnessDiscovery, HarnessDriver, HarnessModel,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
 use std::error::Error;
 
 pub use beamshift_contracts::{
@@ -7,6 +8,41 @@ pub use beamshift_contracts::{
 };
 
 use crate::ledger::ReasoningEffort;
+
+pub const COMPACT_COMMAND_NAME: &str = "compact";
+
+#[must_use]
+pub fn normalize_slash_commands(
+    commands: impl IntoIterator<Item = SlashCommandDescriptor>,
+) -> Vec<SlashCommandDescriptor> {
+    let mut by_name: BTreeMap<String, SlashCommandDescriptor> = BTreeMap::new();
+    for raw in commands {
+        let Some(name) = normalize_slash_command_name(&raw.name) else {
+            continue;
+        };
+        let description = raw.description.trim().to_owned();
+        let argument_hint = raw
+            .argument_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|hint| !hint.is_empty())
+            .map(str::to_owned);
+        let existing = by_name
+            .entry(name.to_owned())
+            .or_insert_with(|| SlashCommandDescriptor {
+                name: name.to_owned(),
+                description: String::new(),
+                argument_hint: None,
+            });
+        if existing.description.is_empty() && !description.is_empty() {
+            existing.description = description;
+        }
+        if existing.argument_hint.is_none() && argument_hint.is_some() {
+            existing.argument_hint = argument_hint;
+        }
+    }
+    by_name.into_values().collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogModel {

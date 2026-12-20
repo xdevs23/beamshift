@@ -136,6 +136,8 @@ pub(crate) fn describe_tool_call(item: &CodexThreadItem) -> Option<(String, Stri
         CodexThreadItem::AgentMessage { .. }
         | CodexThreadItem::Reasoning { .. }
         | CodexThreadItem::ContextCompaction { .. }
+        | CodexThreadItem::EnteredReviewMode { .. }
+        | CodexThreadItem::ExitedReviewMode { .. }
         | CodexThreadItem::Other => None,
     }
 }
@@ -260,6 +262,8 @@ pub(crate) fn extract_tool_outcome(item: &CodexThreadItem) -> Result<String, Str
         CodexThreadItem::AgentMessage { .. }
         | CodexThreadItem::Reasoning { .. }
         | CodexThreadItem::ContextCompaction { .. }
+        | CodexThreadItem::EnteredReviewMode { .. }
+        | CodexThreadItem::ExitedReviewMode { .. }
         | CodexThreadItem::Other => Ok(String::new()),
     }
 }

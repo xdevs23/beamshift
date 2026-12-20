@@ -688,11 +688,11 @@ mod tests {
     use beamshift_agent_protocol::StartSessionSpec;
     use beamshift_contracts::ReasoningEffortLevel;
     use beamshift_harness::{
-        BoxFuture, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor,
-        HarnessDiscovery, HarnessDriver, HarnessId, HarnessLayer, HarnessLayerError,
-        HarnessManifest, HarnessManifestEntry, HarnessManifestError, HarnessModel,
-        ImagePromptSupport, InvalidHarnessId, SessionStartSpec, StartedSession, TurnEventSink,
-        resolve_harness_program,
+        BoxFuture, CompactSupport, DriverError, ForkSupport, HarnessCapabilities,
+        HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessId, HarnessLayer,
+        HarnessLayerError, HarnessManifest, HarnessManifestEntry, HarnessManifestError,
+        HarnessModel, ImagePromptSupport, InvalidHarnessId, SessionStartSpec, StartedSession,
+        TurnEventSink, resolve_harness_program,
     };
     use beamshift_registry::Registry;
 
@@ -746,7 +746,7 @@ mod tests {
 
     const TEST_CAPS: HarnessCapabilities = HarnessCapabilities {
         fork: ForkSupport::Unsupported,
-        native_compact: false,
+        compact: CompactSupport::Unsupported,
         native_session_resume: false,
         image_prompt_support: ImagePromptSupport::Unsupported,
     };
@@ -819,7 +819,7 @@ mod tests {
                             ReasoningEffortLevel::High,
                         ],
                     }],
-                    commands: Vec::new(),
+                    commands: None,
                 })
             })
         }

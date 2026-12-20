@@ -8,6 +8,7 @@ use beamshift_harness::{
     ChildProcess, DriverError, HarnessDiscovery, HarnessModel, parse_effort_token,
     pick_preferred_effort, sort_and_dedup_efforts,
 };
+use tracing::warn;
 
 use crate::protocol::{
     CodexModel, JsonRpcRequestOut, ModelListParams, ModelListResponse, initialize_app_server,
@@ -62,7 +63,16 @@ async fn discover_codex_from_child(
     }
 
     let models = parse_discovered_models(raw_models);
-    let (commands, _) = query_codex_skills(child, next_id, Vec::new()).await;
+    let commands = match query_codex_skills(child, next_id, Vec::new()).await {
+        Ok((commands, _)) => Some(commands),
+        Err(err) => {
+            warn!(
+                error = %err,
+                "codex skills/list failed during discovery; preserving cached catalog commands"
+            );
+            None
+        }
+    };
     Ok(HarnessDiscovery { models, commands })
 }
 

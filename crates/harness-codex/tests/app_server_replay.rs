@@ -5,7 +5,7 @@ mod replay_support;
 
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
 use beamshift_contracts::ReasoningEffortLevel;
-use beamshift_harness::{HarnessModel, SessionCommand, TurnRequest};
+use beamshift_harness::{HarnessModel, SessionCommand, SlashCommandRequest, TurnRequest};
 use replay_support::wire::{
     CapturedApprovalPolicy, CapturedModelListParams, CapturedRequest, CapturedSandboxMode,
     CapturedSandboxPolicy, CapturedThreadCompactStartParams, CapturedThreadForkParams,
@@ -348,6 +348,27 @@ async fn replay_turn_interrupt_closes_open_streams_and_tool_call() -> Result<(),
     Ok(())
 }
 
+fn expected_fork_request(
+    id: u64,
+    thread_id: &str,
+    last_turn_id: Option<&str>,
+    cwd: String,
+) -> CapturedRequest<CapturedThreadForkParams> {
+    CapturedRequest {
+        id,
+        method: "thread/fork".to_owned(),
+        params: CapturedThreadForkParams {
+            thread_id: thread_id.to_owned(),
+            last_turn_id: last_turn_id.map(str::to_owned),
+            exclude_turns: true,
+            cwd,
+            model: Some("gpt-6.1-sol".to_owned()),
+            approval_policy: CapturedApprovalPolicy::Never,
+            sandbox: CapturedSandboxMode::DangerFullAccess,
+        },
+    }
+}
+
 #[tokio::test]
 async fn replay_thread_fork_handles_latest_and_anchored_turn_ids() -> Result<(), ReplayError> {
     let sandbox = ReplaySandbox::new("fork", "thread_fork.ndjson")?;
@@ -417,35 +438,21 @@ async fn replay_thread_fork_handles_latest_and_anchored_turn_ids() -> Result<(),
     assert!(captured[3].contains(r#""method":"skills/list""#));
     assert_eq!(
         decode_line::<CapturedRequest<CapturedThreadForkParams>>(&captured[4])?,
-        CapturedRequest {
-            id: 4,
-            method: "thread/fork".to_owned(),
-            params: CapturedThreadForkParams {
-                thread_id: "01941234-5678-7000-8000-000000000030".to_owned(),
-                last_turn_id: None,
-                exclude_turns: true,
-                cwd: sandbox.project_cwd(),
-                model: Some("gpt-6.1-sol".to_owned()),
-                approval_policy: CapturedApprovalPolicy::Never,
-                sandbox: CapturedSandboxMode::DangerFullAccess,
-            },
-        }
+        expected_fork_request(
+            4,
+            "01941234-5678-7000-8000-000000000030",
+            None,
+            sandbox.project_cwd(),
+        )
     );
     assert_eq!(
         decode_line::<CapturedRequest<CapturedThreadForkParams>>(&captured[5])?,
-        CapturedRequest {
-            id: 5,
-            method: "thread/fork".to_owned(),
-            params: CapturedThreadForkParams {
-                thread_id: "01941234-5678-7000-8000-000000000030".to_owned(),
-                last_turn_id: Some("turn-1".to_owned()),
-                exclude_turns: true,
-                cwd: sandbox.project_cwd(),
-                model: Some("gpt-6.1-sol".to_owned()),
-                approval_policy: CapturedApprovalPolicy::Never,
-                sandbox: CapturedSandboxMode::DangerFullAccess,
-            },
-        }
+        expected_fork_request(
+            5,
+            "01941234-5678-7000-8000-000000000030",
+            Some("turn-1"),
+            sandbox.project_cwd(),
+        )
     );
     assert_turn_start_line(
         &captured[6],
@@ -701,5 +708,52 @@ async fn replay_mid_turn_exit_closes_open_text_and_tool_call_and_fails_turn()
             sandbox_policy: CapturedSandboxPolicy::DangerFullAccess,
         },
     )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_review_mode_captures_exited_review_output() -> Result<(), ReplayError> {
+    let sandbox = ReplaySandbox::new("review-mode", "review_mode.ndjson")?;
+    let (sink, mut rx) = event_sink_pair();
+    let driver = sandbox.driver()?;
+
+    let started = driver
+        .start_session(sandbox.session_spec(), sandbox.layer.manifest(), sink)
+        .await?;
+    assert_eq!(started.session_id, "01941234-5678-7000-8000-000000000070");
+
+    started
+        .handle
+        .run_command(SlashCommandRequest {
+            turn_id: "turn-review".to_owned(),
+            name: "review".to_owned(),
+            args: String::new(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+
+    let events = sandbox.collect_turn_events(&mut rx, "turn-review").await?;
+    started.handle.close().await?;
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+
+    assert_eq!(
+        events,
+        vec![
+            HarnessTurnEvent::CommandOutput {
+                content: "No defects found in uncommitted changes.".to_owned(),
+                is_error: false,
+            },
+            HarnessTurnEvent::TurnCompleted { cancelled: false },
+        ]
+    );
+
+    sandbox.assert_no_runner_error()?;
+    let captured = sandbox.captured_lines()?;
+    assert_eq!(captured.len(), 5);
+    assert_initialize_handshake(&captured)?;
+    assert_thread_start_line(&captured[2], &sandbox.project_cwd())?;
+    assert!(captured[3].contains(r#""method":"skills/list""#));
+    assert!(captured[4].contains(r#""method":"review/start""#));
     Ok(())
 }

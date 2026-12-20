@@ -239,6 +239,30 @@ impl ActiveCodexTurn {
             CodexThreadItem::ContextCompaction { id } => {
                 self.record_item_compaction(&id, events);
             }
+            CodexThreadItem::EnteredReviewMode { id, review } => {
+                debug!(
+                    item_id = %id,
+                    review_len = review.len(),
+                    "codex entered review mode"
+                );
+            }
+            CodexThreadItem::ExitedReviewMode { id, review } => {
+                debug!(
+                    item_id = %id,
+                    review_len = review.len(),
+                    "codex exited review mode"
+                );
+                if !review.trim().is_empty() {
+                    emit_turn_event(
+                        events,
+                        &self.turn_id,
+                        HarnessTurnEvent::CommandOutput {
+                            content: review,
+                            is_error: false,
+                        },
+                    );
+                }
+            }
             CodexThreadItem::Other => {}
             tool_item => {
                 if let Some((call_id, name, input)) = describe_tool_call(&tool_item) {

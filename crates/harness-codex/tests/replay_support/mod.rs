@@ -287,6 +287,10 @@ impl TurnEventSink for EventCollector {
             eprintln!("replay test dropped event receiver");
         }
     }
+
+    fn update_commands(&self, commands: Vec<beamshift_contracts::SlashCommandDescriptor>) {
+        eprintln!("replay test received {} commands", commands.len());
+    }
 }
 
 pub fn event_sink_pair() -> (

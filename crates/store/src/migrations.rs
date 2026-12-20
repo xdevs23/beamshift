@@ -1166,9 +1166,9 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "create_slash_command_tables",
         sql: "CREATE TABLE block_slash_command (
             block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
-            name TEXT NOT NULL,
+            name TEXT NOT NULL CHECK (length(trim(name)) > 0),
             args TEXT NOT NULL,
-            harness TEXT NOT NULL
+            harness TEXT NOT NULL CHECK (length(trim(harness)) > 0)
         ) STRICT;
         CREATE TABLE block_command_output (
             block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
@@ -1176,10 +1176,11 @@ pub const MIGRATIONS: &[Migration] = &[
             is_error INTEGER NOT NULL DEFAULT 0 CHECK (is_error IN (0, 1))
         ) STRICT;
         CREATE TABLE manager_catalog_commands (
-            harness TEXT NOT NULL,
-            name TEXT NOT NULL,
+            harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+            name TEXT NOT NULL CHECK (length(trim(name)) > 0),
             description TEXT NOT NULL,
             argument_hint TEXT,
+            updated_at INTEGER NOT NULL,
             PRIMARY KEY (harness, name)
         ) STRICT;",
         disables_foreign_keys: false,

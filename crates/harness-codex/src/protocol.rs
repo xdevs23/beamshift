@@ -14,6 +14,7 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use crate::approvals::reply_to_server_request;
+use crate::descriptor::CODEX_DESCRIPTOR;
 use crate::mcp::CodexThreadConfig;
 
 pub(crate) const APPROVAL_POLICY_NEVER: &str = "never";
@@ -39,8 +40,11 @@ pub(crate) fn review_command_descriptor() -> SlashCommandDescriptor {
 #[must_use]
 pub(crate) fn codex_builtin_commands() -> Vec<SlashCommandDescriptor> {
     normalize_slash_commands(
-        [compact_command_descriptor(), review_command_descriptor()],
-        true,
+        [
+            compact_command_descriptor(false),
+            review_command_descriptor(),
+        ],
+        CODEX_DESCRIPTOR.capabilities.compact,
     )
 }
 
@@ -347,8 +351,11 @@ pub(crate) fn parse_codex_skills(
 ) -> Result<(Vec<SlashCommandDescriptor>, BTreeMap<String, String>), DriverError> {
     let parsed: SkillsListResponse =
         serde_json::from_value(value).map_err(|source| DriverError::Deserialize { source })?;
-    let mut descriptors = vec![compact_command_descriptor(), review_command_descriptor()];
-    let mut skill_paths = BTreeMap::new();
+    let mut descriptors = vec![
+        compact_command_descriptor(false),
+        review_command_descriptor(),
+    ];
+    let mut skill_paths: BTreeMap<String, String> = BTreeMap::new();
     for bucket in parsed.data {
         for entry in bucket.skills {
             if !entry.enabled {
@@ -366,11 +373,11 @@ pub(crate) fn parse_codex_skills(
                 .and_then(non_empty_trimmed)
                 .or_else(|| non_empty_trimmed(&entry.description))
                 .unwrap_or_default();
-            if name != beamshift_harness::COMPACT_COMMAND_NAME
-                && name != REVIEW_COMMAND_NAME
-                && !skill_paths.contains_key(name)
-            {
-                drop(skill_paths.insert(name.to_owned(), path));
+            if name != beamshift_harness::COMPACT_COMMAND_NAME && name != REVIEW_COMMAND_NAME {
+                let target = skill_paths.entry(name.to_owned()).or_default();
+                if target.is_empty() {
+                    *target = path;
+                }
             }
             descriptors.push(SlashCommandDescriptor {
                 name: name.to_owned(),
@@ -379,7 +386,7 @@ pub(crate) fn parse_codex_skills(
             });
         }
     }
-    let commands = normalize_slash_commands(descriptors, true);
+    let commands = normalize_slash_commands(descriptors, CODEX_DESCRIPTOR.capabilities.compact);
     Ok((commands, skill_paths))
 }
 
@@ -387,29 +394,15 @@ pub(crate) async fn query_codex_skills(
     child: &mut ChildProcess,
     request_id: u64,
     cwds: Vec<String>,
-) -> (Vec<SlashCommandDescriptor>, BTreeMap<String, String>) {
+) -> Result<(Vec<SlashCommandDescriptor>, BTreeMap<String, String>), DriverError> {
     let request = JsonRpcRequestOut {
         id: request_id,
         method: "skills/list",
         params: SkillsListParams { cwds },
     };
-    if let Err(err) = child.send_json(&request) {
-        tracing::warn!(error = %err, "failed to send codex skills/list request");
-        return (codex_builtin_commands(), BTreeMap::new());
-    }
-    match wait_for_rpc_response(child, request_id).await {
-        Ok(value) => match parse_codex_skills(value) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to parse codex skills/list response");
-                (codex_builtin_commands(), BTreeMap::new())
-            }
-        },
-        Err(err) => {
-            tracing::debug!(error = %err, "codex skills/list failed; using built-in commands only");
-            (codex_builtin_commands(), BTreeMap::new())
-        }
-    }
+    child.send_json(&request)?;
+    let value = wait_for_rpc_response(child, request_id).await?;
+    parse_codex_skills(value)
 }
 
 #[derive(Deserialize)]

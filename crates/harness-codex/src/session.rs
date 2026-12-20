@@ -7,16 +7,16 @@ use std::sync::Arc;
 
 use beamshift_contracts::SlashCommandDescriptor;
 use beamshift_harness::{
-    COMPACT_COMMAND_NAME, ChildProcess, DriverError, LiveSessionHandle, SessionCommand,
-    SessionStartSpec, SlashCommandRequest, StartedSession, TurnEventSink, TurnRequest,
-    normalize_slash_command_name, prepare_turn_local_images, reply_oneshot,
+    ChildProcess, DriverError, LiveSessionHandle, SessionCommand, SessionStartSpec,
+    SlashCommandRequest, StartedSession, TurnEventSink, TurnRequest, normalize_slash_command_name,
+    prepare_turn_local_images, reply_oneshot,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
 use crate::approvals::reply_to_server_request;
-use crate::compact::{CompactCompletion, CompactOperation, parse_turn_start_id};
+use crate::compact::{CompactOperation, parse_turn_start_id};
 use crate::events::{ActiveCodexTurn, TurnNotificationOutcome};
 use crate::mcp::{CodexThreadConfig, build_thread_config};
 use crate::pending_op::PendingOperation;
@@ -52,7 +52,16 @@ pub(crate) async fn start_codex_session(
     } else {
         let skills_id = next_rpc_id;
         next_rpc_id += 1;
-        query_codex_skills(&mut child, skills_id, vec![spec.cwd.clone()]).await
+        match query_codex_skills(&mut child, skills_id, vec![spec.cwd.clone()]).await {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "codex skills/list failed during session startup; using built-in commands only"
+                );
+                (codex_builtin_commands(), BTreeMap::new())
+            }
+        }
     };
 
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
@@ -65,6 +74,7 @@ pub(crate) async fn start_codex_session(
         known_commands: known_commands.clone(),
         skill_paths,
         pending_skills_rpc_id: None,
+        skills_refresh_queued: false,
         next_rpc_id,
         active_turn: None,
         pending_op: None,
@@ -87,6 +97,7 @@ struct CodexSessionActor {
     known_commands: Vec<SlashCommandDescriptor>,
     skill_paths: BTreeMap<String, String>,
     pending_skills_rpc_id: Option<u64>,
+    skills_refresh_queued: bool,
     next_rpc_id: u64,
     active_turn: Option<ActiveCodexTurn>,
     pending_op: Option<PendingOperation>,
@@ -248,6 +259,19 @@ impl CodexSessionActor {
                 reason: String::from("invalid slash command name"),
             });
         };
+
+        let skill_path = if command_name == REVIEW_COMMAND_NAME {
+            None
+        } else if let Some(path) = self.skill_paths.get(command_name).cloned() {
+            Some(path)
+        } else {
+            return Err(DriverError::CommandUnsupported {
+                harness: self.spec.harness.clone(),
+                command: command_name.to_owned(),
+                reason: String::from("command is not available in this session"),
+            });
+        };
+
         if let Some(model) = request.model.as_deref().and_then(non_empty_trimmed) {
             self.spec.model = model;
         }
@@ -255,59 +279,35 @@ impl CodexSessionActor {
             self.spec.reasoning_effort = effort;
         }
 
-        if command_name == COMPACT_COMMAND_NAME {
-            let instructions = non_empty_trimmed(&request.args);
-            return self
-                .launch_compact(
-                    instructions.as_deref(),
-                    CompactCompletion::Turn {
-                        turn_id: request.turn_id,
-                        events: Arc::clone(&self.events),
-                    },
-                )
-                .map_err(|(err, _)| err);
-        }
-
-        if command_name == REVIEW_COMMAND_NAME {
-            let rpc_id = self.alloc_rpc_id();
+        let rpc_id = self.alloc_rpc_id();
+        if let Some(skill_path) = skill_path {
+            let input = build_skill_turn_input(command_name, &skill_path, &request.args);
+            let sandbox_policy = if self.spec.disable_tools {
+                SANDBOX_POLICY_READ_ONLY
+            } else {
+                SANDBOX_POLICY_DANGER_FULL_ACCESS
+            };
+            self.child.send_json(&JsonRpcRequestOut {
+                id: rpc_id,
+                method: "turn/start",
+                params: self.build_turn_start_params(input, sandbox_policy),
+            })?;
+        } else {
             self.child.send_json(&JsonRpcRequestOut {
                 id: rpc_id,
                 method: "review/start",
                 params: build_review_start_params(&self.thread_id, &request.args),
             })?;
-            self.active_turn = Some(ActiveCodexTurn::new(request.turn_id, rpc_id));
-            return Ok(());
         }
-
-        let Some(skill_path) = self.skill_paths.get(command_name).cloned() else {
-            return Err(DriverError::CommandUnsupported {
-                harness: self.spec.harness.clone(),
-                command: command_name.to_owned(),
-                reason: String::from("command is not available in this session"),
-            });
-        };
-        let input = build_skill_turn_input(command_name, &skill_path, &request.args);
-        let rpc_id = self.alloc_rpc_id();
-        let sandbox_policy = if self.spec.disable_tools {
-            SANDBOX_POLICY_READ_ONLY
-        } else {
-            SANDBOX_POLICY_DANGER_FULL_ACCESS
-        };
-        self.child.send_json(&JsonRpcRequestOut {
-            id: rpc_id,
-            method: "turn/start",
-            params: self.build_turn_start_params(input, sandbox_policy),
-        })?;
         self.active_turn = Some(ActiveCodexTurn::new(request.turn_id, rpc_id));
         Ok(())
     }
 
     fn cancel_turn(&mut self, turn_id: &str, reply: oneshot::Sender<Result<(), DriverError>>) {
-        if self.active_turn.is_none()
-            && self
-                .pending_op
-                .as_ref()
-                .is_some_and(PendingOperation::is_compact)
+        if self
+            .pending_op
+            .as_ref()
+            .is_some_and(PendingOperation::is_compact)
             && let Some(op) = self.pending_op.take()
         {
             if let Some(codex_turn_id) = op.compact_turn_id()
@@ -315,7 +315,9 @@ impl CodexSessionActor {
             {
                 warn!(error = %err, "failed to send codex turn/interrupt for compaction");
             }
-            op.cancel_compact();
+            op.fail(DriverError::Protocol {
+                message: "Codex compaction was cancelled.".to_owned(),
+            });
             reply_oneshot(reply, Ok(()));
             return;
         }
@@ -420,25 +422,9 @@ impl CodexSessionActor {
         instructions: Option<&str>,
         reply: oneshot::Sender<Result<String, DriverError>>,
     ) {
-        if let Err(err) = self.launch_compact(instructions, CompactCompletion::Reply(reply)) {
-            match err {
-                (driver_err, CompactCompletion::Reply(reply)) => {
-                    reply_oneshot(reply, Err(driver_err));
-                }
-                (driver_err, CompactCompletion::Turn { .. }) => {
-                    warn!(error = %driver_err, "unexpected turn completion in start_compact");
-                }
-            }
-        }
-    }
-
-    fn launch_compact(
-        &mut self,
-        instructions: Option<&str>,
-        completion: CompactCompletion,
-    ) -> Result<(), (DriverError, CompactCompletion)> {
         if self.is_busy() {
-            return Err((DriverError::TurnAlreadyRunning, completion));
+            reply_oneshot(reply, Err(DriverError::TurnAlreadyRunning));
+            return;
         }
         let rpc_id = self.alloc_rpc_id();
         let compact = if let Some(task) = instructions.and_then(non_empty_trimmed) {
@@ -452,9 +438,10 @@ impl CodexSessionActor {
                 ),
             };
             if let Err(err) = self.child.send_json(&rpc) {
-                return Err((err, completion));
+                reply_oneshot(reply, Err(err));
+                return;
             }
-            CompactOperation::new_summary(rpc_id, completion)
+            CompactOperation::new_summary(rpc_id, reply)
         } else {
             let rpc = JsonRpcRequestOut {
                 id: rpc_id,
@@ -464,12 +451,12 @@ impl CodexSessionActor {
                 },
             };
             if let Err(err) = self.child.send_json(&rpc) {
-                return Err((err, completion));
+                reply_oneshot(reply, Err(err));
+                return;
             }
-            CompactOperation::new_native(rpc_id, completion)
+            CompactOperation::new_native(rpc_id, reply)
         };
         self.pending_op = Some(PendingOperation::Compact(compact));
-        Ok(())
     }
 
     fn handle_stdout_line(&mut self, line: &str) {
@@ -501,6 +488,10 @@ impl CodexSessionActor {
         {
             self.pending_skills_rpc_id = None;
             self.finish_skills_refresh_rpc(outcome);
+            if self.skills_refresh_queued {
+                self.skills_refresh_queued = false;
+                self.request_skills_refresh();
+            }
             return;
         }
 
@@ -596,6 +587,10 @@ impl CodexSessionActor {
 
     fn request_skills_refresh(&mut self) {
         if self.spec.disable_tools {
+            return;
+        }
+        if self.pending_skills_rpc_id.is_some() {
+            self.skills_refresh_queued = true;
             return;
         }
         let rpc_id = self.alloc_rpc_id();

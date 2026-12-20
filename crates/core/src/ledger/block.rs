@@ -418,55 +418,6 @@ impl<R> BlockPayload<R> {
                 model,
                 reasoning_effort,
             },
-            Self::ScheduledWake {
-                schedule_id,
-                label,
-                prompt,
-                fired_at,
-            } => BlockPayload::ScheduledWake {
-                schedule_id,
-                label,
-                prompt,
-                fired_at,
-            },
-            Self::BoardNotification {
-                from_cursor,
-                to_cursor,
-                event_count,
-                markdown,
-                delivered_at,
-            } => BlockPayload::BoardNotification {
-                from_cursor,
-                to_cursor,
-                event_count,
-                markdown,
-                delivered_at,
-            },
-            Self::SubagentNotification {
-                subagent_id,
-                role,
-                status,
-                summary,
-                notified_at,
-            } => BlockPayload::SubagentNotification {
-                subagent_id,
-                role,
-                status,
-                summary,
-                notified_at,
-            },
-            Self::SlashCommand {
-                name,
-                args,
-                harness,
-            } => BlockPayload::SlashCommand {
-                name,
-                args,
-                harness,
-            },
-            Self::CommandOutput { content, is_error } => {
-                BlockPayload::CommandOutput { content, is_error }
-            }
             other => try_map_linked_refs(other, resolve)?,
         })
     }
@@ -537,6 +488,64 @@ fn try_map_linked_refs<R, T, E>(
             source,
             source_block_id: source_block_id.map(&mut resolve).transpose()?,
         },
+        other => map_aux_payload(other, resolve)?,
+    })
+}
+
+fn map_aux_payload<R, T, E>(
+    payload: BlockPayload<R>,
+    resolve: impl FnMut(R) -> Result<T, E>,
+) -> Result<BlockPayload<T>, E> {
+    Ok(match payload {
+        BlockPayload::ScheduledWake {
+            schedule_id,
+            label,
+            prompt,
+            fired_at,
+        } => BlockPayload::ScheduledWake {
+            schedule_id,
+            label,
+            prompt,
+            fired_at,
+        },
+        BlockPayload::BoardNotification {
+            from_cursor,
+            to_cursor,
+            event_count,
+            markdown,
+            delivered_at,
+        } => BlockPayload::BoardNotification {
+            from_cursor,
+            to_cursor,
+            event_count,
+            markdown,
+            delivered_at,
+        },
+        BlockPayload::SubagentNotification {
+            subagent_id,
+            role,
+            status,
+            summary,
+            notified_at,
+        } => BlockPayload::SubagentNotification {
+            subagent_id,
+            role,
+            status,
+            summary,
+            notified_at,
+        },
+        BlockPayload::SlashCommand {
+            name,
+            args,
+            harness,
+        } => BlockPayload::SlashCommand {
+            name,
+            args,
+            harness,
+        },
+        BlockPayload::CommandOutput { content, is_error } => {
+            BlockPayload::CommandOutput { content, is_error }
+        }
         other => other.try_map_refs(resolve)?,
     })
 }

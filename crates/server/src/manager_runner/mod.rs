@@ -59,9 +59,9 @@ use crate::manager_vm::{
     VmLaunchMode, VmOwnership,
 };
 
-use events::CANCELLED_TOOL_ERROR;
+use events::{CANCELLED_TOOL_ERROR, TurnDispatchKind};
 use prompt::{
-    ResolvedTurnConfig, TrailingSlashCommand, TrailingUserPrompt, TurnTrigger,
+    ResolvedTurnConfig, SessionSeed, TrailingSlashCommand, TrailingUserPrompt, TurnTrigger,
     build_turn_attachments, build_turn_prompt_for_mode, extract_trailing_turn_trigger,
     extract_trailing_user_prompt, resolve_turn_config, should_use_resume_continuation,
 };
@@ -94,7 +94,7 @@ struct StartedTurn {
     config: ResolvedTurnConfig,
     lease: ManagerVmLease,
     event_rx: mpsc::Receiver<HarnessTurnEvent>,
-    is_slash_command: bool,
+    dispatch_kind: TurnDispatchKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +110,13 @@ struct PreparedTurnDispatch {
     lease: ManagerVmLease,
     prepared: PreparedPeerSession,
     recovery_mode: Option<RecoverManagerTurnMode>,
+}
+
+struct PreparedCommandDispatch {
+    command: TrailingSlashCommand,
+    config: ResolvedTurnConfig,
+    lease: ManagerVmLease,
+    prepared: PreparedPeerSession,
 }
 
 struct ScheduledTurn {
@@ -149,6 +156,124 @@ pub struct ManagerRunnerConfig {
     pub shutdown: CancellationToken,
 }
 
+struct LiveSessionCommandsEntry {
+    harness: HarnessId,
+    commands: Option<Vec<SlashCommandDescriptor>>,
+    revision: u64,
+}
+
+#[derive(Default)]
+struct LiveSessionCommandsCache {
+    entries: HashMap<ConversationId, LiveSessionCommandsEntry>,
+    next_revision: u64,
+}
+
+impl LiveSessionCommandsCache {
+    fn alloc_revision(&mut self) -> u64 {
+        self.next_revision += 1;
+        self.next_revision
+    }
+
+    fn begin_session_start(&mut self, conv_id: ConversationId, harness: HarnessId) -> u64 {
+        let revision = self.alloc_revision();
+        if self
+            .entries
+            .insert(
+                conv_id,
+                LiveSessionCommandsEntry {
+                    harness,
+                    commands: None,
+                    revision,
+                },
+            )
+            .is_some()
+        {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                revision, "reset live session commands entry before session start"
+            );
+        }
+        revision
+    }
+
+    fn apply_live_update(
+        &mut self,
+        conv_id: ConversationId,
+        fallback_harness: Option<HarnessId>,
+        commands: Vec<SlashCommandDescriptor>,
+    ) -> bool {
+        let revision = self.alloc_revision();
+        if let Some(entry) = self.entries.get_mut(&conv_id) {
+            entry.commands = Some(commands);
+            entry.revision = revision;
+            return true;
+        }
+        let Some(harness) = fallback_harness else {
+            return false;
+        };
+        let inserted = self
+            .entries
+            .insert(
+                conv_id,
+                LiveSessionCommandsEntry {
+                    harness,
+                    commands: Some(commands),
+                    revision,
+                },
+            )
+            .is_none();
+        debug_assert!(inserted);
+        true
+    }
+
+    fn apply_session_ready(
+        &mut self,
+        conv_id: ConversationId,
+        harness: HarnessId,
+        commands: Vec<SlashCommandDescriptor>,
+        expected_revision: u64,
+    ) -> bool {
+        let next_revision = self.alloc_revision();
+        if let Some(entry) = self.entries.get_mut(&conv_id) {
+            if entry.harness != harness || entry.revision != expected_revision {
+                return false;
+            }
+            entry.commands = Some(commands);
+            entry.revision = next_revision;
+            return true;
+        }
+        let inserted = self
+            .entries
+            .insert(
+                conv_id,
+                LiveSessionCommandsEntry {
+                    harness,
+                    commands: Some(commands),
+                    revision: next_revision,
+                },
+            )
+            .is_none();
+        debug_assert!(inserted);
+        true
+    }
+
+    fn clear(&mut self, conv_id: ConversationId) -> bool {
+        self.entries.remove(&conv_id).is_some()
+    }
+
+    fn get(
+        &self,
+        conv_id: ConversationId,
+        active_harness: &HarnessId,
+    ) -> Option<Vec<SlashCommandDescriptor>> {
+        self.entries.get(&conv_id).and_then(|entry| {
+            (entry.harness == *active_harness)
+                .then(|| entry.commands.clone())
+                .flatten()
+        })
+    }
+}
+
 pub struct ManagerRunner {
     store: Arc<SqliteStore>,
     harnesses: Arc<HarnessPolicy>,
@@ -165,8 +290,7 @@ pub struct ManagerRunner {
     vm_liveness_lock: AsyncMutex<()>,
     stop_locks: StdMutex<HashMap<ConversationId, Arc<AsyncMutex<()>>>>,
     peer_sessions: Arc<StdMutex<HashMap<Uuid, StartedPeerSession>>>,
-    live_session_commands:
-        Arc<StdMutex<HashMap<ConversationId, (HarnessId, Vec<SlashCommandDescriptor>)>>>,
+    live_session_commands: Arc<StdMutex<LiveSessionCommandsCache>>,
     waker_tx: mpsc::UnboundedSender<ConversationId>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
@@ -188,9 +312,8 @@ impl ManagerRunner {
         let session = Arc::new(SessionActor::new(Arc::clone(&config.store)));
         let peer_sessions: Arc<StdMutex<HashMap<Uuid, StartedPeerSession>>> =
             Arc::new(StdMutex::new(HashMap::new()));
-        let live_session_commands: Arc<
-            StdMutex<HashMap<ConversationId, (HarnessId, Vec<SlashCommandDescriptor>)>>,
-        > = Arc::new(StdMutex::new(HashMap::new()));
+        let live_session_commands: Arc<StdMutex<LiveSessionCommandsCache>> =
+            Arc::new(StdMutex::new(LiveSessionCommandsCache::default()));
         {
             let commands_cache = Arc::clone(&live_session_commands);
             let peers = Arc::clone(&peer_sessions);
@@ -199,24 +322,20 @@ impl ManagerRunner {
                 .agentd
                 .set_commands_listener(Arc::new(move |conv_id, updated| match updated {
                     Some(commands) => {
-                        let harness = lock_unpoison(&peers)
+                        let fallback_harness = lock_unpoison(&peers)
                             .values()
                             .find(|session| session.conv_id == conv_id)
-                            .map(|session| session.harness.clone())
-                            .or_else(|| {
-                                lock_unpoison(&commands_cache)
-                                    .get(&conv_id)
-                                    .map(|(harness, _)| harness.clone())
-                            });
-                        if let Some(harness) = harness {
-                            drop(
-                                lock_unpoison(&commands_cache).insert(conv_id, (harness, commands)),
-                            );
+                            .map(|session| session.harness.clone());
+                        if lock_unpoison(&commands_cache).apply_live_update(
+                            conv_id,
+                            fallback_harness,
+                            commands,
+                        ) {
                             bus.push(ChangeTopic::Ledger);
                         }
                     }
                     None => {
-                        if lock_unpoison(&commands_cache).remove(&conv_id).is_some() {
+                        if lock_unpoison(&commands_cache).clear(conv_id) {
                             bus.push(ChangeTopic::Ledger);
                         }
                     }
@@ -252,37 +371,36 @@ impl ManagerRunner {
         conv_id: ConversationId,
         active_harness: &HarnessId,
     ) -> Option<Vec<SlashCommandDescriptor>> {
-        let guard = lock_unpoison(&self.live_session_commands);
-        guard
-            .get(&conv_id)
-            .and_then(|(harness, commands)| (harness == active_harness).then(|| commands.clone()))
+        lock_unpoison(&self.live_session_commands).get(conv_id, active_harness)
     }
 
-    pub(super) fn set_live_session_commands(
+    pub(super) fn begin_live_session_commands(
+        &self,
+        conv_id: ConversationId,
+        harness: HarnessId,
+    ) -> u64 {
+        lock_unpoison(&self.live_session_commands).begin_session_start(conv_id, harness)
+    }
+
+    pub(super) fn apply_session_ready_commands(
         &self,
         conv_id: ConversationId,
         harness: HarnessId,
         commands: Vec<SlashCommandDescriptor>,
+        expected_revision: u64,
     ) {
-        let changed = {
-            let mut guard = lock_unpoison(&self.live_session_commands);
-            let next = (harness, commands);
-            let same = guard.get(&conv_id) == Some(&next);
-            if !same {
-                drop(guard.insert(conv_id, next));
-            }
-            !same
-        };
-        if changed {
+        if lock_unpoison(&self.live_session_commands).apply_session_ready(
+            conv_id,
+            harness,
+            commands,
+            expected_revision,
+        ) {
             self.bus.push(ChangeTopic::Ledger);
         }
     }
 
     pub(super) fn clear_live_session_commands(&self, conv_id: ConversationId) {
-        if lock_unpoison(&self.live_session_commands)
-            .remove(&conv_id)
-            .is_some()
-        {
+        if lock_unpoison(&self.live_session_commands).clear(conv_id) {
             debug!(
                 conversation_id = conv_id.as_i64(),
                 "cleared cached live session slash commands"
@@ -1152,15 +1270,7 @@ impl ManagerRunner {
         }
 
         let state = self
-            .stream_turn_events(
-                conv_id,
-                turn_id,
-                &started.config,
-                &started.lease,
-                started.event_rx,
-                started.is_slash_command,
-                turn_cancel,
-            )
+            .stream_turn_events(conv_id, turn_id, started, turn_cancel)
             .await;
 
         self.finalize_turn(conv_id, state, turn_cancel).await;
@@ -1241,6 +1351,32 @@ impl ManagerRunner {
         }
     }
 
+    fn abort_uncommitted_session(&self, conv_id: ConversationId, peer_id: Uuid, has_commit: bool) {
+        if has_commit {
+            self.abort_cancelled_peer_session(peer_id);
+            self.clear_live_session_commands(conv_id);
+        }
+    }
+
+    async fn commit_prepared_session(
+        &self,
+        conv_id: ConversationId,
+        config: &ResolvedTurnConfig,
+        lease: &ManagerVmLease,
+        prepared: PreparedPeerSession,
+    ) {
+        if let Some(session_id) = prepared.commit_session_id {
+            self.record_peer_session(
+                conv_id,
+                config,
+                lease,
+                session_id,
+                prepared.discovered_commands,
+            )
+            .await;
+        }
+    }
+
     async fn start_turn_stream(
         &self,
         conv_id: ConversationId,
@@ -1265,20 +1401,12 @@ impl ManagerRunner {
         let Some(trigger) = extract_trailing_turn_trigger(&ctx.blocks) else {
             return Ok(None);
         };
-        if turn_cancel.is_cancelled() {
-            return Err(ManagerRunnerError::Cancelled);
-        }
-
         let copied_fork_session = if force_fresh_retry {
             false
         } else {
             self.prepare_fork_session_copy(&ctx, &config, turn_cancel)
                 .await?
         };
-        if turn_cancel.is_cancelled() {
-            return Err(ManagerRunnerError::Cancelled);
-        }
-
         let lease = self
             .acquire_turn_vm(conv_id, turn_id, &ctx, turn_cancel)
             .await?;
@@ -1289,30 +1417,27 @@ impl ManagerRunner {
         }
         self.verify_harness_allowed(&config.harness).await?;
 
+        let options = PeerSessionOptions {
+            copied_fork_session,
+            force_fresh_retry,
+        };
         let prepared = match self
-            .ensure_peer_session(
-                &ctx,
-                turn_id,
-                &config,
-                &lease,
-                PeerSessionOptions {
-                    copied_fork_session,
-                    force_fresh_retry,
-                },
-                turn_cancel,
-            )
+            .ensure_peer_session(&ctx, turn_id, &config, &lease, options, turn_cancel)
             .await
         {
             Ok(prepared) => prepared,
             Err(err) => {
                 self.forget_peer_session(lease.peer_id);
+                self.clear_live_session_commands(conv_id);
                 return Err(err);
             }
         };
         if turn_cancel.is_cancelled() {
-            if prepared.commit_session_id.is_some() {
-                self.abort_cancelled_peer_session(lease.peer_id);
-            }
+            self.abort_uncommitted_session(
+                conv_id,
+                lease.peer_id,
+                prepared.commit_session_id.is_some(),
+            );
             return Err(ManagerRunnerError::Cancelled);
         }
 
@@ -1337,10 +1462,12 @@ impl ManagerRunner {
                 self.dispatch_prepared_command(
                     conv_id,
                     turn_id,
-                    command,
-                    config,
-                    lease,
-                    prepared,
+                    PreparedCommandDispatch {
+                        command,
+                        config,
+                        lease,
+                        prepared,
+                    },
                     turn_cancel,
                 )
                 .await
@@ -1352,74 +1479,56 @@ impl ManagerRunner {
         &self,
         conv_id: ConversationId,
         turn_id: &TurnId,
-        command: TrailingSlashCommand,
-        config: ResolvedTurnConfig,
-        lease: ManagerVmLease,
-        prepared: PreparedPeerSession,
+        dispatch: PreparedCommandDispatch,
         turn_cancel: &CancellationToken,
     ) -> Result<Option<StartedTurn>, ManagerRunnerError> {
+        let PreparedCommandDispatch {
+            command,
+            config,
+            lease,
+            prepared,
+        } = dispatch;
         let has_commit_session = prepared.commit_session_id.is_some();
-        if let Some(session_id) = prepared.commit_session_id {
-            self.record_peer_session(
-                conv_id,
-                &config,
-                &lease,
-                session_id,
-                prepared.discovered_commands,
-            )
-            .await;
+        if !matches!(prepared.seed, SessionSeed::ContinueNative) {
+            self.abort_uncommitted_session(conv_id, lease.peer_id, has_commit_session);
+            return Err(ManagerRunnerError::UnseededSlashCommand);
+        }
+        if turn_cancel.is_cancelled() {
+            self.abort_uncommitted_session(conv_id, lease.peer_id, has_commit_session);
+            return Err(ManagerRunnerError::Cancelled);
         }
 
-        if command.name == COMPACT_COMMAND_NAME {
-            self.set_run_status(
+        if command.name == COMPACT_COMMAND_NAME
+            && self.harnesses.supports_in_place_compact(&config.harness)
+        {
+            self.dispatch_in_place_compact(
                 conv_id,
                 turn_id,
-                compacting_history_status(config.harness.clone()),
-            );
-            let instructions = {
-                let trimmed = command.args.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_owned())
-            };
-            match self
-                .agentd
-                .compact_session(
-                    lease.peer_id,
-                    &SessionKey::primary(),
-                    instructions,
-                    turn_cancel,
-                )
-                .await
-            {
-                Ok(_) => {
-                    self.record_context_compacted(conv_id, CompactionCause::Manual)
-                        .await;
-                    return Ok(None);
-                }
-                Err(AgentdBridgeError::Cancelled) => {
-                    self.abort_cancelled_peer_session(lease.peer_id);
-                    return Err(ManagerRunnerError::Cancelled);
-                }
-                Err(source) => {
-                    return Err(ManagerRunnerError::Agentd {
-                        operation: "compact session",
-                        source,
-                    });
-                }
-            }
+                PreparedCommandDispatch {
+                    command,
+                    config,
+                    lease,
+                    prepared,
+                },
+                turn_cancel,
+            )
+            .await?;
+            return Ok(None);
         }
 
+        let params = RunCommandParams {
+            name: command.name,
+            args: command.args,
+            model: Some(config.model.clone()),
+            reasoning_effort: Some(config.effort),
+        };
         let event_rx = match self
             .agentd
             .run_command(
                 lease.peer_id,
                 &SessionKey::primary(),
                 turn_id,
-                RunCommandParams {
-                    name: command.name,
-                    args: command.args,
-                    model: Some(config.model.clone()),
-                    reasoning_effort: Some(config.effort),
-                },
+                params,
                 turn_cancel,
             )
             .await
@@ -1432,12 +1541,17 @@ impl ManagerRunner {
                     ..
                 }),
             ) => {
+                self.commit_prepared_session(conv_id, &config, &lease, prepared)
+                    .await;
                 return Err(ManagerRunnerError::Agentd {
                     operation: "run slash command",
                     source,
                 });
             }
             Err(source) => {
+                if matches!(source, AgentdBridgeError::Cancelled) && has_commit_session {
+                    self.clear_live_session_commands(conv_id);
+                }
                 return Err(self.map_run_turn_error(
                     conv_id,
                     turn_id,
@@ -1448,12 +1562,80 @@ impl ManagerRunner {
             }
         };
 
+        self.commit_prepared_session(conv_id, &config, &lease, prepared)
+            .await;
+
         Ok(Some(StartedTurn {
             config,
             lease,
             event_rx,
-            is_slash_command: true,
+            dispatch_kind: TurnDispatchKind::SlashCommand,
         }))
+    }
+
+    async fn dispatch_in_place_compact(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        dispatch: PreparedCommandDispatch,
+        turn_cancel: &CancellationToken,
+    ) -> Result<(), ManagerRunnerError> {
+        let PreparedCommandDispatch {
+            command,
+            config,
+            lease,
+            prepared,
+        } = dispatch;
+        let has_commit_session = prepared.commit_session_id.is_some();
+        self.set_run_status(
+            conv_id,
+            turn_id,
+            compacting_history_status(config.harness.clone()),
+        );
+        let instructions = if self
+            .harnesses
+            .in_place_compact_accepts_instructions(&config.harness)
+        {
+            let trimmed = command.args.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        } else {
+            None
+        };
+        match self
+            .agentd
+            .compact_session(
+                lease.peer_id,
+                &SessionKey::primary(),
+                instructions,
+                turn_cancel,
+            )
+            .await
+        {
+            Ok(_) => {
+                self.commit_prepared_session(conv_id, &config, &lease, prepared)
+                    .await;
+                let recorded = self
+                    .record_context_compacted(conv_id, CompactionCause::Manual)
+                    .await?;
+                if !recorded {
+                    return Err(ManagerRunnerError::CompactionRecordEmpty);
+                }
+                Ok(())
+            }
+            Err(AgentdBridgeError::Cancelled) => {
+                self.abort_uncommitted_session(conv_id, lease.peer_id, has_commit_session);
+                Err(ManagerRunnerError::Cancelled)
+            }
+            Err(source) => {
+                if matches!(source, AgentdBridgeError::ConnectionClosed) {
+                    self.forget_peer_session(lease.peer_id);
+                }
+                Err(ManagerRunnerError::Agentd {
+                    operation: "compact session",
+                    source,
+                })
+            }
+        }
     }
 
     async fn dispatch_prepared_turn(
@@ -1533,7 +1715,7 @@ impl ManagerRunner {
             config: dispatch.config,
             lease: dispatch.lease,
             event_rx,
-            is_slash_command: false,
+            dispatch_kind: TurnDispatchKind::Prompt,
         }))
     }
 
@@ -3071,6 +3253,133 @@ mod tests {
             !lock_unpoison(&fixture.runner.pending_recoveries).contains_key(&conv.id),
             "expected pending recovery cleared when tick starts no turn"
         );
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[test]
+    fn live_session_commands_cache_preserves_mid_startup_updates_over_session_ready()
+    -> Result<(), RunnerTestError> {
+        use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
+        use beamshift_core::ledger::ConversationId;
+
+        let mut cache = super::LiveSessionCommandsCache::default();
+        let conv_id = ConversationId::new(42);
+        let agy = HarnessId::parse("agy")?;
+        let pi = HarnessId::parse("pi")?;
+
+        let plan_cmd = SlashCommandDescriptor {
+            name: String::from("plan"),
+            description: String::from("Draft plan"),
+            argument_hint: None,
+        };
+        let review_cmd = SlashCommandDescriptor {
+            name: String::from("review"),
+            description: String::from("Review diff"),
+            argument_hint: None,
+        };
+
+        let start_rev = cache.begin_session_start(conv_id, agy.clone());
+        assert_eq!(cache.get(conv_id, &agy), None);
+
+        assert!(cache.apply_live_update(conv_id, None, vec![plan_cmd.clone()]));
+        assert_eq!(cache.get(conv_id, &agy), Some(vec![plan_cmd.clone()]));
+
+        assert!(!cache.apply_session_ready(conv_id, agy.clone(), Vec::new(), start_rev));
+        assert_eq!(cache.get(conv_id, &agy), Some(vec![plan_cmd]));
+
+        let pi_rev = cache.begin_session_start(conv_id, pi.clone());
+        assert_eq!(cache.get(conv_id, &pi), None);
+        assert!(cache.apply_session_ready(conv_id, pi.clone(), vec![review_cmd.clone()], pi_rev));
+        assert_eq!(cache.get(conv_id, &pi), Some(vec![review_cmd]));
+        assert_eq!(cache.get(conv_id, &agy), None);
+
+        assert!(cache.clear(conv_id));
+        assert_eq!(cache.get(conv_id, &pi), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dispatch_prepared_command_rejects_unseeded_session_without_committing_peer()
+    -> Result<(), RunnerTestError> {
+        use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
+        use beamshift_core::ledger::LedgerStore;
+        use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, TurnId};
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+        use tokio_util::sync::CancellationToken;
+
+        use super::error::ManagerRunnerError;
+        use super::prompt::{ResolvedTurnConfig, SessionSeed, TrailingSlashCommand};
+        use super::session::PreparedPeerSession;
+        use crate::manager_vm::ManagerVmLease;
+
+        let fixture = RunnerDeleteFixture::new("beamshift-runner-unseeded-cmd").await?;
+        let project_id = ProjectId::new("proj-unseeded");
+        let root = fixture.temp_dir.path.join("repo");
+        std::fs::create_dir_all(&root)?;
+        let created = fixture.store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Unseeded"),
+            root_path: root.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(created.id, project_id);
+        let (conv, _) = fixture
+            .store
+            .create_conversation_with_blocks(&project_id, &[])?;
+
+        let pi = HarnessId::parse("pi")?;
+        let peer_id = uuid::Uuid::new_v4();
+        let start_rev = fixture
+            .runner
+            .begin_live_session_commands(conv.id, pi.clone());
+        let lease = ManagerVmLease {
+            peer_id,
+            vm_id: None,
+            workspace_dir: fixture.temp_dir.path.join("ws"),
+            session_dir: fixture.temp_dir.path.join("sess"),
+            mounted_git_dir: None,
+            mounted_project_dir: None,
+        };
+        let config = ResolvedTurnConfig {
+            harness: pi.clone(),
+            model: String::from("pi-default"),
+            effort: ReasoningEffortLevel::Medium,
+        };
+        let prepared = PreparedPeerSession {
+            seed: SessionSeed::PriorTranscript,
+            commit_session_id: Some(HarnessSessionId::new("fresh-sid")),
+            discovered_commands: Some((Vec::new(), start_rev)),
+        };
+        let turn_id = TurnId::new("turn-unseeded");
+        let cancel = CancellationToken::new();
+
+        let outcome = fixture
+            .runner
+            .dispatch_prepared_command(
+                conv.id,
+                &turn_id,
+                super::PreparedCommandDispatch {
+                    command: TrailingSlashCommand {
+                        name: String::from("review"),
+                        args: String::new(),
+                    },
+                    config,
+                    lease,
+                    prepared,
+                },
+                &cancel,
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            Err(ManagerRunnerError::UnseededSlashCommand)
+        ));
+        assert_eq!(fixture.store.get_manager_session(conv.id)?, None);
+        assert_eq!(fixture.runner.live_session_commands(conv.id, &pi), None);
 
         fixture.finish().await;
         Ok(())

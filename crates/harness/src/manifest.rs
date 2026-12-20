@@ -245,7 +245,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::descriptor::{
-        ForkSupport, HarnessCapabilities, HarnessDescriptor, ImagePromptSupport,
+        CompactSupport, ForkSupport, HarnessCapabilities, HarnessDescriptor, ImagePromptSupport,
     };
 
     use super::{HarnessManifest, HarnessManifestEntry, HarnessManifestError};
@@ -319,7 +319,7 @@ mod tests {
 
     const CAPS: HarnessCapabilities = HarnessCapabilities {
         fork: ForkSupport::Unsupported,
-        native_compact: false,
+        compact: CompactSupport::Unsupported,
         native_session_resume: false,
         image_prompt_support: ImagePromptSupport::Unsupported,
     };

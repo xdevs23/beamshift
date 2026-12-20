@@ -177,7 +177,7 @@ fn write_stored_consent_tx(
         });
     }
     if !allowed {
-        let deleted = tx
+        let deleted_models = tx
             .execute(
                 "DELETE FROM manager_catalog_models WHERE harness = ?1;",
                 params![harness.as_str()],
@@ -186,9 +186,20 @@ fn write_stored_consent_tx(
                 operation: "prune revoked harness catalog models",
                 source,
             })?;
+        let deleted_commands = tx
+            .execute(
+                "DELETE FROM manager_catalog_commands WHERE harness = ?1;",
+                params![harness.as_str()],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "prune revoked harness catalog commands",
+                source,
+            })?;
         debug!(
             harness = harness.as_str(),
-            deleted, "pruned cached catalog models for revoked harness"
+            deleted_models,
+            deleted_commands,
+            "pruned cached catalog models and commands for revoked harness"
         );
     }
     Ok(())
@@ -524,6 +535,111 @@ mod tests {
         let all_models = store.list_catalog_models()?;
         assert_eq!(all_models.len(), 2);
         assert!(all_models.iter().any(|model| model.harness == codex));
+        Ok(())
+    }
+
+    #[test]
+    fn consent_revocation_prunes_catalog_commands_and_cascade_cleans_slash_command_tables()
+    -> Result<(), ConsentTestError> {
+        use beamshift_core::ledger::{BlockPayload, NewBlock};
+        use beamshift_core::manager_catalog::SlashCommandDescriptor;
+
+        let dir = TempDirGuard::new("beamshift-consent-commands-cascade")?;
+        let pi = HarnessId::parse("pi")?;
+        let cc = HarnessId::parse("cc")?;
+        let codex = HarnessId::parse("codex")?;
+
+        let store = SqliteStore::open(&dir.path)?;
+        assert!(store.set_stored_harness_consent(&cc, true)?);
+        assert!(store.set_stored_harness_consent(&codex, true)?);
+
+        let sample_cmd = |name: &str| SlashCommandDescriptor {
+            name: name.to_owned(),
+            description: format!("Run {name}"),
+            argument_hint: None,
+        };
+        assert!(store.replace_harness_commands_if_allowed(
+            &pi,
+            CatalogWriteGate::Unconditional,
+            &[sample_cmd("pi-cmd")],
+        )?);
+        assert!(store.replace_harness_commands_if_allowed(
+            &cc,
+            CatalogWriteGate::RequireStoredConsent,
+            &[sample_cmd("cc-cmd")],
+        )?);
+        assert!(store.replace_harness_commands_if_allowed(
+            &codex,
+            CatalogWriteGate::RequireStoredConsent,
+            &[sample_cmd("codex-cmd")],
+        )?);
+        assert_eq!(store.list_catalog_commands()?.len(), 3);
+
+        assert!(!store.set_stored_harness_consent(&cc, false)?);
+        assert!(store.list_harness_catalog_commands(&cc)?.is_empty());
+        assert_eq!(store.list_catalog_commands()?.len(), 2);
+
+        store.revoke_stored_harness_consents(std::slice::from_ref(&codex))?;
+        assert!(store.list_harness_catalog_commands(&codex)?.is_empty());
+        let remaining = store.list_catalog_commands()?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].harness, pi);
+        assert_eq!(remaining[0].name, "pi-cmd");
+
+        let project = store.create_project(&NewProject {
+            id: ProjectId::new("proj-cascade"),
+            name: String::from("Cascade Test"),
+            root_path: String::from("/tmp/cascade"),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        let (conv, ids) = store.create_conversation_with_blocks(
+            &project.id,
+            &[
+                NewBlock::visible(BlockPayload::SlashCommand {
+                    name: String::from("review"),
+                    args: String::from("src/lib.rs"),
+                    harness: String::from("pi"),
+                }),
+                NewBlock::visible(BlockPayload::CommandOutput {
+                    content: String::from("All clear"),
+                    is_error: false,
+                }),
+            ],
+        )?;
+        assert_eq!(ids.len(), 2);
+
+        assert!(store.delete_conversation(&project.id, conv.id)?);
+
+        let db = Connection::open(dir.path.join("state.db"))?;
+        configure_connection(&db)?;
+        let slash_count: i64 =
+            db.query_row("SELECT COUNT(*) FROM block_slash_command;", [], |row| {
+                row.get(0)
+            })?;
+        let output_count: i64 =
+            db.query_row("SELECT COUNT(*) FROM block_command_output;", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(slash_count, 0);
+        assert_eq!(output_count, 0);
+
+        assert!(
+            db.execute(
+                "INSERT INTO manager_catalog_commands (harness, name, description, argument_hint, updated_at)
+                 VALUES ('   ', 'review', 'desc', NULL, 100);",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            db.execute(
+                "INSERT INTO manager_catalog_commands (harness, name, description, argument_hint, updated_at)
+                 VALUES ('pi', '   ', 'desc', NULL, 100);",
+                [],
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

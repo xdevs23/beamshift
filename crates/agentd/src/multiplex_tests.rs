@@ -14,10 +14,10 @@ use beamshift_agent_protocol::{
 };
 use beamshift_contracts::{HarnessId, InvalidHarnessId, ReasoningEffortLevel};
 use beamshift_harness::{
-    BoxFuture, DriverError, DriverTurnEvent, ForkSupport, HarnessCapabilities, HarnessDescriptor,
-    HarnessDiscovery, HarnessDriver, HarnessLayer, HarnessLayerError, HarnessManifest,
-    ImagePromptSupport, LiveSessionHandle, SessionCommand, SessionStartSpec, StartedSession,
-    TurnEventSink, reply_oneshot,
+    BoxFuture, CompactSupport, DriverError, DriverTurnEvent, ForkSupport, HarnessCapabilities,
+    HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessLayer, HarnessLayerError,
+    HarnessManifest, ImagePromptSupport, LiveSessionHandle, SessionCommand, SessionStartSpec,
+    StartedSession, TurnEventSink, reply_oneshot,
 };
 use beamshift_registry::Registry;
 use futures_util::{SinkExt, StreamExt};
@@ -116,7 +116,7 @@ impl From<tokio::task::JoinError> for MultiplexTestError {
 
 const TEST_CAPS: HarnessCapabilities = HarnessCapabilities {
     fork: ForkSupport::Unsupported,
-    native_compact: false,
+    compact: CompactSupport::Unsupported,
     native_session_resume: false,
     image_prompt_support: ImagePromptSupport::Unsupported,
 };

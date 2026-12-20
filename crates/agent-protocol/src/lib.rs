@@ -272,7 +272,7 @@ pub struct DiscoveredHarness {
     pub id: HarnessId,
     pub models: Vec<DiscoveredModel>,
     #[serde(default)]
-    pub commands: Vec<SlashCommandDescriptor>,
+    pub commands: Option<Vec<SlashCommandDescriptor>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -898,12 +898,21 @@ mod tests {
             harnesses: vec![DiscoveredHarness {
                 id: harness,
                 models: Vec::new(),
-                commands: vec![command.clone()],
+                commands: Some(vec![command.clone()]),
             }],
             errors: Vec::new(),
         };
         let decoded_cat: AgentdToHost = serde_json::from_str(&serde_json::to_string(&catalog)?)?;
         assert_eq!(decoded_cat, catalog);
+
+        let legacy_catalog: AgentdToHost = serde_json::from_str(
+            r#"{"type":"catalog_result","request_id":"cat-2","harnesses":[{"id":"pi","models":[]}],"errors":[]}"#,
+        )?;
+        assert!(matches!(
+            legacy_catalog,
+            AgentdToHost::CatalogResult { harnesses, .. }
+                if harnesses.len() == 1 && harnesses[0].commands.is_none()
+        ));
 
         let updated = AgentdToHost::SessionCommandsUpdated {
             session_key: primary,

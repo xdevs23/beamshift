@@ -2961,4 +2961,137 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn extract_trailing_slash_command_handles_pending_settled_retry_and_compact() {
+        use beamshift_core::ledger::{Block, BlockId, BlockPayload, CompactionCause, StatusKind};
+
+        let make_block = |id: i64, payload: BlockPayload| Block {
+            id: BlockId::new(id),
+            created_at: id,
+            frontend_visible: true,
+            payload,
+        };
+
+        let pending = vec![make_block(
+            1,
+            BlockPayload::SlashCommand {
+                name: String::from("review"),
+                args: String::from("src/lib.rs"),
+                harness: String::from("pi"),
+            },
+        )];
+        assert_eq!(
+            super::extract_trailing_slash_command(&pending),
+            Some(super::TrailingSlashCommand {
+                name: String::from("review"),
+                args: String::from("src/lib.rs"),
+            })
+        );
+
+        let settled_output = vec![
+            pending[0].clone(),
+            make_block(
+                2,
+                BlockPayload::CommandOutput {
+                    content: String::new(),
+                    is_error: false,
+                },
+            ),
+        ];
+        assert_eq!(super::extract_trailing_slash_command(&settled_output), None);
+
+        let settled_compact = vec![
+            make_block(
+                1,
+                BlockPayload::SlashCommand {
+                    name: String::from("compact"),
+                    args: String::new(),
+                    harness: String::from("pi"),
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::Status {
+                    kind: StatusKind::Compacted {
+                        cause: CompactionCause::Manual,
+                    },
+                },
+            ),
+        ];
+        assert_eq!(
+            super::extract_trailing_slash_command(&settled_compact),
+            None
+        );
+
+        let retried = vec![
+            make_block(
+                1,
+                BlockPayload::SlashCommand {
+                    name: String::from("compact"),
+                    args: String::from("focus"),
+                    harness: String::from("cc"),
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::TurnError {
+                    message: String::from("timed out"),
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::TurnRetry {
+                    for_error_block_id: BlockId::new(2),
+                },
+            ),
+        ];
+        assert_eq!(
+            super::extract_trailing_slash_command(&retried),
+            Some(super::TrailingSlashCommand {
+                name: String::from("compact"),
+                args: String::from("focus"),
+            })
+        );
+    }
+
+    #[test]
+    fn format_prior_transcript_skips_empty_command_output() {
+        use beamshift_core::ledger::{Block, BlockId, BlockPayload};
+
+        let make_block = |id: i64, payload: BlockPayload| Block {
+            id: BlockId::new(id),
+            created_at: id,
+            frontend_visible: true,
+            payload,
+        };
+
+        let transcript = super::format_prior_transcript(&[
+            make_block(
+                1,
+                BlockPayload::SlashCommand {
+                    name: String::from("status"),
+                    args: String::new(),
+                    harness: String::from("pi"),
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::CommandOutput {
+                    content: String::new(),
+                    is_error: false,
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::CommandOutput {
+                    content: String::from("  Context: 22%  "),
+                    is_error: false,
+                },
+            ),
+        ]);
+        assert!(transcript.contains("[User ran slash command: /status]"));
+        assert!(transcript.contains("[Command output]\nContext: 22%"));
+        assert_eq!(transcript.matches("[Command output]").count(), 1);
+    }
 }

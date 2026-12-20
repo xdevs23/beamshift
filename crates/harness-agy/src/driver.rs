@@ -5,17 +5,17 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
+use beamshift_agent_protocol::HarnessTurnEvent;
 use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
 use beamshift_harness::{
-    BoxFuture, COMPACT_COMMAND_NAME, ChildProcess, DriverError, DriverTurnEvent, ForkSupport,
+    BoxFuture, ChildProcess, CompactSupport, DriverError, DriverTurnEvent, ForkSupport,
     HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
     HarnessId, HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle,
     PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
     TurnEventSink, TurnRequest, compose_turn_text, format_slash_command_prompt,
-    normalize_slash_command_name, normalize_slash_commands, parse_effort_token,
-    pick_preferred_effort, prepare_turn_attachments, reply_oneshot, resolve_harness_program,
-    resolve_mcp_config_path, sort_and_dedup_efforts,
+    normalize_slash_commands, parse_effort_token, pick_preferred_effort, prepare_turn_attachments,
+    reply_oneshot, resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
+    validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,7 +47,7 @@ pub const AGY_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         fork: ForkSupport::Session {
             session_dir_copy: false,
         },
-        native_compact: true,
+        compact: CompactSupport::HandoffOnly,
         native_session_resume: true,
         image_prompt_support: ImagePromptSupport::Negotiated,
     },
@@ -435,7 +435,7 @@ fn parse_acp_available_commands(commands: Vec<AcpAvailableCommand>) -> Vec<Slash
             description: entry.description,
             argument_hint: entry.input.and_then(|input| input.hint),
         }),
-        AGY_DESCRIPTOR.capabilities.native_compact,
+        AGY_DESCRIPTOR.capabilities.compact,
     )
 }
 
@@ -866,10 +866,10 @@ async fn discover_agy(program: OsString) -> Result<HarnessDiscovery, DriverError
     let parsed: SessionNewResult =
         serde_json::from_value(raw_value).map_err(|source| DriverError::Deserialize { source })?;
     let models = parse_discovered_agy_models(&parsed);
-    let commands = captured_commands.unwrap_or_else(|| {
-        normalize_slash_commands(Vec::new(), AGY_DESCRIPTOR.capabilities.native_compact)
-    });
-    Ok(HarnessDiscovery { models, commands })
+    Ok(HarnessDiscovery {
+        models,
+        commands: captured_commands,
+    })
 }
 
 fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<HarnessModel> {
@@ -1146,6 +1146,30 @@ async fn configure_agy_session(
     Ok(applied_effort)
 }
 
+async fn initialize_agy_connection(
+    child: &mut ChildProcess,
+    image_support: ImagePromptSupport,
+    next_rpc_id: &mut u64,
+    captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
+) -> Result<bool, DriverError> {
+    let init_params = InitializeParams {
+        protocol_version: 1,
+        client_info: ClientInfo {
+            name: "beamshift-agentd",
+            version: env!("CARGO_PKG_VERSION"),
+        },
+        client_capabilities: EmptyObject {},
+    };
+    let rpc_id = *next_rpc_id;
+    *next_rpc_id += 1;
+    let init_value = rpc_call(child, rpc_id, "initialize", init_params, captured_commands).await?;
+    Ok(match image_support {
+        ImagePromptSupport::Always => true,
+        ImagePromptSupport::Negotiated => parse_supports_image_prompt(&init_value),
+        ImagePromptSupport::Unsupported => false,
+    })
+}
+
 async fn start_agy_session(
     spec: SessionStartSpec,
     program: OsString,
@@ -1156,34 +1180,19 @@ async fn start_agy_session(
     let mut next_rpc_id: u64 = 1;
     let mut captured_commands = None;
 
-    let init_params = InitializeParams {
-        protocol_version: 1,
-        client_info: ClientInfo {
-            name: "beamshift-agentd",
-            version: env!("CARGO_PKG_VERSION"),
-        },
-        client_capabilities: EmptyObject {},
-    };
-    let init_value = match rpc_call(
+    let supports_image_prompt = match initialize_agy_connection(
         &mut child,
-        next_rpc_id,
-        "initialize",
-        init_params,
+        image_support,
+        &mut next_rpc_id,
         &mut captured_commands,
     )
     .await
     {
-        Ok(value) => value,
+        Ok(supported) => supported,
         Err(err) => {
             child.terminate().await;
             return Err(err);
         }
-    };
-    next_rpc_id += 1;
-    let supports_image_prompt = match image_support {
-        ImagePromptSupport::Always => true,
-        ImagePromptSupport::Negotiated => parse_supports_image_prompt(&init_value),
-        ImagePromptSupport::Unsupported => false,
     };
 
     let session_value = match open_or_resume_agy_session(
@@ -1238,7 +1247,7 @@ async fn start_agy_session(
     };
 
     let commands = captured_commands.unwrap_or_else(|| {
-        normalize_slash_commands(Vec::new(), AGY_DESCRIPTOR.capabilities.native_compact)
+        normalize_slash_commands(Vec::new(), AGY_DESCRIPTOR.capabilities.compact)
     });
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -1558,24 +1567,7 @@ impl AgySessionActor {
             return Err(DriverError::TurnAlreadyRunning);
         }
         let command_name =
-            validate_agy_command(&self.harness, &self.known_commands, &request.name)?;
-        if command_name == COMPACT_COMMAND_NAME {
-            let instructions = (!request.args.trim().is_empty()).then_some(request.args);
-            drop(self.compact_session(instructions).await?);
-            emit_turn_event(
-                self.events.as_ref(),
-                &request.turn_id,
-                HarnessTurnEvent::ContextCompacted {
-                    reason: CompactionReason::Manual,
-                },
-            );
-            emit_turn_event(
-                self.events.as_ref(),
-                &request.turn_id,
-                HarnessTurnEvent::TurnCompleted { cancelled: false },
-            );
-            return Ok(());
-        }
+            validate_advertised_command(&self.harness, &request.name, &self.known_commands)?;
         self.apply_model_and_effort(request.model, request.reasoning_effort)
             .await?;
         let text = format_slash_command_prompt(&command_name, &request.args);
@@ -1972,29 +1964,6 @@ impl AgySessionActor {
     }
 }
 
-fn validate_agy_command(
-    harness: &HarnessId,
-    known_commands: &[SlashCommandDescriptor],
-    raw_name: &str,
-) -> Result<String, DriverError> {
-    let Some(name) = normalize_slash_command_name(raw_name) else {
-        return Err(DriverError::CommandUnsupported {
-            harness: harness.clone(),
-            command: raw_name.trim().to_owned(),
-            reason: String::from("invalid slash command name"),
-        });
-    };
-    if known_commands.iter().any(|cmd| cmd.name == name) {
-        Ok(name.to_owned())
-    } else {
-        Err(DriverError::CommandUnsupported {
-            harness: harness.clone(),
-            command: name.to_owned(),
-            reason: String::from("command is not available in this session"),
-        })
-    }
-}
-
 fn extract_chunk_text(content: Option<Value>) -> Option<String> {
     let value = content?;
     let parsed: TextChunkContent = serde_json::from_value(value).ok()?;
@@ -2321,14 +2290,14 @@ mod tests {
     use beamshift_agent_protocol::TurnAttachment;
     use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
     use beamshift_harness::{
-        DriverError, MAX_INLINE_IMAGE_BYTES, compact_command_descriptor, prepare_turn_attachments,
+        DriverError, MAX_INLINE_IMAGE_BYTES, prepare_turn_attachments, validate_advertised_command,
     };
     use serde_json::json;
     use uuid::Uuid;
 
     use super::{
         build_session_prompt_request, extract_available_commands_update, extract_tool_output,
-        normalize_acp_tool_call, parse_supports_image_prompt, validate_agy_command,
+        normalize_acp_tool_call, parse_supports_image_prompt,
     };
 
     struct WireTestWorkspace {
@@ -2746,7 +2715,6 @@ mod tests {
         assert_eq!(
             commands,
             Some(vec![
-                compact_command_descriptor(),
                 SlashCommandDescriptor {
                     name: String::from("plan"),
                     description: String::from("Draft a plan"),
@@ -2763,11 +2731,15 @@ mod tests {
         let harness = HarnessId::parse("agy")?;
         let known = commands.unwrap_or_default();
         assert_eq!(
-            validate_agy_command(&harness, &known, "/plan").ok(),
+            validate_advertised_command(&harness, "/plan", &known).ok(),
             Some(String::from("plan"))
         );
         assert!(matches!(
-            validate_agy_command(&harness, &known, "missing"),
+            validate_advertised_command(&harness, "compact", &known),
+            Err(DriverError::CommandUnsupported { command, .. }) if command == "compact"
+        ));
+        assert!(matches!(
+            validate_advertised_command(&harness, "missing", &known),
             Err(DriverError::CommandUnsupported { command, .. }) if command == "missing"
         ));
         Ok(())

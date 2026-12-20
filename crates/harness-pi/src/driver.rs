@@ -8,13 +8,13 @@ use std::sync::Arc;
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescriptor};
 use beamshift_harness::{
-    BoxFuture, COMPACT_COMMAND_NAME, ChildProcess, DriverError, DriverTurnEvent, ForkSupport,
+    BoxFuture, ChildProcess, CompactSupport, DriverError, DriverTurnEvent, ForkSupport,
     HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
     HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments,
     SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession, TurnEventSink,
-    TurnRequest, compose_turn_text, format_slash_command_prompt, normalize_slash_command_name,
-    normalize_slash_commands, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
-    resolve_harness_program,
+    TurnRequest, compose_turn_text, format_slash_command_prompt, normalize_slash_commands,
+    pick_preferred_effort, prepare_turn_attachments, reply_oneshot, resolve_harness_program,
+    validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,7 +45,9 @@ pub const PI_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         fork: ForkSupport::Entry {
             session_dir_copy: true,
         },
-        native_compact: true,
+        compact: CompactSupport::InPlace {
+            accepts_instructions: true,
+        },
         native_session_resume: true,
         image_prompt_support: ImagePromptSupport::Always,
     },
@@ -337,6 +339,22 @@ struct PiCommandEntry {
     argument_hint: Option<String>,
 }
 
+struct PiRpcIdAllocator {
+    next: u64,
+}
+
+impl PiRpcIdAllocator {
+    const fn new() -> Self {
+        Self { next: 1 }
+    }
+
+    fn next(&mut self, prefix: &'static str) -> String {
+        let id = self.next;
+        self.next += 1;
+        format!("{prefix}-{id}")
+    }
+}
+
 fn parse_pi_commands(data: Option<Value>) -> Result<Vec<SlashCommandDescriptor>, DriverError> {
     let parsed: PiCommandsData = match data {
         Some(value) => {
@@ -355,35 +373,22 @@ fn parse_pi_commands(data: Option<Value>) -> Result<Vec<SlashCommandDescriptor>,
                 description: entry.description,
                 argument_hint: entry.argument_hint,
             }),
-        PI_DESCRIPTOR.capabilities.native_compact,
+        PI_DESCRIPTOR.capabilities.compact,
     ))
 }
 
 async fn query_pi_commands(
     child: &mut ChildProcess,
-    request_id: String,
-) -> Vec<SlashCommandDescriptor> {
+    rpc_ids: &mut PiRpcIdAllocator,
+) -> Result<Vec<SlashCommandDescriptor>, DriverError> {
+    let request_id = rpc_ids.next("commands");
     let request = SimpleRpcCommand {
         id: request_id.clone(),
         kind: "get_commands",
     };
-    if let Err(err) = child.send_json(&request) {
-        warn!(error = %err, "failed to send pi get_commands request");
-        return normalize_slash_commands(Vec::new(), PI_DESCRIPTOR.capabilities.native_compact);
-    }
-    match wait_pi_response(child, &request_id).await {
-        Ok(data) => match parse_pi_commands(data) {
-            Ok(commands) => commands,
-            Err(err) => {
-                warn!(error = %err, "failed to parse pi get_commands response");
-                normalize_slash_commands(Vec::new(), PI_DESCRIPTOR.capabilities.native_compact)
-            }
-        },
-        Err(err) => {
-            debug!(error = %err, "pi get_commands failed; defaulting to built-in commands");
-            normalize_slash_commands(Vec::new(), PI_DESCRIPTOR.capabilities.native_compact)
-        }
-    }
+    child.send_json(&request)?;
+    let data = wait_pi_response(child, &request_id).await?;
+    parse_pi_commands(data)
 }
 
 const fn pi_thinking_level(level: ReasoningEffortLevel) -> &'static str {
@@ -446,6 +451,27 @@ fn derive_pi_efforts(entry: &PiModelEntry) -> (Vec<ReasoningEffortLevel>, Reason
     (supported, default_effort)
 }
 
+fn cancel_interactive_pi_ui_request<'a>(
+    child: &ChildProcess,
+    incoming: &'a PiIncoming,
+) -> Option<&'a str> {
+    let method = incoming.method.as_deref()?;
+    if !matches!(method, "select" | "confirm" | "input" | "editor") {
+        return None;
+    }
+    if let Some(req_id) = incoming.id.clone() {
+        let reply = ExtensionUiCancelResponse {
+            kind: "extension_ui_response",
+            id: req_id,
+            cancelled: true,
+        };
+        if let Err(err) = child.send_json(&reply) {
+            warn!(error = %err, "failed to cancel interactive pi extension_ui_request");
+        }
+    }
+    Some(method)
+}
+
 async fn wait_pi_response(
     child: &mut ChildProcess,
     request_id: &str,
@@ -462,6 +488,16 @@ async fn wait_pi_response(
         }
         let incoming: PiIncoming =
             serde_json::from_str(&line).map_err(|source| DriverError::Deserialize { source })?;
+        if incoming.kind == "extension_ui_request" {
+            if let Some(method) = cancel_interactive_pi_ui_request(child, &incoming) {
+                debug!(
+                    method,
+                    request_id,
+                    "auto-cancelled interactive pi extension UI request while awaiting response"
+                );
+            }
+            continue;
+        }
         if incoming.kind == "response" && incoming.id.as_deref() == Some(request_id) {
             if incoming.success == Some(false) {
                 let message = incoming
@@ -485,8 +521,9 @@ async fn discover_pi(program: OsString) -> Result<HarnessDiscovery, DriverError>
         "--no-mcp",
     ]);
     let mut child = ChildProcess::spawn(PI_DESCRIPTOR.binary_name, configured, PI_DESCRIPTOR.id)?;
+    let mut rpc_ids = PiRpcIdAllocator::new();
 
-    let req_id = "discover-1".to_owned();
+    let req_id = rpc_ids.next("discover");
     let request = SimpleRpcCommand {
         id: req_id.clone(),
         kind: "get_available_models",
@@ -504,7 +541,16 @@ async fn discover_pi(program: OsString) -> Result<HarnessDiscovery, DriverError>
             return Err(err);
         }
     };
-    let commands = query_pi_commands(&mut child, "discover-commands-2".to_owned()).await;
+    let commands = match query_pi_commands(&mut child, &mut rpc_ids).await {
+        Ok(commands) => Some(commands),
+        Err(err) => {
+            warn!(
+                error = %err,
+                "pi get_commands failed during discovery; preserving cached catalog commands"
+            );
+            None
+        }
+    };
     child.terminate().await;
 
     let parsed: PiAvailableModelsData = match data {
@@ -604,8 +650,9 @@ async fn start_pi_session(
     let args = build_pi_session_args(&spec);
     let configured = command.args(args).current_dir(&spec.cwd);
     let mut child = ChildProcess::spawn(PI_DESCRIPTOR.binary_name, configured, PI_DESCRIPTOR.id)?;
+    let mut rpc_ids = PiRpcIdAllocator::new();
 
-    let state_id = "state-1".to_owned();
+    let state_id = rpc_ids.next("state");
     let state_req = SimpleRpcCommand {
         id: state_id.clone(),
         kind: "get_state",
@@ -641,9 +688,18 @@ async fn start_pi_session(
     };
 
     let commands = if spec.disable_tools {
-        normalize_slash_commands(Vec::new(), PI_DESCRIPTOR.capabilities.native_compact)
+        normalize_slash_commands(Vec::new(), PI_DESCRIPTOR.capabilities.compact)
     } else {
-        query_pi_commands(&mut child, "commands-2".to_owned()).await
+        match query_pi_commands(&mut child, &mut rpc_ids).await {
+            Ok(commands) => commands,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "pi get_commands failed during session startup; defaulting to built-in commands"
+                );
+                normalize_slash_commands(Vec::new(), PI_DESCRIPTOR.capabilities.compact)
+            }
+        }
     };
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -657,7 +713,7 @@ async fn start_pi_session(
         allow_inline_images,
         current_model: spec.model,
         current_effort: spec.reasoning_effort,
-        next_rpc_id: 3,
+        rpc_ids,
         active_turn: None,
     };
     let task = tokio::spawn(actor.run(cmd_rx));
@@ -699,7 +755,7 @@ struct PiSessionActor {
     allow_inline_images: bool,
     current_model: String,
     current_effort: ReasoningEffortLevel,
-    next_rpc_id: u64,
+    rpc_ids: PiRpcIdAllocator,
     active_turn: Option<ActivePiTurn>,
 }
 
@@ -849,24 +905,8 @@ impl PiSessionActor {
         if self.active_turn.is_some() {
             return Err(DriverError::TurnAlreadyRunning);
         }
-        let command_name = validate_pi_command(&self.harness, &self.known_commands, &request.name)?;
-        if command_name == COMPACT_COMMAND_NAME {
-            let instructions = (!request.args.trim().is_empty()).then_some(request.args);
-            drop(self.compact_session(instructions).await?);
-            emit_turn_event(
-                self.events.as_ref(),
-                &request.turn_id,
-                HarnessTurnEvent::ContextCompacted {
-                    reason: CompactionReason::Manual,
-                },
-            );
-            emit_turn_event(
-                self.events.as_ref(),
-                &request.turn_id,
-                HarnessTurnEvent::TurnCompleted { cancelled: false },
-            );
-            return Ok(());
-        }
+        let command_name =
+            validate_advertised_command(&self.harness, &request.name, &self.known_commands)?;
         self.apply_model_and_effort(request.model, request.reasoning_effort)
             .await?;
         let prompt_rpc_id = self.alloc_rpc_id("prompt");
@@ -1048,17 +1088,19 @@ impl PiSessionActor {
             emit_pi_extension_notify(incoming, self.active_turn.as_ref(), self.events.as_ref());
             return;
         }
-        if matches!(method, "select" | "confirm" | "input" | "editor")
-            && let Some(req_id) = incoming.id.clone()
+        if let Some(interactive_method) = cancel_interactive_pi_ui_request(&self.child, incoming)
+            && let Some(turn) = &self.active_turn
         {
-            let reply = ExtensionUiCancelResponse {
-                kind: "extension_ui_response",
-                id: req_id,
-                cancelled: true,
-            };
-            if let Err(err) = self.child.send_json(&reply) {
-                warn!(error = %err, "failed to cancel interactive pi extension_ui_request");
-            }
+            emit_turn_event(
+                self.events.as_ref(),
+                &turn.turn_id,
+                HarnessTurnEvent::CommandOutput {
+                    content: format!(
+                        "Interactive prompt ({interactive_method}) is not supported in headless mode."
+                    ),
+                    is_error: true,
+                },
+            );
         }
     }
 
@@ -1291,32 +1333,7 @@ impl PiSessionActor {
     }
 
     fn alloc_rpc_id(&mut self, prefix: &'static str) -> String {
-        let id = self.next_rpc_id;
-        self.next_rpc_id += 1;
-        format!("{prefix}-{id}")
-    }
-}
-
-fn validate_pi_command(
-    harness: &HarnessId,
-    known_commands: &[SlashCommandDescriptor],
-    raw_name: &str,
-) -> Result<String, DriverError> {
-    let Some(name) = normalize_slash_command_name(raw_name) else {
-        return Err(DriverError::CommandUnsupported {
-            harness: harness.clone(),
-            command: raw_name.trim().to_owned(),
-            reason: String::from("invalid slash command name"),
-        });
-    };
-    if known_commands.iter().any(|cmd| cmd.name == name) {
-        Ok(name.to_owned())
-    } else {
-        Err(DriverError::CommandUnsupported {
-            harness: harness.clone(),
-            command: name.to_owned(),
-            reason: String::from("command is not available in this session"),
-        })
+        self.rpc_ids.next(prefix)
     }
 }
 
@@ -1490,16 +1507,15 @@ mod tests {
     use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
     use beamshift_harness::{
         DriverError, DriverTurnEvent, MAX_INLINE_IMAGE_BYTES, TurnEventSink,
-        compact_command_descriptor, prepare_turn_attachments,
+        compact_command_descriptor, prepare_turn_attachments, validate_advertised_command,
     };
     use serde_json::json;
     use tokio::sync::mpsc;
     use uuid::Uuid;
 
     use super::{
-        ActivePiTurn, PiIncoming, build_prompt_command, emit_pi_compaction_event,
+        ActivePiTurn, PiIncoming, PiRpcIdAllocator, build_prompt_command, emit_pi_compaction_event,
         emit_pi_extension_notify, handle_pi_prompt_response, parse_pi_commands,
-        validate_pi_command,
     };
 
     struct ChannelSink(mpsc::UnboundedSender<DriverTurnEvent>);
@@ -1507,6 +1523,13 @@ mod tests {
     impl TurnEventSink for ChannelSink {
         fn emit(&self, event: DriverTurnEvent) {
             assert!(self.0.send(event).is_ok());
+        }
+
+        fn update_commands(&self, commands: Vec<SlashCommandDescriptor>) {
+            tracing::debug!(
+                count = commands.len(),
+                "pi test sink received command update"
+            );
         }
     }
 
@@ -1720,7 +1743,7 @@ mod tests {
         assert_eq!(
             commands,
             vec![
-                compact_command_descriptor(),
+                compact_command_descriptor(true),
                 SlashCommandDescriptor {
                     name: String::from("fix-tests"),
                     description: String::from("Fix failing tests"),
@@ -1736,13 +1759,18 @@ mod tests {
 
         let harness = HarnessId::parse("pi")?;
         assert_eq!(
-            validate_pi_command(&harness, &commands, "/fix-tests").ok(),
+            validate_advertised_command(&harness, "/fix-tests", &commands).ok(),
             Some(String::from("fix-tests"))
         );
         assert!(matches!(
-            validate_pi_command(&harness, &commands, "nope"),
+            validate_advertised_command(&harness, "nope", &commands),
             Err(DriverError::CommandUnsupported { command, .. }) if command == "nope"
         ));
+
+        let mut ids = PiRpcIdAllocator::new();
+        assert_eq!(ids.next("state"), "state-1");
+        assert_eq!(ids.next("commands"), "commands-2");
+        assert_eq!(ids.next("prompt"), "prompt-3");
         Ok(())
     }
 
@@ -1770,6 +1798,135 @@ mod tests {
                 HarnessTurnEvent::CommandOutput {
                     content: String::from("Session stats: 3 turns"),
                     is_error: false,
+                },
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pi_discovery_cancels_startup_extension_ui_and_preserves_none_on_command_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-pi-disc-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let script = dir.join("fake-pi");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_available_models"'*)
+      printf '%s\n' '{"type":"extension_ui_request","id":"ui-startup","method":"confirm","message":"Continue?"}'
+      IFS= read -r cancel_reply
+      case "$cancel_reply" in
+        *'"type":"extension_ui_response"'*'"id":"ui-startup"'*'"cancelled":true'*)
+          printf '%s\n' '{"type":"response","id":"discover-1","success":true,"data":{"models":[{"id":"m1","name":"Model 1","provider":"demo","reasoning":false,"contextWindow":128000}]}}'
+          ;;
+      esac
+      ;;
+    *'"type":"get_commands"'*)
+      printf '%s\n' '{"type":"response","id":"commands-2","success":false,"error":"commands failed"}'
+      ;;
+  esac
+done
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+
+        let discovery = super::discover_pi(script.into_os_string()).await?;
+        assert_eq!(discovery.models.len(), 1);
+        assert_eq!(discovery.commands, None);
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pi_active_turn_interactive_extension_ui_emits_error_command_output()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::{SessionStartSpec, SlashCommandRequest};
+
+        let dir = std::env::temp_dir().join(format!("beamshift-pi-ui-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let script = dir.join("fake-pi");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{"type":"response","id":"state-1","success":true,"data":{"sessionId":"pi-sess-1"}}'
+      ;;
+    *'"type":"get_commands"'*)
+      printf '%s\n' '{"type":"response","id":"commands-2","success":true,"data":{"commands":[{"name":"wizard","description":"Run wizard"}]}}'
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' '{"type":"extension_ui_request","id":"ui-select-1","method":"select","message":"Pick one"}'
+      IFS= read -r cancel_reply
+      case "$cancel_reply" in
+        *'"type":"extension_ui_response"'*'"id":"ui-select-1"'*'"cancelled":true'*)
+          printf '%s\n' '{"type":"response","id":"prompt-3","command":"prompt","success":true,"data":{"disposition":"handled"}}'
+          ;;
+      esac
+      ;;
+  esac
+done
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("pi")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            model: String::from("demo/m1"),
+            reasoning_effort: ReasoningEffortLevel::None,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            disable_subagents: false,
+            disable_tools: false,
+        };
+        let started = super::start_pi_session(spec, script.into_os_string(), sink, false).await?;
+        started
+            .handle
+            .run_command(SlashCommandRequest {
+                turn_id: String::from("t-ui"),
+                name: String::from("wizard"),
+                args: String::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let done = matches!(ev.event, HarnessTurnEvent::TurnCompleted { .. });
+            events.push(ev.event);
+            if done {
+                break;
+            }
+        }
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
+
+        assert_eq!(
+            events,
+            vec![
+                HarnessTurnEvent::CommandOutput {
+                    content: String::from(
+                        "Interactive prompt (select) is not supported in headless mode."
+                    ),
+                    is_error: true,
                 },
                 HarnessTurnEvent::TurnCompleted { cancelled: false },
             ]

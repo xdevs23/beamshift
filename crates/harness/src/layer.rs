@@ -55,7 +55,7 @@ impl Error for HarnessLayerError {
 pub struct DiscoveredHarnessModels {
     pub id: HarnessId,
     pub models: Vec<HarnessModel>,
-    pub commands: Vec<SlashCommandDescriptor>,
+    pub commands: Option<Vec<SlashCommandDescriptor>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,7 +203,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::descriptor::{
-        ForkSupport, HarnessCapabilities, HarnessDescriptor, ImagePromptSupport,
+        CompactSupport, ForkSupport, HarnessCapabilities, HarnessDescriptor, ImagePromptSupport,
     };
     use crate::driver::{
         BoxFuture, DriverError, DriverTurnEvent, HarnessDiscovery, HarnessDriver, HarnessModel,
@@ -292,7 +292,7 @@ mod tests {
 
     const CAPS: HarnessCapabilities = HarnessCapabilities {
         fork: ForkSupport::Unsupported,
-        native_compact: false,
+        compact: CompactSupport::Unsupported,
         native_session_resume: false,
         image_prompt_support: ImagePromptSupport::Unsupported,
     };
@@ -391,7 +391,7 @@ mod tests {
                         default_effort: ReasoningEffortLevel::Medium,
                         supported_efforts: vec![ReasoningEffortLevel::Medium],
                     }],
-                    commands: Vec::new(),
+                    commands: None,
                 })
             })
         }
@@ -491,7 +491,7 @@ mod tests {
                         default_effort: ReasoningEffortLevel::Medium,
                         supported_efforts: vec![ReasoningEffortLevel::Medium],
                     }],
-                    commands: Vec::new(),
+                    commands: None,
                 })
             })
         }
@@ -516,7 +516,14 @@ mod tests {
 
     impl TurnEventSink for NoopSink {
         fn emit(&self, event: DriverTurnEvent) {
-            drop(event);
+            tracing::debug!(turn_id = %event.turn_id, "noop test sink received turn event");
+        }
+
+        fn update_commands(&self, commands: Vec<beamshift_contracts::SlashCommandDescriptor>) {
+            tracing::debug!(
+                count = commands.len(),
+                "noop test sink received command update"
+            );
         }
     }
 

@@ -10,7 +10,9 @@ use beamshift_contracts::{
 };
 use beamshift_core::harness_consent::{HarnessConsentStore, StoredHarnessConsent};
 use beamshift_core::manager_catalog::CatalogCommand;
-use beamshift_harness::{ForkSupport, HarnessDescriptor, HarnessLayer, normalize_slash_commands};
+use beamshift_harness::{
+    CompactSupport, ForkSupport, HarnessDescriptor, HarnessLayer, normalize_slash_commands,
+};
 use beamshift_store::{SqliteStore, StoreError};
 
 use crate::api::ApiError;
@@ -110,9 +112,26 @@ impl HarnessPolicy {
     }
 
     #[must_use]
-    pub fn supports_native_compact(&self, id: &HarnessId) -> bool {
+    pub fn compact_support(&self, id: &HarnessId) -> CompactSupport {
         self.descriptor(id)
-            .is_some_and(|desc| desc.capabilities.native_compact)
+            .map_or(CompactSupport::Unsupported, |desc| {
+                desc.capabilities.compact
+            })
+    }
+
+    #[must_use]
+    pub fn supports_handoff_compact(&self, id: &HarnessId) -> bool {
+        self.compact_support(id).supports_handoff_compact()
+    }
+
+    #[must_use]
+    pub fn supports_in_place_compact(&self, id: &HarnessId) -> bool {
+        self.compact_support(id).supports_in_place_compact()
+    }
+
+    #[must_use]
+    pub fn in_place_compact_accepts_instructions(&self, id: &HarnessId) -> bool {
+        self.compact_support(id).in_place_accepts_instructions()
     }
 
     #[must_use]
@@ -313,7 +332,7 @@ impl HarnessPolicy {
                         description: cmd.description.clone(),
                         argument_hint: cmd.argument_hint.clone(),
                     }),
-                descriptor.capabilities.native_compact,
+                descriptor.capabilities.compact,
             );
             out.push(ManagerHarnessDto {
                 id,
@@ -337,9 +356,10 @@ pub(crate) mod test_support {
     use std::sync::Arc;
 
     use beamshift_harness::{
-        BoxFuture, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor,
-        HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessLayer, HarnessLayerError,
-        HarnessManifest, ImagePromptSupport, SessionStartSpec, StartedSession, TurnEventSink,
+        BoxFuture, CompactSupport, DriverError, ForkSupport, HarnessCapabilities,
+        HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessLayer,
+        HarnessLayerError, HarnessManifest, ImagePromptSupport, SessionStartSpec, StartedSession,
+        TurnEventSink,
     };
     use beamshift_registry::Registry;
 
@@ -390,7 +410,9 @@ pub(crate) mod test_support {
             fork: ForkSupport::Entry {
                 session_dir_copy: true,
             },
-            native_compact: true,
+            compact: CompactSupport::InPlace {
+                accepts_instructions: true,
+            },
             native_session_resume: true,
             image_prompt_support: ImagePromptSupport::Always,
         },
@@ -412,7 +434,9 @@ pub(crate) mod test_support {
             fork: ForkSupport::Session {
                 session_dir_copy: false,
             },
-            native_compact: true,
+            compact: CompactSupport::InPlace {
+                accepts_instructions: true,
+            },
             native_session_resume: true,
             image_prompt_support: ImagePromptSupport::Always,
         },
@@ -432,7 +456,7 @@ pub(crate) mod test_support {
         sort_order: 30,
         capabilities: HarnessCapabilities {
             fork: ForkSupport::Unsupported,
-            native_compact: true,
+            compact: CompactSupport::HandoffOnly,
             native_session_resume: true,
             image_prompt_support: ImagePromptSupport::Negotiated,
         },

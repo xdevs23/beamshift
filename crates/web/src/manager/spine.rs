@@ -19,6 +19,7 @@ use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconArrowRight, IconBell, IconCheck, IconChevronRight, IconClock, IconGitFork,
     IconLayers, IconMessageSquare, IconPencil, IconPlay, IconRefreshCw, IconShield, IconStop,
+    IconTerminal,
 };
 use crate::manager::attachments::conversation_attachments_base_url;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
@@ -321,6 +322,12 @@ enum TurnItem {
         summary: String,
         notified_at: i64,
     },
+    SlashCommand {
+        key: String,
+        name: String,
+        args: String,
+        harness: String,
+    },
 }
 
 impl TurnItem {
@@ -332,7 +339,8 @@ impl TurnItem {
             | Self::Compacted { key, .. }
             | Self::ScheduledWake { key, .. }
             | Self::BoardNotification { key, .. }
-            | Self::SubagentNotification { key, .. } => key,
+            | Self::SubagentNotification { key, .. }
+            | Self::SlashCommand { key, .. } => key,
         }
     }
 }
@@ -341,6 +349,7 @@ impl TurnItem {
 enum AssistantSegment {
     Spine(Vec<SpineNode>),
     Prose { content: String, streaming: bool },
+    CommandOutput { content: String, is_error: bool },
 }
 
 #[component]
@@ -586,6 +595,7 @@ fn turn_has_active_indicator(turn: &TurnItem) -> bool {
     };
     segments.iter().any(|segment| match segment {
         AssistantSegment::Prose { streaming, .. } => *streaming,
+        AssistantSegment::CommandOutput { .. } => false,
         AssistantSegment::Spine(nodes) => nodes.iter().any(|node| match node {
             SpineNode::Thinking(step) => step.streaming,
             SpineNode::ThinkingChain { steps, .. } => steps.iter().any(|step| step.streaming),
@@ -762,6 +772,19 @@ fn KeyedTurnSlot(
                         summary=summary
                         notified_at=notified_at
                         on_inspect=subagents.map(|ctx| ctx.on_inspect)
+                    />
+                }
+                .into_any(),
+                TurnItem::SlashCommand {
+                    name,
+                    args,
+                    harness,
+                    ..
+                } => view! {
+                    <SlashCommandItem
+                        name=name
+                        args=args
+                        harness=harness
                     />
                 }
                 .into_any(),
@@ -1582,6 +1605,54 @@ fn UserInlineEditor(
 }
 
 #[component]
+fn SlashCommandItem(name: String, args: String, harness: String) -> impl IntoView {
+    let consent = use_context::<HarnessConsentCtx>();
+    let command_label = format!("/{name}");
+    let trimmed_args = args.trim().to_owned();
+    let has_args = !trimmed_args.is_empty();
+    let aria_label = if has_args {
+        format!("Slash command {command_label} {trimmed_args}")
+    } else {
+        format!("Slash command {command_label}")
+    };
+    let title = {
+        let aria_for_title = aria_label.clone();
+        Memo::new(move |_| {
+            let trimmed = harness.trim();
+            if trimmed.is_empty() {
+                return aria_for_title.clone();
+            }
+            let display = HarnessId::parse(trimmed).map_or_else(
+                |_| trimmed.to_owned(),
+                |id| resolve_harness_name(consent, &id),
+            );
+            format!("{aria_for_title} ({display})")
+        })
+    };
+
+    view! {
+        <div class="self-end max-w-[78%] max-md:max-w-[88%] flex flex-col items-end min-w-0">
+            <div
+                role="group"
+                aria-label=aria_label
+                title=move || title.get()
+                class="inline-flex items-baseline gap-2 max-w-full min-w-0 px-3 py-1.5 rounded-[12px] bg-well shadow-[inset_0_0_0_1px_var(--border)]"
+            >
+                <IconTerminal class="!w-3.5 !h-3.5 self-center text-text-muted flex-none" />
+                <span class="font-mono text-[13px] font-semibold text-text-strong whitespace-nowrap flex-none">
+                    {command_label}
+                </span>
+                {has_args.then(|| view! {
+                    <span class="font-mono text-[12.5px] text-text-muted [overflow-wrap:anywhere] min-w-0">
+                        {trimmed_args}
+                    </span>
+                })}
+            </div>
+        </div>
+    }
+}
+
+#[component]
 fn AssistantTurnItem(
     segments: Vec<AssistantSegment>,
     copy_text: String,
@@ -1641,6 +1712,17 @@ fn AssistantTurnItem(
                             </div>
                         }
                         .into_any(),
+                        AssistantSegment::CommandOutput { content, is_error } => {
+                            let pre_cls = if is_error {
+                                "m-0 min-w-0 rounded-[12px] bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)] px-3.5 py-2.5 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-[1.55] text-danger-text focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                            } else {
+                                "m-0 min-w-0 rounded-[12px] bg-well shadow-[inset_0_0_0_1px_var(--border)] px-3.5 py-2.5 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-[1.55] text-text focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                            };
+                            view! {
+                                <pre tabindex="0" class=pre_cls>{content}</pre>
+                            }
+                            .into_any()
+                        }
                     }
                 })
                 .collect_view()}
@@ -2266,6 +2348,10 @@ impl TurnBuilder {
         prev_block_id: Option<i64>,
         index: &BlockOutcomeIndex,
     ) {
+        if let Some(boundary) = boundary_turn_item(block) {
+            self.push_boundary(block.id, boundary);
+            return;
+        }
         match &block.payload {
             ManagerBlockPayloadDto::Attachment {
                 role: ManagerRole::User,
@@ -2284,83 +2370,26 @@ impl TurnBuilder {
                 content,
                 queued_from,
             } => self.push_user_text(block.id, prev_block_id, content.clone(), *queued_from),
-            ManagerBlockPayloadDto::Compacted { reason } => {
-                self.push_boundary(
-                    block.id,
-                    TurnItem::Compacted {
-                        key: format!("cp-{}", block.id),
-                        reason: reason.clone(),
-                    },
-                );
-            }
-            ManagerBlockPayloadDto::ModelSwitch {
-                from_harness,
-                from_model,
-                to_harness,
-                to_model,
-                compacted,
-            } => self.push_boundary(
-                block.id,
-                TurnItem::ModelSwitch {
-                    key: format!("ms-{}", block.id),
-                    from_harness: from_harness.clone(),
-                    from_model: from_model.clone(),
-                    to_harness: to_harness.clone(),
-                    to_model: to_model.clone(),
-                    compacted: *compacted,
-                },
-            ),
-            ManagerBlockPayloadDto::ScheduledWake {
-                schedule_id,
-                label,
-                prompt,
-                fired_at,
-            } => self.push_boundary(
-                block.id,
-                TurnItem::ScheduledWake {
-                    key: format!("sw-{}", block.id),
-                    schedule_id: *schedule_id,
-                    label: label.clone(),
-                    prompt: prompt.clone(),
-                    fired_at: *fired_at,
-                },
-            ),
-            ManagerBlockPayloadDto::BoardNotification {
-                from_cursor,
-                to_cursor,
-                event_count,
-                markdown,
-                delivered_at,
-            } => self.push_boundary(
-                block.id,
-                TurnItem::BoardNotification {
-                    key: format!("bn-{}", block.id),
-                    from_cursor: *from_cursor,
-                    to_cursor: *to_cursor,
-                    event_count: *event_count,
-                    markdown: markdown.clone(),
-                    delivered_at: *delivered_at,
-                },
-            ),
-            ManagerBlockPayloadDto::SubagentNotification {
-                subagent_id,
-                role,
-                status,
-                summary,
-                notified_at,
-            } => self.push_boundary(
-                block.id,
-                TurnItem::SubagentNotification {
-                    key: format!("sn-{}", block.id),
-                    subagent_id: *subagent_id,
-                    role: role.clone(),
-                    status: *status,
-                    summary: summary.clone(),
-                    notified_at: *notified_at,
-                },
-            ),
             _ => self.push_assistant_block(block, index),
         }
+    }
+
+    fn push_command_output(&mut self, block_id: i64, content: &str, is_error: bool) {
+        let effective_content = if content.trim().is_empty() {
+            if !is_error {
+                return;
+            }
+            String::from("Command failed.")
+        } else {
+            content.to_owned()
+        };
+        self.ensure_key(format!("a-{block_id}"));
+        self.flush_trace();
+        self.copy.push(effective_content.clone());
+        self.segments.push(AssistantSegment::CommandOutput {
+            content: effective_content,
+            is_error,
+        });
     }
 
     fn push_assistant_block(&mut self, block: &ManagerBlockDto, index: &BlockOutcomeIndex) {
@@ -2433,6 +2462,9 @@ impl TurnBuilder {
                     message: message.clone(),
                 });
             }
+            ManagerBlockPayloadDto::CommandOutput { content, is_error } => {
+                self.push_command_output(block.id, content, *is_error);
+            }
             ManagerBlockPayloadDto::Text { .. }
             | ManagerBlockPayloadDto::Attachment { .. }
             | ManagerBlockPayloadDto::ToolResult { .. }
@@ -2446,7 +2478,6 @@ impl TurnBuilder {
             | ManagerBlockPayloadDto::BoardNotification { .. }
             | ManagerBlockPayloadDto::SubagentNotification { .. }
             | ManagerBlockPayloadDto::SlashCommand { .. }
-            | ManagerBlockPayloadDto::CommandOutput { .. }
             | ManagerBlockPayloadDto::Unknown => {}
         }
     }
@@ -2503,6 +2534,80 @@ impl TurnBuilder {
     fn finish(mut self) -> Vec<TurnItem> {
         self.flush_assistant();
         self.turns
+    }
+}
+
+fn boundary_turn_item(block: &ManagerBlockDto) -> Option<TurnItem> {
+    match &block.payload {
+        ManagerBlockPayloadDto::Compacted { reason } => Some(TurnItem::Compacted {
+            key: format!("cp-{}", block.id),
+            reason: reason.clone(),
+        }),
+        ManagerBlockPayloadDto::ModelSwitch {
+            from_harness,
+            from_model,
+            to_harness,
+            to_model,
+            compacted,
+        } => Some(TurnItem::ModelSwitch {
+            key: format!("ms-{}", block.id),
+            from_harness: from_harness.clone(),
+            from_model: from_model.clone(),
+            to_harness: to_harness.clone(),
+            to_model: to_model.clone(),
+            compacted: *compacted,
+        }),
+        ManagerBlockPayloadDto::ScheduledWake {
+            schedule_id,
+            label,
+            prompt,
+            fired_at,
+        } => Some(TurnItem::ScheduledWake {
+            key: format!("sw-{}", block.id),
+            schedule_id: *schedule_id,
+            label: label.clone(),
+            prompt: prompt.clone(),
+            fired_at: *fired_at,
+        }),
+        ManagerBlockPayloadDto::BoardNotification {
+            from_cursor,
+            to_cursor,
+            event_count,
+            markdown,
+            delivered_at,
+        } => Some(TurnItem::BoardNotification {
+            key: format!("bn-{}", block.id),
+            from_cursor: *from_cursor,
+            to_cursor: *to_cursor,
+            event_count: *event_count,
+            markdown: markdown.clone(),
+            delivered_at: *delivered_at,
+        }),
+        ManagerBlockPayloadDto::SubagentNotification {
+            subagent_id,
+            role,
+            status,
+            summary,
+            notified_at,
+        } => Some(TurnItem::SubagentNotification {
+            key: format!("sn-{}", block.id),
+            subagent_id: *subagent_id,
+            role: role.clone(),
+            status: *status,
+            summary: summary.clone(),
+            notified_at: *notified_at,
+        }),
+        ManagerBlockPayloadDto::SlashCommand {
+            name,
+            args,
+            harness,
+        } => Some(TurnItem::SlashCommand {
+            key: format!("sc-{}", block.id),
+            name: name.clone(),
+            args: args.clone(),
+            harness: harness.clone(),
+        }),
+        _ => None,
     }
 }
 
@@ -4098,5 +4203,222 @@ mod tests {
                 in_flight_mode: None,
             })
         );
+    }
+
+    #[test]
+    fn build_turns_renders_slash_command_command_output_compacted_and_turn_error()
+    -> Result<(), &'static str> {
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 10,
+                created_at: 100,
+                payload: ManagerBlockPayloadDto::SlashCommand {
+                    name: String::from("compact"),
+                    args: String::from("focus on auth"),
+                    harness: String::from("cc"),
+                },
+            },
+            ManagerBlockDto {
+                id: 11,
+                created_at: 200,
+                payload: ManagerBlockPayloadDto::Compacted {
+                    reason: ManagerCompactionReason::Manual,
+                },
+            },
+            ManagerBlockDto {
+                id: 12,
+                created_at: 300,
+                payload: ManagerBlockPayloadDto::CommandOutput {
+                    content: String::from("Context usage: 18%"),
+                    is_error: false,
+                },
+            },
+            ManagerBlockDto {
+                id: 13,
+                created_at: 400,
+                payload: ManagerBlockPayloadDto::SlashCommand {
+                    name: String::from("review"),
+                    args: String::new(),
+                    harness: String::from("codex"),
+                },
+            },
+            ManagerBlockDto {
+                id: 14,
+                created_at: 500,
+                payload: ManagerBlockPayloadDto::CommandOutput {
+                    content: String::from("fatal: not a git repository"),
+                    is_error: true,
+                },
+            },
+            ManagerBlockDto {
+                id: 15,
+                created_at: 600,
+                payload: ManagerBlockPayloadDto::TurnError {
+                    message: String::from("Command failed"),
+                },
+            },
+        ];
+
+        let turns = build_turns(&blocks, &[]);
+        assert_eq!(turns.len(), 5);
+        assert_eq!(
+            turns[0],
+            TurnItem::SlashCommand {
+                key: String::from("sc-10"),
+                name: String::from("compact"),
+                args: String::from("focus on auth"),
+                harness: String::from("cc"),
+            }
+        );
+        assert_eq!(
+            turns[1],
+            TurnItem::Compacted {
+                key: String::from("cp-11"),
+                reason: ManagerCompactionReason::Manual,
+            }
+        );
+        let TurnItem::Assistant {
+            key: out_key,
+            segments: out_segments,
+            copy_text: out_copy,
+        } = &turns[2]
+        else {
+            return Err("expected assistant turn for command output");
+        };
+        assert_eq!(out_key, "a-12");
+        assert_eq!(out_copy, "Context usage: 18%");
+        assert_eq!(
+            out_segments.as_slice(),
+            &[AssistantSegment::CommandOutput {
+                content: String::from("Context usage: 18%"),
+                is_error: false,
+            }]
+        );
+        assert_eq!(
+            turns[3],
+            TurnItem::SlashCommand {
+                key: String::from("sc-13"),
+                name: String::from("review"),
+                args: String::new(),
+                harness: String::from("codex"),
+            }
+        );
+        let TurnItem::Assistant {
+            key: err_key,
+            segments: err_segments,
+            copy_text: err_copy,
+        } = &turns[4]
+        else {
+            return Err("expected assistant turn for error output and turn error");
+        };
+        assert_eq!(err_key, "a-14");
+        assert_eq!(err_copy, "fatal: not a git repository");
+        let [
+            AssistantSegment::CommandOutput {
+                content,
+                is_error: true,
+            },
+            AssistantSegment::Spine(nodes),
+        ] = err_segments.as_slice()
+        else {
+            return Err("expected command error output followed by turn error spine");
+        };
+        assert_eq!(content, "fatal: not a git repository");
+        assert_eq!(
+            nodes.as_slice(),
+            &[SpineNode::TurnError {
+                block_id: 15,
+                message: String::from("Command failed"),
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_command_output_skips_silent_completion_without_key_leak_and_shows_fallback_for_error()
+    -> Result<(), &'static str> {
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 20,
+                created_at: 100,
+                payload: ManagerBlockPayloadDto::SlashCommand {
+                    name: String::from("clear"),
+                    args: String::new(),
+                    harness: String::from("cc"),
+                },
+            },
+            ManagerBlockDto {
+                id: 21,
+                created_at: 200,
+                payload: ManagerBlockPayloadDto::CommandOutput {
+                    content: String::from("   \n\t  "),
+                    is_error: false,
+                },
+            },
+            ManagerBlockDto {
+                id: 22,
+                created_at: 300,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::Assistant,
+                    content: String::from("Ready."),
+                    queued_from: None,
+                },
+            },
+            ManagerBlockDto {
+                id: 23,
+                created_at: 400,
+                payload: ManagerBlockPayloadDto::SlashCommand {
+                    name: String::from("status"),
+                    args: String::new(),
+                    harness: String::from("codex"),
+                },
+            },
+            ManagerBlockDto {
+                id: 24,
+                created_at: 500,
+                payload: ManagerBlockPayloadDto::CommandOutput {
+                    content: String::from("   "),
+                    is_error: true,
+                },
+            },
+        ];
+
+        let turns = build_turns(&blocks, &[]);
+        assert_eq!(turns.len(), 4);
+        let TurnItem::Assistant {
+            key: next_key,
+            segments: next_segments,
+            ..
+        } = &turns[1]
+        else {
+            return Err("expected assistant turn after silent command output");
+        };
+        assert_eq!(next_key, "a-22");
+        assert_eq!(
+            next_segments.as_slice(),
+            &[AssistantSegment::Prose {
+                content: String::from("Ready."),
+                streaming: false,
+            }]
+        );
+
+        let TurnItem::Assistant {
+            key: err_key,
+            segments: err_segments,
+            copy_text: err_copy,
+        } = &turns[3]
+        else {
+            return Err("expected assistant turn for empty error command output");
+        };
+        assert_eq!(err_key, "a-24");
+        assert_eq!(err_copy, "Command failed.");
+        assert_eq!(
+            err_segments.as_slice(),
+            &[AssistantSegment::CommandOutput {
+                content: String::from("Command failed."),
+                is_error: true,
+            }]
+        );
+        Ok(())
     }
 }

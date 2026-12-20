@@ -1170,7 +1170,7 @@ fn ModelPickerRow(
     }
 }
 
-fn scroll_row_within_container(row: &HtmlElement, container: &HtmlElement) {
+pub(in crate::manager) fn scroll_row_within_container(row: &HtmlElement, container: &HtmlElement) {
     let row_top = row.offset_top();
     let row_bottom = row_top + row.offset_height();
     let view_top = container.scroll_top();
@@ -1183,7 +1183,7 @@ fn scroll_row_within_container(row: &HtmlElement, container: &HtmlElement) {
     }
 }
 
-const fn model_row_class(selected: bool, highlighted: bool) -> &'static str {
+pub(in crate::manager) const fn model_row_class(selected: bool, highlighted: bool) -> &'static str {
     if selected {
         "group w-full px-2.5 py-2 max-md:px-2 max-md:py-2 rounded-[10px] flex items-center gap-2.5 max-md:gap-2 min-w-0 bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] cursor-pointer transition-colors"
     } else if highlighted {

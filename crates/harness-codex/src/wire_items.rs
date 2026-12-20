@@ -233,6 +233,18 @@ pub(crate) enum CodexThreadItem {
     },
     #[serde(rename_all = "camelCase")]
     ContextCompaction { id: String },
+    #[serde(rename_all = "camelCase")]
+    EnteredReviewMode {
+        id: String,
+        #[serde(default)]
+        review: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    ExitedReviewMode {
+        id: String,
+        #[serde(default)]
+        review: String,
+    },
     #[serde(other)]
     Other,
 }

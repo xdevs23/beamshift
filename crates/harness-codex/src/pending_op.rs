@@ -178,18 +178,6 @@ impl PendingOperation {
             Self::Compact(compact) => compact.fail(error),
         }
     }
-
-    pub(crate) fn cancel_compact(self) {
-        match self {
-            Self::Fork { reply, .. } => reply_oneshot(
-                reply,
-                Err(DriverError::Protocol {
-                    message: "Codex fork was cancelled.".to_owned(),
-                }),
-            ),
-            Self::Compact(compact) => compact.cancel(),
-        }
-    }
 }
 
 fn finish_fork_rpc(

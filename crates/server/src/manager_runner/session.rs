@@ -31,7 +31,7 @@ const HANDOFF_COMPACT_INSTRUCTIONS: &str = "Summarize this conversation so anoth
 pub(super) struct PreparedPeerSession {
     pub(super) seed: SessionSeed,
     pub(super) commit_session_id: Option<HarnessSessionId>,
-    pub(super) discovered_commands: Option<Vec<SlashCommandDescriptor>>,
+    pub(super) discovered_commands: Option<(Vec<SlashCommandDescriptor>, u64)>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -238,11 +238,28 @@ impl ManagerRunner {
                 self.forget_peer_session(launch.peer_id);
                 let prepared = self.start_fresh_peer_session(&launch, config, seed).await?;
                 if matches!(prepared.seed, SessionSeed::HandoffSummary(_)) {
-                    self.record_context_compacted(
-                        launch.conv_id,
-                        CompactionCause::Handoff { from_harness },
-                    )
-                    .await;
+                    match self
+                        .record_context_compacted(
+                            launch.conv_id,
+                            CompactionCause::Handoff { from_harness },
+                        )
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            warn!(
+                                conversation_id = launch.conv_id.as_i64(),
+                                "appending handoff context compaction block returned no block ids"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                conversation_id = launch.conv_id.as_i64(),
+                                error = &err as &dyn Error,
+                                "failed to append handoff context compaction block"
+                            );
+                        }
+                    }
                 }
                 Ok(prepared)
             }
@@ -272,6 +289,7 @@ impl ManagerRunner {
             resuming_harness_status(config.harness.clone()),
         );
         let resume_spec = build_start_session_spec(config, launch.paths, Some(prev_sid));
+        let start_rev = self.begin_live_session_commands(launch.conv_id, config.harness.clone());
         match self
             .agentd
             .start_session(
@@ -285,13 +303,15 @@ impl ManagerRunner {
             Ok(started) => Ok(PreparedPeerSession {
                 seed: SessionSeed::ContinueNative,
                 commit_session_id: Some(started.session_id),
-                discovered_commands: Some(started.commands),
+                discovered_commands: Some((started.commands, start_rev)),
             }),
             Err(AgentdBridgeError::Cancelled) => {
                 self.abort_cancelled_peer_session(launch.peer_id);
+                self.clear_live_session_commands(launch.conv_id);
                 Err(ManagerRunnerError::Cancelled)
             }
             Err(err) => {
+                self.clear_live_session_commands(launch.conv_id);
                 debug!(
                     conversation_id = launch.conv_id.as_i64(),
                     error = &err as &dyn Error,
@@ -315,13 +335,21 @@ impl ManagerRunner {
             starting_harness_status(config.harness.clone()),
         );
         let fresh_spec = build_start_session_spec(config, launch.paths, None);
-        let started = self
+        let start_rev = self.begin_live_session_commands(launch.conv_id, config.harness.clone());
+        let started = match self
             .start_agentd_session(launch.peer_id, fresh_spec, launch.cancel)
-            .await?;
+            .await
+        {
+            Ok(started) => started,
+            Err(err) => {
+                self.clear_live_session_commands(launch.conv_id);
+                return Err(err);
+            }
+        };
         Ok(PreparedPeerSession {
             seed,
             commit_session_id: Some(started.session_id),
-            discovered_commands: Some(started.commands),
+            discovered_commands: Some((started.commands, start_rev)),
         })
     }
 
@@ -407,6 +435,14 @@ impl ManagerRunner {
             );
             return Ok(SessionSeed::PriorTranscript);
         }
+        if !self.harnesses.supports_handoff_compact(source.harness) {
+            debug!(
+                conversation_id = launch.conv_id.as_i64(),
+                from_harness = %source.harness,
+                "prior harness does not support handoff compaction; falling back to transcript"
+            );
+            return Ok(SessionSeed::PriorTranscript);
+        }
         if !self
             .ensure_prior_session_active(ctx, launch, &source)
             .await?
@@ -477,6 +513,8 @@ impl ManagerRunner {
                 resuming_harness_status(config.harness.clone()),
             );
             let resume_spec = build_start_session_spec(config, launch.paths, Some(parent_sid));
+            let start_rev =
+                self.begin_live_session_commands(launch.conv_id, config.harness.clone());
             let native_fork = match self
                 .agentd
                 .start_session(
@@ -507,14 +545,16 @@ impl ManagerRunner {
                     return Ok(PreparedPeerSession {
                         seed: SessionSeed::ContinueNative,
                         commit_session_id: Some(forked_sid),
-                        discovered_commands: Some(commands),
+                        discovered_commands: Some((commands, start_rev)),
                     });
                 }
                 Err(AgentdBridgeError::Cancelled) => {
                     self.abort_cancelled_peer_session(launch.peer_id);
+                    self.clear_live_session_commands(launch.conv_id);
                     return Err(ManagerRunnerError::Cancelled);
                 }
                 Err(err) => {
+                    self.clear_live_session_commands(launch.conv_id);
                     debug!(
                         conversation_id = launch.conv_id.as_i64(),
                         error = &err as &dyn Error,
@@ -569,7 +609,7 @@ impl ManagerRunner {
         config: &ResolvedTurnConfig,
         lease: &ManagerVmLease,
         session_id: HarnessSessionId,
-        discovered_commands: Option<Vec<SlashCommandDescriptor>>,
+        discovered_commands: Option<(Vec<SlashCommandDescriptor>, u64)>,
     ) {
         {
             let mut guard = lock_unpoison(&self.peer_sessions);
@@ -591,8 +631,8 @@ impl ManagerRunner {
                 );
             }
         }
-        if let Some(commands) = discovered_commands {
-            self.set_live_session_commands(conv_id, config.harness.clone(), commands);
+        if let Some((commands, start_rev)) = discovered_commands {
+            self.apply_session_ready_commands(conv_id, config.harness.clone(), commands, start_rev);
         }
         self.persist_manager_session(
             conv_id,
@@ -1316,10 +1356,12 @@ mod tests {
             .stream_turn_events(
                 conv.id,
                 &TurnId::new(String::from("turn-stream")),
-                &config,
-                &lease,
-                event_rx,
-                false,
+                crate::manager_runner::StartedTurn {
+                    config,
+                    lease,
+                    event_rx,
+                    dispatch_kind: crate::manager_runner::TurnDispatchKind::Prompt,
+                },
                 &cancel,
             )
             .await;

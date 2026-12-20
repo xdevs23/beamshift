@@ -100,7 +100,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::descriptor::{
-        ForkSupport, HarnessCapabilities, HarnessDescriptor, ImagePromptSupport,
+        CompactSupport, ForkSupport, HarnessCapabilities, HarnessDescriptor, ImagePromptSupport,
     };
     use crate::manifest::{HarnessManifest, HarnessManifestEntry, HarnessManifestError};
 
@@ -293,7 +293,7 @@ mod tests {
             sort_order: 10,
             capabilities: HarnessCapabilities {
                 fork: ForkSupport::Unsupported,
-                native_compact: false,
+                compact: CompactSupport::Unsupported,
                 native_session_resume: false,
                 image_prompt_support: ImagePromptSupport::Unsupported,
             },

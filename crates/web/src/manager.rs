@@ -14,6 +14,7 @@ mod railbar;
 mod rich_copy;
 mod schedules;
 mod session_controls;
+mod slash_commands;
 mod spine;
 mod spine_chains;
 mod subagents;
@@ -31,7 +32,8 @@ use beamshift_contracts::{
     ManagerStreamingTailDto, ManagerSubagentDetailResponse, ManagerSubagentDto,
     ManagerTurnRecoveryDto, ProjectRecord, ProjectWorktreeRecord, ReasoningEffortLevel,
     RecoverManagerTurnMode, RecoverManagerTurnRequest, SendManagerMessageRequest,
-    UpdateManagerSettingsRequest, UpdateSessionWorktreeRequest,
+    SendSlashCommandRequest, SlashCommandDescriptor, UpdateManagerSettingsRequest,
+    UpdateSessionWorktreeRequest,
 };
 use leptos::html::Div;
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
@@ -78,6 +80,11 @@ use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::session_controls::CodingSessionControlsCtx;
 pub use crate::manager::session_controls::{
     HeadlessChatLaunchCtx, SessionsModeSwitcher, WorktreeChoice,
+};
+use crate::manager::slash_commands::{
+    ParsedSlashCommand, SLASH_COMMAND_BUSY_ERROR, SLASH_COMMAND_EXTRAS_ERROR,
+    parse_slash_command_input, resolve_available_commands, resolve_harness_display_name,
+    validate_new_session_slash_command,
 };
 use crate::manager::spine::{
     BranchIntoDraftRequest, ManagerThreadView, SpineCallbacks, SpineUiState,
@@ -245,6 +252,7 @@ struct ResetTargets {
     quotes: RwSignal<Vec<String>>,
     attachments: StagedAttachmentController,
     open_popover: RwSignal<ComposerPopover>,
+    command_error: RwSignal<Option<String>>,
     schedules_menu_open: RwSignal<bool>,
     worktree_menu_open: RwSignal<bool>,
     pending_worktree: RwSignal<WorktreeChoice>,
@@ -334,6 +342,7 @@ struct ComposerSignalsInit {
     catalog_refreshing: ReadSignal<bool>,
     model: ManagerModelState,
     draft_text: RwSignal<String>,
+    available_commands: Memo<Vec<SlashCommandDescriptor>>,
     activity: Memo<ComposerActivity>,
     sending: Memo<bool>,
     stopping: ReadSignal<bool>,
@@ -355,6 +364,9 @@ fn build_composer_signals(init: ComposerSignalsInit) -> ComposerSignals {
         quotes: RwSignal::new(Vec::new()),
         attachments,
         open_popover: RwSignal::new(ComposerPopover::None),
+        available_commands: init.available_commands,
+        command_error: RwSignal::new(None),
+        dismissed_slash_draft: RwSignal::new(None),
         activity: init.activity,
         sending: init.sending,
         stopping: init.stopping,
@@ -506,6 +518,8 @@ impl ActionCtx {
         let worktree_id = derive_session_worktree_id(init.role, thread.active_conversation);
         let project_root =
             derive_effective_project_root(base_project_root, worktree_id, init.session_props);
+        let available_commands =
+            derive_available_commands(thread_target, snapshot, catalog, model.harness);
         let composer = build_composer_signals(ComposerSignalsInit {
             role: init.role,
             project_id,
@@ -513,6 +527,7 @@ impl ActionCtx {
             catalog_refreshing,
             model,
             draft_text,
+            available_commands,
             activity: thread.activity,
             sending,
             stopping,
@@ -628,6 +643,7 @@ impl ActionCtx {
             quotes: self.composer.quotes,
             attachments: self.composer.attachments,
             open_popover: self.composer.open_popover,
+            command_error: self.composer.command_error,
             schedules_menu_open: self.schedules_menu_open,
             worktree_menu_open: self.worktree_menu_open,
             pending_worktree: self.pending_worktree,
@@ -1161,7 +1177,7 @@ fn ChatSessionView(
                     </Show>
                     <ManagerComposer
                         role=role
-                        signals=ctx.composer
+                        signals=StoredValue::new(ctx.composer)
                         updating_worktree=ctx.updating_worktree
                         actions=composer_actions
                     />
@@ -1735,6 +1751,7 @@ fn enter_new_chat(ctx: &ActionCtx, pid: &str, worktree: WorktreeChoice) {
         }
     }
     ctx.pending_worktree.set(worktree);
+    ctx.composer.command_error.set(None);
     ctx.spine_ui.reset();
     switch_thread_target(ctx.thread_target, ctx.thread_epoch, ThreadTarget::NewChat);
     let stored = load_project_selection(ctx.role, pid);
@@ -1785,6 +1802,7 @@ fn setup_project_reset_and_launch(
             targets.quotes.set(Vec::new());
             targets.attachments.reset_for_project_switch(&pid);
             targets.open_popover.set(ComposerPopover::None);
+            targets.command_error.set(None);
             targets.schedules_menu_open.set(false);
             targets.worktree_menu_open.set(false);
             targets.stop_vm_confirm_open.set(false);
@@ -1895,6 +1913,7 @@ fn setup_session_url_sync(
             if let Some(next_target) =
                 resolve_inbound_url_thread_target(prev_cid, current.1, current_target, active_cid)
             {
+                ctx.composer.command_error.set(None);
                 ctx.spine_ui.reset();
                 switch_thread_target(ctx.thread_target, ctx.thread_epoch, next_target);
             }
@@ -2707,6 +2726,7 @@ impl ActionCtx {
                 .update(|prefs| prefs.record_recent(picked.harness.clone(), &picked.id));
             let pid = ctx.thread.project_id.get_untracked();
             remember_project_selection(ctx.role, &pid, &picked.harness, &picked.id, next_effort);
+            ctx.composer.command_error.set(None);
             open_popover.set(ComposerPopover::None);
             persist_conversation_settings(&ctx, picked.harness, picked.id, next_effort);
         });
@@ -2833,53 +2853,42 @@ impl ActionCtx {
             }
             let draft = ctx.composer.draft_text.get_untracked();
             let quotes = ctx.composer.quotes.get_untracked();
-            let content = compose_message_content(&quotes, &draft);
-            if content.trim().is_empty() && !ctx.composer.attachments.has_ready_untracked() {
+            ctx.composer.command_error.set(None);
+            if let Some(parsed) = parse_slash_command_input(&draft) {
+                if !quotes.is_empty() || ctx.composer.attachments.has_ready_untracked() {
+                    ctx.composer.dismissed_slash_draft.set(Some(draft));
+                    ctx.composer
+                        .command_error
+                        .set(Some(String::from(SLASH_COMMAND_EXTRAS_ERROR)));
+                    return;
+                }
+                if ctx.thread.activity.get_untracked().is_active() {
+                    ctx.composer.dismissed_slash_draft.set(Some(draft));
+                    ctx.composer
+                        .command_error
+                        .set(Some(String::from(SLASH_COMMAND_BUSY_ERROR)));
+                    return;
+                }
+                dispatch_slash_command_from_composer(
+                    &ctx,
+                    pid,
+                    origin_thread,
+                    origin_epoch,
+                    target_conv_id,
+                    draft,
+                    parsed,
+                );
                 return;
             }
-            let staged_attachments = ctx.composer.attachments.take_ready_for_send();
-            let attachment_ids = staged_attachments.attachment_ids();
-            let saved = SavedComposerInput {
+            dispatch_message_from_composer(
+                &ctx,
+                pid,
+                origin_thread,
+                origin_epoch,
+                target_conv_id,
                 draft,
                 quotes,
-                attachments: staged_attachments,
-            };
-            let origin_draft_key = ctx.draft_key.get_untracked();
-            let pending_materialization = target_conv_id
-                .is_none()
-                .then(|| ctx.materializer.claim_for_send(ctx.role, &pid))
-                .flatten();
-            let req = build_send_request(&ctx, target_conv_id, content, attachment_ids);
-            let session_worktree_fields = capture_session_worktree_fields(&ctx, target_conv_id);
-            ctx.composer.draft_text.set(String::new());
-            if let Some(key) = &origin_draft_key {
-                save_chat_draft(ctx.role, &key.project_id, key.conversation_id, "");
-            }
-            ctx.composer.quotes.set(Vec::new());
-            ctx.sending_targets
-                .maybe_update(|pending| pending.insert((pid.clone(), origin_thread)));
-            ctx.composer.open_popover.set(ComposerPopover::None);
-            ctx.worktree_menu_open.set(false);
-            spawn_local(async move {
-                let (mut req, materialized_conv, outcome) = dispatch_conversation_send(
-                    &ctx,
-                    &pid,
-                    origin_epoch,
-                    req,
-                    pending_materialization,
-                    session_worktree_fields,
-                )
-                .await;
-                let origin = SendOrigin {
-                    project_id: &pid,
-                    thread: origin_thread,
-                    epoch: origin_epoch,
-                    draft_key: origin_draft_key.as_ref(),
-                    materialized: materialized_conv,
-                    requested_harness: req.harness.take(),
-                };
-                handle_send_outcome(&ctx, origin, saved, outcome);
-            });
+            );
         })
     }
 
@@ -3071,6 +3080,9 @@ impl ActionCtx {
                         if spine_ui.expanded.try_get_untracked().is_some() {
                             spine_ui.reset();
                         }
+                        if !composer.command_error.is_disposed() {
+                            composer.command_error.set(None);
+                        }
                         if starts_turn && !awaiting_run_snapshot.is_disposed() {
                             awaiting_run_snapshot.maybe_update(|pending| {
                                 pending.insert((pid.clone(), resp.conversation.id))
@@ -3254,6 +3266,7 @@ impl ActionCtx {
             ProjectUiState::update(&pid, |state| {
                 state.set_chat_conversation_id(ctx.role, Some(cid));
             });
+            ctx.composer.command_error.set(None);
             ctx.spine_ui.reset();
             switch_thread_target(
                 ctx.thread_target,
@@ -3544,6 +3557,9 @@ fn apply_transferred_conversation(
         }
         if target_pid == current_pid {
             if !ctx.thread_target.is_disposed() {
+                if !ctx.composer.command_error.is_disposed() {
+                    ctx.composer.command_error.set(None);
+                }
                 ctx.spine_ui.reset();
                 switch_thread_target(
                     ctx.thread_target,
@@ -3585,6 +3601,7 @@ fn clear_snapshot_active_fields(resp: &mut ManagerConversationResponse) {
     resp.subagents.clear();
     resp.recovery = None;
     resp.owning_vm = None;
+    resp.available_commands.clear();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3653,6 +3670,7 @@ fn apply_deleted_conversation(
         ctx.composer.quotes.set(Vec::new());
         ctx.composer.attachments.clear();
         ctx.composer.open_popover.set(ComposerPopover::None);
+        ctx.composer.command_error.set(None);
         ctx.quote_popover.set(None);
         ctx.pinned_to_bottom.set(true);
         ctx.set_stopping.set(false);
@@ -3726,7 +3744,7 @@ fn prune_conversation_from_list(conversations: &mut Vec<ManagerConversationDto>,
 struct SavedComposerInput {
     draft: String,
     quotes: Vec<String>,
-    attachments: StagedSendAttachments,
+    attachments: Option<StagedSendAttachments>,
 }
 
 fn join_in_flight_materialization(ctx: &ActionCtx, pid: &str) {
@@ -4059,6 +4077,34 @@ struct SessionWorktreeCreateArgs {
     on_worktrees_changed: Callback<()>,
 }
 
+fn derive_available_commands(
+    thread_target: RwSignal<ThreadTarget>,
+    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+    catalog: ReadSignal<Option<ManagerCatalogResponse>>,
+    selected_harness: ReadSignal<Option<HarnessId>>,
+) -> Memo<Vec<SlashCommandDescriptor>> {
+    Memo::new(move |_| {
+        let target = thread_target.get();
+        let harness = selected_harness.get();
+        catalog.with(|cat| {
+            if target == ThreadTarget::NewChat {
+                resolve_available_commands(None, cat.as_ref(), harness.as_ref())
+            } else {
+                snapshot.with(|snap| {
+                    let matching_snap = snap.as_ref().filter(|resp| {
+                        !matches!(
+                            target,
+                            ThreadTarget::Selected(cid)
+                                if resp.active_conversation.as_ref().map(|c| c.id) != Some(cid)
+                        )
+                    });
+                    resolve_available_commands(matching_snap, cat.as_ref(), harness.as_ref())
+                })
+            }
+        })
+    })
+}
+
 fn build_send_request(
     ctx: &ActionCtx,
     target_conv_id: Option<i64>,
@@ -4076,6 +4122,262 @@ fn build_send_request(
         reasoning_effort: (effort != ReasoningEffortLevel::Unknown).then_some(effort),
         attachment_ids,
     }
+}
+
+fn build_slash_command_request(
+    ctx: &ActionCtx,
+    target_conv_id: Option<i64>,
+    parsed: ParsedSlashCommand,
+) -> SendSlashCommandRequest {
+    let harness = ctx.model.harness.get_untracked();
+    let model = ctx.model.model_id.get_untracked();
+    let effort = ctx.model.effort.get_untracked();
+    SendSlashCommandRequest {
+        conversation_id: target_conv_id,
+        name: parsed.name,
+        args: parsed.args,
+        harness,
+        model: (!model.is_empty()).then_some(model),
+        reasoning_effort: (effort != ReasoningEffortLevel::Unknown).then_some(effort),
+    }
+}
+
+fn dispatch_message_from_composer(
+    ctx: &ActionCtx,
+    pid: String,
+    origin_thread: ThreadTarget,
+    origin_epoch: u64,
+    target_conv_id: Option<i64>,
+    draft: String,
+    quotes: Vec<String>,
+) {
+    let ctx = *ctx;
+    let content = compose_message_content(&quotes, &draft);
+    if content.trim().is_empty() && !ctx.composer.attachments.has_ready_untracked() {
+        return;
+    }
+    let staged_attachments = ctx.composer.attachments.take_ready_for_send();
+    let attachment_ids = staged_attachments.attachment_ids();
+    let saved = SavedComposerInput {
+        draft,
+        quotes,
+        attachments: Some(staged_attachments),
+    };
+    let origin_draft_key = ctx.draft_key.get_untracked();
+    let pending_materialization = target_conv_id
+        .is_none()
+        .then(|| ctx.materializer.claim_for_send(ctx.role, &pid))
+        .flatten();
+    let req = build_send_request(&ctx, target_conv_id, content, attachment_ids);
+    let session_worktree_fields = capture_session_worktree_fields(&ctx, target_conv_id);
+    ctx.composer.draft_text.set(String::new());
+    if let Some(key) = &origin_draft_key {
+        save_chat_draft(ctx.role, &key.project_id, key.conversation_id, "");
+    }
+    ctx.composer.quotes.set(Vec::new());
+    ctx.sending_targets
+        .maybe_update(|pending| pending.insert((pid.clone(), origin_thread)));
+    ctx.composer.open_popover.set(ComposerPopover::None);
+    ctx.worktree_menu_open.set(false);
+    spawn_local(async move {
+        let (mut req, materialized_conv, outcome) = dispatch_conversation_send(
+            &ctx,
+            &pid,
+            origin_epoch,
+            req,
+            pending_materialization,
+            session_worktree_fields,
+        )
+        .await;
+        let origin = SendOrigin {
+            project_id: &pid,
+            thread: origin_thread,
+            epoch: origin_epoch,
+            draft_key: origin_draft_key.as_ref(),
+            materialized: materialized_conv,
+            requested_harness: req.harness.take(),
+        };
+        handle_send_outcome(
+            &ctx,
+            origin,
+            saved,
+            outcome.map(|resp| resp.conversation_id),
+            SendErrorDisplay::Toast,
+        );
+    });
+}
+
+fn dispatch_slash_command_from_composer(
+    ctx: &ActionCtx,
+    pid: String,
+    origin_thread: ThreadTarget,
+    origin_epoch: u64,
+    target_conv_id: Option<i64>,
+    draft: String,
+    parsed: ParsedSlashCommand,
+) {
+    if ctx.role == ChatSurfaceRole::CodingSession
+        && target_conv_id.is_none()
+        && ctx.composer.catalog.with_untracked(Option::is_some)
+    {
+        let available = ctx.composer.available_commands.get_untracked();
+        let selected_harness = ctx.model.harness.get_untracked();
+        let harness_name = ctx.composer.catalog.with_untracked(|cat| {
+            resolve_harness_display_name(cat.as_ref(), selected_harness.as_ref())
+        });
+        if let Some(error) =
+            validate_new_session_slash_command(&parsed, &available, harness_name.as_deref())
+        {
+            ctx.composer.dismissed_slash_draft.set(Some(draft));
+            ctx.composer.command_error.set(Some(error));
+            return;
+        }
+    }
+    let ctx = *ctx;
+    let saved = SavedComposerInput {
+        draft,
+        quotes: Vec::new(),
+        attachments: None,
+    };
+    let origin_draft_key = ctx.draft_key.get_untracked();
+    let pending_materialization = target_conv_id
+        .is_none()
+        .then(|| ctx.materializer.claim_for_send(ctx.role, &pid))
+        .flatten();
+    let req = build_slash_command_request(&ctx, target_conv_id, parsed);
+    let session_worktree_fields = capture_session_worktree_fields(&ctx, target_conv_id);
+    ctx.composer.draft_text.set(String::new());
+    if let Some(key) = &origin_draft_key {
+        save_chat_draft(ctx.role, &key.project_id, key.conversation_id, "");
+    }
+    ctx.sending_targets
+        .maybe_update(|pending| pending.insert((pid.clone(), origin_thread)));
+    ctx.composer.open_popover.set(ComposerPopover::None);
+    ctx.worktree_menu_open.set(false);
+    spawn_local(async move {
+        let (mut req, materialized_conv, outcome) = dispatch_slash_command_send(
+            &ctx,
+            &pid,
+            origin_epoch,
+            req,
+            pending_materialization,
+            session_worktree_fields,
+        )
+        .await;
+        let origin = SendOrigin {
+            project_id: &pid,
+            thread: origin_thread,
+            epoch: origin_epoch,
+            draft_key: origin_draft_key.as_ref(),
+            materialized: materialized_conv,
+            requested_harness: req.harness.take(),
+        };
+        handle_send_outcome(
+            &ctx,
+            origin,
+            saved,
+            outcome.map(|resp| resp.conversation.id),
+            SendErrorDisplay::InlineCommandError,
+        );
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendErrorDisplay {
+    Toast,
+    InlineCommandError,
+}
+
+struct SendConversationSelection<'a> {
+    harness: Option<&'a HarnessId>,
+    model: Option<&'a str>,
+    reasoning_effort: Option<ReasoningEffortLevel>,
+}
+
+enum EnsureSendConversation {
+    Ready(Option<ManagerConversationDto>),
+    Failed {
+        materialized: Option<ManagerConversationDto>,
+        error: ClientApiError,
+    },
+}
+
+async fn ensure_send_conversation(
+    ctx: &ActionCtx,
+    pid: &str,
+    origin_epoch: u64,
+    conversation_id: &mut Option<i64>,
+    selection: SendConversationSelection<'_>,
+    pending_materialization: Option<MaterializationWaiter>,
+    session_worktree_fields: Option<SessionWorktreeCreateArgs>,
+) -> EnsureSendConversation {
+    let mut materialized_conv = None;
+    if let Some(waiter) = pending_materialization
+        && let MaterializationOutcome::Created {
+            mut conversation, ..
+        } = waiter.await
+    {
+        *conversation_id = Some(conversation.id);
+        if ctx.role == ChatSurfaceRole::CodingSession
+            && let Some(fields) = &session_worktree_fields
+            && let Some(patch_req) =
+                worktree_reconciliation_request(&fields.choice, conversation.worktree_id.as_deref())
+        {
+            match api::update_session_worktree(pid, conversation.id, &patch_req).await {
+                Ok(updated) => {
+                    if patch_req.create_worktree {
+                        fields.on_worktrees_changed.run(());
+                    }
+                    reset_pending_worktree_if_same_origin(ctx, pid, origin_epoch);
+                    conversation = updated.conversation;
+                }
+                Err(error) => {
+                    return EnsureSendConversation::Failed {
+                        materialized: Some(conversation),
+                        error,
+                    };
+                }
+            }
+        }
+        materialized_conv = Some(conversation);
+    }
+    if ctx.role == ChatSurfaceRole::CodingSession && conversation_id.is_none() {
+        let (worktree_id, branch, create_worktree, on_worktrees_changed) =
+            match session_worktree_fields {
+                Some(fields) => (
+                    fields.worktree_id,
+                    fields.branch,
+                    fields.create_worktree,
+                    Some(fields.on_worktrees_changed),
+                ),
+                None => (None, None, false, None),
+            };
+        let create_req = CreateManagerConversationRequest {
+            harness: selection.harness.cloned(),
+            model: selection.model.map(str::to_owned),
+            reasoning_effort: selection.reasoning_effort,
+            worktree_id,
+            branch,
+            create_worktree,
+        };
+        match api::create_conversation(ctx.role, pid, &create_req).await {
+            Ok(created) => {
+                if create_worktree && let Some(on_changed) = on_worktrees_changed {
+                    on_changed.run(());
+                }
+                reset_pending_worktree_if_same_origin(ctx, pid, origin_epoch);
+                *conversation_id = Some(created.conversation.id);
+                materialized_conv = Some(created.conversation);
+            }
+            Err(error) => {
+                return EnsureSendConversation::Failed {
+                    materialized: None,
+                    error,
+                };
+            }
+        }
+    }
+    EnsureSendConversation::Ready(materialized_conv)
 }
 
 fn capture_session_worktree_fields(
@@ -4121,63 +4423,65 @@ async fn dispatch_conversation_send(
     Option<ManagerConversationDto>,
     Result<beamshift_contracts::SendManagerMessageResponse, ClientApiError>,
 ) {
-    let mut materialized_conv = None;
-    if let Some(waiter) = pending_materialization
-        && let MaterializationOutcome::Created {
-            mut conversation, ..
-        } = waiter.await
-    {
-        req.conversation_id = Some(conversation.id);
-        if ctx.role == ChatSurfaceRole::CodingSession
-            && let Some(fields) = &session_worktree_fields
-            && let Some(patch_req) =
-                worktree_reconciliation_request(&fields.choice, conversation.worktree_id.as_deref())
-        {
-            match api::update_session_worktree(pid, conversation.id, &patch_req).await {
-                Ok(updated) => {
-                    if patch_req.create_worktree {
-                        fields.on_worktrees_changed.run(());
-                    }
-                    reset_pending_worktree_if_same_origin(ctx, pid, origin_epoch);
-                    conversation = updated.conversation;
-                }
-                Err(err) => return (req, Some(conversation), Err(err)),
-            }
-        }
-        materialized_conv = Some(conversation);
-    }
-    if ctx.role == ChatSurfaceRole::CodingSession && req.conversation_id.is_none() {
-        let (worktree_id, branch, create_worktree, on_worktrees_changed) =
-            match session_worktree_fields {
-                Some(fields) => (
-                    fields.worktree_id,
-                    fields.branch,
-                    fields.create_worktree,
-                    Some(fields.on_worktrees_changed),
-                ),
-                None => (None, None, false, None),
-            };
-        let create_req = CreateManagerConversationRequest {
-            harness: req.harness.clone(),
-            model: req.model.clone(),
+    let materialized_conv = match ensure_send_conversation(
+        ctx,
+        pid,
+        origin_epoch,
+        &mut req.conversation_id,
+        SendConversationSelection {
+            harness: req.harness.as_ref(),
+            model: req.model.as_deref(),
             reasoning_effort: req.reasoning_effort,
-            worktree_id,
-            branch,
-            create_worktree,
-        };
-        match api::create_conversation(ctx.role, pid, &create_req).await {
-            Ok(created) => {
-                if create_worktree && let Some(on_changed) = on_worktrees_changed {
-                    on_changed.run(());
-                }
-                reset_pending_worktree_if_same_origin(ctx, pid, origin_epoch);
-                req.conversation_id = Some(created.conversation.id);
-                materialized_conv = Some(created.conversation);
-            }
-            Err(err) => return (req, None, Err(err)),
-        }
-    }
+        },
+        pending_materialization,
+        session_worktree_fields,
+    )
+    .await
+    {
+        EnsureSendConversation::Ready(conv) => conv,
+        EnsureSendConversation::Failed {
+            materialized,
+            error,
+        } => return (req, materialized, Err(error)),
+    };
     let outcome = api::send_conversation_message(ctx.role, pid, &req).await;
+    (req, materialized_conv, outcome)
+}
+
+async fn dispatch_slash_command_send(
+    ctx: &ActionCtx,
+    pid: &str,
+    origin_epoch: u64,
+    mut req: SendSlashCommandRequest,
+    pending_materialization: Option<MaterializationWaiter>,
+    session_worktree_fields: Option<SessionWorktreeCreateArgs>,
+) -> (
+    SendSlashCommandRequest,
+    Option<ManagerConversationDto>,
+    Result<beamshift_contracts::SendSlashCommandResponse, ClientApiError>,
+) {
+    let materialized_conv = match ensure_send_conversation(
+        ctx,
+        pid,
+        origin_epoch,
+        &mut req.conversation_id,
+        SendConversationSelection {
+            harness: req.harness.as_ref(),
+            model: req.model.as_deref(),
+            reasoning_effort: req.reasoning_effort,
+        },
+        pending_materialization,
+        session_worktree_fields,
+    )
+    .await
+    {
+        EnsureSendConversation::Ready(conv) => conv,
+        EnsureSendConversation::Failed {
+            materialized,
+            error,
+        } => return (req, materialized, Err(error)),
+    };
+    let outcome = api::send_slash_command(ctx.role, pid, &req).await;
     (req, materialized_conv, outcome)
 }
 
@@ -4185,7 +4489,8 @@ fn handle_send_outcome(
     ctx: &ActionCtx,
     origin: SendOrigin<'_>,
     saved: SavedComposerInput,
-    outcome: Result<beamshift_contracts::SendManagerMessageResponse, ClientApiError>,
+    outcome: Result<i64, ClientApiError>,
+    error_display: SendErrorDisplay,
 ) {
     let pid = origin.project_id;
     let origin_thread = origin.thread;
@@ -4197,13 +4502,13 @@ fn handle_send_outcome(
             .maybe_update(|pending| pending.remove(&send_key));
     }
     match outcome {
-        Ok(resp) => {
+        Ok(conversation_id) => {
             drop(saved);
             let resp_deleted = is_conversation_deleting_or_deleted(
                 ctx.deleting_targets,
                 ctx.deleted_conversations,
                 pid,
-                resp.conversation_id,
+                conversation_id,
             );
             if resp_deleted {
                 return;
@@ -4213,7 +4518,7 @@ fn handle_send_outcome(
                 origin_thread.to_persisted(),
                 live_project.as_deref(),
                 ProjectUiState::load(pid).chat_target(ctx.role),
-                resp.conversation_id,
+                conversation_id,
             ) {
                 ProjectUiState::update(pid, |state| {
                     state.set_chat_conversation_id(ctx.role, Some(persist_id));
@@ -4225,16 +4530,16 @@ fn handle_send_outcome(
             }
             if !ctx.awaiting_run_snapshot.is_disposed() {
                 ctx.awaiting_run_snapshot
-                    .maybe_update(|pending| pending.insert((pid.to_owned(), resp.conversation_id)));
+                    .maybe_update(|pending| pending.insert((pid.to_owned(), conversation_id)));
             }
             if ctx.thread_epoch.try_get_untracked() == Some(origin.epoch) {
                 ProjectUiState::update(pid, |state| {
-                    state.set_chat_conversation_id(ctx.role, Some(resp.conversation_id));
+                    state.set_chat_conversation_id(ctx.role, Some(conversation_id));
                 });
                 if !try_switch_thread_target(
                     ctx.thread_target,
                     ctx.thread_epoch,
-                    ThreadTarget::Selected(resp.conversation_id),
+                    ThreadTarget::Selected(conversation_id),
                 ) || ctx.pinned_to_bottom.try_set(true).is_some()
                 {
                     return;
@@ -4247,7 +4552,7 @@ fn handle_send_outcome(
                 .update(|rev| *rev = rev.wrapping_add(1));
         }
         Err(err) => {
-            handle_send_error(ctx, origin, same_project, saved, &err);
+            handle_send_error(ctx, origin, same_project, saved, &err, error_display);
         }
     }
 }
@@ -4258,7 +4563,14 @@ fn handle_send_error(
     same_project: bool,
     saved: SavedComposerInput,
     err: &ClientApiError,
+    error_display: SendErrorDisplay,
 ) {
+    let still_on_origin = same_project
+        && if origin.materialized.is_some() {
+            ctx.thread_epoch.try_get_untracked() == Some(origin.epoch)
+        } else {
+            ctx.draft_key.try_get_untracked().flatten().as_ref() == origin.draft_key
+        };
     let origin_deleted = origin
         .draft_key
         .and_then(|key| key.conversation_id.map(|cid| (&key.project_id, cid)))
@@ -4271,18 +4583,35 @@ fn handle_send_error(
             )
         });
     if origin_deleted {
-        saved.attachments.discard_on_server();
+        if let Some(attachments) = saved.attachments {
+            attachments.discard_on_server();
+        }
     } else if let Some(created) = origin.materialized.take() {
-        restore_failed_send_into_materialized(ctx, &origin, same_project, created, saved);
+        restore_failed_send_into_materialized(
+            ctx,
+            &origin,
+            same_project,
+            still_on_origin,
+            created,
+            saved,
+        );
     } else {
         restore_failed_send_draft(
             ctx.role,
-            ctx.composer,
-            ctx.draft_key,
-            same_project,
+            &ctx.composer,
+            still_on_origin,
             origin.draft_key,
             saved,
         );
+    }
+    if still_on_origin
+        && !origin_deleted
+        && error_display == SendErrorDisplay::InlineCommandError
+        && !ctx.composer.dismissed_slash_draft.is_disposed()
+        && let Some(restored) = ctx.composer.draft_text.try_get_untracked()
+        && !restored.is_empty()
+    {
+        ctx.composer.dismissed_slash_draft.set(Some(restored));
     }
     if same_project
         && !origin_deleted
@@ -4291,7 +4620,16 @@ fn handle_send_error(
             consent_ctx.handle_consent_required_error(err, origin.requested_harness, None)
         })
     {
-        ctx.show_toast.run((err.to_string(), true));
+        match error_display {
+            SendErrorDisplay::InlineCommandError
+                if still_on_origin && !ctx.composer.command_error.is_disposed() =>
+            {
+                ctx.composer.command_error.set(Some(err.to_string()));
+            }
+            SendErrorDisplay::Toast | SendErrorDisplay::InlineCommandError => {
+                ctx.show_toast.run((err.to_string(), true));
+            }
+        }
     }
 }
 
@@ -4299,13 +4637,12 @@ fn restore_failed_send_into_materialized(
     ctx: &ActionCtx,
     origin: &SendOrigin<'_>,
     same_project: bool,
+    still_on_origin: bool,
     created: ManagerConversationDto,
     saved: SavedComposerInput,
 ) {
     let pid = origin.project_id;
     let created_id = created.id;
-    let still_on_origin =
-        same_project && ctx.thread_epoch.try_get_untracked() == Some(origin.epoch);
     if still_on_origin {
         let live_draft = ctx
             .composer
@@ -4337,7 +4674,7 @@ fn restore_failed_send_into_materialized(
         if !target_draft.is_empty() {
             drop(ctx.composer.draft_text.try_set(target_draft));
         }
-        restore_composer_extras_after_failed_send(ctx.composer, saved.quotes, saved.attachments);
+        restore_composer_extras_after_failed_send(&ctx.composer, saved.quotes, saved.attachments);
         return;
     }
 
@@ -4374,18 +4711,19 @@ fn restore_failed_send_into_materialized(
             }
         });
     }
-    saved.attachments.discard_on_server();
+    if let Some(attachments) = saved.attachments {
+        attachments.discard_on_server();
+    }
 }
 
 fn restore_failed_send_draft(
     role: ChatSurfaceRole,
-    composer: ComposerSignals,
-    draft_key: Memo<Option<DraftKey>>,
-    same_project: bool,
+    composer: &ComposerSignals,
+    still_on_origin: bool,
     origin_draft_key: Option<&DraftKey>,
     saved: SavedComposerInput,
 ) {
-    if same_project && draft_key.try_get_untracked().flatten().as_ref() == origin_draft_key {
+    if still_on_origin {
         restore_composer_after_failed_send(composer, saved);
     } else {
         if let Some(key) = origin_draft_key
@@ -4394,11 +4732,13 @@ fn restore_failed_send_draft(
         {
             save_chat_draft(role, &key.project_id, key.conversation_id, &saved.draft);
         }
-        saved.attachments.discard_on_server();
+        if let Some(attachments) = saved.attachments {
+            attachments.discard_on_server();
+        }
     }
 }
 
-fn restore_composer_after_failed_send(composer: ComposerSignals, saved: SavedComposerInput) {
+fn restore_composer_after_failed_send(composer: &ComposerSignals, saved: SavedComposerInput) {
     if let Some(cur_draft) = composer.draft_text.try_get_untracked()
         && cur_draft.trim().is_empty()
         && !saved.draft.is_empty()
@@ -4409,9 +4749,9 @@ fn restore_composer_after_failed_send(composer: ComposerSignals, saved: SavedCom
 }
 
 fn restore_composer_extras_after_failed_send(
-    composer: ComposerSignals,
+    composer: &ComposerSignals,
     quotes: Vec<String>,
-    attachments: StagedSendAttachments,
+    attachments: Option<StagedSendAttachments>,
 ) {
     if let Some(cur_quotes) = composer.quotes.try_get_untracked()
         && cur_quotes.is_empty()
@@ -4419,7 +4759,9 @@ fn restore_composer_extras_after_failed_send(
     {
         drop(composer.quotes.try_set(quotes));
     }
-    composer.attachments.restore_after_failed_send(attachments);
+    if let Some(staged) = attachments {
+        composer.attachments.restore_after_failed_send(staged);
+    }
 }
 
 fn build_withdraw_callback(

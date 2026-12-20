@@ -3,6 +3,7 @@
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Awaiting, Block, BlockId, BlockPayload, GateOutcome, Role, StatusKind,
 };
+use beamshift_core::manager_catalog::COMPACT_COMMAND_NAME;
 
 use crate::agency::ledger_facts::{approval_decision, find_block, gate_outcome, is_call_resolved};
 use crate::agency::{Agency, CursorStep, WorkRequest};
@@ -25,7 +26,7 @@ impl Agency for Block {
             | BlockPayload::SubagentNotification { .. }
             | BlockPayload::TurnRetry { .. } => Some(Awaiting::Model),
             BlockPayload::SlashCommand { name, .. } => {
-                let compacted_after = name == "compact"
+                let compacted_after = name == COMPACT_COMMAND_NAME
                     && ledger.iter().any(|candidate| {
                         candidate.id > self.id
                             && matches!(
@@ -940,5 +941,187 @@ mod tests {
             &lagging_cursor_conv,
             &idle_with_unprocessed_title
         ));
+    }
+
+    #[test]
+    fn slash_command_fires_model_turn_and_settles_on_command_output_or_silent_output() {
+        let cmd = make_block(
+            1,
+            BlockPayload::SlashCommand {
+                name: String::from("review"),
+                args: String::from("src/lib.rs"),
+                harness: String::from("pi"),
+            },
+        );
+        let pending_blocks = vec![cmd.clone()];
+        let pending_conv = make_conversation(1);
+
+        assert!(!cmd.frontier_transparent());
+        assert_eq!(cmd.awaiting(&pending_blocks), Some(Awaiting::Model));
+        assert!(ratchet::evaluate(&pending_conv, &pending_blocks).fires_model_turn());
+        assert!(!send_admissible(&pending_conv, &pending_blocks));
+
+        let with_output = vec![
+            cmd.clone(),
+            make_block(
+                2,
+                BlockPayload::CommandOutput {
+                    content: String::from("No issues found."),
+                    is_error: false,
+                },
+            ),
+        ];
+        let output_conv = make_conversation(2);
+        assert!(!with_output[1].frontier_transparent());
+        assert_eq!(with_output[1].awaiting(&with_output), Some(Awaiting::User));
+        assert!(!ratchet::evaluate(&output_conv, &with_output).fires_model_turn());
+        assert!(send_admissible(&output_conv, &with_output));
+
+        let with_silent_output = vec![
+            cmd,
+            make_block(
+                2,
+                BlockPayload::CommandOutput {
+                    content: String::new(),
+                    is_error: false,
+                },
+            ),
+        ];
+        let silent_conv = make_conversation(2);
+        assert_eq!(
+            with_silent_output[1].awaiting(&with_silent_output),
+            Some(Awaiting::User)
+        );
+        assert!(!ratchet::evaluate(&silent_conv, &with_silent_output).fires_model_turn());
+        assert!(send_admissible(&silent_conv, &with_silent_output));
+    }
+
+    #[test]
+    fn compact_slash_command_settles_on_compacted_status_but_other_commands_do_not() {
+        let compact_cmd = make_block(
+            1,
+            BlockPayload::SlashCommand {
+                name: String::from("compact"),
+                args: String::new(),
+                harness: String::from("pi"),
+            },
+        );
+        let compacted = make_block(
+            2,
+            BlockPayload::Status {
+                kind: StatusKind::Compacted {
+                    cause: CompactionCause::Manual,
+                },
+            },
+        );
+        let settled_blocks = vec![compact_cmd.clone(), compacted.clone()];
+        let settled_conv = make_conversation(2);
+
+        assert_eq!(compact_cmd.awaiting(&settled_blocks), Some(Awaiting::User));
+        let settled_plan = ratchet::evaluate(&settled_conv, &settled_blocks);
+        assert_eq!(
+            settled_plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::User)
+            }
+        );
+        assert!(!settled_plan.fires_model_turn());
+        assert!(send_admissible(&settled_conv, &settled_blocks));
+
+        let other_cmd = make_block(
+            1,
+            BlockPayload::SlashCommand {
+                name: String::from("review"),
+                args: String::new(),
+                harness: String::from("pi"),
+            },
+        );
+        let still_pending = vec![other_cmd.clone(), compacted];
+        let pending_conv = make_conversation(2);
+        assert_eq!(other_cmd.awaiting(&still_pending), Some(Awaiting::Model));
+        assert!(ratchet::evaluate(&pending_conv, &still_pending).fires_model_turn());
+        assert!(!send_admissible(&pending_conv, &still_pending));
+    }
+
+    #[test]
+    fn slash_command_retry_and_queued_messages_follow_agency_rules() {
+        use crate::agency::turn_error::{RecoverableTail, recoverable_tail};
+
+        let failed = vec![
+            make_block(
+                1,
+                BlockPayload::SlashCommand {
+                    name: String::from("compact"),
+                    args: String::new(),
+                    harness: String::from("cc"),
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::TurnError {
+                    message: String::from("compaction failed"),
+                },
+            ),
+        ];
+        let failed_conv = make_conversation(2);
+        assert!(!ratchet::evaluate(&failed_conv, &failed).fires_model_turn());
+        assert!(send_admissible(&failed_conv, &failed));
+        assert_eq!(
+            recoverable_tail(&failed_conv, &failed),
+            Some(RecoverableTail::TurnError {
+                block_id: BlockId::new(2),
+            })
+        );
+
+        let mut retried = failed;
+        retried.push(make_block(
+            3,
+            BlockPayload::TurnRetry {
+                for_error_block_id: BlockId::new(2),
+            },
+        ));
+        let retry_conv = make_conversation(3);
+        assert!(ratchet::evaluate(&retry_conv, &retried).fires_model_turn());
+        assert!(!send_admissible(&retry_conv, &retried));
+
+        let with_queued = vec![
+            make_block(
+                1,
+                BlockPayload::SlashCommand {
+                    name: String::from("review"),
+                    args: String::new(),
+                    harness: String::from("pi"),
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::QueuedUserMessage {
+                    content: String::from("after review"),
+                    attachments: Vec::new(),
+                },
+            ),
+        ];
+        let queued_conv = make_conversation(2);
+        assert!(matches!(
+            queued_state(&queued_conv, &with_queued),
+            QueuedState::Deliverable(records) if records.len() == 1
+        ));
+        assert!(ratchet::evaluate(&queued_conv, &with_queued).fires_model_turn());
+
+        let mut after_output = with_queued;
+        after_output.push(make_block(
+            3,
+            BlockPayload::CommandOutput {
+                content: String::from("Looks good."),
+                is_error: false,
+            },
+        ));
+        let done_conv = make_conversation(3);
+        assert!(matches!(
+            queued_state(&done_conv, &after_output),
+            QueuedState::Deliverable(records) if records.len() == 1
+        ));
+        assert!(!ratchet::evaluate(&done_conv, &after_output).fires_model_turn());
+        assert!(send_admissible(&done_conv, &after_output));
     }
 }

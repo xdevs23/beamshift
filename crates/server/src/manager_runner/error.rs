@@ -83,37 +83,48 @@ pub enum ManagerRunnerError {
         operation: &'static str,
         source: AgentdBridgeError,
     },
+    UnseededSlashCommand,
+    CompactionRecordEmpty,
+    CommandOutputRecordEmpty,
     Cancelled,
+}
+
+impl ManagerRunnerError {
+    fn store_failure_label(&self) -> Option<(&'static str, &StoreError)> {
+        match self {
+            Self::LoadConversation { source } => Some(("Failed to load conversation", source)),
+            Self::LoadBlocks { source } => Some(("Failed to load conversation blocks", source)),
+            Self::LoadParentBlocks { source } => {
+                Some(("Failed to load parent conversation blocks", source))
+            }
+            Self::LoadProject { source } => Some(("Failed to load project", source)),
+            Self::LoadPrimaryWorktree { source } => {
+                Some(("Failed to load primary worktree", source))
+            }
+            Self::LoadWorktrees { source } => Some(("Failed to load project worktrees", source)),
+            Self::PersistWorktree { source } => {
+                Some(("Failed to persist conversation worktree", source))
+            }
+            Self::LoadSession { source } => Some(("Failed to load manager session state", source)),
+            Self::LoadParentSession { source } => {
+                Some(("Failed to load parent manager session state", source))
+            }
+            Self::LoadCatalog { source } => Some(("Failed to load manager model catalog", source)),
+            Self::LoadConsent { source } => Some(("Failed to load harness consent state", source)),
+            Self::AppendBlocks { source } => {
+                Some(("Failed to append manager ledger blocks", source))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ManagerRunnerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some((label, source)) = self.store_failure_label() {
+            return write!(formatter, "{label}: {source}");
+        }
         match self {
-            Self::LoadConversation { source } => {
-                write!(formatter, "Failed to load conversation: {source}")
-            }
-            Self::LoadBlocks { source } => {
-                write!(formatter, "Failed to load conversation blocks: {source}")
-            }
-            Self::LoadParentBlocks { source } => {
-                write!(
-                    formatter,
-                    "Failed to load parent conversation blocks: {source}"
-                )
-            }
-            Self::LoadProject { source } => write!(formatter, "Failed to load project: {source}"),
-            Self::LoadPrimaryWorktree { source } => {
-                write!(formatter, "Failed to load primary worktree: {source}")
-            }
-            Self::LoadWorktrees { source } => {
-                write!(formatter, "Failed to load project worktrees: {source}")
-            }
-            Self::PersistWorktree { source } => {
-                write!(
-                    formatter,
-                    "Failed to persist conversation worktree: {source}"
-                )
-            }
             Self::CodingProjectDirMissing { path } => {
                 write!(
                     formatter,
@@ -127,21 +138,6 @@ impl fmt::Display for ManagerRunnerError {
                 formatter.write_str("Project not found for manager conversation.")
             }
             Self::ConversationNotFound => formatter.write_str("Conversation not found."),
-            Self::LoadSession { source } => {
-                write!(formatter, "Failed to load manager session state: {source}")
-            }
-            Self::LoadParentSession { source } => {
-                write!(
-                    formatter,
-                    "Failed to load parent manager session state: {source}"
-                )
-            }
-            Self::LoadCatalog { source } => {
-                write!(formatter, "Failed to load manager model catalog: {source}")
-            }
-            Self::LoadConsent { source } => {
-                write!(formatter, "Failed to load harness consent state: {source}")
-            }
             Self::UnknownHarness { harness } => {
                 write!(
                     formatter,
@@ -155,12 +151,6 @@ impl fmt::Display for ManagerRunnerError {
                 write!(
                     formatter,
                     "{display_name} ({harness}) requires consent before running. Enable it in Harness access.",
-                )
-            }
-            Self::AppendBlocks { source } => {
-                write!(
-                    formatter,
-                    "Failed to append manager ledger blocks: {source}"
                 )
             }
             Self::BlockingTask { operation, source } => {
@@ -179,7 +169,28 @@ impl fmt::Display for ManagerRunnerError {
             Self::Agentd { operation, source } => {
                 write!(formatter, "Manager agentd {operation} failed: {source}")
             }
+            Self::UnseededSlashCommand => formatter.write_str(
+                "Send a message first to initialize this resumed or switched session before running a slash command.",
+            ),
+            Self::CompactionRecordEmpty => {
+                formatter.write_str("Failed to record context compaction block.")
+            }
+            Self::CommandOutputRecordEmpty => {
+                formatter.write_str("Failed to record slash command output block.")
+            }
             Self::Cancelled => formatter.write_str("Manager turn was cancelled."),
+            Self::LoadConversation { .. }
+            | Self::LoadBlocks { .. }
+            | Self::LoadParentBlocks { .. }
+            | Self::LoadProject { .. }
+            | Self::LoadPrimaryWorktree { .. }
+            | Self::LoadWorktrees { .. }
+            | Self::PersistWorktree { .. }
+            | Self::LoadSession { .. }
+            | Self::LoadParentSession { .. }
+            | Self::LoadCatalog { .. }
+            | Self::LoadConsent { .. }
+            | Self::AppendBlocks { .. } => Ok(()),
         }
     }
 }
@@ -211,6 +222,9 @@ impl Error for ManagerRunnerError {
             | Self::HarnessConsentRequired { .. }
             | Self::InvalidPathEncoding { .. }
             | Self::InvalidAttachmentName { .. }
+            | Self::UnseededSlashCommand
+            | Self::CompactionRecordEmpty
+            | Self::CommandOutputRecordEmpty
             | Self::Cancelled => None,
         }
     }

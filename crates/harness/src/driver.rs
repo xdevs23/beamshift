@@ -175,7 +175,7 @@ pub struct HarnessModel {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HarnessDiscovery {
     pub models: Vec<HarnessModel>,
-    pub commands: Vec<SlashCommandDescriptor>,
+    pub commands: Option<Vec<SlashCommandDescriptor>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,9 +219,7 @@ pub struct DriverTurnEvent {
 pub trait TurnEventSink: Send + Sync {
     fn emit(&self, event: DriverTurnEvent);
 
-    fn update_commands(&self, commands: Vec<SlashCommandDescriptor>) {
-        drop(commands);
-    }
+    fn update_commands(&self, commands: Vec<SlashCommandDescriptor>);
 }
 
 pub enum SessionCommand {

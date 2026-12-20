@@ -3067,21 +3067,18 @@ fn coding_conversation_fork_and_title_generation_cover_coding_kind() -> Result<(
 }
 
 #[test]
-fn slash_command_blocks_and_catalog_commands_round_trip() -> Result<(), LedgerTestError> {
-    use beamshift_core::manager_catalog::{
-        CatalogCommand, CatalogWriteGate, ManagerCatalogStore, SlashCommandDescriptor,
-    };
-
+fn slash_command_blocks_round_trip() -> Result<(), LedgerTestError> {
     let dir = TempDirGuard::new("slash-commands-store")?;
     let store = SqliteStore::open(&dir.path)?;
     let project_id = ProjectId::new("proj-slash");
-    drop(store.create_project(&NewProject {
+    let created = store.create_project(&NewProject {
         id: project_id.clone(),
         name: String::from("Slash Test"),
         root_path: String::from("/tmp/slash-test"),
         source_kind: ProjectSourceKind::Local,
         remote_url: None,
-    })?);
+    })?;
+    assert_eq!(created.id, project_id);
     let conversation = store.create_conversation(&project_id)?;
 
     let ids = store.append_blocks(
@@ -3128,7 +3125,17 @@ fn slash_command_blocks_and_catalog_commands_round_trip() -> Result<(), LedgerTe
             is_error: true,
         }
     );
+    Ok(())
+}
 
+#[test]
+fn catalog_commands_round_trip_and_respect_consent_gate() -> Result<(), LedgerTestError> {
+    use beamshift_core::manager_catalog::{
+        CatalogCommand, CatalogWriteGate, ManagerCatalogStore, SlashCommandDescriptor,
+    };
+
+    let dir = TempDirGuard::new("catalog-commands-store")?;
+    let store = SqliteStore::open(&dir.path)?;
     let cc = HarnessId::parse("cc")?;
     let saved = store.replace_harness_commands_if_allowed(
         &cc,

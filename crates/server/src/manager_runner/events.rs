@@ -10,22 +10,21 @@ use beamshift_core::ledger::{
     Role, StatusKind, StreamId, StreamableBlockKind, StreamingDelta, StreamingKind,
 };
 use beamshift_core::manager_session::{HarnessSessionId, TurnId};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::manager_vm::ManagerVmLease;
 
-use super::ManagerRunner;
+use super::error::ManagerRunnerError;
 use super::prompt::ResolvedTurnConfig;
+use super::{ManagerRunner, StartedTurn};
 
 pub(super) const CANCELLED_TOOL_ERROR: &str = "Cancelled.";
 const EMPTY_RESPONSE_TURN_ERROR: &str =
     "Manager harness ended the turn without producing a response.";
 const UNFINISHED_TOOL_TURN_ERROR: &str =
     "Manager harness ended the turn with an unfinished tool call.";
-const SILENT_COMMAND_COMPLETED: &str = "Command completed.";
 
 enum ThinkingStreamState {
     Buffered(String),
@@ -41,6 +40,13 @@ enum ThinkingFinishAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum TurnDispatchKind {
+    #[default]
+    Prompt,
+    SlashCommand,
+}
+
 #[derive(Default)]
 pub(super) struct TurnStreamState {
     thinking_streams: HashMap<String, ThinkingStreamState>,
@@ -50,15 +56,15 @@ pub(super) struct TurnStreamState {
     unresolved_tool_calls: BTreeMap<BlockId, String>,
     appended_any_block: bool,
     emitted_assistant_text_since_tool: bool,
-    is_slash_command: bool,
+    dispatch_kind: TurnDispatchKind,
     failure_message: Option<String>,
     cancelled_by_harness: bool,
 }
 
 impl TurnStreamState {
-    fn for_turn(is_slash_command: bool) -> Self {
+    fn for_turn(dispatch_kind: TurnDispatchKind) -> Self {
         Self {
-            is_slash_command,
+            dispatch_kind,
             ..Self::default()
         }
     }
@@ -126,24 +132,21 @@ impl ManagerRunner {
         &self,
         conv_id: ConversationId,
         turn_id: &TurnId,
-        config: &ResolvedTurnConfig,
-        lease: &ManagerVmLease,
-        mut event_rx: mpsc::Receiver<HarnessTurnEvent>,
-        is_slash_command: bool,
+        mut started: StartedTurn,
         turn_cancel: &CancellationToken,
     ) -> TurnStreamState {
-        let mut state = TurnStreamState::for_turn(is_slash_command);
+        let mut state = TurnStreamState::for_turn(started.dispatch_kind);
         loop {
             let next_event = tokio::select! {
                 biased;
                 () = turn_cancel.cancelled() => {
-                    self.abort_cancelled_turn(conv_id, turn_id, lease.peer_id);
+                    self.abort_cancelled_turn(conv_id, turn_id, started.lease.peer_id);
                     break;
                 }
-                event = event_rx.recv() => event,
+                event = started.event_rx.recv() => event,
             };
             let Some(event) = next_event else {
-                self.forget_peer_session(lease.peer_id);
+                self.forget_peer_session(started.lease.peer_id);
                 if !turn_cancel.is_cancelled() {
                     state.failure_message = Some(String::from(
                         "Manager agent connection closed before the turn completed.",
@@ -157,13 +160,19 @@ impl ManagerRunner {
                     break;
                 }
                 HarnessTurnEvent::TurnFailed { message } => {
-                    self.forget_peer_session(lease.peer_id);
+                    self.forget_peer_session(started.lease.peer_id);
                     state.failure_message = Some(message);
                     break;
                 }
                 other => {
-                    self.apply_turn_event(conv_id, config, lease, &mut state, other)
-                        .await;
+                    self.apply_turn_event(
+                        conv_id,
+                        &started.config,
+                        &started.lease,
+                        &mut state,
+                        other,
+                    )
+                    .await;
                 }
             }
         }
@@ -182,6 +191,76 @@ impl ManagerRunner {
         conv_id: ConversationId,
         config: &ResolvedTurnConfig,
         lease: &ManagerVmLease,
+        state: &mut TurnStreamState,
+        event: HarnessTurnEvent,
+    ) {
+        match event {
+            HarnessTurnEvent::TextStart { .. }
+            | HarnessTurnEvent::TextDelta { .. }
+            | HarnessTurnEvent::TextEnd { .. }
+            | HarnessTurnEvent::ThinkingStart { .. }
+            | HarnessTurnEvent::ThinkingDelta { .. }
+            | HarnessTurnEvent::ThinkingEnd { .. } => {
+                self.apply_text_or_thinking_event(conv_id, state, event)
+                    .await;
+            }
+            HarnessTurnEvent::ToolCallStart { .. }
+            | HarnessTurnEvent::ToolCallDelta { .. }
+            | HarnessTurnEvent::ToolCallEnd { .. }
+            | HarnessTurnEvent::ToolResult { .. }
+            | HarnessTurnEvent::ToolError { .. } => {
+                self.apply_tool_event(conv_id, state, event).await;
+            }
+            HarnessTurnEvent::SessionUpdated { session_id } => {
+                self.record_peer_session(
+                    conv_id,
+                    config,
+                    lease,
+                    HarnessSessionId::new(session_id),
+                    None,
+                )
+                .await;
+            }
+            HarnessTurnEvent::ContextCompacted { reason } => {
+                match self
+                    .record_context_compacted(conv_id, compaction_reason_to_cause(reason))
+                    .await
+                {
+                    Ok(true) => {
+                        state.appended_any_block = true;
+                    }
+                    Ok(false) => {
+                        warn!(
+                            conversation_id = conv_id.as_i64(),
+                            "appending manager context compaction block returned no block ids"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            conversation_id = conv_id.as_i64(),
+                            error = &err as &dyn Error,
+                            "failed to append manager context compaction block"
+                        );
+                    }
+                }
+            }
+            HarnessTurnEvent::CommandOutput { content, is_error } => {
+                match self.record_command_output(conv_id, content, is_error).await {
+                    Ok(()) => {
+                        state.appended_any_block = true;
+                    }
+                    Err(err) => {
+                        state.failure_message = Some(err.to_string());
+                    }
+                }
+            }
+            HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. } => {}
+        }
+    }
+
+    async fn apply_text_or_thinking_event(
+        &self,
+        conv_id: ConversationId,
         state: &mut TurnStreamState,
         event: HarnessTurnEvent,
     ) {
@@ -253,51 +332,7 @@ impl ManagerRunner {
                     }
                 }
             }
-            HarnessTurnEvent::ToolCallStart { .. }
-            | HarnessTurnEvent::ToolCallDelta { .. }
-            | HarnessTurnEvent::ToolCallEnd { .. }
-            | HarnessTurnEvent::ToolResult { .. }
-            | HarnessTurnEvent::ToolError { .. } => {
-                self.apply_tool_event(conv_id, state, event).await;
-            }
-            HarnessTurnEvent::SessionUpdated { session_id } => {
-                self.record_peer_session(
-                    conv_id,
-                    config,
-                    lease,
-                    HarnessSessionId::new(session_id),
-                    None,
-                )
-                .await;
-            }
-            HarnessTurnEvent::ContextCompacted { reason } => {
-                self.record_context_compacted(conv_id, compaction_reason_to_cause(reason))
-                    .await;
-                state.appended_any_block = true;
-            }
-            HarnessTurnEvent::CommandOutput { content, is_error } => {
-                let block = NewBlock::visible(BlockPayload::CommandOutput { content, is_error });
-                match self.append_blocks(conv_id, vec![block]).await {
-                    Ok(ids) if !ids.is_empty() => {
-                        state.appended_any_block = true;
-                        self.bus.push(ChangeTopic::Ledger);
-                    }
-                    Ok(_) => {
-                        warn!(
-                            conversation_id = conv_id.as_i64(),
-                            "appending command output block returned no block ids"
-                        );
-                    }
-                    Err(err) => {
-                        warn!(
-                            conversation_id = conv_id.as_i64(),
-                            error = &err as &dyn Error,
-                            "failed to append command output block"
-                        );
-                    }
-                }
-            }
-            HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. } => {}
+            _ => {}
         }
     }
 
@@ -540,14 +575,13 @@ impl ManagerRunner {
             return;
         }
 
-        if state.is_slash_command {
-            if !state.appended_any_block {
-                let batch = vec![NewBlock::visible(BlockPayload::CommandOutput {
-                    content: String::from(SILENT_COMMAND_COMPLETED),
-                    is_error: false,
-                })];
-                self.append_blocks_logged(conv_id, batch, "silent slash command completion")
-                    .await;
+        if state.dispatch_kind == TurnDispatchKind::SlashCommand {
+            if !state.appended_any_block
+                && let Err(err) = self
+                    .record_command_output(conv_id, String::new(), false)
+                    .await
+            {
+                self.record_turn_error(conv_id, err.to_string()).await;
             }
             return;
         }
@@ -581,28 +615,31 @@ impl ManagerRunner {
         &self,
         conv_id: ConversationId,
         cause: CompactionCause,
-    ) {
+    ) -> Result<bool, ManagerRunnerError> {
         let block = NewBlock::visible(BlockPayload::Status {
             kind: StatusKind::Compacted { cause },
         });
-        match self.append_blocks(conv_id, vec![block]).await {
-            Ok(ids) if !ids.is_empty() => {
-                self.bus.push(ChangeTopic::Ledger);
-            }
-            Ok(_) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    "appending manager context compaction block returned no block ids"
-                );
-            }
-            Err(err) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    error = &err as &dyn Error,
-                    "failed to append manager context compaction block"
-                );
-            }
+        let ids = self.append_blocks(conv_id, vec![block]).await?;
+        if ids.is_empty() {
+            return Ok(false);
         }
+        self.bus.push(ChangeTopic::Ledger);
+        Ok(true)
+    }
+
+    pub(super) async fn record_command_output(
+        &self,
+        conv_id: ConversationId,
+        content: String,
+        is_error: bool,
+    ) -> Result<(), ManagerRunnerError> {
+        let block = NewBlock::visible(BlockPayload::CommandOutput { content, is_error });
+        let ids = self.append_blocks(conv_id, vec![block]).await?;
+        if ids.is_empty() {
+            return Err(ManagerRunnerError::CommandOutputRecordEmpty);
+        }
+        self.bus.push(ChangeTopic::Ledger);
+        Ok(())
     }
 
     async fn append_blocks_logged(

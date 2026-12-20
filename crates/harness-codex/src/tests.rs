@@ -13,10 +13,10 @@ use beamshift_contracts::{
     HarnessId, InvalidHarnessId, ReasoningEffortLevel, SlashCommandDescriptor,
 };
 use beamshift_harness::{
-    DriverError, DriverTurnEvent, ForkSupport, HarnessDriver, HarnessLayer, HarnessLayerError,
-    HarnessManifest, HarnessManifestEntry, HarnessManifestError, ImagePromptSupport,
-    SessionCommand, SessionStartSpec, SlashCommandRequest, TurnEventSink, TurnRequest,
-    compact_command_descriptor, prepare_turn_local_images,
+    CompactSupport, DriverError, DriverTurnEvent, ForkSupport, HarnessDriver, HarnessLayer,
+    HarnessLayerError, HarnessManifest, HarnessManifestEntry, HarnessManifestError,
+    ImagePromptSupport, SessionCommand, SessionStartSpec, SlashCommandRequest, TurnEventSink,
+    TurnRequest, compact_command_descriptor, prepare_turn_local_images,
 };
 use beamshift_registry::Registry;
 use serde_json::{Value, json};
@@ -152,6 +152,13 @@ impl TurnEventSink for ChannelSink {
             eprintln!("test sink receiver dropped");
         }
     }
+
+    fn update_commands(&self, commands: Vec<SlashCommandDescriptor>) {
+        tracing::debug!(
+            count = commands.len(),
+            "codex test sink received command update"
+        );
+    }
 }
 
 fn drain_events(rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>) -> Vec<HarnessTurnEvent> {
@@ -241,7 +248,12 @@ fn descriptor_metadata_and_registration_expose_codex_driver() -> Result<(), Test
             session_dir_copy: false,
         }
     );
-    assert!(desc.capabilities.native_compact);
+    assert_eq!(
+        desc.capabilities.compact,
+        CompactSupport::InPlace {
+            accepts_instructions: false,
+        }
+    );
     assert!(desc.capabilities.native_session_resume);
     assert_eq!(
         desc.capabilities.image_prompt_support,
@@ -435,15 +447,15 @@ done
     assert_eq!(discovery.models[1].id, "m-1");
     assert_eq!(
         discovery.commands,
-        vec![
-            compact_command_descriptor(),
+        Some(vec![
+            compact_command_descriptor(false),
             review_command_descriptor(),
             SlashCommandDescriptor {
                 name: String::from("ship-it"),
                 description: String::from("Ship release"),
                 argument_hint: None,
             },
-        ]
+        ])
     );
     Ok(())
 }
@@ -1214,7 +1226,7 @@ fn parses_skills_list_builds_review_start_and_skill_inputs() -> Result<(), TestE
                 description: String::from("Audit code"),
                 argument_hint: None,
             },
-            compact_command_descriptor(),
+            compact_command_descriptor(false),
             review_command_descriptor(),
         ]
     );
@@ -1310,8 +1322,8 @@ done
             turn_id: String::from("t-unknown"),
             name: String::from("nonexistent"),
             args: String::new(),
-            model: None,
-            reasoning_effort: None,
+            model: Some(String::from("should-not-stick")),
+            reasoning_effort: Some(ReasoningEffortLevel::Low),
         })
         .await;
     assert!(matches!(
@@ -1363,5 +1375,117 @@ done
     assert!(wire_log.contains(r#""type":"custom","instructions":"check auth""#));
     assert!(wire_log.contains(r#""type":"skill","name":"audit","path":"/skills/audit/SKILL.md""#));
     assert!(!wire_log.contains("nonexistent"));
+    assert!(!wire_log.contains("should-not-stick"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_discovery_preserves_none_commands_when_skills_list_fails() -> Result<(), TestError> {
+    let ws = TempWorkspace::new("discover-skills-fail")?;
+    let script = ws.write_script(
+        "fake-codex",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"fake-codex"}}'
+      ;;
+    *'"method":"model/list"'*)
+      printf '%s\n' '{"id":2,"result":{"data":[{"id":"m-1","model":"m-1","displayName":"Model One","isDefault":true,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}]}}'
+      ;;
+    *'"method":"skills/list"'*)
+      printf '%s\n' '{"id":3,"error":{"code":-32000,"message":"skills unavailable"}}'
+      ;;
+  esac
+done
+"#,
+    )?;
+
+    let manifest = manifest_for_binary(&script)?;
+    let discovery = CodexDriver::new().discover(&manifest).await?;
+    assert_eq!(discovery.models.len(), 1);
+    assert_eq!(discovery.commands, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_overlapping_skills_changed_queues_followup_refresh() -> Result<(), TestError> {
+    struct CommandTrackingSink {
+        events_tx: mpsc::UnboundedSender<DriverTurnEvent>,
+        commands_tx: mpsc::UnboundedSender<Vec<SlashCommandDescriptor>>,
+    }
+
+    impl TurnEventSink for CommandTrackingSink {
+        fn emit(&self, event: DriverTurnEvent) {
+            if self.events_tx.send(event).is_err() {
+                eprintln!("tracking sink receiver dropped");
+            }
+        }
+
+        fn update_commands(&self, commands: Vec<SlashCommandDescriptor>) {
+            if self.commands_tx.send(commands).is_err() {
+                eprintln!("tracking sink commands receiver dropped");
+            }
+        }
+    }
+
+    let ws = TempWorkspace::new("skills-refresh-queue")?;
+    let script = ws.write_script(
+        "fake-codex",
+        r#"#!/bin/sh
+skills_calls=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"fake-codex"}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"id":2,"result":{"thread":{"id":"th-sk"}}}'
+      ;;
+    *'"method":"skills/list"'*)
+      skills_calls=$((skills_calls + 1))
+      if [ "$skills_calls" -eq 1 ]; then
+        printf '%s\n' '{"id":3,"result":{"data":[]}}'
+        printf '%s\n' '{"method":"skills/changed","params":{}}'
+      elif [ "$skills_calls" -eq 2 ]; then
+        printf '%s\n' '{"method":"skills/changed","params":{}}'
+        printf '%s\n' '{"id":4,"result":{"data":[{"cwd":"/w","skills":[{"name":"first-skill","description":"First","path":"/skills/first/SKILL.md","enabled":true}]}]}}'
+      elif [ "$skills_calls" -eq 3 ]; then
+        printf '%s\n' '{"id":5,"result":{"data":[{"cwd":"/w","skills":[{"name":"second-skill","description":"Second","path":"/skills/second/SKILL.md","enabled":true}]}]}}'
+      fi
+      ;;
+  esac
+done
+"#,
+    )?;
+
+    let manifest = manifest_for_binary(&script)?;
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (commands_tx, mut commands_rx) = mpsc::unbounded_channel();
+    let sink: Arc<dyn TurnEventSink> = Arc::new(CommandTrackingSink {
+        events_tx,
+        commands_tx,
+    });
+    let started = CodexDriver::new()
+        .start_session(default_session_spec(&ws, None)?, &manifest, sink)
+        .await?;
+
+    let first_update = commands_rx.recv().await;
+    assert!(
+        first_update
+            .as_ref()
+            .is_some_and(|cmds| cmds.iter().any(|cmd| cmd.name == "first-skill"))
+    );
+    let second_update = commands_rx.recv().await;
+    assert!(
+        second_update
+            .as_ref()
+            .is_some_and(|cmds| cmds.iter().any(|cmd| cmd.name == "second-skill"))
+    );
+
+    started.handle.close().await?;
+    assert!(commands_rx.try_recv().is_err());
+    assert!(events_rx.try_recv().is_err());
+    assert_eq!(started.session_id, "th-sk");
     Ok(())
 }

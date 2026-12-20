@@ -185,6 +185,7 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
             resp.subagents.clear();
             resp.recovery = None;
             resp.owning_vm = None;
+            resp.available_commands.clear();
         }
         None => {
             *snapshot = Some(ManagerConversationResponse {
@@ -565,7 +566,9 @@ mod tests {
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
 
-    use beamshift_contracts::{ManagerConversationDto, ManagerConversationResponse};
+    use beamshift_contracts::{
+        ManagerConversationDto, ManagerConversationResponse, SlashCommandDescriptor,
+    };
 
     use super::{
         ComposerDraftContent, ComposerFocusTransition, MaterializationCompletion,
@@ -1020,7 +1023,11 @@ mod tests {
             queued_parked_by_stop: false,
             settings: None,
             latest_project_settings: None,
-            available_commands: Vec::new(),
+            available_commands: vec![SlashCommandDescriptor {
+                name: String::from("compact"),
+                description: String::from("Compact context"),
+                argument_hint: Some(String::from("[instructions]")),
+            }],
             is_running: true,
             has_background_work: true,
             run_status: None,
@@ -1041,6 +1048,7 @@ mod tests {
                 && resp.conversations.iter().filter(|c| c.id == 77).count() == 1
                 && !resp.is_running
                 && !resp.has_background_work
+                && resp.available_commands.is_empty()
         }));
     }
 }

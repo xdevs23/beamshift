@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use beamshift_harness::{
-    BoxFuture, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessDiscovery,
-    HarnessDriver, HarnessEntrypoint, HarnessManifest, ImagePromptSupport, SessionStartSpec,
-    StartedSession, TurnEventSink, resolve_harness_program,
+    BoxFuture, CompactSupport, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor,
+    HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessManifest, ImagePromptSupport,
+    SessionStartSpec, StartedSession, TurnEventSink, resolve_harness_program,
 };
 
 use crate::discovery::discover_codex;
@@ -34,7 +34,9 @@ pub const CODEX_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         fork: ForkSupport::Session {
             session_dir_copy: false,
         },
-        native_compact: true,
+        compact: CompactSupport::InPlace {
+            accepts_instructions: false,
+        },
         native_session_resume: true,
         image_prompt_support: ImagePromptSupport::Always,
     },

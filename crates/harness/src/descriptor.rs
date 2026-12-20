@@ -42,6 +42,36 @@ impl ForkSupport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CompactSupport {
+    Unsupported,
+    HandoffOnly,
+    InPlace { accepts_instructions: bool },
+}
+
+impl CompactSupport {
+    #[must_use]
+    pub const fn supports_handoff_compact(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    #[must_use]
+    pub const fn supports_in_place_compact(self) -> bool {
+        matches!(self, Self::InPlace { .. })
+    }
+
+    #[must_use]
+    pub const fn in_place_accepts_instructions(self) -> bool {
+        matches!(
+            self,
+            Self::InPlace {
+                accepts_instructions: true,
+            }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImagePromptSupport {
     Always,
@@ -52,7 +82,7 @@ pub enum ImagePromptSupport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HarnessCapabilities {
     pub fork: ForkSupport,
-    pub native_compact: bool,
+    pub compact: CompactSupport,
     pub native_session_resume: bool,
     pub image_prompt_support: ImagePromptSupport,
 }

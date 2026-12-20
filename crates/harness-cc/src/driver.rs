@@ -6,15 +6,16 @@ use std::path::Path;
 use std::sync::Arc;
 
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
-use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescriptor};
+use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
 use beamshift_harness::{
-    BoxFuture, COMPACT_COMMAND_NAME, ChildProcess, DriverError, DriverTurnEvent, ForkSupport,
+    BoxFuture, ChildProcess, CompactSupport, DriverError, DriverTurnEvent, ForkSupport,
     HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
     HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments,
     SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession, TurnEventSink,
-    TurnRequest, compose_turn_text, format_slash_command_prompt, normalize_slash_command_name,
-    normalize_slash_commands, parse_effort_token, pick_preferred_effort, prepare_turn_attachments,
-    reply_oneshot, resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
+    TurnRequest, compose_turn_text, format_slash_command_prompt, normalize_slash_commands,
+    parse_effort_token, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
+    resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
+    validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,7 +55,9 @@ pub const CC_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         fork: ForkSupport::Session {
             session_dir_copy: false,
         },
-        native_compact: true,
+        compact: CompactSupport::InPlace {
+            accepts_instructions: true,
+        },
         native_session_resume: true,
         image_prompt_support: ImagePromptSupport::Always,
     },
@@ -370,7 +373,7 @@ fn parse_claude_commands(commands: Vec<ClaudeCommandInfo>) -> Vec<SlashCommandDe
             description: entry.description,
             argument_hint: entry.argument_hint,
         }),
-        CC_DESCRIPTOR.capabilities.native_compact,
+        CC_DESCRIPTOR.capabilities.compact,
     )
 }
 
@@ -410,7 +413,10 @@ async fn discover_claude(program: OsString) -> Result<HarnessDiscovery, DriverEr
     };
     let models = raw_models.into_iter().map(map_claude_model).collect();
     let commands = parse_claude_commands(raw_commands);
-    Ok(HarnessDiscovery { models, commands })
+    Ok(HarnessDiscovery {
+        models,
+        commands: Some(commands),
+    })
 }
 
 fn map_claude_model(info: ClaudeModelInfo) -> HarnessModel {
@@ -1036,24 +1042,7 @@ impl ClaudeSessionActor {
             return Err(DriverError::TurnAlreadyRunning);
         }
         let command_name =
-            validate_claude_command(&self.spec.harness, &self.known_commands, &request.name)?;
-        if command_name == COMPACT_COMMAND_NAME {
-            let instructions = (!request.args.trim().is_empty()).then_some(request.args);
-            drop(self.compact_session(instructions).await?);
-            emit_turn_event(
-                self.events.as_ref(),
-                &request.turn_id,
-                HarnessTurnEvent::ContextCompacted {
-                    reason: CompactionReason::Manual,
-                },
-            );
-            emit_turn_event(
-                self.events.as_ref(),
-                &request.turn_id,
-                HarnessTurnEvent::TurnCompleted { cancelled: false },
-            );
-            return Ok(());
-        }
+            validate_advertised_command(&self.spec.harness, &request.name, &self.known_commands)?;
         self.apply_model_and_effort(request.model, request.reasoning_effort, &request.turn_id)
             .await?;
         let text = format_slash_command_prompt(&command_name, &request.args);
@@ -1413,29 +1402,6 @@ impl ClaudeSessionActor {
     }
 }
 
-fn validate_claude_command(
-    harness: &HarnessId,
-    known_commands: &[SlashCommandDescriptor],
-    raw_name: &str,
-) -> Result<String, DriverError> {
-    let Some(name) = normalize_slash_command_name(raw_name) else {
-        return Err(DriverError::CommandUnsupported {
-            harness: harness.clone(),
-            command: raw_name.trim().to_owned(),
-            reason: String::from("invalid slash command name"),
-        });
-    };
-    if known_commands.iter().any(|cmd| cmd.name == name) {
-        Ok(name.to_owned())
-    } else {
-        Err(DriverError::CommandUnsupported {
-            harness: harness.clone(),
-            command: name.to_owned(),
-            reason: String::from("command is not available in this session"),
-        })
-    }
-}
-
 fn extract_local_command_outputs(text: &str) -> Vec<(String, bool)> {
     const STDOUT_OPEN: &str = "<local-command-stdout>";
     const STDOUT_CLOSE: &str = "</local-command-stdout>";
@@ -1448,10 +1414,13 @@ fn extract_local_command_outputs(text: &str) -> Vec<(String, bool)> {
         let next_stdout = cursor.find(STDOUT_OPEN);
         let next_stderr = cursor.find(STDERR_OPEN);
         let (pos, open_len, close_tag, is_error) = match (next_stdout, next_stderr) {
-            (Some(out_pos), Some(err_pos)) if out_pos <= err_pos => {
-                (out_pos, STDOUT_OPEN.len(), STDOUT_CLOSE, false)
+            (Some(out_pos), Some(err_pos)) => {
+                if out_pos <= err_pos {
+                    (out_pos, STDOUT_OPEN.len(), STDOUT_CLOSE, false)
+                } else {
+                    (err_pos, STDERR_OPEN.len(), STDERR_CLOSE, true)
+                }
             }
-            (Some(_), Some(err_pos)) => (err_pos, STDERR_OPEN.len(), STDERR_CLOSE, true),
             (Some(out_pos), None) => (out_pos, STDOUT_OPEN.len(), STDOUT_CLOSE, false),
             (None, Some(err_pos)) => (err_pos, STDERR_OPEN.len(), STDERR_CLOSE, true),
             (None, None) => break,
@@ -1582,7 +1551,7 @@ mod tests {
     use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
     use beamshift_harness::{
         DriverError, DriverTurnEvent, MAX_INLINE_IMAGE_BYTES, TurnEventSink,
-        compact_command_descriptor, prepare_turn_attachments,
+        compact_command_descriptor, prepare_turn_attachments, validate_advertised_command,
     };
     use tokio::sync::mpsc;
     use uuid::Uuid;
@@ -1590,7 +1559,7 @@ mod tests {
     use super::{
         ActiveClaudeTurn, ClaudeContentBlock, ClaudeDelta, ClaudeIncoming, ClaudeStreamEvent,
         ControlResponsePayload, build_user_message, emit_claude_compaction_event,
-        emit_claude_user_message_events, parse_claude_commands, validate_claude_command,
+        emit_claude_user_message_events, parse_claude_commands,
     };
 
     struct ChannelSink(mpsc::UnboundedSender<DriverTurnEvent>);
@@ -1598,6 +1567,13 @@ mod tests {
     impl TurnEventSink for ChannelSink {
         fn emit(&self, event: DriverTurnEvent) {
             assert!(self.0.send(event).is_ok());
+        }
+
+        fn update_commands(&self, commands: Vec<SlashCommandDescriptor>) {
+            tracing::debug!(
+                count = commands.len(),
+                "claude test sink received command update"
+            );
         }
     }
 
@@ -1928,7 +1904,7 @@ mod tests {
         assert_eq!(
             commands,
             vec![
-                compact_command_descriptor(),
+                compact_command_descriptor(true),
                 SlashCommandDescriptor {
                     name: String::from("cost"),
                     description: String::from("Show session token usage"),
@@ -2002,13 +1978,13 @@ mod tests {
     fn rejects_unknown_claude_slash_commands() -> Result<(), beamshift_contracts::InvalidHarnessId>
     {
         let harness = HarnessId::parse("cc")?;
-        let known = vec![compact_command_descriptor()];
+        let known = vec![compact_command_descriptor(true)];
         assert_eq!(
-            validate_claude_command(&harness, &known, "/compact").ok(),
+            validate_advertised_command(&harness, "/compact", &known).ok(),
             Some(String::from("compact"))
         );
         assert!(matches!(
-            validate_claude_command(&harness, &known, "/unknown-cmd"),
+            validate_advertised_command(&harness, "/unknown-cmd", &known),
             Err(DriverError::CommandUnsupported { command, .. }) if command == "unknown-cmd"
         ));
         Ok(())

@@ -2,7 +2,7 @@
 
 use beamshift_contracts::{
     HarnessId, ManagerCatalogResponse, ManagerModelDto, ReasoningEffortLevel,
-    normalize_custom_model_slug,
+    SlashCommandDescriptor, normalize_custom_model_slug,
 };
 use leptos::html::{Button, Div, Input, Textarea};
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
@@ -18,13 +18,17 @@ use crate::attachment_drop::DragDropState;
 use crate::client_state::ManagerModelPrefs;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
-    IconChevronDown, IconClose, IconMic, IconPaperclip, IconQuote, IconSendHorizontal,
-    IconSlidersHorizontal, IconStop,
+    IconAlertCircle, IconChevronDown, IconClose, IconMic, IconPaperclip, IconQuote,
+    IconSendHorizontal, IconSlidersHorizontal, IconStop,
 };
 use crate::manager::dictate::{DictatePhase, ManagerDictation, format_elapsed};
 use crate::manager::pickers::{
     EffortMeter, EffortPickerPopover, ModelPickerPopover, custom_model_dto, effort_label,
     effort_short_label,
+};
+use crate::manager::slash_commands::{
+    SLASH_COMMAND_BUSY_ERROR, SlashCommandPopover, SlashMenuDomIds, active_slash_query,
+    command_requires_arguments, filter_slash_commands, resolve_harness_display_name,
 };
 use crate::spinner::Spinner;
 use crate::staged_attachments::{
@@ -38,6 +42,7 @@ pub enum ComposerPopover {
     None,
     Model,
     Effort,
+    SlashCommands,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -65,6 +70,9 @@ pub struct ComposerSignals {
     pub quotes: RwSignal<Vec<String>>,
     pub attachments: StagedAttachmentController,
     pub open_popover: RwSignal<ComposerPopover>,
+    pub available_commands: Memo<Vec<SlashCommandDescriptor>>,
+    pub command_error: RwSignal<Option<String>>,
+    pub dismissed_slash_draft: RwSignal<Option<String>>,
     pub activity: Memo<ComposerActivity>,
     pub sending: Memo<bool>,
     pub stopping: ReadSignal<bool>,
@@ -210,21 +218,23 @@ impl ComposerFocusGuard {
 }
 
 fn install_composer_effects(
-    signals: ComposerSignals,
+    signals: &ComposerSignals,
     active_model: Memo<Option<ManagerModelDto>>,
     drop_state: DragDropState,
 ) {
+    let open_popover = signals.open_popover;
+    let deleting_active = signals.deleting_active;
     let close_unsupported_effort = Effect::new(move |_| {
         let supports_effort = active_model.with(|m| {
             m.as_ref()
                 .is_some_and(|item| !item.supported_efforts.is_empty())
         });
-        if !supports_effort && signals.open_popover.get_untracked() == ComposerPopover::Effort {
-            signals.open_popover.set(ComposerPopover::None);
+        if !supports_effort && open_popover.get_untracked() == ComposerPopover::Effort {
+            open_popover.set(ComposerPopover::None);
         }
     });
     let reset_drop_on_delete = Effect::new(move |_| {
-        if signals.deleting_active.get() {
+        if deleting_active.get() {
             drop_state.reset();
         }
     });
@@ -243,21 +253,21 @@ struct ComposerReadiness {
 }
 
 fn derive_composer_readiness(
-    signals: ComposerSignals,
+    signals: &ComposerSignals,
     active_model: Memo<Option<ManagerModelDto>>,
     updating_worktree: Memo<bool>,
 ) -> ComposerReadiness {
+    let draft_text = signals.draft_text;
+    let quotes = signals.quotes;
+    let attachments = signals.attachments;
     let has_payload = Memo::new(move |_| {
-        !signals.draft_text.with(|text| text.trim().is_empty())
-            || !signals.quotes.with(Vec::is_empty)
-            || signals.attachments.has_ready()
+        !draft_text.with(|text| text.trim().is_empty())
+            || !quotes.with(Vec::is_empty)
+            || attachments.has_ready()
     });
     let has_model = Memo::new(move |_| active_model.with(Option::is_some));
     let send_block = Memo::new(move |_| {
-        send_block_reason(
-            signals.attachments.has_uploading(),
-            signals.attachments.has_failed(),
-        )
+        send_block_reason(attachments.has_uploading(), attachments.has_failed())
     });
     ComposerReadiness {
         has_payload,
@@ -267,27 +277,244 @@ fn derive_composer_readiness(
     }
 }
 
+#[derive(Clone, Copy)]
+struct SlashMenuState {
+    dom_ids: SlashMenuDomIds,
+    filtered: Memo<Vec<SlashCommandDescriptor>>,
+    total_available: Memo<usize>,
+    query_text: Memo<String>,
+    harness_label: Memo<Option<String>>,
+    popover_open: Memo<bool>,
+    active_descendant: Memo<Option<String>>,
+    hi_index: RwSignal<usize>,
+    scroll_tick: RwSignal<u64>,
+    on_select: Callback<SlashCommandDescriptor>,
+}
+
+fn install_slash_popover_effects(
+    signals: &ComposerSignals,
+    actions: ComposerActions,
+    updating_worktree: Memo<bool>,
+    filtered: Memo<Vec<SlashCommandDescriptor>>,
+    hi_index: RwSignal<usize>,
+) {
+    let draft_text = signals.draft_text;
+    let quotes = signals.quotes;
+    let attachments = signals.attachments;
+    let deleting_active = signals.deleting_active;
+    let command_error = signals.command_error;
+    let dismissed_draft = signals.dismissed_slash_draft;
+    let open_popover = signals.open_popover;
+    let dictation = actions.dictation;
+    let close_stage_popovers = actions.close_stage_popovers;
+
+    let sync_popover = Effect::new(move |prev_draft: Option<String>| {
+        let draft = draft_text.get();
+        let quotes_empty = quotes.with(Vec::is_empty);
+        let has_attachments = attachments.has_any();
+        let deleting = deleting_active.get();
+        let updating = updating_worktree.get();
+        let dictating = dictation.phase.get().is_active();
+        let has_error = command_error.with(Option::is_some);
+        let dismissed = dismissed_draft.get();
+
+        if prev_draft.as_deref() != Some(draft.as_str()) {
+            hi_index.set(0);
+            if dismissed.is_some() && dismissed.as_deref() != Some(draft.as_str()) {
+                dismissed_draft.set(None);
+            }
+        }
+
+        let can_show = active_slash_query(&draft).is_some()
+            && dismissed.as_deref() != Some(draft.as_str())
+            && quotes_empty
+            && !has_attachments
+            && !deleting
+            && !updating
+            && !dictating
+            && !has_error;
+
+        let current_popover = open_popover.get_untracked();
+        if can_show {
+            if current_popover == ComposerPopover::None {
+                close_stage_popovers.run(());
+                open_popover.set(ComposerPopover::SlashCommands);
+            }
+        } else if current_popover == ComposerPopover::SlashCommands {
+            open_popover.set(ComposerPopover::None);
+        }
+
+        draft
+    });
+
+    let clamp_highlight = Effect::new(move |_| {
+        let total = filtered.with(Vec::len);
+        if total == 0 {
+            hi_index.set(0);
+        } else if hi_index.get_untracked() >= total {
+            hi_index.set(total - 1);
+        }
+    });
+
+    on_cleanup(move || {
+        sync_popover.stop();
+        clamp_highlight.stop();
+    });
+}
+
+fn complete_slash_command_draft(
+    signals: &ComposerSignals,
+    textarea_ref: &NodeRef<Textarea>,
+    command_name: &str,
+) {
+    signals.command_error.set(None);
+    signals.draft_text.set(format!("/{command_name} "));
+    signals.open_popover.set(ComposerPopover::None);
+    focus_textarea_ref(textarea_ref);
+}
+
+fn build_slash_select_callback(
+    signals: &ComposerSignals,
+    actions: ComposerActions,
+    readiness: ComposerReadiness,
+    textarea_ref: NodeRef<Textarea>,
+) -> Callback<SlashCommandDescriptor> {
+    let sig = *signals;
+
+    Callback::new(move |cmd: SlashCommandDescriptor| {
+        if command_requires_arguments(&cmd) {
+            complete_slash_command_draft(&sig, &textarea_ref, &cmd.name);
+            return;
+        }
+        let command_text = format!("/{}", cmd.name);
+        sig.dismissed_slash_draft.set(Some(command_text.clone()));
+        sig.draft_text.set(command_text);
+        sig.open_popover.set(ComposerPopover::None);
+        focus_textarea_ref(&textarea_ref);
+        if sig.activity.get_untracked().is_active() {
+            sig.command_error
+                .set(Some(String::from(SLASH_COMMAND_BUSY_ERROR)));
+            return;
+        }
+        sig.command_error.set(None);
+        if readiness.has_model.get_untracked()
+            && !sig.sending.get_untracked()
+            && !readiness.updating_worktree.get_untracked()
+        {
+            actions.send.run(());
+        }
+    })
+}
+
+fn setup_slash_menu(
+    signals: &ComposerSignals,
+    actions: ComposerActions,
+    readiness: ComposerReadiness,
+    textarea_ref: NodeRef<Textarea>,
+) -> SlashMenuState {
+    let dom_ids = SlashMenuDomIds::next();
+    let hi_index = RwSignal::new(0_usize);
+    let scroll_tick = RwSignal::new(0_u64);
+    let draft_text = signals.draft_text;
+    let available_commands = signals.available_commands;
+    let selected_harness = signals.selected_harness;
+    let catalog = signals.catalog;
+    let open_popover = signals.open_popover;
+
+    let query_text = Memo::new(move |_| {
+        draft_text.with(|text| active_slash_query(text).unwrap_or_default().to_owned())
+    });
+    let filtered = Memo::new(move |_| {
+        let query = query_text.get();
+        available_commands.with(|commands| filter_slash_commands(commands, &query))
+    });
+    let total_available = Memo::new(move |_| available_commands.with(Vec::len));
+    let harness_label = Memo::new(move |_| {
+        let selected = selected_harness.get();
+        catalog.with(|cat| resolve_harness_display_name(cat.as_ref(), selected.as_ref()))
+    });
+    let popover_open = Memo::new(move |_| open_popover.get() == ComposerPopover::SlashCommands);
+    let active_descendant = Memo::new(move |_| {
+        if !popover_open.get() {
+            return None;
+        }
+        let idx = hi_index.get();
+        let len = filtered.with(Vec::len);
+        (idx < len).then(|| dom_ids.option_id(idx))
+    });
+
+    install_slash_popover_effects(
+        signals,
+        actions,
+        readiness.updating_worktree,
+        filtered,
+        hi_index,
+    );
+    let on_select = build_slash_select_callback(signals, actions, readiness, textarea_ref);
+
+    SlashMenuState {
+        dom_ids,
+        filtered,
+        total_available,
+        query_text,
+        harness_label,
+        popover_open,
+        active_descendant,
+        hi_index,
+        scroll_tick,
+        on_select,
+    }
+}
+
+#[component]
+fn SlashCommandPopoverSlot(slash_menu: SlashMenuState) -> impl IntoView {
+    view! {
+        <Show when=move || slash_menu.popover_open.get()>
+            <SlashCommandPopover
+                dom_ids=slash_menu.dom_ids
+                filtered=slash_menu.filtered
+                total_available=slash_menu.total_available
+                query=slash_menu.query_text
+                harness_label=slash_menu.harness_label
+                hi_index=slash_menu.hi_index
+                scroll_tick=slash_menu.scroll_tick
+                on_select=slash_menu.on_select
+            />
+        </Show>
+    }
+}
+
 #[component]
 pub fn ManagerComposer(
     role: ChatSurfaceRole,
-    signals: ComposerSignals,
+    signals: StoredValue<ComposerSignals>,
     updating_worktree: Memo<bool>,
     actions: ComposerActions,
 ) -> impl IntoView {
+    let sig = signals.get_value();
     let shell_ref = NodeRef::<Div>::new();
     let textarea_ref = NodeRef::<Textarea>::new();
-    install_textarea_sync(textarea_ref, signals.draft_text, actions.dictation);
+    install_textarea_sync(textarea_ref, sig.draft_text, actions.dictation);
     let focus_guard = ComposerFocusGuard::new(shell_ref, actions.composer_blur);
 
-    let active_model = derive_active_model(signals);
+    let active_model = derive_active_model(&sig);
     let drop_state = DragDropState::new();
-    install_composer_effects(signals, active_model, drop_state);
+    install_composer_effects(&sig, active_model, drop_state);
 
-    let readiness = derive_composer_readiness(signals, active_model, updating_worktree);
+    let readiness = derive_composer_readiness(&sig, active_model, updating_worktree);
+    let slash_menu = setup_slash_menu(&sig, actions, readiness, textarea_ref);
     let consent = use_context::<HarnessConsentCtx>();
 
     let on_keydown = Callback::new(move |event: KeyboardEvent| {
-        handle_composer_keydown(&event, consent, signals, actions, readiness);
+        handle_composer_keydown(
+            &event,
+            consent,
+            &sig,
+            actions,
+            readiness,
+            slash_menu,
+            &textarea_ref,
+        );
     });
 
     view! {
@@ -309,40 +536,45 @@ pub fn ManagerComposer(
             on:focusin=move |_| focus_guard.on_focusin()
             on:focusout=move |event| focus_guard.on_focusout(&event)
             on:dragenter=move |event| {
-                if !signals.deleting_active.get_untracked() {
+                if !sig.deleting_active.get_untracked() {
                     drop_state.handle_drag_enter(&event);
                 }
             }
             on:dragover=move |event| {
-                if !signals.deleting_active.get_untracked() {
+                if !sig.deleting_active.get_untracked() {
                     DragDropState::handle_drag_over(&event);
                 }
             }
             on:dragleave=move |event| drop_state.handle_drag_leave(&event)
             on:drop=move |event| {
-                handle_staged_drop(
-                    drop_state,
-                    signals.attachments,
-                    signals.deleting_active,
-                    &event,
-                );
+                handle_staged_drop(drop_state, sig.attachments, sig.deleting_active, &event);
             }
         >
+            <SlashCommandPopoverSlot slash_menu=slash_menu />
             <ComposerDropOverlay active=drop_state.active />
             <ComposerTopStrip
-                quotes=signals.quotes
-                attachments=signals.attachments
-                disabled=signals.deleting_active
+                quotes=sig.quotes
+                attachments=sig.attachments
+                disabled=sig.deleting_active
             />
-            <DictationLiveBanner dictation=actions.dictation draft_text=signals.draft_text />
+            <DictationLiveBanner dictation=actions.dictation draft_text=sig.draft_text />
+            <SlashCommandErrorBanner
+                command_error=sig.command_error
+                draft_text=sig.draft_text
+                dismissed_slash_draft=sig.dismissed_slash_draft
+            />
 
             <ComposerTextarea
                 role=role
                 textarea_ref=textarea_ref
-                draft_text=signals.draft_text
+                draft_text=sig.draft_text
+                command_error=sig.command_error
+                dom_ids=slash_menu.dom_ids
+                slash_popover_open=slash_menu.popover_open
+                active_descendant=slash_menu.active_descendant
                 dictation=actions.dictation
-                attachments=signals.attachments
-                deleting_active=signals.deleting_active
+                attachments=sig.attachments
+                deleting_active=sig.deleting_active
                 on_keydown=on_keydown
             />
 
@@ -354,11 +586,11 @@ pub fn ManagerComposer(
                     textarea_ref=textarea_ref
                 />
                 <ComposerRightBar
-                    activity=signals.activity
+                    activity=sig.activity
                     readiness=readiness
-                    sending=signals.sending
-                    stopping=signals.stopping
-                    deleting_active=signals.deleting_active
+                    sending=sig.sending
+                    stopping=sig.stopping
+                    deleting_active=sig.deleting_active
                     on_send=actions.send
                     on_stop=actions.stop
                 />
@@ -368,10 +600,50 @@ pub fn ManagerComposer(
 }
 
 #[component]
+fn SlashCommandErrorBanner(
+    command_error: RwSignal<Option<String>>,
+    draft_text: RwSignal<String>,
+    dismissed_slash_draft: RwSignal<Option<String>>,
+) -> impl IntoView {
+    view! {
+        <Show when=move || command_error.with(Option::is_some)>
+            <div class="px-3 pt-2.5 pb-0">
+                <div
+                    role="alert"
+                    class="flex items-start gap-2 pl-2.5 pr-1.5 py-1.5 rounded-[9px] bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] text-[12.5px] leading-[1.4]"
+                >
+                    <IconAlertCircle class="!w-3.5 !h-3.5 mt-[2px] flex-none" />
+                    <span class="flex-1 min-w-0 [overflow-wrap:anywhere]">
+                        {move || command_error.get().unwrap_or_default()}
+                    </span>
+                    <button
+                        type="button"
+                        aria-label="Dismiss command error"
+                        title="Dismiss"
+                        class="w-5 h-5 rounded-[5px] grid place-items-center text-danger-text/80 hover:bg-danger-text/10 hover:text-danger-text flex-none cursor-pointer transition-colors"
+                        on:mousedown=move |event| event.prevent_default()
+                        on:click=move |_| {
+                            dismissed_slash_draft.set(Some(draft_text.get_untracked()));
+                            command_error.set(None);
+                        }
+                    >
+                        <IconClose class="!w-3 !h-3 [stroke-width:2]" />
+                    </button>
+                </div>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
 fn ComposerTextarea(
     role: ChatSurfaceRole,
     textarea_ref: NodeRef<Textarea>,
     draft_text: RwSignal<String>,
+    command_error: RwSignal<Option<String>>,
+    dom_ids: SlashMenuDomIds,
+    slash_popover_open: Memo<bool>,
+    active_descendant: Memo<Option<String>>,
     dictation: ManagerDictation,
     attachments: StagedAttachmentController,
     deleting_active: Memo<bool>,
@@ -383,6 +655,10 @@ fn ComposerTextarea(
                 node_ref=textarea_ref
                 data-manager-composer-input="true"
                 rows="1"
+                aria-autocomplete="list"
+                aria-expanded=move || slash_popover_open.get().then_some("true")
+                aria-controls=move || slash_popover_open.get().then(|| dom_ids.listbox_id())
+                aria-activedescendant=move || active_descendant.get()
                 aria-label=role.composer_aria_label()
                 placeholder=move || {
                     if dictation.phase.get().is_active() {
@@ -398,6 +674,7 @@ fn ComposerTextarea(
                     if deleting_active.get_untracked() {
                         return;
                     }
+                    command_error.set(None);
                     draft_text.set(event_target_value(&event));
                     sync_insert_offset_from_textarea(&textarea_ref, dictation, true);
                 }
@@ -441,19 +718,97 @@ fn install_textarea_sync(
     });
 }
 
+fn highlighted_slash_command(slash: SlashMenuState) -> Option<SlashCommandDescriptor> {
+    let target = slash.hi_index.get_untracked();
+    slash
+        .filtered
+        .with_untracked(|commands| commands.get(target).cloned())
+}
+
+fn handle_slash_popover_keydown(
+    event: &KeyboardEvent,
+    signals: &ComposerSignals,
+    slash: SlashMenuState,
+    textarea_ref: &NodeRef<Textarea>,
+) -> bool {
+    if event.is_composing() {
+        return false;
+    }
+    let total = slash.filtered.with_untracked(Vec::len);
+    match event.key().as_str() {
+        "ArrowDown" => {
+            if total > 0 {
+                event.prevent_default();
+                slash.hi_index.update(|idx| *idx = (*idx + 1) % total);
+                slash
+                    .scroll_tick
+                    .update(|tick| *tick = tick.wrapping_add(1));
+            }
+            true
+        }
+        "ArrowUp" => {
+            if total > 0 {
+                event.prevent_default();
+                slash
+                    .hi_index
+                    .update(|idx| *idx = if *idx == 0 { total - 1 } else { *idx - 1 });
+                slash
+                    .scroll_tick
+                    .update(|tick| *tick = tick.wrapping_add(1));
+            }
+            true
+        }
+        "Tab" => {
+            if let Some(cmd) = highlighted_slash_command(slash) {
+                event.prevent_default();
+                complete_slash_command_draft(signals, textarea_ref, &cmd.name);
+                return true;
+            }
+            false
+        }
+        "Enter"
+            if !event.shift_key() && !event.ctrl_key() && !event.meta_key() && !event.alt_key() =>
+        {
+            if let Some(cmd) = highlighted_slash_command(slash) {
+                event.prevent_default();
+                slash.on_select.run(cmd);
+                return true;
+            }
+            false
+        }
+        "Escape" => {
+            event.prevent_default();
+            let current_draft = signals.draft_text.get_untracked();
+            signals.dismissed_slash_draft.set(Some(current_draft));
+            signals.open_popover.set(ComposerPopover::None);
+            true
+        }
+        _ => false,
+    }
+}
+
 fn handle_composer_keydown(
     event: &KeyboardEvent,
     consent: Option<HarnessConsentCtx>,
-    signals: ComposerSignals,
+    signals: &ComposerSignals,
     actions: ComposerActions,
     readiness: ComposerReadiness,
+    slash: SlashMenuState,
+    textarea_ref: &NodeRef<Textarea>,
 ) {
-    if consent.is_some_and(|ctx| ctx.is_unlock_open()) || signals.deleting_active.get_untracked() {
+    if consent.is_some_and(|ctx| ctx.is_unlock_open())
+        || signals.deleting_active.get_untracked()
+        || event.is_composing()
+    {
+        return;
+    }
+    if signals.open_popover.get_untracked() == ComposerPopover::SlashCommands
+        && handle_slash_popover_keydown(event, signals, slash, textarea_ref)
+    {
         return;
     }
     if event.key() == "Enter"
         && !event.shift_key()
-        && !event.is_composing()
         && !event.ctrl_key()
         && !event.meta_key()
         && !event.alt_key()
@@ -503,13 +858,14 @@ fn resolve_active_model(
         .map(|slug| custom_model_dto(catalog, wanted_harness, slug))
 }
 
-fn derive_active_model(signals: ComposerSignals) -> Memo<Option<ManagerModelDto>> {
+fn derive_active_model(signals: &ComposerSignals) -> Memo<Option<ManagerModelDto>> {
+    let selected_harness = signals.selected_harness;
+    let selected_model_id = signals.selected_model_id;
+    let catalog = signals.catalog;
     Memo::new(move |_| {
-        let wanted_harness = signals.selected_harness.get();
-        let wanted_id = signals.selected_model_id.get();
-        signals
-            .catalog
-            .with(|cat| resolve_active_model(cat.as_ref(), wanted_harness.as_ref(), &wanted_id))
+        let wanted_harness = selected_harness.get();
+        let wanted_id = selected_model_id.get();
+        catalog.with(|cat| resolve_active_model(cat.as_ref(), wanted_harness.as_ref(), &wanted_id))
     })
 }
 
@@ -762,22 +1118,23 @@ pub(in crate::manager) fn toggle_composer_popover(
 
 #[component]
 fn ComposerLeftBar(
-    signals: ComposerSignals,
+    signals: StoredValue<ComposerSignals>,
     actions: ComposerActions,
     active_model: Memo<Option<ManagerModelDto>>,
     textarea_ref: NodeRef<Textarea>,
 ) -> impl IntoView {
+    let sig = signals.get_value();
     let file_picker_ref = NodeRef::<Input>::new();
     let toggle_popover = move |target: ComposerPopover| {
-        if signals.deleting_active.get_untracked() {
+        if sig.deleting_active.get_untracked() {
             return;
         }
-        toggle_composer_popover(signals.open_popover, target, actions.close_stage_popovers);
+        toggle_composer_popover(sig.open_popover, target, actions.close_stage_popovers);
     };
 
     let on_pick_files = move || {
-        let disabled = signals.deleting_active.get_untracked();
-        attach_picked_files(&file_picker_ref, signals.attachments, disabled);
+        let disabled = sig.deleting_active.get_untracked();
+        attach_picked_files(&file_picker_ref, sig.attachments, disabled);
         if !disabled {
             focus_textarea_ref(&textarea_ref);
         }
@@ -796,7 +1153,7 @@ fn ComposerLeftBar(
                 node_ref=file_picker_ref
                 type="file"
                 multiple
-                disabled=move || signals.deleting_active.get()
+                disabled=move || sig.deleting_active.get()
                 class="hidden"
                 tabindex="-1"
                 aria-hidden="true"
@@ -804,16 +1161,16 @@ fn ComposerLeftBar(
             />
             <button
                 type="button"
-                disabled=move || signals.deleting_active.get()
+                disabled=move || sig.deleting_active.get()
                 aria-label="Attach files"
                 title="Attach files"
                 class="w-8 h-8 rounded-[8px] grid place-items-center bg-hover hover:bg-active hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] text-text-muted hover:text-text-strong flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
                 on:mousedown=move |event| event.prevent_default()
                 on:click=move |_| {
-                    if signals.deleting_active.get_untracked() {
+                    if sig.deleting_active.get_untracked() {
                         return;
                     }
-                    signals.open_popover.set(ComposerPopover::None);
+                    sig.open_popover.set(ComposerPopover::None);
                     if let Some(picker) = file_picker_ref.get_untracked() {
                         picker.click();
                     }
@@ -825,7 +1182,7 @@ fn ComposerLeftBar(
             <DictateButton
                 dictation=actions.dictation
                 textarea_ref=textarea_ref
-                disabled=signals.deleting_active
+                disabled=sig.deleting_active
             />
 
             <ModelTriggerButton
@@ -922,13 +1279,14 @@ fn DictateButton(
 
 #[component]
 fn ModelTriggerButton(
-    signals: ComposerSignals,
+    signals: StoredValue<ComposerSignals>,
     active_model: Memo<Option<ManagerModelDto>>,
     textarea_ref: NodeRef<Textarea>,
     on_toggle: Callback<()>,
     on_select: Callback<ManagerModelDto>,
     on_refresh: Callback<()>,
 ) -> impl IntoView {
+    let signals = signals.get_value();
     let trigger_ref = NodeRef::<Button>::new();
     let on_pick_model = Callback::new(move |model: ManagerModelDto| {
         on_select.run(model);
@@ -1008,12 +1366,13 @@ fn ModelTriggerButton(
 
 #[component]
 fn EffortTriggerButton(
-    signals: ComposerSignals,
+    signals: StoredValue<ComposerSignals>,
     active_model: Memo<Option<ManagerModelDto>>,
     textarea_ref: NodeRef<Textarea>,
     on_toggle: Callback<()>,
     on_select: Callback<ReasoningEffortLevel>,
 ) -> impl IntoView {
+    let signals = signals.get_value();
     let trigger_ref = NodeRef::<Button>::new();
     let on_pick_effort = Callback::new(move |effort: ReasoningEffortLevel| {
         on_select.run(effort);

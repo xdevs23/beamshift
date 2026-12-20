@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use beamshift_core::HarnessId;
 use beamshift_core::ledger::ReasoningEffort;
 use beamshift_core::manager_catalog::{
     CatalogCommand, CatalogModel, CatalogWriteGate, ManagerCatalogStore, SlashCommandDescriptor,
+    normalize_slash_commands,
 };
 use rusqlite::{Transaction, params};
 use tracing::debug;
@@ -61,13 +62,14 @@ impl ManagerCatalogStore for SqliteStore {
     ) -> Result<bool, Self::Error> {
         let harness = harness.clone();
         let commands = commands.to_vec();
+        let now = unix_millis_now()?;
         self.transact(move |tx| {
             if gate == CatalogWriteGate::RequireStoredConsent
                 && !crate::harness_consent::is_stored_harness_allowed_tx(tx, &harness)?
             {
                 return Ok(false);
             }
-            replace_harness_commands_tx(tx, &harness, &commands)?;
+            replace_harness_commands_tx(tx, &harness, &commands, now)?;
             Ok(true)
         })
     }
@@ -416,6 +418,7 @@ fn replace_harness_commands_tx(
     tx: &Transaction<'_>,
     harness: &HarnessId,
     commands: &[SlashCommandDescriptor],
+    now: i64,
 ) -> Result<(), StoreError> {
     let harness_str = harness.as_str();
     let deleted = tx
@@ -432,41 +435,27 @@ fn replace_harness_commands_tx(
         deleted, "cleared prior harness catalog commands"
     );
 
-    let mut normalized: BTreeMap<&str, (&str, Option<&str>)> = BTreeMap::new();
-    for cmd in commands {
-        let Some(name) = beamshift_core::manager_catalog::normalize_slash_command_name(&cmd.name)
-        else {
-            continue;
-        };
-        let description = cmd.description.trim();
-        let argument_hint = cmd
-            .argument_hint
-            .as_deref()
-            .map(str::trim)
-            .filter(|hint| !hint.is_empty());
-        let (existing_desc, existing_hint) = normalized
-            .entry(name)
-            .or_insert((description, argument_hint));
-        if existing_desc.is_empty() && !description.is_empty() {
-            *existing_desc = description;
-        }
-        if existing_hint.is_none() && argument_hint.is_some() {
-            *existing_hint = argument_hint;
-        }
-    }
+    let normalized = normalize_slash_commands(commands.iter().cloned());
 
     let mut insert = tx
         .prepare(
-            "INSERT INTO manager_catalog_commands (harness, name, description, argument_hint)
-             VALUES (?1, ?2, ?3, ?4);",
+            "INSERT INTO manager_catalog_commands
+                (harness, name, description, argument_hint, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5);",
         )
         .map_err(|source| StoreError::Query {
             operation: "prepare insert catalog command",
             source,
         })?;
-    for (name, (description, argument_hint)) in normalized {
+    for cmd in normalized {
         let inserted = insert
-            .execute(params![harness_str, name, description, argument_hint])
+            .execute(params![
+                harness_str,
+                cmd.name,
+                cmd.description,
+                cmd.argument_hint,
+                now,
+            ])
             .map_err(|source| StoreError::Query {
                 operation: "insert catalog command",
                 source,

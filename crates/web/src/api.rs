@@ -19,7 +19,8 @@ use beamshift_contracts::{
     RecoverManagerTurnRequest, RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
     RenameManagerConversationRequest, RenameManagerConversationResponse, ResolveTaskRequestRequest,
     ScheduleDto, ScheduleListResponse, SendManagerMessageRequest, SendManagerMessageResponse,
-    SetHarnessConsentRequest, SetManagerBoardNotificationsRequest, StopManagerConversationResponse,
+    SendSlashCommandRequest, SendSlashCommandResponse, SetHarnessConsentRequest,
+    SetManagerBoardNotificationsRequest, StopManagerConversationResponse,
     StopManagerSubagentResponse, StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord,
     TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, TransferManagerConversationRequest,
     TransferManagerConversationResponse, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
@@ -486,6 +487,19 @@ pub(crate) fn chat_send_message_url(
     }
 }
 
+pub(crate) fn send_slash_command_url(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    conv_id: Option<i64>,
+) -> Option<String> {
+    let encoded_id = encode_path_segment(project_id);
+    match role {
+        ChatSurfaceRole::Manager => Some(format!("/api/projects/{encoded_id}/manager/commands")),
+        ChatSurfaceRole::CodingSession => conv_id
+            .map(|id| format!("/api/projects/{encoded_id}/sessions/conversations/{id}/commands")),
+    }
+}
+
 pub(crate) fn chat_attachments_upload_url(role: ChatSurfaceRole, project_id: &str) -> String {
     let encoded_id = encode_path_segment(project_id);
     let segment = role.route_segment();
@@ -541,6 +555,16 @@ pub async fn send_conversation_message(
     let url = chat_send_message_url(role, project_id, payload.conversation_id)
         .ok_or(ClientApiError::RequestBuild)?;
     receive_json("POST", &url, payload).await
+}
+
+pub async fn send_slash_command(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    req: &SendSlashCommandRequest,
+) -> Result<SendSlashCommandResponse, ClientApiError> {
+    let url = send_slash_command_url(role, project_id, req.conversation_id)
+        .ok_or(ClientApiError::RequestBuild)?;
+    receive_json("POST", &url, req).await
 }
 
 pub async fn update_session_worktree(
@@ -913,7 +937,7 @@ mod tests {
     use super::{
         chat_attachment_delete_url, chat_attachments_upload_url,
         chat_conversation_attachments_base_url, chat_conversation_url, chat_conversations_url,
-        chat_send_message_url, chat_snapshot_url, encode_path_segment,
+        chat_send_message_url, chat_snapshot_url, encode_path_segment, send_slash_command_url,
     };
     use crate::chat_role::ChatSurfaceRole;
 
@@ -948,6 +972,14 @@ mod tests {
         assert_eq!(
             chat_send_message_url(ChatSurfaceRole::Manager, pid, None),
             Some(String::from("/api/projects/proj-1/manager/messages"))
+        );
+        assert_eq!(
+            send_slash_command_url(ChatSurfaceRole::Manager, pid, None),
+            Some(String::from("/api/projects/proj-1/manager/commands"))
+        );
+        assert_eq!(
+            send_slash_command_url(ChatSurfaceRole::Manager, pid, Some(7)),
+            Some(String::from("/api/projects/proj-1/manager/commands"))
         );
         assert_eq!(
             chat_attachments_upload_url(ChatSurfaceRole::Manager, pid),
@@ -986,6 +1018,16 @@ mod tests {
             chat_send_message_url(ChatSurfaceRole::CodingSession, pid, Some(7)),
             Some(String::from(
                 "/api/projects/proj-1/sessions/conversations/7/messages"
+            ))
+        );
+        assert_eq!(
+            send_slash_command_url(ChatSurfaceRole::CodingSession, pid, None),
+            None
+        );
+        assert_eq!(
+            send_slash_command_url(ChatSurfaceRole::CodingSession, pid, Some(7)),
+            Some(String::from(
+                "/api/projects/proj-1/sessions/conversations/7/commands"
             ))
         );
         assert_eq!(

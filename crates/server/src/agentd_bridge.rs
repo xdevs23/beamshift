@@ -671,6 +671,17 @@ impl AgentdBroker {
         })
     }
 
+    #[must_use]
+    pub fn conversation_peer_supports_slash_commands(
+        &self,
+        conv_id: ConversationId,
+    ) -> Option<bool> {
+        let guard = lock_unpoison(&self.state);
+        guard.peers.values().find_map(|peer| {
+            (peer.owner == PeerOwner::Conversation(conv_id)).then(|| peer.supports_slash_commands())
+        })
+    }
+
     pub async fn wait_for_conversation_peer(
         &self,
         conv_id: ConversationId,
@@ -1169,18 +1180,18 @@ impl AgentdBroker {
     }
 
     fn unregister_connection(&self, peer_label: &str, conn_id: Uuid) {
-        let removed_conv = {
+        let removed_conversation = {
             let mut guard = lock_unpoison(&self.state);
             guard
                 .peers
                 .remove(&conn_id)
                 .and_then(|peer| match peer.owner {
-                    PeerOwner::Conversation(conv_id) => Some(conv_id),
+                    PeerOwner::Conversation(conversation_id) => Some(conversation_id),
                     PeerOwner::Tab { .. } | PeerOwner::Vm(_) | PeerOwner::Discovery(_) => None,
                 })
         };
-        if let Some(conv_id) = removed_conv {
-            self.notify_session_commands(conv_id, None);
+        if let Some(conversation_id) = removed_conversation {
+            self.notify_session_commands(conversation_id, None);
         }
         debug!(peer = peer_label, %conn_id, "unregistered agentd websocket connection");
     }
@@ -1203,15 +1214,15 @@ impl AgentdBroker {
                 if !session_key.is_primary() {
                     return;
                 }
-                let conv_id = {
+                let conversation_id = {
                     let guard = lock_unpoison(&self.state);
                     guard.peers.get(&conn_id).and_then(|peer| match peer.owner {
-                        PeerOwner::Conversation(conv_id) => Some(conv_id),
+                        PeerOwner::Conversation(conversation_id) => Some(conversation_id),
                         PeerOwner::Tab { .. } | PeerOwner::Vm(_) | PeerOwner::Discovery(_) => None,
                     })
                 };
-                if let Some(conv_id) = conv_id {
-                    self.notify_session_commands(conv_id, Some(commands));
+                if let Some(conversation_id) = conversation_id {
+                    self.notify_session_commands(conversation_id, Some(commands));
                 }
             }
             AgentdToHost::TurnEvent {
@@ -1219,52 +1230,8 @@ impl AgentdBroker {
                 turn_id,
                 event,
             } => {
-                let terminal = matches!(
-                    event,
-                    HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. }
-                );
-                let subscriber_key = (session_key, turn_id);
-                let subscriber = {
-                    let mut guard = lock_unpoison(&self.state);
-                    let Some(peer) = guard.peers.get_mut(&conn_id) else {
-                        return;
-                    };
-                    if terminal {
-                        peer.turn_subscribers.remove(&subscriber_key)
-                    } else {
-                        peer.turn_subscribers.get(&subscriber_key).cloned()
-                    }
-                };
-                if let Some(tx) = subscriber {
-                    let send_outcome = tokio::select! {
-                        () = shutdown.cancelled() => return,
-                        outcome = tx.send(event) => outcome,
-                    };
-                    if send_outcome.is_err() && !terminal {
-                        let mut guard = lock_unpoison(&self.state);
-                        if let Some(peer) = guard.peers.get_mut(&conn_id)
-                            && peer
-                                .turn_subscribers
-                                .get(&subscriber_key)
-                                .is_some_and(|current| current.same_channel(&tx))
-                            && peer.turn_subscribers.remove(&subscriber_key).is_some()
-                        {
-                            debug!(
-                                peer = peer_label,
-                                session_key = %subscriber_key.0,
-                                turn_id = %subscriber_key.1,
-                                "removed turn event subscriber"
-                            );
-                        }
-                    } else if terminal {
-                        debug!(
-                            peer = peer_label,
-                            session_key = %subscriber_key.0,
-                            turn_id = %subscriber_key.1,
-                            "removed terminal turn event subscriber"
-                        );
-                    }
-                }
+                self.handle_turn_event(peer_label, conn_id, session_key, turn_id, event, shutdown)
+                    .await;
             }
             AgentdToHost::CommandError {
                 ref request_id,
@@ -1294,6 +1261,63 @@ impl AgentdBroker {
                         "agentd reply arrived after caller stopped waiting"
                     );
                 }
+            }
+        }
+    }
+
+    async fn handle_turn_event(
+        &self,
+        peer_label: &str,
+        conn_id: Uuid,
+        session_key: SessionKey,
+        turn_id: String,
+        event: HarnessTurnEvent,
+        shutdown: &CancellationToken,
+    ) {
+        let terminal = matches!(
+            event,
+            HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. }
+        );
+        let subscriber_key = (session_key, turn_id);
+        let subscriber = {
+            let mut guard = lock_unpoison(&self.state);
+            let Some(peer) = guard.peers.get_mut(&conn_id) else {
+                return;
+            };
+            if terminal {
+                peer.turn_subscribers.remove(&subscriber_key)
+            } else {
+                peer.turn_subscribers.get(&subscriber_key).cloned()
+            }
+        };
+        if let Some(tx) = subscriber {
+            let send_outcome = tokio::select! {
+                () = shutdown.cancelled() => return,
+                outcome = tx.send(event) => outcome,
+            };
+            if send_outcome.is_err() && !terminal {
+                let mut guard = lock_unpoison(&self.state);
+                if let Some(peer) = guard.peers.get_mut(&conn_id)
+                    && peer
+                        .turn_subscribers
+                        .get(&subscriber_key)
+                        .is_some_and(|current| current.same_channel(&tx))
+                    && peer.turn_subscribers.remove(&subscriber_key).is_some()
+                {
+                    debug!(
+                        peer = peer_label,
+                        session_key = %subscriber_key.0,
+                        turn_id = %subscriber_key.1,
+                        "removed turn event subscriber"
+                    );
+                }
+            } else if terminal {
+                debug!(
+                    peer = peer_label,
+                    session_key = %subscriber_key.0,
+                    turn_id = %subscriber_key.1,
+                    "removed terminal turn event subscriber"
+                );
             }
         }
     }
@@ -1570,9 +1594,12 @@ pub(crate) async fn persist_catalog_updates(
                     .replace_harness_models_if_allowed(&harness, gate, &models)
                     .map_err(AgentdBridgeError::Store)?
             };
-            let commands_persisted = store
-                .replace_harness_commands_if_allowed(&harness, gate, &commands)
-                .map_err(AgentdBridgeError::Store)?;
+            let commands_persisted = match commands {
+                Some(commands) => store
+                    .replace_harness_commands_if_allowed(&harness, gate, &commands)
+                    .map_err(AgentdBridgeError::Store)?,
+                None => false,
+            };
             if models_persisted || commands_persisted {
                 updated_harnesses += 1;
             } else {
@@ -1705,10 +1732,14 @@ async fn read_hello(
 fn build_catalog_updates(
     harnesses: &HarnessPolicy,
     discovered: Vec<DiscoveredHarness>,
-) -> Vec<(HarnessId, Vec<CatalogModel>, Vec<SlashCommandDescriptor>)> {
+) -> Vec<(
+    HarnessId,
+    Vec<CatalogModel>,
+    Option<Vec<SlashCommandDescriptor>>,
+)> {
     let mut updates = Vec::new();
     for harness in discovered {
-        if harness.models.is_empty() && harness.commands.is_empty() {
+        if harness.models.is_empty() && harness.commands.is_none() {
             continue;
         }
         let harness_id = harness.id;
@@ -1788,7 +1819,7 @@ fn build_catalog_updates(
                 supported_efforts,
             });
         }
-        if !models.is_empty() || !commands.is_empty() {
+        if !models.is_empty() || commands.is_some() {
             updates.push((harness_id, models, commands));
         }
     }

@@ -28,7 +28,8 @@ const VARY_ACCEPT_ENCODING: &str = "Accept-Encoding";
 
 const ALLOWED_FONTS: &[&str] = &[
     "MonaSans.woff2",
-    "Figtree.woff2",
+    "Figtree-latin.woff2",
+    "Figtree-latin-ext.woff2",
     "IosevkaTermNerdFontMono-Regular.woff2",
     "IosevkaTermNerdFontMono-Medium.woff2",
     "IosevkaTermNerdFontMono-SemiBold.woff2",

@@ -455,13 +455,17 @@ async fn font_endpoint_serves_woff2_with_cache_etag_handles_io_errors_and_reject
         assert!(read_body_bytes(not_modified).await?.is_empty());
     }
 
-    let missing_allowed = serve_font(&cache, "Figtree.woff2", &HeaderMap::new()).await;
+    let missing_allowed = serve_font(&cache, "Figtree-latin.woff2", &HeaderMap::new()).await;
     assert_eq!(missing_allowed.status(), StatusCode::NOT_FOUND);
+
+    let missing_ext = serve_font(&cache, "Figtree-latin-ext.woff2", &HeaderMap::new()).await;
+    assert_eq!(missing_ext.status(), StatusCode::NOT_FOUND);
 
     let io_failure = serve_font(&cache, "MonaSans.woff2", &HeaderMap::new()).await;
     assert_eq!(io_failure.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
     for rejected in [
+        "Figtree.woff2",
         "IosevkaTermNerdFontMono-Regular.ttf",
         "MonaSans.ttf",
         "../Cargo.toml",

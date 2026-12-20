@@ -469,25 +469,49 @@
         pkgs.tailwindcss_4
       ];
 
-      beamshiftFontsFor = pkgs: pkgs.runCommand "beamshift-fonts" {
-        nativeBuildInputs = [ pkgs.woff2 ];
-      } ''
-        mkdir -p "$out"
-        work="$(mktemp -d)"
-        convert_font() {
-          local src="$1"
-          local name="$2"
-          cp "$src" "$work/$name.ttf"
-          woff2_compress "$work/$name.ttf"
-          mv "$work/$name.woff2" "$out/$name.woff2"
-        }
-        convert_font "${pkgs.mona-sans}/share/fonts/truetype/MonaSansVF[wdth,opsz,wght].ttf" "MonaSans"
-        convert_font "${pkgs.figtree}/share/fonts/truetype/Figtree[wght].ttf" "Figtree"
-        convert_font "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Regular.ttf" "IosevkaTermNerdFontMono-Regular"
-        convert_font "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Medium.ttf" "IosevkaTermNerdFontMono-Medium"
-        convert_font "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-SemiBold.ttf" "IosevkaTermNerdFontMono-SemiBold"
-        convert_font "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Bold.ttf" "IosevkaTermNerdFontMono-Bold"
-      '';
+      beamshiftFontsFor = pkgs:
+        let
+          figtreeVariableTarball = pkgs.fetchurl {
+            url = "https://registry.npmjs.org/@fontsource-variable/figtree/-/figtree-5.3.1.tgz";
+            hash = "sha256-hOJP2QCnPYTT+4yPkTlepNyRJKaKUALIjl+0aKwjq3s=";
+          };
+          fontToolsPython = pkgs.python3.withPackages (ps: [
+            ps.fonttools
+            ps.brotli
+          ]);
+        in
+        pkgs.runCommand "beamshift-fonts" {
+          nativeBuildInputs = [
+            pkgs.woff2
+            fontToolsPython
+          ];
+        } ''
+          mkdir -p "$out"
+          work="$(mktemp -d)"
+          convert_font() {
+            local src="$1"
+            local name="$2"
+            cp "$src" "$work/$name.ttf"
+            woff2_compress "$work/$name.ttf"
+            mv "$work/$name.woff2" "$out/$name.woff2"
+          }
+          python3 -c '
+import sys
+from fontTools.ttLib import TTFont
+font = TTFont(sys.argv[1])
+font.flavor = "woff2"
+font.save(sys.argv[2])
+' "${pkgs.mona-sans}/share/fonts/truetype/MonaSansVF[wdth,opsz,wght].ttf" "$out/MonaSans.woff2"
+          tar -xzf "${figtreeVariableTarball}" -C "$work" \
+            package/files/figtree-latin-wght-normal.woff2 \
+            package/files/figtree-latin-ext-wght-normal.woff2
+          cp "$work/package/files/figtree-latin-wght-normal.woff2" "$out/Figtree-latin.woff2"
+          cp "$work/package/files/figtree-latin-ext-wght-normal.woff2" "$out/Figtree-latin-ext.woff2"
+          convert_font "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Regular.ttf" "IosevkaTermNerdFontMono-Regular"
+          convert_font "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Medium.ttf" "IosevkaTermNerdFontMono-Medium"
+          convert_font "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-SemiBold.ttf" "IosevkaTermNerdFontMono-SemiBold"
+          convert_font "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Bold.ttf" "IosevkaTermNerdFontMono-Bold"
+        '';
 
       beamshiftClipboardShimDepsFor = pkgs:
         let

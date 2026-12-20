@@ -288,7 +288,7 @@ fn ChainRow(
 
 fn render_preview_chips(chips: Vec<String>, overflow: usize) -> impl IntoView {
     view! {
-        <span class="flex flex-wrap items-center gap-1.5 flex-[1_1_12rem] min-w-0">
+        <span class="flex flex-nowrap items-center gap-1.5 flex-none max-w-full min-w-0 overflow-hidden">
             {chips
                 .into_iter()
                 .map(|chip| {

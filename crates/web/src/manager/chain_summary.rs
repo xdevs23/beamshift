@@ -470,7 +470,36 @@ fn push_counted_action(
                 "{done_verb} {}",
                 plural(finished, singular, plural_word)
             ));
-            clauses.push(format!("{running_verb} {active}"));
+            clauses.push(format!(
+                "{running_verb} {}",
+                plural(active, singular, plural_word)
+            ));
+        }
+    }
+}
+
+fn push_named_activity(
+    clauses: &mut Vec<String>,
+    done: usize,
+    running: usize,
+    single_done: &str,
+    single_running: &str,
+    singular: &str,
+    plural_word: &str,
+) {
+    match (done, running) {
+        (0, 0) => {}
+        (1, 0) => clauses.push(String::from(single_done)),
+        (finished, 0) => clauses.push(format!("Ran {}", plural(finished, singular, plural_word))),
+        (0, 1) => clauses.push(String::from(single_running)),
+        (0, active) => clauses.push(format!("Running {}", plural(active, singular, plural_word))),
+        (finished, 1) => {
+            clauses.push(format!("Ran {}", plural(finished, singular, plural_word)));
+            clauses.push(String::from(single_running));
+        }
+        (finished, active) => {
+            clauses.push(format!("Ran {}", plural(finished, singular, plural_word)));
+            clauses.push(format!("Running {}", plural(active, singular, plural_word)));
         }
     }
 }
@@ -523,36 +552,24 @@ fn format_chain_clauses(
         "command",
         "commands",
     );
-    match (counts.board_reads.done, counts.board_reads.running) {
-        (0, 0) => {}
-        (0, 1) => clauses.push(String::from("Checking board")),
-        (0, active) => clauses.push(format!("Running {active} board checks")),
-        (1, 0) => clauses.push(String::from("Checked board")),
-        (finished, 0) => clauses.push(format!("Ran {finished} board checks")),
-        (1, active) => {
-            clauses.push(String::from("Checked board"));
-            clauses.push(format!("Checking {active}"));
-        }
-        (finished, active) => {
-            clauses.push(format!("Ran {finished} board checks"));
-            clauses.push(format!("Checking {active}"));
-        }
-    }
-    match (counts.web_lookups.done, counts.web_lookups.running) {
-        (0, 0) => {}
-        (0, 1) => clauses.push(String::from("Searching web")),
-        (0, active) => clauses.push(format!("Running {active} web searches")),
-        (1, 0) => clauses.push(String::from("Searched web")),
-        (finished, 0) => clauses.push(format!("Ran {finished} web searches")),
-        (1, active) => {
-            clauses.push(String::from("Searched web"));
-            clauses.push(format!("Searching {active}"));
-        }
-        (finished, active) => {
-            clauses.push(format!("Ran {finished} web searches"));
-            clauses.push(format!("Searching {active}"));
-        }
-    }
+    push_named_activity(
+        &mut clauses,
+        counts.board_reads.done,
+        counts.board_reads.running,
+        "Checked board",
+        "Checking board",
+        "board check",
+        "board checks",
+    );
+    push_named_activity(
+        &mut clauses,
+        counts.web_lookups.done,
+        counts.web_lookups.running,
+        "Searched web",
+        "Searching web",
+        "web search",
+        "web searches",
+    );
     if !counts.schema_tools.is_empty() {
         let summary = SchemaToolsSummary::from_tools(counts.schema_tools);
         if summary.any_running {
@@ -1265,7 +1282,7 @@ mod tests {
         let pres = build_tool_chain_presentation(mixed_edits_and_cmds);
         assert_eq!(
             pres.header.title,
-            "Edited 3 files · Ran 1 command · Running 1"
+            "Edited 3 files · Ran 1 command · Running 1 command"
         );
         assert_eq!(pres.header.live_target.as_deref(), Some("cargo clippy"));
         assert_eq!(pres.running_pace, Some(ShimmerPace::Calm));
@@ -1282,7 +1299,7 @@ mod tests {
             ),
         ];
         let edit_pres = build_tool_chain_presentation(mixed_edits_live);
-        assert_eq!(edit_pres.header.title, "Edited 2 files · Editing 1");
+        assert_eq!(edit_pres.header.title, "Edited 2 files · Editing 1 file");
         assert_eq!(edit_pres.header.live_target.as_deref(), Some("c.rs"));
 
         let same_file_edit_again = vec![
@@ -1332,7 +1349,7 @@ mod tests {
             build_tool_chain_presentation(mixed_searches_live)
                 .header
                 .title,
-            "Ran 1 search · Running 1"
+            "Ran 1 search · Running 1 search"
         );
 
         let mixed_board_live = vec![
@@ -1347,7 +1364,7 @@ mod tests {
         ];
         assert_eq!(
             build_tool_chain_presentation(mixed_board_live).header.title,
-            "Checked board · Checking 1"
+            "Ran 1 board check · Checking board"
         );
 
         let mixed_web_live = vec![
@@ -1362,7 +1379,7 @@ mod tests {
         ];
         assert_eq!(
             build_tool_chain_presentation(mixed_web_live).header.title,
-            "Searched web · Searching 1"
+            "Ran 1 web search · Searching web"
         );
     }
 
@@ -1533,7 +1550,7 @@ mod tests {
             vec![
                 "Explored 1 file",
                 "Ran 1 command",
-                "Running 1",
+                "Running 1 command",
                 "Ran 2 board checks",
                 "Loaded board tools",
                 "2 thoughts",
@@ -1548,7 +1565,7 @@ mod tests {
         );
         assert_eq!(
             crowded_pres.header.title,
-            "Explored 1 file · Ran 1 command · Running 1 · Ran 2 board checks · Loaded board tools · 2 thoughts"
+            "Explored 1 file · Ran 1 command · Running 1 command · Ran 2 board checks · Loaded board tools · 2 thoughts"
         );
         assert_eq!(
             crowded_pres.header.live_target.as_deref(),

@@ -163,9 +163,15 @@
   --card-bg-hover: var(--base-214);
   --card-border: color-mix(in oklch, var(--base-994) 12.5%, transparent);
   --card-specular: color-mix(in oklch, var(--base-994) 10%, transparent);
+  --row-bg-hover: color-mix(in oklch, var(--base-182) 66%, transparent);
   --bar-track: var(--base-280);
   --divider: color-mix(in oklch, var(--base-994) 9%, transparent);
+  --diff-add-bg: color-mix(in oklch, var(--sage-560) 12%, transparent);
+  --diff-add-sign: var(--sage-740);
+  --diff-del-bg: color-mix(in oklch, var(--coral-560) 13%, transparent);
+  --diff-del-sign: var(--coral-700);
   --req-surface: color-mix(in oklch, var(--warn) 6%, var(--well));
+  --dock-top: color-mix(in oklch, var(--base-145) 92%, transparent);
   --dock-fill: color-mix(in oklch, var(--base-118) 88%, transparent);
   --dock-fill-solid: var(--base-118);
   --dock-popover: color-mix(in oklch, var(--base-145) 95%, transparent);
@@ -268,8 +274,13 @@
     --card-bg-hover: var(--base-978);
     --card-border: color-mix(in oklch, var(--base-000) 11%, transparent);
     --card-specular: color-mix(in oklch, var(--base-994) 90%, transparent);
+    --row-bg-hover: var(--base-956);
     --bar-track: var(--base-840);
     --divider: color-mix(in oklch, var(--base-000) 9%, transparent);
+    --diff-add-bg: color-mix(in oklch, var(--sage-560) 11%, transparent);
+    --diff-add-sign: var(--sage-450);
+    --diff-del-bg: color-mix(in oklch, var(--coral-500) 10%, transparent);
+    --diff-del-sign: var(--coral-500);
     --req-surface: color-mix(in oklch, var(--warn) 7%, var(--surface));
     --type-bug: oklch(50.0% 0.165 28);
     --type-bug-bg: color-mix(in oklch, var(--type-bug) 11%, transparent);
@@ -291,6 +302,7 @@
     --type-research-bg: color-mix(in oklch, var(--type-research) 11%, transparent);
     --type-research-ring: color-mix(in oklch, var(--type-research) 28%, transparent);
     --type-research-edge: color-mix(in oklch, var(--type-research) 60%, transparent);
+    --dock-top: color-mix(in oklch, var(--base-996) 94%, transparent);
     --dock-fill: color-mix(in oklch, var(--base-994) 86%, transparent);
     --dock-fill-solid: var(--base-994);
     --dock-popover: color-mix(in oklch, var(--base-996) 96%, transparent);
@@ -371,8 +383,13 @@
   --card-bg-hover: var(--base-978);
   --card-border: color-mix(in oklch, var(--base-000) 11%, transparent);
   --card-specular: color-mix(in oklch, var(--base-994) 90%, transparent);
+  --row-bg-hover: var(--base-956);
   --bar-track: var(--base-840);
   --divider: color-mix(in oklch, var(--base-000) 9%, transparent);
+  --diff-add-bg: color-mix(in oklch, var(--sage-560) 11%, transparent);
+  --diff-add-sign: var(--sage-450);
+  --diff-del-bg: color-mix(in oklch, var(--coral-500) 10%, transparent);
+  --diff-del-sign: var(--coral-500);
   --req-surface: color-mix(in oklch, var(--warn) 7%, var(--surface));
   --type-bug: oklch(50.0% 0.165 28);
   --type-bug-bg: color-mix(in oklch, var(--type-bug) 11%, transparent);
@@ -394,6 +411,7 @@
   --type-research-bg: color-mix(in oklch, var(--type-research) 11%, transparent);
   --type-research-ring: color-mix(in oklch, var(--type-research) 28%, transparent);
   --type-research-edge: color-mix(in oklch, var(--type-research) 60%, transparent);
+  --dock-top: color-mix(in oklch, var(--base-996) 94%, transparent);
   --dock-fill: color-mix(in oklch, var(--base-994) 86%, transparent);
   --dock-fill-solid: var(--base-994);
   --dock-popover: color-mix(in oklch, var(--base-996) 96%, transparent);
@@ -461,6 +479,7 @@
   --color-on-danger: var(--on-danger);
   --color-danger-text: var(--danger-text);
   --color-danger-bg: var(--danger-bg);
+  --color-danger-ring: var(--danger-ring);
   --color-review: var(--review);
   --color-review-bg: var(--review-bg);
   --color-review-ring: var(--review-ring);
@@ -481,8 +500,13 @@
   --color-card-bg-hover: var(--card-bg-hover);
   --color-card-border: var(--card-border);
   --color-card-specular: var(--card-specular);
+  --color-row-bg-hover: var(--row-bg-hover);
   --color-bar-track: var(--bar-track);
   --color-divider: var(--divider);
+  --color-diff-add-bg: var(--diff-add-bg);
+  --color-diff-add-sign: var(--diff-add-sign);
+  --color-diff-del-bg: var(--diff-del-bg);
+  --color-diff-del-sign: var(--diff-del-sign);
   --color-req-surface: var(--req-surface);
   --color-type-bug: var(--type-bug);
   --color-type-bug-bg: var(--type-bug-bg);
@@ -499,6 +523,7 @@
   --color-type-research: var(--type-research);
   --color-type-research-bg: var(--type-research-bg);
   --color-type-research-ring: var(--type-research-ring);
+  --color-dock-top: var(--dock-top);
   --color-dock-fill: var(--dock-fill);
   --color-dock-fill-solid: var(--dock-fill-solid);
   --color-dock-popover: var(--dock-popover);
@@ -1017,7 +1042,189 @@ body[data-dragging-project] * {
   }
 }
 
+@keyframes bs-shimmer-sweep {
+  0% {
+    background-position: 145% 0;
+  }
+  100% {
+    background-position: -65% 0;
+  }
+}
+
+@keyframes bs-rail-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
 @layer components {
+  .bs-glass-chassis {
+    @apply rounded-[14px] overflow-hidden;
+    background: linear-gradient(180deg, var(--dock-top) 0%, var(--dock-fill) 100%);
+    backdrop-filter: blur(28px);
+    -webkit-backdrop-filter: blur(28px);
+    box-shadow:
+      inset 0 1px 0 0 var(--dock-specular),
+      inset 0 0 0 1px var(--dock-border),
+      0 18px 44px -22px var(--shade);
+  }
+
+  .bs-glass-bar {
+    @apply flex items-stretch gap-0.5 min-h-[38px] p-[3px] rounded-[12.5px];
+    background: linear-gradient(180deg, var(--dock-top) 0%, var(--dock-fill) 100%);
+    backdrop-filter: blur(26px);
+    -webkit-backdrop-filter: blur(26px);
+    box-shadow:
+      inset 0 1px 0 0 var(--dock-specular),
+      inset 0 0 0 1px var(--dock-border),
+      0 14px 36px -20px var(--shade);
+  }
+
+  .bs-glass-sheet {
+    @apply rounded-[14px] bg-glass-sheet backdrop-blur-2xl;
+    box-shadow:
+      inset 0 1px 0 0 var(--specular),
+      inset 0 0 0 1px var(--border),
+      0 22px 54px -18px var(--shade);
+  }
+
+  .bs-rim-card {
+    @apply relative isolate overflow-hidden rounded-[10px] bg-card-bg;
+    --card-tint: transparent;
+    box-shadow:
+      inset 0 1px 0 0 var(--card-specular),
+      inset 0 0 0 1px var(--card-border),
+      0 5px 16px -14px var(--shade);
+    transition: background-color 150ms ease, box-shadow 150ms ease, opacity 150ms ease;
+  }
+  .bs-rim-card:hover {
+    background-color: var(--card-bg-hover);
+    box-shadow:
+      inset 0 1px 0 0 var(--card-specular),
+      inset 0 0 0 1px var(--border-strong),
+      0 10px 24px -16px var(--shade);
+  }
+
+  .bs-rim-row {
+    @apply relative isolate overflow-hidden rounded-lg bg-transparent;
+    --card-tint: transparent;
+    box-shadow: none;
+    transition: background-color 140ms ease;
+  }
+  .bs-rim-row:hover {
+    background-color: var(--row-bg-hover);
+  }
+
+  :is(.bs-rim-card, .bs-rim-row)[data-tone="info"],
+  :is(.bs-rim-card, .bs-rim-row)[data-tone="running"] {
+    --card-tint: var(--info);
+  }
+  :is(.bs-rim-card, .bs-rim-row)[data-tone="done"] {
+    --card-tint: var(--done);
+  }
+  :is(.bs-rim-card, .bs-rim-row)[data-tone="warn"] {
+    --card-tint: var(--warn);
+  }
+  :is(.bs-rim-card, .bs-rim-row)[data-tone="failed"] {
+    --card-tint: var(--danger-text);
+  }
+  :is(.bs-rim-card, .bs-rim-row)[data-tone="bg"] {
+    --card-tint: var(--review);
+  }
+  :is(.bs-rim-card, .bs-rim-row)[data-type="bug"] {
+    --card-tint: var(--type-bug);
+  }
+  :is(.bs-rim-card, .bs-rim-row)[data-type="feature"] {
+    --card-tint: var(--type-feature);
+  }
+  :is(.bs-rim-card, .bs-rim-row)[data-type="chore"] {
+    --card-tint: var(--type-chore);
+  }
+  :is(.bs-rim-card, .bs-rim-row)[data-type="research"] {
+    --card-tint: var(--type-research);
+  }
+  :is(.bs-rim-card, .bs-rim-row)[data-tone="neutral"],
+  :is(.bs-rim-card, .bs-rim-row)[data-type="todo"],
+  :is(.bs-rim-card, .bs-rim-row)[data-done="true"] {
+    --card-tint: transparent;
+  }
+
+  .bs-rim-card::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    z-index: 2;
+    pointer-events: none;
+    opacity: 0;
+    background: radial-gradient(
+      76px 30px at 10% 0%,
+      color-mix(in oklch, var(--card-tint) 34%, transparent) 0%,
+      color-mix(in oklch, var(--card-tint) 8%, transparent) 54%,
+      transparent 100%
+    );
+    -webkit-mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+    mask-composite: exclude;
+    transition: opacity 180ms ease;
+  }
+  .bs-rim-card[data-tone="info"]::after,
+  .bs-rim-card[data-tone="running"]::after {
+    opacity: 0.28;
+  }
+  .bs-rim-card[data-tone="failed"]::after {
+    opacity: 0.34;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) .bs-rim-card[data-tone="info"]::after,
+    :root:not([data-theme="dark"]) .bs-rim-card[data-tone="running"]::after {
+      opacity: 0.24;
+    }
+  }
+  :root[data-theme="light"] .bs-rim-card[data-tone="info"]::after,
+  :root[data-theme="light"] .bs-rim-card[data-tone="running"]::after {
+    opacity: 0.24;
+  }
+
+  .bs-rim-card::before,
+  .bs-rim-row::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    z-index: 3;
+    pointer-events: none;
+    opacity: 0;
+    background: radial-gradient(
+      118px circle at var(--mx, 20%) var(--my, 0%),
+      color-mix(in oklch, var(--card-tint) 92%, var(--base-994) 22%) 0%,
+      color-mix(in oklch, var(--card-tint) 36%, transparent) 46%,
+      transparent 78%
+    );
+    -webkit-mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+    mask-composite: exclude;
+    transition: opacity 180ms ease;
+  }
+  .bs-rim-card:hover::before,
+  .bs-rim-row:hover::before {
+    opacity: 1;
+  }
+  :is(.bs-rim-card, .bs-rim-row):not([data-tone]):not([data-type])::before,
+  :is(.bs-rim-card, .bs-rim-row)[data-tone="neutral"]::before,
+  :is(.bs-rim-card, .bs-rim-row)[data-type="todo"]::before,
+  :is(.bs-rim-card, .bs-rim-row)[data-done="true"]::before,
+  .bs-rim-card[data-done="true"]::after {
+    display: none;
+  }
+
   .bs-rim-left {
     position: relative;
     isolation: isolate;
@@ -1110,10 +1317,193 @@ body[data-dragging-project] * {
   .bs-rim-left:hover {
     background-color: var(--card-bg-hover);
   }
+
+  .bs-shimmer-live {
+    background: linear-gradient(
+      95deg,
+      var(--text-muted) 0%,
+      var(--text-muted) 39%,
+      var(--text-strong) 50%,
+      var(--text-muted) 61%,
+      var(--text-muted) 100%
+    );
+    background-size: 240% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: bs-shimmer-sweep 4s ease-in-out infinite;
+  }
+
+  .bs-progress-rail {
+    @apply relative w-full h-[1.5px] bg-divider overflow-hidden;
+  }
+  .bs-progress-rail:empty::after {
+    content: "";
+  }
+  .bs-progress-fill,
+  .bs-progress-rail:empty::after {
+    display: block;
+    height: 100%;
+    width: var(--progress, 0%);
+    background: linear-gradient(90deg, color-mix(in oklch, var(--info) 45%, transparent), var(--info));
+    transition: width 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .bs-progress-rail.is-indeterminate .bs-progress-fill,
+  .bs-progress-rail.is-indeterminate:empty::after {
+    width: 36%;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in oklch, var(--info) 85%, transparent) 50%,
+      transparent 100%
+    );
+    animation: bs-rail-sweep 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+
+  .bs-compact-card {
+    @apply flex flex-col gap-[3px] px-2.5 py-2 min-w-0;
+  }
+
+  .bs-gauge-pill {
+    @apply inline-flex items-center justify-center h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-text-muted bg-dock-seg-well;
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+  .bs-gauge-pill.is-info {
+    @apply text-info bg-info-bg;
+    box-shadow: inset 0 0 0 1px var(--info-ring);
+  }
+  .bs-gauge-pill.is-warn {
+    @apply text-warn bg-warn-bg;
+    box-shadow: inset 0 0 0 1px var(--warn-ring);
+  }
+  .bs-gauge-pill.is-danger {
+    @apply text-danger-text bg-danger-bg;
+    box-shadow: inset 0 0 0 1px var(--danger-ring);
+  }
+  .bs-gauge-pill.is-done {
+    @apply text-done bg-live-bg;
+    box-shadow: inset 0 0 0 1px var(--live-ring);
+  }
+
+  .bs-seg-well {
+    @apply inline-flex items-center gap-0.5 p-[3px] rounded-[10px] bg-dock-seg-well;
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+
+  .bs-seg-btn {
+    @apply inline-flex items-center gap-1.5 h-[26px] px-[9px] rounded-[7.5px] text-[12px] font-medium whitespace-nowrap text-text-muted cursor-pointer transition-[background-color,color,box-shadow] duration-150;
+  }
+  .bs-seg-btn:hover {
+    @apply text-text-strong bg-dock-hover;
+  }
+  .bs-seg-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  .bs-seg-btn[aria-pressed="true"],
+  .bs-seg-btn[aria-selected="true"],
+  .bs-seg-btn[aria-checked="true"] {
+    @apply bg-dock-active text-text-strong font-[580];
+    box-shadow:
+      inset 0 1px 0 0 var(--specular),
+      inset 0 0 0 1px var(--dock-active-ring);
+  }
+
+  .bs-search-field {
+    @apply inline-flex items-center gap-1.5 h-[26px] px-2 rounded-[7px] bg-dock-seg-well transition-shadow duration-150;
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+  .bs-search-field:focus-within {
+    box-shadow: inset 0 0 0 1px var(--focus);
+  }
+  .bs-search-field input {
+    @apply min-w-0 bg-transparent border-0 text-[12px] text-text-strong placeholder:text-text-faint outline-none;
+  }
+
+  .bs-ghost-danger {
+    @apply inline-flex items-center gap-1 h-[22px] px-[7px] rounded-[6px] text-[11.5px] font-[520] text-text-muted bg-transparent cursor-pointer transition-[background-color,color,box-shadow,opacity] duration-150;
+  }
+  .bs-ghost-danger:hover,
+  .bs-ghost-danger:focus-visible,
+  .bs-ghost-danger.is-confirming {
+    @apply text-danger-text bg-danger-bg;
+    box-shadow: inset 0 0 0 1px var(--danger-ring);
+  }
+  .bs-ghost-danger:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  .bs-ghost-danger.is-confirming {
+    @apply font-semibold;
+  }
+  .bs-ghost-danger:disabled {
+    @apply opacity-45 cursor-default pointer-events-none;
+  }
+  @media (hover: none), (pointer: coarse) {
+    .bs-ghost-danger {
+      @apply min-h-[30px] px-2.5 text-danger-text opacity-100;
+    }
+  }
+
+  .bs-scroll-well {
+    @apply relative flex flex-col min-h-0;
+  }
+  .bs-scroll-inner {
+    @apply overflow-y-auto overscroll-contain min-h-0;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+  .bs-scroll-inner[data-scroll-fade="true"],
+  .bs-scroll-well[data-scroll-fade="true"]:not(:has(> .bs-scroll-fade)) > .bs-scroll-inner {
+    -webkit-mask-image: linear-gradient(to bottom, black 0, black calc(100% - 24px), transparent 100%);
+    mask-image: linear-gradient(to bottom, black 0, black calc(100% - 24px), transparent 100%);
+  }
+  .bs-scroll-fade {
+    @apply pointer-events-none absolute inset-x-0 bottom-0 h-6 opacity-[0.94] transition-opacity duration-150;
+    background: linear-gradient(to bottom, transparent, var(--dock-fill-solid));
+  }
+  .bs-scroll-fade[data-scroll-fade="false"],
+  .bs-scroll-well[data-scroll-fade="false"] > .bs-scroll-fade,
+  .bs-scroll-fade.is-hidden {
+    opacity: 0;
+  }
+
+  .bs-tray-bounds {
+    @apply flex-[0_1_auto] min-h-0 flex flex-col overflow-hidden;
+    max-height: min(max(360px, calc((100dvh - 304px) * 0.5)), calc(100dvh - 444px));
+  }
+  @media (max-width: 767px) {
+    .bs-tray-bounds {
+      max-height: min(55dvh, calc(100dvh - var(--mobile-top-bar-h) - 180px));
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
+    .bs-rim-card,
+    .bs-rim-card::before,
+    .bs-rim-card::after,
+    .bs-rim-row,
+    .bs-rim-row::before,
     .bs-rim-left,
-    .bs-rim-left::before {
+    .bs-rim-left::before,
+    .bs-seg-btn,
+    .bs-ghost-danger,
+    .bs-search-field,
+    .bs-scroll-fade,
+    .bs-progress-fill,
+    .bs-progress-rail:empty::after {
       transition: none !important;
+    }
+    .bs-shimmer-live {
+      animation: none;
+      background: none;
+      color: var(--text-muted);
+    }
+    .bs-progress-rail.is-indeterminate .bs-progress-fill,
+    .bs-progress-rail.is-indeterminate:empty::after {
+      animation: none;
+      width: 100%;
+      opacity: 0.4;
     }
   }
 

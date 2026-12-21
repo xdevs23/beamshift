@@ -1232,4 +1232,88 @@ pub const MIGRATIONS: &[Migration] = &[
             ON namespaces(name) WHERE parent_id IS NULL;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(39),
+        name: "create_access_control_tables",
+        sql: "CREATE TABLE permissions (
+            id INTEGER PRIMARY KEY CHECK (id > 0),
+            namespace_id INTEGER NOT NULL REFERENCES namespaces(id),
+            name TEXT NOT NULL CHECK (name <> '' AND name NOT GLOB '*[^a-z0-9_-]*'),
+            target_kind TEXT CHECK (target_kind IS NULL OR target_kind IN ('project')),
+            UNIQUE(namespace_id, name)
+        ) STRICT;
+        CREATE INDEX idx_permissions_namespace ON permissions(namespace_id);
+        CREATE TABLE permission_implications (
+            permission_id INTEGER NOT NULL REFERENCES permissions(id),
+            implies_permission_id INTEGER NOT NULL REFERENCES permissions(id),
+            PRIMARY KEY (permission_id, implies_permission_id),
+            CHECK (permission_id <> implies_permission_id)
+        ) STRICT;
+        CREATE INDEX idx_permission_implications_implied
+            ON permission_implications(implies_permission_id);
+        CREATE TABLE roles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE CHECK (length(trim(name)) > 0 AND name = trim(name)),
+            immutable INTEGER NOT NULL DEFAULT 0 CHECK (immutable IN (0, 1)),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE TRIGGER trg_roles_prevent_immutable_update
+        BEFORE UPDATE ON roles
+        WHEN OLD.immutable = 1
+        BEGIN
+            SELECT RAISE(ABORT, 'immutable role cannot be modified');
+        END;
+        CREATE TRIGGER trg_roles_prevent_immutable_delete
+        BEFORE DELETE ON roles
+        WHEN OLD.immutable = 1
+        BEGIN
+            SELECT RAISE(ABORT, 'immutable role cannot be deleted');
+        END;
+        CREATE TABLE access_links (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            label TEXT CHECK (label IS NULL OR (length(trim(label)) > 0 AND label = trim(label))),
+            token_hash TEXT UNIQUE,
+            role_id INTEGER NOT NULL REFERENCES roles(id),
+            single_use INTEGER NOT NULL CHECK (single_use IN (0, 1)),
+            expires_at INTEGER,
+            used_at INTEGER,
+            revoked_at INTEGER,
+            created_by_link_id INTEGER REFERENCES access_links(id) ON DELETE SET NULL,
+            created_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_access_links_role ON access_links(role_id);
+        CREATE INDEX idx_access_links_expires ON access_links(expires_at);
+        CREATE INDEX idx_access_links_revoked ON access_links(revoked_at);
+        CREATE TABLE role_permission_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+            permission_id INTEGER NOT NULL REFERENCES permissions(id),
+            event_type TEXT NOT NULL CHECK (event_type IN ('granted', 'revoked')),
+            actor_link_id INTEGER REFERENCES access_links(id) ON DELETE SET NULL,
+            created_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_role_permission_ledger_role_id
+            ON role_permission_ledger(role_id, id);
+        CREATE TABLE project_permission_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            permission_id INTEGER NOT NULL REFERENCES permissions(id),
+            event_type TEXT NOT NULL CHECK (event_type IN ('granted', 'revoked')),
+            actor_link_id INTEGER REFERENCES access_links(id) ON DELETE SET NULL,
+            created_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE TRIGGER trg_project_permission_ledger_target_kind
+        BEFORE INSERT ON project_permission_ledger
+        WHEN (SELECT target_kind FROM permissions WHERE id = NEW.permission_id) IS NOT 'project'
+        BEGIN
+            SELECT RAISE(ABORT, 'permission does not target project');
+        END;
+        CREATE INDEX idx_project_permission_ledger_role_project_id
+            ON project_permission_ledger(role_id, project_id, id);
+        CREATE INDEX idx_project_permission_ledger_project
+            ON project_permission_ledger(project_id);",
+        disables_foreign_keys: false,
+    },
 ];

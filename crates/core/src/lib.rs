@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+pub mod access;
 pub mod attachment;
 pub mod auth;
 pub mod board;

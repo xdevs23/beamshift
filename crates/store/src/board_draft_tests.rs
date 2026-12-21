@@ -127,7 +127,7 @@ fn seed_v29_drafts_db(db_path: &Path) -> Result<(), DraftTestError> {
         .filter(|migration| migration.version < SchemaVersion::new(30))
         .copied()
         .collect();
-    apply_migrations(&mut conn, &pre_v30)?;
+    apply_migrations(&mut conn, &pre_v30, &crate::build_permission_registry()?)?;
 
     let statements = [
         "INSERT INTO projects (id, name, root_path, created_at, updated_at)
@@ -231,7 +231,7 @@ fn migration_30_backfills_matching_manager_drafts_and_ignores_invalid_or_cross_p
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(38));
+    assert_eq!(status.schema_version, SchemaVersion::new(39));
     assert!(status.foreign_keys_enabled);
 
     let expected = [

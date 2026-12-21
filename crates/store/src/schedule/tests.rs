@@ -128,7 +128,11 @@ fn seed_v24_database(db_path: &Path) -> Result<(), ScheduleTestError> {
         .filter(|migration| migration.version < SchemaVersion::new(25))
         .copied()
         .collect();
-    apply_migrations(&mut connection, &up_to_v24)?;
+    apply_migrations(
+        &mut connection,
+        &up_to_v24,
+        &crate::build_permission_registry()?,
+    )?;
     let inserted = connection.execute(
         "INSERT INTO projects (id, name, root_path, source_kind, remote_url, created_at, updated_at)
          VALUES ('proj-v24', 'Legacy', '/tmp/proj-v24', 'local', NULL, 1000, 1000);",
@@ -230,7 +234,7 @@ fn migration_v25_upgrades_v24_db_and_enforces_check_constraints() -> Result<(), 
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(38));
+    assert_eq!(status.schema_version, SchemaVersion::new(39));
     assert!(status.foreign_keys_enabled);
     let project = store
         .get_project(&ProjectId::new("proj-v24"))?

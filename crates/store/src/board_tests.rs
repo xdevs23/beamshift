@@ -212,7 +212,7 @@ fn seed_pre_v20_db(db_path: &Path) -> Result<(), Box<dyn Error>> {
         .filter(|migration| migration.version < SchemaVersion::new(20))
         .copied()
         .collect();
-    apply_migrations(&mut conn, &pre_v20)?;
+    apply_migrations(&mut conn, &pre_v20, &crate::build_permission_registry()?)?;
 
     let inserted_project = conn.execute(
         "INSERT INTO projects (id, name, root_path, created_at, updated_at)
@@ -295,7 +295,7 @@ fn migration_20_upgrades_pre_v20_subtasks_and_enforces_constraints() -> Result<(
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(38));
+    assert_eq!(status.schema_version, SchemaVersion::new(39));
     assert!(status.foreign_keys_enabled);
 
     let board = store.load_board(&ProjectId::new("proj-m20"))?;
@@ -1381,7 +1381,7 @@ fn seed_v22_comments_db(db_path: &Path) -> Result<(), TrackTestError> {
         .filter(|migration| migration.version < SchemaVersion::new(23))
         .copied()
         .collect();
-    apply_migrations(&mut conn, &pre_v23)?;
+    apply_migrations(&mut conn, &pre_v23, &crate::build_permission_registry()?)?;
 
     let statements = [
         "INSERT INTO projects (id, name, root_path, created_at, updated_at)
@@ -1443,7 +1443,7 @@ fn migration_23_migrates_comment_bodies_and_enforces_attachment_constraints()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(38));
+    assert_eq!(status.schema_version, SchemaVersion::new(39));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v22");
@@ -1974,7 +1974,7 @@ fn migration_31_defaults_existing_tasks_to_todo_and_enforces_check() -> Result<(
             .filter(|migration| migration.version < SchemaVersion::new(31))
             .copied()
             .collect();
-        apply_migrations(&mut conn, &pre_v31)?;
+        apply_migrations(&mut conn, &pre_v31, &crate::build_permission_registry()?)?;
         let inserted_project = conn.execute(
             "INSERT INTO projects (id, name, root_path, created_at, updated_at)
              VALUES ('proj-m31', 'M31', '/tmp/m31', 1, 1);",
@@ -1991,7 +1991,7 @@ fn migration_31_defaults_existing_tasks_to_todo_and_enforces_check() -> Result<(
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(38));
+    assert_eq!(status.schema_version, SchemaVersion::new(39));
     assert!(status.foreign_keys_enabled);
 
     let loaded = store

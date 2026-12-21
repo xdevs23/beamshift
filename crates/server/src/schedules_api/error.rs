@@ -50,26 +50,8 @@ impl SchedulesApiError {
     pub(super) fn from_store(err: StoreError) -> Self {
         match err {
             StoreError::ProjectNotFound { .. } => Self::ProjectNotFound,
-            StoreError::Ledger(LedgerError::ConversationNotFound { id }) => {
-                Self::ConversationNotFound { id }
-            }
-            StoreError::Schedule(ScheduleStoreError::ConversationProjectMismatch {
-                conversation_id,
-                ..
-            }) => Self::ConversationNotFound {
-                id: conversation_id,
-            },
-            StoreError::Schedule(ScheduleStoreError::Validation(validation)) => {
-                Self::Validation(validation)
-            }
-            StoreError::Schedule(ScheduleStoreError::ActiveLimitReached {
-                active_count,
-                limit,
-                ..
-            }) => Self::ActiveLimitReached {
-                active_count,
-                limit,
-            },
+            StoreError::Ledger(ledger_err) => Self::from_ledger_error(ledger_err),
+            StoreError::Schedule(schedule_err) => Self::from_schedule_error(schedule_err),
             err @ (StoreError::CreateDirectory { .. }
             | StoreError::OpenDatabase { .. }
             | StoreError::ConfigurePragma { .. }
@@ -107,47 +89,78 @@ impl SchedulesApiError {
             | StoreError::Writer(_)
             | StoreError::Catalog(_)
             | StoreError::Subagent(_)
-            | StoreError::Ledger(
-                LedgerError::InvalidStoredValue { .. }
-                | LedgerError::InvalidRenderVersion { .. }
-                | LedgerError::InvalidBoardNotificationEventCount { .. }
-                | LedgerError::InvalidSizeBytes { .. }
-                | LedgerError::SizeBytesOverflow { .. }
-                | LedgerError::AttachmentPositionOverflow { .. }
-                | LedgerError::MissingBlockContent { .. }
-                | LedgerError::ForwardBatchReference { .. }
-                | LedgerError::ReferenceOutsideConversation { .. }
-                | LedgerError::BlockAlreadyAnswered { .. }
-                | LedgerError::BlockNotStreamable { .. }
-                | LedgerError::UnsettledForkPrefix { .. }
-                | LedgerError::ConversationBusy { .. }
-                | LedgerError::QueueFull { .. }
-                | LedgerError::SameProjectTransfer { .. }
-                | LedgerError::WorktreeNotFound { .. },
-            )
-            | StoreError::Schedule(
-                ScheduleStoreError::ClaimLimitOverflow { .. }
-                | ScheduleStoreError::CounterOverflow { .. }
-                | ScheduleStoreError::SerializePayload { .. }
-                | ScheduleStoreError::DeserializePayload { .. }
-                | ScheduleStoreError::InvalidStoredColumn { .. }
-                | ScheduleStoreError::InvalidStoredOwner { .. }
-                | ScheduleStoreError::InvalidStoredCounter { .. }
-                | ScheduleStoreError::InvalidStoredRunId { .. }
-                | ScheduleStoreError::InvalidStoredHarnessId { .. }
-                | ScheduleStoreError::InvalidStoredReasoningEffort { .. }
-                | ScheduleStoreError::InvalidStoredOutcome { .. }
-                | ScheduleStoreError::InvalidStoredActiveState { .. },
-            )
+            | StoreError::Namespace(_)
+            | StoreError::NamespaceConflict(_)
+            | StoreError::CorruptNamespaceTree(_)
+            | StoreError::Access(_)
             | StoreError::BlankTurnId { .. }
-            | StoreError::TurnEventSeqOverflow { .. }) => {
-                error!(
-                    error = &err as &dyn Error,
-                    "schedule storage operation failed"
-                );
-                Self::Store(err)
+            | StoreError::TurnEventSeqOverflow { .. }) => Self::log_store_failure(err),
+        }
+    }
+
+    fn from_ledger_error(err: LedgerError) -> Self {
+        match err {
+            LedgerError::ConversationNotFound { id } => Self::ConversationNotFound { id },
+            other @ (LedgerError::InvalidStoredValue { .. }
+            | LedgerError::InvalidRenderVersion { .. }
+            | LedgerError::InvalidBoardNotificationEventCount { .. }
+            | LedgerError::InvalidSizeBytes { .. }
+            | LedgerError::SizeBytesOverflow { .. }
+            | LedgerError::AttachmentPositionOverflow { .. }
+            | LedgerError::MissingBlockContent { .. }
+            | LedgerError::ForwardBatchReference { .. }
+            | LedgerError::ReferenceOutsideConversation { .. }
+            | LedgerError::BlockAlreadyAnswered { .. }
+            | LedgerError::BlockNotStreamable { .. }
+            | LedgerError::UnsettledForkPrefix { .. }
+            | LedgerError::ConversationBusy { .. }
+            | LedgerError::QueueFull { .. }
+            | LedgerError::SameProjectTransfer { .. }
+            | LedgerError::WorktreeNotFound { .. }) => {
+                Self::log_store_failure(StoreError::Ledger(other))
             }
         }
+    }
+
+    fn from_schedule_error(err: ScheduleStoreError) -> Self {
+        match err {
+            ScheduleStoreError::ConversationProjectMismatch {
+                conversation_id, ..
+            } => Self::ConversationNotFound {
+                id: conversation_id,
+            },
+            ScheduleStoreError::Validation(validation) => Self::Validation(validation),
+            ScheduleStoreError::ActiveLimitReached {
+                active_count,
+                limit,
+                ..
+            } => Self::ActiveLimitReached {
+                active_count,
+                limit,
+            },
+            other @ (ScheduleStoreError::ClaimLimitOverflow { .. }
+            | ScheduleStoreError::CounterOverflow { .. }
+            | ScheduleStoreError::SerializePayload { .. }
+            | ScheduleStoreError::DeserializePayload { .. }
+            | ScheduleStoreError::InvalidStoredColumn { .. }
+            | ScheduleStoreError::InvalidStoredOwner { .. }
+            | ScheduleStoreError::InvalidStoredCounter { .. }
+            | ScheduleStoreError::InvalidStoredRunId { .. }
+            | ScheduleStoreError::InvalidStoredHarnessId { .. }
+            | ScheduleStoreError::InvalidStoredReasoningEffort { .. }
+            | ScheduleStoreError::InvalidStoredOutcome { .. }
+            | ScheduleStoreError::InvalidStoredActiveState { .. }) => {
+                Self::log_store_failure(StoreError::Schedule(other))
+            }
+        }
+    }
+
+    fn log_store_failure(err: StoreError) -> Self {
+        error!(
+            error = &err as &dyn Error,
+            "schedule storage operation failed"
+        );
+        Self::Store(err)
     }
 
     pub(super) fn from_service(err: ConversationServiceError) -> Self {

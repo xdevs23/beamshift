@@ -224,7 +224,7 @@ fn sibling_name_taken_by_other(
     Ok(existing.is_some())
 }
 
-fn sync_namespace_tree_in_tx(
+pub(crate) fn sync_namespace_tree_in_tx(
     tx: &Transaction<'_>,
     declared: Vec<NamespaceNode>,
 ) -> Result<NamespaceResolver, StoreError> {
@@ -298,6 +298,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use beamshift_core::access::{NS_ACCESS, NS_HOST, NS_PROJECT, NS_PROJECTS};
     use beamshift_core::namespace::{
         NamespaceDecl, NamespaceId, NamespaceNode, NamespaceParseError, NamespaceResolver,
         NamespaceSegment, NamespaceStore, NamespaceTreeError,
@@ -365,41 +366,41 @@ mod tests {
         let dir = TempDir::new("beamshift-store-v38-schema")?;
         let store = SqliteStore::open(&dir.path)?;
         let status = store.status()?;
-        assert_eq!(status.schema_version, SchemaVersion::new(38));
+        assert_eq!(status.schema_version, SchemaVersion::new(39));
         assert!(status.foreign_keys_enabled);
         assert!(status.wal_enabled);
 
         assert_eq!(
             exec_raw_sql(
                 &store,
-                "INSERT INTO namespaces (id, parent_id, name) VALUES (1, NULL, 'project');"
+                "INSERT INTO namespaces (id, parent_id, name) VALUES (1001, NULL, 'custom_root');"
             )?,
             1
         );
         assert_eq!(
             exec_raw_sql(
                 &store,
-                "INSERT INTO namespaces (id, parent_id, name) VALUES (2, 1, 'board_v2-beta');"
+                "INSERT INTO namespaces (id, parent_id, name) VALUES (1002, 1001, 'board_v2-beta');"
             )?,
             1
         );
 
         let rejected_statements = [
-            "INSERT INTO namespaces (id, parent_id, name) VALUES (3, NULL, 'project');",
-            "INSERT INTO namespaces (id, parent_id, name) VALUES (4, 1, 'board_v2-beta');",
-            "INSERT INTO namespaces (id, parent_id, name) VALUES (5, 5, 'self');",
-            "UPDATE namespaces SET parent_id = 1 WHERE id = 1;",
-            "INSERT INTO namespaces (id, parent_id, name) VALUES (6, NULL, '');",
-            "INSERT INTO namespaces (id, parent_id, name) VALUES (6, NULL, '   ');",
-            "INSERT INTO namespaces (id, parent_id, name) VALUES (6, NULL, ' padded');",
-            "INSERT INTO namespaces (id, parent_id, name) VALUES (6, NULL, 'Upper');",
-            "INSERT INTO namespaces (id, parent_id, name) VALUES (6, NULL, 'a.b');",
-            "INSERT INTO namespaces (id, parent_id, name) VALUES (6, NULL, 'x\ty');",
-            "INSERT INTO namespaces (id, parent_id, name) VALUES (6, NULL, 'ü');",
-            "INSERT INTO namespaces (id, parent_id, name) VALUES (7, 999, 'orphan');",
+            "INSERT INTO namespaces (id, parent_id, name) VALUES (1003, NULL, 'custom_root');",
+            "INSERT INTO namespaces (id, parent_id, name) VALUES (1004, 1001, 'board_v2-beta');",
+            "INSERT INTO namespaces (id, parent_id, name) VALUES (1005, 1005, 'self');",
+            "UPDATE namespaces SET parent_id = 1001 WHERE id = 1001;",
+            "INSERT INTO namespaces (id, parent_id, name) VALUES (1006, NULL, '');",
+            "INSERT INTO namespaces (id, parent_id, name) VALUES (1006, NULL, '   ');",
+            "INSERT INTO namespaces (id, parent_id, name) VALUES (1006, NULL, ' padded');",
+            "INSERT INTO namespaces (id, parent_id, name) VALUES (1006, NULL, 'Upper');",
+            "INSERT INTO namespaces (id, parent_id, name) VALUES (1006, NULL, 'a.b');",
+            "INSERT INTO namespaces (id, parent_id, name) VALUES (1006, NULL, 'x\ty');",
+            "INSERT INTO namespaces (id, parent_id, name) VALUES (1006, NULL, 'ü');",
+            "INSERT INTO namespaces (id, parent_id, name) VALUES (1007, 9999, 'orphan');",
             "INSERT INTO namespaces (id, parent_id, name) VALUES (0, NULL, 'zero');",
             "INSERT INTO namespaces (id, parent_id, name) VALUES (-1, NULL, 'neg');",
-            "INSERT INTO namespaces (id, parent_id, name) VALUES (8, 'not_an_int', 'bad');",
+            "INSERT INTO namespaces (id, parent_id, name) VALUES (1008, 'not_an_int', 'bad');",
         ];
         for sql in rejected_statements {
             assert_sqlite_constraint_error(&exec_raw_sql(&store, sql));
@@ -412,53 +413,57 @@ mod tests {
     #[test]
     fn sync_namespace_tree_is_idempotent_and_adds_new_children()
     -> Result<(), Box<dyn std::error::Error>> {
-        const PROJECT: NamespaceId = NamespaceId::constant::<1>();
-        const BOARD: NamespaceId = NamespaceId::constant::<2>();
-        const TASKS: NamespaceId = NamespaceId::constant::<3>();
-        const COMMENTS: NamespaceId = NamespaceId::constant::<4>();
-        const HOST: NamespaceId = NamespaceId::constant::<10>();
-        const COMMANDS: NamespaceId = NamespaceId::constant::<11>();
+        const CUSTOM_PROJECT: NamespaceId = NamespaceId::constant::<1001>();
+        const BOARD: NamespaceId = NamespaceId::constant::<1002>();
+        const TASKS: NamespaceId = NamespaceId::constant::<1003>();
+        const COMMENTS: NamespaceId = NamespaceId::constant::<1004>();
+        const CUSTOM_HOST: NamespaceId = NamespaceId::constant::<1010>();
+        const COMMANDS: NamespaceId = NamespaceId::constant::<1011>();
 
         let dir = TempDir::new("beamshift-store-v38-sync")?;
         let store = SqliteStore::open(&dir.path)?;
+        let baseline = store.list_namespaces()?.len();
 
         let initial_decls = [
-            NamespaceDecl::child(BOARD, PROJECT, "board"),
-            NamespaceDecl::root(PROJECT, "project"),
+            NamespaceDecl::child(BOARD, CUSTOM_PROJECT, "board"),
+            NamespaceDecl::root(CUSTOM_PROJECT, "custom_project"),
         ];
         let first = store.sync_namespace_tree(&initial_decls)?;
-        assert_eq!(first.len(), 2);
-        assert_eq!(first.canonical_path(PROJECT), Some("project"));
-        assert_eq!(first.canonical_path(BOARD), Some("project.board"));
-        assert_eq!(first.resolve_path("project.board"), Some(BOARD));
+        assert_eq!(first.len(), baseline + 2);
+        assert_eq!(first.canonical_path(CUSTOM_PROJECT), Some("custom_project"));
+        assert_eq!(first.canonical_path(BOARD), Some("custom_project.board"));
+        assert_eq!(first.resolve_path("custom_project.board"), Some(BOARD));
 
         let second = store.sync_namespace_tree(&initial_decls)?;
         assert_eq!(second, first);
-        assert_eq!(store.list_namespaces()?.len(), 2);
+        assert_eq!(store.list_namespaces()?.len(), baseline + 2);
 
         let expanded_decls = [
-            NamespaceDecl::root(PROJECT, "project"),
-            NamespaceDecl::child(BOARD, PROJECT, "board"),
+            NamespaceDecl::root(CUSTOM_PROJECT, "custom_project"),
+            NamespaceDecl::child(BOARD, CUSTOM_PROJECT, "board"),
             NamespaceDecl::child(TASKS, BOARD, "tasks"),
         ];
         let third = store.sync_namespace_tree(&expanded_decls)?;
-        assert_eq!(third.len(), 3);
-        assert_eq!(third.canonical_path(TASKS), Some("project.board.tasks"));
-        assert_eq!(third.ancestors(TASKS), Some(&[PROJECT, BOARD][..]));
-        assert_eq!(store.list_namespaces()?.len(), 3);
+        assert_eq!(third.len(), baseline + 3);
+        assert_eq!(
+            third.canonical_path(TASKS),
+            Some("custom_project.board.tasks")
+        );
+        assert_eq!(third.ancestors(TASKS), Some(&[CUSTOM_PROJECT, BOARD][..]));
+        assert_eq!(store.list_namespaces()?.len(), baseline + 3);
 
         let incremental_child =
             store.sync_namespace_tree(&[NamespaceDecl::child(COMMENTS, TASKS, "comments")])?;
-        assert_eq!(incremental_child.len(), 4);
+        assert_eq!(incremental_child.len(), baseline + 4);
         assert_eq!(
             incremental_child.canonical_path(COMMENTS),
-            Some("project.board.tasks.comments")
+            Some("custom_project.board.tasks.comments")
         );
         assert_eq!(
             incremental_child.ancestors(COMMENTS),
-            Some(&[PROJECT, BOARD, TASKS][..])
+            Some(&[CUSTOM_PROJECT, BOARD, TASKS][..])
         );
-        assert_eq!(store.list_namespaces()?.len(), 4);
+        assert_eq!(store.list_namespaces()?.len(), baseline + 4);
 
         let fetched_tasks = store
             .get_namespace(TASKS)?
@@ -468,14 +473,14 @@ mod tests {
         assert_eq!(fetched_tasks.name, "tasks");
 
         let host_decls = [
-            NamespaceDecl::child(COMMANDS, HOST, "commands"),
-            NamespaceDecl::root(HOST, "host"),
+            NamespaceDecl::child(COMMANDS, CUSTOM_HOST, "commands"),
+            NamespaceDecl::root(CUSTOM_HOST, "custom_host"),
         ];
         let merged = store.sync_namespace_tree(&host_decls)?;
-        assert_eq!(merged.len(), 6);
-        assert_eq!(merged.resolve_path("host.commands"), Some(COMMANDS));
+        assert_eq!(merged.len(), baseline + 6);
+        assert_eq!(merged.resolve_path("custom_host.commands"), Some(COMMANDS));
         assert_eq!(
-            merged.resolve_path("project.board.tasks.comments"),
+            merged.resolve_path("custom_project.board.tasks.comments"),
             Some(COMMENTS)
         );
 
@@ -489,44 +494,45 @@ mod tests {
     #[test]
     fn sync_namespace_tree_rejects_conflicts_atomically() -> Result<(), Box<dyn std::error::Error>>
     {
-        const PROJECT: NamespaceId = NamespaceId::constant::<1>();
-        const BOARD: NamespaceId = NamespaceId::constant::<2>();
-        const EXTRA: NamespaceId = NamespaceId::constant::<50>();
+        const CUSTOM_PROJECT: NamespaceId = NamespaceId::constant::<1001>();
+        const BOARD: NamespaceId = NamespaceId::constant::<1002>();
+        const EXTRA: NamespaceId = NamespaceId::constant::<1050>();
 
         let dir = TempDir::new("beamshift-store-v38-sync-conflicts")?;
         let store = SqliteStore::open(&dir.path)?;
+        let baseline = store.list_namespaces()?.len();
 
         let base = store.sync_namespace_tree(&[
-            NamespaceDecl::root(PROJECT, "project"),
-            NamespaceDecl::child(BOARD, PROJECT, "board"),
+            NamespaceDecl::root(CUSTOM_PROJECT, "custom_project"),
+            NamespaceDecl::child(BOARD, CUSTOM_PROJECT, "board"),
         ])?;
-        assert_eq!(base.len(), 2);
+        assert_eq!(base.len(), baseline + 2);
 
         let conflicting_name = store.sync_namespace_tree(&[
             NamespaceDecl::root(EXTRA, "extra"),
-            NamespaceDecl::root(PROJECT, "renamed_project"),
+            NamespaceDecl::root(CUSTOM_PROJECT, "renamed_project"),
         ]);
         match conflicting_name {
             Err(StoreError::NamespaceConflict(err)) => {
                 assert_eq!(
                     err,
                     NamespaceConflictError {
-                        id: PROJECT,
+                        id: CUSTOM_PROJECT,
                         existing_parent_id: None,
-                        existing_name: NamespaceSegment::parse("project")?,
+                        existing_name: NamespaceSegment::parse("custom_project")?,
                         declared_parent_id: None,
                         declared_name: NamespaceSegment::parse("renamed_project")?,
                     }
                 );
                 assert_eq!(
                     err.to_string(),
-                    "namespace 1 conflicts with stored definition (root, 'project'): declared (root, 'renamed_project')"
+                    "namespace 1001 conflicts with stored definition (root, 'custom_project'): declared (root, 'renamed_project')"
                 );
             }
             other => return Err(format!("expected NamespaceConflict, got {other:?}").into()),
         }
         assert_eq!(store.get_namespace(EXTRA)?, None);
-        assert_eq!(store.list_namespaces()?.len(), 2);
+        assert_eq!(store.list_namespaces()?.len(), baseline + 2);
 
         let conflicting_parent = store.sync_namespace_tree(&[
             NamespaceDecl::root(EXTRA, "extra"),
@@ -537,13 +543,13 @@ mod tests {
                 assert_eq!(err.id, BOARD);
                 assert_eq!(
                     err.to_string(),
-                    "namespace 2 conflicts with stored definition (parent 1, 'board'): declared (root, 'board')"
+                    "namespace 1002 conflicts with stored definition (parent 1001, 'board'): declared (root, 'board')"
                 );
             }
             other => return Err(format!("expected NamespaceConflict, got {other:?}").into()),
         }
         assert_eq!(store.get_namespace(EXTRA)?, None);
-        assert_eq!(store.list_namespaces()?.len(), 2);
+        assert_eq!(store.list_namespaces()?.len(), baseline + 2);
 
         drop(dir);
         Ok(())
@@ -552,22 +558,23 @@ mod tests {
     #[test]
     fn sync_namespace_tree_rejects_invalid_trees_atomically()
     -> Result<(), Box<dyn std::error::Error>> {
-        const PROJECT: NamespaceId = NamespaceId::constant::<1>();
-        const BOARD: NamespaceId = NamespaceId::constant::<2>();
-        const EXTRA: NamespaceId = NamespaceId::constant::<50>();
+        const CUSTOM_PROJECT: NamespaceId = NamespaceId::constant::<1001>();
+        const BOARD: NamespaceId = NamespaceId::constant::<1002>();
+        const EXTRA: NamespaceId = NamespaceId::constant::<1050>();
 
         let dir = TempDir::new("beamshift-store-v38-sync-invalid")?;
         let store = SqliteStore::open(&dir.path)?;
+        let baseline = store.list_namespaces()?.len();
 
         let base = store.sync_namespace_tree(&[
-            NamespaceDecl::root(PROJECT, "project"),
-            NamespaceDecl::child(BOARD, PROJECT, "board"),
+            NamespaceDecl::root(CUSTOM_PROJECT, "custom_project"),
+            NamespaceDecl::child(BOARD, CUSTOM_PROJECT, "board"),
         ])?;
-        assert_eq!(base.len(), 2);
+        assert_eq!(base.len(), baseline + 2);
 
         let duplicate_root_name = store.sync_namespace_tree(&[
             NamespaceDecl::root(EXTRA, "extra"),
-            NamespaceDecl::root(NamespaceId::constant::<99>(), "project"),
+            NamespaceDecl::root(NamespaceId::constant::<1099>(), "custom_project"),
         ]);
         assert!(matches!(
             duplicate_root_name,
@@ -580,14 +587,14 @@ mod tests {
 
         let duplicate_sibling_name = store.sync_namespace_tree(&[
             NamespaceDecl::root(EXTRA, "extra"),
-            NamespaceDecl::child(NamespaceId::constant::<98>(), PROJECT, "board"),
+            NamespaceDecl::child(NamespaceId::constant::<1098>(), CUSTOM_PROJECT, "board"),
         ]);
         assert!(matches!(
             duplicate_sibling_name,
             Err(StoreError::Namespace(NamespaceTreeError::DuplicateName {
                 parent_id: Some(parent_id),
                 ..
-            })) if parent_id == PROJECT
+            })) if parent_id == CUSTOM_PROJECT
         ));
         assert_eq!(store.get_namespace(EXTRA)?, None);
 
@@ -604,8 +611,8 @@ mod tests {
         let missing_parent = store.sync_namespace_tree(&[
             NamespaceDecl::root(EXTRA, "extra"),
             NamespaceDecl::child(
-                NamespaceId::constant::<51>(),
-                NamespaceId::constant::<999>(),
+                NamespaceId::constant::<1051>(),
+                NamespaceId::constant::<9999>(),
                 "orphan",
             ),
         ]);
@@ -614,20 +621,20 @@ mod tests {
             Err(StoreError::Namespace(NamespaceTreeError::MissingParent {
                 id,
                 parent_id,
-            })) if id == NamespaceId::constant::<51>() && parent_id == NamespaceId::constant::<999>()
+            })) if id == NamespaceId::constant::<1051>() && parent_id == NamespaceId::constant::<9999>()
         ));
         assert_eq!(store.get_namespace(EXTRA)?, None);
 
         let cycle = store.sync_namespace_tree(&[
             NamespaceDecl::root(EXTRA, "extra"),
             NamespaceDecl::child(
-                NamespaceId::constant::<60>(),
-                NamespaceId::constant::<61>(),
+                NamespaceId::constant::<1060>(),
+                NamespaceId::constant::<1061>(),
                 "left",
             ),
             NamespaceDecl::child(
-                NamespaceId::constant::<61>(),
-                NamespaceId::constant::<60>(),
+                NamespaceId::constant::<1061>(),
+                NamespaceId::constant::<1060>(),
                 "right",
             ),
         ]);
@@ -638,7 +645,7 @@ mod tests {
             ))
         ));
         assert_eq!(store.get_namespace(EXTRA)?, None);
-        assert_eq!(store.list_namespaces()?.len(), 2);
+        assert_eq!(store.list_namespaces()?.len(), baseline + 2);
 
         drop(dir);
         Ok(())
@@ -651,13 +658,13 @@ mod tests {
 
         exec_raw_batch(
             &cycle_store,
-            "INSERT INTO namespaces (id, parent_id, name) VALUES (10, NULL, 'loop_a');
-             INSERT INTO namespaces (id, parent_id, name) VALUES (20, 10, 'loop_b');
-             UPDATE namespaces SET parent_id = 20 WHERE id = 10;",
+            "INSERT INTO namespaces (id, parent_id, name) VALUES (1010, NULL, 'loop_a');
+             INSERT INTO namespaces (id, parent_id, name) VALUES (1020, 1010, 'loop_b');
+             UPDATE namespaces SET parent_id = 1020 WHERE id = 1010;",
         )?;
 
         let sync_result = cycle_store
-            .sync_namespace_tree(&[NamespaceDecl::root(NamespaceId::constant::<1>(), "ok")]);
+            .sync_namespace_tree(&[NamespaceDecl::root(NamespaceId::constant::<1001>(), "ok")]);
         assert!(matches!(
             sync_result,
             Err(StoreError::CorruptNamespaceTree(
@@ -666,8 +673,8 @@ mod tests {
         ));
 
         let attach_to_cycle = cycle_store.upsert_namespace(&NamespaceNode {
-            id: NamespaceId::new(30)?,
-            parent_id: Some(NamespaceId::new(10)?),
+            id: NamespaceId::new(1030)?,
+            parent_id: Some(NamespaceId::new(1010)?),
             name: NamespaceSegment::parse("child")?,
         });
         assert!(matches!(
@@ -683,7 +690,7 @@ mod tests {
         exec_raw_batch(
             &name_store,
             "PRAGMA ignore_check_constraints = ON;
-             INSERT INTO namespaces (id, parent_id, name) VALUES (1, NULL, 'Bad.Name');
+             INSERT INTO namespaces (id, parent_id, name) VALUES (1001, NULL, 'Bad.Name');
              PRAGMA ignore_check_constraints = OFF;",
         )?;
 
@@ -694,7 +701,7 @@ mod tests {
             )))
         ));
         assert!(matches!(
-            name_store.get_namespace(NamespaceId::new(1)?),
+            name_store.get_namespace(NamespaceId::new(1001)?),
             Err(StoreError::InvalidStoredValue(StoredValueError::Namespace(
                 NamespaceParseError::InvalidSegmentChar { byte: b'B' }
             )))
@@ -709,10 +716,10 @@ mod tests {
         let dir = TempDir::new("beamshift-store-v38-upsert-rejects")?;
         let store = SqliteStore::open(&dir.path)?;
 
-        let id1 = NamespaceId::new(1)?;
-        let id2 = NamespaceId::new(2)?;
-        let id3 = NamespaceId::new(3)?;
-        let id4 = NamespaceId::new(4)?;
+        let id1 = NamespaceId::new(1001)?;
+        let id2 = NamespaceId::new(1002)?;
+        let id3 = NamespaceId::new(1003)?;
+        let id4 = NamespaceId::new(1004)?;
 
         store.upsert_namespace(&NamespaceNode {
             id: id1,
@@ -762,7 +769,7 @@ mod tests {
 
         let missing_parent = store.upsert_namespace(&NamespaceNode {
             id: id4,
-            parent_id: Some(NamespaceId::new(999)?),
+            parent_id: Some(NamespaceId::new(9999)?),
             name: NamespaceSegment::parse("delta")?,
         });
         assert!(matches!(
@@ -770,7 +777,7 @@ mod tests {
             Err(StoreError::Namespace(NamespaceTreeError::MissingParent {
                 id,
                 parent_id,
-            })) if id == id4 && parent_id == NamespaceId::new(999)?
+            })) if id == id4 && parent_id == NamespaceId::new(9999)?
         ));
 
         let duplicate_root = store.upsert_namespace(&NamespaceNode {
@@ -809,9 +816,9 @@ mod tests {
         let dir = TempDir::new("beamshift-store-v38-upsert-updates")?;
         let store = SqliteStore::open(&dir.path)?;
 
-        let id1 = NamespaceId::new(1)?;
-        let id2 = NamespaceId::new(2)?;
-        let id3 = NamespaceId::new(3)?;
+        let id1 = NamespaceId::new(1001)?;
+        let id2 = NamespaceId::new(1002)?;
+        let id3 = NamespaceId::new(1003)?;
 
         store.upsert_namespace(&NamespaceNode {
             id: id1,
@@ -876,7 +883,10 @@ mod tests {
         let after_promote = NamespaceResolver::build(store.list_namespaces()?)?;
         assert_eq!(after_promote.canonical_path(id3), Some("gamma_root"));
         assert_eq!(after_promote.ancestors(id3), Some(&[][..]));
-        assert_eq!(after_promote.root_children(), &[id1, id3]);
+        assert_eq!(
+            after_promote.root_children(),
+            &[NS_ACCESS, id1, id3, NS_HOST, NS_PROJECT, NS_PROJECTS]
+        );
 
         drop(dir);
         Ok(())

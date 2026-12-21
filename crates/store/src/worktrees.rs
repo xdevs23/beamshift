@@ -425,7 +425,7 @@ mod tests {
                 .filter(|migration| migration.version < SchemaVersion::new(32))
                 .copied()
                 .collect();
-            apply_migrations(&mut conn, &pre_v32)?;
+            apply_migrations(&mut conn, &pre_v32, &crate::build_permission_registry()?)?;
             let inserted_project = conn.execute(
                 "INSERT INTO projects (id, name, root_path, source_kind, created_at, updated_at)
                  VALUES ('proj-legacy', 'Legacy', '/tmp/repos/proj-legacy.git', 'managed_git', 10, 10);",
@@ -441,7 +441,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(38));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(39));
 
         let legacy_project = ProjectId::new("proj-legacy");
         let legacy = store.get_worktree(&WorktreeId::new("wt-legacy"))?;

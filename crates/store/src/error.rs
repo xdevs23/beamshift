@@ -15,6 +15,7 @@ use beamshift_core::namespace::{
 use beamshift_core::project::UnknownProjectSourceKind;
 use beamshift_core::{HarnessId, InvalidHarnessId};
 
+use crate::access_error::AccessStoreError;
 use crate::board_link_error::BoardLinkError;
 use crate::board_transition_error::BoardTransitionError;
 use crate::host_command_error::HostCommandStoreError;
@@ -494,6 +495,7 @@ pub enum StoreError {
     Namespace(NamespaceTreeError),
     NamespaceConflict(NamespaceConflictError),
     CorruptNamespaceTree(NamespaceTreeError),
+    Access(AccessStoreError),
 }
 
 impl fmt::Display for StoreError {
@@ -594,11 +596,14 @@ impl fmt::Display for StoreError {
             Self::Subagent(err) => err.fmt(f),
             Self::Namespace(err) => err.fmt(f),
             Self::NamespaceConflict(err) => err.fmt(f),
-            Self::CorruptNamespaceTree(err) => {
-                write!(f, "stored namespace tree is corrupt: {err}")
-            }
+            Self::CorruptNamespaceTree(err) => fmt_corrupt_namespace(f, err),
+            Self::Access(err) => err.fmt(f),
         }
     }
+}
+
+fn fmt_corrupt_namespace(f: &mut fmt::Formatter<'_>, err: &NamespaceTreeError) -> fmt::Result {
+    write!(f, "stored namespace tree is corrupt: {err}")
 }
 
 fn fmt_path_err(f: &mut fmt::Formatter<'_>, action: &str, path: &Path) -> fmt::Result {
@@ -673,6 +678,7 @@ impl Error for StoreError {
             Self::Subagent(source) => Some(source),
             Self::Namespace(source) | Self::CorruptNamespaceTree(source) => Some(source),
             Self::NamespaceConflict(source) => Some(source),
+            Self::Access(source) => Some(source),
             Self::ForeignKeyViolation(source) => Some(source),
             Self::TaskWriteRefused(source) => Some(source),
             Self::InvalidStoredValue(source) => Some(source),
@@ -773,5 +779,11 @@ impl From<SubagentStoreError> for StoreError {
 impl From<NamespaceConflictError> for StoreError {
     fn from(error: NamespaceConflictError) -> Self {
         Self::NamespaceConflict(error)
+    }
+}
+
+impl From<AccessStoreError> for StoreError {
+    fn from(error: AccessStoreError) -> Self {
+        Self::Access(error)
     }
 }

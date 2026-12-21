@@ -412,7 +412,11 @@ mod tests {
             .copied()
             .filter(|migration| migration.version < SchemaVersion::new(24))
             .collect();
-        apply_migrations(&mut connection, &pre_v24)?;
+        apply_migrations(
+            &mut connection,
+            &pre_v24,
+            &crate::build_permission_registry()?,
+        )?;
 
         assert_eq!(
             connection.execute(
@@ -482,7 +486,7 @@ mod tests {
         seed_v23_database(&dir.path.join("state.db"))?;
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(38));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(39));
 
         let cc = HarnessId::parse("cc")?;
         let codex = HarnessId::parse("codex")?;

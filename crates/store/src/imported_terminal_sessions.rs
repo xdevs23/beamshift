@@ -494,7 +494,7 @@ mod tests {
     > {
         let dir = TempDir::new(prefix)?;
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version.as_u32(), 38);
+        assert_eq!(store.status()?.schema_version.as_u32(), 39);
 
         let project_id = ProjectId::new("proj-import");
         let project = store.create_project(&NewProject {

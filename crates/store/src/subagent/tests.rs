@@ -210,7 +210,7 @@ fn seed_v27_database(db_path: &Path) -> Result<(), SubagentTestError> {
         .filter(|migration| migration.version < SchemaVersion::new(28))
         .copied()
         .collect();
-    crate::apply_migrations(&mut conn, &pre_v28)?;
+    crate::apply_migrations(&mut conn, &pre_v28, &crate::build_permission_registry()?)?;
 
     let statements = [
         "INSERT INTO projects (id, name, root_path, created_at, updated_at)
@@ -241,7 +241,7 @@ fn migration_28_upgrades_v27_db_and_enforces_subagent_constraints() -> Result<()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(38));
+    assert_eq!(status.schema_version, SchemaVersion::new(39));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v27");

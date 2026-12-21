@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+mod access;
+mod access_error;
 mod auth;
 mod board;
 mod board_comments;
@@ -28,6 +30,7 @@ mod manager_catalog;
 mod manager_sessions;
 mod migrations;
 mod namespaces;
+mod permission_cache;
 mod schedule;
 mod subagent;
 mod turn_cursor;
@@ -37,8 +40,10 @@ mod writer;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use beamshift_core::access::{EffectiveRolePermissions, PermissionRegistry, RoleId};
 use beamshift_core::project::{
     NewProject, Project, ProjectId, ProjectSourceKind, ProjectStore, ProjectUpdate,
 };
@@ -48,6 +53,7 @@ use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 
+pub use access_error::AccessStoreError;
 pub use board_link_error::BoardLinkError;
 pub use board_transition_error::BoardTransitionError;
 pub use change_feed::{RowAction, TableChange};
@@ -58,6 +64,7 @@ pub use error::{
 };
 pub use host_command_error::HostCommandStoreError;
 pub use ledger::LedgerError;
+pub use permission_cache::{PermissionCache, PermissionCacheMode};
 pub use schedule::{ScheduleColumnParseError, ScheduleStoreError};
 pub use subagent::SubagentStoreError;
 pub use writer::WriterError;
@@ -70,15 +77,25 @@ pub struct SqliteStore {
     writer: SqliteWriter,
     change_log: ChangeLog<TableChange>,
     path: PathBuf,
+    permission_registry: Arc<PermissionRegistry>,
+    permission_cache: PermissionCache,
 }
 
 impl SqliteStore {
     pub fn open(data_dir: &Path) -> Result<Self, StoreError> {
+        Self::open_with_permission_cache_mode(data_dir, PermissionCacheMode::Caching)
+    }
+
+    pub fn open_with_permission_cache_mode(
+        data_dir: &Path,
+        cache_mode: PermissionCacheMode,
+    ) -> Result<Self, StoreError> {
         fs::create_dir_all(data_dir).map_err(|source| StoreError::CreateDirectory {
             path: data_dir.to_path_buf(),
             source,
         })?;
 
+        let permission_registry = Arc::new(build_permission_registry()?);
         let path = data_dir.join(DATABASE_FILENAME);
         let mut connection =
             Connection::open(&path).map_err(|source| StoreError::OpenDatabase {
@@ -87,7 +104,12 @@ impl SqliteStore {
             })?;
 
         configure_connection(&connection)?;
-        apply_migrations(&mut connection, migrations::MIGRATIONS)?;
+        apply_migrations(
+            &mut connection,
+            migrations::MIGRATIONS,
+            &permission_registry,
+        )?;
+        access::sync_access_registry(&mut connection, &permission_registry)?;
 
         let change_log = ChangeLog::new();
         change_feed::install_change_hooks(&mut connection, change_log.clone())?;
@@ -96,6 +118,8 @@ impl SqliteStore {
             writer: SqliteWriter::spawn(connection)?,
             change_log,
             path,
+            permission_registry,
+            permission_cache: PermissionCache::new(cache_mode),
         })
     }
 
@@ -107,6 +131,39 @@ impl SqliteStore {
     #[must_use]
     pub fn change_log(&self) -> &ChangeLog<TableChange> {
         &self.change_log
+    }
+
+    #[must_use]
+    pub fn permission_registry(&self) -> &PermissionRegistry {
+        &self.permission_registry
+    }
+
+    #[must_use]
+    pub fn permission_cache(&self) -> &PermissionCache {
+        &self.permission_cache
+    }
+
+    pub fn effective_role_permissions(
+        &self,
+        role_id: RoleId,
+    ) -> Result<Option<Arc<EffectiveRolePermissions>>, StoreError> {
+        self.permission_cache.get_or_load(self, role_id)
+    }
+
+    pub fn data_version(&self) -> Result<i64, StoreError> {
+        self.with_connection(|connection| query_data_version(connection))
+    }
+
+    pub(crate) fn fold_role_permissions_with_data_version(
+        &self,
+        role_id: RoleId,
+    ) -> Result<(i64, Option<EffectiveRolePermissions>), StoreError> {
+        let registry = Arc::clone(&self.permission_registry);
+        self.transact(move |tx| {
+            let version = query_data_version(tx)?;
+            let effective = access::fold_role_permissions_in_conn(tx, &registry, role_id)?;
+            Ok((version, effective))
+        })
     }
 
     pub fn transact<T, F>(&self, work: F) -> Result<T, StoreError>
@@ -298,7 +355,8 @@ impl ProjectStore for SqliteStore {
 
     fn delete_project(&self, id: &ProjectId) -> Result<bool, Self::Error> {
         let id = id.clone();
-        self.transact(move |transaction| {
+        let (deleted, affected_roles) = self.transact(move |transaction| {
+            let affected_roles = access::list_roles_referencing_project_in_tx(transaction, &id)?;
             let detached_blocks = transaction
                 .execute(
                     "DELETE FROM conversation_blocks
@@ -323,8 +381,12 @@ impl ProjectStore for SqliteStore {
                 deleted,
                 "deleted project"
             );
-            Ok(deleted > 0)
-        })
+            Ok((deleted > 0, affected_roles))
+        })?;
+        for role_id in affected_roles {
+            self.permission_cache.invalidate_role(role_id);
+        }
+        Ok(deleted)
     }
 }
 
@@ -480,7 +542,15 @@ fn configure_connection(connection: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn apply_migrations(connection: &mut Connection, list: &[Migration]) -> Result<(), StoreError> {
+fn build_permission_registry() -> Result<PermissionRegistry, StoreError> {
+    PermissionRegistry::build_builtin().map_err(|err| StoreError::from(AccessStoreError::from(err)))
+}
+
+fn apply_migrations(
+    connection: &mut Connection,
+    list: &[Migration],
+    permission_registry: &PermissionRegistry,
+) -> Result<(), StoreError> {
     connection
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -507,12 +577,13 @@ fn apply_migrations(connection: &mut Connection, list: &[Migration]) -> Result<(
                     pragma: "foreign_keys",
                     source,
                 })?;
-            let migration_result = run_migration_transaction(connection, migration, applied_at);
+            let migration_result =
+                run_migration_transaction(connection, migration, applied_at, permission_registry);
             let reenable_result = enable_and_verify_foreign_keys(connection);
             migration_result?;
             reenable_result?;
         } else {
-            run_migration_transaction(connection, migration, applied_at)?;
+            run_migration_transaction(connection, migration, applied_at, permission_registry)?;
         }
     }
 
@@ -523,6 +594,7 @@ fn run_migration_transaction(
     connection: &mut Connection,
     migration: &Migration,
     applied_at: i64,
+    permission_registry: &PermissionRegistry,
 ) -> Result<(), StoreError> {
     let transaction = connection
         .transaction()
@@ -534,6 +606,9 @@ fn run_migration_transaction(
             name: migration.name,
             source,
         })?;
+    if migration.version == SchemaVersion::new(39) {
+        access::seed_access_control_v39_in_tx(&transaction, permission_registry, applied_at)?;
+    }
     if migration.disables_foreign_keys {
         verify_foreign_key_check(&transaction, migration)?;
     }
@@ -641,6 +716,15 @@ fn query_foreign_keys(connection: &Connection) -> Result<i64, StoreError> {
         .query_row("PRAGMA foreign_keys;", [], |row| row.get(0))
         .map_err(|source| StoreError::Query {
             operation: "foreign_keys",
+            source,
+        })
+}
+
+fn query_data_version(connection: &Connection) -> Result<i64, StoreError> {
+    connection
+        .query_row("PRAGMA data_version;", [], |row| row.get(0))
+        .map_err(|source| StoreError::Query {
+            operation: "data_version",
             source,
         })
 }

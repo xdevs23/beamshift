@@ -916,7 +916,7 @@ impl McpTokenBroker {
             project_id,
             McpSubject::CodingConversation(conv_id),
             McpRole::ManualSession,
-            String::from("Coding Session"),
+            String::from("Session"),
         )
         .await
     }

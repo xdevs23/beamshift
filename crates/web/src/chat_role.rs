@@ -47,7 +47,7 @@ impl ChatSurfaceRole {
     pub const fn railbar_aria_label(self) -> &'static str {
         match self {
             Self::Manager => "Project Manager chats",
-            Self::CodingSession => "Coding session chats",
+            Self::CodingSession => "Session chats",
         }
     }
 
@@ -55,7 +55,7 @@ impl ChatSurfaceRole {
     pub const fn composer_aria_label(self) -> &'static str {
         match self {
             Self::Manager => "Message to Project Manager",
-            Self::CodingSession => "Message coding session",
+            Self::CodingSession => "Message session",
         }
     }
 
@@ -71,7 +71,7 @@ impl ChatSurfaceRole {
     pub const fn run_turn_tooltip(self) -> &'static str {
         match self {
             Self::Manager => "Send this unanswered message to the Project Manager",
-            Self::CodingSession => "Send this unanswered message to the coding session",
+            Self::CodingSession => "Send this unanswered message to the session",
         }
     }
 
@@ -79,7 +79,7 @@ impl ChatSurfaceRole {
     pub const fn empty_state_heading(self) -> &'static str {
         match self {
             Self::Manager => "Project Manager",
-            Self::CodingSession => "Coding Session",
+            Self::CodingSession => "Session",
         }
     }
 

@@ -329,7 +329,7 @@ fn HeadlessChatLaunchRow(
                     "Headless chat"
                 </span>
                 <span class="flex-none font-mono text-[11.5px] text-text-muted whitespace-nowrap">
-                    "coding session"
+                    "session"
                 </span>
             </button>
             <div class=HAIRLINE></div>

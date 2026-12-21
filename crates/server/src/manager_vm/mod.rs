@@ -228,7 +228,7 @@ impl fmt::Display for ManagerVmLeaseError {
             Self::InvalidCodingProjectDir { path } => {
                 write!(
                     formatter,
-                    "coding session project directory {} is missing or invalid",
+                    "session project directory {} is missing or invalid",
                     path.display()
                 )
             }

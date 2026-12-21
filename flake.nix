@@ -372,7 +372,7 @@
       agentdSrcFor = pkgs:
         let
           fs = pkgs.lib.fileset;
-          realCrates = [ "actor" "confined-fs" "contracts" "agent-protocol" "registry" "registry-build" "harness" "harnesses" "agentd" ] ++ harnessCrates;
+          realCrates = [ "actor" "confined-fs" "contracts" "guest-wire" "agent-protocol" "registry" "registry-build" "harness" "harnesses" "agentd" ] ++ harnessCrates;
           realAgentdCrates = fs.toSource {
             root = ./.;
             fileset = fs.unions ([

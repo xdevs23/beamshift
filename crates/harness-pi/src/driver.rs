@@ -12,9 +12,9 @@ use beamshift_harness::{
     HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
     HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments,
     SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession, TurnEventSink,
-    TurnRequest, compose_turn_text, format_slash_command_prompt, normalize_slash_commands,
-    pick_preferred_effort, prepare_turn_attachments, reply_oneshot, resolve_harness_program,
-    validate_advertised_command,
+    TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text, format_slash_command_prompt,
+    normalize_slash_commands, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
+    resolve_harness_program, validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -630,7 +630,7 @@ fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
     }
     if spec.disable_subagents {
         prompt_parts.push(
-            "Do not launch subagents or delegate tasks to other agents; complete all work directly."
+            "Do not use native harness subagent, swarm, or workflow tools or extensions (such as `subagent`, `run_workflow`, or `swarm`). When delegating work to subagents, use only the Beamshift MCP `subagent_*` tools if they are available in your session."
                 .to_owned(),
         );
     }
@@ -650,6 +650,8 @@ async fn start_pi_session(
     let mut command = Command::new(program);
     let args = build_pi_session_args(&spec);
     let configured = command.args(args).current_dir(&spec.cwd);
+    let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
+    let configured = apply_beamshift_mcp_config_env(configured, beamshift_mcp)?;
     let mut child = ChildProcess::spawn(PI_DESCRIPTOR.binary_name, configured, PI_DESCRIPTOR.id)?;
     let mut rpc_ids = PiRpcIdAllocator::new();
 
@@ -1894,6 +1896,7 @@ done
             reasoning_effort: ReasoningEffortLevel::None,
             system_prompt_append: None,
             mcp_config_path: None,
+            beamshift_mcp_config_path: None,
             disable_subagents: false,
             disable_tools: false,
         };
@@ -1932,6 +1935,80 @@ done
                 HarnessTurnEvent::TurnCompleted { cancelled: false },
             ]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_pi_session_forbids_native_subagents_and_propagates_beamshift_mcp_env()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::SessionStartSpec;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-pi-env-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let args_log = dir.join("args.log");
+        let env_log = dir.join("env.log");
+        let subagent_creds = dir.join("subagent-12.json");
+        fs::write(
+            &subagent_creds,
+            r#"{"url":"http://127.0.0.1/mcp","token":"p"}"#,
+        )?;
+
+        let script = dir.join("fake-pi");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > '{}'
+printf '%s' "$BEAMSHIFT_MCP_CONFIG" > '{}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{{"type":"response","id":"state-1","success":true,"data":{{"sessionId":"pi-env-1"}}}}'
+      ;;
+    *'"type":"get_commands"'*)
+      printf '%s\n' '{{"type":"response","id":"commands-2","success":true,"data":{{"commands":[]}}}}'
+      ;;
+  esac
+done
+"#,
+                args_log.display(),
+                env_log.display()
+            ),
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("pi")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            model: String::from("demo/m1"),
+            reasoning_effort: ReasoningEffortLevel::High,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: Some(subagent_creds.to_string_lossy().into_owned()),
+            disable_subagents: true,
+            disable_tools: false,
+        };
+        let started = super::start_pi_session(spec, script.into_os_string(), sink, false).await?;
+        started.handle.close().await?;
+        assert!(rx.try_recv().is_err());
+
+        let recorded_args = fs::read_to_string(&args_log)?;
+        let recorded_env = fs::read_to_string(&env_log)?;
+        fs::remove_dir_all(&dir)?;
+
+        assert_eq!(recorded_env.as_str(), subagent_creds.to_string_lossy());
+        assert!(recorded_args.contains("--append-system-prompt"));
+        assert!(recorded_args.contains("run_workflow"));
+        assert!(recorded_args.contains("subagent_*"));
+        assert!(!recorded_args.contains("complete all work directly"));
         Ok(())
     }
 }

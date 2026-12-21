@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
+use beamshift_guest_wire::MCP_CONFIG_ENV_VAR;
 use nix::unistd::{AccessFlags, access};
+use tokio::process::Command;
 
 use crate::descriptor::HarnessDescriptor;
+use crate::driver::DriverError;
 use crate::manifest::HarnessManifest;
 
+pub const BEAMSHIFT_MCP_CONFIG_ENV_VAR: &str = MCP_CONFIG_ENV_VAR;
+const BEAMSHIFT_MCP_SERVER_NAME: &str = "beamshift";
+const BEAMSHIFT_MCP_BINARY_NAME: &str = "beamshift-mcp-stdio";
 const DEFAULT_PATH: &str = "/usr/bin:/bin";
 
 #[must_use]
@@ -77,6 +84,51 @@ pub fn resolve_mcp_config_path(explicit: Option<&str>, env_var: Option<&str>) ->
     std::env::var(env_var)
         .ok()
         .filter(|path| !path.trim().is_empty() && Path::new(path).is_file())
+}
+
+pub fn validate_beamshift_mcp_config_path(
+    beamshift_mcp_config_path: Option<&str>,
+) -> Result<Option<&str>, DriverError> {
+    match beamshift_mcp_config_path {
+        None => Ok(None),
+        Some(path) if path.trim().is_empty() => Err(DriverError::InvalidConfiguration {
+            message: "beamshift_mcp_config_path must not be blank".to_owned(),
+        }),
+        Some(path) => Ok(Some(path)),
+    }
+}
+
+pub fn apply_beamshift_mcp_config_env<'a>(
+    command: &'a mut Command,
+    beamshift_mcp_config_path: Option<&str>,
+) -> Result<&'a mut Command, DriverError> {
+    match validate_beamshift_mcp_config_path(beamshift_mcp_config_path)? {
+        Some(path) => Ok(command.env(BEAMSHIFT_MCP_CONFIG_ENV_VAR, path)),
+        None => Ok(command),
+    }
+}
+
+pub fn inject_beamshift_mcp_config_env(
+    name: &str,
+    command: &str,
+    env: &mut BTreeMap<String, String>,
+    cred_path: &str,
+) {
+    if is_beamshift_mcp_server_entry(name, command) {
+        env.extend([(
+            BEAMSHIFT_MCP_CONFIG_ENV_VAR.to_owned(),
+            cred_path.to_owned(),
+        )]);
+    }
+}
+
+#[must_use]
+pub fn is_beamshift_mcp_server_entry(name: &str, command: &str) -> bool {
+    name == BEAMSHIFT_MCP_SERVER_NAME
+        || Path::new(command)
+            .file_name()
+            .and_then(|file| file.to_str())
+            == Some(BEAMSHIFT_MCP_BINARY_NAME)
 }
 
 fn is_executable_file(path: &Path) -> bool {

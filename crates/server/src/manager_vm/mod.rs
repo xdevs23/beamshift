@@ -53,7 +53,7 @@ use crate::dashboard::{HostMemorySample, read_host_memory_sample};
 use crate::fs_browse::path_has_control_chars;
 use crate::git_repos;
 use crate::harness_policy::HarnessPolicy;
-use crate::manager_runner::resolve_vm_launch_mode;
+use crate::manager_runner::{ManagerRunnerError, resolve_vm_launch_mode};
 use crate::mcp_auth::{McpAuthError, McpTokenBroker};
 use crate::private_files::{PreviousAccess, create_private_dir};
 use crate::vms;
@@ -207,6 +207,8 @@ pub enum ManagerVmLeaseError {
     LauncherNotConfigured,
     Cancelled,
     InvalidCodingProjectDir { path: PathBuf },
+    Store { source: StoreError },
+    ResolveLaunchMode { source: Box<ManagerRunnerError> },
     PrepareDirectory { path: PathBuf, source: io::Error },
     ProvisionMcp { source: McpAuthError },
     ProvisionAgentd { source: AgentdBridgeError },
@@ -232,6 +234,8 @@ impl fmt::Display for ManagerVmLeaseError {
                     path.display()
                 )
             }
+            Self::Store { .. } => formatter.write_str("failed to load manager VM state from store"),
+            Self::ResolveLaunchMode { source } => source.fmt(formatter),
             Self::PrepareDirectory { path, .. } => {
                 write!(
                     formatter,
@@ -292,6 +296,8 @@ impl Error for ManagerVmLeaseError {
             Self::PrepareDirectory { source, .. }
             | Self::SpawnLauncher { source, .. }
             | Self::WaitLauncher { source } => Some(source),
+            Self::Store { source } => Some(source),
+            Self::ResolveLaunchMode { source } => Some(source.as_ref()),
             Self::ProvisionMcp { source } => Some(source),
             Self::ProvisionAgentd { source } | Self::WaitForPeer { source } => Some(source),
             Self::BlockingTask { source } => Some(source),
@@ -305,11 +311,31 @@ impl Error for ManagerVmLeaseError {
 }
 
 #[derive(Debug, Clone)]
+pub enum ConversationWorkspaceKind {
+    Manager {
+        has_git_mount: bool,
+        has_project_mount: bool,
+    },
+    Coding {
+        project_dir: PathBuf,
+    },
+}
+
+impl ConversationWorkspaceKind {
+    #[must_use]
+    pub fn coding_project_dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::Coding { project_dir } => Some(project_dir.clone()),
+            Self::Manager { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ActiveConversationVmPaths {
     pub workspace_dir: PathBuf,
     pub session_dir: PathBuf,
-    pub has_git_mount: bool,
-    pub has_project_mount: bool,
+    pub kind: ConversationWorkspaceKind,
 }
 
 #[derive(Debug, Clone)]
@@ -404,6 +430,21 @@ impl ValidatedLaunchMode {
             } => VmLauncherMode::Coding {
                 project_dir,
                 git_dir: git_dir.as_deref(),
+            },
+        }
+    }
+
+    fn workspace_kind(&self) -> ConversationWorkspaceKind {
+        match self {
+            Self::Manager {
+                git_dir,
+                project_dir,
+            } => ConversationWorkspaceKind::Manager {
+                has_git_mount: git_dir.is_some(),
+                has_project_mount: project_dir.is_some(),
+            },
+            Self::Coding { project_dir, .. } => ConversationWorkspaceKind::Coding {
+                project_dir: project_dir.clone(),
             },
         }
     }
@@ -1118,24 +1159,75 @@ impl ManagerVmPool {
     pub async fn conversation_vm_paths(
         &self,
         conv_id: ConversationId,
-    ) -> ActiveConversationVmPaths {
-        let (has_git_mount, has_project_mount) = {
+    ) -> Result<ActiveConversationVmPaths, ManagerVmLeaseError> {
+        let from_live_vm = {
             let guard = self.vms.lock().await;
-            guard.get(&conv_id).map_or((false, false), |entry| {
-                entry.launch_mode.as_ref().map_or((false, false), |mode| {
-                    (
-                        mode.mounted_git_dir().is_some(),
-                        mode.mounted_project_dir().is_some(),
-                    )
-                })
+            guard.get(&conv_id).and_then(|entry| {
+                entry
+                    .launch_mode
+                    .as_ref()
+                    .map(ValidatedLaunchMode::workspace_kind)
             })
         };
-        ActiveConversationVmPaths {
+        let kind = match from_live_vm {
+            Some(kind) => kind,
+            None => self.resolve_workspace_kind_from_store(conv_id).await?,
+        };
+        Ok(ActiveConversationVmPaths {
             workspace_dir: self.workspace_dir(conv_id),
             session_dir: self.session_dir(conv_id),
-            has_git_mount,
-            has_project_mount,
-        }
+            kind,
+        })
+    }
+
+    async fn resolve_workspace_kind_from_store(
+        &self,
+        conv_id: ConversationId,
+    ) -> Result<ConversationWorkspaceKind, ManagerVmLeaseError> {
+        let store = Arc::clone(&self.store);
+        let loaded = task::spawn_blocking(
+            move || -> Result<Option<(ProjectId, VmLaunchMode)>, ManagerVmLeaseError> {
+                let Some(conv) = store
+                    .get_conversation(conv_id)
+                    .map_err(|source| ManagerVmLeaseError::Store { source })?
+                else {
+                    return Ok(None);
+                };
+                if conv.kind != ConversationKind::Coding {
+                    return Ok(None);
+                }
+                let Some(project) = store
+                    .get_project(&conv.project_id)
+                    .map_err(|source| ManagerVmLeaseError::Store { source })?
+                else {
+                    return Ok(None);
+                };
+                let launch_mode = resolve_vm_launch_mode(
+                    &store,
+                    &project,
+                    conv.id,
+                    conv.kind,
+                    conv.worktree_id.as_ref(),
+                )
+                .map_err(|source| ManagerVmLeaseError::ResolveLaunchMode {
+                    source: Box::new(source),
+                })?;
+                Ok(Some((project.id, launch_mode)))
+            },
+        )
+        .await
+        .map_err(|source| ManagerVmLeaseError::BlockingTask { source })??;
+
+        let Some((project_id, launch_mode)) = loaded else {
+            return Ok(ConversationWorkspaceKind::Manager {
+                has_git_mount: false,
+                has_project_mount: false,
+            });
+        };
+        Ok(self
+            .validate_launch_mode(&project_id, &launch_mode)
+            .await?
+            .workspace_kind())
     }
 
     pub async fn copy_session_dir(

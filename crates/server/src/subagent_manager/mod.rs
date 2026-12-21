@@ -20,7 +20,9 @@ use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::board::MAX_AUTHOR_LABEL_CHARS;
 use beamshift_core::change::ChangeTopic;
-use beamshift_core::ledger::{BlockPayload, ConversationId, LedgerStore, NewBlock, Role};
+use beamshift_core::ledger::{
+    BlockPayload, ConversationId, ConversationKind, LedgerStore, NewBlock, Role,
+};
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::TurnId;
 use beamshift_core::mcp_auth::{
@@ -51,12 +53,12 @@ use crate::manager_runner::{
     BackgroundWorkController, BackgroundWorkFuture, ManagerRunner, WakeEligibility,
     format_subagent_notification,
 };
-use crate::manager_vm::ManagerVmPool;
+use crate::manager_vm::{ConversationWorkspaceKind, ManagerVmLeaseError, ManagerVmPool};
 use crate::mcp_auth::McpTokenBroker;
 
 pub use error::SubagentRuntimeError;
 
-use prompt::build_subagent_system_prompt;
+use prompt::{SubagentPromptMounts, build_subagent_system_prompt};
 use runner::{
     SubagentLaunch, SubagentReattachLaunch, run_reattached_subagent_lifecycle,
     run_subagent_lifecycle,
@@ -120,8 +122,15 @@ struct PreparedSubagentDirs {
     mcp_rel_subdirs: Vec<OsString>,
 }
 
+enum LoadedSpawnCaller {
+    ParentSubagentMissing,
+    ParentConversationMissing(ConversationId),
+    Found(Box<SubagentRun>, ConversationKind),
+}
+
 struct SpawnCallerContext {
     parent_conversation_id: ConversationId,
+    parent_conversation_kind: ConversationKind,
     parent_subagent_id: Option<SubagentId>,
     child_depth: u32,
 }
@@ -501,7 +510,22 @@ impl SubagentManager {
         let vm_paths = self
             .manager_vms
             .conversation_vm_paths(validated.new_run.parent_conversation_id)
-            .await;
+            .await
+            .map_err(|source| match source {
+                ManagerVmLeaseError::Store { source } => SubagentRuntimeError::Store(source),
+                ManagerVmLeaseError::BlockingTask { source } => {
+                    SubagentRuntimeError::BlockingTask { source }
+                }
+                other => SubagentRuntimeError::ResolveVmPaths {
+                    source: Box::new(other),
+                },
+            })?;
+
+        let prompt_mounts = resolve_subagent_prompt_mounts(
+            validated.new_run.parent_conversation_id,
+            validated.parent_conversation_kind,
+            &vm_paths.kind,
+        )?;
 
         let (run, mut spawn_guard) = self
             .create_subagent_record(validated.new_run, validated.config.clone())
@@ -514,6 +538,7 @@ impl SubagentManager {
                 &run,
                 &vm_paths.workspace_dir,
                 &vm_paths.session_dir,
+                vm_paths.kind,
                 validated.attenuation,
             )
             .await
@@ -532,24 +557,13 @@ impl SubagentManager {
                 return Err(err);
             }
         };
-        let start_spec = StartSessionSpec {
-            harness: validated.config.harness,
-            cwd: prepared.cwd,
-            session_dir: prepared.session_dir,
-            resume_session_id: None,
-            model: validated.config.model,
-            reasoning_effort: effort_to_wire(validated.config.reasoning_effort),
-            system_prompt_append: Some(build_subagent_system_prompt(
-                &run.role,
-                &run.workspace_subdir,
-                vm_paths.has_git_mount,
-                vm_paths.has_project_mount,
-                validated.can_spawn_nested,
-            )),
-            mcp_config_path: Some(prepared.mcp_config_path),
-            disable_subagents: true,
-            disable_tools: false,
-        };
+        let start_spec = build_subagent_start_spec(
+            &run,
+            &validated.config,
+            prepared,
+            prompt_mounts,
+            validated.can_spawn_nested,
+        );
 
         let (cancel, steering_rx, done_tx) =
             match self.register_active_subagent(&run, validated.peer_id, &session_key) {
@@ -662,6 +676,7 @@ impl SubagentManager {
 
         Ok(ValidatedSpawnPlan {
             new_run,
+            parent_conversation_kind: caller.parent_conversation_kind,
             config,
             attenuation: request.attenuation,
             peer_id,
@@ -778,7 +793,7 @@ impl SubagentManager {
     ) -> Result<Vec<SubagentRun>, SubagentRuntimeError> {
         require_manage_access(principal)?;
         let runs = match principal.sub {
-            McpSubject::ManagerConversation(conv_id) => {
+            McpSubject::ManagerConversation(conv_id) | McpSubject::CodingConversation(conv_id) => {
                 let store = Arc::clone(&self.store);
                 let project_id = principal.project_id.clone();
                 task::spawn_blocking(move || -> Result<Vec<SubagentRun>, StoreError> {
@@ -815,7 +830,7 @@ impl SubagentManager {
                 .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
                 .map_err(SubagentRuntimeError::Store)?
             }
-            McpSubject::Tab(_) | McpSubject::Vm(_) | McpSubject::CodingConversation(_) => {
+            McpSubject::Tab(_) | McpSubject::Vm(_) => {
                 return Err(SubagentRuntimeError::RequiresManagerOrSubagentSession);
             }
         };
@@ -1454,17 +1469,48 @@ impl SubagentManager {
         match principal.sub {
             McpSubject::ManagerConversation(conv_id) => Ok(SpawnCallerContext {
                 parent_conversation_id: conv_id,
+                parent_conversation_kind: ConversationKind::Manager,
+                parent_subagent_id: None,
+                child_depth: 1,
+            }),
+            McpSubject::CodingConversation(conv_id) => Ok(SpawnCallerContext {
+                parent_conversation_id: conv_id,
+                parent_conversation_kind: ConversationKind::Coding,
                 parent_subagent_id: None,
                 child_depth: 1,
             }),
             McpSubject::Subagent(caller_id) => {
                 let store = Arc::clone(&self.store);
-                let maybe_run = task::spawn_blocking(move || store.get_subagent(caller_id))
+                let loaded =
+                    task::spawn_blocking(move || -> Result<LoadedSpawnCaller, StoreError> {
+                        let Some(parent_run) = store.get_subagent(caller_id)? else {
+                            return Ok(LoadedSpawnCaller::ParentSubagentMissing);
+                        };
+                        let Some(parent_conv) =
+                            store.get_conversation(parent_run.parent_conversation_id)?
+                        else {
+                            return Ok(LoadedSpawnCaller::ParentConversationMissing(
+                                parent_run.parent_conversation_id,
+                            ));
+                        };
+                        Ok(LoadedSpawnCaller::Found(
+                            Box::new(parent_run),
+                            parent_conv.kind,
+                        ))
+                    })
                     .await
                     .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
                     .map_err(SubagentRuntimeError::Store)?;
-                let Some(parent_run) = maybe_run else {
-                    return Err(SubagentRuntimeError::NotFound { id: caller_id });
+                let (parent_run, parent_conversation_kind) = match loaded {
+                    LoadedSpawnCaller::ParentSubagentMissing => {
+                        return Err(SubagentRuntimeError::NotFound { id: caller_id });
+                    }
+                    LoadedSpawnCaller::ParentConversationMissing(conversation_id) => {
+                        return Err(SubagentRuntimeError::ParentConversationNotFound {
+                            conversation_id,
+                        });
+                    }
+                    LoadedSpawnCaller::Found(parent_run, parent_kind) => (*parent_run, parent_kind),
                 };
                 if parent_run.project_id != principal.project_id {
                     return Err(SubagentRuntimeError::NotFound { id: caller_id });
@@ -1484,11 +1530,12 @@ impl SubagentManager {
                 }
                 Ok(SpawnCallerContext {
                     parent_conversation_id: parent_run.parent_conversation_id,
+                    parent_conversation_kind,
                     parent_subagent_id: Some(parent_run.id),
                     child_depth,
                 })
             }
-            McpSubject::Tab(_) | McpSubject::Vm(_) | McpSubject::CodingConversation(_) => {
+            McpSubject::Tab(_) | McpSubject::Vm(_) => {
                 Err(SubagentRuntimeError::RequiresManagerOrSubagentSession)
             }
         }
@@ -1604,6 +1651,7 @@ impl SubagentManager {
         run: &SubagentRun,
         workspace_dir: &Path,
         session_dir: &Path,
+        workspace_kind: ConversationWorkspaceKind,
         attenuation: SubagentAttenuation,
     ) -> Result<PreparedSubagentEnvStrings, SubagentRuntimeError> {
         let workspaces_root = self.manager_vms.workspaces_root();
@@ -1627,6 +1675,7 @@ impl SubagentManager {
                 &workspaces_root,
                 &sessions_root,
                 &conv_dir_name,
+                &workspace_kind,
                 &workspace_subdir,
                 subagent_id,
             )
@@ -2172,6 +2221,7 @@ struct ReconnectSubagentPartition {
 
 struct ValidatedSpawnPlan {
     new_run: NewSubagentRun,
+    parent_conversation_kind: ConversationKind,
     config: ConversationConfig,
     attenuation: SubagentAttenuation,
     peer_id: Uuid,
@@ -2184,37 +2234,108 @@ struct PreparedSubagentEnvStrings {
     mcp_config_path: String,
 }
 
+fn build_subagent_start_spec(
+    run: &SubagentRun,
+    config: &ConversationConfig,
+    prepared: PreparedSubagentEnvStrings,
+    prompt_mounts: SubagentPromptMounts,
+    can_spawn_nested: bool,
+) -> StartSessionSpec {
+    StartSessionSpec {
+        harness: config.harness.clone(),
+        cwd: prepared.cwd,
+        session_dir: prepared.session_dir,
+        resume_session_id: None,
+        model: config.model.clone(),
+        reasoning_effort: effort_to_wire(config.reasoning_effort),
+        system_prompt_append: Some(build_subagent_system_prompt(
+            &run.role,
+            &run.workspace_subdir,
+            prompt_mounts,
+            can_spawn_nested,
+        )),
+        mcp_config_path: None,
+        beamshift_mcp_config_path: Some(prepared.mcp_config_path),
+        disable_subagents: true,
+        disable_tools: false,
+    }
+}
+
+type EnsureSubdirFn = fn(&ConfinedDir, &OsStr) -> Result<ConfinedDir, ConfinedPathError>;
+
+fn resolve_subagent_prompt_mounts(
+    parent_conversation_id: ConversationId,
+    parent_kind: ConversationKind,
+    workspace_kind: &ConversationWorkspaceKind,
+) -> Result<SubagentPromptMounts, SubagentRuntimeError> {
+    match (parent_kind, workspace_kind) {
+        (ConversationKind::Coding, ConversationWorkspaceKind::Coding { .. })
+        | (_, ConversationWorkspaceKind::Coding { .. }) => Ok(SubagentPromptMounts::Coding),
+        (ConversationKind::Coding, ConversationWorkspaceKind::Manager { .. }) => {
+            Err(SubagentRuntimeError::CodingProjectDirUnavailable {
+                conversation_id: parent_conversation_id,
+            })
+        }
+        (
+            _,
+            ConversationWorkspaceKind::Manager {
+                has_git_mount,
+                has_project_mount,
+            },
+        ) => Ok(SubagentPromptMounts::Manager {
+            has_git_repo: *has_git_mount,
+            has_project_dir: *has_project_mount,
+        }),
+    }
+}
+
 fn prepare_confined_subagent_dirs(
     workspaces_root: &Path,
     sessions_root: &Path,
     conv_dir_name: &OsStr,
+    workspace_kind: &ConversationWorkspaceKind,
     normalized_subdir: &str,
     subagent_id: SubagentId,
 ) -> Result<PreparedSubagentDirs, SubagentRuntimeError> {
-    let workspaces_dir = ConfinedDir::ensure_private(workspaces_root).map_err(|source| {
-        SubagentRuntimeError::PrepareDirectory {
-            path: workspaces_root.to_path_buf(),
-            source,
+    let (mut cwd_dir, ensure_child_dir): (ConfinedDir, EnsureSubdirFn) = match workspace_kind {
+        ConversationWorkspaceKind::Coding { project_dir } => (
+            ConfinedDir::open_nofollow(project_dir).map_err(|source| {
+                SubagentRuntimeError::PrepareDirectory {
+                    path: project_dir.clone(),
+                    source,
+                }
+            })?,
+            ConfinedDir::ensure_subdir,
+        ),
+        ConversationWorkspaceKind::Manager { .. } => {
+            let workspaces_dir =
+                ConfinedDir::ensure_private(workspaces_root).map_err(|source| {
+                    SubagentRuntimeError::PrepareDirectory {
+                        path: workspaces_root.to_path_buf(),
+                        source,
+                    }
+                })?;
+            let conv_workspace_path = workspaces_dir.as_path().join(conv_dir_name);
+            let conv_workspace_dir = workspaces_dir
+                .ensure_private_subdir(conv_dir_name)
+                .map_err(|source| SubagentRuntimeError::PrepareDirectory {
+                    path: conv_workspace_path,
+                    source,
+                })?;
+            (conv_workspace_dir, ConfinedDir::ensure_private_subdir)
         }
-    })?;
-    let conv_workspace_path = workspaces_dir.as_path().join(conv_dir_name);
-    let mut cwd_dir = workspaces_dir
-        .ensure_private_subdir(conv_dir_name)
-        .map_err(|source| SubagentRuntimeError::PrepareDirectory {
-            path: conv_workspace_path,
-            source,
-        })?;
+    };
     for segment in normalized_subdir
         .split('/')
         .filter(|segment| !segment.is_empty())
     {
         let next_path = cwd_dir.as_path().join(segment);
-        cwd_dir = cwd_dir
-            .ensure_private_subdir(OsStr::new(segment))
-            .map_err(|source| SubagentRuntimeError::PrepareDirectory {
+        cwd_dir = ensure_child_dir(&cwd_dir, OsStr::new(segment)).map_err(|source| {
+            SubagentRuntimeError::PrepareDirectory {
                 path: next_path,
                 source,
-            })?;
+            }
+        })?;
     }
 
     let sessions_dir = ConfinedDir::ensure_private(sessions_root).map_err(|source| {
@@ -2309,11 +2430,10 @@ fn require_manage_access(principal: &McpPrincipal) -> Result<(), SubagentRuntime
             McpPermission::SubagentsManage,
         ));
     }
-    match principal.sub {
-        McpSubject::ManagerConversation(_) | McpSubject::Subagent(_) => Ok(()),
-        McpSubject::Tab(_) | McpSubject::Vm(_) | McpSubject::CodingConversation(_) => {
-            Err(SubagentRuntimeError::RequiresManagerOrSubagentSession)
-        }
+    if principal.sub.can_manage_subagents() {
+        Ok(())
+    } else {
+        Err(SubagentRuntimeError::RequiresManagerOrSubagentSession)
     }
 }
 
@@ -2322,9 +2442,11 @@ fn is_owned_by_principal(run: &SubagentRun, principal: &McpPrincipal) -> bool {
         return false;
     }
     match principal.sub {
-        McpSubject::ManagerConversation(conv_id) => run.parent_conversation_id == conv_id,
+        McpSubject::ManagerConversation(conv_id) | McpSubject::CodingConversation(conv_id) => {
+            run.parent_conversation_id == conv_id
+        }
         McpSubject::Subagent(caller_id) => run.parent_subagent_id == Some(caller_id),
-        McpSubject::Tab(_) | McpSubject::Vm(_) | McpSubject::CodingConversation(_) => false,
+        McpSubject::Tab(_) | McpSubject::Vm(_) => false,
     }
 }
 

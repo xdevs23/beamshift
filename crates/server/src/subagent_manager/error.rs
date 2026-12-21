@@ -16,6 +16,7 @@ use beamshift_store::StoreError;
 use tokio::task;
 
 use crate::manager_catalog::CatalogSelectionError;
+use crate::manager_vm::ManagerVmLeaseError;
 use crate::mcp_auth::McpAuthError;
 
 #[derive(Debug)]
@@ -25,6 +26,9 @@ pub enum SubagentRuntimeError {
     DepthLimitExceeded {
         depth: u32,
         max_depth: u32,
+    },
+    ParentConversationNotFound {
+        conversation_id: ConversationId,
     },
     ParentSubagentNotRunning {
         id: SubagentId,
@@ -37,6 +41,12 @@ pub enum SubagentRuntimeError {
         conversation_id: ConversationId,
     },
     ParentVmUnavailable {
+        conversation_id: ConversationId,
+    },
+    ResolveVmPaths {
+        source: Box<ManagerVmLeaseError>,
+    },
+    CodingProjectDirUnavailable {
         conversation_id: ConversationId,
     },
     Validation(SubagentValidationError),
@@ -86,11 +96,15 @@ impl fmt::Display for SubagentRuntimeError {
                 write!(formatter, "Permission denied: missing '{permission}'.")
             }
             Self::RequiresManagerOrSubagentSession => formatter.write_str(
-                "Permission denied: subagent tools require a Project Manager or subagent session.",
+                "Permission denied: subagent tools require a manager, session, or subagent principal.",
             ),
             Self::DepthLimitExceeded { depth, max_depth } => write!(
                 formatter,
                 "Subagent nesting depth {depth} exceeds maximum allowed depth {max_depth}."
+            ),
+            Self::ParentConversationNotFound { conversation_id } => write!(
+                formatter,
+                "Parent conversation {conversation_id} was not found."
             ),
             Self::ParentSubagentNotRunning { id, status } => write!(
                 formatter,
@@ -107,6 +121,14 @@ impl fmt::Display for SubagentRuntimeError {
             Self::ParentVmUnavailable { conversation_id } => write!(
                 formatter,
                 "Parent conversation {conversation_id} does not have a connected VM available for subagent execution."
+            ),
+            Self::ResolveVmPaths { source } => write!(
+                formatter,
+                "Failed to resolve parent VM workspace paths for subagent execution: {source}"
+            ),
+            Self::CodingProjectDirUnavailable { conversation_id } => write!(
+                formatter,
+                "Parent session {conversation_id} does not have a mounted project or worktree directory available for subagent execution."
             ),
             Self::Validation(err) => err.fmt(formatter),
             Self::Attenuation(err) => err.fmt(formatter),
@@ -167,15 +189,18 @@ impl Error for SubagentRuntimeError {
             Self::PrepareDirectory { source, .. } => Some(source),
             Self::InvalidSessionKey { source } => Some(source),
             Self::ProvisionMcp { source } => Some(source),
+            Self::ResolveVmPaths { source } => Some(source.as_ref()),
             Self::Store(source) => Some(source),
             Self::BlockingTask { source } => Some(source),
             Self::PermissionDenied(_)
             | Self::RequiresManagerOrSubagentSession
             | Self::DepthLimitExceeded { .. }
+            | Self::ParentConversationNotFound { .. }
             | Self::ParentSubagentNotRunning { .. }
             | Self::ParentSubagentNotActive { .. }
             | Self::ConversationStopping { .. }
             | Self::ParentVmUnavailable { .. }
+            | Self::CodingProjectDirUnavailable { .. }
             | Self::UnknownHarness { .. }
             | Self::HarnessConsentRequired { .. }
             | Self::InvalidPathEncoding { .. }

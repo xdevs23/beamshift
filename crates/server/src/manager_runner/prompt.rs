@@ -359,7 +359,7 @@ fn resolve_coding_vm_launch_mode(
 
 pub(super) fn coding_system_prompt(project_dir: &str, attachments_dir: &str) -> String {
     format!(
-        "Your read-write project working directory is `{project_dir}`. User-uploaded attachments for this session are stored in `{attachments_dir}`."
+        "Your read-write project working directory is `{project_dir}`. User-uploaded attachments for this session are stored in `{attachments_dir}`. To delegate work to subagents, use the Beamshift subagent MCP tools (`subagent_list_models`, `subagent_spawn`, `subagent_send_message`, `subagent_stop`, `subagent_list`, and `subagent_get_result`) rather than native harness subagents or workflows; after spawning subagents, end your turn instead of polling and Beamshift will wake this conversation automatically when subagent results arrive."
     )
 }
 

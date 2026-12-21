@@ -922,6 +922,7 @@ mod tests {
             reasoning_effort: ReasoningEffortLevel::High,
             system_prompt_append: Some(String::from("extra")),
             mcp_config_path: Some(String::from("/etc/mcp.json")),
+            beamshift_mcp_config_path: Some(String::from("/run/subagent-7.json")),
             disable_subagents: true,
             disable_tools: true,
         };
@@ -934,6 +935,10 @@ mod tests {
         assert_eq!(mapped.reasoning_effort, ReasoningEffortLevel::High);
         assert_eq!(mapped.system_prompt_append.as_deref(), Some("extra"));
         assert_eq!(mapped.mcp_config_path.as_deref(), Some("/etc/mcp.json"));
+        assert_eq!(
+            mapped.beamshift_mcp_config_path.as_deref(),
+            Some("/run/subagent-7.json")
+        );
         assert!(mapped.disable_subagents);
         assert!(mapped.disable_tools);
         Ok(())
@@ -966,6 +971,7 @@ mod tests {
                 reasoning_effort: ReasoningEffortLevel::High,
                 system_prompt_append: append.map(str::to_owned),
                 mcp_config_path: None,
+                beamshift_mcp_config_path: None,
                 disable_subagents: false,
                 disable_tools,
             })

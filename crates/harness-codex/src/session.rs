@@ -37,7 +37,8 @@ pub(crate) async fn start_codex_session(
     events: Arc<dyn TurnEventSink>,
 ) -> Result<StartedSession, DriverError> {
     let thread_config = build_thread_config(&spec)?;
-    let mut child = spawn_codex_app_server(&program, Some(&spec.cwd))?;
+    let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
+    let mut child = spawn_codex_app_server(&program, Some(&spec.cwd), beamshift_mcp)?;
     let (thread_id, mut next_rpc_id) =
         match open_initial_thread(&mut child, &spec, thread_config.clone()).await {
             Ok(opened) => opened,

@@ -18,7 +18,7 @@ use tracing::warn;
 
 use crate::descriptor::HarnessDescriptor;
 use crate::manifest::HarnessManifest;
-use crate::process::is_descriptor_available;
+use crate::process::{is_descriptor_available, validate_beamshift_mcp_config_path};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -47,6 +47,9 @@ pub enum DriverError {
     Protocol {
         message: String,
     },
+    InvalidConfiguration {
+        message: String,
+    },
     SessionClosed,
     TurnAlreadyRunning,
     ForkUnsupported {
@@ -71,7 +74,9 @@ impl DriverError {
             Self::ForkUnsupported { .. } => AgentErrorCode::ForkUnsupported,
             Self::CommandUnsupported { .. } => AgentErrorCode::CommandUnsupported,
             Self::SessionClosed => AgentErrorCode::SessionNotActive,
-            Self::TurnAlreadyRunning => AgentErrorCode::InvalidRequest,
+            Self::TurnAlreadyRunning | Self::InvalidConfiguration { .. } => {
+                AgentErrorCode::InvalidRequest
+            }
             Self::Io { .. }
             | Self::Serialize { .. }
             | Self::Deserialize { .. }
@@ -121,6 +126,9 @@ impl fmt::Display for DriverError {
                 )
             }
             Self::Protocol { message } => write!(formatter, "protocol error: {message}"),
+            Self::InvalidConfiguration { message } => {
+                write!(formatter, "invalid configuration: {message}")
+            }
             Self::SessionClosed => formatter.write_str("harness session is closed"),
             Self::TurnAlreadyRunning => formatter.write_str("a turn is already running"),
             Self::ForkUnsupported { harness, reason } => {
@@ -154,6 +162,7 @@ impl Error for DriverError {
             Self::InvalidUtf8 { source } => Some(source),
             Self::SignalFailed { source } => Some(source),
             Self::Protocol { .. }
+            | Self::InvalidConfiguration { .. }
             | Self::SessionClosed
             | Self::TurnAlreadyRunning
             | Self::ForkUnsupported { .. }
@@ -188,8 +197,19 @@ pub struct SessionStartSpec {
     pub reasoning_effort: ReasoningEffortLevel,
     pub system_prompt_append: Option<String>,
     pub mcp_config_path: Option<String>,
+    pub beamshift_mcp_config_path: Option<String>,
     pub disable_subagents: bool,
     pub disable_tools: bool,
+}
+
+impl SessionStartSpec {
+    pub fn effective_beamshift_mcp_config_path(&self) -> Result<Option<&str>, DriverError> {
+        if self.disable_tools {
+            Ok(None)
+        } else {
+            validate_beamshift_mcp_config_path(self.beamshift_mcp_config_path.as_deref())
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

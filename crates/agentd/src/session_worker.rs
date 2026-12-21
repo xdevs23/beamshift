@@ -74,6 +74,7 @@ pub(crate) fn session_spec_from_protocol(
         reasoning_effort,
         system_prompt_append,
         mcp_config_path,
+        beamshift_mcp_config_path,
         disable_subagents,
         disable_tools,
     } = spec;
@@ -94,6 +95,7 @@ pub(crate) fn session_spec_from_protocol(
         reasoning_effort,
         system_prompt_append,
         mcp_config_path,
+        beamshift_mcp_config_path,
         disable_subagents,
         disable_tools,
     }

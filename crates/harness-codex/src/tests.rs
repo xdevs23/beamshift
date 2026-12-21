@@ -196,6 +196,7 @@ fn default_session_spec(
         reasoning_effort: ReasoningEffortLevel::High,
         system_prompt_append: Some("Be concise.".to_owned()),
         mcp_config_path: None,
+        beamshift_mcp_config_path: None,
         disable_subagents: true,
         disable_tools: false,
     })
@@ -289,9 +290,11 @@ fn mcp_config_and_disable_subagents_serialize_to_dotted_config_keys_and_reject_i
     let cfg_path = ws.root.join("mcp.json");
     fs::write(&cfg_path, raw)?;
 
-    let combined = build_thread_config_from_path(cfg_path.to_str(), true)?;
+    let combined =
+        build_thread_config_from_path(cfg_path.to_str(), Some("/run/subagent-11.json"), true)?;
     let encoded = serde_json::to_value(combined)?;
     assert_eq!(encoded["features.multi_agent"], false);
+    assert_eq!(encoded["features.multi_agent_v2"], false);
     assert!(encoded.get("features").is_none());
     assert!(encoded.get("mcp_servers").is_none());
     assert_eq!(
@@ -300,6 +303,10 @@ fn mcp_config_and_disable_subagents_serialize_to_dotted_config_keys_and_reject_i
     );
     assert_eq!(encoded["mcp_servers.beamshift"]["args"][0], "--project");
     assert_eq!(encoded["mcp_servers.beamshift"]["env"]["TOKEN"], "abc");
+    assert_eq!(
+        encoded["mcp_servers.beamshift"]["env"]["BEAMSHIFT_MCP_CONFIG"],
+        "/run/subagent-11.json"
+    );
     assert_eq!(encoded["mcp_servers.beamshift"]["cwd"], "/srv/work");
     assert_eq!(
         encoded["mcp_servers.remote"]["url"],
@@ -318,7 +325,7 @@ fn mcp_config_and_disable_subagents_serialize_to_dotted_config_keys_and_reject_i
     let neither_err = parse_mcp_servers_json(r#"{"mcpServers":{"empty":{}}}"#);
     assert!(matches!(neither_err, Err(DriverError::Protocol { .. })));
 
-    let none_cfg = build_thread_config_from_path(None, false)?;
+    let none_cfg = build_thread_config_from_path(None, None, false)?;
     assert_eq!(none_cfg, None);
     Ok(())
 }
@@ -1021,6 +1028,7 @@ async fn session_actor_handles_resume_deferred_cancel_fork_both_compactions_and_
     assert!(wire_log.contains(r#""method":"thread/resume""#));
     assert!(wire_log.contains(r#""excludeTurns":true"#));
     assert!(wire_log.contains(r#""features.multi_agent":false"#));
+    assert!(wire_log.contains(r#""features.multi_agent_v2":false"#));
     assert!(wire_log.contains(r#""id":99,"result":{"decision":"decline"}"#));
     Ok(())
 }
@@ -1487,5 +1495,68 @@ done
     assert!(commands_rx.try_recv().is_err());
     assert!(events_rx.try_recv().is_err());
     assert_eq!(started.session_id, "th-sk");
+    Ok(())
+}
+
+#[tokio::test]
+async fn start_codex_session_propagates_beamshift_mcp_config_env_and_disables_multi_agent_v2()
+-> Result<(), TestError> {
+    let ws = TempWorkspace::new("beamshift-mcp-env")?;
+    let env_log = ws.root.join("env.log");
+    let wire_log = ws.root.join("wire.log");
+    let mcp_servers = ws.root.join("cc-mcp.json");
+    fs::write(
+        &mcp_servers,
+        r#"{"mcpServers":{"beamshift":{"command":"beamshift-mcp-stdio"}}}"#,
+    )?;
+    let sub_creds = ws.root.join("subagent-5.json");
+    fs::write(&sub_creds, r#"{"url":"http://127.0.0.1/mcp","token":"t"}"#)?;
+
+    let script = ws.write_script(
+        "fake-codex",
+        &format!(
+            r#"#!/bin/sh
+printf '%s' "$BEAMSHIFT_MCP_CONFIG" > '{}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"id":1,"result":{{"userAgent":"fake-codex"}}}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{{"id":2,"result":{{"thread":{{"id":"th-env"}}}}}}'
+      ;;
+    *'"method":"skills/list"'*)
+      printf '%s\n' '{{"id":3,"result":{{"data":[]}}}}'
+      ;;
+  esac
+done
+"#,
+            env_log.display(),
+            wire_log.display()
+        ),
+    )?;
+
+    let manifest = manifest_for_binary(&script)?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+    let mut spec = default_session_spec(&ws, None)?;
+    spec.mcp_config_path = Some(mcp_servers.to_string_lossy().into_owned());
+    spec.beamshift_mcp_config_path = Some(sub_creds.to_string_lossy().into_owned());
+    spec.disable_subagents = true;
+
+    let started = CodexDriver::new()
+        .start_session(spec, &manifest, sink)
+        .await?;
+    started.handle.close().await?;
+    assert!(rx.try_recv().is_err());
+
+    let recorded_env = fs::read_to_string(&env_log)?;
+    assert_eq!(recorded_env.as_str(), sub_creds.to_string_lossy());
+
+    let wire = fs::read_to_string(&wire_log)?;
+    assert!(wire.contains(r#""features.multi_agent":false"#));
+    assert!(wire.contains(r#""features.multi_agent_v2":false"#));
+    assert!(wire.contains(&sub_creds.to_string_lossy().into_owned()));
     Ok(())
 }

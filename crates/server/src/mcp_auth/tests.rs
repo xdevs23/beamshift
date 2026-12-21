@@ -1317,6 +1317,7 @@ async fn coding_conversation_token_uses_manual_session_role_and_revokes()
     assert_eq!(principal.sub, McpSubject::CodingConversation(conv_id));
     assert_eq!(principal.role, McpRole::ManualSession);
     assert_eq!(principal.project_id, project_id);
+    assert!(principal.has_permission(beamshift_core::mcp_auth::McpPermission::SubagentsManage));
 
     broker.revoke_conversation(conv_id).await;
     assert!(matches!(
@@ -1616,5 +1617,216 @@ async fn adopt_subagent_config_rejects_oversized_config_file() -> Result<(), Sub
     ));
 
     credentials.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn vm_and_tab_sessions_omit_and_reject_subagents_manage() -> Result<(), SubagentAuthTestError>
+{
+    use beamshift_core::mcp_auth::McpPermission;
+
+    let temp = TempDirGuard::new("beamshift-mcp-classic-no-subagents")?;
+    let creds_dir = temp.path.join("guest-credentials");
+    let signing_key_dir = temp.path.join("keys");
+    let project_id = ProjectId::new("proj-classic-sub");
+    let key = super::load_or_create_signing_key(&signing_key_dir)?;
+    let credentials = GuestCredentials::start(creds_dir.clone()).await?;
+    let broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        key,
+        credentials.handle(),
+    );
+
+    let tab_id = TabId::new("tab-classic");
+    let tab_path = broker
+        .provision_tab(
+            &tab_id,
+            &project_id,
+            McpTabScope::ManualSession,
+            String::from("Terminal"),
+        )
+        .await?;
+    let tab_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&tab_path)?)?;
+    let tab_principal = broker.authenticate(&tab_cfg.token)?;
+    assert!(!tab_principal.has_permission(McpPermission::SubagentsManage));
+
+    let verify_key = super::load_or_create_signing_key(&signing_key_dir)?;
+    let vm_principal = McpPrincipal::for_role(
+        String::from("jti-vm-classic"),
+        McpSubject::Vm(String::from("vm-classic")),
+        project_id.clone(),
+        McpRole::ManualSession,
+        String::from("Terminal"),
+    );
+    assert!(!vm_principal.has_permission(McpPermission::SubagentsManage));
+    let vm_jwt = super::mint_jwt(&verify_key, &vm_principal)?;
+    let verified_vm = verify_jwt(&verify_key, vm_jwt.as_str())?;
+    assert_eq!(verified_vm.sub, McpSubject::Vm(String::from("vm-classic")));
+    assert!(!verified_vm.has_permission(McpPermission::SubagentsManage));
+
+    for forged_sub in ["vm:classic-1", "tab:classic-1"] {
+        let mut forged_claims = sample_claims(JWT_ISSUER);
+        forged_claims.sub = String::from(forged_sub);
+        forged_claims.perms.push(String::from("subagents:manage"));
+        let forged_jwt = encode(
+            &Header::new(Algorithm::HS256),
+            &forged_claims,
+            &EncodingKey::from_secret(&verify_key.0),
+        )?;
+        assert!(matches!(
+            verify_jwt(&verify_key, &forged_jwt),
+            Err(McpAuthError::InvalidClaims)
+        ));
+    }
+
+    credentials.shutdown().await;
+    Ok(())
+}
+
+async fn provision_coding_subagent_tree(
+    creds_dir: &std::path::Path,
+    sessions_root: &std::path::Path,
+    signing_key_dir: &std::path::Path,
+    project_id: &ProjectId,
+    conv_id: ConversationId,
+    sub1_id: beamshift_core::subagent::SubagentId,
+    sub2_id: beamshift_core::subagent::SubagentId,
+) -> Result<(String, String), SubagentAuthTestError> {
+    use beamshift_confined_fs::ConfinedDir;
+    use beamshift_core::mcp_auth::{McpPermission, SubagentMcpBroker, SubagentTokenRequest};
+    use beamshift_core::subagent::SubagentAttenuation;
+    use std::ffi::OsString;
+
+    let key = super::load_or_create_signing_key(signing_key_dir)?;
+    let credentials = GuestCredentials::start(creds_dir.to_path_buf()).await?;
+    let broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        key,
+        credentials.handle(),
+    );
+    let coding_path = broker
+        .provision_coding_conversation(conv_id, project_id)
+        .await?;
+    let coding_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&coding_path)?)?;
+    let coding_principal = broker.authenticate(&coding_cfg.token)?;
+    assert!(coding_principal.has_permission(McpPermission::SubagentsManage));
+
+    let sub1_dir = sessions_root
+        .join(format!("conv-{}", conv_id.as_i64()))
+        .join("subagents")
+        .join(format!("subagent-{}", sub1_id.as_i64()))
+        .join("mcp");
+    let sub1_confined = ConfinedDir::ensure_private(&sub1_dir).map_err(|source| {
+        McpAuthError::SubagentConfigDir {
+            path: sub1_dir.clone(),
+            source,
+        }
+    })?;
+    let sub1_cfg_path = broker
+        .provision_subagent_in_confined_dir(
+            &SubagentTokenRequest {
+                parent: coding_principal,
+                parent_conversation_id: conv_id,
+                subagent_id: sub1_id,
+                author_label: String::from("Subagent #101: impl"),
+                attenuation: SubagentAttenuation {
+                    allow_nested_subagents: true,
+                    ..SubagentAttenuation::default()
+                },
+            },
+            sub1_confined,
+            sessions_root.to_path_buf(),
+            vec![
+                OsString::from(format!("conv-{}", conv_id.as_i64())),
+                OsString::from("subagents"),
+                OsString::from(format!("subagent-{}", sub1_id.as_i64())),
+                OsString::from("mcp"),
+            ],
+        )
+        .await?;
+    let sub1_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&sub1_cfg_path)?)?;
+    let sub1_principal = broker.authenticate(&sub1_cfg.token)?;
+    assert_eq!(sub1_principal.role, McpRole::ManualSession);
+    assert_eq!(sub1_principal.subagent_depth, 1);
+    assert!(sub1_principal.has_permission(McpPermission::SubagentsManage));
+    assert!(sub1_principal.has_permission(McpPermission::SubagentSubmitResult));
+    assert!(sub1_principal.has_permission(McpPermission::BoardEvidenceWrite));
+    assert!(!sub1_principal.has_permission(McpPermission::BoardDraftsWrite));
+
+    let sub2_cfg_path = broker
+        .provision_subagent_in_dir(
+            &SubagentTokenRequest {
+                parent: sub1_principal,
+                parent_conversation_id: conv_id,
+                subagent_id: sub2_id,
+                author_label: String::from("Subagent #102: leaf"),
+                attenuation: SubagentAttenuation::default(),
+            },
+            &sessions_root.join("sub2-mcp"),
+        )
+        .await?;
+    let sub2_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&sub2_cfg_path)?)?;
+    let sub2_principal = broker.authenticate(&sub2_cfg.token)?;
+    assert_eq!(sub2_principal.role, McpRole::ManualSession);
+    assert_eq!(sub2_principal.subagent_depth, 2);
+    assert!(!sub2_principal.has_permission(McpPermission::SubagentsManage));
+    assert!(sub2_principal.has_permission(McpPermission::SubagentSubmitResult));
+
+    credentials.shutdown().await;
+    Ok((sub1_cfg.token, sub2_cfg.token))
+}
+
+#[tokio::test]
+async fn coding_conversation_spawns_nested_and_adopts_subagent_after_restart()
+-> Result<(), SubagentAuthTestError> {
+    use beamshift_core::ledger::ConversationKind;
+    use beamshift_core::subagent::SubagentId;
+
+    let temp = TempDirGuard::new("beamshift-mcp-coding-subagents")?;
+    let creds_dir = temp.path.join("guest-credentials");
+    let sessions_root = temp.path.join("sessions");
+    let signing_key_dir = temp.path.join("keys");
+    let project_id = ProjectId::new("proj-coding-sub");
+    let conv_id = ConversationId::new(810);
+    let sub1_id = SubagentId::new(101);
+    let sub2_id = SubagentId::new(102);
+
+    let (sub1_token, sub2_token) = provision_coding_subagent_tree(
+        &creds_dir,
+        &sessions_root,
+        &signing_key_dir,
+        &project_id,
+        conv_id,
+        sub1_id,
+        sub2_id,
+    )
+    .await?;
+
+    let reloaded_key = super::load_or_create_signing_key(&signing_key_dir)?;
+    let restarted_creds = GuestCredentials::start(creds_dir).await?;
+    let restarted_broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        reloaded_key,
+        restarted_creds.handle(),
+    );
+    assert!(
+        restarted_broker
+            .adopt_conversation(conv_id, &project_id, ConversationKind::Coding)
+            .await?
+    );
+    assert!(
+        restarted_broker
+            .adopt_subagent_config(conv_id, None, sub1_id, &project_id, 1, &sessions_root)
+            .await?
+    );
+    let adopted = restarted_broker.authenticate(&sub1_token)?;
+    assert_eq!(adopted.sub, McpSubject::Subagent(sub1_id));
+    assert_eq!(adopted.role, McpRole::ManualSession);
+    assert!(matches!(
+        restarted_broker.authenticate(&sub2_token),
+        Err(McpAuthError::Revoked)
+    ));
+
+    restarted_creds.shutdown().await;
     Ok(())
 }

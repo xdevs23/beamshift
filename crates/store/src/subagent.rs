@@ -494,7 +494,7 @@ fn verify_parent_conversation(
         .into());
     };
     let kind = ConversationKind::parse_stored(&raw_kind)?;
-    if kind != ConversationKind::Manager {
+    if !matches!(kind, ConversationKind::Manager | ConversationKind::Coding) {
         return Err(SubagentStoreError::ParentConversationNotManager {
             id: parent_conversation_id,
         }

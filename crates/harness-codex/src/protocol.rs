@@ -6,8 +6,8 @@ use std::ffi::OsStr;
 use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
 use beamshift_harness::{
     ChildProcess, DriverError, PreparedLocalTurnAttachments, SessionStartSpec,
-    compact_command_descriptor, compose_turn_text_from_references, normalize_slash_command_name,
-    normalize_slash_commands,
+    apply_beamshift_mcp_config_env, compact_command_descriptor, compose_turn_text_from_references,
+    normalize_slash_command_name, normalize_slash_commands,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -467,6 +467,7 @@ pub(crate) fn build_turn_input(
 pub(crate) fn spawn_codex_app_server(
     program: &OsStr,
     cwd: Option<&str>,
+    beamshift_mcp_config_path: Option<&str>,
 ) -> Result<ChildProcess, DriverError> {
     let mut command = Command::new(program);
     let configured = command.args(["app-server", "--stdio"]);
@@ -474,6 +475,7 @@ pub(crate) fn spawn_codex_app_server(
         Some(dir) => configured.current_dir(dir),
         None => configured,
     };
+    let configured = apply_beamshift_mcp_config_env(configured, beamshift_mcp_config_path)?;
     ChildProcess::spawn("codex", configured, "codex")
 }
 

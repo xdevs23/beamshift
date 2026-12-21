@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use beamshift_harness::{DriverError, SessionStartSpec, resolve_mcp_config_path};
+use beamshift_harness::{
+    DriverError, SessionStartSpec, inject_beamshift_mcp_config_env, resolve_mcp_config_path,
+    validate_beamshift_mcp_config_path,
+};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -23,12 +26,19 @@ impl CodexThreadConfig {
     }
 }
 
+const DISABLED_MULTI_AGENT_FEATURES: &[&str] = &["features.multi_agent", "features.multi_agent_v2"];
+
 impl Serialize for CodexThreadConfig {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let len = self.mcp_servers.len() + usize::from(self.disable_multi_agent);
+        let feature_entries = if self.disable_multi_agent {
+            DISABLED_MULTI_AGENT_FEATURES
+        } else {
+            &[]
+        };
+        let len = self.mcp_servers.len() + feature_entries.len();
         let mut map = serializer.serialize_map(Some(len))?;
-        if self.disable_multi_agent {
-            map.serialize_entry("features.multi_agent", &false)?;
+        for key in feature_entries {
+            map.serialize_entry(key, &false)?;
         }
         for (name, server) in &self.mcp_servers {
             let key = format!("mcp_servers.{name}");
@@ -91,17 +101,26 @@ pub(crate) fn build_thread_config(
             )
         })
         .flatten();
-    build_thread_config_from_path(mcp_path.as_deref(), spec.disable_subagents)
+    let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
+    build_thread_config_from_path(mcp_path.as_deref(), beamshift_mcp, spec.disable_subagents)
 }
 
 pub(crate) fn build_thread_config_from_path(
     mcp_path: Option<&str>,
+    beamshift_mcp_config_path: Option<&str>,
     disable_subagents: bool,
 ) -> Result<Option<CodexThreadConfig>, DriverError> {
-    let mcp_servers = match mcp_path {
+    let mut mcp_servers = match mcp_path {
         Some(path) => parse_mcp_servers_file(Path::new(path))?,
         None => BTreeMap::new(),
     };
+    if let Some(cred_path) = validate_beamshift_mcp_config_path(beamshift_mcp_config_path)? {
+        for (name, server) in &mut mcp_servers {
+            if let CodexMcpServerConfig::Stdio { command, env, .. } = server {
+                inject_beamshift_mcp_config_env(name, command, env, cred_path);
+            }
+        }
+    }
     let config = CodexThreadConfig {
         mcp_servers,
         disable_multi_agent: disable_subagents,

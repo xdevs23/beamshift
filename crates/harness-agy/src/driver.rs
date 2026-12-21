@@ -12,10 +12,11 @@ use beamshift_harness::{
     HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
     HarnessId, HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle,
     PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
-    TurnEventSink, TurnRequest, compose_turn_text, format_slash_command_prompt,
-    normalize_slash_commands, parse_effort_token, pick_preferred_effort, prepare_turn_attachments,
-    reply_oneshot, resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
-    validate_advertised_command,
+    TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text,
+    format_slash_command_prompt, inject_beamshift_mcp_config_env, normalize_slash_commands,
+    parse_effort_token, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
+    resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
+    validate_advertised_command, validate_beamshift_mcp_config_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -640,6 +641,7 @@ fn spawn_agy(
     program: &OsStr,
     cwd: Option<&str>,
     skip_permissions: bool,
+    beamshift_mcp_config_path: Option<&str>,
 ) -> Result<ChildProcess, DriverError> {
     let mut command = Command::new(program);
     let mut args = vec!["acp", "--stdio", "--disable-telemetry"];
@@ -651,6 +653,7 @@ fn spawn_agy(
         Some(dir) => configured.current_dir(dir),
         None => configured,
     };
+    let configured = apply_beamshift_mcp_config_env(configured, beamshift_mcp_config_path)?;
     ChildProcess::spawn(AGY_DESCRIPTOR.binary_name, configured, AGY_DESCRIPTOR.id)
 }
 
@@ -825,7 +828,7 @@ async fn discover_agy(program: OsString) -> Result<HarnessDiscovery, DriverError
     let temp_dir = EphemeralDir::create().await?;
     let cwd = temp_dir.as_str()?.to_owned();
 
-    let mut child = spawn_agy(&program, Some(&cwd), false)?;
+    let mut child = spawn_agy(&program, Some(&cwd), false, None)?;
     let mut captured_commands = None;
     let init_params = InitializeParams {
         protocol_version: 1,
@@ -956,7 +959,10 @@ fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<HarnessModel> 
     models
 }
 
-fn load_mcp_servers(path: Option<&str>) -> Result<Vec<AcpMcpServer>, DriverError> {
+fn load_mcp_servers(
+    path: Option<&str>,
+    beamshift_mcp_config_path: Option<&str>,
+) -> Result<Vec<AcpMcpServer>, DriverError> {
     let Some(path) = resolve_mcp_config_path(path, AGY_DESCRIPTOR.mcp_config_env_var) else {
         return Ok(Vec::new());
     };
@@ -966,18 +972,24 @@ fn load_mcp_servers(path: Option<&str>) -> Result<Vec<AcpMcpServer>, DriverError
     })?;
     let parsed: McpConfigFile =
         serde_json::from_str(&content).map_err(|source| DriverError::Deserialize { source })?;
+    let cred_override = validate_beamshift_mcp_config_path(beamshift_mcp_config_path)?;
     let servers = parsed
         .mcp_servers
         .into_iter()
-        .map(|(name, entry)| AcpMcpServer {
-            name,
-            command: entry.command,
-            args: entry.args,
-            env: entry
-                .env
-                .into_iter()
-                .map(|(k, v)| AcpEnvVar { name: k, value: v })
-                .collect(),
+        .map(|(name, mut entry)| {
+            if let Some(cred_path) = cred_override {
+                inject_beamshift_mcp_config_env(&name, &entry.command, &mut entry.env, cred_path);
+            }
+            AcpMcpServer {
+                name,
+                command: entry.command,
+                args: entry.args,
+                env: entry
+                    .env
+                    .into_iter()
+                    .map(|(k, v)| AcpEnvVar { name: k, value: v })
+                    .collect(),
+            }
         })
         .collect();
     Ok(servers)
@@ -994,7 +1006,10 @@ fn build_session_meta(spec: &SessionStartSpec) -> Option<AcpSessionMeta> {
         parts.push("Do not call any tools or run commands.".to_owned());
     }
     if spec.disable_subagents {
-        parts.push("Do not launch subagents or delegate tasks to other agents; complete all work directly.".to_owned());
+        parts.push(
+            "Do not use native harness subagent, swarm, or workflow tools (such as `invoke_subagent`, `define_subagent`, `run_workflow`, or `swarm`). When delegating work to subagents, use only the Beamshift MCP `subagent_*` tools if they are available in your session."
+                .to_owned(),
+        );
     }
     if parts.is_empty() {
         None
@@ -1025,7 +1040,10 @@ fn mcp_servers_for_spec(spec: &SessionStartSpec) -> Result<Vec<AcpMcpServer>, Dr
     if spec.disable_tools {
         Ok(Vec::new())
     } else {
-        load_mcp_servers(spec.mcp_config_path.as_deref())
+        load_mcp_servers(
+            spec.mcp_config_path.as_deref(),
+            spec.effective_beamshift_mcp_config_path()?,
+        )
     }
 }
 
@@ -1177,7 +1195,8 @@ async fn start_agy_session(
     events: Arc<dyn TurnEventSink>,
     image_support: ImagePromptSupport,
 ) -> Result<StartedSession, DriverError> {
-    let mut child = spawn_agy(&program, Some(&spec.cwd), true)?;
+    let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
+    let mut child = spawn_agy(&program, Some(&spec.cwd), true, beamshift_mcp)?;
     let mut next_rpc_id: u64 = 1;
     let mut captured_commands = None;
 
@@ -2743,6 +2762,114 @@ mod tests {
             validate_advertised_command(&harness, "missing", &known),
             Err(DriverError::CommandUnsupported { command, .. }) if command == "missing"
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_agy_session_forbids_native_subagents_and_propagates_beamshift_mcp_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::{
+            DriverTurnEvent, ImagePromptSupport, SessionStartSpec, TurnEventSink,
+        };
+        use tokio::sync::mpsc;
+
+        struct AgyTestSink(mpsc::UnboundedSender<DriverTurnEvent>);
+
+        impl TurnEventSink for AgyTestSink {
+            fn emit(&self, event: DriverTurnEvent) {
+                if self.0.send(event).is_err() {
+                    tracing::debug!("agy test sink receiver closed");
+                }
+            }
+
+            fn update_commands(&self, commands: Vec<SlashCommandDescriptor>) {
+                tracing::debug!(count = commands.len(), "agy test sink updated commands");
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("beamshift-agy-env-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let env_log = dir.join("env.log");
+        let wire_log = dir.join("wire.log");
+        let mcp_servers_file = dir.join("cc-mcp.json");
+        fs::write(
+            &mcp_servers_file,
+            r#"{"mcpServers":{"beamshift":{"command":"beamshift-mcp-stdio"}}}"#,
+        )?;
+        let subagent_creds = dir.join("subagent-9.json");
+        fs::write(
+            &subagent_creds,
+            r#"{"url":"http://127.0.0.1/mcp","token":"s"}"#,
+        )?;
+
+        let script = dir.join("fake-agy");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+printf '%s' "$BEAMSHIFT_MCP_CONFIG" > '{}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"agentCapabilities":{{"promptCapabilities":{{"image":false}}}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"agy-sess-1","configOptions":[]}}}}'
+      ;;
+    *'"method":"session/set_config_option"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                env_log.display(),
+                wire_log.display()
+            ),
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(AgyTestSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("agy")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            model: String::from("gemini-test"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: Some(mcp_servers_file.to_string_lossy().into_owned()),
+            beamshift_mcp_config_path: Some(subagent_creds.to_string_lossy().into_owned()),
+            disable_subagents: true,
+            disable_tools: false,
+        };
+        let started = super::start_agy_session(
+            spec,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+        )
+        .await?;
+        started.handle.close().await?;
+        assert!(rx.try_recv().is_err());
+
+        let recorded_env = fs::read_to_string(&env_log)?;
+        let wire = fs::read_to_string(&wire_log)?;
+        fs::remove_dir_all(&dir)?;
+
+        assert_eq!(recorded_env.as_str(), subagent_creds.to_string_lossy());
+        assert!(wire.contains("invoke_subagent"));
+        assert!(wire.contains("run_workflow"));
+        assert!(wire.contains("subagent_*"));
+        assert!(!wire.contains("complete all work directly"));
+        assert!(wire.contains("BEAMSHIFT_MCP_CONFIG"));
+        assert!(wire.contains(&subagent_creds.to_string_lossy().into_owned()));
         Ok(())
     }
 }

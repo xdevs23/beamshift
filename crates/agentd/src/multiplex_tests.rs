@@ -669,6 +669,7 @@ fn test_spec(
         reasoning_effort: ReasoningEffortLevel::High,
         system_prompt_append: None,
         mcp_config_path: mcp_config_path.map(str::to_owned),
+        beamshift_mcp_config_path: None,
         disable_subagents,
         disable_tools: false,
     })

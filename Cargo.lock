@@ -456,6 +456,7 @@ dependencies = [
  "beamshift-agent-protocol",
  "beamshift-confined-fs",
  "beamshift-contracts",
+ "beamshift-guest-wire",
  "beamshift-registry",
  "futures-util",
  "nix",

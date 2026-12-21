@@ -182,11 +182,26 @@ impl ConfinedDir {
         }
     }
 
+    pub fn ensure_subdir(&self, name: &OsStr) -> Result<Self, ConfinedPathError> {
+        let default_mode =
+            Mode::S_IRWXU | Mode::S_IRGRP | Mode::S_IXGRP | Mode::S_IROTH | Mode::S_IXOTH;
+        self.ensure_subdir_with_mode(name, default_mode, false)
+    }
+
     pub fn ensure_private_subdir(&self, name: &OsStr) -> Result<Self, ConfinedPathError> {
+        self.ensure_subdir_with_mode(name, Mode::S_IRWXU, true)
+    }
+
+    fn ensure_subdir_with_mode(
+        &self,
+        name: &OsStr,
+        mode: Mode,
+        tighten_existing: bool,
+    ) -> Result<Self, ConfinedPathError> {
         if !is_single_normal_name(name) {
             return Err(ConfinedPathError::OutsideRoot);
         }
-        match mkdirat(Some(self.fd.raw()), name, Mode::S_IRWXU) {
+        match mkdirat(Some(self.fd.raw()), name, mode) {
             Ok(()) | Err(Errno::EEXIST) => {}
             Err(errno) => return Err(map_errno_to_path_error(errno)),
         }
@@ -198,7 +213,9 @@ impl ConfinedDir {
         )
         .map_err(map_errno_to_path_error)?;
         let dir = Self::from_verified_path_fd(&child_path_fd)?;
-        tighten_dir_mode(&dir.fd, &dir.path)?;
+        if tighten_existing {
+            tighten_dir_mode(&dir.fd, &dir.path)?;
+        }
         Ok(dir)
     }
 

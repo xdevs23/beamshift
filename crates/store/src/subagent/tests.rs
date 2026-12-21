@@ -504,6 +504,16 @@ fn create_subagent_validates_parent_conversation_and_nested_subagent()
     assert_eq!(listed[0].id, depth1.id);
     assert_eq!(listed[1].id, depth2.id);
 
+    let coding_conv =
+        store.create_conversation_for_kind(&proj_a, ConversationKind::Coding, None)?;
+    let coding_sub =
+        store.create_subagent(&sample_new_subagent(coding_conv.id, &proj_a, "coder")?)?;
+    assert_eq!(coding_sub.parent_conversation_id, coding_conv.id);
+    assert_eq!(
+        store.list_subagents_for_conversation(coding_conv.id)?.len(),
+        1
+    );
+
     let completed_parent = store.complete_subagent(depth1.id, "done", "result")?;
     assert_eq!(completed_parent.status, SubagentStatus::Completed);
     let mut under_completed = sample_new_subagent(conv_a.id, &proj_a, "late-child")?;

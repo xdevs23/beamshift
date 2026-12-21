@@ -2336,6 +2336,7 @@ mod tests {
             reasoning_effort: ReasoningEffortLevel::High,
             system_prompt_append: None,
             mcp_config_path: None,
+            beamshift_mcp_config_path: None,
             disable_subagents: true,
             disable_tools: false,
         })

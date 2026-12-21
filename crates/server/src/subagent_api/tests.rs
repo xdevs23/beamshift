@@ -1017,11 +1017,10 @@ async fn accept_live_session_and_turn(
     else {
         return Err(SubagentApiTestError::Http("expected StartSession"));
     };
-    let mcp_path = PathBuf::from(
-        spec.mcp_config_path
-            .as_deref()
-            .ok_or(SubagentApiTestError::Http("missing mcp_config_path"))?,
-    );
+    assert_eq!(spec.mcp_config_path, None);
+    let mcp_path = PathBuf::from(spec.beamshift_mcp_config_path.as_deref().ok_or(
+        SubagentApiTestError::Http("missing beamshift_mcp_config_path"),
+    )?);
     let sub_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&mcp_path)?)?;
     let principal = server.runtime.mcp_auth.authenticate(&sub_cfg.token)?;
     send_ws_message(
@@ -1322,6 +1321,49 @@ async fn prefixed_mcp_subagent_spawn_normalizes_and_preserves_summary_output()
     assert_eq!(parsed.subagent_id, run.id.as_i64());
     assert_eq!(parsed.role, "researcher");
     assert_eq!(parsed.status, "running");
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn session_subagent_routes_list_detail_and_stop_coding_subagents()
+-> Result<(), SubagentApiTestError> {
+    let server = TestSubagentApiServer::start("beamshift-subagent-api-coding", false).await?;
+    let coding_conv = server.store.create_conversation_for_kind(
+        &server.project_a,
+        beamshift_core::ledger::ConversationKind::Coding,
+        None,
+    )?;
+    let run = server.create_subagent_row(
+        &server.project_a,
+        coding_conv.id,
+        "coder",
+        "Implement feature",
+    )?;
+    let list_url = format!(
+        "/api/projects/{}/sessions/conversations/{}/subagents",
+        server.project_a.as_str(),
+        coding_conv.id.as_i64()
+    );
+    let (status, list): (StatusCode, ManagerSubagentListResponse) =
+        server.get_json(&list_url, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.subagents.len(), 1);
+    assert_eq!(list.subagents[0].id, run.id.as_i64());
+
+    let detail_url = format!("{list_url}/{}", run.id.as_i64());
+    let (detail_status, detail): (StatusCode, ManagerSubagentDetailResponse) =
+        server.get_json(&detail_url, None).await?;
+    assert_eq!(detail_status, StatusCode::OK);
+    assert_eq!(detail.subagent.id, run.id.as_i64());
+    assert_eq!(detail.task_prompt, "Implement feature");
+
+    let stop_url = format!("{detail_url}/stop");
+    let (stop_status, stop_body) = server.request_raw("POST", &stop_url, None).await?;
+    assert_eq!(stop_status, StatusCode::OK);
+    let stopped: StopManagerSubagentResponse = serde_json::from_str(&stop_body)?;
+    assert_eq!(stopped.subagent.id, run.id.as_i64());
+    assert_eq!(stopped.subagent.status, ManagerSubagentStatus::Stopped);
 
     server.finish().await
 }

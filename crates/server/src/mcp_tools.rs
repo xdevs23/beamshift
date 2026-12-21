@@ -406,18 +406,12 @@ impl BoardTool {
             | Self::SubagentList
             | Self::SubagentGetResult => {
                 principal.has_permission(McpPermission::SubagentsManage)
-                    && matches!(
-                        principal.sub,
-                        McpSubject::ManagerConversation(_) | McpSubject::Subagent(_)
-                    )
+                    && principal.sub.can_manage_subagents()
             }
             Self::SubagentSpawn => {
                 principal.has_permission(McpPermission::SubagentsManage)
                     && principal.subagent_depth < MAX_SUBAGENT_DEPTH
-                    && matches!(
-                        principal.sub,
-                        McpSubject::ManagerConversation(_) | McpSubject::Subagent(_)
-                    )
+                    && principal.sub.can_manage_subagents()
             }
             Self::SubagentSubmitResult => {
                 principal.has_permission(McpPermission::SubagentSubmitResult)

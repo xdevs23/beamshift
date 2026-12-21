@@ -16,7 +16,7 @@ use crate::protocol::{
 };
 
 pub(crate) async fn discover_codex(program: OsString) -> Result<HarnessDiscovery, DriverError> {
-    let mut child = spawn_codex_app_server(&program, None)?;
+    let mut child = spawn_codex_app_server(&program, None, None)?;
     let outcome = discover_codex_from_child(&mut child).await;
     child.terminate().await;
     outcome

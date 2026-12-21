@@ -1449,7 +1449,11 @@ impl ManagerRunner {
         };
         let initial_state =
             TurnStreamState::from_existing_blocks(dispatch_kind, &blocks, after_seq);
-        let vm_paths = self.manager_vms.conversation_vm_paths(conv_id).await;
+        let vm_paths = self
+            .manager_vms
+            .conversation_vm_paths(conv_id)
+            .await
+            .map_err(|source| ManagerRunnerError::AcquireVm { source })?;
         let vm_id = self
             .manager_vms
             .owning_vm(conv_id)
@@ -1461,7 +1465,7 @@ impl ManagerRunner {
             workspace_dir: vm_paths.workspace_dir,
             session_dir: vm_paths.session_dir,
             mounted_git_dir: None,
-            mounted_project_dir: None,
+            mounted_project_dir: vm_paths.kind.coding_project_dir(),
         };
         Ok(ReattachedTurnSetup {
             dispatch_kind,

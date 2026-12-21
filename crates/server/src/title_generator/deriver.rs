@@ -224,6 +224,7 @@ pub(super) fn build_isolated_title_session_spec(
         reasoning_effort: request.reasoning_effort,
         system_prompt_append: Some(String::from(TITLE_DERIVE_INSTRUCTION)),
         mcp_config_path: None,
+        beamshift_mcp_config_path: None,
         disable_subagents: true,
         disable_tools: true,
     }

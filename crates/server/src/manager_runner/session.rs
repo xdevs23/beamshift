@@ -119,7 +119,6 @@ struct SessionPaths<'a> {
     cwd: &'a str,
     session_dir: &'a str,
     system_prompt: String,
-    disable_subagents: bool,
 }
 
 struct SessionLaunch<'a> {
@@ -133,13 +132,13 @@ struct SessionLaunch<'a> {
 fn resolve_peer_session_paths(
     kind: ConversationKind,
     lease: &ManagerVmLease,
-) -> Result<(String, String, String, bool), ManagerRunnerError> {
+) -> Result<(String, String, String), ManagerRunnerError> {
     let session_dir = lease
         .session_dir
         .to_str()
         .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "session" })?
         .to_owned();
-    let (cwd, system_prompt, disable_subagents) = match kind {
+    let (cwd, system_prompt) = match kind {
         ConversationKind::Coding => {
             let project_dir = lease
                 .mounted_project_dir
@@ -157,7 +156,7 @@ fn resolve_peer_session_paths(
                         kind: "attachments",
                     })?;
             let prompt = coding_system_prompt(&cwd, attachments_str);
-            (cwd, prompt, false)
+            (cwd, prompt)
         }
         ConversationKind::Manager | ConversationKind::Subagent => {
             let cwd = lease
@@ -166,10 +165,10 @@ fn resolve_peer_session_paths(
                 .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "workspace" })?
                 .to_owned();
             let prompt = manager_system_prompt(lease.has_git_dir(), lease.has_project_dir());
-            (cwd, prompt, true)
+            (cwd, prompt)
         }
     };
-    Ok((session_dir, cwd, system_prompt, disable_subagents))
+    Ok((session_dir, cwd, system_prompt))
 }
 
 impl ManagerRunner {
@@ -206,13 +205,12 @@ impl ManagerRunner {
             }
         }
 
-        let (session_dir, cwd, system_prompt, disable_subagents) =
+        let (session_dir, cwd, system_prompt) =
             resolve_peer_session_paths(ctx.conversation.kind, lease)?;
         let paths = SessionPaths {
             cwd: &cwd,
             session_dir: &session_dir,
             system_prompt,
-            disable_subagents,
         };
         let launch = SessionLaunch {
             conv_id,
@@ -733,7 +731,8 @@ fn build_start_session_spec(
         reasoning_effort: config.effort,
         system_prompt_append: Some(paths.system_prompt.clone()),
         mcp_config_path: None,
-        disable_subagents: paths.disable_subagents,
+        beamshift_mcp_config_path: None,
+        disable_subagents: true,
         disable_tools: false,
     }
 }
@@ -1737,7 +1736,7 @@ mod tests {
     }
 
     #[test]
-    fn build_start_session_spec_for_coding_uses_project_cwd_and_enables_subagents()
+    fn resolve_peer_session_paths_for_coding_uses_project_cwd_and_disables_native_subagents()
     -> Result<(), SessionTestError> {
         let harness = HarnessId::parse("pi")?;
         let config = ResolvedTurnConfig {
@@ -1745,23 +1744,41 @@ mod tests {
             model: String::from("pi-coding"),
             effort: ReasoningEffortLevel::High,
         };
-        let prompt = super::coding_system_prompt(
-            "/work/wt-1",
-            "/data/manager-workspaces/conv-7/attachments",
-        );
+        let lease = ManagerVmLease {
+            peer_id: Uuid::new_v4(),
+            vm_id: None,
+            workspace_dir: PathBuf::from("/data/manager-workspaces/conv-7"),
+            session_dir: PathBuf::from("/data/sessions/conv-7"),
+            mounted_git_dir: None,
+            mounted_project_dir: Some(PathBuf::from("/work/wt-1")),
+        };
+        let (session_dir, cwd, system_prompt) = super::resolve_peer_session_paths(
+            beamshift_core::ledger::ConversationKind::Coding,
+            &lease,
+        )?;
+        assert_eq!(cwd, "/work/wt-1");
+        assert_eq!(session_dir, "/data/sessions/conv-7");
+        assert!(system_prompt.contains("subagent_list_models"));
+        assert!(system_prompt.contains("subagent_spawn"));
+        assert!(system_prompt.contains("subagent_send_message"));
+        assert!(system_prompt.contains("subagent_stop"));
+        assert!(system_prompt.contains("subagent_list"));
+        assert!(system_prompt.contains("subagent_get_result"));
+
         let paths = super::SessionPaths {
-            cwd: "/work/wt-1",
-            session_dir: "/data/sessions/conv-7",
-            system_prompt: prompt.clone(),
-            disable_subagents: false,
+            cwd: &cwd,
+            session_dir: &session_dir,
+            system_prompt: system_prompt.clone(),
         };
         let spec = super::build_start_session_spec(&config, &paths, None);
         assert_eq!(spec.harness, harness);
         assert_eq!(spec.cwd, "/work/wt-1");
         assert_eq!(spec.session_dir, "/data/sessions/conv-7");
-        assert!(!spec.disable_subagents);
+        assert!(spec.disable_subagents);
         assert!(!spec.disable_tools);
-        assert_eq!(spec.system_prompt_append, Some(prompt));
+        assert_eq!(spec.mcp_config_path, None);
+        assert_eq!(spec.beamshift_mcp_config_path, None);
+        assert_eq!(spec.system_prompt_append, Some(system_prompt));
         Ok(())
     }
 

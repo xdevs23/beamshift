@@ -201,6 +201,7 @@ impl ReplaySandbox {
             reasoning_effort: ReasoningEffortLevel::High,
             system_prompt_append: None,
             mcp_config_path: Some(self.empty_mcp_path.to_string_lossy().into_owned()),
+            beamshift_mcp_config_path: None,
             disable_subagents: false,
             disable_tools: false,
         }

@@ -378,6 +378,8 @@ pub struct StartSessionSpec {
     #[serde(default)]
     pub mcp_config_path: Option<String>,
     #[serde(default)]
+    pub beamshift_mcp_config_path: Option<String>,
+    #[serde(default)]
     pub disable_subagents: bool,
     #[serde(default)]
     pub disable_tools: bool,
@@ -721,6 +723,7 @@ mod tests {
             reasoning_effort: ReasoningEffortLevel::High,
             system_prompt_append: Some(String::from("subagent instructions")),
             mcp_config_path: Some(String::from("/run/mcp-sub.json")),
+            beamshift_mcp_config_path: Some(String::from("/run/subagent-42.json")),
             disable_subagents: true,
             disable_tools: false,
         };

@@ -590,11 +590,10 @@ async fn accept_started_session(
     else {
         return Err(SubagentTestError::Unexpected("expected StartSession"));
     };
-    let mcp_path = PathBuf::from(
-        spec.mcp_config_path
-            .as_deref()
-            .ok_or(SubagentTestError::Unexpected("missing mcp_config_path"))?,
-    );
+    assert_eq!(spec.mcp_config_path, None);
+    let mcp_path = PathBuf::from(spec.beamshift_mcp_config_path.as_deref().ok_or(
+        SubagentTestError::Unexpected("missing beamshift_mcp_config_path"),
+    )?);
     let sub_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&mcp_path)?)?;
     let principal = fx.runtime.mcp_auth.authenticate(&sub_cfg.token)?;
     send_agentd_msg(
@@ -928,7 +927,8 @@ async fn drive_exhausted_nudges(
                 session_key,
                 spec,
             } if session_key == *fail_key => {
-                fail_mcp_path = spec.mcp_config_path.map(PathBuf::from);
+                assert_eq!(spec.mcp_config_path, None);
+                fail_mcp_path = spec.beamshift_mcp_config_path.map(PathBuf::from);
                 send_agentd_msg(
                     ws,
                     &AgentdToHost::SessionReady {
@@ -1207,8 +1207,9 @@ async fn accept_two_subagent_principals(
                 session_key,
                 spec,
             } => {
+                assert_eq!(spec.mcp_config_path, None);
                 let path = PathBuf::from(
-                    spec.mcp_config_path
+                    spec.beamshift_mcp_config_path
                         .as_deref()
                         .ok_or(SubagentTestError::Unexpected("missing mcp config"))?,
                 );
@@ -1856,6 +1857,178 @@ async fn spawn_rejects_symlinked_session_subagents_dir_and_cleans_up_failed_row(
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].status, SubagentStatus::Failed);
     assert!(!fx.runtime.manager_runner.has_background_work(fx.conv_id));
+
+    drop(ws);
+    fx.finish().await
+}
+
+async fn setup_coding_subagent_caller(
+    fx: &SubagentFixture,
+    project_root: &Path,
+) -> Result<(ConversationId, McpPrincipal), SubagentTestError> {
+    let coding_project_id = ProjectId::new("proj-coding-subagents");
+    let created_project = fx.store.create_project(&NewProject {
+        id: coding_project_id.clone(),
+        name: String::from("Coding Subagents Project"),
+        root_path: project_root.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(created_project.id, coding_project_id);
+    let coding_conv = fx.store.create_conversation_for_kind(
+        &coding_project_id,
+        beamshift_core::ledger::ConversationKind::Coding,
+        None,
+    )?;
+    let appended = fx.store.append_blocks(
+        coding_conv.id,
+        &[config_block(ConversationConfig {
+            harness: fx.harness.clone(),
+            model: String::from("model-fast"),
+            reasoning_effort: ReasoningEffort::Medium,
+        })],
+    )?;
+    assert_eq!(appended.len(), 1);
+
+    let config_path = fx
+        .runtime
+        .mcp_auth
+        .provision_coding_conversation(coding_conv.id, &coding_project_id)
+        .await?;
+    let cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(config_path)?)?;
+    let coding_principal = fx.runtime.mcp_auth.authenticate(&cfg.token)?;
+    assert_eq!(
+        coding_principal.sub,
+        McpSubject::CodingConversation(coding_conv.id)
+    );
+    assert!(coding_principal.has_permission(McpPermission::SubagentsManage));
+    Ok((coding_conv.id, coding_principal))
+}
+
+#[tokio::test]
+async fn coding_conversation_spawns_subagent_in_project_dir_with_subdir_and_completes()
+-> Result<(), SubagentTestError> {
+    let fx = SubagentFixture::new("beamshift-subagent-coding").await?;
+    let project_root = TempDirGuard::new("beamshift-subagent-coding-proj")?;
+    let (coding_conv_id, coding_principal) =
+        setup_coding_subagent_caller(&fx, &project_root.path).await?;
+
+    let visible_tools: Vec<&str> = list_tools(&coding_principal)
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    for expected in [
+        BoardTool::SubagentListModels,
+        BoardTool::SubagentSpawn,
+        BoardTool::SubagentSendMessage,
+        BoardTool::SubagentStop,
+        BoardTool::SubagentList,
+        BoardTool::SubagentGetResult,
+    ] {
+        assert!(visible_tools.contains(&expected.as_str()));
+    }
+    assert!(!visible_tools.contains(&BoardTool::SubagentSubmitResult.as_str()));
+
+    let mut ws = fx.connect_mock_peer(coding_conv_id).await?;
+    let spawned: SpawnOutput = fx
+        .call_ok(
+            &coding_principal,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "implementer",
+                "prompt": "Update crates/sub",
+                "workspace_subdir": "crates/sub"
+            }),
+        )
+        .await?;
+    assert_eq!(spawned.status, "running");
+
+    let started = accept_started_session(&fx, &mut ws, "coding-sub-sess-1").await?;
+    let expected_cwd = fs::canonicalize(&project_root.path)?.join("crates/sub");
+    assert_eq!(PathBuf::from(&started.cwd), expected_cwd);
+    assert!(expected_cwd.is_dir());
+    assert!(started.disable_subagents);
+    assert_eq!(started.principal.role, McpRole::ManualSession);
+    assert!(
+        started
+            .principal
+            .has_permission(McpPermission::SubagentSubmitResult)
+    );
+    assert!(
+        !started
+            .system_prompt_append
+            .as_deref()
+            .unwrap_or_default()
+            .contains("read-only view of the project's local working tree")
+    );
+
+    let (turn_id, _) = accept_turn(&mut ws, &started.session_key).await?;
+    let listed: ListSubagentsOutput = fx
+        .call_ok(&coding_principal, BoardTool::SubagentList, json!({}))
+        .await?;
+    assert_eq!(listed.subagents.len(), 1);
+    assert_eq!(listed.subagents[0].subagent_id, spawned.subagent_id);
+
+    let submitted: SubmitOutput = fx
+        .call_ok(
+            &started.principal,
+            BoardTool::SubagentSubmitResult,
+            json!({
+                "summary": "Implemented crates/sub",
+                "content": "All tests pass."
+            }),
+        )
+        .await?;
+    assert_eq!(submitted.status, "completed");
+
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::TurnEvent {
+            session_key: started.session_key.clone(),
+            turn_id,
+            event_seq: Some(1),
+            event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+        },
+    )
+    .await?;
+
+    let result: ResultPageOutput = fx
+        .call_ok(
+            &coding_principal,
+            BoardTool::SubagentGetResult,
+            json!({ "subagent_id": spawned.subagent_id }),
+        )
+        .await?;
+    assert_eq!(result.summary, "Implemented crates/sub");
+    assert_eq!(result.content, "All tests pass.");
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn coding_conversation_rejects_symlink_escape_in_workspace_subdir()
+-> Result<(), SubagentTestError> {
+    let fx = SubagentFixture::new("beamshift-subagent-coding-symlink-fx").await?;
+    let project_root = TempDirGuard::new("beamshift-subagent-coding-symlink-proj")?;
+    let (coding_conv_id, coding_principal) =
+        setup_coding_subagent_caller(&fx, &project_root.path).await?;
+    let ws = fx.connect_mock_peer(coding_conv_id).await?;
+
+    let outside = TempDirGuard::new("beamshift-subagent-coding-symlink")?;
+    symlink(&outside.path, project_root.path.join("escape"))?;
+    let escape_err = fx
+        .call_err(
+            &coding_principal,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "escape",
+                "prompt": "Should not follow symlink",
+                "workspace_subdir": "escape"
+            }),
+        )
+        .await?;
+    assert!(escape_err.contains("Failed to prepare subagent directory"));
 
     drop(ws);
     fx.finish().await

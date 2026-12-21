@@ -10,6 +10,7 @@ base64.workspace = true
 beamshift-agent-protocol.workspace = true
 beamshift-confined-fs.workspace = true
 beamshift-contracts.workspace = true
+beamshift-guest-wire.workspace = true
 beamshift-registry.workspace = true
 futures-util.workspace = true
 nix = { workspace = true, features = ["fs", "signal"] }

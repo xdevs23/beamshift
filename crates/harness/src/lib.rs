@@ -38,6 +38,7 @@ pub use manifest::{
     HARNESS_MANIFEST_ENV, HarnessManifest, HarnessManifestEntry, HarnessManifestError,
 };
 pub use process::{
-    is_descriptor_available, is_executable_available, resolve_harness_program,
-    resolve_mcp_config_path,
+    BEAMSHIFT_MCP_CONFIG_ENV_VAR, apply_beamshift_mcp_config_env, inject_beamshift_mcp_config_env,
+    is_beamshift_mcp_server_entry, is_descriptor_available, is_executable_available,
+    resolve_harness_program, resolve_mcp_config_path, validate_beamshift_mcp_config_path,
 };

@@ -4,12 +4,20 @@ use crate::manager_vm::MANAGER_PROJECT_MOUNT_PATH;
 
 pub const MAX_SUBAGENT_NUDGES: u32 = 2;
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SubagentPromptMounts {
+    Coding,
+    Manager {
+        has_git_repo: bool,
+        has_project_dir: bool,
+    },
+}
+
 #[must_use]
 pub(super) fn build_subagent_system_prompt(
     role: &str,
     workspace_subdir: &str,
-    has_git_repo: bool,
-    has_project_dir: bool,
+    mounts: SubagentPromptMounts,
     can_spawn_nested: bool,
 ) -> String {
     let mut prompt = format!(
@@ -28,15 +36,21 @@ pub(super) fn build_subagent_system_prompt(
             " If you spawn child subagents, you may end your turn while they are running and you will be woken automatically when they finish.",
         );
     }
-    if has_project_dir {
-        prompt.push_str(" A read-only view of the project's local working tree is mounted at ");
-        prompt.push_str(MANAGER_PROJECT_MOUNT_PATH);
-        prompt.push_str("; inspect source files there read-only.");
-    }
-    if has_git_repo {
-        prompt.push_str(
-            " A read-only Git mirror of the project repository is mounted at /repo.git; inspect code or history with read-only git commands against it.",
-        );
+    if let SubagentPromptMounts::Manager {
+        has_git_repo,
+        has_project_dir,
+    } = mounts
+    {
+        if has_project_dir {
+            prompt.push_str(" A read-only view of the project's local working tree is mounted at ");
+            prompt.push_str(MANAGER_PROJECT_MOUNT_PATH);
+            prompt.push_str("; inspect source files there read-only.");
+        }
+        if has_git_repo {
+            prompt.push_str(
+                " A read-only Git mirror of the project repository is mounted at /repo.git; inspect code or history with read-only git commands against it.",
+            );
+        }
     }
     prompt
 }

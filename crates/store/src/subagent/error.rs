@@ -91,7 +91,10 @@ impl fmt::Display for SubagentStoreError {
                 write!(formatter, "parent conversation {id} not found")
             }
             Self::ParentConversationNotManager { id } => {
-                write!(formatter, "conversation {id} is not a manager conversation")
+                write!(
+                    formatter,
+                    "conversation {id} is not a manager or session conversation"
+                )
             }
             Self::ParentConversationProjectMismatch {
                 conversation_id,

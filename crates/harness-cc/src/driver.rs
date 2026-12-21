@@ -12,9 +12,9 @@ use beamshift_harness::{
     HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
     HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments,
     SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession, TurnEventSink,
-    TurnRequest, compose_turn_text, format_slash_command_prompt, normalize_slash_commands,
-    parse_effort_token, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
-    resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
+    TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text, format_slash_command_prompt,
+    normalize_slash_commands, parse_effort_token, pick_preferred_effort, prepare_turn_attachments,
+    reply_oneshot, resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
     validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
@@ -560,6 +560,8 @@ fn spawn_claude_live(
         args.push(session_id.to_owned());
     }
     let configured = command.args(args).current_dir(&spec.cwd);
+    let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
+    let configured = apply_beamshift_mcp_config_env(configured, beamshift_mcp)?;
     ChildProcess::spawn(CC_DESCRIPTOR.binary_name, configured, CC_DESCRIPTOR.id)
 }
 
@@ -1988,6 +1990,104 @@ mod tests {
             validate_advertised_command(&harness, "/unknown-cmd", &known),
             Err(DriverError::CommandUnsupported { command, .. }) if command == "unknown-cmd"
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_claude_session_disables_native_subagents_and_propagates_beamshift_mcp_env()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::SessionStartSpec;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-cc-env-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let args_log = dir.join("args.log");
+        let env_log = dir.join("env.log");
+        let mcp_servers_file = dir.join("cc-mcp.json");
+        fs::write(
+            &mcp_servers_file,
+            r#"{"mcpServers":{"beamshift":{"command":"beamshift-mcp-stdio"}}}"#,
+        )?;
+        let subagent_creds = dir.join("subagent-42.json");
+        fs::write(
+            &subagent_creds,
+            r#"{"url":"http://127.0.0.1/mcp","token":"sub"}"#,
+        )?;
+
+        let script = dir.join("fake-claude");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > '{}'
+printf '%s' "$BEAMSHIFT_MCP_CONFIG" > '{}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '%s\n' '{{"type":"control_response","session_id":"cc-sess-1","response":{{"subtype":"success","request_id":"init-1","response":{{"models":[],"commands":[]}}}}}}'
+      ;;
+  esac
+done
+"#,
+                args_log.display(),
+                env_log.display()
+            ),
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("cc")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            model: String::from("claude-sonnet"),
+            reasoning_effort: ReasoningEffortLevel::High,
+            system_prompt_append: None,
+            mcp_config_path: Some(mcp_servers_file.to_string_lossy().into_owned()),
+            beamshift_mcp_config_path: Some(subagent_creds.to_string_lossy().into_owned()),
+            disable_subagents: true,
+            disable_tools: false,
+        };
+        let started =
+            super::start_claude_session(spec, script.into_os_string(), sink, true).await?;
+        started.handle.close().await?;
+        assert!(rx.try_recv().is_err());
+
+        let recorded_args: Vec<String> = fs::read_to_string(&args_log)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let recorded_env = fs::read_to_string(&env_log)?;
+        fs::remove_dir_all(&dir)?;
+
+        let disallowed_idx = recorded_args
+            .iter()
+            .position(|arg| arg == "--disallowedTools")
+            .ok_or("missing --disallowedTools")?;
+        assert_eq!(
+            &recorded_args[disallowed_idx + 1..disallowed_idx + 5],
+            &["Agent", "Task", "TeamCreate", "SendMessage"]
+        );
+        assert!(
+            !recorded_args
+                .iter()
+                .any(|arg| arg.contains("mcp__beamshift__"))
+        );
+
+        let mcp_idx = recorded_args
+            .iter()
+            .position(|arg| arg == "--mcp-config")
+            .ok_or("missing --mcp-config")?;
+        assert_eq!(
+            recorded_args.get(mcp_idx + 1).map(String::as_str),
+            mcp_servers_file.to_str()
+        );
+        assert_eq!(recorded_env.as_str(), subagent_creds.to_string_lossy());
         Ok(())
     }
 }

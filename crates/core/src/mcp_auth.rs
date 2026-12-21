@@ -29,6 +29,16 @@ pub enum McpSubject {
     Subagent(SubagentId),
 }
 
+impl McpSubject {
+    #[must_use]
+    pub const fn can_manage_subagents(&self) -> bool {
+        matches!(
+            self,
+            Self::ManagerConversation(_) | Self::CodingConversation(_) | Self::Subagent(_)
+        )
+    }
+}
+
 impl fmt::Display for McpSubject {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -335,6 +345,32 @@ impl McpRole {
     }
 
     #[must_use]
+    pub const fn can_own_subagents(self) -> bool {
+        matches!(self, Self::ProjectManager | Self::ManualSession)
+    }
+
+    #[must_use]
+    pub const fn can_spawn_subagents_for(self, subject: &McpSubject) -> bool {
+        self.can_own_subagents()
+            && matches!(
+                (self, subject),
+                (_, McpSubject::Subagent(_))
+                    | (Self::ProjectManager, McpSubject::ManagerConversation(_))
+                    | (Self::ManualSession, McpSubject::CodingConversation(_))
+            )
+    }
+
+    #[must_use]
+    pub fn default_permissions_for(self, subject: &McpSubject) -> BTreeSet<McpPermission> {
+        let mut permissions: BTreeSet<McpPermission> =
+            self.default_permissions().iter().copied().collect();
+        if self == Self::ManualSession && matches!(subject, McpSubject::CodingConversation(_)) {
+            permissions.extend([McpPermission::SubagentsManage]);
+        }
+        permissions
+    }
+
+    #[must_use]
     pub const fn default_allowed_tracks(self) -> &'static [TaskTrack] {
         match self {
             Self::ManualSession | Self::ProjectManager => TaskTrack::ALL,
@@ -467,6 +503,7 @@ impl McpPrincipal {
         role: McpRole,
         author_label: String,
     ) -> Self {
+        let permissions = role.default_permissions_for(&sub);
         Self {
             jti,
             sub,
@@ -475,7 +512,7 @@ impl McpPrincipal {
             author_label,
             scoped_task_id: None,
             subagent_depth: 0,
-            permissions: role.default_permissions().iter().copied().collect(),
+            permissions,
             allowed_tracks: role.default_allowed_tracks().iter().copied().collect(),
             allowed_target_statuses: role.default_allowed_target_statuses(),
             allowed_subtask_target_statuses: role.default_allowed_subtask_target_statuses(),
@@ -1449,6 +1486,90 @@ mod tests {
         assert!(depth2.has_permission(McpPermission::BoardTasksRead));
         assert_eq!(depth2.scoped_task_id, Some(TaskId::new(55)));
         assert_eq!(depth2.allowed_tracks, BTreeSet::from([TaskTrack::Manual]));
+        Ok(())
+    }
+
+    #[test]
+    fn coding_conversation_gets_subagents_manage_while_vm_and_tab_do_not()
+    -> Result<(), crate::subagent::SubagentAttenuationError> {
+        use std::collections::BTreeSet;
+
+        use crate::subagent::{SubagentAttenuation, SubagentAttenuationError};
+        use crate::terminal::TabId;
+
+        let coding = McpPrincipal::for_role(
+            String::from("jti-coding"),
+            McpSubject::CodingConversation(ConversationId::new(21)),
+            ProjectId::new("proj-1"),
+            McpRole::ManualSession,
+            String::from("Session"),
+        );
+        assert!(coding.has_permission(McpPermission::SubagentsManage));
+        assert!(coding.has_permission(McpPermission::BoardEvidenceWrite));
+        assert!(!coding.has_permission(McpPermission::BoardDraftsWrite));
+        assert!(!coding.has_permission(McpPermission::SchedulesManageOwn));
+        assert!(!coding.has_permission(McpPermission::SubagentSubmitResult));
+
+        let vm = McpPrincipal::for_role(
+            String::from("jti-vm"),
+            McpSubject::Vm(String::from("vm-1")),
+            ProjectId::new("proj-1"),
+            McpRole::ManualSession,
+            String::from("Terminal"),
+        );
+        assert!(!vm.has_permission(McpPermission::SubagentsManage));
+        assert_eq!(
+            attenuate(&vm, 1, &SubagentAttenuation::default()),
+            Err(SubagentAttenuationError::ParentCannotManageSubagents)
+        );
+
+        let tab = McpPrincipal::for_role(
+            String::from("jti-tab"),
+            McpSubject::Tab(TabId::new("tab-1")),
+            ProjectId::new("proj-1"),
+            McpRole::ManualSession,
+            String::from("Terminal"),
+        );
+        assert!(!tab.has_permission(McpPermission::SubagentsManage));
+        assert_eq!(
+            attenuate(&tab, 2, &SubagentAttenuation::default()),
+            Err(SubagentAttenuationError::ParentCannotManageSubagents)
+        );
+
+        let depth1 = attenuate(
+            &coding,
+            30,
+            &SubagentAttenuation {
+                allow_nested_subagents: true,
+                ..SubagentAttenuation::default()
+            },
+        )?;
+        assert_eq!(depth1.role, McpRole::ManualSession);
+        assert_eq!(depth1.subagent_depth, 1);
+        assert!(depth1.has_permission(McpPermission::SubagentsManage));
+        assert!(depth1.has_permission(McpPermission::SubagentSubmitResult));
+        assert!(depth1.has_permission(McpPermission::BoardEvidenceWrite));
+        assert!(!depth1.has_permission(McpPermission::BoardDraftsWrite));
+
+        assert_eq!(
+            attenuate(
+                &coding,
+                31,
+                &SubagentAttenuation {
+                    allowed_permissions: Some(BTreeSet::from([McpPermission::BoardDraftsWrite])),
+                    ..SubagentAttenuation::default()
+                },
+            ),
+            Err(SubagentAttenuationError::PermissionEscalation(
+                McpPermission::BoardDraftsWrite
+            ))
+        );
+
+        let depth2 = attenuate(&depth1, 32, &SubagentAttenuation::default())?;
+        assert_eq!(depth2.role, McpRole::ManualSession);
+        assert_eq!(depth2.subagent_depth, 2);
+        assert!(!depth2.has_permission(McpPermission::SubagentsManage));
+        assert!(depth2.has_permission(McpPermission::SubagentSubmitResult));
         Ok(())
     }
 }

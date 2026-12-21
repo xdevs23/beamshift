@@ -534,7 +534,7 @@ impl SessionRegistry {
             return Err(McpAuthError::InvalidClaims);
         }
         match &parent.sub {
-            McpSubject::ManagerConversation(conv_id) => {
+            McpSubject::ManagerConversation(conv_id) | McpSubject::CodingConversation(conv_id) => {
                 if *conv_id != parent_conversation_id {
                     return Err(McpAuthError::InvalidClaims);
                 }
@@ -552,9 +552,7 @@ impl SessionRegistry {
                 }
                 Ok(Some(*parent_subagent_id))
             }
-            McpSubject::Tab(_) | McpSubject::Vm(_) | McpSubject::CodingConversation(_) => {
-                Err(McpAuthError::InvalidClaims)
-            }
+            McpSubject::Tab(_) | McpSubject::Vm(_) => Err(McpAuthError::InvalidClaims),
         }
     }
 
@@ -1048,7 +1046,7 @@ impl McpTokenBroker {
         let principal = verify_jwt(&self.signing_key, &config.token)?;
         if principal.sub != McpSubject::Subagent(subagent_id)
             || principal.project_id != *expected_project_id
-            || principal.role != McpRole::ProjectManager
+            || !principal.role.can_own_subagents()
             || principal.subagent_depth != expected_depth
             || !principal.has_permission(McpPermission::SubagentSubmitResult)
             || principal.has_permission(McpPermission::SchedulesManageOwn)
@@ -1741,6 +1739,11 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
         return Err(McpAuthError::InvalidClaims);
     }
 
+    if permissions.contains(&McpPermission::SubagentsManage) && !role.can_spawn_subagents_for(&sub)
+    {
+        return Err(McpAuthError::InvalidClaims);
+    }
+
     if matches!(sub, McpSubject::Subagent(_)) {
         if claims.subagent_depth == 0 || claims.subagent_depth > MAX_SUBAGENT_DEPTH {
             return Err(McpAuthError::InvalidClaims);
@@ -1785,12 +1788,17 @@ fn subagent_claims_within_role_bounds(
     allowed_target_statuses: &BTreeSet<TaskStatus>,
     allowed_subtask_target_statuses: &BTreeSet<TaskStatus>,
 ) -> bool {
+    if !role.can_own_subagents() {
+        return false;
+    }
     if permissions.contains(&McpPermission::SchedulesManageOwn) {
         return false;
     }
     let role_permissions = role.default_permissions();
     let permissions_valid = permissions.iter().all(|perm| {
-        *perm == McpPermission::SubagentSubmitResult || role_permissions.contains(perm)
+        *perm == McpPermission::SubagentSubmitResult
+            || *perm == McpPermission::SubagentsManage
+            || role_permissions.contains(perm)
     });
     let role_tracks = role.default_allowed_tracks();
     let tracks_valid = allowed_tracks

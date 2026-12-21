@@ -4,7 +4,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use beamshift_contracts::HarnessId;
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{ConversationId, NewBlock, ReasoningEffort};
 use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::{
@@ -117,19 +117,7 @@ impl Scheduler {
             .await
         {
             WakeAppendOutcome::Appended => {
-                self.manager_runner.wake(conversation_id);
-                self.record_outcome(
-                    claimed.schedule.id,
-                    &claimed.run_id,
-                    ScheduleOutcome::new(ScheduleOutcomeKind::Succeeded, None),
-                )
-                .await;
-                self.bus.push(ChangeTopic::Ledger);
-                self.bus.push(ChangeTopic::Schedules);
-                DispatchOutcome {
-                    published_schedules: true,
-                    needs_retry: false,
-                }
+                self.finish_appended_wake(&claimed, conversation_id).await
             }
             WakeAppendOutcome::Busy => {
                 self.handle_busy_wake(claimed, conversation_id, now_ms)
@@ -176,6 +164,7 @@ impl Scheduler {
                     mode,
                     PendingWake {
                         schedule_id: claimed.schedule.id,
+                        project_id: claimed.schedule.owner.project_id().clone(),
                         run_id: claimed.run_id,
                         fired_at: now_ms,
                         was_coalesced: false,
@@ -197,14 +186,51 @@ impl Scheduler {
         }
     }
 
+    async fn finish_appended_wake(
+        &self,
+        claimed: &ClaimedSchedule,
+        conversation_id: ConversationId,
+    ) -> DispatchOutcome {
+        self.manager_runner
+            .manager_vms()
+            .bind_conversation_from_schedule(conversation_id, claimed.schedule.id)
+            .await;
+        self.manager_runner.wake(conversation_id);
+        self.record_outcome(
+            claimed.schedule.id,
+            &claimed.run_id,
+            ScheduleOutcome::new(ScheduleOutcomeKind::Succeeded, None),
+        )
+        .await;
+        let project_id = claimed.schedule.owner.project_id().clone();
+        self.bus.push(ChangeSignal::for_project(
+            ChangeTopic::Ledger,
+            project_id.clone(),
+        ));
+        self.bus.push(ChangeSignal::for_project(
+            ChangeTopic::Schedules,
+            project_id,
+        ));
+        DispatchOutcome {
+            published_schedules: true,
+            needs_retry: false,
+        }
+    }
+
     async fn finish_wake_outcome(
         &self,
         claimed: &ClaimedSchedule,
         kind: ScheduleOutcomeKind,
         detail: Option<&str>,
     ) -> DispatchOutcome {
-        self.record_and_publish_outcome(claimed.schedule.id, &claimed.run_id, kind, detail)
-            .await;
+        self.record_and_publish_outcome(
+            claimed.schedule.id,
+            claimed.schedule.owner.project_id(),
+            &claimed.run_id,
+            kind,
+            detail,
+        )
+        .await;
         DispatchOutcome {
             published_schedules: true,
             needs_retry: false,
@@ -311,6 +337,7 @@ impl Scheduler {
             OverlapPolicy::SkipIfBusy => {
                 self.record_and_publish_outcome(
                     claimed.schedule.id,
+                    claimed.schedule.owner.project_id(),
                     &claimed.run_id,
                     ScheduleOutcomeKind::SkippedBusy,
                     Some(CONVERSATION_BUSY_DETAIL),
@@ -329,6 +356,7 @@ impl Scheduler {
             mode,
             PendingWake {
                 schedule_id: claimed.schedule.id,
+                project_id: claimed.schedule.owner.project_id().clone(),
                 run_id: claimed.run_id,
                 fired_at: now_ms,
                 was_coalesced: false,
@@ -369,6 +397,10 @@ impl Scheduler {
         .await
         {
             Ok(conversation) => {
+                self.manager_runner
+                    .manager_vms()
+                    .bind_conversation_from_schedule(conversation.id, claimed.schedule.id)
+                    .await;
                 self.manager_runner.wake(conversation.id);
                 self.record_outcome(
                     claimed.schedule.id,
@@ -376,8 +408,14 @@ impl Scheduler {
                     ScheduleOutcome::new(ScheduleOutcomeKind::Succeeded, None),
                 )
                 .await;
-                self.bus.push(ChangeTopic::Ledger);
-                self.bus.push(ChangeTopic::Schedules);
+                self.bus.push(ChangeSignal::for_project(
+                    ChangeTopic::Ledger,
+                    start.project_id.clone(),
+                ));
+                self.bus.push(ChangeSignal::for_project(
+                    ChangeTopic::Schedules,
+                    start.project_id,
+                ));
             }
             Err(err) => {
                 let detail = err.to_string();
@@ -394,7 +432,10 @@ impl Scheduler {
                 )
                 .await;
                 if !self.shutdown.is_cancelled() {
-                    self.bus.push(ChangeTopic::Schedules);
+                    self.bus.push(ChangeSignal::for_project(
+                        ChangeTopic::Schedules,
+                        start.project_id,
+                    ));
                 }
             }
         }
@@ -407,6 +448,7 @@ impl Scheduler {
     async fn record_and_publish_outcome(
         &self,
         schedule_id: ScheduleId,
+        project_id: &ProjectId,
         run_id: &ScheduleRunId,
         kind: ScheduleOutcomeKind,
         detail: Option<&str>,
@@ -417,7 +459,10 @@ impl Scheduler {
             ScheduleOutcome::new(kind, detail.map(str::to_owned)),
         )
         .await;
-        self.bus.push(ChangeTopic::Schedules);
+        self.bus.push(ChangeSignal::for_project(
+            ChangeTopic::Schedules,
+            project_id.clone(),
+        ));
     }
 
     pub(super) async fn record_outcome(

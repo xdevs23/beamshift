@@ -5,10 +5,12 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use beamshift_contracts::{HarnessConsentResponse, HarnessId, SetHarnessConsentRequest};
+use beamshift_core::access::Permission;
 use beamshift_store::SqliteStore;
 use tokio::task;
 
 use crate::api::ApiError;
+use crate::auth::AuthenticatedSession;
 use crate::harness_policy::{ConsentPolicyError, HarnessPolicy, InvalidEntrypoint};
 use crate::routes::ServerContext;
 
@@ -24,10 +26,12 @@ pub async fn list_consents(
 }
 
 pub async fn set_consent(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(raw_harness): Path<String>,
     Json(payload): Json<SetHarnessConsentRequest>,
 ) -> Result<Json<HarnessConsentResponse>, ApiError> {
+    session.require_untargeted(Permission::HostHarnessesManage)?;
     let harness = HarnessId::parse(raw_harness.trim())
         .map_err(|_| ApiError::bad_request("unknown_harness", "Unknown harness."))?;
     let harnesses = Arc::clone(&context.harnesses);
@@ -62,8 +66,10 @@ pub async fn set_consent(
 }
 
 pub async fn revoke_nonfree(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<HarnessConsentResponse>, ApiError> {
+    session.require_untargeted(Permission::HostHarnessesManage)?;
     let harnesses = Arc::clone(&context.harnesses);
     let entries = run_storage(&context.store, move |store| {
         harnesses

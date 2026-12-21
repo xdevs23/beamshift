@@ -247,6 +247,7 @@ pub struct ClaimedSchedule {
 pub struct ClaimDueResult {
     pub claimed: Vec<ClaimedSchedule>,
     pub skipped_misfires: usize,
+    pub skipped_project_ids: Vec<ProjectId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

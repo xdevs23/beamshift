@@ -10,7 +10,8 @@ use beamshift_contracts::{
     RegenerateManagerTitleResponse, RenameManagerConversationRequest,
     RenameManagerConversationResponse,
 };
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::access::Permission;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
     ConversationId, ConversationKind, LedgerStore, TitleSource, TitleWriteGuard, TitleWriteOutcome,
     normalize_manual_conversation_title,
@@ -19,6 +20,7 @@ use beamshift_core::project::ProjectId;
 use beamshift_store::SqliteStore;
 use tracing::warn;
 
+use crate::auth::AuthenticatedSession;
 use crate::bus::ChangeHub;
 use crate::routes::ServerContext;
 use crate::title_generator::{TitleGenerator, TitleRegenerateError};
@@ -69,47 +71,43 @@ where
 }
 
 async fn rename_conversation(
+    session: AuthenticatedSession,
     State(state): State<TitleApiState>,
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Json(payload): Json<RenameManagerConversationRequest>,
 ) -> Result<Json<RenameManagerConversationResponse>, ManagerApiError> {
-    rename_conversation_for_kind(
-        state,
-        project_id,
-        raw_conv_id,
-        ConversationKind::Manager,
-        payload,
-    )
-    .await
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectManagerWrite, &pid)
+        .map_err(ManagerApiError::Auth)?;
+    rename_conversation_for_kind(state, pid, raw_conv_id, ConversationKind::Manager, payload).await
 }
 
 async fn rename_session_conversation(
+    session: AuthenticatedSession,
     State(state): State<TitleApiState>,
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Json(payload): Json<RenameManagerConversationRequest>,
 ) -> Result<Json<RenameManagerConversationResponse>, ManagerApiError> {
-    rename_conversation_for_kind(
-        state,
-        project_id,
-        raw_conv_id,
-        ConversationKind::Coding,
-        payload,
-    )
-    .await
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectVmUse, &pid)
+        .map_err(ManagerApiError::Auth)?;
+    rename_conversation_for_kind(state, pid, raw_conv_id, ConversationKind::Coding, payload).await
 }
 
 async fn rename_conversation_for_kind(
     state: TitleApiState,
-    project_id: String,
+    project_id: ProjectId,
     raw_conv_id: i64,
     kind: ConversationKind,
     payload: RenameManagerConversationRequest,
 ) -> Result<Json<RenameManagerConversationResponse>, ManagerApiError> {
     let title = normalize_manual_conversation_title(&payload.title)
         .map_err(ManagerApiError::InvalidTitle)?;
-    let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
     let title_for_store = title.clone();
+    let bus_project_id = project_id.clone();
 
     run_storage(&state.store, move |store| {
         ensure_project_exists(store, &project_id)?;
@@ -140,7 +138,10 @@ async fn rename_conversation_for_kind(
     .await?;
 
     state.title_generator.clear_throttle(conv_id);
-    state.bus.push(ChangeTopic::Ledger);
+    state.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Ledger,
+        bus_project_id,
+    ));
     Ok(Json(RenameManagerConversationResponse {
         conversation_id: conv_id.as_i64(),
         title,
@@ -148,26 +149,35 @@ async fn rename_conversation_for_kind(
 }
 
 async fn regenerate_title(
+    session: AuthenticatedSession,
     State(state): State<TitleApiState>,
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
 ) -> Result<Json<RegenerateManagerTitleResponse>, ManagerApiError> {
-    regenerate_title_for_kind(state, project_id, raw_conv_id, ConversationKind::Manager).await
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectManagerWrite, &pid)
+        .map_err(ManagerApiError::Auth)?;
+    regenerate_title_for_kind(state, pid, raw_conv_id, ConversationKind::Manager).await
 }
 
 async fn regenerate_session_title(
+    session: AuthenticatedSession,
     State(state): State<TitleApiState>,
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
 ) -> Result<Json<RegenerateManagerTitleResponse>, ManagerApiError> {
-    regenerate_title_for_kind(state, project_id, raw_conv_id, ConversationKind::Coding).await
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectVmUse, &pid)
+        .map_err(ManagerApiError::Auth)?;
+    regenerate_title_for_kind(state, pid, raw_conv_id, ConversationKind::Coding).await
 }
 
 async fn regenerate_title_for_kind(
     state: TitleApiState,
-    project_id: String,
+    project_id: ProjectId,
     raw_conv_id: i64,
     kind: ConversationKind,
 ) -> Result<Json<RegenerateManagerTitleResponse>, ManagerApiError> {
-    let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
     let title = state
         .title_generator
@@ -554,7 +564,10 @@ mod tests {
                 bus,
                 title_generator,
             };
-            let app = title_routes().with_state(state);
+            let owner = crate::auth_test_support::owner_session(&store)?;
+            let app = title_routes()
+                .layer(axum::Extension(owner))
+                .with_state(state);
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
             let server_shutdown = shutdown.clone();

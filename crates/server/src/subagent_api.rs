@@ -16,6 +16,7 @@ use beamshift_contracts::{
     ManagerStreamingTailDto, ManagerSubagentDetailResponse, ManagerSubagentDto,
     ManagerSubagentListResponse, StopManagerSubagentResponse, first_non_empty_line,
 };
+use beamshift_core::access::Permission;
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::project::ProjectId;
@@ -23,6 +24,7 @@ use beamshift_core::subagent::{SubagentId, SubagentRun, SubagentStatus, Subagent
 use beamshift_store::SqliteStore;
 use tracing::error;
 
+use crate::auth::AuthenticatedSession;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_api::{
     ManagerApiError, ensure_project_exists, load_project_conversation_by_kind, run_storage,
@@ -159,26 +161,35 @@ impl IntoResponse for SubagentApiError {
 }
 
 pub async fn list_subagents(
+    session: AuthenticatedSession,
     State(state): State<SubagentApiState>,
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
 ) -> Result<Json<ManagerSubagentListResponse>, SubagentApiError> {
-    list_subagents_for_kind(state, project_id, raw_conv_id, ConversationKind::Manager).await
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectManagerRead, &pid)
+        .map_err(ManagerApiError::Auth)?;
+    list_subagents_for_kind(state, pid, raw_conv_id, ConversationKind::Manager).await
 }
 
 pub async fn list_session_subagents(
+    session: AuthenticatedSession,
     State(state): State<SubagentApiState>,
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
 ) -> Result<Json<ManagerSubagentListResponse>, SubagentApiError> {
-    list_subagents_for_kind(state, project_id, raw_conv_id, ConversationKind::Coding).await
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectVmRead, &pid)
+        .map_err(ManagerApiError::Auth)?;
+    list_subagents_for_kind(state, pid, raw_conv_id, ConversationKind::Coding).await
 }
 
 async fn list_subagents_for_kind(
     state: SubagentApiState,
-    project_id: String,
+    project_id: ProjectId,
     raw_conv_id: i64,
     kind: ConversationKind,
 ) -> Result<Json<ManagerSubagentListResponse>, SubagentApiError> {
-    let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
     let harnesses = Arc::clone(&state.harnesses);
     let subagents = run_storage(&state.store, move |store| {
@@ -192,12 +203,17 @@ async fn list_subagents_for_kind(
 }
 
 pub async fn get_subagent_detail(
+    session: AuthenticatedSession,
     State(state): State<SubagentApiState>,
     Path((project_id, raw_conv_id, raw_subagent_id)): Path<(String, i64, i64)>,
 ) -> Result<Json<ManagerSubagentDetailResponse>, SubagentApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectManagerRead, &pid)
+        .map_err(ManagerApiError::Auth)?;
     get_subagent_detail_for_kind(
         state,
-        project_id,
+        pid,
         raw_conv_id,
         raw_subagent_id,
         ConversationKind::Manager,
@@ -206,12 +222,17 @@ pub async fn get_subagent_detail(
 }
 
 pub async fn get_session_subagent_detail(
+    session: AuthenticatedSession,
     State(state): State<SubagentApiState>,
     Path((project_id, raw_conv_id, raw_subagent_id)): Path<(String, i64, i64)>,
 ) -> Result<Json<ManagerSubagentDetailResponse>, SubagentApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectVmRead, &pid)
+        .map_err(ManagerApiError::Auth)?;
     get_subagent_detail_for_kind(
         state,
-        project_id,
+        pid,
         raw_conv_id,
         raw_subagent_id,
         ConversationKind::Coding,
@@ -221,12 +242,11 @@ pub async fn get_session_subagent_detail(
 
 async fn get_subagent_detail_for_kind(
     state: SubagentApiState,
-    project_id: String,
+    project_id: ProjectId,
     raw_conv_id: i64,
     raw_subagent_id: i64,
     kind: ConversationKind,
 ) -> Result<Json<ManagerSubagentDetailResponse>, SubagentApiError> {
-    let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
     let subagent_id = SubagentId::new(raw_subagent_id);
     let harnesses = Arc::clone(&state.harnesses);
@@ -296,12 +316,17 @@ async fn get_subagent_detail_for_kind(
 }
 
 pub async fn stop_subagent(
+    session: AuthenticatedSession,
     State(state): State<SubagentApiState>,
     Path((project_id, raw_conv_id, raw_subagent_id)): Path<(String, i64, i64)>,
 ) -> Result<Json<StopManagerSubagentResponse>, SubagentApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectManagerWrite, &pid)
+        .map_err(ManagerApiError::Auth)?;
     stop_subagent_for_kind(
         state,
-        project_id,
+        pid,
         raw_conv_id,
         raw_subagent_id,
         ConversationKind::Manager,
@@ -310,12 +335,17 @@ pub async fn stop_subagent(
 }
 
 pub async fn stop_session_subagent(
+    session: AuthenticatedSession,
     State(state): State<SubagentApiState>,
     Path((project_id, raw_conv_id, raw_subagent_id)): Path<(String, i64, i64)>,
 ) -> Result<Json<StopManagerSubagentResponse>, SubagentApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectVmUse, &pid)
+        .map_err(ManagerApiError::Auth)?;
     stop_subagent_for_kind(
         state,
-        project_id,
+        pid,
         raw_conv_id,
         raw_subagent_id,
         ConversationKind::Coding,
@@ -325,12 +355,11 @@ pub async fn stop_session_subagent(
 
 async fn stop_subagent_for_kind(
     state: SubagentApiState,
-    project_id: String,
+    project_id: ProjectId,
     raw_conv_id: i64,
     raw_subagent_id: i64,
     kind: ConversationKind,
 ) -> Result<Json<StopManagerSubagentResponse>, SubagentApiError> {
-    let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
     let subagent_id = SubagentId::new(raw_subagent_id);
 

@@ -10,7 +10,8 @@ use beamshift_contracts::{
     HarnessId, ManagerConversationSettingsDto, ManagerRecoveryTargetKind, ManagerTurnRecoveryDto,
     RecoverManagerTurnMode, RecoverManagerTurnRequest, RecoverManagerTurnResponse,
 };
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::access::{AccessLinkId, Permission, RoleId};
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, CasOutcome, Conversation, ConversationId, ConversationKind,
     LedgerStore,
@@ -20,12 +21,14 @@ use beamshift_core::project::ProjectId;
 use beamshift_ledger::agency::{RecoverableTail, recoverable_tail, turn_retry_block};
 use beamshift_store::SqliteStore;
 
+use crate::auth::AuthenticatedSession;
 use crate::bus::ChangeHub;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::resolve_config;
 use crate::manager_conversation::{MAX_CAS_ATTEMPTS, observed_state};
 use crate::manager_records::active_conversation_config;
 use crate::manager_runner::ManagerRunner;
+use crate::manager_vm::ManagerVmPool;
 use crate::routes::ServerContext;
 
 use super::{
@@ -38,6 +41,7 @@ pub struct RecoverApiState {
     pub store: Arc<SqliteStore>,
     pub harnesses: Arc<HarnessPolicy>,
     pub manager_runner: Arc<ManagerRunner>,
+    pub manager_vms: Arc<ManagerVmPool>,
     pub bus: Arc<ChangeHub>,
 }
 
@@ -47,6 +51,7 @@ impl FromRef<Arc<ServerContext>> for RecoverApiState {
             store: Arc::clone(&context.store),
             harnesses: Arc::clone(&context.harnesses),
             manager_runner: Arc::clone(&context.manager_runner),
+            manager_vms: Arc::clone(&context.manager_vms),
             bus: Arc::clone(&context.bus),
         }
     }
@@ -121,32 +126,46 @@ pub(crate) fn derive_conversation_recovery(
 }
 
 pub async fn recover_conversation(
+    session: AuthenticatedSession,
     State(state): State<RecoverApiState>,
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Json(payload): Json<RecoverManagerTurnRequest>,
 ) -> Result<(StatusCode, Json<RecoverManagerTurnResponse>), ManagerApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectManagerWrite, &pid)
+        .map_err(ManagerApiError::Auth)?;
+    let conv_id = ConversationId::new(raw_conv_id);
     let response = recover_project_conversation_for_kind(
         &state,
-        ProjectId::new(project_id),
+        pid,
         ConversationKind::Manager,
-        ConversationId::new(raw_conv_id),
+        conv_id,
         payload,
+        Some((session.session.role_id, Some(session.session.link_id))),
     )
     .await?;
     Ok((StatusCode::OK, Json(response)))
 }
 
 pub async fn recover_session_conversation(
+    session: AuthenticatedSession,
     State(state): State<RecoverApiState>,
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Json(payload): Json<RecoverManagerTurnRequest>,
 ) -> Result<(StatusCode, Json<RecoverManagerTurnResponse>), ManagerApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectVmUse, &pid)
+        .map_err(ManagerApiError::Auth)?;
+    let conv_id = ConversationId::new(raw_conv_id);
     let response = recover_project_conversation_for_kind(
         &state,
-        ProjectId::new(project_id),
+        pid,
         ConversationKind::Coding,
-        ConversationId::new(raw_conv_id),
+        conv_id,
         payload,
+        Some((session.session.role_id, Some(session.session.link_id))),
     )
     .await?;
     Ok((StatusCode::OK, Json(response)))
@@ -166,10 +185,12 @@ async fn recover_project_conversation_for_kind(
     kind: ConversationKind,
     conv_id: ConversationId,
     request: RecoverManagerTurnRequest,
+    access_binding: Option<(RoleId, Option<AccessLinkId>)>,
 ) -> Result<RecoverManagerTurnResponse, ManagerApiError> {
     let store_for_recover = Arc::clone(&state.store);
     let harnesses_for_recover = Arc::clone(&state.harnesses);
     let runner_for_recover = Arc::clone(&state.manager_runner);
+    let manager_vms_for_recover = Arc::clone(&state.manager_vms);
     let recover_project_id = project_id.clone();
     let target_block_id = BlockId::new(request.target_block_id);
     let mode = request.mode;
@@ -194,6 +215,12 @@ async fn recover_project_conversation_for_kind(
             })
             .await?;
 
+            if let Some((role_id, link_id)) = access_binding {
+                manager_vms_for_recover
+                    .record_conversation_access_binding(conv_id, role_id, link_id)
+                    .await;
+            }
+
             let frontier_block_id = match outcome {
                 RecoveryCommitOutcome::AppendedRetry { frontier_block_id } => frontier_block_id,
                 RecoveryCommitOutcome::WakeExisting { frontier_block_id } => {
@@ -206,7 +233,9 @@ async fn recover_project_conversation_for_kind(
         })
         .await?;
 
-    state.bus.push(ChangeTopic::Ledger);
+    state
+        .bus
+        .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
     Ok(RecoverManagerTurnResponse {
         conversation_id: conv_id.as_i64(),
         mode,
@@ -367,6 +396,7 @@ mod tests {
             beamshift_core::ledger::ConversationKind::Manager,
             conv_id,
             request,
+            None,
         )
         .await
     }
@@ -375,6 +405,7 @@ mod tests {
         RecoverApiState {
             store: Arc::clone(&fixture.store),
             harnesses: Arc::clone(&fixture.harnesses),
+            manager_vms: Arc::clone(&fixture.pool),
             manager_runner: Arc::clone(&fixture.runner),
             bus: Arc::clone(&fixture.bus),
         }
@@ -727,7 +758,10 @@ mod tests {
             ],
         )?;
 
-        let app = recover_routes().with_state(recover_state(&fixture));
+        let owner = crate::auth_test_support::owner_session(&fixture.store)?;
+        let app = recover_routes()
+            .layer(axum::Extension(owner))
+            .with_state(recover_state(&fixture));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let shutdown = CancellationToken::new();

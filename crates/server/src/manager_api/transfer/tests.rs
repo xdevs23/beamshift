@@ -34,7 +34,7 @@ use crate::agentd_bridge::AgentdBroker;
 use crate::bus::ChangeHub;
 use crate::guest_credentials::GuestCredentials;
 use crate::harness_policy::test_support::test_harness_policy;
-use crate::manager_attachments::ManagerAttachmentStore;
+use crate::manager_attachments::{ManagerAttachmentStore, StagedAttachmentSurface};
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
 use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
@@ -269,6 +269,7 @@ async fn move_conversation_stops_active_turn_demotes_queue_keeps_attachments_and
         fixture
             .attachments
             .claim_batch(
+                StagedAttachmentSurface::Manager,
                 &target_project,
                 std::slice::from_ref(&outcome.demoted_attachments[0].id),
             )
@@ -299,6 +300,8 @@ async fn move_conversation_stops_active_turn_demotes_queue_keeps_attachments_and
             ChangeTopic::Ledger,
             ChangeTopic::Ledger,
             ChangeTopic::Ledger,
+            ChangeTopic::Ledger,
+            ChangeTopic::Schedules,
             ChangeTopic::Schedules,
         ],
     )?;

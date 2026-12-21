@@ -17,7 +17,8 @@ use beamshift_contracts::{
     CreateScheduleActionRequest, CreateScheduleRequest, ScheduleDto, ScheduleListResponse,
     UpdateScheduleRequest,
 };
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::access::{AccessStore, McpSubjectKind, Permission};
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::schedule::{
@@ -30,6 +31,7 @@ use tokio::sync::Notify;
 use tokio::task;
 use tracing::error;
 
+use crate::auth::AuthenticatedSession;
 use crate::bus::ChangeHub;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_conversation::{SelectionOverride, resolve_project_conversation_config};
@@ -86,17 +88,21 @@ pub struct ListSchedulesQuery {
 }
 
 pub async fn list_project_schedules(
+    session: AuthenticatedSession,
     State(state): State<SchedulesApiState>,
     Path(raw_project_id): Path<String>,
     Query(query): Query<ListSchedulesQuery>,
 ) -> Result<Json<ScheduleListResponse>, SchedulesApiError> {
+    let project_id = ProjectId::new(raw_project_id);
+    session
+        .require_project(Permission::ProjectManagerRead, &project_id)
+        .map_err(SchedulesApiError::Auth)?;
     let status = query
         .status
         .as_deref()
         .map(|raw| ScheduleStatus::from_str(raw.trim()))
         .transpose()
         .map_err(SchedulesApiError::InvalidStatus)?;
-    let project_id = ProjectId::new(raw_project_id);
     let requested_conversation_id = query.conversation_id;
 
     let schedules = run_storage(&state.store, move |store| {
@@ -126,10 +132,15 @@ pub async fn list_project_schedules(
 }
 
 pub async fn create_project_schedule(
+    session: AuthenticatedSession,
     State(state): State<SchedulesApiState>,
     Path(raw_project_id): Path<String>,
     Json(payload): Json<CreateScheduleRequest>,
 ) -> Result<(StatusCode, Json<ScheduleDto>), SchedulesApiError> {
+    let project_id = ProjectId::new(raw_project_id);
+    session
+        .require_project(Permission::ProjectManagerWrite, &project_id)
+        .map_err(SchedulesApiError::Auth)?;
     let misfire_policy = match payload.misfire_policy {
         Some(wire) => misfire_from_wire(wire)?,
         None => MisfirePolicy::FireOnce,
@@ -142,65 +153,13 @@ pub async fn create_project_schedule(
     if matches!(payload.action, CreateScheduleActionRequest::Unknown) {
         return Err(SchedulesApiError::InvalidActionKind);
     }
-    let project_id = ProjectId::new(raw_project_id);
+    let notify_project_id = project_id.clone();
     let harnesses = Arc::clone(&state.harnesses);
 
     let created = run_storage(&state.store, move |store| {
         ensure_project_exists(store, &project_id)?;
-        let (owner, action) = match payload.action {
-            CreateScheduleActionRequest::WakeManagerConversation {
-                conversation_id,
-                prompt,
-            } => {
-                let cid = ConversationId::new(conversation_id);
-                ensure_conversation_in_project(store, &project_id, cid)?;
-                (
-                    ScheduleOwner::Conversation {
-                        project_id,
-                        conversation_id: cid,
-                    },
-                    ScheduleAction::WakeManagerConversation {
-                        conversation_id: cid,
-                        prompt,
-                    },
-                )
-            }
-            CreateScheduleActionRequest::StartManagerConversation {
-                prompt,
-                harness,
-                model,
-                reasoning_effort,
-            } => {
-                let selection = SelectionOverride {
-                    harness: harness.clone(),
-                    model: model.clone(),
-                    reasoning_effort,
-                };
-                let resolved =
-                    resolve_project_conversation_config(store, &harnesses, &project_id, &selection)
-                        .map_err(SchedulesApiError::from_service)?;
-                let resolved_harness =
-                    harness.or_else(|| model.is_some().then_some(resolved.harness));
-                let domain_effort = if reasoning_effort.is_some() {
-                    Some(resolved.reasoning_effort)
-                } else {
-                    None
-                };
-                (
-                    ScheduleOwner::Project(project_id.clone()),
-                    ScheduleAction::StartManagerConversation {
-                        project_id,
-                        prompt,
-                        harness: resolved_harness,
-                        model,
-                        reasoning_effort: domain_effort,
-                    },
-                )
-            }
-            CreateScheduleActionRequest::Unknown => {
-                return Err(SchedulesApiError::InvalidActionKind);
-            }
-        };
+        let (owner, action) =
+            resolve_schedule_owner_and_action(store, &harnesses, project_id, payload.action)?;
         let input = NewSchedule {
             owner,
             label: payload.label,
@@ -210,17 +169,86 @@ pub async fn create_project_schedule(
             overlap_policy,
             max_fires: payload.max_fires,
         };
-        store
+        let created = store
             .create_schedule(&input)
-            .map_err(SchedulesApiError::from_store)
+            .map_err(SchedulesApiError::from_store)?;
+        store
+            .set_mcp_subject_binding(
+                McpSubjectKind::Schedule,
+                &created.id.as_i64().to_string(),
+                session.session.role_id,
+                Some(session.session.link_id),
+            )
+            .map_err(SchedulesApiError::from_store)?;
+        Ok(created)
     })
     .await?;
 
-    notify_schedules_changed(&state);
+    notify_schedules_changed(&state, notify_project_id);
     Ok((StatusCode::CREATED, Json(schedule_to_dto(created))))
 }
 
+fn resolve_schedule_owner_and_action(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    project_id: ProjectId,
+    action: CreateScheduleActionRequest,
+) -> Result<(ScheduleOwner, ScheduleAction), SchedulesApiError> {
+    match action {
+        CreateScheduleActionRequest::WakeManagerConversation {
+            conversation_id,
+            prompt,
+        } => {
+            let cid = ConversationId::new(conversation_id);
+            ensure_conversation_in_project(store, &project_id, cid)?;
+            Ok((
+                ScheduleOwner::Conversation {
+                    project_id,
+                    conversation_id: cid,
+                },
+                ScheduleAction::WakeManagerConversation {
+                    conversation_id: cid,
+                    prompt,
+                },
+            ))
+        }
+        CreateScheduleActionRequest::StartManagerConversation {
+            prompt,
+            harness,
+            model,
+            reasoning_effort,
+        } => {
+            let selection = SelectionOverride {
+                harness: harness.clone(),
+                model: model.clone(),
+                reasoning_effort,
+            };
+            let resolved =
+                resolve_project_conversation_config(store, harnesses, &project_id, &selection)
+                    .map_err(SchedulesApiError::from_service)?;
+            let resolved_harness = harness.or_else(|| model.is_some().then_some(resolved.harness));
+            let domain_effort = if reasoning_effort.is_some() {
+                Some(resolved.reasoning_effort)
+            } else {
+                None
+            };
+            Ok((
+                ScheduleOwner::Project(project_id.clone()),
+                ScheduleAction::StartManagerConversation {
+                    project_id,
+                    prompt,
+                    harness: resolved_harness,
+                    model,
+                    reasoning_effort: domain_effort,
+                },
+            ))
+        }
+        CreateScheduleActionRequest::Unknown => Err(SchedulesApiError::InvalidActionKind),
+    }
+}
+
 pub async fn get_schedule(
+    session: AuthenticatedSession,
     State(state): State<SchedulesApiState>,
     Path(raw_id): Path<i64>,
 ) -> Result<Json<ScheduleDto>, SchedulesApiError> {
@@ -232,14 +260,30 @@ pub async fn get_schedule(
     .await?
     .ok_or(SchedulesApiError::ScheduleNotFound { id: raw_id })?;
 
+    if !session.allows_project(Permission::ProjectManagerRead, schedule.owner.project_id()) {
+        return Err(SchedulesApiError::ScheduleNotFound { id: raw_id });
+    }
+
     Ok(Json(schedule_to_dto(schedule)))
 }
 
 pub async fn update_schedule(
+    session: AuthenticatedSession,
     State(state): State<SchedulesApiState>,
     Path(raw_id): Path<i64>,
     Json(payload): Json<UpdateScheduleRequest>,
 ) -> Result<Json<ScheduleDto>, SchedulesApiError> {
+    let owner_project_id = run_storage(&state.store, move |store| {
+        store
+            .schedule_project_id(ScheduleId::new(raw_id))
+            .map_err(SchedulesApiError::from_store)
+    })
+    .await?
+    .ok_or(SchedulesApiError::ScheduleNotFound { id: raw_id })?;
+    if !session.allows_project(Permission::ProjectManagerWrite, &owner_project_id) {
+        return Err(SchedulesApiError::ScheduleNotFound { id: raw_id });
+    }
+
     let has_update = !payload.label.is_unchanged()
         || payload.prompt.is_some()
         || payload.trigger.is_some()
@@ -269,33 +313,62 @@ pub async fn update_schedule(
     };
 
     let updated = run_storage(&state.store, move |store| {
-        store
+        let updated = store
             .update_schedule(ScheduleId::new(raw_id), &patch)
-            .map_err(SchedulesApiError::from_store)
+            .map_err(SchedulesApiError::from_store)?;
+        if let Some(ref record) = updated {
+            store
+                .set_mcp_subject_binding(
+                    McpSubjectKind::Schedule,
+                    &record.schedule.id.as_i64().to_string(),
+                    session.session.role_id,
+                    Some(session.session.link_id),
+                )
+                .map_err(SchedulesApiError::from_store)?;
+        }
+        Ok(updated)
     })
     .await?
     .ok_or(SchedulesApiError::ScheduleNotFound { id: raw_id })?;
 
     if updated.changed {
-        notify_schedules_changed(&state);
+        notify_schedules_changed(&state, owner_project_id);
     }
     Ok(Json(schedule_to_dto(updated.schedule)))
 }
 
 pub async fn delete_schedule(
+    session: AuthenticatedSession,
     State(state): State<SchedulesApiState>,
     Path(raw_id): Path<i64>,
 ) -> Result<StatusCode, SchedulesApiError> {
-    let removed = run_storage(&state.store, move |store| {
+    let owner_project_id = run_storage(&state.store, move |store| {
         store
-            .delete_schedule(ScheduleId::new(raw_id))
+            .schedule_project_id(ScheduleId::new(raw_id))
             .map_err(SchedulesApiError::from_store)
+    })
+    .await?
+    .ok_or(SchedulesApiError::ScheduleNotFound { id: raw_id })?;
+    if !session.allows_project(Permission::ProjectManagerWrite, &owner_project_id) {
+        return Err(SchedulesApiError::ScheduleNotFound { id: raw_id });
+    }
+
+    let removed = run_storage(&state.store, move |store| {
+        let removed = store
+            .delete_schedule(ScheduleId::new(raw_id))
+            .map_err(SchedulesApiError::from_store)?;
+        if removed {
+            store
+                .delete_mcp_subject_binding(McpSubjectKind::Schedule, &raw_id.to_string())
+                .map_err(SchedulesApiError::from_store)?;
+        }
+        Ok(removed)
     })
     .await?;
     if !removed {
         return Err(SchedulesApiError::ScheduleNotFound { id: raw_id });
     }
-    notify_schedules_changed(&state);
+    notify_schedules_changed(&state, owner_project_id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -351,7 +424,10 @@ where
         })?
 }
 
-fn notify_schedules_changed(state: &SchedulesApiState) {
+fn notify_schedules_changed(state: &SchedulesApiState, project_id: ProjectId) {
     state.schedule_notify.notify_one();
-    state.bus.push(ChangeTopic::Schedules);
+    state.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Schedules,
+        project_id,
+    ));
 }

@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::str::FromStr;
 
 use crate::auth::{AuthSessionGrant, SecretToken};
 
@@ -243,6 +244,78 @@ pub struct ResolvedAuthSession {
     pub role_id: RoleId,
     pub role_name: String,
     pub expires_at: i64,
+    pub link_expires_at: Option<i64>,
+}
+
+impl ResolvedAuthSession {
+    #[must_use]
+    pub const fn effective_expires_at(&self) -> i64 {
+        match self.link_expires_at {
+            Some(link_exp) if link_exp < self.expires_at => link_exp,
+            _ => self.expires_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum McpSubjectKind {
+    Tab,
+    Conversation,
+    Schedule,
+}
+
+impl McpSubjectKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tab => "tab",
+            Self::Conversation => "conversation",
+            Self::Schedule => "schedule",
+        }
+    }
+}
+
+impl fmt::Display for McpSubjectKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSubjectKindParseError {
+    pub raw: String,
+}
+
+impl fmt::Display for McpSubjectKindParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "unknown MCP subject kind: {}", self.raw)
+    }
+}
+
+impl Error for McpSubjectKindParseError {}
+
+impl FromStr for McpSubjectKind {
+    type Err = McpSubjectKindParseError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "tab" => Ok(Self::Tab),
+            "conversation" => Ok(Self::Conversation),
+            "schedule" => Ok(Self::Schedule),
+            other => Err(McpSubjectKindParseError {
+                raw: other.to_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSubjectBinding {
+    pub subject_kind: McpSubjectKind,
+    pub subject_id: String,
+    pub role_id: RoleId,
+    pub link_id: Option<AccessLinkId>,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,4 +407,28 @@ pub trait AccessStore: Send + Sync {
         &self,
         session: &SecretToken,
     ) -> Result<Option<ResolvedAuthSession>, Self::Error>;
+
+    fn is_auth_session_active(&self, session_id: AuthSessionId) -> Result<bool, Self::Error>;
+
+    fn is_access_link_active(&self, link_id: AccessLinkId) -> Result<bool, Self::Error>;
+
+    fn set_mcp_subject_binding(
+        &self,
+        subject_kind: McpSubjectKind,
+        subject_id: &str,
+        role_id: RoleId,
+        link_id: Option<AccessLinkId>,
+    ) -> Result<(), Self::Error>;
+
+    fn get_mcp_subject_binding(
+        &self,
+        subject_kind: McpSubjectKind,
+        subject_id: &str,
+    ) -> Result<Option<McpSubjectBinding>, Self::Error>;
+
+    fn delete_mcp_subject_binding(
+        &self,
+        subject_kind: McpSubjectKind,
+        subject_id: &str,
+    ) -> Result<(), Self::Error>;
 }

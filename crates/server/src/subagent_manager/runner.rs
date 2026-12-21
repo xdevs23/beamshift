@@ -9,7 +9,6 @@ use beamshift_agent_protocol::{
     StartSessionSpec,
 };
 use beamshift_contracts::ReasoningEffortLevel;
-use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, CompactionCause, ConversationId, LedgerStore, NewBlock,
     RenderVersion, Role, StatusKind, StreamId, StreamableBlockKind, StreamingDelta, StreamingKind,
@@ -24,6 +23,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, RunTurnParams, SequencedTurnEvent};
+use crate::bus::push_conversation_ledger;
 
 use super::SubagentManager;
 use super::prompt::{MAX_SUBAGENT_NUDGES, build_nudge_prompt};
@@ -1567,7 +1567,7 @@ async fn upsert_tail(
 ) {
     let store = Arc::clone(&manager.store);
     match task::spawn_blocking(move || store.upsert_streaming_tail(ledger_conv_id, &delta)).await {
-        Ok(Ok(_)) => manager.bus.push(ChangeTopic::Ledger),
+        Ok(Ok(_)) => push_conversation_ledger(&manager.store, &manager.bus, ledger_conv_id).await,
         Ok(Err(err)) => {
             warn!(
                 conversation_id = ledger_conv_id.as_i64(),
@@ -1597,7 +1597,7 @@ async fn delete_tail(
     })
     .await
     {
-        Ok(Ok(())) => manager.bus.push(ChangeTopic::Ledger),
+        Ok(Ok(())) => push_conversation_ledger(&manager.store, &manager.bus, ledger_conv_id).await,
         Ok(Err(err)) => {
             warn!(
                 conversation_id = ledger_conv_id.as_i64(),
@@ -1638,7 +1638,7 @@ async fn finalize_tail_with_cursor(
     .await
     {
         Ok(Ok(block_id)) => {
-            manager.bus.push(ChangeTopic::Ledger);
+            push_conversation_ledger(&manager.store, &manager.bus, ledger_conv_id).await;
             Some(block_id)
         }
         Ok(Err(err)) => {
@@ -1668,7 +1668,7 @@ async fn append_ledger_blocks(
     let store = Arc::clone(&manager.store);
     match task::spawn_blocking(move || store.append_blocks(ledger_conv_id, &blocks)).await {
         Ok(Ok(ids)) => {
-            manager.bus.push(ChangeTopic::Ledger);
+            push_conversation_ledger(&manager.store, &manager.bus, ledger_conv_id).await;
             if ids.is_empty() {
                 debug!(
                     conversation_id = ledger_conv_id.as_i64(),
@@ -1713,7 +1713,7 @@ async fn append_ledger_blocks_returning_ids_with_cursor(
     .await
     {
         Ok(Ok(ids)) => {
-            manager.bus.push(ChangeTopic::Ledger);
+            push_conversation_ledger(&manager.store, &manager.bus, ledger_conv_id).await;
             ids
         }
         Ok(Err(err)) => {

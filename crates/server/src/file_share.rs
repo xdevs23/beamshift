@@ -19,12 +19,15 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use beamshift_actor::lock_unpoison;
 use beamshift_confined_fs::{ConfinedRoot, find_deepest_containing_root};
 use beamshift_contracts::{ApiErrorResponse, CreateFileShareLinkRequest, FileShareLinkResponse};
-use beamshift_core::project::{ProjectSourceKind, ProjectStore};
+use beamshift_core::access::Permission;
+use beamshift_core::project::{ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner};
 use beamshift_store::SqliteStore;
 use tokio::task;
 use tracing::{error, warn};
 
+use crate::api::ApiError;
+use crate::auth::AuthenticatedSession;
 use crate::files_api::{
     RedirectTarget, RegisteredFile, encode_segment, path_basename, resolve_file_under_root,
     resolve_local_regular_file, resolve_project_file_path, resolve_registered_file,
@@ -41,8 +44,7 @@ const MAX_TOKEN_LEN: usize = 128;
 const FALLBACK_FILENAME: &str = "download";
 const MAX_FILENAME_BYTES: usize = 200;
 const MAX_KEPT_EXTENSION_BYTES: usize = 16;
-const SHARE_SCOPE_ERROR: &str =
-    "Only files inside registered Beamshift projects or active sessions can be shared.";
+const FILE_UNAVAILABLE_MESSAGE: &str = "File is not available.";
 
 type ShareError = (StatusCode, &'static str, &'static str);
 
@@ -180,6 +182,7 @@ impl FileShareBroker {
 }
 
 pub async fn create_file_share_link(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Json(payload): Json<CreateFileShareLinkRequest>,
 ) -> Response {
@@ -211,7 +214,34 @@ pub async fn create_file_share_link(
         Err((status, code, msg)) => return share_error_response(status, code, msg),
     };
 
-    let (target, filename) = match resolve_share_target(&context, trimmed, tab_meta).await {
+    if let Some(tab) = tab_meta.as_ref() {
+        let authorized = match (&tab.owner, tab.kind) {
+            (TabOwner::Project(project_id), TabKind::Vm) => {
+                session.allows_project(Permission::ProjectFilesShare, project_id)
+            }
+            (TabOwner::Project(project_id), TabKind::Local) => {
+                session.allows_project(Permission::ProjectFilesShare, project_id)
+                    && session.allows_project(Permission::ProjectShellLocal, project_id)
+            }
+            (TabOwner::Scratch(_), _) => session.allows_untargeted(Permission::HostScratchUse),
+        };
+        if !authorized {
+            return share_error_response(
+                StatusCode::NOT_FOUND,
+                "tab_not_found",
+                "Terminal tab not found.",
+            );
+        }
+    } else if !session.allows_any_project(Permission::ProjectFilesShare) {
+        return ApiError::forbidden(
+            "forbidden",
+            "You do not have permission to perform this action.",
+        )
+        .into_response();
+    }
+
+    let (target, filename) = match resolve_share_target(&session, &context, trimmed, tab_meta).await
+    {
         Ok(resolved) => resolved,
         Err((status, code, msg)) => return share_error_response(status, code, msg),
     };
@@ -378,6 +408,7 @@ async fn resolve_optional_share_tab(
 }
 
 async fn resolve_share_target(
+    session: &AuthenticatedSession,
     context: &ServerContext,
     trimmed: &str,
     tab_meta: Option<TabMeta>,
@@ -385,16 +416,26 @@ async fn resolve_share_target(
     if let Some(tab) = tab_meta {
         return match tab.kind {
             TabKind::Vm => resolve_vm_share_target(context, &tab.id, trimmed).await,
-            TabKind::Local => resolve_local_or_registered_target(context, &tab, trimmed).await,
+            TabKind::Local => {
+                resolve_local_or_registered_target(session, context, &tab, trimmed).await
+            }
         };
     }
-    resolve_registered_share_target(context, trimmed).await
+    resolve_registered_share_target(session, context, trimmed).await
 }
 
-async fn resolve_registered_share_target(
+enum RegisteredShareLookup {
+    Found(RegisteredFile),
+    UnauthorizedProject,
+    Unregistered,
+    Failed(ShareError),
+}
+
+async fn lookup_registered_share_target(
+    session: &AuthenticatedSession,
     context: &ServerContext,
     trimmed: &str,
-) -> Result<(SharedFileTarget, String), ShareError> {
+) -> RegisteredShareLookup {
     let target_input = trimmed.to_owned();
     let store = Arc::clone(&context.store);
     let registered =
@@ -405,25 +446,59 @@ async fn resolve_registered_share_target(
                 "Failed to resolve project file.",
             )));
     match registered {
-        Ok(file) => registered_to_share_target(file),
-        Err((StatusCode::FORBIDDEN, _)) => {
-            Err((StatusCode::FORBIDDEN, "file_unavailable", SHARE_SCOPE_ERROR))
+        Ok(file) => {
+            let owner_project_id = ProjectId::new(file.owner.project_id().to_owned());
+            if session.allows_project(Permission::ProjectFilesShare, &owner_project_id) {
+                RegisteredShareLookup::Found(file)
+            } else {
+                RegisteredShareLookup::UnauthorizedProject
+            }
         }
-        Err((status, msg)) => Err((status, "file_unavailable", msg)),
+        Err((StatusCode::INTERNAL_SERVER_ERROR, msg)) => RegisteredShareLookup::Failed((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "file_unavailable",
+            msg,
+        )),
+        Err((StatusCode::FORBIDDEN, _)) => RegisteredShareLookup::Unregistered,
+        Err(_) => RegisteredShareLookup::Failed(file_unavailable_share_error()),
+    }
+}
+
+const fn file_unavailable_share_error() -> ShareError {
+    (
+        StatusCode::NOT_FOUND,
+        "file_unavailable",
+        FILE_UNAVAILABLE_MESSAGE,
+    )
+}
+
+async fn resolve_registered_share_target(
+    session: &AuthenticatedSession,
+    context: &ServerContext,
+    trimmed: &str,
+) -> Result<(SharedFileTarget, String), ShareError> {
+    match lookup_registered_share_target(session, context, trimmed).await {
+        RegisteredShareLookup::Found(file) => registered_to_share_target(file),
+        RegisteredShareLookup::UnauthorizedProject | RegisteredShareLookup::Unregistered => {
+            Err(file_unavailable_share_error())
+        }
+        RegisteredShareLookup::Failed(err) => Err(err),
     }
 }
 
 async fn resolve_local_or_registered_target(
+    session: &AuthenticatedSession,
     context: &ServerContext,
     tab: &TabMeta,
     trimmed: &str,
 ) -> Result<(SharedFileTarget, String), ShareError> {
-    match resolve_registered_share_target(context, trimmed).await {
-        Ok(found) => Ok(found),
-        Err((StatusCode::FORBIDDEN, _, _)) => {
+    match lookup_registered_share_target(session, context, trimmed).await {
+        RegisteredShareLookup::Found(file) => registered_to_share_target(file),
+        RegisteredShareLookup::UnauthorizedProject => Err(file_unavailable_share_error()),
+        RegisteredShareLookup::Unregistered => {
             resolve_local_tab_share_target(context, tab, trimmed).await
         }
-        Err(other) => Err(other),
+        RegisteredShareLookup::Failed(err) => Err(err),
     }
 }
 
@@ -502,7 +577,7 @@ async fn resolve_local_tab_share_target(
 ) -> Result<(SharedFileTarget, String), ShareError> {
     let allowed_roots = resolve_local_tab_allowed_roots(context, tab).await?;
     if allowed_roots.is_empty() {
-        return Err((StatusCode::FORBIDDEN, "file_unavailable", SHARE_SCOPE_ERROR));
+        return Err(file_unavailable_share_error());
     }
     let input = trimmed.to_owned();
     let resolved = task::spawn_blocking(move || confine_file_to_roots(&input, &allowed_roots))
@@ -511,7 +586,13 @@ async fn resolve_local_tab_share_target(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to inspect file.",
         )))
-        .map_err(|(status, msg)| (status, "file_unavailable", msg))?;
+        .map_err(|(status, msg)| {
+            if status == StatusCode::INTERNAL_SERVER_ERROR {
+                (status, "file_unavailable", msg)
+            } else {
+                file_unavailable_share_error()
+            }
+        })?;
     let (canonical_root, rel_path, filename) = resolved;
     Ok((
         SharedFileTarget::Local(SharedLocalTarget::LocalFile {
@@ -583,7 +664,7 @@ fn confine_file_to_roots(
     let Some((best_index, rel_path)) =
         find_deepest_containing_root(&confined_roots, &canonical_target)
     else {
-        return Err((StatusCode::FORBIDDEN, SHARE_SCOPE_ERROR));
+        return Err((StatusCode::NOT_FOUND, FILE_UNAVAILABLE_MESSAGE));
     };
     let filename = path_basename(&canonical_target).to_owned();
     Ok((

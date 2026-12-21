@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
-use beamshift_core::terminal::{TabExitHook, TabId, TabMeta, TabState};
+use beamshift_actor::lock_unpoison;
+use beamshift_core::access::{AccessStore, McpSubjectKind};
+use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
+use beamshift_core::terminal::{TabExitHook, TabId, TabMeta, TabOwner, TabState};
 use beamshift_daemon_protocol::client::{
     AttachmentUpdate, DaemonClient, DaemonClientError, DaemonEvent, ServerAttachment,
     ServerEventStream,
@@ -32,7 +34,33 @@ use crate::scratch_cleanup::{self, ScratchCleanup};
 const RECONNECT_FIRST_DELAY: Duration = Duration::from_millis(250);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(5);
 
-pub struct DaemonEventHandler {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TabSnapshot {
+    owner: TabOwner,
+    vm_id: Option<String>,
+    state: TabState,
+    label: String,
+}
+
+impl TabSnapshot {
+    fn from_meta(tab: &TabMeta) -> Self {
+        Self {
+            owner: tab.owner.clone(),
+            vm_id: tab.vm_id.clone(),
+            state: tab.state,
+            label: tab.label.clone(),
+        }
+    }
+}
+
+fn scope_for_tab_owner(owner: &TabOwner) -> ChangeScope {
+    match owner {
+        TabOwner::Project(project_id) => ChangeScope::Project(project_id.clone()),
+        TabOwner::Scratch(_) => ChangeScope::Scratch,
+    }
+}
+
+pub struct DaemonEventHandlerConfig {
     pub server_id: String,
     pub store: Arc<SqliteStore>,
     pub clipboard: Arc<ClipboardBroker>,
@@ -43,6 +71,39 @@ pub struct DaemonEventHandler {
     pub opening_tabs: Arc<OpeningTabs>,
     pub bus: Arc<ChangeHub>,
     pub host_command_conclusions: Arc<Mutex<()>>,
+}
+
+pub struct DaemonEventHandler {
+    server_id: String,
+    store: Arc<SqliteStore>,
+    clipboard: Arc<ClipboardBroker>,
+    mcp_auth: Arc<McpTokenBroker>,
+    agentd: Arc<AgentdBroker>,
+    scratch_cleanup: Arc<ScratchCleanup>,
+    local_attachments: Arc<LocalAttachmentStore>,
+    opening_tabs: Arc<OpeningTabs>,
+    bus: Arc<ChangeHub>,
+    host_command_conclusions: Arc<Mutex<()>>,
+    tab_snapshots: StdMutex<HashMap<TabId, TabSnapshot>>,
+}
+
+impl DaemonEventHandler {
+    #[must_use]
+    pub fn new(config: DaemonEventHandlerConfig) -> Self {
+        Self {
+            server_id: config.server_id,
+            store: config.store,
+            clipboard: config.clipboard,
+            mcp_auth: config.mcp_auth,
+            agentd: config.agentd,
+            scratch_cleanup: config.scratch_cleanup,
+            local_attachments: config.local_attachments,
+            opening_tabs: config.opening_tabs,
+            bus: config.bus,
+            host_command_conclusions: config.host_command_conclusions,
+            tab_snapshots: StdMutex::new(HashMap::new()),
+        }
+    }
 }
 
 struct AdoptedTabs {
@@ -234,12 +295,85 @@ impl DaemonEventHandler {
         self.local_attachments
             .retain_tabs(|tab_id| kept.keeps_tab(tab_id))
             .await;
-        self.bus.publish(ChangeSignal::new(ChangeTopic::Tabs));
+        let scopes = self.replace_tab_snapshots(&adopted_tabs);
+        for scope in scopes {
+            self.bus
+                .push(ChangeSignal::scoped(ChangeTopic::Tabs, scope));
+        }
+    }
+
+    fn replace_tab_snapshots(&self, tabs: &[TabMeta]) -> Vec<ChangeScope> {
+        let mut next = HashMap::with_capacity(tabs.len());
+        let mut scopes = Vec::new();
+        for tab in tabs {
+            let scope = scope_for_tab_owner(&tab.owner);
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+            let prev = next.insert(tab.id.clone(), TabSnapshot::from_meta(tab));
+            debug_assert!(prev.is_none());
+        }
+        let mut guard = lock_unpoison(&self.tab_snapshots);
+        for old in guard.values() {
+            let scope = scope_for_tab_owner(&old.owner);
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+        *guard = next;
+        scopes
+    }
+
+    fn diff_tab_snapshots(&self, live_tabs: &[TabMeta]) -> Vec<ChangeScope> {
+        let mut next = HashMap::with_capacity(live_tabs.len());
+        let mut scopes = Vec::new();
+        let mut guard = lock_unpoison(&self.tab_snapshots);
+        for tab in live_tabs {
+            let snapshot = TabSnapshot::from_meta(tab);
+            let changed = guard.get(&tab.id) != Some(&snapshot);
+            if changed {
+                let scope = scope_for_tab_owner(&snapshot.owner);
+                if !scopes.contains(&scope) {
+                    scopes.push(scope);
+                }
+                if let Some(previous) = guard.get(&tab.id) {
+                    let prev_scope = scope_for_tab_owner(&previous.owner);
+                    if !scopes.contains(&prev_scope) {
+                        scopes.push(prev_scope);
+                    }
+                }
+            }
+            let replaced = next.insert(tab.id.clone(), snapshot);
+            debug_assert!(replaced.is_none());
+        }
+        for (old_id, old_snapshot) in guard.iter() {
+            if !next.contains_key(old_id) {
+                let scope = scope_for_tab_owner(&old_snapshot.owner);
+                if !scopes.contains(&scope) {
+                    scopes.push(scope);
+                }
+            }
+        }
+        *guard = next;
+        scopes
     }
 
     async fn apply(&self, daemon: &DaemonClient, event: DaemonEvent) {
         match event {
-            DaemonEvent::TabsChanged => self.bus.publish(ChangeSignal::new(ChangeTopic::Tabs)),
+            DaemonEvent::TabsChanged => match daemon.list_tabs(None).await {
+                Ok(live_tabs) => {
+                    for scope in self.diff_tab_snapshots(&live_tabs) {
+                        self.bus
+                            .push(ChangeSignal::scoped(ChangeTopic::Tabs, scope));
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        error = &err as &dyn Error,
+                        "failed to list tabs while scoping TabsChanged event"
+                    );
+                }
+            },
             DaemonEvent::TabVmBound { tab_id, vm_id } => {
                 self.clipboard.bind_vm(&tab_id, &vm_id).await;
                 self.mcp_auth.bind_vm(&tab_id, &vm_id).await;
@@ -252,6 +386,23 @@ impl DaemonEventHandler {
                     .release_closed_tab(&tab_id, is_vm_running)
                     .await;
                 self.agentd.release_closed_tab(&tab_id, is_vm_running).await;
+                let store = Arc::clone(&self.store);
+                let subject_id = tab_id.as_str().to_owned();
+                run_blocking(move || {
+                    if let Err(err) =
+                        store.delete_mcp_subject_binding(McpSubjectKind::Tab, &subject_id)
+                    {
+                        warn!(tab = %subject_id, %err, "failed to delete released tab MCP binding");
+                    }
+                })
+                .await;
+                let removed = lock_unpoison(&self.tab_snapshots).remove(&tab_id);
+                if let Some(snapshot) = removed {
+                    self.bus.push(ChangeSignal::scoped(
+                        ChangeTopic::Tabs,
+                        scope_for_tab_owner(&snapshot.owner),
+                    ));
+                }
             }
             DaemonEvent::TabExited { meta } => {
                 if let Some(vm_id) = meta.vm_id.as_deref() {
@@ -272,6 +423,10 @@ impl DaemonEventHandler {
                     self.mcp_auth.release_unbound_tab(&meta.id).await;
                     self.agentd.release_unbound_tab(&meta.id).await;
                 }
+                self.bus.push(ChangeSignal::scoped(
+                    ChangeTopic::Tabs,
+                    scope_for_tab_owner(&meta.owner),
+                ));
                 let scratch_cleanup = Arc::clone(&self.scratch_cleanup);
                 run_blocking(move || {
                     scratch_cleanup.tab_exited(&meta);

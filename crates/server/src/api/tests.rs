@@ -12,7 +12,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use beamshift_confined_fs::resolve_or_keep;
 use beamshift_contracts::{HarnessId, InvalidHarnessId, RunningVmSummary};
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{ConversationKind, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
 use beamshift_core::mcp_auth::McpTabScope;
@@ -369,6 +369,7 @@ fn persist_managed_project_supports_cloned_empty_remote_and_rolls_back_on_failur
 
 pub(crate) async fn connect_ping_only_daemon(
     data_dir: &Path,
+    shutdown: CancellationToken,
 ) -> Result<(DaemonClient, tokio::task::JoinHandle<()>), ApiTestError> {
     let run_dir = RunDirectory::new(data_dir);
     let socket_path = run_dir.socket_path();
@@ -377,22 +378,35 @@ pub(crate) async fn connect_ping_only_daemon(
     }
     let listener = UnixListener::bind(&socket_path)?;
     let server_task = tokio::spawn(async move {
-        if let Ok((mut stream, _)) = listener.accept().await {
+        loop {
+            let accepted = tokio::select! {
+                () = shutdown.cancelled() => break,
+                res = listener.accept() => res,
+            };
+            let Ok((mut stream, _)) = accepted else {
+                break;
+            };
             let (read_half, write_half) = stream.split();
             let mut reader = FrameReader::new(read_half);
             let mut writer = FrameWriter::new(write_half);
-            if matches!(
-                reader.read::<ClientHello>().await,
-                Ok(Some(ClientHello::Rpc(RpcRequest::Ping)))
-            ) {
-                let pong = RpcResponse::Pong {
+            let response = match reader.read::<ClientHello>().await {
+                Ok(Some(ClientHello::Rpc(RpcRequest::Ping))) => Some(RpcResponse::Pong {
                     protocol_version: Some(beamshift_contracts::PROTOCOL_VERSION),
                     daemon_pid: std::process::id(),
                     capabilities: Some(vec![DaemonCapability::Tabs]),
-                };
-                if let Err(err) = writer.write(&pong).await {
-                    eprintln!("fake daemon pong write failed: {err}");
+                }),
+                Ok(Some(ClientHello::Rpc(RpcRequest::ListTabs { .. }))) => {
+                    Some(RpcResponse::Tabs(Vec::new()))
                 }
+                Ok(Some(ClientHello::Rpc(RpcRequest::GetTab { .. }))) => {
+                    Some(RpcResponse::Tab(None))
+                }
+                _ => None,
+            };
+            if let Some(resp) = response
+                && let Err(err) = writer.write(&resp).await
+            {
+                eprintln!("fake daemon rpc write failed: {err}");
             }
         }
     });
@@ -510,7 +524,8 @@ impl StopVmRouteFixture {
     ) -> Result<(Self, beamshift_ledger::reactivity::DeferSignal), ApiTestError> {
         let dir = TempDir::new(prefix)?;
         let store = Arc::new(SqliteStore::open(&dir.path)?);
-        let (daemon, daemon_task) = connect_ping_only_daemon(&dir.path).await?;
+        let shutdown = CancellationToken::new();
+        let (daemon, daemon_task) = connect_ping_only_daemon(&dir.path, shutdown.clone()).await?;
         let (bus, defer_signal) = ChangeHub::new();
         let bus = Arc::new(bus);
         let guest_credentials =
@@ -521,16 +536,18 @@ impl StopVmRouteFixture {
             cred_handle.clone(),
         ));
         let signing_key = load_or_create_signing_key(&dir.path)?;
-        let mcp_auth = Arc::new(McpTokenBroker::new(
-            String::from("http://127.0.0.1:0/mcp"),
-            signing_key,
-            cred_handle.clone(),
-        ));
+        let mcp_auth = Arc::new(
+            McpTokenBroker::new(
+                String::from("http://127.0.0.1:0/mcp"),
+                signing_key,
+                cred_handle.clone(),
+            )
+            .with_store(Arc::clone(&store)),
+        );
         let agentd = Arc::new(AgentdBroker::new(
             String::from("ws://127.0.0.1:0/agentd"),
             cred_handle,
         ));
-        let shutdown = CancellationToken::new();
         let manager = build_manager_test_stack(
             &dir.path, &store, &harnesses, &bus, &agentd, &mcp_auth, &shutdown,
         );
@@ -576,6 +593,7 @@ impl StopVmRouteFixture {
             board_attachments: Arc::new(BoardAttachmentStore::open_under_data_dir(&dir.path)?),
             opening_tabs: Arc::new(OpeningTabs::default()),
             voice: Arc::new(VoiceRuntime::new(&dir.path)),
+            session_sockets: Arc::new(crate::session_sockets::ActiveSessionSockets::new()),
             fonts: crate::assets::FontAssetCache::new(None),
             tls_enabled: false,
             boot_id: Uuid::new_v4().to_string(),
@@ -650,6 +668,7 @@ async fn stop_vm_route_evicts_manager_vm_revokes_credentials_and_publishes_topic
             &project_id,
             McpTabScope::ManualSession,
             String::from("test-session"),
+            None,
         )
         .await?;
     fixture
@@ -677,7 +696,9 @@ async fn stop_vm_route_evicts_manager_vm_revokes_credentials_and_publishes_topic
     });
     assert_eq!(tabs_rx.recv().await, Some(()));
 
+    let owner = crate::auth_test_support::owner_session(&fixture.context.store)?;
     let (status, body) = stop_vm(
+        owner,
         State(Arc::clone(&fixture.context)),
         AxumPath(vm_id.as_str().to_owned()),
     )
@@ -698,13 +719,18 @@ async fn stop_vm_route_evicts_manager_vm_revokes_credentials_and_publishes_topic
     assert!(!agentd_file.exists());
 
     let mut seen_ledger = false;
+    let mut seen_scoped_tabs = false;
     while let Ok(envelope) = ledger_rx.try_recv() {
         if envelope.event.topic == ChangeTopic::Ledger {
             seen_ledger = true;
         }
+        if envelope.event == ChangeSignal::for_project(ChangeTopic::Tabs, project_id.clone()) {
+            seen_scoped_tabs = true;
+        }
     }
     assert!(seen_ledger);
-    assert_eq!(tabs_rx.recv().await, Some(()));
+    assert!(seen_scoped_tabs);
+    assert!(tabs_rx.try_recv().is_err());
 
     fixture.shutdown(tabs_task).await;
     Ok(())
@@ -798,7 +824,9 @@ async fn list_vms_excludes_manager_pool_and_workspace_vms() -> Result<(), ApiTes
     assert_eq!(running.len(), 1);
     assert_eq!(running[0].id, "vm-terminal-detached");
 
+    let owner = crate::auth_test_support::owner_session(&fixture.context.store)?;
     let catalog = list_vms(
+        owner,
         State(Arc::clone(&fixture.context)),
         Query(VmCatalogQuery { project_id: None }),
     )

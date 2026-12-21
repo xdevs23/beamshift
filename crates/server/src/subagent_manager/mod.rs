@@ -19,7 +19,7 @@ use beamshift_agent_protocol::{LiveSessionSnapshot, SessionKey, StartSessionSpec
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::board::MAX_AUTHOR_LABEL_CHARS;
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
     BlockPayload, ConversationId, ConversationKind, LedgerStore, NewBlock, Role,
 };
@@ -42,7 +42,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::AgentdBroker;
-use crate::bus::ChangeHub;
+use crate::bus::{ChangeHub, push_conversation_ledger};
 use crate::clock::current_unix_millis;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
@@ -424,7 +424,16 @@ impl SubagentManager {
                     count = failed.len(),
                     "failed stale running subagents on startup"
                 );
-                self.bus.push(ChangeTopic::Ledger);
+                let mut projects = Vec::new();
+                for run in failed {
+                    if !projects.contains(&run.project_id) {
+                        projects.push(run.project_id);
+                    }
+                }
+                for project_id in projects {
+                    self.bus
+                        .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+                }
             }
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
@@ -530,7 +539,10 @@ impl SubagentManager {
         let (run, mut spawn_guard) = self
             .create_subagent_record(validated.new_run, validated.config.clone())
             .await?;
-        self.bus.push(ChangeTopic::Ledger);
+        self.bus.push(ChangeSignal::for_project(
+            ChangeTopic::Ledger,
+            run.project_id.clone(),
+        ));
 
         let prepared = match self
             .prepare_subagent_environment(
@@ -890,7 +902,10 @@ impl SubagentManager {
             return Err(SubagentRuntimeError::NotFound { id: subagent_id });
         }
         let stopped = self.stop_subagent(run.id, true).await?;
-        self.bus.push(ChangeTopic::Ledger);
+        self.bus.push(ChangeSignal::for_project(
+            ChangeTopic::Ledger,
+            project_id.clone(),
+        ));
         Ok(stopped)
     }
 
@@ -1186,7 +1201,7 @@ impl SubagentManager {
     pub(super) async fn clear_subagent_streaming_tails(&self, ledger_conv_id: ConversationId) {
         let store = Arc::clone(&self.store);
         match task::spawn_blocking(move || store.clear_streaming_tails(ledger_conv_id)).await {
-            Ok(Ok(())) => self.bus.push(ChangeTopic::Ledger),
+            Ok(Ok(())) => push_conversation_ledger(&self.store, &self.bus, ledger_conv_id).await,
             Ok(Err(err)) => {
                 warn!(
                     conversation_id = ledger_conv_id.as_i64(),
@@ -1415,13 +1430,14 @@ impl SubagentManager {
             .with_conversation_stop_lock(parent_conv_id, || async move {
                 match manager_runner.can_be_woken_up(parent_conv_id).await {
                     Ok(WakeEligibility::Ready | WakeEligibility::BusyTurn) => {
+                        let store_for_append = Arc::clone(&store);
                         match task::spawn_blocking(move || {
-                            store.append_blocks(parent_conv_id, &[block])
+                            store_for_append.append_blocks(parent_conv_id, &[block])
                         })
                         .await
                         {
                             Ok(Ok(_)) => {
-                                bus.push(ChangeTopic::Ledger);
+                                push_conversation_ledger(&store, &bus, parent_conv_id).await;
                                 manager_runner.wake(parent_conv_id);
                             }
                             Ok(Err(err)) => {
@@ -1716,7 +1732,12 @@ impl SubagentManager {
         let store = Arc::clone(&self.store);
         let reason_owned = reason.to_owned();
         match task::spawn_blocking(move || store.fail_subagent(subagent_id, &reason_owned)).await {
-            Ok(Ok(_)) => self.bus.push(ChangeTopic::Ledger),
+            Ok(Ok(run)) => {
+                self.bus.push(ChangeSignal::for_project(
+                    ChangeTopic::Ledger,
+                    run.project_id,
+                ));
+            }
             Ok(Err(err)) => {
                 warn!(
                     subagent_id = subagent_id.as_i64(),
@@ -1822,7 +1843,7 @@ impl SubagentManager {
             }
         }
         if failed_any {
-            self.bus.push(ChangeTopic::Ledger);
+            push_conversation_ledger(&self.store, &self.bus, parent_conv_id).await;
             self.manager_runner
                 .notify_background_work_changed(parent_conv_id)
                 .await;
@@ -2050,7 +2071,12 @@ impl SubagentManager {
                 })
                 .await
                 {
-                    Ok(Ok(())) => self.bus.push(ChangeTopic::Ledger),
+                    Ok(Ok(())) => {
+                        self.bus.push(ChangeSignal::for_project(
+                            ChangeTopic::Ledger,
+                            run.project_id.clone(),
+                        ));
+                    }
                     Ok(Err(err)) => {
                         warn!(
                             subagent_id = run.id.as_i64(),

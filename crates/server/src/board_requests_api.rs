@@ -8,25 +8,44 @@ use axum::http::StatusCode;
 use beamshift_contracts::{
     CreateTaskRequestRequest, ResolveTaskRequestRequest, TaskRequestRecord, TaskRequestStatusWire,
 };
+use beamshift_core::access::Permission;
 use beamshift_core::board::{BoardAuthor, BoardStore, TaskId};
 use beamshift_core::board_request::{
     NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestRejection, TaskRequestResolution,
     TaskRequestStatus,
 };
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use tokio::task;
 
-use crate::board_api::{BoardApiError, author_kind_to_wire};
+use crate::auth::AuthenticatedSession;
+use crate::board_api::{
+    BoardApiError, author_kind_to_wire, require_board_entity_access, require_board_entity_project,
+};
 use crate::board_relations_api::storage_task_failed;
 use crate::routes::ServerContext;
 
 pub async fn create_task_request(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(task_id): Path<i64>,
     Json(payload): Json<CreateTaskRequestRequest>,
 ) -> Result<(StatusCode, Json<TaskRequestRecord>), BoardApiError> {
+    let task_id = TaskId::new(task_id);
+    require_board_entity_access(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.task_project_id(task_id),
+        || {
+            BoardApiError::not_found(
+                "task_not_found",
+                format!("Task #{} not found.", task_id.as_i64()),
+            )
+        },
+    )
+    .await?;
     let input =
         NewTaskRequest::new(&payload.question, BoardAuthor::user()).map_err(rejected_request)?;
-    let task_id = TaskId::new(task_id);
     let store = Arc::clone(&context.store);
     let created = task::spawn_blocking(move || store.create_task_request(task_id, &input, None))
         .await
@@ -37,10 +56,20 @@ pub async fn create_task_request(
 }
 
 pub async fn resolve_task_request(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<i64>,
     Json(payload): Json<ResolveTaskRequestRequest>,
 ) -> Result<Json<TaskRequestRecord>, BoardApiError> {
+    let request_id = TaskRequestId::new(id);
+    require_board_entity_access(
+        &context.store,
+        &session,
+        Permission::ProjectBoardDecide,
+        move |store| store.task_request_project_id(request_id),
+        || BoardApiError::not_found("request_not_found", format!("Request {id} not found.")),
+    )
+    .await?;
     let resolution = match payload.status {
         TaskRequestStatusWire::Answered => {
             TaskRequestResolution::answered(&payload.answer).map_err(rejected_request)?
@@ -56,7 +85,6 @@ pub async fn resolve_task_request(
         }
     };
     let store = Arc::clone(&context.store);
-    let request_id = TaskRequestId::new(id);
     let resolved =
         task::spawn_blocking(move || store.resolve_task_request(request_id, &resolution))
             .await
@@ -67,17 +95,29 @@ pub async fn resolve_task_request(
 }
 
 pub async fn delete_task_request(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, BoardApiError> {
-    let store = Arc::clone(&context.store);
     let request_id = TaskRequestId::new(id);
+    let project_id = require_board_entity_project(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.task_request_project_id(request_id),
+        || BoardApiError::not_found("request_not_found", "Request not found."),
+    )
+    .await?;
+    let store = Arc::clone(&context.store);
     let deleted = task::spawn_blocking(move || store.delete_task_request(request_id))
         .await
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
 
     if deleted {
+        context
+            .bus
+            .push(ChangeSignal::for_project(ChangeTopic::Board, project_id));
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(BoardApiError::not_found(

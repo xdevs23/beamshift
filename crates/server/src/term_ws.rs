@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_actor::lock_unpoison;
 use beamshift_contracts::{TermClientMessage, TermServerMessage};
-use beamshift_core::terminal::TabId;
+use beamshift_core::terminal::{TabId, TabKind};
 use beamshift_daemon_protocol::client::{
     DaemonClient, DaemonClientError, TabStreamMessage, TabStreamReader, TabStreamWriter,
     TabSubscription,
@@ -21,8 +21,12 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use crate::auth::AuthenticatedSession;
 use crate::clipboard::ClipboardBroker;
 use crate::routes::ServerContext;
+use crate::session_sockets::{
+    SessionSocketGuard, SocketPermissionCheck, register_and_verify_socket, wait_until_unix_millis,
+};
 
 #[derive(Default)]
 struct DirectReplySlot {
@@ -56,15 +60,37 @@ enum ClientForwardPlan {
 }
 
 pub async fn upgrade(
+    session: AuthenticatedSession,
     upgrade: WebSocketUpgrade,
     Path(tab_id): Path<String>,
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
     let id = TabId::new(tab_id);
-    match context.daemon.subscribe_tab(&id).await {
-        Ok(Some(subscription)) => {
-            upgrade.on_upgrade(move |socket| serve_terminal(socket, id, subscription, context))
+    let tab = match context.daemon.get_tab(&id).await {
+        Ok(Some(tab)) => tab,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            warn!(tab = %id, error = &err as &dyn Error, "failed to look up terminal tab");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
+    };
+    if session.require_tab_access(&tab).is_err() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let required_check = SocketPermissionCheck::Tab {
+        owner: tab.owner,
+        is_local_shell: tab.kind == TabKind::Local,
+    };
+    let socket_guard =
+        match register_and_verify_socket(&context, &session, required_check, true).await {
+            Ok(guard) => guard,
+            Err(rejection) => return rejection.into_response(),
+        };
+    let expires_at = session.session.effective_expires_at();
+    match context.daemon.subscribe_tab(&id).await {
+        Ok(Some(subscription)) => upgrade.on_upgrade(move |socket| {
+            serve_terminal(socket, id, expires_at, socket_guard, subscription, context)
+        }),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(err) => {
             warn!(tab = %id, error = &err as &dyn Error, "failed to subscribe to terminal tab");
@@ -76,6 +102,8 @@ pub async fn upgrade(
 async fn serve_terminal(
     socket: WebSocket,
     tab_id: TabId,
+    expires_at: i64,
+    socket_guard: SessionSocketGuard,
     subscription: TabSubscription,
     context: Arc<ServerContext>,
 ) {
@@ -91,7 +119,7 @@ async fn serve_terminal(
     }
 
     let direct_replies = DirectReplySlot::default();
-    let stop = context.shutdown.child_token();
+    let stop = socket_guard.token().child_token();
     let to_daemon = async {
         pump_browser_to_daemon(
             stream,
@@ -116,13 +144,22 @@ async fn serve_terminal(
         .await;
         stop.cancel();
     };
-    let ((), ()) = tokio::join!(to_daemon, to_browser);
+    let expiry_watcher = async {
+        tokio::select! {
+            () = stop.cancelled() => {}
+            () = wait_until_unix_millis(expires_at) => {
+                stop.cancel();
+            }
+        }
+    };
+    let ((), (), ()) = tokio::join!(to_daemon, to_browser, expiry_watcher);
 
-    if context.shutdown.is_cancelled()
+    if stop.is_cancelled()
         && let Err(error) = sink.send(Message::Close(None)).await
     {
         debug!(tab = %tab_id, %error, "failed to close terminal WebSocket");
     }
+    drop(socket_guard);
 }
 
 async fn pump_browser_to_daemon(

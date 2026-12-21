@@ -149,7 +149,7 @@ pub async fn handle_post(
     let Some(token) = extract_bearer_token(&headers) else {
         return unauthorized();
     };
-    let Ok(principal) = context.mcp_auth.authenticate(token) else {
+    let Ok(principal) = context.mcp_auth.authenticate_live(token).await else {
         return unauthorized();
     };
 

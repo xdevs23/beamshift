@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod bindings;
 mod ledger;
 mod links;
 mod roles;
@@ -10,9 +11,9 @@ mod tests;
 use std::sync::Arc;
 
 use beamshift_core::access::{
-    AccessLinkId, AccessLinkRecord, AccessStore, AppendPermissionEventSpec, CreateAccessLinkSpec,
-    EffectiveRolePermissions, PermissionLedgerEntry, ResolvedAuthSession, RevokeAccessLinkResult,
-    RoleId, RoleRecord,
+    AccessLinkId, AccessLinkRecord, AccessStore, AppendPermissionEventSpec, AuthSessionId,
+    CreateAccessLinkSpec, EffectiveRolePermissions, McpSubjectBinding, McpSubjectKind,
+    PermissionLedgerEntry, ResolvedAuthSession, RevokeAccessLinkResult, RoleId, RoleRecord,
 };
 use beamshift_core::auth::{AuthSessionGrant, SecretToken};
 
@@ -153,6 +154,63 @@ impl AccessStore for SqliteStore {
         let session = session.clone();
         self.with_connection(move |connection| {
             links::resolve_auth_session_in_conn(connection, &session, now)
+        })
+    }
+
+    fn is_auth_session_active(&self, session_id: AuthSessionId) -> Result<bool, Self::Error> {
+        let now = unix_millis_now()?;
+        self.with_connection(move |connection| {
+            links::is_auth_session_active_in_conn(connection, session_id, now)
+        })
+    }
+
+    fn is_access_link_active(&self, link_id: AccessLinkId) -> Result<bool, Self::Error> {
+        let now = unix_millis_now()?;
+        self.with_connection(move |connection| {
+            links::is_access_link_active_in_conn(connection, link_id, now)
+        })
+    }
+
+    fn set_mcp_subject_binding(
+        &self,
+        subject_kind: McpSubjectKind,
+        subject_id: &str,
+        role_id: RoleId,
+        link_id: Option<AccessLinkId>,
+    ) -> Result<(), Self::Error> {
+        let now = unix_millis_now()?;
+        let subject_id = subject_id.to_owned();
+        self.transact_immediate(move |tx| {
+            bindings::set_mcp_subject_binding_in_tx(
+                tx,
+                subject_kind,
+                &subject_id,
+                role_id,
+                link_id,
+                now,
+            )
+        })
+    }
+
+    fn get_mcp_subject_binding(
+        &self,
+        subject_kind: McpSubjectKind,
+        subject_id: &str,
+    ) -> Result<Option<McpSubjectBinding>, Self::Error> {
+        let subject_id = subject_id.to_owned();
+        self.with_connection(move |connection| {
+            bindings::get_mcp_subject_binding_in_conn(connection, subject_kind, &subject_id)
+        })
+    }
+
+    fn delete_mcp_subject_binding(
+        &self,
+        subject_kind: McpSubjectKind,
+        subject_id: &str,
+    ) -> Result<(), Self::Error> {
+        let subject_id = subject_id.to_owned();
+        self.transact_immediate(move |tx| {
+            bindings::delete_mcp_subject_binding_in_tx(tx, subject_kind, &subject_id)
         })
     }
 }

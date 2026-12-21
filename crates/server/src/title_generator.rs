@@ -740,6 +740,7 @@ impl TitleGenerator {
 
     async fn run_auto_derivation(&self, prepared: PreparedTitleDerivation, attempt_now: Instant) {
         let conv_id = prepared.request.conversation_id;
+        let project_id = prepared.request.project_id.clone();
         let tail_block_id = prepared.tail_block_id;
         let raw_output = match self
             .deriver
@@ -797,7 +798,8 @@ impl TitleGenerator {
         match commit_outcome {
             Ok(Ok(TitleWriteOutcome::Written(_))) => {
                 self.throttle.record_success(conv_id);
-                self.bus.push(ChangeTopic::Ledger);
+                self.bus
+                    .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
                 info!(
                     conversation_id = conv_id.as_i64(),
                     %title,
@@ -861,16 +863,16 @@ impl TitleGenerator {
             .map_err(TitleRegenerateError::RejectedOutput)?;
 
         let store = Arc::clone(&self.store);
-        let project_id = project_id.clone();
+        let store_project_id = project_id.clone();
         let title_for_store = title.clone();
         let source_block_id = prepared.source_block_id;
         let expected_latest_title = prepared.latest_title_block_id;
         let committed = task::spawn_blocking(move || -> Result<(), TitleRegenerateError> {
-            ensure_project_exists(&store, &project_id).map_err(map_service_error)?;
+            ensure_project_exists(&store, &store_project_id).map_err(map_service_error)?;
             match store
                 .append_title_block(
                     conv_id,
-                    Some(&project_id),
+                    Some(&store_project_id),
                     &title_for_store,
                     TitleSource::Auto,
                     source_block_id,
@@ -892,7 +894,10 @@ impl TitleGenerator {
         committed?;
 
         self.throttle.record_success(conv_id);
-        self.bus.push(ChangeTopic::Ledger);
+        self.bus.push(ChangeSignal::for_project(
+            ChangeTopic::Ledger,
+            project_id.clone(),
+        ));
         Ok(title)
     }
 

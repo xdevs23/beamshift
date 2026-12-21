@@ -10,6 +10,7 @@ use beamshift_contracts::{
     GitDiffQuery, GitFileDiffResponse, GitStatusQuery, GitStatusResponse, GitSyncAction,
     GitSyncRequest, GitSyncResponse,
 };
+use beamshift_core::access::Permission;
 use beamshift_core::project::{ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::worktree::{WorktreeId, WorktreeStore};
 use beamshift_store::SqliteStore;
@@ -17,6 +18,7 @@ use tokio::task;
 use tracing::{error, warn};
 
 use crate::api::ApiError;
+use crate::auth::AuthenticatedSession;
 use crate::git_repos;
 use crate::routes::ServerContext;
 use crate::session_git::{self, SessionGitError, SessionGitOperation};
@@ -42,13 +44,15 @@ pub fn routes() -> Router<Arc<ServerContext>> {
 }
 
 pub async fn get_status(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath(project_id): AxumPath<String>,
     Query(query): Query<GitStatusQuery>,
 ) -> Result<Json<GitStatusResponse>, ApiError> {
+    let pid = ProjectId::new(project_id);
+    session.require_project(Permission::ProjectFilesRead, &pid)?;
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
-    let pid = ProjectId::new(project_id);
 
     let status = task::spawn_blocking(move || -> Result<GitStatusResponse, ApiError> {
         let target = resolve_target_repo_dir(
@@ -74,13 +78,15 @@ pub async fn get_status(
 }
 
 pub async fn get_diff(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath(project_id): AxumPath<String>,
     Query(query): Query<GitDiffQuery>,
 ) -> Result<Json<GitFileDiffResponse>, ApiError> {
+    let pid = ProjectId::new(project_id);
+    session.require_project(Permission::ProjectFilesRead, &pid)?;
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
-    let pid = ProjectId::new(project_id);
 
     let diff = task::spawn_blocking(move || -> Result<GitFileDiffResponse, ApiError> {
         let target = resolve_target_repo_dir(
@@ -103,39 +109,44 @@ pub async fn get_diff(
 }
 
 pub async fn fetch(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath(project_id): AxumPath<String>,
     Json(payload): Json<GitSyncRequest>,
 ) -> Result<Json<GitSyncResponse>, ApiError> {
-    run_sync_endpoint(context, project_id, payload, GitSyncAction::Fetch).await
+    run_sync_endpoint(session, context, project_id, payload, GitSyncAction::Fetch).await
 }
 
 pub async fn pull(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath(project_id): AxumPath<String>,
     Json(payload): Json<GitSyncRequest>,
 ) -> Result<Json<GitSyncResponse>, ApiError> {
-    run_sync_endpoint(context, project_id, payload, GitSyncAction::Pull).await
+    run_sync_endpoint(session, context, project_id, payload, GitSyncAction::Pull).await
 }
 
 pub async fn push(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath(project_id): AxumPath<String>,
     Json(payload): Json<GitSyncRequest>,
 ) -> Result<Json<GitSyncResponse>, ApiError> {
-    run_sync_endpoint(context, project_id, payload, GitSyncAction::Push).await
+    run_sync_endpoint(session, context, project_id, payload, GitSyncAction::Push).await
 }
 
 async fn run_sync_endpoint(
+    session: AuthenticatedSession,
     context: Arc<ServerContext>,
     project_id: String,
     payload: GitSyncRequest,
     action: GitSyncAction,
 ) -> Result<Json<GitSyncResponse>, ApiError> {
+    let pid = ProjectId::new(project_id);
+    session.require_project(Permission::ProjectWorktreesWrite, &pid)?;
     let store = Arc::clone(&context.store);
     let sync_locks = Arc::clone(&context.git_sync_locks);
     let data_dir = context.data_dir.clone();
-    let pid = ProjectId::new(project_id);
 
     let response = task::spawn_blocking(move || -> Result<GitSyncResponse, ApiError> {
         let target = resolve_target_repo_dir(

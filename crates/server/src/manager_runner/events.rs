@@ -5,7 +5,6 @@ use std::error::Error;
 
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, SessionKey};
 use beamshift_contracts::HarnessId;
-use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, CompactionCause, ConversationId, NewBlock,
     RenderVersion, Role, StatusKind, StreamId, StreamableBlockKind, StreamingDelta, StreamingKind,
@@ -17,6 +16,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::SequencedTurnEvent;
+use crate::bus::push_conversation_ledger;
 use crate::manager_vm::ManagerVmLease;
 
 use super::error::ManagerRunnerError;
@@ -951,7 +951,7 @@ impl ManagerRunner {
         if ids.is_empty() {
             return Ok(false);
         }
-        self.bus.push(ChangeTopic::Ledger);
+        push_conversation_ledger(&self.store, &self.bus, conv_id).await;
         Ok(true)
     }
 
@@ -979,7 +979,7 @@ impl ManagerRunner {
         if ids.is_empty() {
             return Err(ManagerRunnerError::CommandOutputRecordEmpty);
         }
-        self.bus.push(ChangeTopic::Ledger);
+        push_conversation_ledger(&self.store, &self.bus, conv_id).await;
         Ok(())
     }
 

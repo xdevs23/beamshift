@@ -14,7 +14,8 @@ use beamshift_contracts::{
     TerminalSessionPreviewResponse, TerminalSessionPreviewRoleWire, TerminalSessionPreviewTurnDto,
     TerminalSessionSummaryDto, normalize_auto_conversation_title, normalize_custom_model_slug,
 };
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::access::Permission;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::imported_terminal_session::{
     ImportTerminalSessionTx, ImportedTerminalSessionStore, TerminalSessionImportMode,
 };
@@ -37,6 +38,7 @@ use tokio::task;
 use tracing::{error, warn};
 
 use crate::api::ApiError;
+use crate::auth::AuthenticatedSession;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_vm::ConversationDirScope;
 use crate::routes::ServerContext;
@@ -58,13 +60,15 @@ pub struct PreviewTerminalImportQuery {
 }
 
 pub async fn list_terminal_imports(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath(project_id): AxumPath<String>,
     Query(query): Query<ListTerminalImportsQuery>,
 ) -> Result<Json<TerminalSessionListResponse>, ApiError> {
+    let pid = ProjectId::new(project_id);
+    session.require_project(Permission::ProjectVmUse, &pid)?;
     let env = TerminalSessionDiscoveryEnv::from_process_env();
-    let response =
-        list_terminal_imports_with_env(&context, ProjectId::new(project_id), query, env).await?;
+    let response = list_terminal_imports_with_env(&context, pid, query, env).await?;
     Ok(Json(response))
 }
 
@@ -110,20 +114,17 @@ async fn list_terminal_imports_with_env(
 }
 
 pub async fn preview_terminal_import(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath((project_id, raw_harness, session_id)): AxumPath<(String, String, String)>,
     Query(query): Query<PreviewTerminalImportQuery>,
 ) -> Result<Json<TerminalSessionPreviewResponse>, ApiError> {
+    let pid = ProjectId::new(project_id);
+    session.require_project(Permission::ProjectVmUse, &pid)?;
     let env = TerminalSessionDiscoveryEnv::from_process_env();
-    let response = preview_terminal_import_with_env(
-        &context,
-        ProjectId::new(project_id),
-        &raw_harness,
-        &session_id,
-        query,
-        env,
-    )
-    .await?;
+    let response =
+        preview_terminal_import_with_env(&context, pid, &raw_harness, &session_id, query, env)
+            .await?;
     Ok(Json(response))
 }
 
@@ -184,12 +185,24 @@ async fn preview_terminal_import_with_env(
 }
 
 pub async fn import_terminal_session(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath(project_id): AxumPath<String>,
     Json(payload): Json<ImportTerminalSessionRequest>,
 ) -> Result<(StatusCode, Json<ImportTerminalSessionResponse>), ApiError> {
+    let pid = ProjectId::new(project_id);
+    session.require_project(Permission::ProjectVmUse, &pid)?;
     let env = TerminalSessionDiscoveryEnv::from_process_env();
-    import_terminal_session_with_env(&context, ProjectId::new(project_id), payload, env).await
+    let result = import_terminal_session_with_env(&context, pid, payload, env).await?;
+    context
+        .manager_vms
+        .record_conversation_access_binding(
+            ConversationId::new(result.1.0.conversation_id),
+            session.session.role_id,
+            Some(session.session.link_id),
+        )
+        .await;
+    Ok(result)
 }
 
 fn validate_import_request(
@@ -443,7 +456,9 @@ async fn import_terminal_session_with_env(
     drop(lifecycle_guard);
 
     if !outcome.reused_existing {
-        context.bus.push(ChangeTopic::Ledger);
+        context
+            .bus
+            .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
     }
 
     let status = if outcome.reused_existing {

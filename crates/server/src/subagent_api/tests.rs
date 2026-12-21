@@ -314,7 +314,8 @@ impl TestSubagentApiServer {
                 ))
                 .with_state(state)
         } else {
-            routes().with_state(state)
+            let owner = crate::auth_test_support::owner_session(&store)?;
+            routes().layer(axum::Extension(owner)).with_state(state)
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1162,7 +1163,7 @@ async fn stop_live_parent_subagent_via_ui_route_cancels_parent_and_child()
     let pm_cfg_path = server
         .runtime
         .mcp_auth
-        .provision_manager_conversation(server.primary_chat, &server.project_a)
+        .provision_manager_conversation(server.primary_chat, &server.project_a, None)
         .await?;
     let pm_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(pm_cfg_path)?)?;
     let pm_principal = server.runtime.mcp_auth.authenticate(&pm_cfg.token)?;

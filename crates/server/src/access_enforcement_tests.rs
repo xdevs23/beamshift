@@ -1,0 +1,1877 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::error::Error;
+use std::fs;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use beamshift_contracts::{
+    ATTACHMENT_FILENAME_HEADER, ApiErrorResponse, ChangeTopic as WireTopic, ClientMessage,
+    CreateFileShareLinkRequest, CreateManagerConversationRequest, CreateScheduleActionRequest,
+    CreateScheduleRequest, CreateScheduleTriggerRequest, ManagerAttachmentUploadResponse,
+    ManagerTransferModeWire, OpenTabRequest, ProjectRecord, ScheduleDto, ServerMessage,
+    SetManagerBoardNotificationsRequest, TransferManagerConversationRequest,
+    TransferManagerConversationResponse, UpdateSessionWorktreeRequest,
+};
+use beamshift_core::access::{
+    AccessLinkId, AccessStore, AppendPermissionEventSpec, CreateAccessLinkSpec, LedgerEventType,
+    McpSubjectKind, Permission, PermissionScope, RoleId, SEEDED_OWNER_ROLE_NAME,
+};
+use beamshift_core::board::{
+    AuthorKind, BoardAuthor, BoardStore, NewMilestone, NewMilestoneDependency, NewTask,
+    NewTaskRelation, TaskRelationKind, TaskStatus,
+};
+use beamshift_core::board_comment::NewTaskComment;
+use beamshift_core::board_draft::{DraftKind, DraftTarget, NewBoardDraft};
+use beamshift_core::board_event::BoardEventActor;
+use beamshift_core::board_request::NewTaskRequest;
+use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
+use beamshift_core::ledger::{ConversationKind, LedgerStore};
+use beamshift_core::manager_session::VmId;
+use beamshift_core::mcp_auth::{McpPermission, McpTabScope};
+use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_core::schedule::ScheduleId;
+use beamshift_core::task_snippet::NewTaskSnippet;
+use beamshift_core::terminal::{TabId, TabOwner};
+use beamshift_guest_wire::{
+    CLIPBOARD_API_PREFIX, CLIPBOARD_COPY_SUBPATH, MCP_API_PATH, MCP_BOARD_EVENTS_API_PATH,
+    McpBridgeConfig, VM_FILES_API_PREFIX, VM_FILES_POLL_SUBPATH,
+};
+use beamshift_store::SqliteStore;
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::api::tests::StopVmRouteFixture;
+use crate::change_bridge;
+use crate::manager_vm::test_support::insert_tracked_vm_with_id;
+use crate::mcp_auth::{McpAccessPolicy, McpAuthError, McpTokenBroker, load_or_create_signing_key};
+use crate::routes::{build_router, build_vm_bridge_router};
+use crate::session_sockets::{
+    SocketPermissionCheck, SocketRegistration, SocketUpgradeRejection, register_and_verify_socket,
+};
+
+struct TestHttpResponse {
+    status: StatusCode,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl TestHttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+struct LiveTestServer {
+    fixture: StopVmRouteFixture,
+    addr: SocketAddr,
+    bridge_addr: SocketAddr,
+    shutdown: CancellationToken,
+    server_task: JoinHandle<()>,
+    bridge_task: JoinHandle<()>,
+    change_bridge_task: JoinHandle<()>,
+}
+
+impl LiveTestServer {
+    async fn start(prefix: &str) -> Result<Self, Box<dyn Error>> {
+        let (fixture, tabs_changed) = StopVmRouteFixture::new(prefix).await?;
+        let shutdown = CancellationToken::new();
+
+        let committed = fixture.context.store.change_log().consumer();
+        let voice_changes = fixture.context.voice.subscribe_model_install_changes();
+        let store_for_bridge = Arc::clone(&fixture.context.store);
+        let sockets_for_bridge = Arc::clone(&fixture.context.session_sockets);
+        let bus_for_bridge = Arc::clone(&fixture.context.bus);
+        let bridge_shutdown = shutdown.clone();
+        let change_bridge_task = tokio::spawn(async move {
+            change_bridge::run(
+                store_for_bridge,
+                committed,
+                tabs_changed,
+                voice_changes,
+                sockets_for_bridge,
+                &bus_for_bridge,
+                bridge_shutdown,
+            )
+            .await;
+        });
+
+        let app = build_router(Arc::clone(&fixture.context));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            let result = axum::serve(listener, app)
+                .with_graceful_shutdown(async move { app_shutdown.cancelled().await })
+                .await;
+            assert!(result.is_ok());
+        });
+
+        let vm_bridge = build_vm_bridge_router(Arc::clone(&fixture.context));
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let bridge_addr = bridge_listener.local_addr()?;
+        let vm_bridge_shutdown = shutdown.clone();
+        let bridge_task = tokio::spawn(async move {
+            let result = axum::serve(bridge_listener, vm_bridge)
+                .with_graceful_shutdown(async move { vm_bridge_shutdown.cancelled().await })
+                .await;
+            assert!(result.is_ok());
+        });
+
+        Ok(Self {
+            fixture,
+            addr,
+            bridge_addr,
+            shutdown,
+            server_task,
+            bridge_task,
+            change_bridge_task,
+        })
+    }
+
+    fn store(&self) -> &SqliteStore {
+        &self.fixture.context.store
+    }
+
+    fn create_project(&self, id: &str, name: &str) -> Result<ProjectId, Box<dyn Error>> {
+        let root = self.fixture.dir.path.join(id);
+        fs::create_dir_all(&root)?;
+        let project_id = ProjectId::new(id);
+        let project = self.store().create_project(&NewProject {
+            id: project_id.clone(),
+            name: name.to_owned(),
+            root_path: root.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(project.id, project_id);
+        Ok(project_id)
+    }
+
+    fn grant(
+        &self,
+        role_id: RoleId,
+        permission: Permission,
+        scope: PermissionScope,
+    ) -> Result<(), Box<dyn Error>> {
+        let entry = self
+            .store()
+            .append_permission_event(&AppendPermissionEventSpec {
+                role_id,
+                scope,
+                permission,
+                event_type: LedgerEventType::Granted,
+                actor_link_id: None,
+            })?;
+        assert_eq!(entry.role_id, role_id);
+        Ok(())
+    }
+
+    fn revoke_perm(
+        &self,
+        role_id: RoleId,
+        permission: Permission,
+        scope: PermissionScope,
+    ) -> Result<(), Box<dyn Error>> {
+        let entry = self
+            .store()
+            .append_permission_event(&AppendPermissionEventSpec {
+                role_id,
+                scope,
+                permission,
+                event_type: LedgerEventType::Revoked,
+                actor_link_id: None,
+            })?;
+        assert_eq!(entry.role_id, role_id);
+        Ok(())
+    }
+
+    async fn redeem_role_cookie(
+        &self,
+        role_id: RoleId,
+    ) -> Result<(AccessLinkId, String), Box<dyn Error>> {
+        let (link, secret) = self.store().create_access_link(&CreateAccessLinkSpec {
+            role_id,
+            label: Some(String::from("integration-test")),
+            single_use: true,
+            ttl_secs: Some(600),
+            created_by_link_id: None,
+        })?;
+        let redeem_path = format!("/auth/redeem?token={}", secret.expose_secret());
+        let response = http_request(self.addr, "GET", &redeem_path, None, None).await?;
+        assert_eq!(response.status, StatusCode::SEE_OTHER);
+        let set_cookie = response
+            .header("set-cookie")
+            .ok_or("missing Set-Cookie header on /auth/redeem")?;
+        let cookie_pair = set_cookie
+            .split(';')
+            .next()
+            .ok_or("empty Set-Cookie header")?
+            .to_owned();
+        Ok((link.id, cookie_pair))
+    }
+
+    async fn finish(self) -> Result<(), Box<dyn Error>> {
+        self.shutdown.cancel();
+        self.server_task.await?;
+        self.bridge_task.await?;
+        self.change_bridge_task.await?;
+        self.fixture.shutdown_context().await;
+        Ok(())
+    }
+}
+
+async fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<&str>,
+) -> Result<TestHttpResponse, Box<dyn Error>> {
+    http_request_with_headers(addr, method, path, cookie, &[], body).await
+}
+
+async fn http_request_with_headers(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<TestHttpResponse, Box<dyn Error>> {
+    let mut stream = TcpStream::connect(addr).await?;
+    let payload = body.unwrap_or("");
+    let cookie_header = cookie
+        .map(|value| format!("Cookie: {value}\r\n"))
+        .unwrap_or_default();
+    let has_content_type = extra_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+    let content_type = if body.is_some() && !has_content_type {
+        "Content-Type: application/json\r\n"
+    } else {
+        ""
+    };
+    let mut extra_block = String::new();
+    for (name, value) in extra_headers {
+        extra_block.push_str(name);
+        extra_block.push_str(": ");
+        extra_block.push_str(value);
+        extra_block.push_str("\r\n");
+    }
+    let raw_request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{cookie_header}{content_type}{extra_block}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(raw_request.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut raw = Vec::new();
+    let bytes = stream.read_to_end(&mut raw).await?;
+    assert!(bytes > 0);
+    let text = String::from_utf8(raw)?;
+    let (head, body_part) = text
+        .split_once("\r\n\r\n")
+        .ok_or("malformed HTTP response")?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or("missing HTTP status line")?;
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or("missing HTTP status code")?
+        .parse()?;
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    let decoded_body = if headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    }) {
+        decode_chunked_body(body_part)?
+    } else {
+        body_part.to_owned()
+    };
+
+    Ok(TestHttpResponse {
+        status: StatusCode::from_u16(code)?,
+        headers,
+        body: decoded_body,
+    })
+}
+
+fn decode_chunked_body(raw: &str) -> Result<String, Box<dyn Error>> {
+    let mut rest = raw;
+    let mut out = String::new();
+    while let Some((len_hex, after_len)) = rest.split_once("\r\n") {
+        let chunk_len = usize::from_str_radix(len_hex.trim(), 16)?;
+        if chunk_len == 0 {
+            break;
+        }
+        let chunk = after_len
+            .get(..chunk_len)
+            .ok_or("truncated chunked HTTP body")?;
+        out.push_str(chunk);
+        rest = after_len
+            .get(chunk_len + 2..)
+            .ok_or("missing CRLF after chunk")?;
+    }
+    Ok(out)
+}
+
+#[tokio::test]
+async fn thin_cookie_enforces_live_project_and_host_permissions() -> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-access-live").await?;
+    let p1 = server.create_project("proj-1", "Project One")?;
+    let p2 = server.create_project("proj-2", "Project Two")?;
+
+    let p2_task = server.store().create_task(
+        &NewTask {
+            project_id: p2.clone(),
+            milestone_id: None,
+            parent_task_id: None,
+            title: String::from("Secret P2 Task"),
+            description: String::new(),
+            status: Some(TaskStatus::Ready),
+            track: Some(beamshift_core::board::TaskTrack::Manual),
+            task_type: Some(beamshift_core::board::TaskType::Todo),
+        },
+        None,
+    )?;
+
+    let role = server.store().create_role("p1-board-reader")?;
+    server.grant(
+        role.id,
+        Permission::ProjectBoardRead,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, cookie) = server.redeem_role_cookie(role.id).await?;
+
+    let projects_resp =
+        http_request(server.addr, "GET", "/api/projects", Some(&cookie), None).await?;
+    assert_eq!(projects_resp.status, StatusCode::OK);
+    let visible_projects: Vec<ProjectRecord> = serde_json::from_str(&projects_resp.body)?;
+    assert_eq!(visible_projects.len(), 1);
+    assert_eq!(visible_projects[0].id, p1.as_str());
+
+    let p1_board = http_request(
+        server.addr,
+        "GET",
+        &format!("/api/projects/{}/board", p1.as_str()),
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(p1_board.status, StatusCode::OK);
+
+    let p2_board = http_request(
+        server.addr,
+        "GET",
+        &format!("/api/projects/{}/board", p2.as_str()),
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(p2_board.status, StatusCode::NOT_FOUND);
+
+    let p2_flat_task = http_request(
+        server.addr,
+        "PATCH",
+        &format!("/api/tasks/{}", p2_task.id.as_i64()),
+        Some(&cookie),
+        Some(r#"{"title":"Attempted Edit"}"#),
+    )
+    .await?;
+    assert_eq!(p2_flat_task.status, StatusCode::NOT_FOUND);
+
+    let create_p1_task_denied = http_request(
+        server.addr,
+        "POST",
+        &format!("/api/projects/{}/tasks", p1.as_str()),
+        Some(&cookie),
+        Some(r#"{"title":"New Task"}"#),
+    )
+    .await?;
+    assert_eq!(create_p1_task_denied.status, StatusCode::NOT_FOUND);
+
+    for host_path in ["/api/host-commands", "/api/fs/browse", "/api/dashboard"] {
+        let denied = http_request(server.addr, "GET", host_path, Some(&cookie), None).await?;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN);
+        let parsed: ApiErrorResponse = serde_json::from_str(&denied.body)?;
+        assert_eq!(parsed.code, "forbidden");
+    }
+
+    server.grant(
+        role.id,
+        Permission::ProjectBoardWrite,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let create_p1_task_allowed = http_request(
+        server.addr,
+        "POST",
+        &format!("/api/projects/{}/tasks", p1.as_str()),
+        Some(&cookie),
+        Some(r#"{"title":"Live Upgraded Task"}"#),
+    )
+    .await?;
+    assert_eq!(create_p1_task_allowed.status, StatusCode::CREATED);
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn host_shell_and_vm_shell_require_distinct_permissions() -> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-shell-split").await?;
+    let p1 = server.create_project("proj-shell", "Shell Project")?;
+
+    let vm_only_role = server.store().create_role("vm-only")?;
+    server.grant(
+        vm_only_role.id,
+        Permission::ProjectVmUse,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, vm_cookie) = server.redeem_role_cookie(vm_only_role.id).await?;
+
+    let local_body = serde_json::to_string(&OpenTabRequest::Local {
+        worktree_id: None,
+        branch: None,
+        create_worktree: false,
+        cols: 80,
+        rows: 24,
+    })?;
+    let denied_local = http_request(
+        server.addr,
+        "POST",
+        &format!("/api/projects/{}/tabs", p1.as_str()),
+        Some(&vm_cookie),
+        Some(&local_body),
+    )
+    .await?;
+    assert_eq!(denied_local.status, StatusCode::NOT_FOUND);
+
+    let local_only_role = server.store().create_role("local-only")?;
+    server.grant(
+        local_only_role.id,
+        Permission::ProjectShellLocal,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, local_cookie) = server.redeem_role_cookie(local_only_role.id).await?;
+
+    let launch_body = serde_json::to_string(&OpenTabRequest::Launch {
+        entrypoint: Some(String::from("bash")),
+        worktree_id: None,
+        branch: None,
+        create_worktree: false,
+        cols: 80,
+        rows: 24,
+    })?;
+    let denied_launch = http_request(
+        server.addr,
+        "POST",
+        &format!("/api/projects/{}/tabs", p1.as_str()),
+        Some(&local_cookie),
+        Some(&launch_body),
+    )
+    .await?;
+    assert_eq!(denied_launch.status, StatusCode::NOT_FOUND);
+
+    let attach_body = serde_json::to_string(&OpenTabRequest::Attach {
+        vm_id: String::from("vm-nonexistent"),
+        cols: 80,
+        rows: 24,
+    })?;
+    let denied_attach = http_request(
+        server.addr,
+        "POST",
+        &format!("/api/projects/{}/tabs", p1.as_str()),
+        Some(&local_cookie),
+        Some(&attach_body),
+    )
+    .await?;
+    assert_eq!(denied_attach.status, StatusCode::NOT_FOUND);
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn conversation_transfer_requires_manager_write_on_both_projects()
+-> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-transfer-auth").await?;
+    let p1 = server.create_project("proj-src", "Source Project")?;
+    let p2 = server.create_project("proj-dst", "Target Project")?;
+    let conv = server.store().create_conversation(&p1)?;
+
+    let transfer_body = serde_json::to_string(&TransferManagerConversationRequest {
+        target_project_id: p2.as_str().to_owned(),
+        mode: ManagerTransferModeWire::Fork,
+    })?;
+    let transfer_path = format!(
+        "/api/projects/{}/manager/conversations/{}/transfer",
+        p1.as_str(),
+        conv.id.as_i64()
+    );
+
+    let src_only_role = server.store().create_role("src-writer")?;
+    server.grant(
+        src_only_role.id,
+        Permission::ProjectManagerWrite,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, src_cookie) = server.redeem_role_cookie(src_only_role.id).await?;
+    let denied_missing_dst = http_request(
+        server.addr,
+        "POST",
+        &transfer_path,
+        Some(&src_cookie),
+        Some(&transfer_body),
+    )
+    .await?;
+    assert_eq!(denied_missing_dst.status, StatusCode::NOT_FOUND);
+
+    let dst_only_role = server.store().create_role("dst-writer")?;
+    server.grant(
+        dst_only_role.id,
+        Permission::ProjectManagerWrite,
+        PermissionScope::Project(p2.clone()),
+    )?;
+    let (_, dst_cookie) = server.redeem_role_cookie(dst_only_role.id).await?;
+    let denied_missing_src = http_request(
+        server.addr,
+        "POST",
+        &transfer_path,
+        Some(&dst_cookie),
+        Some(&transfer_body),
+    )
+    .await?;
+    assert_eq!(denied_missing_src.status, StatusCode::NOT_FOUND);
+
+    server.grant(
+        src_only_role.id,
+        Permission::ProjectManagerWrite,
+        PermissionScope::Project(p2.clone()),
+    )?;
+    let allowed_both = http_request(
+        server.addr,
+        "POST",
+        &transfer_path,
+        Some(&src_cookie),
+        Some(&transfer_body),
+    )
+    .await?;
+    assert_eq!(allowed_both.status, StatusCode::CREATED);
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn websocket_filters_scoped_signals_and_disconnects_on_link_revocation()
+-> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-ws-access").await?;
+    let p1 = server.create_project("proj-ws-1", "WS Project One")?;
+    let p2 = server.create_project("proj-ws-2", "WS Project Two")?;
+
+    let role = server.store().create_role("ws-p1-board")?;
+    server.grant(
+        role.id,
+        Permission::ProjectBoardRead,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (link_id, cookie) = server.redeem_role_cookie(role.id).await?;
+
+    let mut request = format!("ws://{}/ws", server.addr).into_client_request()?;
+    let previous = request
+        .headers_mut()
+        .insert("Cookie", HeaderValue::from_str(&cookie)?);
+    assert!(previous.is_none());
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await?;
+
+    let hello = recv_server_message(&mut ws).await?;
+    assert!(matches!(hello, ServerMessage::Hello { .. }));
+
+    server
+        .fixture
+        .context
+        .bus
+        .push(ChangeSignal::for_project(ChangeTopic::Board, p2.clone()));
+    server.fixture.context.bus.push(ChangeSignal::scoped(
+        ChangeTopic::Hostdo,
+        ChangeScope::HostCommands,
+    ));
+    let ping_text = serde_json::to_string(&ClientMessage::Ping { seq: 1 })?;
+    ws.send(WsMessage::Text(ping_text.into())).await?;
+    let first_reply = recv_server_message(&mut ws).await?;
+    assert_eq!(first_reply, ServerMessage::Pong { seq: 1 });
+
+    server
+        .fixture
+        .context
+        .bus
+        .push(ChangeSignal::for_project(ChangeTopic::Board, p1.clone()));
+    let changed = recv_server_message(&mut ws).await?;
+    match changed {
+        ServerMessage::Changed { topic, .. } => {
+            assert_eq!(topic, WireTopic::Board);
+        }
+        other => {
+            return Err(format!("expected Changed(Board), got {other:?}").into());
+        }
+    }
+
+    let revoked = server.store().revoke_access_link(link_id)?;
+    assert_eq!(revoked.link.id, link_id);
+    let disconnected = timeout(Duration::from_secs(3), async {
+        while let Some(frame) = ws.next().await {
+            match frame {
+                Ok(WsMessage::Close(_)) | Err(_) => return true,
+                Ok(_) => {}
+            }
+        }
+        true
+    })
+    .await?;
+    assert!(disconnected);
+
+    let post_revoke = http_request(
+        server.addr,
+        "GET",
+        &format!("/api/projects/{}/board", p1.as_str()),
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(post_revoke.status, StatusCode::UNAUTHORIZED);
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn vm_bridge_router_does_not_expose_browser_api_routes() -> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-vm-bridge-iso").await?;
+
+    for browser_path in [
+        "/api/projects",
+        "/api/fs/browse",
+        "/api/host-commands",
+        "/api/dashboard",
+        "/api/tabs",
+    ] {
+        let resp = http_request(server.bridge_addr, "GET", browser_path, None, None).await?;
+        assert_eq!(resp.status, StatusCode::NOT_FOUND);
+    }
+
+    let mcp_get = http_request(server.bridge_addr, "GET", MCP_API_PATH, None, None).await?;
+    assert_eq!(mcp_get.status, StatusCode::METHOD_NOT_ALLOWED);
+
+    server.finish().await
+}
+
+async fn recv_server_message<S>(ws: &mut S) -> Result<ServerMessage, Box<dyn Error>>
+where
+    S: StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let frame = timeout(Duration::from_secs(3), ws.next())
+        .await?
+        .ok_or("websocket stream ended unexpectedly")??;
+    match frame {
+        WsMessage::Text(text) => Ok(serde_json::from_str(text.as_str())?),
+        other => Err(format!("expected text WS frame, got {other:?}").into()),
+    }
+}
+
+struct SeededBoardIds {
+    milestone: i64,
+    dep: i64,
+    task: i64,
+    relation: i64,
+    snippet: i64,
+    draft: i64,
+    comment: i64,
+    request: i64,
+}
+
+fn seed_board_entities(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+) -> Result<SeededBoardIds, Box<dyn Error>> {
+    let actor = BoardEventActor::user();
+    let m1 = store.create_milestone(
+        &NewMilestone {
+            project_id: project_id.clone(),
+            title: String::from("M1"),
+            description: String::new(),
+        },
+        &actor,
+    )?;
+    let m2 = store.create_milestone(
+        &NewMilestone {
+            project_id: project_id.clone(),
+            title: String::from("M2"),
+            description: String::new(),
+        },
+        &actor,
+    )?;
+    let dep = store.create_milestone_dependency(&NewMilestoneDependency {
+        project_id: project_id.clone(),
+        milestone_id: m2.id,
+        depends_on_milestone_id: m1.id,
+    })?;
+    let t1 = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            milestone_id: Some(m1.id),
+            parent_task_id: None,
+            title: String::from("Task 1"),
+            description: String::new(),
+            status: Some(TaskStatus::Ready),
+            track: None,
+            task_type: None,
+        },
+        None,
+    )?;
+    let t2 = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            milestone_id: None,
+            parent_task_id: None,
+            title: String::from("Task 2"),
+            description: String::new(),
+            status: Some(TaskStatus::Ready),
+            track: None,
+            task_type: None,
+        },
+        None,
+    )?;
+    let rel = store.create_task_relation(
+        &NewTaskRelation {
+            project_id: project_id.clone(),
+            from_task_id: t1.id,
+            to_task_id: t2.id,
+            kind: TaskRelationKind::DependsOn,
+        },
+        None,
+    )?;
+    let snippet_input = NewTaskSnippet::new(String::from("Secret quote"), "PM")?;
+    let snippet = store.create_task_snippet(t1.id, &snippet_input, None)?;
+    let draft_input = NewBoardDraft::new(DraftKind::Technical, "Secret draft", "draft.md", "User")?;
+    let draft = store.create_board_draft(DraftTarget::Task(t1.id), &draft_input, &actor)?;
+    let author = BoardAuthor::new(AuthorKind::User, "User")?;
+    let comment_input = NewTaskComment::new(None, author.clone(), String::from("Secret comment"))?;
+    let comment = store.create_task_comment(t1.id, &comment_input, None)?;
+    let req_input = NewTaskRequest::new("Secret question?", author)?;
+    let req = store.create_task_request(t1.id, &req_input, None)?;
+    Ok(SeededBoardIds {
+        milestone: m1.id.as_i64(),
+        dep: dep.id.as_i64(),
+        task: t1.id.as_i64(),
+        relation: rel.id.as_i64(),
+        snippet: snippet.id.as_i64(),
+        draft: draft.id.as_i64(),
+        comment: comment.id.as_i64(),
+        request: req.id.as_i64(),
+    })
+}
+
+async fn assert_not_found_parity(
+    addr: SocketAddr,
+    cookie: &str,
+    method: &str,
+    unauth_path: &str,
+    missing_path: &str,
+    body: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    let unauth_resp = http_request(addr, method, unauth_path, Some(cookie), body).await?;
+    let missing_resp = http_request(addr, method, missing_path, Some(cookie), body).await?;
+    assert_eq!(unauth_resp.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_resp.status, StatusCode::NOT_FOUND);
+    match (
+        serde_json::from_str::<ApiErrorResponse>(&unauth_resp.body),
+        serde_json::from_str::<ApiErrorResponse>(&missing_resp.body),
+    ) {
+        (Ok(unauth_err), Ok(missing_err)) => assert_eq!(unauth_err.code, missing_err.code),
+        _ => assert_eq!(unauth_resp.body, missing_resp.body),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn flat_id_board_routes_return_identical_404_for_missing_and_unauthorized()
+-> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-board-parity").await?;
+    let p1 = server.create_project("proj-board-p1", "Board P1")?;
+    let p2 = server.create_project("proj-board-p2", "Board P2")?;
+    let ids = seed_board_entities(server.store(), &p2)?;
+
+    let role = server.store().create_role("p1-board-writer")?;
+    server.grant(
+        role.id,
+        Permission::ProjectBoardWrite,
+        PermissionScope::Project(p1),
+    )?;
+    let (_, cookie) = server.redeem_role_cookie(role.id).await?;
+
+    let cases: [(&str, String, &str, Option<&str>); 11] = [
+        (
+            "PATCH",
+            format!("/api/milestones/{}", ids.milestone),
+            "/api/milestones/999999",
+            Some(r#"{"title":"Renamed"}"#),
+        ),
+        (
+            "DELETE",
+            format!("/api/milestones/{}", ids.milestone),
+            "/api/milestones/999999",
+            None,
+        ),
+        (
+            "PATCH",
+            format!("/api/tasks/{}", ids.task),
+            "/api/tasks/999999",
+            Some(r#"{"title":"Renamed"}"#),
+        ),
+        (
+            "DELETE",
+            format!("/api/tasks/{}", ids.task),
+            "/api/tasks/999999",
+            None,
+        ),
+        (
+            "DELETE",
+            format!("/api/task-relations/{}", ids.relation),
+            "/api/task-relations/999999",
+            None,
+        ),
+        (
+            "DELETE",
+            format!("/api/milestone-dependencies/{}", ids.dep),
+            "/api/milestone-dependencies/999999",
+            None,
+        ),
+        (
+            "DELETE",
+            format!("/api/task-snippets/{}", ids.snippet),
+            "/api/task-snippets/999999",
+            None,
+        ),
+        (
+            "GET",
+            format!("/api/drafts/{}/content", ids.draft),
+            "/api/drafts/999999/content",
+            None,
+        ),
+        (
+            "DELETE",
+            format!("/api/drafts/{}", ids.draft),
+            "/api/drafts/999999",
+            None,
+        ),
+        (
+            "DELETE",
+            format!("/api/task-comments/{}", ids.comment),
+            "/api/task-comments/999999",
+            None,
+        ),
+        (
+            "DELETE",
+            format!("/api/task-requests/{}", ids.request),
+            "/api/task-requests/999999",
+            None,
+        ),
+    ];
+
+    for (method, unauth_path, missing_path, body) in cases {
+        assert_not_found_parity(
+            server.addr,
+            &cookie,
+            method,
+            &unauth_path,
+            missing_path,
+            body,
+        )
+        .await?;
+    }
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn schedules_flat_id_parity_and_mcp_binding_persistence() -> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-sched-parity").await?;
+    let p1 = server.create_project(&Uuid::new_v4().to_string(), "Sched P1")?;
+    let p2 = server.create_project(&Uuid::new_v4().to_string(), "Sched P2")?;
+
+    let owner = server
+        .store()
+        .get_role_by_name(SEEDED_OWNER_ROLE_NAME)?
+        .ok_or("missing seeded owner role")?;
+    let (owner_link_id, owner_cookie) = server.redeem_role_cookie(owner.id).await?;
+
+    let p2_conv = server.store().create_conversation(&p2)?;
+    let sched_req = serde_json::to_string(&CreateScheduleRequest {
+        label: Some(String::from("P2 wake")),
+        trigger: CreateScheduleTriggerRequest::Interval { every_secs: 300 },
+        action: CreateScheduleActionRequest::WakeManagerConversation {
+            conversation_id: p2_conv.id.as_i64(),
+            prompt: String::from("ping"),
+        },
+        misfire_policy: None,
+        overlap_policy: None,
+        max_fires: None,
+    })?;
+    let sched_created = http_request(
+        server.addr,
+        "POST",
+        &format!("/api/projects/{}/schedules", p2.as_str()),
+        Some(&owner_cookie),
+        Some(&sched_req),
+    )
+    .await?;
+    assert_eq!(sched_created.status, StatusCode::CREATED);
+    let sched_dto: ScheduleDto = serde_json::from_str(&sched_created.body)?;
+    let persisted = server
+        .store()
+        .get_mcp_subject_binding(McpSubjectKind::Schedule, &sched_dto.id.to_string())?
+        .ok_or("expected persisted schedule MCP binding")?;
+    assert_eq!(persisted.role_id, owner.id);
+    assert_eq!(persisted.link_id, Some(owner_link_id));
+
+    let p1_mgr_role = server.store().create_role("p1-sched-mgr")?;
+    server.grant(
+        p1_mgr_role.id,
+        Permission::ProjectManagerWrite,
+        PermissionScope::Project(p1),
+    )?;
+    let (_, p1_mgr_cookie) = server.redeem_role_cookie(p1_mgr_role.id).await?;
+
+    for (method, body) in [
+        ("GET", None),
+        ("PATCH", Some(r#"{"label":"nope"}"#)),
+        ("DELETE", None),
+    ] {
+        assert_not_found_parity(
+            server.addr,
+            &p1_mgr_cookie,
+            method,
+            &format!("/api/schedules/{}", sched_dto.id),
+            "/api/schedules/999999",
+            body,
+        )
+        .await?;
+    }
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn staged_attachments_isolated_between_manager_and_sessions() -> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-staged-iso").await?;
+    let p1 = server.create_project(&Uuid::new_v4().to_string(), "Staged P1")?;
+
+    let mgr_role = server.store().create_role("p1-staged-mgr")?;
+    server.grant(
+        mgr_role.id,
+        Permission::ProjectManagerWrite,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, mgr_cookie) = server.redeem_role_cookie(mgr_role.id).await?;
+
+    let vm_role = server.store().create_role("p1-staged-vm")?;
+    server.grant(
+        vm_role.id,
+        Permission::ProjectVmUse,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, vm_cookie) = server.redeem_role_cookie(vm_role.id).await?;
+
+    let mgr_upload = http_request_with_headers(
+        server.addr,
+        "POST",
+        &format!("/api/projects/{}/manager/attachments", p1.as_str()),
+        Some(&mgr_cookie),
+        &[
+            ("Content-Type", "text/plain"),
+            (ATTACHMENT_FILENAME_HEADER, "secret-mgr.txt"),
+        ],
+        Some("manager-only-bytes"),
+    )
+    .await?;
+    assert_eq!(mgr_upload.status, StatusCode::OK);
+    let mgr_staged: ManagerAttachmentUploadResponse = serde_json::from_str(&mgr_upload.body)?;
+
+    let cross_read = http_request(
+        server.addr,
+        "GET",
+        &format!(
+            "/api/projects/{}/sessions/attachments/{}",
+            p1.as_str(),
+            mgr_staged.id
+        ),
+        Some(&vm_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(cross_read.status, StatusCode::NOT_FOUND);
+
+    let cross_delete = http_request(
+        server.addr,
+        "DELETE",
+        &format!(
+            "/api/projects/{}/sessions/attachments/{}",
+            p1.as_str(),
+            mgr_staged.id
+        ),
+        Some(&vm_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(cross_delete.status, StatusCode::NO_CONTENT);
+
+    let mgr_still_present = http_request(
+        server.addr,
+        "GET",
+        &format!(
+            "/api/projects/{}/manager/attachments/{}",
+            p1.as_str(),
+            mgr_staged.id
+        ),
+        Some(&mgr_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(mgr_still_present.status, StatusCode::OK);
+    assert_eq!(mgr_still_present.body, "manager-only-bytes");
+
+    let sess_upload = http_request_with_headers(
+        server.addr,
+        "POST",
+        &format!("/api/projects/{}/sessions/attachments", p1.as_str()),
+        Some(&vm_cookie),
+        &[
+            ("Content-Type", "text/plain"),
+            (ATTACHMENT_FILENAME_HEADER, "secret-sess.txt"),
+        ],
+        Some("session-only-bytes"),
+    )
+    .await?;
+    assert_eq!(sess_upload.status, StatusCode::OK);
+    let sess_staged: ManagerAttachmentUploadResponse = serde_json::from_str(&sess_upload.body)?;
+
+    let mgr_cross_read = http_request(
+        server.addr,
+        "GET",
+        &format!(
+            "/api/projects/{}/manager/attachments/{}",
+            p1.as_str(),
+            sess_staged.id
+        ),
+        Some(&mgr_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(mgr_cross_read.status, StatusCode::NOT_FOUND);
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn files_open_and_share_return_identical_404_for_unauthorized_and_unregistered()
+-> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-files-parity").await?;
+    let p1 = server.create_project(&Uuid::new_v4().to_string(), "Files P1")?;
+    let p2_uuid = Uuid::new_v4().to_string();
+    let p2 = server.create_project(&p2_uuid, "Files P2")?;
+    assert_ne!(p1, p2);
+
+    let p2_secret_file = server.fixture.dir.path.join(&p2_uuid).join("secret.txt");
+    fs::write(&p2_secret_file, "classified")?;
+    let unregistered_file = server.fixture.dir.path.join("outside-all-projects.txt");
+    fs::write(&unregistered_file, "outside")?;
+
+    let files_role = server.store().create_role("p1-files-only")?;
+    server.grant(
+        files_role.id,
+        Permission::ProjectFilesRead,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    server.grant(
+        files_role.id,
+        Permission::ProjectFilesShare,
+        PermissionScope::Project(p1),
+    )?;
+    let (_, cookie) = server.redeem_role_cookie(files_role.id).await?;
+
+    let open_p2 = http_request(
+        server.addr,
+        "GET",
+        &format!("/api/files/open?path={}", p2_secret_file.display()),
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    let open_unreg = http_request(
+        server.addr,
+        "GET",
+        &format!("/api/files/open?path={}", unregistered_file.display()),
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(open_p2.status, StatusCode::NOT_FOUND);
+    assert_eq!(open_unreg.status, StatusCode::NOT_FOUND);
+    assert_eq!(open_p2.body, open_unreg.body);
+
+    let share_p2_body = serde_json::to_string(&CreateFileShareLinkRequest {
+        path: p2_secret_file.to_string_lossy().into_owned(),
+        tab: None,
+    })?;
+    let share_unreg_body = serde_json::to_string(&CreateFileShareLinkRequest {
+        path: unregistered_file.to_string_lossy().into_owned(),
+        tab: None,
+    })?;
+    let share_p2 = http_request(
+        server.addr,
+        "POST",
+        "/api/files/share",
+        Some(&cookie),
+        Some(&share_p2_body),
+    )
+    .await?;
+    let share_unreg = http_request(
+        server.addr,
+        "POST",
+        "/api/files/share",
+        Some(&cookie),
+        Some(&share_unreg_body),
+    )
+    .await?;
+    assert_eq!(share_p2.status, StatusCode::NOT_FOUND);
+    assert_eq!(share_unreg.status, StatusCode::NOT_FOUND);
+    assert_eq!(share_p2.body, share_unreg.body);
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn subsystem_separation_boundaries_are_enforced() -> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-subsys-bounds").await?;
+    let p1 = server.create_project(&Uuid::new_v4().to_string(), "Subsys P1")?;
+
+    let mgr_role = server.store().create_role("p1-subsys-mgr")?;
+    server.grant(
+        mgr_role.id,
+        Permission::ProjectManagerWrite,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, mgr_cookie) = server.redeem_role_cookie(mgr_role.id).await?;
+
+    let p1_mgr_conv = server.store().create_conversation(&p1)?;
+    let notif_body = serde_json::to_string(&SetManagerBoardNotificationsRequest { enabled: true })?;
+    let notif_path = format!(
+        "/api/projects/{}/manager/conversations/{}/board-notifications",
+        p1.as_str(),
+        p1_mgr_conv.id.as_i64()
+    );
+    let notif_denied = http_request(
+        server.addr,
+        "PUT",
+        &notif_path,
+        Some(&mgr_cookie),
+        Some(&notif_body),
+    )
+    .await?;
+    assert_eq!(notif_denied.status, StatusCode::NOT_FOUND);
+
+    server.grant(
+        mgr_role.id,
+        Permission::ProjectBoardRead,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let notif_allowed = http_request(
+        server.addr,
+        "PUT",
+        &notif_path,
+        Some(&mgr_cookie),
+        Some(&notif_body),
+    )
+    .await?;
+    assert_eq!(notif_allowed.status, StatusCode::NO_CONTENT);
+
+    let catalog_denied = http_request(
+        server.addr,
+        "POST",
+        "/api/manager/catalog/refresh",
+        Some(&mgr_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(catalog_denied.status, StatusCode::FORBIDDEN);
+
+    let vm_read_role = server.store().create_role("p1-vm-read-only")?;
+    server.grant(
+        vm_read_role.id,
+        Permission::ProjectVmRead,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, vm_read_cookie) = server.redeem_role_cookie(vm_read_role.id).await?;
+    let imports_denied = http_request(
+        server.addr,
+        "GET",
+        &format!("/api/projects/{}/sessions/terminal-imports", p1.as_str()),
+        Some(&vm_read_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(imports_denied.status, StatusCode::NOT_FOUND);
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn worktree_creation_routes_require_worktrees_write() -> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-wt-bounds").await?;
+    let p1 = server.create_project(&Uuid::new_v4().to_string(), "WT P1")?;
+
+    let vm_role = server.store().create_role("p1-vm-use-only")?;
+    server.grant(
+        vm_role.id,
+        Permission::ProjectVmUse,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, vm_cookie) = server.redeem_role_cookie(vm_role.id).await?;
+
+    let wt_tab_body = serde_json::to_string(&OpenTabRequest::Launch {
+        entrypoint: None,
+        worktree_id: None,
+        branch: Some(String::from("feat/test")),
+        create_worktree: true,
+        cols: 80,
+        rows: 24,
+    })?;
+    let wt_tab_denied = http_request(
+        server.addr,
+        "POST",
+        &format!("/api/projects/{}/tabs", p1.as_str()),
+        Some(&vm_cookie),
+        Some(&wt_tab_body),
+    )
+    .await?;
+    assert_eq!(wt_tab_denied.status, StatusCode::NOT_FOUND);
+
+    let wt_session_body = serde_json::to_string(&CreateManagerConversationRequest {
+        harness: None,
+        model: None,
+        reasoning_effort: None,
+        worktree_id: None,
+        branch: Some(String::from("feat/session")),
+        create_worktree: true,
+    })?;
+    let wt_session_denied = http_request(
+        server.addr,
+        "POST",
+        &format!("/api/projects/{}/sessions/conversations", p1.as_str()),
+        Some(&vm_cookie),
+        Some(&wt_session_body),
+    )
+    .await?;
+    assert_eq!(wt_session_denied.status, StatusCode::NOT_FOUND);
+
+    let coding_conv =
+        server
+            .store()
+            .create_conversation_for_kind(&p1, ConversationKind::Coding, None)?;
+    let wt_update_body = serde_json::to_string(&UpdateSessionWorktreeRequest {
+        worktree_id: None,
+        branch: Some(String::from("feat/switch")),
+        create_worktree: true,
+    })?;
+    let wt_update_denied = http_request(
+        server.addr,
+        "PATCH",
+        &format!(
+            "/api/projects/{}/sessions/conversations/{}/worktree",
+            p1.as_str(),
+            coding_conv.id.as_i64()
+        ),
+        Some(&vm_cookie),
+        Some(&wt_update_body),
+    )
+    .await?;
+    assert_eq!(wt_update_denied.status, StatusCode::NOT_FOUND);
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn stop_vm_oracle_parity_and_running_session_delete_permission() -> Result<(), Box<dyn Error>>
+{
+    let server = LiveTestServer::start("beamshift-vm-stop-bounds").await?;
+    let p1 = server.create_project(&Uuid::new_v4().to_string(), "VM P1")?;
+    let p2 = server.create_project(&Uuid::new_v4().to_string(), "VM P2")?;
+
+    let mgr_role = server.store().create_role("p1-stop-mgr")?;
+    server.grant(
+        mgr_role.id,
+        Permission::ProjectManagerWrite,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, mgr_cookie) = server.redeem_role_cookie(mgr_role.id).await?;
+
+    let vm_role = server.store().create_role("p1-stop-vm")?;
+    server.grant(
+        vm_role.id,
+        Permission::ProjectVmUse,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, vm_cookie) = server.redeem_role_cookie(vm_role.id).await?;
+
+    let p2_conv = server.store().create_conversation(&p2)?;
+    let p1_mgr_conv = server.store().create_conversation(&p1)?;
+    let coding_conv =
+        server
+            .store()
+            .create_conversation_for_kind(&p1, ConversationKind::Coding, None)?;
+
+    insert_tracked_vm_with_id(
+        &server.fixture.context.manager_vms,
+        p2_conv.id,
+        VmId::new("vm-p2-secret-1"),
+        false,
+    )
+    .await;
+    insert_tracked_vm_with_id(
+        &server.fixture.context.manager_vms,
+        p1_mgr_conv.id,
+        VmId::new("vm-p1-mgr-1"),
+        false,
+    )
+    .await;
+    insert_tracked_vm_with_id(
+        &server.fixture.context.manager_vms,
+        coding_conv.id,
+        VmId::new("vm-p1-coding-1"),
+        false,
+    )
+    .await;
+
+    let stop_unauth = http_request(
+        server.addr,
+        "POST",
+        "/api/vms/vm-p2-secret-1/stop",
+        Some(&mgr_cookie),
+        None,
+    )
+    .await?;
+    let stop_missing = http_request(
+        server.addr,
+        "POST",
+        "/api/vms/vm-does-not-exist/stop",
+        Some(&mgr_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(stop_unauth.status, StatusCode::NOT_FOUND);
+    assert_eq!(stop_missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(stop_unauth.body, stop_missing.body);
+
+    let delete_path = format!(
+        "/api/projects/{}/sessions/conversations/{}",
+        p1.as_str(),
+        coding_conv.id.as_i64()
+    );
+    let delete_denied =
+        http_request(server.addr, "DELETE", &delete_path, Some(&vm_cookie), None).await?;
+    assert_eq!(delete_denied.status, StatusCode::NOT_FOUND);
+
+    let headless = http_request(
+        server.addr,
+        "GET",
+        "/api/sessions/headless",
+        Some(&vm_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(headless.status, StatusCode::OK);
+    assert!(!headless.body.contains("vm-p2-secret-1"));
+
+    let stop_own_mgr = http_request(
+        server.addr,
+        "POST",
+        "/api/vms/vm-p1-mgr-1/stop",
+        Some(&mgr_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(stop_own_mgr.status, StatusCode::OK);
+
+    server.grant(
+        vm_role.id,
+        Permission::ProjectVmStop,
+        PermissionScope::Project(p1),
+    )?;
+    let delete_allowed =
+        http_request(server.addr, "DELETE", &delete_path, Some(&vm_cookie), None).await?;
+    assert_eq!(delete_allowed.status, StatusCode::NO_CONTENT);
+
+    server.finish().await
+}
+
+async fn connect_ws_with_cookie(
+    url: String,
+    cookie: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    Box<dyn Error>,
+> {
+    let mut req = url.into_client_request()?;
+    let prev = req
+        .headers_mut()
+        .insert("Cookie", HeaderValue::from_str(cookie)?);
+    assert!(prev.is_none());
+    let (ws, _) = tokio_tungstenite::connect_async(req).await?;
+    Ok(ws)
+}
+
+async fn assert_ws_closes(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+) -> Result<(), Box<dyn Error>> {
+    let closed = timeout(Duration::from_secs(3), async {
+        while let Some(frame) = ws.next().await {
+            match frame {
+                Ok(WsMessage::Close(_)) | Err(_) => return true,
+                Ok(_) => {}
+            }
+        }
+        true
+    })
+    .await?;
+    assert!(closed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_revokes_on_role_permission_change_and_rejects_race_after_revoke()
+-> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-ws-role-revoke").await?;
+    let p1 = server.create_project("proj-ws-role-1", "WS Role 1")?;
+    let p2 = server.create_project("proj-ws-role-2", "WS Role 2")?;
+
+    let dash_role = server.store().create_role("dashboard-viewer")?;
+    server.grant(
+        dash_role.id,
+        Permission::HostDashboardRead,
+        PermissionScope::Global,
+    )?;
+    server.grant(
+        dash_role.id,
+        Permission::ProjectVmUse,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (link_id, cookie) = server.redeem_role_cookie(dash_role.id).await?;
+
+    let mut dash_ws =
+        connect_ws_with_cookie(format!("ws://{}/ws/dashboard", server.addr), &cookie).await?;
+    let mut events_ws = connect_ws_with_cookie(format!("ws://{}/ws", server.addr), &cookie).await?;
+    let hello = recv_server_message(&mut events_ws).await?;
+    assert!(matches!(hello, ServerMessage::Hello { .. }));
+
+    server
+        .fixture
+        .context
+        .bus
+        .push(ChangeSignal::for_project(ChangeTopic::Tabs, p2));
+    let ping = serde_json::to_string(&ClientMessage::Ping { seq: 42 })?;
+    events_ws.send(WsMessage::Text(ping.into())).await?;
+    assert_eq!(
+        recv_server_message(&mut events_ws).await?,
+        ServerMessage::Pong { seq: 42 }
+    );
+
+    server
+        .fixture
+        .context
+        .bus
+        .push(ChangeSignal::for_project(ChangeTopic::Tabs, p1.clone()));
+    assert_eq!(
+        recv_server_message(&mut events_ws).await?,
+        ServerMessage::Changed {
+            topic: WireTopic::Tabs,
+        }
+    );
+
+    let tab_guard = server.fixture.context.session_sockets.register(
+        SocketRegistration {
+            link_id,
+            role_id: dash_role.id,
+            session_id: beamshift_core::access::AuthSessionId::new(1)?,
+            required_check: SocketPermissionCheck::Tab {
+                owner: TabOwner::Project(p1.clone()),
+                is_local_shell: false,
+            },
+        },
+        &server.fixture.context.shutdown,
+    );
+    assert!(!tab_guard.token().is_cancelled());
+
+    server.revoke_perm(
+        dash_role.id,
+        Permission::HostDashboardRead,
+        PermissionScope::Global,
+    )?;
+    assert_ws_closes(&mut dash_ws).await?;
+
+    server.revoke_perm(
+        dash_role.id,
+        Permission::ProjectVmUse,
+        PermissionScope::Project(p1),
+    )?;
+    timeout(Duration::from_secs(3), tab_guard.token().cancelled()).await?;
+    assert!(tab_guard.token().is_cancelled());
+    drop(tab_guard);
+
+    let race_session = crate::auth_test_support::session_for_role(server.store(), dash_role.id)?;
+    let revoked = server
+        .store()
+        .revoke_access_link(race_session.session.link_id)?;
+    assert_eq!(revoked.link.id, race_session.session.link_id);
+    let race_res = register_and_verify_socket(
+        &server.fixture.context,
+        &race_session,
+        SocketPermissionCheck::EventsStream,
+        false,
+    )
+    .await;
+    match race_res {
+        Ok(_) => return Err("expected revoked session to fail pre-upgrade verification".into()),
+        Err(rejection) => assert_eq!(rejection, SocketUpgradeRejection::Unauthorized),
+    }
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn mcp_attenuation_fails_closed_on_unbound_cold_boot_and_restart_adoption()
+-> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-mcp-cold").await?;
+    let p1 = server.create_project("proj-mcp-cold", "MCP Cold")?;
+
+    let unbound_conv = server.store().create_conversation(&p1)?;
+    let unbound_file = server
+        .fixture
+        .context
+        .mcp_auth
+        .provision_manager_conversation(unbound_conv.id, &p1, None)
+        .await?;
+    let unbound_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&unbound_file)?)?;
+    let unbound_principal = server
+        .fixture
+        .context
+        .mcp_auth
+        .authenticate_live(&unbound_cfg.token)
+        .await?;
+    assert!(!unbound_principal.has_permission(McpPermission::BoardTasksRead));
+    assert!(!unbound_principal.has_permission(McpPermission::BoardTasksCreate));
+    assert!(!unbound_principal.has_permission(McpPermission::SchedulesManageOwn));
+
+    let unbound_tab_file = server
+        .fixture
+        .context
+        .mcp_auth
+        .provision_tab(
+            &TabId::new("unbound-cold-tab"),
+            &p1,
+            McpTabScope::ManualSession,
+            String::from("shell"),
+            None,
+        )
+        .await?;
+    let unbound_tab_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&unbound_tab_file)?)?;
+    let unbound_tab_principal = server
+        .fixture
+        .context
+        .mcp_auth
+        .authenticate_live(&unbound_tab_cfg.token)
+        .await?;
+    assert!(!unbound_tab_principal.has_permission(McpPermission::BoardTasksRead));
+    assert!(!unbound_tab_principal.has_permission(McpPermission::BoardTasksCreate));
+
+    let owner = server
+        .store()
+        .get_role_by_name(SEEDED_OWNER_ROLE_NAME)?
+        .ok_or("missing seeded owner role")?;
+    let (owner_link_id, _) = server.redeem_role_cookie(owner.id).await?;
+    let owner_perms = server
+        .store()
+        .effective_role_permissions(owner.id)?
+        .ok_or("missing owner permissions")?;
+    let owner_policy = McpAccessPolicy::bound(owner.id, Some(owner_link_id), owner_perms);
+    let adopt_conv = server.store().create_conversation(&p1)?;
+    let adopt_file = server
+        .fixture
+        .context
+        .mcp_auth
+        .provision_manager_conversation(adopt_conv.id, &p1, Some(&owner_policy))
+        .await?;
+    let adopt_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&adopt_file)?)?;
+
+    let signing_key = load_or_create_signing_key(&server.fixture.dir.path)?;
+    let restarted_broker = Arc::new(
+        McpTokenBroker::new(
+            String::from("http://127.0.0.1:0/mcp"),
+            signing_key,
+            server.fixture.context.guest_credentials.handle(),
+        )
+        .with_store(Arc::clone(&server.fixture.context.store)),
+    );
+    assert!(
+        restarted_broker
+            .adopt_conversation(adopt_conv.id, &p1, ConversationKind::Manager)
+            .await?
+    );
+    let adopted_principal = restarted_broker.authenticate_live(&adopt_cfg.token).await?;
+    assert!(!adopted_principal.has_permission(McpPermission::BoardTasksRead));
+    assert!(!adopted_principal.has_permission(McpPermission::BoardTasksCreate));
+    assert!(!adopted_principal.has_permission(McpPermission::SchedulesManageOwn));
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn mcp_attenuation_enforces_warm_downgrade_and_live_revocation() -> Result<(), Box<dyn Error>>
+{
+    let server = LiveTestServer::start("beamshift-mcp-live").await?;
+    let p1 = server.create_project("proj-mcp-1", "MCP P1")?;
+
+    let owner = server
+        .store()
+        .get_role_by_name(SEEDED_OWNER_ROLE_NAME)?
+        .ok_or("missing seeded owner role")?;
+    let (owner_link_id, _) = server.redeem_role_cookie(owner.id).await?;
+    let owner_perms = server
+        .store()
+        .effective_role_permissions(owner.id)?
+        .ok_or("missing owner permissions")?;
+
+    let warm_conv = server.store().create_conversation(&p1)?;
+    let owner_policy = McpAccessPolicy::bound(owner.id, Some(owner_link_id), owner_perms);
+    let warm_file = server
+        .fixture
+        .context
+        .mcp_auth
+        .provision_manager_conversation(warm_conv.id, &p1, Some(&owner_policy))
+        .await?;
+    let warm_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&warm_file)?)?;
+    let initial = server
+        .fixture
+        .context
+        .mcp_auth
+        .authenticate_live(&warm_cfg.token)
+        .await?;
+    assert!(initial.has_permission(McpPermission::BoardTasksCreate));
+
+    let restricted_role = server.store().create_role("mcp-board-ro")?;
+    server.grant(
+        restricted_role.id,
+        Permission::ProjectManagerWrite,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    server.grant(
+        restricted_role.id,
+        Permission::ProjectBoardRead,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (restricted_link_id, _) = server.redeem_role_cookie(restricted_role.id).await?;
+
+    server
+        .fixture
+        .context
+        .manager_vms
+        .record_conversation_access_binding(
+            warm_conv.id,
+            restricted_role.id,
+            Some(restricted_link_id),
+        )
+        .await;
+    let downgraded = server
+        .fixture
+        .context
+        .mcp_auth
+        .authenticate_live(&warm_cfg.token)
+        .await?;
+    assert!(downgraded.has_permission(McpPermission::BoardTasksRead));
+    assert!(!downgraded.has_permission(McpPermission::BoardTasksCreate));
+
+    server.revoke_perm(
+        restricted_role.id,
+        Permission::ProjectBoardRead,
+        PermissionScope::Project(p1),
+    )?;
+    let after_revoke = server
+        .fixture
+        .context
+        .mcp_auth
+        .authenticate_live(&warm_cfg.token)
+        .await?;
+    assert!(!after_revoke.has_permission(McpPermission::BoardTasksRead));
+
+    let revoked_link = server.store().revoke_access_link(restricted_link_id)?;
+    assert_eq!(revoked_link.link.id, restricted_link_id);
+    let revoked_auth = server
+        .fixture
+        .context
+        .mcp_auth
+        .authenticate_live(&warm_cfg.token)
+        .await;
+    assert!(matches!(revoked_auth, Err(McpAuthError::Revoked)));
+
+    let mcp_call_revoked = http_request_with_headers(
+        server.addr,
+        "POST",
+        MCP_API_PATH,
+        None,
+        &[("Authorization", &format!("Bearer {}", warm_cfg.token))],
+        Some(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+    )
+    .await?;
+    assert_eq!(mcp_call_revoked.status, StatusCode::UNAUTHORIZED);
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn mcp_bindings_propagate_on_conversation_fork_and_schedule_wake()
+-> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-mcp-prop").await?;
+    let p1 = server.create_project("proj-mcp-prop-1", "MCP Prop 1")?;
+    let p2 = server.create_project("proj-mcp-prop-2", "MCP Prop 2")?;
+
+    let role = server.store().create_role("mcp-fork-sched")?;
+    server.grant(
+        role.id,
+        Permission::ProjectManagerWrite,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    server.grant(
+        role.id,
+        Permission::ProjectManagerWrite,
+        PermissionScope::Project(p2.clone()),
+    )?;
+    let (link_id, cookie) = server.redeem_role_cookie(role.id).await?;
+
+    let src_conv = server.store().create_conversation(&p1)?;
+    let fork_body = serde_json::to_string(&TransferManagerConversationRequest {
+        target_project_id: p2.as_str().to_owned(),
+        mode: ManagerTransferModeWire::Fork,
+    })?;
+    let fork_resp = http_request(
+        server.addr,
+        "POST",
+        &format!(
+            "/api/projects/{}/manager/conversations/{}/transfer",
+            p1.as_str(),
+            src_conv.id.as_i64()
+        ),
+        Some(&cookie),
+        Some(&fork_body),
+    )
+    .await?;
+    assert_eq!(fork_resp.status, StatusCode::CREATED);
+    let forked: TransferManagerConversationResponse = serde_json::from_str(&fork_resp.body)?;
+    let forked_binding = server
+        .store()
+        .get_mcp_subject_binding(
+            McpSubjectKind::Conversation,
+            &forked.conversation.id.to_string(),
+        )?
+        .ok_or("expected forked conversation MCP binding")?;
+    assert_eq!(forked_binding.role_id, role.id);
+    assert_eq!(forked_binding.link_id, Some(link_id));
+
+    let sched_conv = server.store().create_conversation(&p1)?;
+    server.store().set_mcp_subject_binding(
+        McpSubjectKind::Schedule,
+        "701",
+        role.id,
+        Some(link_id),
+    )?;
+    server
+        .fixture
+        .context
+        .manager_vms
+        .bind_conversation_from_schedule(sched_conv.id, ScheduleId::new(701))
+        .await;
+    let bound_from_sched = server
+        .store()
+        .get_mcp_subject_binding(
+            McpSubjectKind::Conversation,
+            &sched_conv.id.as_i64().to_string(),
+        )?
+        .ok_or("expected conversation binding copied from schedule")?;
+    assert_eq!(bound_from_sched.role_id, role.id);
+
+    server
+        .fixture
+        .context
+        .manager_vms
+        .bind_conversation_from_schedule(sched_conv.id, ScheduleId::new(999_999))
+        .await;
+    assert!(
+        server
+            .store()
+            .get_mcp_subject_binding(
+                McpSubjectKind::Conversation,
+                &sched_conv.id.as_i64().to_string(),
+            )?
+            .is_none()
+    );
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn main_router_vm_bridge_routes_reject_unauthenticated_and_browser_cookie_only_calls()
+-> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-main-bridge-auth").await?;
+    let owner = server
+        .store()
+        .get_role_by_name(SEEDED_OWNER_ROLE_NAME)?
+        .ok_or("missing seeded owner role")?;
+    let (_, owner_cookie) = server.redeem_role_cookie(owner.id).await?;
+
+    let clipboard_copy = format!("{CLIPBOARD_API_PREFIX}{CLIPBOARD_COPY_SUBPATH}");
+    let vm_files_poll = format!("{VM_FILES_API_PREFIX}{VM_FILES_POLL_SUBPATH}");
+    let routes = [
+        (
+            "POST",
+            MCP_API_PATH,
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+        ),
+        ("GET", MCP_BOARD_EVENTS_API_PATH, None),
+        ("POST", clipboard_copy.as_str(), Some("clip")),
+        ("GET", vm_files_poll.as_str(), None),
+    ];
+
+    for (method, path, body) in routes {
+        let no_auth = http_request(server.addr, method, path, None, body).await?;
+        assert_eq!(no_auth.status, StatusCode::UNAUTHORIZED);
+
+        let cookie_only =
+            http_request(server.addr, method, path, Some(&owner_cookie), body).await?;
+        assert_eq!(cookie_only.status, StatusCode::UNAUTHORIZED);
+    }
+
+    server.finish().await
+}

@@ -30,6 +30,7 @@ mod manager_catalog;
 mod manager_sessions;
 mod migrations;
 mod namespaces;
+mod ownership;
 mod permission_cache;
 mod schedule;
 mod subagent;
@@ -141,6 +142,14 @@ impl SqliteStore {
     #[must_use]
     pub fn permission_cache(&self) -> &PermissionCache {
         &self.permission_cache
+    }
+
+    #[must_use]
+    pub fn effective_role_permissions_cached(
+        &self,
+        role_id: RoleId,
+    ) -> Option<Arc<EffectiveRolePermissions>> {
+        self.permission_cache.get_cached(role_id)
     }
 
     pub fn effective_role_permissions(

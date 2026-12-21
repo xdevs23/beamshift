@@ -14,7 +14,7 @@ use beamshift_contracts::{
     HarnessId, InvalidHarnessId, MAX_CONVERSATION_TITLE_CHARS, ReasoningEffortLevel,
 };
 use beamshift_core::attachment::StoredAttachment;
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
     BlockId, BlockPayload, BlockRef, ConversationId, LedgerStore, NewBlock, ReasoningEffort,
     RenderVersion, Role, StatusKind, TitleSource, TitleWriteGuard, TitleWriteOutcome,
@@ -708,7 +708,7 @@ async fn auto_title_backs_off_and_run_loop_wakes_on_retry_deadline() -> Result<(
     assert_eq!(ids.len(), 2);
 
     let loop_handle = generator.spawn();
-    fixture.bus.push(ChangeTopic::Ledger);
+    fixture.bus.push(ChangeSignal::new(ChangeTopic::Ledger));
 
     called.notified().await;
     called.notified().await;

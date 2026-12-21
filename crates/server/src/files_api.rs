@@ -24,6 +24,7 @@ use beamshift_contracts::{
     CheckPathsRequest, CheckPathsResponse, MAX_CHECK_PATH_BYTES, MAX_CHECK_PATHS_BATCH,
     MAX_CHECK_PATHS_TOTAL_BYTES, ResolvedPathEntry,
 };
+use beamshift_core::access::Permission;
 use beamshift_core::project::{ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner};
 use beamshift_core::worktree::{WorktreeId, WorktreeStore};
@@ -36,6 +37,8 @@ use tokio::task;
 use tokio_util::io::ReaderStream;
 use tracing::{error, warn};
 
+use crate::api::ApiError;
+use crate::auth::AuthenticatedSession;
 use crate::http_ranges::{
     FileRequestConditions, FileValidators, RangeResolution, ResolvedRange, set_header,
     unsatisfiable_content_range,
@@ -60,11 +63,22 @@ pub struct ServeFileQuery {
 }
 
 pub async fn open_project_file(
+    session: AuthenticatedSession,
     method: Method,
     headers: HeaderMap,
     State(context): State<Arc<ServerContext>>,
     Query(query): Query<OpenFileQuery>,
 ) -> Response {
+    if !session.allows_any_project(Permission::ProjectFilesRead)
+        && !session.allows_untargeted(Permission::HostScratchUse)
+    {
+        return ApiError::forbidden(
+            "forbidden",
+            "You do not have permission to perform this action.",
+        )
+        .into_response();
+    }
+
     let raw_path = query.path.unwrap_or_default();
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
@@ -77,7 +91,7 @@ pub async fn open_project_file(
     let target_input = trimmed.to_owned();
     let store = Arc::clone(&context.store);
     let resolved =
-        task::spawn_blocking(move || resolve_project_redirect(store.as_ref(), &target_input))
+        task::spawn_blocking(move || resolve_registered_file(store.as_ref(), &target_input))
             .await
             .unwrap_or(Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -85,35 +99,86 @@ pub async fn open_project_file(
             )));
 
     match resolved {
-        Ok(location) => match HeaderValue::from_str(&location) {
-            Ok(value) => (
-                StatusCode::TEMPORARY_REDIRECT,
-                [
-                    (LOCATION, value),
-                    (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-                ],
-            )
-                .into_response(),
-            Err(_) => text_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to encode project file redirect.",
-            ),
-        },
-        Err((host_status, host_msg)) => {
-            if let Some(response) =
-                try_stream_from_vm(&context, &method, &headers, query.tab.as_deref(), trimmed).await
+        Ok(file) => {
+            let owner_project_id = ProjectId::new(file.owner.project_id().to_owned());
+            if !session.allows_project(Permission::ProjectFilesRead, &owner_project_id) {
+                return file_unavailable_response();
+            }
+            let location = match format_registered_redirect(&file) {
+                Ok(location) => location,
+                Err((status, msg)) => return text_response(status, msg),
+            };
+            match HeaderValue::from_str(&location) {
+                Ok(value) => (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [
+                        (LOCATION, value),
+                        (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                    ],
+                )
+                    .into_response(),
+                Err(_) => text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to encode project file redirect.",
+                ),
+            }
+        }
+        Err((StatusCode::INTERNAL_SERVER_ERROR, host_msg)) => {
+            text_response(StatusCode::INTERNAL_SERVER_ERROR, host_msg)
+        }
+        Err(_) => {
+            if let Some(tab_id) = query
+                .tab
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                && let Some(response) =
+                    try_open_tab_file(&session, &context, &method, &headers, tab_id, trimmed).await
             {
                 return response;
             }
-            if let Some(response) =
-                try_stream_from_host_tab(&context, &method, &headers, query.tab.as_deref(), trimmed)
-                    .await
-            {
-                return response;
-            }
-            text_response(host_status, host_msg)
+            file_unavailable_response()
         }
     }
+}
+
+pub(crate) fn file_unavailable_response() -> Response {
+    ApiError::not_found("file_unavailable", "File is not available.").into_response()
+}
+
+async fn try_open_tab_file(
+    session: &AuthenticatedSession,
+    context: &ServerContext,
+    method: &Method,
+    headers: &HeaderMap,
+    tab_id: &str,
+    trimmed: &str,
+) -> Option<Response> {
+    let tab = match context.daemon.get_tab(&TabId::new(tab_id.to_owned())).await {
+        Ok(Some(tab)) => tab,
+        Ok(None) => return None,
+        Err(err) => {
+            warn!(tab = tab_id, %err, "failed to look up terminal tab while opening file");
+            return None;
+        }
+    };
+    let authorized = match (&tab.owner, tab.kind) {
+        (TabOwner::Project(project_id), TabKind::Vm) => {
+            session.allows_project(Permission::ProjectFilesRead, project_id)
+        }
+        (TabOwner::Project(project_id), TabKind::Local) => {
+            session.allows_project(Permission::ProjectFilesRead, project_id)
+                && session.allows_project(Permission::ProjectShellLocal, project_id)
+        }
+        (TabOwner::Scratch(_), _) => session.allows_untargeted(Permission::HostScratchUse),
+    };
+    if !authorized {
+        return Some(file_unavailable_response());
+    }
+    if tab.kind == TabKind::Vm {
+        return try_stream_from_vm(context, method, headers, &tab.id, trimmed).await;
+    }
+    try_stream_from_host_tab(method, headers, trimmed).await
 }
 
 async fn open_regular_file(path: PathBuf) -> Result<(File, fs::Metadata), OpenRegularFileError> {
@@ -161,18 +226,11 @@ pub(crate) fn path_basename(path: &Path) -> &str {
 }
 
 pub async fn check_tab_paths(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath(tab_id): AxumPath<String>,
     Json(payload): Json<CheckPathsRequest>,
 ) -> Response {
-    let paths = filter_check_paths(payload.paths);
-    if paths.is_empty() {
-        return Json(CheckPathsResponse {
-            existing: Vec::new(),
-        })
-        .into_response();
-    }
-
     let tab = match context.daemon.get_tab(&TabId::new(tab_id)).await {
         Ok(Some(tab)) => tab,
         Ok(None) => return text_response(StatusCode::NOT_FOUND, "Terminal tab not found."),
@@ -183,6 +241,17 @@ pub async fn check_tab_paths(
             );
         }
     };
+    if let Err(err) = session.require_tab_access(&tab) {
+        return err.into_response();
+    }
+
+    let paths = filter_check_paths(payload.paths);
+    if paths.is_empty() {
+        return Json(CheckPathsResponse {
+            existing: Vec::new(),
+        })
+        .into_response();
+    }
 
     let cwd = match resolve_tab_cwd(&context, &tab).await {
         Ok(cwd) => cwd,
@@ -380,12 +449,17 @@ fn check_host_paths(cwd: Option<&str>, paths: &[String]) -> Vec<ResolvedPathEntr
 }
 
 pub async fn serve_project_file(
+    session: AuthenticatedSession,
     method: Method,
     headers: HeaderMap,
     State(context): State<Arc<ServerContext>>,
     AxumPath((project_id, rel_path)): AxumPath<(String, String)>,
     Query(query): Query<ServeFileQuery>,
 ) -> Response {
+    let pid = ProjectId::new(project_id.clone());
+    if let Err(err) = session.require_project(Permission::ProjectFilesRead, &pid) {
+        return err.into_response();
+    }
     let store = Arc::clone(&context.store);
     let resolved = task::spawn_blocking(move || {
         resolve_project_file_path(store.as_ref(), &project_id, &rel_path)
@@ -406,12 +480,17 @@ pub async fn serve_project_file(
 }
 
 pub async fn serve_worktree_file(
+    session: AuthenticatedSession,
     method: Method,
     headers: HeaderMap,
     State(context): State<Arc<ServerContext>>,
     AxumPath((project_id, worktree_id, rel_path)): AxumPath<(String, String, String)>,
     Query(query): Query<ServeFileQuery>,
 ) -> Response {
+    let pid = ProjectId::new(project_id.clone());
+    if let Err(err) = session.require_project(Permission::ProjectFilesRead, &pid) {
+        return err.into_response();
+    }
     let store = Arc::clone(&context.store);
     let resolved = task::spawn_blocking(move || {
         resolve_worktree_file_path(store.as_ref(), &project_id, &worktree_id, &rel_path)
@@ -572,21 +651,10 @@ async fn serve_local_file_range(
 }
 
 async fn try_stream_from_host_tab(
-    context: &ServerContext,
     method: &Method,
     req_headers: &HeaderMap,
-    tab_param: Option<&str>,
     path: &str,
 ) -> Option<Response> {
-    let tab_id = tab_param.map(str::trim).filter(|id| !id.is_empty())?;
-    let tab = context
-        .daemon
-        .get_tab(&TabId::new(tab_id.to_owned()))
-        .await
-        .ok()??;
-    if tab.kind != TabKind::Local {
-        return None;
-    }
     let target = PathBuf::from(path);
     let canonical = task::spawn_blocking(move || resolve_existing_path(&target))
         .await
@@ -602,13 +670,10 @@ async fn try_stream_from_vm(
     context: &ServerContext,
     method: &Method,
     req_headers: &HeaderMap,
-    tab_param: Option<&str>,
+    tab_id: &TabId,
     path: &str,
 ) -> Option<Response> {
-    let tab_id = tab_param.map(str::trim).filter(|id| !id.is_empty())?;
-    let vm_token = context
-        .clipboard
-        .token_for_tab(&TabId::new(tab_id.to_owned()))?;
+    let vm_token = context.clipboard.token_for_tab(tab_id)?;
     if !context.vm_files.has_connected_vm(&vm_token) {
         return None;
     }
@@ -828,6 +893,14 @@ pub(crate) enum RedirectTarget {
     },
 }
 
+impl RedirectTarget {
+    pub(crate) fn project_id(&self) -> &str {
+        match self {
+            Self::Project(project_id) | Self::Worktree { project_id, .. } => project_id,
+        }
+    }
+}
+
 pub(crate) struct RegisteredFile {
     pub(crate) owner: RedirectTarget,
     pub(crate) rel_path: PathBuf,
@@ -897,23 +970,19 @@ pub(crate) fn resolve_registered_file(
     })
 }
 
-fn resolve_project_redirect(
-    store: &SqliteStore,
-    raw_path: &str,
-) -> Result<String, (StatusCode, &'static str)> {
-    let file = resolve_registered_file(store, raw_path)?;
+fn format_registered_redirect(file: &RegisteredFile) -> Result<String, (StatusCode, &'static str)> {
     let encoded_rel = encode_rel_path(&file.rel_path)?;
-    let base_url = match file.owner {
+    let base_url = match &file.owner {
         RedirectTarget::Project(project_id) => {
-            let encoded_id = encode_segment(&project_id);
+            let encoded_id = encode_segment(project_id);
             format!("/api/projects/{encoded_id}/files/{encoded_rel}")
         }
         RedirectTarget::Worktree {
             project_id,
             worktree_id,
         } => {
-            let encoded_id = encode_segment(&project_id);
-            let encoded_wt = encode_segment(&worktree_id);
+            let encoded_id = encode_segment(project_id);
+            let encoded_wt = encode_segment(worktree_id);
             format!("/api/projects/{encoded_id}/worktrees/{encoded_wt}/files/{encoded_rel}")
         }
     };

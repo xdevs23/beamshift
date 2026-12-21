@@ -7,11 +7,14 @@ use std::fmt;
 use std::future::Future;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_confined_fs::{ConfinedDir, ConfinedFileMoveError, ConfinedPathError};
+use beamshift_core::access::{
+    AccessLinkId, AccessStore, EffectiveRolePermissions, McpSubjectKind, Permission, RoleId,
+};
 use beamshift_core::board::{TaskId, TaskStatus, TaskTrack};
 use beamshift_core::ledger::{ConversationId, ConversationKind};
 use beamshift_core::mcp_auth::{
@@ -22,6 +25,7 @@ use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{MAX_SUBAGENT_DEPTH, SubagentAttenuationError, SubagentId};
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner, TabState};
 use beamshift_guest_wire::{MCP_API_PATH, MCP_BOARD_EVENTS_API_PATH, McpBridgeConfig};
+use beamshift_store::SqliteStore;
 use jsonwebtoken::errors::ErrorKind as JwtErrorKind;
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
@@ -273,6 +277,47 @@ fn warn_if_access_was_shared(path: &Path, previous_access: &PreviousAccess) {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct McpAccessPolicy {
+    pub role_id: Option<RoleId>,
+    pub link_id: Option<AccessLinkId>,
+    pub effective: Arc<EffectiveRolePermissions>,
+}
+
+impl McpAccessPolicy {
+    #[must_use]
+    pub fn bound(
+        role_id: RoleId,
+        link_id: Option<AccessLinkId>,
+        effective: Arc<EffectiveRolePermissions>,
+    ) -> Self {
+        Self {
+            role_id: Some(role_id),
+            link_id,
+            effective,
+        }
+    }
+
+    #[must_use]
+    pub fn fail_closed() -> Self {
+        Self {
+            role_id: None,
+            link_id: None,
+            effective: Arc::new(EffectiveRolePermissions::default()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveAccessBinding {
+    Role {
+        role_id: RoleId,
+        link_id: Option<AccessLinkId>,
+    },
+    FailClosed,
+    Unconstrained,
+}
+
 #[derive(Serialize, Deserialize)]
 struct JwtClaims {
     iss: String,
@@ -280,6 +325,10 @@ struct JwtClaims {
     sub: String,
     project_id: String,
     role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link_id: Option<i64>,
     author_label: String,
     perms: Vec<String>,
     tracks: Vec<String>,
@@ -297,6 +346,7 @@ struct ActiveSession {
     project_id: ProjectId,
     subject: McpSubject,
     role: McpRole,
+    access_binding: LiveAccessBinding,
     scoped_task_id: Option<TaskId>,
     subagent_depth: u32,
     active_tab: Option<TabId>,
@@ -308,6 +358,7 @@ struct SessionRegistration {
     jti: String,
     subject: McpSubject,
     role: McpRole,
+    access_binding: LiveAccessBinding,
     scoped_task_id: Option<TaskId>,
     subagent_depth: u32,
     project_id: ProjectId,
@@ -317,6 +368,7 @@ struct SessionRegistration {
 struct PendingProjectTab {
     project_id: ProjectId,
     author_label: String,
+    policy: Option<McpAccessPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +435,7 @@ impl SessionRegistry {
             project_id: reg.project_id,
             subject: reg.subject,
             role: reg.role,
+            access_binding: reg.access_binding,
             scoped_task_id: reg.scoped_task_id,
             subagent_depth: reg.subagent_depth,
             active_tab: Some(tab_id.clone()),
@@ -425,6 +478,7 @@ impl SessionRegistry {
             project_id: reg.project_id,
             subject: reg.subject,
             role: reg.role,
+            access_binding: reg.access_binding,
             scoped_task_id: reg.scoped_task_id,
             subagent_depth: reg.subagent_depth,
             active_tab: Some(tab_id.clone()),
@@ -468,6 +522,7 @@ impl SessionRegistry {
             project_id: reg.project_id,
             subject: reg.subject,
             role: reg.role,
+            access_binding: reg.access_binding,
             scoped_task_id: reg.scoped_task_id,
             subagent_depth: reg.subagent_depth,
             active_tab: None,
@@ -479,6 +534,27 @@ impl SessionRegistry {
                 conversation_id = conv_id.as_i64(),
                 "replaced an existing MCP manager session binding"
             );
+        }
+    }
+
+    fn update_manager_conversation_binding(
+        &mut self,
+        conv_id: ConversationId,
+        binding: LiveAccessBinding,
+    ) {
+        if let Some(jti) = self.jti_by_manager.get(&conv_id).cloned()
+            && let Some(session) = self.by_jti.get_mut(&jti)
+        {
+            session.access_binding = binding;
+        }
+        if let Some(subagent_ids) = self.subagents_by_manager.get(&conv_id).cloned() {
+            for subagent_id in subagent_ids {
+                if let Some(entry) = self.jti_by_subagent.get(&subagent_id)
+                    && let Some(session) = self.by_jti.get_mut(&entry.jti)
+                {
+                    session.access_binding = binding;
+                }
+            }
         }
     }
 
@@ -628,6 +704,7 @@ impl SessionRegistry {
             project_id: reg.project_id,
             subject: reg.subject,
             role: reg.role,
+            access_binding: reg.access_binding,
             scoped_task_id: reg.scoped_task_id,
             subagent_depth: reg.subagent_depth,
             active_tab: None,
@@ -649,9 +726,12 @@ impl SessionRegistry {
         parent_conversation_id: ConversationId,
         subagent_id: SubagentId,
         config_location: SubagentConfigLocation,
-        reg: SessionRegistration,
+        mut reg: SessionRegistration,
     ) -> Result<Option<SubagentConfigLocation>, McpAuthError> {
         let parent_subagent = self.validate_subagent_parent(parent, parent_conversation_id)?;
+        if let Some(parent_session) = self.by_jti.get(&parent.jti) {
+            reg.access_binding = parent_session.access_binding;
+        }
         Ok(self.insert_subagent_session(
             parent_conversation_id,
             parent_subagent,
@@ -667,7 +747,7 @@ impl SessionRegistry {
         parent_subagent: Option<SubagentId>,
         subagent_id: SubagentId,
         config_location: SubagentConfigLocation,
-        reg: SessionRegistration,
+        mut reg: SessionRegistration,
     ) -> Result<(), McpAuthError> {
         let Some(manager_jti) = self.jti_by_manager.get(&parent_conversation_id) else {
             return Err(McpAuthError::Revoked);
@@ -675,6 +755,7 @@ impl SessionRegistry {
         let Some(manager_session) = self.by_jti.get(manager_jti) else {
             return Err(McpAuthError::Revoked);
         };
+        let inherited_binding = manager_session.access_binding;
         if manager_session.project_id != reg.project_id || manager_session.role != reg.role {
             return Err(McpAuthError::InvalidClaims);
         }
@@ -695,6 +776,7 @@ impl SessionRegistry {
         } else if reg.subagent_depth != 1 {
             return Err(McpAuthError::InvalidClaims);
         }
+        reg.access_binding = inherited_binding;
         if self
             .insert_subagent_session(
                 parent_conversation_id,
@@ -747,6 +829,7 @@ impl SessionRegistry {
         tab_id: &TabId,
         project_id: &ProjectId,
         author_label: String,
+        policy: Option<McpAccessPolicy>,
     ) {
         if self.jti_by_tab.contains_key(tab_id) {
             return;
@@ -758,6 +841,7 @@ impl SessionRegistry {
                 PendingProjectTab {
                     project_id: project_id.clone(),
                     author_label,
+                    policy,
                 },
             )
             .is_some()
@@ -814,10 +898,148 @@ impl SessionRegistry {
     }
 }
 
+#[must_use]
+pub fn attenuate_mcp_permissions_for_role(
+    base: &[McpPermission],
+    effective: &EffectiveRolePermissions,
+    project_id: &ProjectId,
+) -> Vec<McpPermission> {
+    let can_read_board = effective.allows_project(Permission::ProjectBoardRead, project_id);
+    let can_write_board = effective.allows_project(Permission::ProjectBoardWrite, project_id);
+    let can_write_manager = effective.allows_project(Permission::ProjectManagerWrite, project_id);
+    base.iter()
+        .copied()
+        .filter(|perm| match perm {
+            McpPermission::BoardTasksRead
+            | McpPermission::BoardMilestonesRead
+            | McpPermission::BoardCommentsRead
+            | McpPermission::BoardEvidenceRead
+            | McpPermission::BoardRequestsRead
+            | McpPermission::BoardDraftsRead => can_read_board,
+            McpPermission::BoardTasksCreate
+            | McpPermission::BoardTasksEditFields
+            | McpPermission::BoardTasksMoveStatus
+            | McpPermission::BoardTasksSetTrack
+            | McpPermission::BoardMilestonesWrite
+            | McpPermission::BoardCommentsCreate
+            | McpPermission::BoardCommentsReply
+            | McpPermission::BoardEvidenceWrite
+            | McpPermission::BoardRequestsCreate
+            | McpPermission::BoardDraftsWrite
+            | McpPermission::BoardSnippetsWrite => can_write_board,
+            McpPermission::SchedulesManageOwn => can_write_manager,
+            McpPermission::SubagentsManage | McpPermission::SubagentSubmitResult => true,
+        })
+        .collect()
+}
+
+fn apply_access_policy(
+    principal: &mut McpPrincipal,
+    notify_enabled: &mut bool,
+    policy: Option<&McpAccessPolicy>,
+    fail_closed_when_missing: bool,
+) -> LiveAccessBinding {
+    match policy {
+        Some(policy) => {
+            principal.role_id = policy.role_id;
+            principal.link_id = policy.link_id;
+            let base: Vec<McpPermission> = principal.permissions.iter().copied().collect();
+            let attenuated = attenuate_mcp_permissions_for_role(
+                &base,
+                policy.effective.as_ref(),
+                &principal.project_id,
+            );
+            principal.permissions = attenuated.into_iter().collect();
+            if !policy
+                .effective
+                .allows_project(Permission::ProjectBoardRead, &principal.project_id)
+            {
+                *notify_enabled = false;
+            }
+            match policy.role_id {
+                Some(role_id) => LiveAccessBinding::Role {
+                    role_id,
+                    link_id: policy.link_id,
+                },
+                None if fail_closed_when_missing => LiveAccessBinding::FailClosed,
+                None => LiveAccessBinding::Unconstrained,
+            }
+        }
+        None if fail_closed_when_missing => {
+            let empty = EffectiveRolePermissions::default();
+            let base: Vec<McpPermission> = principal.permissions.iter().copied().collect();
+            principal.permissions =
+                attenuate_mcp_permissions_for_role(&base, &empty, &principal.project_id)
+                    .into_iter()
+                    .collect();
+            *notify_enabled = false;
+            LiveAccessBinding::FailClosed
+        }
+        None => LiveAccessBinding::Unconstrained,
+    }
+}
+
+fn enforce_live_access_binding(
+    mut principal: McpPrincipal,
+    binding: LiveAccessBinding,
+    store: &SqliteStore,
+) -> Result<McpPrincipal, McpAuthError> {
+    match binding {
+        LiveAccessBinding::Unconstrained => {
+            if let Some(role_id) = principal.role_id {
+                let link_id = principal.link_id;
+                return enforce_live_access_binding(
+                    principal,
+                    LiveAccessBinding::Role { role_id, link_id },
+                    store,
+                );
+            }
+            Ok(principal)
+        }
+        LiveAccessBinding::FailClosed => {
+            let empty = EffectiveRolePermissions::default();
+            let base: Vec<McpPermission> = principal.permissions.iter().copied().collect();
+            principal.permissions =
+                attenuate_mcp_permissions_for_role(&base, &empty, &principal.project_id)
+                    .into_iter()
+                    .collect();
+            principal.role_id = None;
+            principal.link_id = None;
+            Ok(principal)
+        }
+        LiveAccessBinding::Role { role_id, link_id } => {
+            if let Some(lid) = link_id {
+                let active = store
+                    .is_access_link_active(lid)
+                    .map_err(|_| McpAuthError::Revoked)?;
+                if !active {
+                    return Err(McpAuthError::Revoked);
+                }
+            }
+            let effective = store
+                .effective_role_permissions(role_id)
+                .map_err(|_| McpAuthError::Revoked)?
+                .ok_or(McpAuthError::Revoked)?;
+            let base: Vec<McpPermission> = principal.permissions.iter().copied().collect();
+            principal.permissions = attenuate_mcp_permissions_for_role(
+                &base,
+                effective.as_ref(),
+                &principal.project_id,
+            )
+            .into_iter()
+            .collect();
+            principal.role_id = Some(role_id);
+            principal.link_id = link_id;
+            Ok(principal)
+        }
+    }
+}
+
 pub struct McpTokenBroker {
     mcp_url: String,
     signing_key: McpSigningKey,
     credentials: GuestCredentialsHandle,
+    store: Option<Arc<SqliteStore>>,
     next_subagent_write_seq: AtomicU64,
     registry: Mutex<SessionRegistry>,
 }
@@ -833,9 +1055,71 @@ impl McpTokenBroker {
             mcp_url,
             signing_key,
             credentials,
+            store: None,
             next_subagent_write_seq: AtomicU64::new(1),
             registry: Mutex::new(SessionRegistry::default()),
         }
+    }
+
+    #[must_use]
+    pub fn with_store(mut self, store: Arc<SqliteStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    async fn resolve_persisted_subject_policy(
+        &self,
+        subject_kind: McpSubjectKind,
+        subject_id: String,
+    ) -> Option<McpAccessPolicy> {
+        let store = self.store.as_ref().map(Arc::clone)?;
+        let loaded = task::spawn_blocking(move || {
+            let binding = store.get_mcp_subject_binding(subject_kind, &subject_id)?;
+            let Some(binding) = binding else {
+                return Ok::<_, beamshift_store::StoreError>(None);
+            };
+            let Some(effective) = store.effective_role_permissions(binding.role_id)? else {
+                return Ok(None);
+            };
+            Ok(Some(McpAccessPolicy::bound(
+                binding.role_id,
+                binding.link_id,
+                effective,
+            )))
+        })
+        .await;
+        match loaded {
+            Ok(Ok(Some(policy))) => Some(policy),
+            Ok(Ok(None)) => Some(McpAccessPolicy::fail_closed()),
+            Ok(Err(err)) => {
+                warn!(
+                    subject_kind = subject_kind.as_str(),
+                    %err,
+                    "failed to load persisted MCP subject binding; failing closed"
+                );
+                Some(McpAccessPolicy::fail_closed())
+            }
+            Err(err) => {
+                warn!(
+                    subject_kind = subject_kind.as_str(),
+                    %err,
+                    "persisted MCP subject binding task failed; failing closed"
+                );
+                Some(McpAccessPolicy::fail_closed())
+            }
+        }
+    }
+
+    pub fn update_conversation_access_binding(
+        &self,
+        conv_id: ConversationId,
+        binding: Option<(RoleId, Option<AccessLinkId>)>,
+    ) {
+        let live_binding = match binding {
+            Some((role_id, link_id)) => LiveAccessBinding::Role { role_id, link_id },
+            None => LiveAccessBinding::FailClosed,
+        };
+        lock_unpoison(&self.registry).update_manager_conversation_binding(conv_id, live_binding);
     }
 
     fn allocate_subagent_write_seq(&self) -> u64 {
@@ -848,6 +1132,7 @@ impl McpTokenBroker {
         project_id: &ProjectId,
         scope: McpTabScope,
         author_label: String,
+        policy: Option<&McpAccessPolicy>,
     ) -> Result<PathBuf, McpAuthError> {
         let jti = Uuid::new_v4().to_string();
         let subject = McpSubject::Tab(tab_id.clone());
@@ -863,8 +1148,15 @@ impl McpTokenBroker {
         if let Some(task_id) = scoped_task_id {
             principal = principal.with_scoped_task(task_id);
         }
+        let mut notify_enabled = role != McpRole::ProjectManager;
+        let access_binding = apply_access_policy(
+            &mut principal,
+            &mut notify_enabled,
+            policy,
+            self.store.is_some(),
+        );
         let token = mint_jwt(&self.signing_key, &principal)?;
-        let payload = encode_config_json(&self.mcp_url, role != McpRole::ProjectManager, &token)?;
+        let payload = encode_config_json(&self.mcp_url, notify_enabled, &token)?;
         let provisioned = self
             .credentials
             .provision_host_file(
@@ -880,6 +1172,7 @@ impl McpTokenBroker {
                 jti,
                 subject,
                 role,
+                access_binding,
                 scoped_task_id,
                 subagent_depth: 0,
                 project_id: project_id.clone(),
@@ -893,6 +1186,7 @@ impl McpTokenBroker {
         &self,
         conv_id: ConversationId,
         project_id: &ProjectId,
+        policy: Option<&McpAccessPolicy>,
     ) -> Result<PathBuf, McpAuthError> {
         self.provision_conversation_session(
             conv_id,
@@ -900,6 +1194,7 @@ impl McpTokenBroker {
             McpSubject::ManagerConversation(conv_id),
             McpRole::ProjectManager,
             String::from("Project Manager"),
+            policy,
         )
         .await
     }
@@ -908,6 +1203,7 @@ impl McpTokenBroker {
         &self,
         conv_id: ConversationId,
         project_id: &ProjectId,
+        policy: Option<&McpAccessPolicy>,
     ) -> Result<PathBuf, McpAuthError> {
         self.provision_conversation_session(
             conv_id,
@@ -915,6 +1211,7 @@ impl McpTokenBroker {
             McpSubject::CodingConversation(conv_id),
             McpRole::ManualSession,
             String::from("Session"),
+            policy,
         )
         .await
     }
@@ -926,17 +1223,25 @@ impl McpTokenBroker {
         subject: McpSubject,
         role: McpRole,
         author_label: String,
+        policy: Option<&McpAccessPolicy>,
     ) -> Result<PathBuf, McpAuthError> {
         let jti = Uuid::new_v4().to_string();
-        let principal = McpPrincipal::for_role(
+        let mut principal = McpPrincipal::for_role(
             jti.clone(),
             subject.clone(),
             project_id.clone(),
             role,
             author_label,
         );
+        let mut notify_enabled = false;
+        let access_binding = apply_access_policy(
+            &mut principal,
+            &mut notify_enabled,
+            policy,
+            self.store.is_some(),
+        );
         let token = mint_jwt(&self.signing_key, &principal)?;
-        let payload = encode_config_json(&self.mcp_url, false, &token)?;
+        let payload = encode_config_json(&self.mcp_url, notify_enabled, &token)?;
         let provisioned = self
             .credentials
             .provision_host_file(
@@ -952,6 +1257,7 @@ impl McpTokenBroker {
                 jti,
                 subject,
                 role,
+                access_binding,
                 scoped_task_id: None,
                 subagent_depth: 0,
                 project_id: project_id.clone(),
@@ -1000,12 +1306,51 @@ impl McpTokenBroker {
         {
             return Err(McpAuthError::InvalidClaims);
         }
+        let access_binding = if let Some(store) = self.store.as_ref().map(Arc::clone) {
+            let subject_id = conv_id.as_i64().to_string();
+            let persisted = task::spawn_blocking(move || {
+                store.get_mcp_subject_binding(McpSubjectKind::Conversation, &subject_id)
+            })
+            .await;
+            match persisted {
+                Ok(Ok(Some(binding))) => LiveAccessBinding::Role {
+                    role_id: binding.role_id,
+                    link_id: binding.link_id,
+                },
+                Ok(Ok(None)) => LiveAccessBinding::FailClosed,
+                Ok(Err(err)) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        %err,
+                        "failed to load conversation MCP binding during adoption; failing closed"
+                    );
+                    LiveAccessBinding::FailClosed
+                }
+                Err(err) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        %err,
+                        "conversation MCP binding lookup task failed during adoption; failing closed"
+                    );
+                    LiveAccessBinding::FailClosed
+                }
+            }
+        } else {
+            match principal.role_id {
+                Some(role_id) => LiveAccessBinding::Role {
+                    role_id,
+                    link_id: principal.link_id,
+                },
+                None => LiveAccessBinding::Unconstrained,
+            }
+        };
         lock_unpoison(&self.registry).register_manager_conversation(
             conv_id,
             SessionRegistration {
                 jti: principal.jti,
                 subject: principal.sub,
                 role: principal.role,
+                access_binding,
                 scoped_task_id: principal.scoped_task_id,
                 subagent_depth: principal.subagent_depth,
                 project_id: principal.project_id,
@@ -1063,6 +1408,7 @@ impl McpTokenBroker {
                 jti: principal.jti,
                 subject: principal.sub,
                 role: principal.role,
+                access_binding: LiveAccessBinding::FailClosed,
                 scoped_task_id: principal.scoped_task_id,
                 subagent_depth: principal.subagent_depth,
                 project_id: principal.project_id,
@@ -1108,6 +1454,16 @@ impl McpTokenBroker {
             return;
         }
         if let Some(pending) = pending {
+            let resolved_policy = if self.store.is_some() {
+                self.resolve_persisted_subject_policy(
+                    McpSubjectKind::Tab,
+                    tab_id.as_str().to_owned(),
+                )
+                .await
+                .or(pending.policy)
+            } else {
+                pending.policy
+            };
             if let Err(err) = self
                 .attach_vm(
                     tab_id,
@@ -1115,6 +1471,7 @@ impl McpTokenBroker {
                     &pending.project_id,
                     McpTabScope::ManualSession,
                     pending.author_label,
+                    resolved_policy.as_ref(),
                 )
                 .await
             {
@@ -1137,6 +1494,7 @@ impl McpTokenBroker {
         project_id: &ProjectId,
         scope: McpTabScope,
         author_label: String,
+        policy: Option<&McpAccessPolicy>,
     ) -> Result<(), McpAuthError> {
         let jti = Uuid::new_v4().to_string();
         let subject = McpSubject::Vm(vm_id.to_owned());
@@ -1152,8 +1510,15 @@ impl McpTokenBroker {
         if let Some(task_id) = scoped_task_id {
             principal = principal.with_scoped_task(task_id);
         }
+        let mut notify_enabled = role != McpRole::ProjectManager;
+        let access_binding = apply_access_policy(
+            &mut principal,
+            &mut notify_enabled,
+            policy,
+            self.store.is_some(),
+        );
         let token = mint_jwt(&self.signing_key, &principal)?;
-        let payload = encode_config_json(&self.mcp_url, role != McpRole::ProjectManager, &token)?;
+        let payload = encode_config_json(&self.mcp_url, notify_enabled, &token)?;
 
         let provisioned = self
             .credentials
@@ -1174,6 +1539,7 @@ impl McpTokenBroker {
                 jti,
                 subject,
                 role,
+                access_binding,
                 scoped_task_id,
                 subagent_depth: 0,
                 project_id: project_id.clone(),
@@ -1309,6 +1675,9 @@ impl McpTokenBroker {
                 continue;
             };
             let author_label = tab.entrypoint.clone().unwrap_or_else(|| tab.label.clone());
+            let persisted_policy = self
+                .resolve_persisted_subject_policy(McpSubjectKind::Tab, tab.id.as_str().to_owned())
+                .await;
             if let Some(vm_id) = tab.vm_id.as_deref() {
                 if let Err(err) = self
                     .attach_vm(
@@ -1317,6 +1686,7 @@ impl McpTokenBroker {
                         project_id,
                         McpTabScope::ManualSession,
                         author_label,
+                        persisted_policy.as_ref(),
                     )
                     .await
                 {
@@ -1332,6 +1702,7 @@ impl McpTokenBroker {
                     &tab.id,
                     project_id,
                     author_label,
+                    persisted_policy,
                 );
             } else {
                 lock_unpoison(&self.registry).forget_pending_project_tab(&tab.id);
@@ -1362,22 +1733,59 @@ impl McpTokenBroker {
             .contains_key(&subagent_id)
     }
 
-    pub fn authenticate(&self, bearer_token: &str) -> Result<McpPrincipal, McpAuthError> {
+    fn authenticate_registered(
+        &self,
+        bearer_token: &str,
+    ) -> Result<(McpPrincipal, LiveAccessBinding), McpAuthError> {
         let principal = verify_jwt(&self.signing_key, bearer_token)?;
-        let active = {
+        let binding = {
             let reg = lock_unpoison(&self.registry);
-            reg.by_jti.get(&principal.jti).is_some_and(|session| {
-                session.project_id == principal.project_id
-                    && session.subject == principal.sub
-                    && session.role == principal.role
-                    && session.scoped_task_id == principal.scoped_task_id
-                    && session.subagent_depth == principal.subagent_depth
-            })
+            reg.by_jti
+                .get(&principal.jti)
+                .filter(|session| {
+                    session.project_id == principal.project_id
+                        && session.subject == principal.sub
+                        && session.role == principal.role
+                        && session.scoped_task_id == principal.scoped_task_id
+                        && session.subagent_depth == principal.subagent_depth
+                })
+                .map(|session| session.access_binding)
         };
-        if !active {
+        let Some(binding) = binding else {
             return Err(McpAuthError::Revoked);
+        };
+        Ok((principal, binding))
+    }
+
+    pub fn authenticate(&self, bearer_token: &str) -> Result<McpPrincipal, McpAuthError> {
+        let (principal, binding) = self.authenticate_registered(bearer_token)?;
+        if let Some(store) = self.store.as_deref() {
+            return enforce_live_access_binding(principal, binding, store);
+        }
+        if binding == LiveAccessBinding::FailClosed {
+            let mut attenuated = principal;
+            let empty = EffectiveRolePermissions::default();
+            let base: Vec<McpPermission> = attenuated.permissions.iter().copied().collect();
+            attenuated.permissions =
+                attenuate_mcp_permissions_for_role(&base, &empty, &attenuated.project_id)
+                    .into_iter()
+                    .collect();
+            attenuated.role_id = None;
+            attenuated.link_id = None;
+            return Ok(attenuated);
         }
         Ok(principal)
+    }
+
+    pub async fn authenticate_live(
+        self: &Arc<Self>,
+        bearer_token: &str,
+    ) -> Result<McpPrincipal, McpAuthError> {
+        let broker = Arc::clone(self);
+        let token = bearer_token.to_owned();
+        task::spawn_blocking(move || broker.authenticate(&token))
+            .await
+            .map_err(|source| McpAuthError::BlockingTask { source })?
     }
 
     pub async fn provision_subagent_in_confined_dir(
@@ -1439,6 +1847,7 @@ impl McpTokenBroker {
                 jti,
                 subject: principal.sub,
                 role: principal.role,
+                access_binding: LiveAccessBinding::FailClosed,
                 scoped_task_id: principal.scoped_task_id,
                 subagent_depth: principal.subagent_depth,
                 project_id: principal.project_id,
@@ -1643,6 +2052,8 @@ fn mint_jwt(
         sub: principal.sub.to_string(),
         project_id: principal.project_id.as_str().to_owned(),
         role: principal.role.as_str().to_owned(),
+        role_id: principal.role_id.map(RoleId::as_i64),
+        link_id: principal.link_id.map(AccessLinkId::as_i64),
         author_label: principal.author_label.clone(),
         perms: principal
             .permissions
@@ -1702,6 +2113,7 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
         .role
         .parse::<McpRole>()
         .map_err(|_| McpAuthError::InvalidClaims)?;
+    let (role_id, link_id) = parse_jwt_access_ids(&claims)?;
     let permissions: BTreeSet<McpPermission> = claims
         .perms
         .iter()
@@ -1771,6 +2183,8 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
         sub,
         project_id: ProjectId::new(claims.project_id),
         role,
+        role_id,
+        link_id,
         author_label: claims.author_label,
         scoped_task_id: claims.task_id.map(TaskId::new),
         subagent_depth: claims.subagent_depth,
@@ -1779,6 +2193,20 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
         allowed_target_statuses,
         allowed_subtask_target_statuses,
     })
+}
+
+fn parse_jwt_access_ids(
+    claims: &JwtClaims,
+) -> Result<(Option<RoleId>, Option<AccessLinkId>), McpAuthError> {
+    let role_id = claims
+        .role_id
+        .map(|raw| RoleId::new(raw).map_err(|_| McpAuthError::InvalidClaims))
+        .transpose()?;
+    let link_id = claims
+        .link_id
+        .map(|raw| AccessLinkId::new(raw).map_err(|_| McpAuthError::InvalidClaims))
+        .transpose()?;
+    Ok((role_id, link_id))
 }
 
 fn subagent_claims_within_role_bounds(

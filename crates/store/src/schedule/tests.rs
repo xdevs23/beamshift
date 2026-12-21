@@ -234,7 +234,7 @@ fn migration_v25_upgrades_v24_db_and_enforces_check_constraints() -> Result<(), 
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(39));
+    assert_eq!(status.schema_version, SchemaVersion::new(40));
     assert!(status.foreign_keys_enabled);
     let project = store
         .get_project(&ProjectId::new("proj-v24"))?

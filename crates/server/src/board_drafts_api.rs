@@ -17,18 +17,21 @@ use beamshift_contracts::{
     BoardDraftRecord, CreateBoardDraftRequest, DecideBoardDraftRequest, DraftDecisionActionWire,
     DraftKindWire, DraftStatusWire,
 };
+use beamshift_core::access::Permission;
 use beamshift_core::board::{BoardStore, MilestoneId, TaskId};
 use beamshift_core::board_draft::{
     BoardDraft, BoardDraftRejection, DraftDecision, DraftDecisionAction, DraftId, DraftKind,
     DraftStatus, DraftTarget, NewBoardDraft,
 };
 use beamshift_core::board_event::BoardEventActor;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::project::{ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_store::{SqliteStore, StoreError};
 use tokio::task;
 use tracing::{error, warn};
 
-use crate::board_api::BoardApiError;
+use crate::auth::AuthenticatedSession;
+use crate::board_api::{BoardApiError, require_board_entity_access, require_board_entity_project};
 use crate::board_relations_api::storage_task_failed;
 use crate::draft_storage::{
     OpenManagedDraftError, is_draft_inline_asset, open_managed_draft_file,
@@ -43,35 +46,64 @@ use crate::routes::ServerContext;
 const DRAFT_CONTENT_CSP: &str = "sandbox allow-scripts";
 
 pub async fn create_task_draft(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(task_id): Path<i64>,
     Json(payload): Json<CreateBoardDraftRequest>,
 ) -> Result<(StatusCode, Json<BoardDraftRecord>), BoardApiError> {
-    create_draft(&context, DraftTarget::Task(TaskId::new(task_id)), &payload).await
+    let tid = TaskId::new(task_id);
+    require_board_entity_access(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.task_project_id(tid),
+        || BoardApiError::not_found("task_not_found", format!("Task #{task_id} not found.")),
+    )
+    .await?;
+    create_draft(&context, DraftTarget::Task(tid), &payload).await
 }
 
 pub async fn create_milestone_draft(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(milestone_id): Path<i64>,
     Json(payload): Json<CreateBoardDraftRequest>,
 ) -> Result<(StatusCode, Json<BoardDraftRecord>), BoardApiError> {
-    create_draft(
-        &context,
-        DraftTarget::Milestone(MilestoneId::new(milestone_id)),
-        &payload,
+    let mid = MilestoneId::new(milestone_id);
+    require_board_entity_access(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.milestone_project_id(mid),
+        || {
+            BoardApiError::not_found(
+                "milestone_not_found",
+                format!("Milestone M{milestone_id} not found."),
+            )
+        },
     )
-    .await
+    .await?;
+    create_draft(&context, DraftTarget::Milestone(mid), &payload).await
 }
 
 pub async fn decide_draft(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<i64>,
     Json(payload): Json<DecideBoardDraftRequest>,
 ) -> Result<Json<BoardDraftRecord>, BoardApiError> {
+    let draft_id = DraftId::new(id);
+    require_board_entity_access(
+        &context.store,
+        &session,
+        Permission::ProjectBoardDecide,
+        move |store| store.board_draft_project_id(draft_id),
+        || BoardApiError::not_found("draft_not_found", "Draft not found."),
+    )
+    .await?;
     let decision = DraftDecision::new(wire_to_action(payload.action), &payload.feedback)
         .map_err(rejected_draft)?;
     let store = Arc::clone(&context.store);
-    let draft_id = DraftId::new(id);
     let decided = task::spawn_blocking(move || store.decide_board_draft(draft_id, &decision))
         .await
         .map_err(|err| storage_task_failed(&err))?
@@ -81,6 +113,7 @@ pub async fn decide_draft(
 }
 
 pub async fn serve_draft_content(
+    session: AuthenticatedSession,
     method: Method,
     headers: HeaderMap,
     State(context): State<Arc<ServerContext>>,
@@ -89,7 +122,15 @@ pub async fn serve_draft_content(
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
     let draft_id = DraftId::new(id);
+    let permissions = Arc::clone(&session.permissions);
     let opened = match task::spawn_blocking(move || {
+        let project_id = store
+            .board_draft_project_id(draft_id)
+            .map_err(|err| OpenDraftFileError::LoadDraft(Box::new(err)))?
+            .ok_or(OpenDraftFileError::DraftNotFound)?;
+        if !permissions.allows_project(Permission::ProjectBoardRead, &project_id) {
+            return Err(OpenDraftFileError::DraftNotFound);
+        }
         open_draft_content_file(store.as_ref(), &data_dir, draft_id)
     })
     .await
@@ -145,11 +186,20 @@ pub async fn serve_draft_content(
 }
 
 pub async fn delete_draft(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, BoardApiError> {
-    let store = Arc::clone(&context.store);
     let draft_id = DraftId::new(id);
+    let owner_project_id = require_board_entity_project(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.board_draft_project_id(draft_id),
+        || BoardApiError::not_found("draft_not_found", "Draft not found."),
+    )
+    .await?;
+    let store = Arc::clone(&context.store);
     let deleted = task::spawn_blocking(move || store.delete_board_draft(draft_id))
         .await
         .map_err(|err| storage_task_failed(&err))?
@@ -174,6 +224,10 @@ pub async fn delete_draft(
         }
     }
 
+    context.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Board,
+        owner_project_id,
+    ));
     Ok(StatusCode::NO_CONTENT)
 }
 

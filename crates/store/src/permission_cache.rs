@@ -119,6 +119,14 @@ impl PermissionCache {
         Ok(Some(entry))
     }
 
+    #[must_use]
+    pub(crate) fn get_cached(&self, role_id: RoleId) -> Option<Arc<EffectiveRolePermissions>> {
+        if self.mode == PermissionCacheMode::Disabled {
+            return None;
+        }
+        with_locked(&self.state, |state| state.entries.get(&role_id).cloned())
+    }
+
     pub(crate) fn invalidate_role(&self, role_id: RoleId) {
         with_locked(&self.state, |state| {
             state.entries.retain(|&id, _| id != role_id);

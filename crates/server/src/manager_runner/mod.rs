@@ -25,7 +25,7 @@ use beamshift_contracts::{
     HarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto, RecoverManagerTurnMode,
     SlashCommandDescriptor,
 };
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::imported_terminal_session::{
     ImportedTerminalSessionRecord, ImportedTerminalSessionStore,
 };
@@ -37,7 +37,7 @@ use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::{
     HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId, TurnReplayCursor, VmId,
 };
-use beamshift_core::project::ProjectStore;
+use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_harness::COMPACT_COMMAND_NAME;
 use beamshift_ledger::agency::{
     Agency, SessionActor, SessionError, WorkRequest, interrupted_recovery_batch, ratchet,
@@ -55,7 +55,7 @@ use crate::agentd_bridge::{
     AgentdBridgeError, AgentdBroker, RunCommandParams, RunTurnParams, SequencedTurnEvent,
 };
 use crate::board_events_api::pm_flush::{FlushOutcome, flush_board_notifications_for_conversation};
-use crate::bus::ChangeHub;
+use crate::bus::{ChangeHub, push_conversation_ledger, spawn_push_conversation_ledger};
 use crate::clock::current_unix_millis;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::filter_allowed_models;
@@ -82,6 +82,7 @@ const NIX_DOWNLOAD_QUANTIZE_BYTES: u64 = 1024 * 1024;
 
 struct ActiveTurnHandle {
     turn_id: TurnId,
+    project_id: Option<ProjectId>,
     harness: Option<HarnessId>,
     peer_id: Option<Uuid>,
     turn_accepted: bool,
@@ -334,6 +335,7 @@ impl ManagerRunner {
             let commands_cache = Arc::clone(&live_session_commands);
             let peers = Arc::clone(&peer_sessions);
             let bus = Arc::clone(&config.bus);
+            let store = Arc::clone(&config.store);
             config
                 .agentd
                 .set_commands_listener(Arc::new(move |conv_id, updated| match updated {
@@ -347,12 +349,12 @@ impl ManagerRunner {
                             fallback_harness,
                             commands,
                         ) {
-                            bus.push(ChangeTopic::Ledger);
+                            spawn_push_conversation_ledger(&store, &bus, conv_id);
                         }
                     }
                     None => {
                         if lock_unpoison(&commands_cache).clear(conv_id) {
-                            bus.push(ChangeTopic::Ledger);
+                            spawn_push_conversation_ledger(&store, &bus, conv_id);
                         }
                     }
                 }));
@@ -393,6 +395,11 @@ impl ManagerRunner {
     }
 
     #[must_use]
+    pub(crate) fn manager_vms(&self) -> &Arc<ManagerVmPool> {
+        &self.manager_vms
+    }
+
+    #[must_use]
     pub fn live_session_commands(
         &self,
         conv_id: ConversationId,
@@ -422,7 +429,7 @@ impl ManagerRunner {
             commands,
             expected_revision,
         ) {
-            self.bus.push(ChangeTopic::Ledger);
+            spawn_push_conversation_ledger(&self.store, &self.bus, conv_id);
         }
     }
 
@@ -444,12 +451,15 @@ impl ManagerRunner {
         let recovered =
             task::spawn_blocking(move || recover_conversations_in_store(&store, &adopted)).await;
         match recovered {
-            Ok(Ok(count)) if count > 0 => {
+            Ok(Ok(projects)) if !projects.is_empty() => {
                 info!(
-                    count,
+                    count = projects.len(),
                     "recovered interrupted manager conversations on startup"
                 );
-                self.bus.push(ChangeTopic::Ledger);
+                for project_id in projects {
+                    self.bus
+                        .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+                }
             }
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
@@ -567,7 +577,7 @@ impl ManagerRunner {
 
     pub async fn notify_background_work_changed(&self, conv_id: ConversationId) {
         self.sync_vm_busy_state(conv_id).await;
-        self.bus.push(ChangeTopic::Ledger);
+        push_conversation_ledger(&self.store, &self.bus, conv_id).await;
     }
 
     pub async fn can_be_woken_up(
@@ -693,7 +703,7 @@ impl ManagerRunner {
             .await;
 
         if had_active_work {
-            self.bus.push(ChangeTopic::Ledger);
+            push_conversation_ledger(&self.store, &self.bus, conv_id).await;
         }
         if had_active_work || outcome == StopOwningVmOutcome::Stopped {
             self.schedule_notify.notify_one();
@@ -876,7 +886,31 @@ impl ManagerRunner {
         }
     }
 
-    fn register_active_turn(&self, conv_id: ConversationId) -> ScheduledTurn {
+    async fn lookup_conversation_project_id(&self, conv_id: ConversationId) -> Option<ProjectId> {
+        let store = Arc::clone(&self.store);
+        match task::spawn_blocking(move || store.conversation_project_id(conv_id)).await {
+            Ok(Ok(project_id)) => project_id,
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "failed to look up conversation project_id"
+                );
+                None
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "conversation project_id lookup task failed"
+                );
+                None
+            }
+        }
+    }
+
+    async fn register_active_turn(&self, conv_id: ConversationId) -> ScheduledTurn {
+        let project_id = self.lookup_conversation_project_id(conv_id).await;
         let turn_id = TurnId::new(Uuid::new_v4().to_string());
         let turn_cancel = CancellationToken::new();
         let (done_tx, done_rx) = watch::channel(false);
@@ -887,6 +921,7 @@ impl ManagerRunner {
                     conv_id,
                     ActiveTurnHandle {
                         turn_id: turn_id.clone(),
+                        project_id: project_id.clone(),
                         harness: None,
                         peer_id: None,
                         turn_accepted: false,
@@ -905,7 +940,10 @@ impl ManagerRunner {
                 );
             }
         }
-        self.bus.push(ChangeTopic::Ledger);
+        if let Some(project_id) = project_id {
+            self.bus
+                .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+        }
         ScheduledTurn {
             guard: ActiveTurnGuard {
                 active_turns: Arc::clone(&self.active_turns),
@@ -919,13 +957,14 @@ impl ManagerRunner {
         }
     }
 
-    fn register_reattached_turn(
+    async fn register_reattached_turn(
         &self,
         conv_id: ConversationId,
         turn_id: TurnId,
         harness: HarnessId,
         peer_id: Uuid,
     ) -> ScheduledTurn {
+        let project_id = self.lookup_conversation_project_id(conv_id).await;
         let turn_cancel = CancellationToken::new();
         let (done_tx, done_rx) = watch::channel(false);
         {
@@ -935,6 +974,7 @@ impl ManagerRunner {
                     conv_id,
                     ActiveTurnHandle {
                         turn_id: turn_id.clone(),
+                        project_id: project_id.clone(),
                         harness: Some(harness),
                         peer_id: Some(peer_id),
                         turn_accepted: true,
@@ -953,7 +993,10 @@ impl ManagerRunner {
                 );
             }
         }
-        self.bus.push(ChangeTopic::Ledger);
+        if let Some(project_id) = project_id {
+            self.bus
+                .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+        }
         ScheduledTurn {
             guard: ActiveTurnGuard {
                 active_turns: Arc::clone(&self.active_turns),
@@ -1329,7 +1372,7 @@ impl ManagerRunner {
             Some(harness.clone()),
             primary.commands.clone(),
         ) {
-            self.bus.push(ChangeTopic::Ledger);
+            push_conversation_ledger(&self.store, &self.bus, conv_id).await;
         }
         if !primary.session_id.trim().is_empty() {
             let existing_vm_id = self
@@ -1374,8 +1417,9 @@ impl ManagerRunner {
         }
         if let Some(first_turn) = turns_to_reattach.first() {
             let first_turn_id = TurnId::new(first_turn.turn_id.clone());
-            let scheduled =
-                self.register_reattached_turn(conv_id, first_turn_id, harness.clone(), peer_id);
+            let scheduled = self
+                .register_reattached_turn(conv_id, first_turn_id, harness.clone(), peer_id)
+                .await;
             self.sync_vm_busy_state(conv_id).await;
             let runner = Arc::clone(self);
             let handle = self.tasks.spawn(async move {
@@ -1420,7 +1464,7 @@ impl ManagerRunner {
                 conversation_id = conv_id.as_i64(),
                 "recovered conversation whose reconnected VM had no active turn"
             );
-            self.bus.push(ChangeTopic::Ledger);
+            push_conversation_ledger(&self.store, &self.bus, conv_id).await;
         }
     }
 
@@ -1669,7 +1713,7 @@ impl ManagerRunner {
                 "no waiters listening for reattached manager turn"
             );
         }
-        self.bus.push(ChangeTopic::Ledger);
+        push_conversation_ledger(&self.store, &self.bus, conv_id).await;
 
         if !turn_cancel.is_cancelled() && !self.shutdown.is_cancelled() {
             self.wake(conv_id);
@@ -1704,7 +1748,7 @@ impl ManagerRunner {
                         if self.shutdown.is_cancelled() {
                             self.session.mark_turn_finished(conv_id).await;
                         } else {
-                            let scheduled = self.register_active_turn(conv_id);
+                            let scheduled = self.register_active_turn(conv_id).await;
                             turn_registered = true;
                             let runner = Arc::clone(self);
                             let handle = self.tasks.spawn(async move {
@@ -1747,7 +1791,7 @@ impl ManagerRunner {
         let notify_idle = cleared_wake && !turn_registered && !self.is_turn_running(conv_id);
         if notify_idle {
             self.sync_vm_busy_state(conv_id).await;
-            self.bus.push(ChangeTopic::Ledger);
+            push_conversation_ledger(&self.store, &self.bus, conv_id).await;
         }
         drop(stop_guard);
         drop(stop_lock);
@@ -1809,7 +1853,7 @@ impl ManagerRunner {
                     "no waiters listening for completed manager turn"
                 );
             }
-            self.bus.push(ChangeTopic::Ledger);
+            push_conversation_ledger(&self.store, &self.bus, conv_id).await;
 
             if panicked || turn_cancel.is_cancelled() || self.shutdown.is_cancelled() {
                 break;
@@ -1826,7 +1870,7 @@ impl ManagerRunner {
                             self.session.mark_turn_finished(conv_id).await;
                             None
                         } else {
-                            Some(self.register_active_turn(conv_id))
+                            Some(self.register_active_turn(conv_id).await)
                         }
                     }
                     Ok(_) => None,
@@ -1920,7 +1964,7 @@ impl ManagerRunner {
         let peer_id = started.lease.peer_id;
         let status_changed = mark_turn_accepted(&self.active_turns, conv_id, turn_id);
         if status_changed {
-            self.bus.push(ChangeTopic::Ledger);
+            push_conversation_ledger(&self.store, &self.bus, conv_id).await;
         }
 
         let state = self
@@ -2511,7 +2555,10 @@ impl ManagerRunner {
             if let Some(updated_trailing) = extract_trailing_user_prompt(&ctx.blocks) {
                 *trailing_prompt = updated_trailing;
             }
-            self.bus.push(ChangeTopic::Ledger);
+            self.bus.push(ChangeSignal::for_project(
+                ChangeTopic::Ledger,
+                ctx.conversation.project_id.clone(),
+            ));
         }
         Ok(())
     }
@@ -2802,9 +2849,9 @@ impl ManagerRunner {
 fn recover_conversations_in_store(
     store: &SqliteStore,
     adopted: &HashSet<ConversationId>,
-) -> Result<usize, StoreError> {
+) -> Result<Vec<ProjectId>, StoreError> {
     let conversations = store.list_all_conversations()?;
-    let mut recovered = 0usize;
+    let mut recovered_projects = Vec::new();
     for conversation in conversations {
         if adopted.contains(&conversation.id) {
             continue;
@@ -2814,11 +2861,12 @@ fn recover_conversations_in_store(
             conversation.id,
             RESTART_INTERRUPTED_TOOL_ERROR,
             true,
-        )? {
-            recovered += 1;
+        )? && !recovered_projects.contains(&conversation.project_id)
+        {
+            recovered_projects.push(conversation.project_id);
         }
     }
-    Ok(recovered)
+    Ok(recovered_projects)
 }
 
 fn recover_conversation_blocks(
@@ -2972,7 +3020,7 @@ fn apply_run_status_update(
     turn_id: &TurnId,
     mut next: ManagerRunStatusDto,
 ) {
-    let should_push = {
+    let push_project_id = {
         let mut guard = lock_unpoison(active_turns);
         let Some(handle) = guard
             .get_mut(&conv_id)
@@ -3003,10 +3051,10 @@ fn apply_run_status_update(
             None => true,
         };
         handle.run_status = Some(next);
-        should_push
+        should_push.then(|| handle.project_id.clone()).flatten()
     };
-    if should_push {
-        bus.push(ChangeTopic::Ledger);
+    if let Some(project_id) = push_project_id {
+        bus.push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
     }
 }
 
@@ -3146,6 +3194,7 @@ mod tests {
         (
             ActiveTurnHandle {
                 turn_id: turn_id.clone(),
+                project_id: Some(beamshift_core::project::ProjectId::new("proj-test")),
                 harness: None,
                 peer_id: None,
                 turn_accepted: false,

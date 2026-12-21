@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::project::ProjectId;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChangeTopic {
     System,
@@ -13,15 +15,45 @@ pub enum ChangeTopic {
     Schedules,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ChangeScope {
+    Global,
+    Projects,
+    Project(ProjectId),
+    Scratch,
+    HostCommands,
+    HostDashboard,
+    Catalog,
+    Voice,
+    Access,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeSignal {
     pub topic: ChangeTopic,
+    pub scope: ChangeScope,
 }
 
 impl ChangeSignal {
     #[must_use]
     pub const fn new(topic: ChangeTopic) -> Self {
-        Self { topic }
+        Self {
+            topic,
+            scope: ChangeScope::Global,
+        }
+    }
+
+    #[must_use]
+    pub const fn scoped(topic: ChangeTopic, scope: ChangeScope) -> Self {
+        Self { topic, scope }
+    }
+
+    #[must_use]
+    pub const fn for_project(topic: ChangeTopic, project_id: ProjectId) -> Self {
+        Self {
+            topic,
+            scope: ChangeScope::Project(project_id),
+        }
     }
 }
 

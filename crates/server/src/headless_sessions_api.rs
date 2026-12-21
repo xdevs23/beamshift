@@ -7,6 +7,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use beamshift_contracts::{HeadlessSessionStatusWire, HeadlessSessionSummary};
+use beamshift_core::access::Permission;
 use beamshift_core::ledger::{
     Conversation, ConversationId, ConversationKind, ConversationSummary, LedgerStore,
 };
@@ -18,6 +19,7 @@ use tokio::task;
 use tracing::error;
 
 use crate::api::ApiError;
+use crate::auth::AuthenticatedSession;
 use crate::manager_records::stored_config_to_conversation_config;
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::ManagedVmSnapshot;
@@ -26,14 +28,27 @@ use crate::scratch_cleanup::load_project_roots;
 use crate::vms;
 
 pub async fn list_headless_sessions(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<Vec<HeadlessSessionSummary>>, ApiError> {
     let vm_snapshots = context.manager_vms.live_vm_snapshots().await;
     let store = Arc::clone(&context.store);
     let manager_runner = Arc::clone(&context.manager_runner);
+    let permissions = Arc::clone(&session.permissions);
 
     let result = task::spawn_blocking(move || {
-        collect_headless_sessions(&store, &manager_runner, &vm_snapshots)
+        let sessions = collect_headless_sessions(&store, &manager_runner, &vm_snapshots)?;
+        Ok::<_, ApiError>(
+            sessions
+                .into_iter()
+                .filter(|item| {
+                    permissions.allows_project(
+                        Permission::ProjectVmRead,
+                        &ProjectId::new(item.project_id.clone()),
+                    )
+                })
+                .collect(),
+        )
     })
     .await;
     let sessions = match result {
@@ -357,7 +372,8 @@ mod tests {
             .manager_runner
             .wake(running_no_vm_no_harness.id);
 
-        let response = list_headless_sessions(State(Arc::clone(&fixture.context)))
+        let owner = crate::auth_test_support::owner_session(&fixture.context.store)?;
+        let response = list_headless_sessions(owner, State(Arc::clone(&fixture.context)))
             .await?
             .0;
         assert_eq!(response.len(), 3);
@@ -483,7 +499,8 @@ mod tests {
         )
         .await;
 
-        let response = list_headless_sessions(State(Arc::clone(&fixture.context)))
+        let owner = crate::auth_test_support::owner_session(&fixture.context.store)?;
+        let response = list_headless_sessions(owner, State(Arc::clone(&fixture.context)))
             .await?
             .0;
         assert_eq!(response.len(), 1);

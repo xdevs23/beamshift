@@ -10,19 +10,22 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
 use beamshift_contracts::{ApiErrorResponse, ManagerAttachmentUploadResponse};
+use beamshift_core::access::Permission;
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_store::SqliteStore;
 use tokio::task;
 use tracing::{error, warn};
 
+use crate::api::ApiError;
 use crate::attachment_name::{AttachmentFileName, AttachmentNameHeaderError};
 use crate::attachment_serving::{
     AttachmentDownloadQuery, ServeConfinedAttachmentError, serve_confined_attachment,
 };
+use crate::auth::AuthenticatedSession;
 use crate::manager_attachments::{
     ManagerAttachmentDeleteError, ManagerAttachmentResolveError, ManagerAttachmentStore,
-    ManagerAttachmentStoreError, WORKSPACE_ATTACHMENTS_DIR,
+    ManagerAttachmentStoreError, StagedAttachmentSurface, WORKSPACE_ATTACHMENTS_DIR,
 };
 use crate::manager_vm::workspace_dir_for;
 use crate::routes::ServerContext;
@@ -58,6 +61,7 @@ impl FromRef<Arc<ServerContext>> for ManagerStagedAttachmentServeState {
 }
 
 pub enum ManagerAttachmentApiError {
+    Auth(ApiError),
     MissingFileName,
     UnreadableFileName,
     InvalidProjectId,
@@ -73,6 +77,7 @@ pub enum ManagerAttachmentApiError {
 impl ManagerAttachmentApiError {
     const fn status(&self) -> StatusCode {
         match self {
+            Self::Auth(err) => err.status_code(),
             Self::MissingFileName
             | Self::UnreadableFileName
             | Self::InvalidProjectId
@@ -87,6 +92,7 @@ impl ManagerAttachmentApiError {
 
     const fn code(&self) -> &'static str {
         match self {
+            Self::Auth(err) => err.error_code(),
             Self::MissingFileName => "missing_file_name",
             Self::UnreadableFileName => "unreadable_file_name",
             Self::InvalidProjectId => "invalid_project_id",
@@ -100,8 +106,9 @@ impl ManagerAttachmentApiError {
         }
     }
 
-    const fn message(&self) -> &'static str {
+    fn message(&self) -> &str {
         match self {
+            Self::Auth(err) => err.message(),
             Self::MissingFileName => "Missing file name header",
             Self::UnreadableFileName => "Invalid file name",
             Self::InvalidProjectId => "Invalid project identifier",
@@ -129,9 +136,48 @@ impl IntoResponse for ManagerAttachmentApiError {
     }
 }
 
-pub async fn upload_attachment(
+pub async fn upload_manager_attachment(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath(project_id): AxumPath<String>,
+    request: Request,
+) -> Result<Json<ManagerAttachmentUploadResponse>, ManagerAttachmentApiError> {
+    let project_id = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectManagerWrite, &project_id)
+        .map_err(ManagerAttachmentApiError::Auth)?;
+    upload_attachment_inner(
+        &context,
+        StagedAttachmentSurface::Manager,
+        project_id,
+        request,
+    )
+    .await
+}
+
+pub async fn upload_session_attachment(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    AxumPath(project_id): AxumPath<String>,
+    request: Request,
+) -> Result<Json<ManagerAttachmentUploadResponse>, ManagerAttachmentApiError> {
+    let project_id = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectVmUse, &project_id)
+        .map_err(ManagerAttachmentApiError::Auth)?;
+    upload_attachment_inner(
+        &context,
+        StagedAttachmentSurface::Sessions,
+        project_id,
+        request,
+    )
+    .await
+}
+
+async fn upload_attachment_inner(
+    context: &ServerContext,
+    surface: StagedAttachmentSurface,
+    project_id: ProjectId,
     request: Request,
 ) -> Result<Json<ManagerAttachmentUploadResponse>, ManagerAttachmentApiError> {
     let filename =
@@ -139,12 +185,11 @@ pub async fn upload_attachment(
             AttachmentNameHeaderError::Missing => ManagerAttachmentApiError::MissingFileName,
             AttachmentNameHeaderError::Unreadable => ManagerAttachmentApiError::UnreadableFileName,
         })?;
-    let project_id = ProjectId::new(project_id);
     ensure_project_exists_in_store(&context.store, &project_id).await?;
 
     let staged = context
         .manager_attachments
-        .store(&project_id, &filename, request.into_body())
+        .store(surface, &project_id, &filename, request.into_body())
         .await
         .map_err(|err| match err {
             ManagerAttachmentStoreError::InvalidProjectId => {
@@ -167,19 +212,60 @@ pub async fn upload_attachment(
     }))
 }
 
-pub async fn serve_staged_attachment(
+pub async fn serve_manager_staged_attachment(
+    session: AuthenticatedSession,
     State(state): State<ManagerStagedAttachmentServeState>,
     AxumPath((project_id, attachment_id)): AxumPath<(String, String)>,
     Query(query): Query<AttachmentDownloadQuery>,
 ) -> Result<Response, ManagerAttachmentApiError> {
     let project_id = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectManagerRead, &project_id)
+        .map_err(ManagerAttachmentApiError::Auth)?;
+    serve_staged_attachment_inner(
+        &state,
+        StagedAttachmentSurface::Manager,
+        project_id,
+        attachment_id,
+        query,
+    )
+    .await
+}
+
+pub async fn serve_session_staged_attachment(
+    session: AuthenticatedSession,
+    State(state): State<ManagerStagedAttachmentServeState>,
+    AxumPath((project_id, attachment_id)): AxumPath<(String, String)>,
+    Query(query): Query<AttachmentDownloadQuery>,
+) -> Result<Response, ManagerAttachmentApiError> {
+    let project_id = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectVmRead, &project_id)
+        .map_err(ManagerAttachmentApiError::Auth)?;
+    serve_staged_attachment_inner(
+        &state,
+        StagedAttachmentSurface::Sessions,
+        project_id,
+        attachment_id,
+        query,
+    )
+    .await
+}
+
+async fn serve_staged_attachment_inner(
+    state: &ManagerStagedAttachmentServeState,
+    surface: StagedAttachmentSurface,
+    project_id: ProjectId,
+    attachment_id: String,
+    query: AttachmentDownloadQuery,
+) -> Result<Response, ManagerAttachmentApiError> {
     ensure_project_exists_in_store(&state.store, &project_id).await?;
 
     let manager_attachments = Arc::clone(&state.manager_attachments);
     let pid_for_open = project_id.clone();
     let aid_for_open = attachment_id.clone();
     let opened = task::spawn_blocking(move || {
-        manager_attachments.open_pending(&pid_for_open, &aid_for_open)
+        manager_attachments.open_pending(surface, &pid_for_open, &aid_for_open)
     })
     .await
     .map_err(|err| {
@@ -257,14 +343,51 @@ pub async fn serve_staged_attachment(
         })
 }
 
-pub async fn delete_attachment(
+pub async fn delete_manager_attachment(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath((project_id, attachment_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ManagerAttachmentApiError> {
     let project_id = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectManagerWrite, &project_id)
+        .map_err(ManagerAttachmentApiError::Auth)?;
+    delete_attachment_inner(
+        &context,
+        StagedAttachmentSurface::Manager,
+        &project_id,
+        &attachment_id,
+    )
+    .await
+}
+
+pub async fn delete_session_attachment(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    AxumPath((project_id, attachment_id)): AxumPath<(String, String)>,
+) -> Result<StatusCode, ManagerAttachmentApiError> {
+    let project_id = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectVmUse, &project_id)
+        .map_err(ManagerAttachmentApiError::Auth)?;
+    delete_attachment_inner(
+        &context,
+        StagedAttachmentSurface::Sessions,
+        &project_id,
+        &attachment_id,
+    )
+    .await
+}
+
+async fn delete_attachment_inner(
+    context: &ServerContext,
+    surface: StagedAttachmentSurface,
+    project_id: &ProjectId,
+    attachment_id: &str,
+) -> Result<StatusCode, ManagerAttachmentApiError> {
     context
         .manager_attachments
-        .delete(&project_id, &attachment_id)
+        .delete(surface, project_id, attachment_id)
         .await
         .map_err(|err| match err {
             ManagerAttachmentDeleteError::InvalidProjectId => {
@@ -282,13 +405,18 @@ pub async fn delete_attachment(
 }
 
 pub async fn serve_conversation_attachment(
+    session: AuthenticatedSession,
     State(state): State<ManagerAttachmentServeState>,
     AxumPath((project_id, raw_conv_id, name)): AxumPath<(String, i64, String)>,
     Query(query): Query<AttachmentDownloadQuery>,
 ) -> Result<Response, ManagerAttachmentApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectManagerRead, &pid)
+        .map_err(ManagerAttachmentApiError::Auth)?;
     serve_conversation_attachment_for_kind(
         state,
-        project_id,
+        pid,
         raw_conv_id,
         name,
         query,
@@ -298,13 +426,18 @@ pub async fn serve_conversation_attachment(
 }
 
 pub async fn serve_session_conversation_attachment(
+    session: AuthenticatedSession,
     State(state): State<ManagerAttachmentServeState>,
     AxumPath((project_id, raw_conv_id, name)): AxumPath<(String, i64, String)>,
     Query(query): Query<AttachmentDownloadQuery>,
 ) -> Result<Response, ManagerAttachmentApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectVmRead, &pid)
+        .map_err(ManagerAttachmentApiError::Auth)?;
     serve_conversation_attachment_for_kind(
         state,
-        project_id,
+        pid,
         raw_conv_id,
         name,
         query,
@@ -315,13 +448,12 @@ pub async fn serve_session_conversation_attachment(
 
 async fn serve_conversation_attachment_for_kind(
     state: ManagerAttachmentServeState,
-    project_id: String,
+    project_id: ProjectId,
     raw_conv_id: i64,
     name: String,
     query: AttachmentDownloadQuery,
     expected_kind: ConversationKind,
 ) -> Result<Response, ManagerAttachmentApiError> {
-    let project_id = ProjectId::new(project_id);
     let conv_id = ConversationId::new(raw_conv_id);
     let display_name = resolve_conversation_attachment_display_name(
         &state.store,
@@ -461,12 +593,14 @@ mod tests {
 
     use crate::attachment_name::AttachmentFileName;
     use crate::attachment_serving::AttachmentDownloadQuery;
-    use crate::manager_attachments::{ManagerAttachmentStore, WORKSPACE_ATTACHMENTS_DIR};
+    use crate::manager_attachments::{
+        ManagerAttachmentStore, StagedAttachmentSurface, WORKSPACE_ATTACHMENTS_DIR,
+    };
     use crate::manager_vm::workspace_dir_for;
 
     use super::{
         ManagerAttachmentServeState, ManagerStagedAttachmentServeState,
-        serve_conversation_attachment, serve_staged_attachment,
+        serve_conversation_attachment, serve_manager_staged_attachment,
     };
 
     struct TempDirGuard {
@@ -501,7 +635,14 @@ mod tests {
         name: &str,
         download: Option<&str>,
     ) -> Response {
+        let session = match crate::auth_test_support::owner_session(&state.store) {
+            Ok(session) => session,
+            Err(err) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+            }
+        };
         serve_conversation_attachment(
+            session,
             State(state),
             AxumPath((project_id.as_str().to_owned(), conv_id, name.to_owned())),
             Query(AttachmentDownloadQuery {
@@ -707,7 +848,14 @@ mod tests {
         attachment_id: &str,
         download: Option<&str>,
     ) -> Response {
-        serve_staged_attachment(
+        let session = match crate::auth_test_support::owner_session(&state.store) {
+            Ok(session) => session,
+            Err(err) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+            }
+        };
+        serve_manager_staged_attachment(
+            session,
             State(state),
             AxumPath((project_id.as_str().to_owned(), attachment_id.to_owned())),
             Query(AttachmentDownloadQuery {
@@ -733,6 +881,7 @@ mod tests {
 
         let png = manager_attachments
             .store(
+                StagedAttachmentSurface::Manager,
                 &fx.project_a,
                 &AttachmentFileName::sanitized_from_client_name("preview.png"),
                 Body::from(b"\x89PNG\r\n\x1a\nstaged-png".to_vec()),
@@ -741,6 +890,7 @@ mod tests {
             .map_err(std::io::Error::other)?;
         let svg = manager_attachments
             .store(
+                StagedAttachmentSurface::Manager,
                 &fx.project_a,
                 &AttachmentFileName::sanitized_from_client_name("diagram.svg"),
                 Body::from(b"\x3csvg onload=alert(1)\x3e\x3c/svg\x3e".to_vec()),
@@ -802,7 +952,7 @@ mod tests {
         }
 
         manager_attachments
-            .delete(&fx.project_a, &png.id)
+            .delete(StagedAttachmentSurface::Manager, &fx.project_a, &png.id)
             .await
             .map_err(std::io::Error::other)?;
         assert_eq!(

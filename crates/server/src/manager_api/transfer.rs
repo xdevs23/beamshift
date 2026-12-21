@@ -13,7 +13,8 @@ use beamshift_contracts::{
     ManagerAttachmentUploadResponse, ManagerTransferModeWire, TransferManagerConversationRequest,
     TransferManagerConversationResponse,
 };
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::access::Permission;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
     Conversation, ConversationId, ConversationKind, DemotedQueuedMessage, LedgerStore,
 };
@@ -24,8 +25,9 @@ use tokio::task;
 use tracing::{error, warn};
 
 use super::{ManagerApiError, ensure_project_exists, load_project_conversation, run_storage};
+use crate::auth::AuthenticatedSession;
 use crate::bus::ChangeHub;
-use crate::manager_attachments::ManagerAttachmentStore;
+use crate::manager_attachments::{ManagerAttachmentStore, StagedAttachmentSurface};
 use crate::manager_records::conversation_to_dto;
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::{ConversationDirScope, ManagerVmPool};
@@ -72,9 +74,18 @@ pub(super) struct TransferOutcome {
 
 pub async fn transfer_conversation(
     State(context): State<Arc<ServerContext>>,
+    session: AuthenticatedSession,
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Json(payload): Json<TransferManagerConversationRequest>,
 ) -> Result<(StatusCode, Json<TransferManagerConversationResponse>), ManagerApiError> {
+    let source_project_id = ProjectId::new(project_id);
+    let target_project_id = ProjectId::new(payload.target_project_id);
+    session
+        .require_project(Permission::ProjectManagerWrite, &source_project_id)
+        .map_err(ManagerApiError::Auth)?;
+    session
+        .require_project(Permission::ProjectManagerWrite, &target_project_id)
+        .map_err(ManagerApiError::Auth)?;
     let runtime = TransferRuntime {
         store: &context.store,
         manager_runner: &context.manager_runner,
@@ -85,12 +96,20 @@ pub async fn transfer_conversation(
         project_lifecycle_lock: &context.project_lifecycle_lock,
     };
     let request = TransferRequest {
-        source_project_id: ProjectId::new(project_id),
+        source_project_id,
         conv_id: ConversationId::new(raw_conv_id),
-        target_project_id: ProjectId::new(payload.target_project_id),
+        target_project_id,
         mode: ConversationTransferMode::from(payload.mode),
     };
     let outcome = transfer_project_conversation(&runtime, request).await?;
+    context
+        .manager_vms
+        .record_conversation_access_binding(
+            outcome.conversation.id,
+            session.session.role_id,
+            Some(session.session.link_id),
+        )
+        .await;
     Ok((
         outcome.status,
         Json(TransferManagerConversationResponse {
@@ -152,6 +171,7 @@ async fn move_project_conversation_runtime(
     let store = Arc::clone(runtime.store);
     let manager_vms = Arc::clone(runtime.manager_vms);
     let runner_for_cleanup = Arc::clone(runtime.manager_runner);
+    let move_source_project_id = source_project_id.clone();
     let move_target_project_id = target_project_id.clone();
     let moved = runtime
         .manager_runner
@@ -164,7 +184,7 @@ async fn move_project_conversation_runtime(
             let moved = run_storage(&store, move |store| {
                 store
                     .move_conversation(
-                        &source_project_id,
+                        &move_source_project_id,
                         validated_conv_id,
                         &move_target_project_id,
                     )
@@ -190,14 +210,29 @@ async fn move_project_conversation_runtime(
     let workspace_dir = runtime.manager_vms.workspace_dir(validated_conv_id);
     let (demoted_messages, demoted_attachments) = restage_demoted_messages(
         runtime.manager_attachments,
+        StagedAttachmentSurface::for_conversation_kind(moved.conversation.kind),
         &target_project_id,
         workspace_dir,
         moved.demoted_messages,
     )
     .await;
 
-    runtime.bus.push(ChangeTopic::Ledger);
-    runtime.bus.push(ChangeTopic::Schedules);
+    runtime.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Ledger,
+        source_project_id.clone(),
+    ));
+    runtime.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Ledger,
+        target_project_id.clone(),
+    ));
+    runtime.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Schedules,
+        source_project_id,
+    ));
+    runtime.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Schedules,
+        target_project_id,
+    ));
     runtime.schedule_notify.notify_one();
     Ok(TransferOutcome {
         status: StatusCode::OK,
@@ -266,7 +301,10 @@ async fn fork_project_conversation_runtime(
         return Err(ManagerApiError::AttachmentCopyFailed);
     }
 
-    runtime.bus.push(ChangeTopic::Ledger);
+    runtime.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Ledger,
+        target_project_id,
+    ));
     Ok(TransferOutcome {
         status: StatusCode::CREATED,
         conversation: forked,
@@ -311,6 +349,7 @@ pub(crate) async fn rollback_failed_fork(
 
 pub(super) async fn restage_demoted_messages(
     manager_attachments: &Arc<ManagerAttachmentStore>,
+    surface: StagedAttachmentSurface,
     project_id: &ProjectId,
     workspace_dir: PathBuf,
     demoted: Vec<DemotedQueuedMessage>,
@@ -331,7 +370,7 @@ pub(super) async fn restage_demoted_messages(
     let restaged = match task::spawn_blocking(move || {
         let mut out = Vec::with_capacity(to_restage.len());
         for att in &to_restage {
-            match attachments.restage_from_workspace(&pid, &workspace_dir, att) {
+            match attachments.restage_from_workspace(surface, &pid, &workspace_dir, att) {
                 Ok(staged) => out.push(ManagerAttachmentUploadResponse {
                     id: staged.id,
                     name: staged.name,

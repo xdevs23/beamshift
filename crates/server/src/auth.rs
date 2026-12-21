@@ -3,23 +3,118 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{FromRef, Query, Request, State};
+use axum::extract::{FromRef, FromRequestParts, Query, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, REFERRER_POLICY, SET_COOKIE,
 };
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::ApiErrorResponse;
-use beamshift_core::auth::{AuthStore, SESSION_TTL_SECS, SecretToken};
+use beamshift_core::access::{
+    AccessStore, EffectiveRolePermissions, Permission, ResolvedAuthSession,
+};
+use beamshift_core::auth::{SESSION_TTL_SECS, SecretToken};
+use beamshift_core::project::ProjectId;
+use beamshift_core::terminal::{TabKind, TabMeta, TabOwner};
 use beamshift_store::SqliteStore;
 use serde::Deserialize;
 use tokio::task;
-use tracing::error;
+use tracing::{debug, error};
 
+use crate::api::ApiError;
 use crate::routes::{self, ServerContext};
 
 const SESSION_COOKIE_NAME: &str = "beamshift_session";
+
+#[derive(Debug, Clone)]
+pub struct AuthenticatedSession {
+    pub session: ResolvedAuthSession,
+    pub permissions: Arc<EffectiveRolePermissions>,
+}
+
+impl AuthenticatedSession {
+    #[must_use]
+    pub fn allows_untargeted(&self, permission: Permission) -> bool {
+        self.permissions.allows_untargeted(permission)
+    }
+
+    #[must_use]
+    pub fn allows_project(&self, permission: Permission, project_id: &ProjectId) -> bool {
+        self.permissions.allows_project(permission, project_id)
+    }
+
+    #[must_use]
+    pub fn allows_any_project(&self, permission: Permission) -> bool {
+        self.permissions.allows_any_project(permission)
+    }
+
+    pub fn require_untargeted(&self, permission: Permission) -> Result<(), ApiError> {
+        if self.allows_untargeted(permission) {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden(
+                "forbidden",
+                "You do not have permission to perform this action.",
+            ))
+        }
+    }
+
+    pub fn require_project(
+        &self,
+        permission: Permission,
+        project_id: &ProjectId,
+    ) -> Result<(), ApiError> {
+        if self.allows_project(permission, project_id) {
+            Ok(())
+        } else {
+            Err(ApiError::not_found("not_found", "Resource not found."))
+        }
+    }
+
+    pub fn require_tab_access(&self, tab: &TabMeta) -> Result<(), ApiError> {
+        match (&tab.owner, tab.kind) {
+            (TabOwner::Project(project_id), TabKind::Local) => {
+                self.require_project(Permission::ProjectShellLocal, project_id)
+            }
+            (TabOwner::Project(project_id), TabKind::Vm) => {
+                self.require_project(Permission::ProjectVmUse, project_id)
+            }
+            (TabOwner::Scratch(_), _) => self.require_untargeted(Permission::HostScratchUse),
+        }
+    }
+
+    #[must_use]
+    pub fn can_read_tab(&self, tab: &TabMeta) -> bool {
+        match (&tab.owner, tab.kind) {
+            (TabOwner::Project(project_id), TabKind::Local) => {
+                self.allows_project(Permission::ProjectShellLocal, project_id)
+            }
+            (TabOwner::Project(project_id), TabKind::Vm) => {
+                self.allows_project(Permission::ProjectVmRead, project_id)
+            }
+            (TabOwner::Scratch(_), _) => self.allows_untargeted(Permission::HostScratchUse),
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for AuthenticatedSession {
+    type Rejection = Response;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        std::future::ready(
+            parts
+                .extensions
+                .get::<Self>()
+                .cloned()
+                .ok_or_else(unauthorized_json_response),
+        )
+    }
+}
 
 #[derive(Clone)]
 pub struct BrowserAuthState {
@@ -43,28 +138,29 @@ pub struct RedeemQuery {
 
 pub async fn require_browser_auth(
     State(state): State<BrowserAuthState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let cookie_token = extract_session_cookie(request.headers());
-    let authenticated = if let Some(token) = cookie_token {
+    let resolved = if let Some(token) = cookie_token {
         let store = Arc::clone(&state.store);
-        match task::spawn_blocking(move || store.is_valid_session(&token)).await {
-            Ok(Ok(valid)) => valid,
+        match task::spawn_blocking(move || resolve_authenticated_session(&store, &token)).await {
+            Ok(Ok(session)) => session,
             Ok(Err(err)) => {
                 error!(%err, "failed to validate browser session");
-                false
+                None
             }
             Err(_) => {
                 error!("session validation task failed");
-                false
+                None
             }
         }
     } else {
-        false
+        None
     };
 
-    if authenticated {
+    if let Some(authenticated) = resolved {
+        drop(request.extensions_mut().insert(authenticated));
         return next.run(request).await;
     }
 
@@ -73,6 +169,22 @@ pub async fn require_browser_auth(
     } else {
         unauthorized_json_response()
     }
+}
+
+fn resolve_authenticated_session(
+    store: &SqliteStore,
+    token: &SecretToken,
+) -> Result<Option<AuthenticatedSession>, beamshift_store::StoreError> {
+    let Some(session) = store.resolve_auth_session(token)? else {
+        return Ok(None);
+    };
+    let Some(permissions) = store.effective_role_permissions(session.role_id)? else {
+        return Ok(None);
+    };
+    Ok(Some(AuthenticatedSession {
+        session,
+        permissions,
+    }))
 }
 
 pub async fn redeem(
@@ -86,11 +198,12 @@ pub async fn redeem(
 
     let token = SecretToken::new(raw_token);
     let store = Arc::clone(&context.store);
+    let session_ttl_secs = SESSION_TTL_SECS.max(1).cast_unsigned();
     let outcome =
-        task::spawn_blocking(move || store.redeem_auth_token(&token, SESSION_TTL_SECS)).await;
+        task::spawn_blocking(move || store.redeem_access_link(&token, session_ttl_secs)).await;
 
-    let grant = match outcome {
-        Ok(Ok(Some(grant))) => grant,
+    let (grant, resolved) = match outcome {
+        Ok(Ok(Some(redeemed))) => redeemed,
         Ok(Ok(None)) => return locked_page_response(context.tls_enabled, true),
         Ok(Err(err)) => {
             error!(%err, "failed to redeem authorization token");
@@ -101,6 +214,11 @@ pub async fn redeem(
             return locked_page_response(context.tls_enabled, true);
         }
     };
+    debug!(
+        link_id = resolved.link_id.as_i64(),
+        role = %resolved.role_name,
+        "redeemed browser access link"
+    );
 
     let secure_attr = if context.tls_enabled || is_https_request(&headers) {
         "; Secure"
@@ -169,7 +287,7 @@ fn is_https_request(headers: &HeaderMap) -> bool {
         .is_some_and(|origin| origin.starts_with("https://"))
 }
 
-fn unauthorized_json_response() -> Response {
+pub(crate) fn unauthorized_json_response() -> Response {
     let mut response = (
         StatusCode::UNAUTHORIZED,
         Json(ApiErrorResponse {
@@ -297,7 +415,7 @@ fn authorize_command(tls_enabled: bool) -> &'static str {
 fn locked_page_response(tls_enabled: bool, invalid_link: bool) -> Response {
     let authorize_command = authorize_command(tls_enabled);
     let notice = if invalid_link {
-        r#"<div class="notice">That sign-in link is invalid, expired, or was already used. Generate a fresh link and open it again.</div>"#
+        r#"<div class="notice">That sign-in link is invalid, expired, revoked, or already used. Generate a fresh link and open it again.</div>"#
     } else {
         ""
     };
@@ -317,10 +435,10 @@ fn locked_page_response(tls_enabled: bool, invalid_link: bool) -> Response {
     {notice}
     <p>This browser isn't authorized yet.</p>
     <ol>
-      <li>Run this command on the host machine to generate a one-time access link:<pre>{authorize_command}</pre></li>
+      <li>Run this command on the host machine to generate an access link:<pre>{authorize_command}</pre></li>
       <li>Open the printed link in this browser to sign in.</li>
     </ol>
-    <p class="meta">Each link works once and expires in 10 minutes.</p>
+    <p class="meta">Each access link signs you in with its assigned role according to its expiry and reuse settings.</p>
   </section>
 </main>
 </body>

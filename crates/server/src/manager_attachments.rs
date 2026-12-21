@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use axum::body::Body;
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
 use beamshift_core::attachment::StoredAttachment;
+use beamshift_core::ledger::ConversationKind;
 use beamshift_core::project::ProjectId;
 use uuid::Uuid;
 
@@ -21,7 +22,25 @@ use crate::staged_attachment_store::{
 };
 
 const PENDING_UPLOADS_SUBDIR: &str = "manager/pending-uploads";
+const MANAGER_SURFACE_SUBDIR: &str = "manager";
+const SESSIONS_SURFACE_SUBDIR: &str = "sessions";
 pub const WORKSPACE_ATTACHMENTS_DIR: &str = "attachments";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedAttachmentSurface {
+    Manager,
+    Sessions,
+}
+
+impl StagedAttachmentSurface {
+    #[must_use]
+    pub const fn for_conversation_kind(kind: ConversationKind) -> Self {
+        match kind {
+            ConversationKind::Coding => Self::Sessions,
+            ConversationKind::Manager | ConversationKind::Subagent => Self::Manager,
+        }
+    }
+}
 
 pub type StagedManagerAttachment = StagedAttachment;
 pub type ManagerAttachmentOpenError = StagedAttachmentOpenError;
@@ -31,7 +50,8 @@ pub type ManagerAttachmentResolveError = StagedAttachmentResolveError;
 pub type ManagerAttachmentMaterializeError = StagedAttachmentMaterializeError;
 
 pub struct ManagerAttachmentStore {
-    staged: StagedAttachmentStore,
+    manager: StagedAttachmentStore,
+    sessions: StagedAttachmentStore,
 }
 
 pub struct ClaimedBatch {
@@ -139,35 +159,48 @@ impl Error for ManagerAttachmentRestageError {
 
 impl ManagerAttachmentStore {
     pub fn open_under_data_dir(data_dir: &Path) -> Result<Self, ManagerAttachmentOpenError> {
-        Self::open(data_dir.join(PENDING_UPLOADS_SUBDIR))
+        Self::open(&data_dir.join(PENDING_UPLOADS_SUBDIR))
     }
 
-    pub fn open(root: PathBuf) -> Result<Self, ManagerAttachmentOpenError> {
+    pub fn open(root: &Path) -> Result<Self, ManagerAttachmentOpenError> {
         Ok(Self {
-            staged: StagedAttachmentStore::open(root)?,
+            manager: StagedAttachmentStore::open(root.join(MANAGER_SURFACE_SUBDIR))?,
+            sessions: StagedAttachmentStore::open(root.join(SESSIONS_SURFACE_SUBDIR))?,
         })
     }
 
+    const fn surface_store(&self, surface: StagedAttachmentSurface) -> &StagedAttachmentStore {
+        match surface {
+            StagedAttachmentSurface::Manager => &self.manager,
+            StagedAttachmentSurface::Sessions => &self.sessions,
+        }
+    }
+
     pub async fn clear_all(&self) {
-        self.staged.clear_pending().await;
+        self.manager.clear_pending().await;
+        self.sessions.clear_pending().await;
     }
 
     pub async fn store(
         &self,
+        surface: StagedAttachmentSurface,
         project_id: &ProjectId,
         name: &AttachmentFileName,
         body: Body,
     ) -> Result<StagedManagerAttachment, ManagerAttachmentStoreError> {
-        self.staged.store(project_id, name, body).await
+        self.surface_store(surface)
+            .store(project_id, name, body)
+            .await
     }
 
     pub async fn delete(
         &self,
+        surface: StagedAttachmentSurface,
         project_id: &ProjectId,
         attachment_id: &str,
     ) -> Result<(), ManagerAttachmentDeleteError> {
         match self
-            .staged
+            .surface_store(surface)
             .delete_pending(project_id, attachment_id)
             .await?
         {
@@ -179,29 +212,36 @@ impl ManagerAttachmentStore {
     }
 
     pub async fn delete_project(&self, project_id: &ProjectId) {
-        self.staged.delete_project_pending(project_id).await;
+        self.manager.delete_project_pending(project_id).await;
+        self.sessions.delete_project_pending(project_id).await;
     }
 
     pub fn open_pending(
         &self,
+        surface: StagedAttachmentSurface,
         project_id: &ProjectId,
         attachment_id: &str,
     ) -> Result<OpenedPendingAttachment, ManagerAttachmentResolveError> {
-        self.staged.open_pending(project_id, attachment_id)
+        self.surface_store(surface)
+            .open_pending(project_id, attachment_id)
     }
 
     pub fn claim_batch(
         &self,
+        surface: StagedAttachmentSurface,
         project_id: &ProjectId,
         attachment_ids: &[String],
     ) -> Result<ClaimedBatch, ManagerAttachmentResolveError> {
         Ok(ClaimedBatch {
-            batch: self.staged.claim_batch(project_id, attachment_ids)?,
+            batch: self
+                .surface_store(surface)
+                .claim_batch(project_id, attachment_ids)?,
         })
     }
 
     pub fn restage_from_workspace(
         &self,
+        surface: StagedAttachmentSurface,
         project_id: &ProjectId,
         workspace_dir: &Path,
         attachment: &StoredAttachment,
@@ -235,7 +275,7 @@ impl ManagerAttachmentStore {
             .ok_or(ManagerAttachmentRestageError::NotFound)?;
 
         let upload_uuid = Uuid::new_v4();
-        let pending_root = self.staged.pending_root();
+        let pending_root = self.surface_store(surface).pending_root();
         let upload_dir = pending_root
             .open_dir_handle()
             .and_then(|root_dir| {
@@ -290,6 +330,7 @@ mod tests {
 
     use super::{
         ManagerAttachmentMaterializeError, ManagerAttachmentRestageError, ManagerAttachmentStore,
+        StagedAttachmentSurface,
     };
 
     struct TempDirGuard {
@@ -328,17 +369,26 @@ mod tests {
         fs::create_dir_all(&workspace_dir).map_err(|err| err.to_string())?;
         symlink(&outside, workspace_dir.join("attachments")).map_err(|err| err.to_string())?;
 
-        let store = ManagerAttachmentStore::open(root.path.join("pending"))
+        let store = ManagerAttachmentStore::open(&root.path.join("pending"))
             .map_err(|err| err.to_string())?;
         let project_id = ProjectId::new(Uuid::new_v4().to_string());
         let name = AttachmentFileName::sanitized_from_client_name("secret.txt");
         let staged = store
-            .store(&project_id, &name, Body::from("payload"))
+            .store(
+                StagedAttachmentSurface::Manager,
+                &project_id,
+                &name,
+                Body::from("payload"),
+            )
             .await
             .map_err(|err| err.to_string())?;
 
         let claimed = store
-            .claim_batch(&project_id, std::slice::from_ref(&staged.id))
+            .claim_batch(
+                StagedAttachmentSurface::Manager,
+                &project_id,
+                std::slice::from_ref(&staged.id),
+            )
             .map_err(|err| err.to_string())?;
         let err = claimed.materialize_into_workspace(&workspace_dir);
         assert!(matches!(
@@ -356,7 +406,11 @@ mod tests {
             & 0o777;
         assert_eq!(outside_mode, 0o755);
         assert!(!outside.join("secret.txt").exists());
-        assert!(store.claim_batch(&project_id, &[staged.id]).is_ok());
+        assert!(
+            store
+                .claim_batch(StagedAttachmentSurface::Manager, &project_id, &[staged.id])
+                .is_ok()
+        );
         Ok(())
     }
 
@@ -379,7 +433,7 @@ mod tests {
         )
         .map_err(|err| err.to_string())?;
 
-        let store = ManagerAttachmentStore::open(pending_root).map_err(|err| err.to_string())?;
+        let store = ManagerAttachmentStore::open(&pending_root).map_err(|err| err.to_string())?;
         let project_id = ProjectId::new(Uuid::new_v4().to_string());
 
         let stored = StoredAttachment {
@@ -389,13 +443,22 @@ mod tests {
             size_bytes: 15,
         };
         let restaged = store
-            .restage_from_workspace(&project_id, &workspace_dir, &stored)
+            .restage_from_workspace(
+                StagedAttachmentSurface::Manager,
+                &project_id,
+                &workspace_dir,
+                &stored,
+            )
             .map_err(|err| err.to_string())?;
         assert_eq!(restaged.name, "shot.png");
         assert_eq!(restaged.size_bytes, 15);
 
         let claimed = store
-            .claim_batch(&project_id, std::slice::from_ref(&restaged.id))
+            .claim_batch(
+                StagedAttachmentSurface::Manager,
+                &project_id,
+                std::slice::from_ref(&restaged.id),
+            )
             .map_err(|err| err.to_string())?;
         let next_workspace = root.path.join("next-workspace");
         let batch = claimed
@@ -413,7 +476,12 @@ mod tests {
             size_bytes: 15,
         };
         assert!(matches!(
-            store.restage_from_workspace(&project_id, &workspace_dir, &symlink_att),
+            store.restage_from_workspace(
+                StagedAttachmentSurface::Manager,
+                &project_id,
+                &workspace_dir,
+                &symlink_att
+            ),
             Err(ManagerAttachmentRestageError::NotFound)
         ));
 
@@ -424,7 +492,12 @@ mod tests {
             size_bytes: 15,
         };
         assert!(matches!(
-            store.restage_from_workspace(&project_id, &workspace_dir, &missing_att),
+            store.restage_from_workspace(
+                StagedAttachmentSurface::Manager,
+                &project_id,
+                &workspace_dir,
+                &missing_att
+            ),
             Err(ManagerAttachmentRestageError::NotFound)
         ));
         Ok(())

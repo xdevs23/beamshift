@@ -25,6 +25,7 @@ pub(crate) fn claim_due_in_tx(
 ) -> Result<ClaimDueResult, StoreError> {
     let mut claimed = Vec::new();
     let mut skipped_misfires = 0usize;
+    let mut skipped_project_ids = Vec::new();
     let query = format!(
         "SELECT {SCHEDULE_COLUMNS}
          FROM schedules
@@ -77,6 +78,7 @@ pub(crate) fn claim_due_in_tx(
                 }
                 .into());
             };
+            let project_id = schedule.owner.project_id().clone();
             match advance_due_schedule(tx, schedule, scheduled_for, now_ms)? {
                 AdvanceDueOutcome::Claimed(claimed_run) => {
                     claimed.push(*claimed_run);
@@ -86,6 +88,9 @@ pub(crate) fn claim_due_in_tx(
                 }
                 AdvanceDueOutcome::MisfiredSkipped => {
                     skipped_misfires = skipped_misfires.saturating_add(1);
+                    if !skipped_project_ids.contains(&project_id) {
+                        skipped_project_ids.push(project_id);
+                    }
                 }
             }
         }
@@ -94,6 +99,7 @@ pub(crate) fn claim_due_in_tx(
     Ok(ClaimDueResult {
         claimed,
         skipped_misfires,
+        skipped_project_ids,
     })
 }
 

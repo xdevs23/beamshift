@@ -12,11 +12,13 @@ use beamshift_store::{LedgerError, ScheduleStoreError, StoreError};
 use tokio::task::JoinError;
 use tracing::error;
 
+use crate::api::ApiError;
 use crate::manager_catalog::CatalogSelectionError;
 use crate::manager_conversation::ConversationServiceError;
 
 #[derive(Debug)]
 pub enum SchedulesApiError {
+    Auth(ApiError),
     ProjectNotFound,
     ConversationNotFound {
         id: i64,
@@ -190,6 +192,7 @@ impl SchedulesApiError {
 
     const fn status_and_code(&self) -> (StatusCode, &'static str) {
         match self {
+            Self::Auth(err) => (err.status_code(), err.error_code()),
             Self::ProjectNotFound => (StatusCode::NOT_FOUND, "project_not_found"),
             Self::ConversationNotFound { .. } => (StatusCode::NOT_FOUND, "conversation_not_found"),
             Self::ScheduleNotFound { .. } => (StatusCode::NOT_FOUND, "schedule_not_found"),
@@ -228,6 +231,7 @@ const fn selection_status(err: CatalogSelectionError) -> StatusCode {
 impl fmt::Display for SchedulesApiError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Auth(err) => formatter.write_str(err.message()),
             Self::ProjectNotFound => formatter.write_str("Project not found."),
             Self::ConversationNotFound { id } => write!(formatter, "Conversation {id} not found."),
             Self::ScheduleNotFound { id } => write!(formatter, "Schedule {id} not found."),
@@ -280,7 +284,8 @@ impl Error for SchedulesApiError {
             Self::InvalidSelection(err) => Some(err),
             Self::Store(err) => Some(err),
             Self::Task(err) => Some(err),
-            Self::ProjectNotFound
+            Self::Auth(_)
+            | Self::ProjectNotFound
             | Self::ConversationNotFound { .. }
             | Self::ScheduleNotFound { .. }
             | Self::EmptyPatch

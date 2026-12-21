@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use beamshift_core::board::BoardStore;
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{BlockId, ConversationId, LedgerStore};
+use beamshift_core::project::ProjectId;
 use beamshift_store::{SqliteStore, StoreError};
 use tokio::sync::Notify;
 use tokio::task::{self, JoinError};
@@ -83,7 +84,10 @@ impl Error for BoardNotifierError {
 }
 
 enum DeliveryOutcome {
-    Flush(FlushOutcome),
+    Flush {
+        project_id: Option<ProjectId>,
+        outcome: FlushOutcome,
+    },
     StoppedAt(Option<BlockId>),
 }
 
@@ -222,8 +226,20 @@ impl BoardNotifier {
         }
 
         match self.attempt_delivery_for_conversation(conv_id).await {
-            Ok(DeliveryOutcome::Flush(FlushOutcome::Appended(_))) => {
-                self.bus.push(ChangeTopic::Ledger);
+            Ok(DeliveryOutcome::Flush {
+                project_id: Some(project_id),
+                outcome: FlushOutcome::Appended(_),
+            }) => {
+                self.bus
+                    .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+                if !self.shutdown.is_cancelled() {
+                    self.manager_runner.wake(conv_id);
+                }
+            }
+            Ok(DeliveryOutcome::Flush {
+                project_id: None,
+                outcome: FlushOutcome::Appended(_),
+            }) => {
                 if !self.shutdown.is_cancelled() {
                     self.manager_runner.wake(conv_id);
                 }
@@ -240,9 +256,11 @@ impl BoardNotifier {
                     "cached stopped manager conversation block tail"
                 );
             }
-            Ok(DeliveryOutcome::Flush(
-                FlushOutcome::None | FlushOutcome::AdvancedOnly | FlushOutcome::SkippedStopped,
-            )) => {}
+            Ok(DeliveryOutcome::Flush {
+                outcome:
+                    FlushOutcome::None | FlushOutcome::AdvancedOnly | FlushOutcome::SkippedStopped,
+                ..
+            }) => {}
             Err(err) => {
                 error!(
                     conversation_id = conv_id.as_i64(),
@@ -260,7 +278,10 @@ impl BoardNotifier {
         self.manager_runner
             .with_conversation_stop_lock(conv_id, || async move {
                 if self.shutdown.is_cancelled() {
-                    return Ok(DeliveryOutcome::Flush(FlushOutcome::None));
+                    return Ok(DeliveryOutcome::Flush {
+                        project_id: None,
+                        outcome: FlushOutcome::None,
+                    });
                 }
                 match self.manager_runner.can_be_woken_up(conv_id).await {
                     Ok(WakeEligibility::Ready) => {}
@@ -276,25 +297,40 @@ impl BoardNotifier {
                         WakeEligibility::BusyTurn
                         | WakeEligibility::Latched
                         | WakeEligibility::Missing,
-                    ) => return Ok(DeliveryOutcome::Flush(FlushOutcome::None)),
+                    ) => {
+                        return Ok(DeliveryOutcome::Flush {
+                            project_id: None,
+                            outcome: FlushOutcome::None,
+                        });
+                    }
                     Err(source) => return Err(BoardNotifierError::WakeEligibility { source }),
                 }
                 let shutdown = self.shutdown.clone();
                 let now_ms = current_unix_millis();
                 self.run_store("flush_board_notifications", move |store| {
                     if shutdown.is_cancelled() {
-                        return Ok(DeliveryOutcome::Flush(FlushOutcome::None));
+                        return Ok(DeliveryOutcome::Flush {
+                            project_id: None,
+                            outcome: FlushOutcome::None,
+                        });
                     }
                     let Some(fresh) = store.get_conversation(conv_id)? else {
-                        return Ok(DeliveryOutcome::Flush(FlushOutcome::None));
+                        return Ok(DeliveryOutcome::Flush {
+                            project_id: None,
+                            outcome: FlushOutcome::None,
+                        });
                     };
+                    let project_id = fresh.project_id.clone();
                     let outcome =
                         flush_board_notifications_for_conversation(store, &fresh, true, now_ms)?;
                     if outcome == FlushOutcome::SkippedStopped {
                         let latest_block = store.latest_conversation_block_id(conv_id)?;
                         return Ok(DeliveryOutcome::StoppedAt(latest_block));
                     }
-                    Ok(DeliveryOutcome::Flush(outcome))
+                    Ok(DeliveryOutcome::Flush {
+                        project_id: Some(project_id),
+                        outcome,
+                    })
                 })
                 .await
             })

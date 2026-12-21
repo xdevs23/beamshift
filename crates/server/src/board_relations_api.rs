@@ -9,16 +9,19 @@ use beamshift_contracts::{
     CreateMilestoneDependencyRequest, CreateTaskRelationRequest, MilestoneDependencyRecord,
     TaskRelationKindWire, TaskRelationRecord,
 };
+use beamshift_core::access::Permission;
 use beamshift_core::board::{
     BoardStore, MilestoneDependency, MilestoneDependencyId, MilestoneId, NewMilestoneDependency,
     NewTaskRelation, TaskId, TaskRelation, TaskRelationId, TaskRelationKind, join_key_path,
 };
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::project::ProjectId;
 use beamshift_store::BoardLinkError;
 use tokio::task::{self, JoinError};
 use tracing::error;
 
-use crate::board_api::BoardApiError;
+use crate::auth::AuthenticatedSession;
+use crate::board_api::{BoardApiError, require_board_entity_project};
 use crate::routes::ServerContext;
 
 impl BoardApiError {
@@ -89,12 +92,17 @@ impl BoardApiError {
 }
 
 pub async fn create_task_relation(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(project_id): Path<String>,
     Json(payload): Json<CreateTaskRelationRequest>,
 ) -> Result<(StatusCode, Json<TaskRelationRecord>), BoardApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectBoardWrite, &pid)
+        .map_err(BoardApiError::from)?;
     let input = NewTaskRelation {
-        project_id: ProjectId::new(project_id),
+        project_id: pid,
         from_task_id: TaskId::new(payload.from_task_id),
         to_task_id: TaskId::new(payload.to_task_id),
         kind: wire_to_relation_kind(payload.kind)?,
@@ -109,17 +117,29 @@ pub async fn create_task_relation(
 }
 
 pub async fn delete_task_relation(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, BoardApiError> {
-    let store = Arc::clone(&context.store);
     let relation_id = TaskRelationId::new(id);
+    let project_id = require_board_entity_project(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.task_relation_project_id(relation_id),
+        || BoardApiError::not_found("relation_not_found", "Relation not found."),
+    )
+    .await?;
+    let store = Arc::clone(&context.store);
     let deleted = task::spawn_blocking(move || store.delete_task_relation(relation_id, None))
         .await
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
 
     if deleted.is_some() {
+        context
+            .bus
+            .push(ChangeSignal::for_project(ChangeTopic::Board, project_id));
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(BoardApiError::not_found(
@@ -130,12 +150,17 @@ pub async fn delete_task_relation(
 }
 
 pub async fn create_milestone_dependency(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(project_id): Path<String>,
     Json(payload): Json<CreateMilestoneDependencyRequest>,
 ) -> Result<(StatusCode, Json<MilestoneDependencyRecord>), BoardApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectBoardWrite, &pid)
+        .map_err(BoardApiError::from)?;
     let input = NewMilestoneDependency {
-        project_id: ProjectId::new(project_id),
+        project_id: pid,
         milestone_id: MilestoneId::new(payload.milestone_id),
         depends_on_milestone_id: MilestoneId::new(payload.depends_on_milestone_id),
     };
@@ -152,17 +177,29 @@ pub async fn create_milestone_dependency(
 }
 
 pub async fn delete_milestone_dependency(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, BoardApiError> {
-    let store = Arc::clone(&context.store);
     let dependency_id = MilestoneDependencyId::new(id);
+    let project_id = require_board_entity_project(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.milestone_dependency_project_id(dependency_id),
+        || BoardApiError::not_found("dependency_not_found", "Milestone dependency not found."),
+    )
+    .await?;
+    let store = Arc::clone(&context.store);
     let deleted = task::spawn_blocking(move || store.delete_milestone_dependency(dependency_id))
         .await
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
 
     if deleted {
+        context
+            .bus
+            .push(ChangeSignal::for_project(ChangeTopic::Board, project_id));
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(BoardApiError::not_found(

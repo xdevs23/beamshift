@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{BlockPayload, ConversationId, NewBlock};
 use beamshift_core::schedule::{
     ClaimDueResult, ScheduleId, ScheduleOutcome, ScheduleOutcomeKind, ScheduleStore,
@@ -248,8 +248,9 @@ impl Scheduler {
                 }
             };
             let claimed_count = result.claimed.len();
-            let mut schedules_changed = result.skipped_misfires > 0 || claimed_count > 0;
+            let mut unpublished_projects = result.skipped_project_ids;
             for claimed in result.claimed {
+                let project_id = claimed.schedule.owner.project_id().clone();
                 if self.shutdown.is_cancelled() {
                     self.record_outcome(
                         claimed.schedule.id,
@@ -263,15 +264,20 @@ impl Scheduler {
                     continue;
                 }
                 let outcome = self.dispatch_claimed(claimed, now_ms).await;
-                if outcome.published_schedules {
-                    schedules_changed = false;
+                if !outcome.published_schedules && !unpublished_projects.contains(&project_id) {
+                    unpublished_projects.push(project_id);
                 }
                 if outcome.needs_retry {
                     status.needs_retry = true;
                 }
             }
-            if schedules_changed && !self.shutdown.is_cancelled() {
-                self.bus.push(ChangeTopic::Schedules);
+            if !self.shutdown.is_cancelled() {
+                for project_id in unpublished_projects {
+                    self.bus.push(ChangeSignal::for_project(
+                        ChangeTopic::Schedules,
+                        project_id,
+                    ));
+                }
             }
             if self.shutdown.is_cancelled() || claimed_count < CLAIM_BATCH_SIZE {
                 break;

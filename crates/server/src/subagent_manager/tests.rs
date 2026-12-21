@@ -333,7 +333,7 @@ impl SubagentFixture {
         let cfg_path = self
             .runtime
             .mcp_auth
-            .provision_manager_conversation(conv_id, &self.project_id)
+            .provision_manager_conversation(conv_id, &self.project_id, None)
             .await?;
         let cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(cfg_path)?)?;
         Ok(self.runtime.mcp_auth.authenticate(&cfg.token)?)
@@ -1893,7 +1893,7 @@ async fn setup_coding_subagent_caller(
     let config_path = fx
         .runtime
         .mcp_auth
-        .provision_coding_conversation(coding_conv.id, &coding_project_id)
+        .provision_coding_conversation(coding_conv.id, &coding_project_id, None)
         .await?;
     let cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(config_path)?)?;
     let coding_principal = fx.runtime.mcp_auth.authenticate(&cfg.token)?;

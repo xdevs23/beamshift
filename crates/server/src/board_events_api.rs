@@ -84,7 +84,7 @@ pub async fn get_board_events(
     let Some(token) = extract_bearer_token(&headers) else {
         return unauthorized();
     };
-    let Ok(principal) = state.mcp_auth.authenticate(token) else {
+    let Ok(principal) = state.mcp_auth.authenticate_live(token).await else {
         return unauthorized();
     };
     if let Err(status) = authorize_board_events_principal(&principal) {

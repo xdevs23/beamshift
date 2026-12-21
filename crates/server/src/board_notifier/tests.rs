@@ -17,7 +17,7 @@ use beamshift_core::board_draft::{
     NewBoardDraft,
 };
 use beamshift_core::board_event::BoardEventActor;
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
     BlockPayload, Conversation, ConversationId, LedgerStore, NewBlock, Role, StatusKind,
 };
@@ -364,7 +364,7 @@ impl NotifierFixture {
         note: &str,
     ) -> Result<(), BoardNotifierTestError> {
         self.post_user_comment(sentinel_task, note)?;
-        self.bus.push(ChangeTopic::Board);
+        self.bus.push(ChangeSignal::new(ChangeTopic::Board));
         let woken = self.recv_wake().await?;
         assert_eq!(woken, sentinel_conv);
         self.runner.forget_conversation(sentinel_conv);
@@ -396,7 +396,7 @@ async fn user_comment_wakes_enabled_pm_and_advances_cursor() -> Result<(), Board
 
     fx.spawn_notifier();
     fx.post_user_comment(task_id, "Please prioritize this today")?;
-    fx.bus.push(ChangeTopic::Board);
+    fx.bus.push(ChangeSignal::new(ChangeTopic::Board));
 
     let woken = fx.recv_wake().await?;
     assert_eq!(woken, conv.id);
@@ -600,7 +600,7 @@ async fn disable_suppresses_delivery_and_reenable_snapshots_cursor_without_repla
     assert!(fx.store.list_blocks(conv.id)?.is_empty());
 
     fx.post_user_comment(task_id, "Fresh comment after re-enable")?;
-    fx.bus.push(ChangeTopic::Board);
+    fx.bus.push(ChangeSignal::new(ChangeTopic::Board));
     let woken = fx.recv_wake().await?;
     assert_eq!(woken, conv.id);
 
@@ -696,7 +696,7 @@ async fn background_work_does_not_block_board_notification_wake()
 
     fx.spawn_notifier();
     fx.post_user_comment(task_id, "Update while subagent active")?;
-    fx.bus.push(ChangeTopic::Board);
+    fx.bus.push(ChangeSignal::new(ChangeTopic::Board));
 
     let woken = fx.recv_wake().await?;
     assert_eq!(woken, conv.id);
@@ -782,7 +782,7 @@ async fn rejecting_draft_wakes_owning_pm_with_full_feedback_when_board_notificat
     assert_eq!(rejected.feedback, full_feedback);
 
     fx.spawn_notifier();
-    fx.bus.push(ChangeTopic::Board);
+    fx.bus.push(ChangeSignal::new(ChangeTopic::Board));
 
     let first_woken = fx.recv_wake().await?;
     let second_woken = fx.recv_wake().await?;
@@ -970,7 +970,7 @@ async fn draft_rejection_during_active_turn_is_deferred_until_idle_when_disabled
     assert_eq!(rejected.feedback, feedback);
 
     fx.post_user_comment(sentinel_task, "sync mid-turn draft")?;
-    fx.bus.push(ChangeTopic::Board);
+    fx.bus.push(ChangeSignal::new(ChangeTopic::Board));
     let mut saw_sentinel = false;
     while !saw_sentinel {
         let woken = fx.recv_wake().await?;
@@ -1172,7 +1172,7 @@ async fn rerejecting_draft_after_delivery_notifies_pm_again_with_updated_feedbac
         &DraftDecision::new(DraftDecisionAction::Reject, first_feedback)?,
     )?;
     assert_eq!(rejected_one.feedback, first_feedback);
-    fx.bus.push(ChangeTopic::Board);
+    fx.bus.push(ChangeSignal::new(ChangeTopic::Board));
     assert_eq!(fx.recv_wake().await?, pm.id);
     fx.runner.forget_conversation(pm.id);
 
@@ -1182,7 +1182,7 @@ async fn rerejecting_draft_after_delivery_notifies_pm_again_with_updated_feedbac
         &DraftDecision::new(DraftDecisionAction::Reject, second_feedback)?,
     )?;
     assert_eq!(rejected_two.feedback, second_feedback);
-    fx.bus.push(ChangeTopic::Board);
+    fx.bus.push(ChangeSignal::new(ChangeTopic::Board));
     assert_eq!(fx.recv_wake().await?, pm.id);
 
     let blocks = fx.store.list_blocks(pm.id)?;

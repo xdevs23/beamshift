@@ -2,8 +2,9 @@
 
 use std::error::Error;
 
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::ConversationId;
+use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::{
     ScheduleAction, ScheduleId, ScheduleOutcome, ScheduleOutcomeKind, ScheduleRunId,
     ScheduleStatus, ScheduleStore,
@@ -20,6 +21,7 @@ use super::{Scheduler, SchedulerStoreError, scheduled_wake_block};
 #[derive(Debug)]
 pub(super) struct PendingWake {
     pub(super) schedule_id: ScheduleId,
+    pub(super) project_id: ProjectId,
     pub(super) run_id: ScheduleRunId,
     pub(super) fired_at: i64,
     pub(super) was_coalesced: bool,
@@ -32,6 +34,7 @@ pub(super) enum PendingBufferMode {
 }
 
 struct ResolvedPendingWake {
+    project_id: ProjectId,
     label: Option<String>,
     prompt: String,
 }
@@ -126,6 +129,10 @@ impl Scheduler {
                 .await
             {
                 PendingWakeCommit::Committed => {
+                    self.manager_runner
+                        .manager_vms()
+                        .bind_conversation_from_schedule(conv_id, pending.schedule_id)
+                        .await;
                     self.manager_runner.wake(conv_id);
                     let outcome_kind = if pending.was_coalesced {
                         ScheduleOutcomeKind::Coalesced
@@ -138,8 +145,14 @@ impl Scheduler {
                         ScheduleOutcome::new(outcome_kind, None),
                     )
                     .await;
-                    self.bus.push(ChangeTopic::Ledger);
-                    self.bus.push(ChangeTopic::Schedules);
+                    self.bus.push(ChangeSignal::for_project(
+                        ChangeTopic::Ledger,
+                        resolved.project_id.clone(),
+                    ));
+                    self.bus.push(ChangeSignal::for_project(
+                        ChangeTopic::Schedules,
+                        resolved.project_id,
+                    ));
                     return false;
                 }
                 PendingWakeCommit::ConversationDeleted => {
@@ -199,6 +212,7 @@ impl Scheduler {
                 conversation_id,
                 prompt,
             } if conversation_id == conv_id => Ok(Some(ResolvedPendingWake {
+                project_id: entry.owner.project_id().clone(),
                 label: entry.label,
                 prompt,
             })),
@@ -211,8 +225,11 @@ impl Scheduler {
         let Some(wakes) = self.pending_wakes.remove(&conv_id) else {
             return;
         };
-        let had_wakes = !wakes.is_empty();
+        let mut project_ids = Vec::new();
         for wake in wakes {
+            if !project_ids.contains(&wake.project_id) {
+                project_ids.push(wake.project_id);
+            }
             self.record_outcome(
                 wake.schedule_id,
                 &wake.run_id,
@@ -220,8 +237,11 @@ impl Scheduler {
             )
             .await;
         }
-        if had_wakes {
-            self.bus.push(ChangeTopic::Schedules);
+        for project_id in project_ids {
+            self.bus.push(ChangeSignal::for_project(
+                ChangeTopic::Schedules,
+                project_id,
+            ));
         }
     }
 

@@ -17,7 +17,8 @@ use beamshift_contracts::{
     CLIPBOARD_STAGE_ID_HEADER, CLIPBOARD_STAGE_MODE_HEADER, ClipboardOp, ClipboardReplyStatus,
     ClipboardStageMode, UnknownClipboardStageMode,
 };
-use beamshift_core::terminal::{TabId, TabMeta};
+use beamshift_core::access::Permission;
+use beamshift_core::terminal::{TabId, TabMeta, TabOwner};
 use beamshift_guest_wire::ClipboardBridgeConfig;
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
@@ -26,6 +27,8 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::api::ApiError;
+use crate::auth::AuthenticatedSession;
 use crate::guest_credentials::{
     CredentialOwner, GuestCredentialsHandle, GuestService, tokens_equal,
 };
@@ -240,6 +243,11 @@ impl DeclineTracker {
     }
 }
 
+struct PendingEntry {
+    tab_id: TabId,
+    kind: PendingRendezvous,
+}
+
 enum PendingRendezvous {
     BrowserToVm {
         head_tx: oneshot::Sender<Result<StreamHead, ClipboardFailure>>,
@@ -331,7 +339,7 @@ pub struct ClipboardBroker {
     base_url: String,
     credentials: GuestCredentialsHandle,
     tokens: Mutex<TokenRegistry>,
-    pending: Mutex<HashMap<String, PendingRendezvous>>,
+    pending: Mutex<HashMap<String, PendingEntry>>,
     staged: Mutex<HashMap<StagedKey, StagedClipboard>>,
 }
 
@@ -552,12 +560,31 @@ impl ClipboardBroker {
         })
     }
 
-    fn insert_pending(&self, request_id: String, entry: PendingRendezvous) {
-        let _prev = lock_unpoison(&self.pending).insert(request_id, entry);
+    fn insert_pending(&self, request_id: String, tab_id: TabId, entry: PendingRendezvous) {
+        if lock_unpoison(&self.pending)
+            .insert(
+                request_id,
+                PendingEntry {
+                    tab_id,
+                    kind: entry,
+                },
+            )
+            .is_some()
+        {
+            warn!("replaced existing pending clipboard request");
+        }
+    }
+
+    fn pending_tab_id(&self, request_id: &str) -> Option<TabId> {
+        lock_unpoison(&self.pending)
+            .get(request_id)
+            .map(|entry| entry.tab_id.clone())
     }
 
     fn remove_pending(&self, request_id: &str) -> Option<PendingRendezvous> {
-        lock_unpoison(&self.pending).remove(request_id)
+        lock_unpoison(&self.pending)
+            .remove(request_id)
+            .map(|entry| entry.kind)
     }
 
     fn claim_browser_read(
@@ -566,12 +593,12 @@ impl ClipboardBroker {
     ) -> Option<oneshot::Sender<Result<StreamHead, ClipboardFailure>>> {
         let mut map = lock_unpoison(&self.pending);
         if !matches!(
-            map.get(request_id),
+            map.get(request_id).map(|entry| &entry.kind),
             Some(PendingRendezvous::BrowserToVm { .. })
         ) {
             return None;
         }
-        match map.remove(request_id) {
+        match map.remove(request_id).map(|entry| entry.kind) {
             Some(PendingRendezvous::BrowserToVm { head_tx, .. }) => Some(head_tx),
             _ => None,
         }
@@ -597,14 +624,14 @@ impl ClipboardBroker {
         let mut map = lock_unpoison(&self.pending);
         let Some(declines) = map
             .get_mut(request_id)
-            .and_then(PendingRendezvous::open_declines)
+            .and_then(|entry| entry.kind.open_declines())
         else {
             return false;
         };
         update(declines);
         if declines.all_declined()
             && let Some(pending) = map.remove(request_id)
-            && !pending.fail(ClipboardFailure::AllRespondentsDeclined)
+            && !pending.kind.fail(ClipboardFailure::AllRespondentsDeclined)
         {
             debug!("clipboard requester left before every browser declined");
         }
@@ -613,7 +640,7 @@ impl ClipboardBroker {
 
     fn take_vm_stream_head(&self, request_id: &str) -> Option<StreamHead> {
         let mut map = lock_unpoison(&self.pending);
-        match map.get_mut(request_id) {
+        match map.get_mut(request_id).map(|entry| &mut entry.kind) {
             Some(PendingRendezvous::VmToBrowser { head, .. }) => head.take(),
             _ => None,
         }
@@ -622,12 +649,12 @@ impl ClipboardBroker {
     fn finish_pending_ack(&self, request_id: &str, outcome: Result<(), ClipboardFailure>) -> bool {
         let mut map = lock_unpoison(&self.pending);
         if !matches!(
-            map.get(request_id),
+            map.get(request_id).map(|entry| &entry.kind),
             Some(PendingRendezvous::VmToBrowser { .. } | PendingRendezvous::ClearOnly { .. })
         ) {
             return false;
         }
-        match map.remove(request_id) {
+        match map.remove(request_id).map(|entry| entry.kind) {
             Some(
                 PendingRendezvous::VmToBrowser { done_tx, .. }
                 | PendingRendezvous::ClearOnly { done_tx, .. },
@@ -817,6 +844,7 @@ async fn handle_browser_to_vm(
     let (head_tx, head_rx) = oneshot::channel();
     context.clipboard.insert_pending(
         request_id.clone(),
+        tab_id.clone(),
         PendingRendezvous::BrowserToVm {
             head_tx,
             declines: DeclineTracker::default(),
@@ -850,12 +878,61 @@ async fn handle_browser_to_vm(
     }
 }
 
+async fn authorize_tab_id(
+    context: &ServerContext,
+    session: &AuthenticatedSession,
+    tab_id: &TabId,
+) -> Option<Response> {
+    let tab = match context.daemon.get_tab(tab_id).await {
+        Ok(Some(tab)) => tab,
+        Ok(None) => {
+            return Some(ApiError::not_found("tab_not_found", "Tab not found.").into_response());
+        }
+        Err(_) => return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    };
+    if session.require_tab_access(&tab).is_err() {
+        return Some(ApiError::not_found("tab_not_found", "Tab not found.").into_response());
+    }
+    None
+}
+
+async fn authorize_clipboard_stream(
+    context: &ServerContext,
+    session: &AuthenticatedSession,
+    request_id: &str,
+) -> Option<Response> {
+    let Some(tab_id) = context.clipboard.pending_tab_id(request_id) else {
+        return Some(ApiError::not_found("not_found", "Resource not found.").into_response());
+    };
+    let tab = match context.daemon.get_tab(&tab_id).await {
+        Ok(Some(tab)) => tab,
+        Ok(None) => {
+            return Some(ApiError::not_found("not_found", "Resource not found.").into_response());
+        }
+        Err(_) => return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    };
+    let authorized = match &tab.owner {
+        TabOwner::Project(project_id) => {
+            session.allows_project(Permission::ProjectVmUse, project_id)
+        }
+        TabOwner::Scratch(_) => session.allows_untargeted(Permission::HostScratchUse),
+    };
+    if !authorized {
+        return Some(ApiError::not_found("not_found", "Resource not found.").into_response());
+    }
+    None
+}
+
 pub async fn stage_browser_clipboard(
+    session: AuthenticatedSession,
     AxumPath(tab_id): AxumPath<String>,
     State(context): State<Arc<ServerContext>>,
     request: Request,
 ) -> Response {
     let tab_id = TabId::new(tab_id);
+    if let Some(response) = authorize_tab_id(&context, &session, &tab_id).await {
+        return response;
+    }
     let Ok(mode) = parse_stage_mode(request.headers()) else {
         return text_error(
             StatusCode::BAD_REQUEST,
@@ -893,11 +970,15 @@ pub async fn stage_browser_clipboard(
 }
 
 pub async fn clear_staged_clipboard(
+    session: AuthenticatedSession,
     AxumPath(tab_id): AxumPath<String>,
     headers: HeaderMap,
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
     let tab_id = TabId::new(tab_id);
+    if let Some(response) = authorize_tab_id(&context, &session, &tab_id).await {
+        return response;
+    }
     let expected_stage_id = header_str(&headers, CLIPBOARD_STAGE_ID_HEADER);
     context
         .clipboard
@@ -906,10 +987,14 @@ pub async fn clear_staged_clipboard(
 }
 
 pub async fn browser_upload_stream(
+    session: AuthenticatedSession,
     AxumPath(request_id): AxumPath<String>,
     State(context): State<Arc<ServerContext>>,
     request: Request,
 ) -> Response {
+    if let Some(response) = authorize_clipboard_stream(&context, &session, &request_id).await {
+        return response;
+    }
     let headers = request.headers();
     let error_hint = header_str(headers, HEADER_CLIPBOARD_ERROR);
     let content_type = headers
@@ -989,6 +1074,7 @@ pub async fn copy_from_vm(State(context): State<Arc<ServerContext>>, request: Re
     let (done_tx, done_rx) = oneshot::channel();
     context.clipboard.insert_pending(
         request_id.clone(),
+        tab_id.clone(),
         PendingRendezvous::VmToBrowser {
             head: Some(StreamHead {
                 content_type: content_type.clone(),
@@ -1068,6 +1154,7 @@ pub async fn clear_from_vm(
     let (done_tx, done_rx) = oneshot::channel();
     context.clipboard.insert_pending(
         request_id.clone(),
+        tab_id.clone(),
         PendingRendezvous::ClearOnly {
             done_tx,
             declines: DeclineTracker::default(),
@@ -1099,9 +1186,13 @@ pub async fn clear_from_vm(
 }
 
 pub async fn browser_download_stream(
+    session: AuthenticatedSession,
     AxumPath(request_id): AxumPath<String>,
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
+    if let Some(response) = authorize_clipboard_stream(&context, &session, &request_id).await {
+        return response;
+    }
     let Some(head) = context.clipboard.take_vm_stream_head(&request_id) else {
         return StatusCode::CONFLICT.into_response();
     };
@@ -1118,10 +1209,14 @@ pub async fn browser_download_stream(
 }
 
 pub async fn browser_stream_done(
+    session: AuthenticatedSession,
     AxumPath(request_id): AxumPath<String>,
     headers: HeaderMap,
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
+    if let Some(response) = authorize_clipboard_stream(&context, &session, &request_id).await {
+        return response;
+    }
     if reply_status(&headers) == Some(ClipboardReplyStatus::Declined) {
         return decline_response(&context.clipboard, &request_id);
     }

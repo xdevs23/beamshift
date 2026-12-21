@@ -1316,4 +1316,22 @@ pub const MIGRATIONS: &[Migration] = &[
             ON project_permission_ledger(project_id);",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(40),
+        name: "create_mcp_subject_bindings_table",
+        sql: "CREATE TABLE mcp_subject_bindings (
+            subject_kind TEXT NOT NULL CHECK (subject_kind IN ('tab', 'conversation', 'schedule')),
+            subject_id TEXT NOT NULL CHECK (length(trim(subject_id)) > 0),
+            role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+            link_id INTEGER REFERENCES access_links(id) ON DELETE SET NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (subject_kind, subject_id)
+        ) STRICT;
+        CREATE INDEX idx_mcp_subject_bindings_role
+            ON mcp_subject_bindings(role_id);
+        CREATE INDEX idx_mcp_subject_bindings_link
+            ON mcp_subject_bindings(link_id)
+            WHERE link_id IS NOT NULL;",
+        disables_foreign_keys: false,
+    },
 ];

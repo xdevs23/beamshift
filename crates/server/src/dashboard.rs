@@ -19,6 +19,7 @@ use beamshift_actor::lock_unpoison;
 use beamshift_contracts::{
     DashboardSnapshot, VmHealthStatusWire, VmObservabilityRecord, WorkspaceAttentionSummary,
 };
+use beamshift_core::access::Permission;
 use beamshift_core::terminal::{TabKind, TabMeta, TabState};
 use beamshift_store::DashboardStoreData;
 use futures_util::{SinkExt, StreamExt};
@@ -28,8 +29,12 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, warn};
 
+use crate::auth::AuthenticatedSession;
 use crate::routes::ServerContext;
 use crate::scratch::ProjectRoots;
+use crate::session_sockets::{
+    SessionSocketGuard, SocketPermissionCheck, register_and_verify_socket, wait_until_unix_millis,
+};
 use crate::vm_files::TelemetryProbeOutcome;
 use crate::vms::{self, RunningVmRecord};
 use vitals::{
@@ -463,24 +468,48 @@ async fn run_snapshot_maintainer(
 }
 
 pub async fn get_dashboard(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
-) -> Result<Json<DashboardSnapshot>, StatusCode> {
-    let snapshot = context
+) -> Response {
+    if let Err(err) = session.require_untargeted(Permission::HostDashboardRead) {
+        return err.into_response();
+    }
+    match context
         .dashboard
         .wait_for_warm_snapshot(&context.shutdown)
-        .await?;
-    Ok(Json((*snapshot).clone()))
+        .await
+    {
+        Ok(snapshot) => Json((*snapshot).clone()).into_response(),
+        Err(status) => status.into_response(),
+    }
 }
 
 pub async fn upgrade_ws(
+    session: AuthenticatedSession,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
+    if let Err(err) = session.require_untargeted(Permission::HostDashboardRead) {
+        return err.into_response();
+    }
     if !is_allowed_ws_origin(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    upgrade.on_upgrade(move |socket| serve_dashboard_socket(socket, context))
+    let socket_guard = match register_and_verify_socket(
+        &context,
+        &session,
+        SocketPermissionCheck::Dashboard,
+        false,
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let expires_at = session.session.effective_expires_at();
+    upgrade
+        .on_upgrade(move |socket| serve_dashboard_socket(socket, expires_at, socket_guard, context))
 }
 
 fn is_allowed_ws_origin(headers: &HeaderMap) -> bool {
@@ -536,10 +565,17 @@ fn is_allowed_ws_origin(headers: &HeaderMap) -> bool {
     origin_port == host_port
 }
 
-async fn serve_dashboard_socket(socket: WebSocket, context: Arc<ServerContext>) {
+async fn serve_dashboard_socket(
+    socket: WebSocket,
+    expires_at: i64,
+    socket_guard: SessionSocketGuard,
+    context: Arc<ServerContext>,
+) {
+    let stop = socket_guard.token().clone();
     let (mut sink, mut stream) = socket.split();
     let mut rx = context.dashboard.subscribe();
-    let shutdown = context.shutdown.clone();
+    let expiry = wait_until_unix_millis(expires_at);
+    tokio::pin!(expiry);
 
     let initial = rx.borrow_and_update().ready();
     if let Some(snapshot) = initial
@@ -551,9 +587,15 @@ async fn serve_dashboard_socket(socket: WebSocket, context: Arc<ServerContext>) 
 
     loop {
         tokio::select! {
-            () = shutdown.cancelled() => {
+            () = stop.cancelled() => {
                 if sink.send(Message::Close(None)).await.is_err() {
                     debug!("dashboard WebSocket closed before shutdown frame");
+                }
+                break;
+            }
+            () = &mut expiry => {
+                if sink.send(Message::Close(None)).await.is_err() {
+                    debug!("dashboard WebSocket closed before expiry frame");
                 }
                 break;
             }

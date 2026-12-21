@@ -15,7 +15,8 @@ use beamshift_contracts::{
     ProjectSourceKindWire, ScratchSummary, StopVmResponse, TabKindWire, TabOwnerWire, TabStateWire,
     TabSummary, UpdateProjectRequest, VmCatalogResponse,
 };
-use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
+use beamshift_core::access::Permission;
+use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::project::{
     NewProject, Project, ProjectId, ProjectSourceKind, ProjectStore, ProjectUpdate,
@@ -23,7 +24,7 @@ use beamshift_core::project::{
 use beamshift_core::terminal::{
     LaunchSpec, ScratchSession, TabId, TabKind, TabMeta, TabOwner, TabState, TerminalSize,
 };
-use beamshift_core::worktree::{NewProjectWorktree, WorktreeId, WorktreeStore};
+use beamshift_core::worktree::{NewProjectWorktree, ProjectWorktree, WorktreeId, WorktreeStore};
 use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError};
 use beamshift_daemon_protocol::protocol::DaemonErrorWire;
 use beamshift_store::{ManagedGitStoreError, StoreError};
@@ -33,6 +34,7 @@ use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::AgentdBroker;
+use crate::auth::AuthenticatedSession;
 use crate::bus::ChangeHub;
 use crate::draft_storage;
 use crate::fs_browse::{self, FsBrowseError};
@@ -41,7 +43,7 @@ use crate::harness_consent_api::ensure_entrypoint_allowed_async;
 use crate::harness_policy::{HarnessPolicy, InvalidEntrypoint};
 use crate::manager_runner::{ManagerRunner, StopOwningVmOutcome};
 use crate::manager_vm::{ConversationDirScope, ManagerVmPool};
-use crate::mcp_auth::McpTokenBroker;
+use crate::mcp_auth::{McpAccessPolicy, McpTokenBroker};
 use crate::routes::ServerContext;
 use crate::scratch::{self, ProjectRoots, ScratchError};
 use crate::scratch_cleanup::load_project_roots;
@@ -273,6 +275,7 @@ impl IntoResponse for ApiError {
 }
 
 pub async fn list_projects(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<Vec<ProjectRecord>>, ApiError> {
     let store = Arc::clone(&context.store);
@@ -281,14 +284,23 @@ pub async fn list_projects(
         .map_err(|_| ApiError::internal("storage task failed"))?
         .map_err(ApiError::from_store)?;
 
-    let records = projects.into_iter().map(project_to_record).collect();
+    let can_list_all = session.allows_untargeted(Permission::ProjectsRead);
+    let records = projects
+        .into_iter()
+        .filter(|project| {
+            can_list_all || session.allows_project(Permission::ProjectRead, &project.id)
+        })
+        .map(project_to_record)
+        .collect();
     Ok(Json(records))
 }
 
 pub async fn create_project(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Json(payload): Json<CreateProjectRequest>,
 ) -> Result<(StatusCode, Json<ProjectRecord>), ApiError> {
+    session.require_untargeted(Permission::ProjectsCreate)?;
     let scratch_cleanup = Arc::clone(&context.scratch_cleanup);
     let data_dir = context.data_dir.clone();
 
@@ -474,15 +486,17 @@ fn persist_managed_project_with_worktree_id(
 }
 
 pub async fn update_project(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<String>,
     Json(payload): Json<UpdateProjectRequest>,
 ) -> Result<StatusCode, ApiError> {
+    let project_id = ProjectId::new(id);
+    session.require_project(Permission::ProjectUpdate, &project_id)?;
     let name = validate_project_name(&payload.name)?;
     let raw_path = payload.root_path;
     let scratch_cleanup = Arc::clone(&context.scratch_cleanup);
     let data_dir = context.data_dir.clone();
-    let project_id = ProjectId::new(id);
 
     let updated = task::spawn_blocking(move || -> Result<Option<Project>, ApiError> {
         scratch_cleanup.update_project_roots(|store| {
@@ -526,12 +540,14 @@ pub async fn update_project(
 }
 
 pub async fn delete_project(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<String>,
     Query(query): Query<DeleteProjectQuery>,
 ) -> Result<StatusCode, ApiError> {
     let force = query.force.unwrap_or(0) != 0;
     let project_id = ProjectId::new(id);
+    session.require_project(Permission::ProjectDelete, &project_id)?;
     let lifecycle_guard = context.project_lifecycle_lock.lock().await;
     let project = load_project(&context, &project_id).await?;
 
@@ -583,6 +599,7 @@ pub async fn delete_project(
             if deleted {
                 for conv_id in conv_ids_to_evict {
                     runner_for_cleanup.forget_conversation(conv_id);
+                    manager_vms.clear_conversation_access_binding(conv_id).await;
                     if let Err(err) = manager_vms
                         .remove_conversation_dirs(conv_id, ConversationDirScope::All)
                         .await
@@ -600,6 +617,7 @@ pub async fn delete_project(
         .await?;
 
     if removed {
+        let deleted_project_id = project.id.clone();
         context
             .manager_attachments
             .delete_project(&project.id)
@@ -607,6 +625,10 @@ pub async fn delete_project(
         context.board_attachments.delete_project(&project.id).await;
         remove_deleted_project_dirs(context.data_dir.clone(), project).await;
         context.schedule_notify.notify_one();
+        context.bus.push(ChangeSignal::for_project(
+            ChangeTopic::Projects,
+            deleted_project_id,
+        ));
     }
     drop(lifecycle_guard);
 
@@ -682,8 +704,10 @@ async fn remove_deleted_project_dirs(data_dir: PathBuf, project: Project) {
 }
 
 pub async fn browse_fs(
+    session: AuthenticatedSession,
     Query(query): Query<BrowseQuery>,
 ) -> Result<Json<FsBrowseResponse>, ApiError> {
+    session.require_untargeted(Permission::HostFsBrowse)?;
     let requested = query.path;
     let show_hidden = query.hidden.unwrap_or(false);
 
@@ -697,8 +721,10 @@ pub async fn browse_fs(
 }
 
 pub async fn create_fs_directory(
+    session: AuthenticatedSession,
     Json(request): Json<CreateDirectoryRequest>,
 ) -> Result<(StatusCode, Json<CreateDirectoryResponse>), ApiError> {
+    session.require_untargeted(Permission::HostFsMkdir)?;
     let path =
         task::spawn_blocking(move || fs_browse::create_directory(&request.parent, &request.name))
             .await
@@ -709,41 +735,56 @@ pub async fn create_fs_directory(
 }
 
 pub async fn list_vms(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Query(query): Query<VmCatalogQuery>,
 ) -> Result<Json<VmCatalogResponse>, ApiError> {
+    let requested_project = query
+        .project_id
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .map(ProjectId::new);
+    if let Some(pid) = requested_project.as_ref() {
+        session.require_project(Permission::ProjectVmRead, pid)?;
+    }
+
     let store = Arc::clone(&context.store);
     let harnesses = Arc::clone(&context.harnesses);
+    let permissions = Arc::clone(&session.permissions);
     let owned_vm_ids = context.manager_vms.owned_vm_ids().await;
     let workspaces_root = context.manager_vms.workspaces_root();
-    let project_id = query.project_id;
 
     let catalog = task::spawn_blocking(move || -> Result<VmCatalogResponse, ApiError> {
-        let allowed_paths = match project_id {
-            Some(id) if !id.trim().is_empty() => {
-                let pid = ProjectId::new(id);
-                match store.get_project(&pid).map_err(ApiError::from_store)? {
-                    Some(project) if project.source_kind == ProjectSourceKind::ManagedGit => {
-                        let worktrees = store
-                            .list_worktrees(&project.id)
-                            .map_err(ApiError::from_store)?;
-                        Some(
-                            worktrees
-                                .into_iter()
-                                .map(|worktree| worktree.path)
-                                .collect(),
-                        )
-                    }
-                    Some(project) => Some(vec![project.root_path]),
-                    None => Some(Vec::new()),
-                }
-            }
-            _ => None,
+        let projects = store.list_projects().map_err(ApiError::from_store)?;
+        let worktrees = store.list_all_worktrees().map_err(ApiError::from_store)?;
+        let allowed_paths = match requested_project {
+            Some(pid) => match projects.iter().find(|project| project.id == pid) {
+                Some(project) if project.source_kind == ProjectSourceKind::ManagedGit => Some(
+                    worktrees
+                        .iter()
+                        .filter(|wt| wt.project_id == project.id)
+                        .map(|wt| wt.path.clone())
+                        .collect(),
+                ),
+                Some(project) => Some(vec![project.root_path.clone()]),
+                None => Some(Vec::new()),
+            },
+            None => None,
         };
-        let project_roots = load_project_roots(&store).map_err(ApiError::from_store)?;
+        let project_roots = ProjectRoots::from_root_paths(
+            projects.iter().map(|project| project.root_path.as_str()),
+        );
         let mut catalog =
             vms::discover_catalog(allowed_paths.as_deref(), &project_roots, &harnesses);
         vms::exclude_managed_vms(&mut catalog.running, &owned_vm_ids, &workspaces_root);
+        let can_use_scratch = permissions.allows_untargeted(Permission::HostScratchUse);
+        catalog.running.retain(|vm| {
+            if vm.scratch.is_some() {
+                return can_use_scratch;
+            }
+            find_vm_owner_project_id(vm.project_path.as_deref(), &projects, &worktrees)
+                .is_some_and(|pid| permissions.allows_project(Permission::ProjectVmRead, &pid))
+        });
         Ok(catalog)
     })
     .await
@@ -753,6 +794,7 @@ pub async fn list_vms(
 }
 
 pub async fn list_tabs(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Query(query): Query<TabsQuery>,
 ) -> Result<Json<Vec<TabSummary>>, ApiError> {
@@ -760,15 +802,39 @@ pub async fn list_tabs(
         .project_id
         .filter(|id| !id.trim().is_empty())
         .map(ProjectId::new);
+    if let Some(pid) = filter.as_ref()
+        && !session.allows_project(Permission::ProjectVmRead, pid)
+        && !session.allows_project(Permission::ProjectShellLocal, pid)
+    {
+        return Ok(Json(Vec::new()));
+    }
     let tabs = context
         .daemon
         .list_tabs(filter.as_ref())
         .await
         .map_err(|err| ApiError::from_daemon(&err))?;
-    Ok(Json(tabs.into_iter().map(tab_to_summary).collect()))
+    Ok(Json(
+        tabs.into_iter()
+            .filter(|tab| session.can_read_tab(tab))
+            .map(tab_to_summary)
+            .collect(),
+    ))
+}
+
+pub(crate) fn require_worktree_write_if_creating(
+    session: &AuthenticatedSession,
+    project_id: &ProjectId,
+    create_worktree: bool,
+    branch: Option<&str>,
+) -> Result<(), ApiError> {
+    if create_worktree || branch.is_some_and(|value| !value.trim().is_empty()) {
+        session.require_project(Permission::ProjectWorktreesWrite, project_id)?;
+    }
+    Ok(())
 }
 
 pub async fn open_tab(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(project_id): Path<String>,
     Json(payload): Json<OpenTabRequest>,
@@ -784,6 +850,8 @@ pub async fn open_tab(
             cols,
             rows,
         } => {
+            session.require_project(Permission::ProjectVmUse, &pid)?;
+            require_worktree_write_if_creating(&session, &pid, create_worktree, branch.as_deref())?;
             let (normalized, label) =
                 normalize_entrypoint(&context.harnesses, entrypoint.as_deref())?;
             ensure_entrypoint_allowed_async(
@@ -793,6 +861,11 @@ pub async fn open_tab(
             )
             .await?;
             let size = clamp_terminal_size(cols, rows)?;
+            let policy = McpAccessPolicy::bound(
+                session.session.role_id,
+                Some(session.session.link_id),
+                Arc::clone(&session.permissions),
+            );
             let opened = launch_project_tab(
                 context,
                 pid,
@@ -806,13 +879,20 @@ pub async fn open_tab(
                     create_worktree,
                 },
                 size,
+                Some(policy),
             )
             .await?;
             Ok(open_tab_response(StatusCode::CREATED, opened))
         }
         OpenTabRequest::Attach { vm_id, cols, rows } => {
+            session.require_project(Permission::ProjectVmUse, &pid)?;
             let trimmed = validate_vm_id(&vm_id)?;
             let size = clamp_terminal_size(cols, rows)?;
+            let policy = McpAccessPolicy::bound(
+                session.session.role_id,
+                Some(session.session.link_id),
+                Arc::clone(&session.permissions),
+            );
             complete_detached(async move {
                 let lifecycle_guard = context.project_lifecycle_lock.lock().await;
                 let project = load_project(&context, &pid).await?;
@@ -822,7 +902,7 @@ pub async fn open_tab(
                     vm_id: trimmed.clone(),
                     label: short_vm_label(&trimmed),
                 };
-                let open = open_reserved_project_tab(&context, spec, size);
+                let open = open_reserved_project_tab(&context, spec, size, Some(&policy));
                 let result = open_vm_attach_tab_once(&context, trimmed, Some(pid), open).await;
                 drop(lifecycle_guard);
                 result
@@ -836,6 +916,8 @@ pub async fn open_tab(
             cols,
             rows,
         } => {
+            session.require_project(Permission::ProjectShellLocal, &pid)?;
+            require_worktree_write_if_creating(&session, &pid, create_worktree, branch.as_deref())?;
             let size = clamp_terminal_size(cols, rows)?;
             let opened = launch_project_tab(
                 context,
@@ -847,6 +929,7 @@ pub async fn open_tab(
                     create_worktree,
                 },
                 size,
+                None,
             )
             .await?;
             Ok(open_tab_response(StatusCode::CREATED, opened))
@@ -874,6 +957,7 @@ async fn launch_project_tab(
     launch: ProjectTabLaunch,
     worktree: SessionWorktreeOptions,
     size: TerminalSize,
+    policy: Option<McpAccessPolicy>,
 ) -> Result<TabMeta, ApiError> {
     complete_detached(async move {
         let lifecycle_guard = context.project_lifecycle_lock.lock().await;
@@ -894,7 +978,7 @@ async fn launch_project_tab(
                 label: beamshift_core::host_shell::host_shell_name(),
             },
         };
-        let opened = open_reserved_project_tab(&context, spec, size).await;
+        let opened = open_reserved_project_tab(&context, spec, size, policy.as_ref()).await;
         if opened.is_err()
             && let Some(rollback) = resolved.worktree_rollback
         {
@@ -975,9 +1059,11 @@ async fn resolve_session_workdir(
 }
 
 pub async fn open_scratch_tab(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Json(payload): Json<OpenScratchTabRequest>,
 ) -> Result<(StatusCode, Json<OpenTabResponse>), ApiError> {
+    session.require_untargeted(Permission::HostScratchUse)?;
     match payload {
         OpenScratchTabRequest::Launch {
             entrypoint,
@@ -1050,59 +1136,137 @@ fn open_tab_response(status: StatusCode, tab: TabMeta) -> (StatusCode, Json<Open
 }
 
 pub async fn close_tab(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(tab_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    let id = TabId::new(tab_id);
+    let Some(tab) = context
+        .daemon
+        .get_tab(&id)
+        .await
+        .map_err(|err| ApiError::from_daemon(&err))?
+    else {
+        return Err(ApiError::not_found("tab_not_found", "Tab not found."));
+    };
+    session
+        .require_tab_access(&tab)
+        .map_err(|_| ApiError::not_found("tab_not_found", "Tab not found."))?;
     let closed = context
         .daemon
-        .close_tab(&TabId::new(tab_id))
+        .close_tab(&id)
         .await
         .map_err(|err| ApiError::from_daemon(&err))?;
     if !closed {
         return Err(ApiError::not_found("tab_not_found", "Tab not found."));
     }
+    let scope = match &tab.owner {
+        TabOwner::Project(project_id) => ChangeScope::Project(project_id.clone()),
+        TabOwner::Scratch(_) => ChangeScope::Scratch,
+    };
+    context
+        .bus
+        .push(ChangeSignal::scoped(ChangeTopic::Tabs, scope));
     Ok(StatusCode::NO_CONTENT)
 }
 
+enum VmOwnerResolution {
+    Project(ProjectId),
+    Scratch(Option<PathBuf>),
+    Unknown,
+}
+
+fn find_vm_owner_project_id(
+    project_path: Option<&str>,
+    projects: &[Project],
+    worktrees: &[ProjectWorktree],
+) -> Option<ProjectId> {
+    let vm_path = project_path?;
+    let resolved_vm = resolve_existing_path(FsPath::new(vm_path)).ok();
+    for project in projects {
+        if project.source_kind == ProjectSourceKind::Local
+            && paths_equivalent_with_resolved(
+                FsPath::new(vm_path),
+                resolved_vm.as_deref(),
+                FsPath::new(&project.root_path),
+            )
+        {
+            return Some(project.id.clone());
+        }
+    }
+    for worktree in worktrees {
+        if paths_equivalent_with_resolved(
+            FsPath::new(vm_path),
+            resolved_vm.as_deref(),
+            FsPath::new(&worktree.path),
+        ) {
+            return Some(worktree.project_id.clone());
+        }
+    }
+    None
+}
+
 pub async fn stop_vm(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(vm_id): Path<String>,
 ) -> Result<(StatusCode, Json<StopVmResponse>), ApiError> {
     let valid_id = validate_vm_id(&vm_id)?;
-    if stop_manager_vm_if_owned(
-        &context.manager_vms,
-        &context.manager_runner,
-        &context.mcp_auth,
-        &context.agentd,
-        &context.bus,
-        &valid_id,
-    )
-    .await?
-    {
-        return Ok((
-            StatusCode::OK,
-            Json(StopVmResponse {
-                deleted_scratch: None,
-            }),
-        ));
+    if let Some(conv_id) = context.manager_vms.conversation_for_vm(&valid_id).await {
+        let store = Arc::clone(&context.store);
+        let conversation = task::spawn_blocking(move || store.get_conversation(conv_id))
+            .await
+            .map_err(|_| ApiError::internal("VM stop task failed"))?
+            .map_err(ApiError::from_store)?
+            .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
+        let allowed = match conversation.kind {
+            ConversationKind::Manager => {
+                session.allows_project(Permission::ProjectManagerWrite, &conversation.project_id)
+                    || session.allows_project(Permission::ProjectVmStop, &conversation.project_id)
+            }
+            ConversationKind::Coding | ConversationKind::Subagent => {
+                session.allows_project(Permission::ProjectVmStop, &conversation.project_id)
+            }
+        };
+        if !allowed {
+            return Err(ApiError::not_found("vm_not_found", "VM is not running."));
+        }
+        if stop_manager_vm_if_owned(
+            &context.manager_vms,
+            &context.manager_runner,
+            &context.mcp_auth,
+            &context.agentd,
+            &context.bus,
+            &valid_id,
+        )
+        .await?
+        {
+            return Ok((
+                StatusCode::OK,
+                Json(StopVmResponse {
+                    deleted_scratch: None,
+                }),
+            ));
+        }
     }
-    let vm_owners: Vec<TabOwner> = context
-        .daemon
-        .list_tabs(None)
-        .await
-        .map_err(|err| ApiError::from_daemon(&err))?
-        .into_iter()
-        .filter(|tab| tab.vm_id.as_deref() == Some(valid_id.as_str()))
-        .map(|tab| tab.owner)
-        .collect();
-    let store = Arc::clone(&context.store);
-    let lookup_id = valid_id.clone();
-    let scratch_dir = task::spawn_blocking(move || -> Result<Option<PathBuf>, ApiError> {
-        let project_roots = load_project_roots(&store).map_err(ApiError::from_store)?;
-        Ok(find_vm_scratch_dir(vm_owners, &lookup_id, &project_roots))
-    })
-    .await
-    .map_err(|_| ApiError::internal("VM stop task failed"))??;
+    let owner_resolution = resolve_daemon_vm_owner(&context, &valid_id).await?;
+    let (tab_scope, scratch_dir) = match owner_resolution {
+        VmOwnerResolution::Project(project_id) => {
+            if !session.allows_project(Permission::ProjectVmStop, &project_id) {
+                return Err(ApiError::not_found("vm_not_found", "VM is not running."));
+            }
+            (ChangeScope::Project(project_id), None)
+        }
+        VmOwnerResolution::Scratch(dir) => {
+            if !session.allows_untargeted(Permission::HostScratchUse) {
+                return Err(ApiError::not_found("vm_not_found", "VM is not running."));
+            }
+            (ChangeScope::Scratch, dir)
+        }
+        VmOwnerResolution::Unknown => {
+            return Err(ApiError::not_found("vm_not_found", "VM is not running."));
+        }
+    };
     context
         .daemon
         .stop_vm(&valid_id)
@@ -1110,6 +1274,9 @@ pub async fn stop_vm(
         .map_err(|err| ApiError::from_daemon(&err))?;
     context.mcp_auth.revoke_vm(&valid_id).await;
     context.agentd.revoke_vm(&valid_id).await;
+    context
+        .bus
+        .push(ChangeSignal::scoped(ChangeTopic::Tabs, tab_scope));
     let deleted_scratch = match scratch_dir {
         Some(dir) => {
             let scratch_cleanup = Arc::clone(&context.scratch_cleanup);
@@ -1124,6 +1291,53 @@ pub async fn stop_vm(
     Ok((StatusCode::OK, Json(StopVmResponse { deleted_scratch })))
 }
 
+async fn resolve_daemon_vm_owner(
+    context: &ServerContext,
+    vm_id: &str,
+) -> Result<VmOwnerResolution, ApiError> {
+    let vm_owners: Vec<TabOwner> = context
+        .daemon
+        .list_tabs(None)
+        .await
+        .map_err(|err| ApiError::from_daemon(&err))?
+        .into_iter()
+        .filter(|tab| tab.vm_id.as_deref() == Some(vm_id))
+        .map(|tab| tab.owner)
+        .collect();
+    let store = Arc::clone(&context.store);
+    let lookup_id = vm_id.to_owned();
+    task::spawn_blocking(move || -> Result<VmOwnerResolution, ApiError> {
+        if let Some(project_id) = vm_owners.iter().find_map(|owner| match owner {
+            TabOwner::Project(pid) => Some(pid.clone()),
+            TabOwner::Scratch(_) => None,
+        }) {
+            return Ok(VmOwnerResolution::Project(project_id));
+        }
+        let projects = store.list_projects().map_err(ApiError::from_store)?;
+        let worktrees = store.list_all_worktrees().map_err(ApiError::from_store)?;
+        let project_roots = ProjectRoots::from_root_paths(
+            projects.iter().map(|project| project.root_path.as_str()),
+        );
+        if let Some(scratch_dir) = find_vm_scratch_dir(vm_owners, &lookup_id, &project_roots) {
+            return Ok(VmOwnerResolution::Scratch(Some(scratch_dir)));
+        }
+        let Some(running_vm) = vms::find_running_vm(&lookup_id, &project_roots) else {
+            return Ok(VmOwnerResolution::Unknown);
+        };
+        if let Some(scratch) = running_vm.scratch {
+            return Ok(VmOwnerResolution::Scratch(Some(PathBuf::from(
+                scratch.path,
+            ))));
+        }
+        match find_vm_owner_project_id(running_vm.project_path.as_deref(), &projects, &worktrees) {
+            Some(project_id) => Ok(VmOwnerResolution::Project(project_id)),
+            None => Ok(VmOwnerResolution::Unknown),
+        }
+    })
+    .await
+    .map_err(|_| ApiError::internal("VM stop task failed"))?
+}
+
 pub(crate) async fn stop_manager_vm_if_owned(
     manager_vms: &ManagerVmPool,
     manager_runner: &ManagerRunner,
@@ -1135,11 +1349,14 @@ pub(crate) async fn stop_manager_vm_if_owned(
     let Some(conv_id) = manager_vms.conversation_for_vm(vm_id).await else {
         return Ok(false);
     };
+    let project_id = manager_vms.conversation_project_id(conv_id).await;
     match manager_runner.stop_owning_vm(conv_id, vm_id).await {
         StopOwningVmOutcome::Stopped => {
             mcp_auth.revoke_vm(vm_id).await;
             agentd.revoke_vm(vm_id).await;
-            bus.publish(ChangeSignal::new(ChangeTopic::Tabs));
+            if let Some(project_id) = project_id {
+                bus.push(ChangeSignal::for_project(ChangeTopic::Tabs, project_id));
+            }
             Ok(true)
         }
         StopOwningVmOutcome::NotOwned => Ok(false),
@@ -1164,31 +1381,19 @@ async fn verify_project_vm(
         let vm = vms::find_running_vm(&lookup_id, &project_roots)
             .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
         if vm.scratch.is_some() {
-            return Err(ApiError::forbidden(
-                "vm_project_mismatch",
-                "VM does not belong to this project.",
-            ));
+            return Err(ApiError::not_found("vm_not_found", "VM is not running."));
         }
         let Some(vm_path) = vm.project_path else {
-            return Err(ApiError::forbidden(
-                "vm_project_mismatch",
-                "VM project path is unavailable.",
-            ));
+            return Err(ApiError::not_found("vm_not_found", "VM is not running."));
         };
-        let resolved_vm = resolve_existing_path(FsPath::new(&vm_path)).map_err(|_| {
-            ApiError::forbidden("vm_project_mismatch", "VM does not belong to this project.")
-        })?;
+        let resolved_vm = resolve_existing_path(FsPath::new(&vm_path))
+            .map_err(|_| ApiError::not_found("vm_not_found", "VM is not running."))?;
         match project_owned.source_kind {
             ProjectSourceKind::Local => {
                 let resolved_project = resolve_existing_path(FsPath::new(&project_owned.root_path))
-                    .map_err(|_| {
-                        ApiError::forbidden("vm_project_mismatch", "Project path is unavailable.")
-                    })?;
+                    .map_err(|_| ApiError::not_found("vm_not_found", "VM is not running."))?;
                 if resolved_vm != resolved_project {
-                    return Err(ApiError::forbidden(
-                        "vm_project_mismatch",
-                        "VM does not belong to this project.",
-                    ));
+                    return Err(ApiError::not_found("vm_not_found", "VM is not running."));
                 }
             }
             ProjectSourceKind::ManagedGit => {
@@ -1203,10 +1408,7 @@ async fn verify_project_vm(
                     )
                 });
                 let Some(worktree) = matched else {
-                    return Err(ApiError::forbidden(
-                        "vm_project_mismatch",
-                        "VM does not belong to this project.",
-                    ));
+                    return Err(ApiError::not_found("vm_not_found", "VM is not running."));
                 };
                 if let Err(err) = store.touch_worktree(&worktree.id) {
                     warn!(worktree_id = %worktree.id, %err, "failed to touch attached worktree");
@@ -1233,9 +1435,9 @@ async fn attach_scratch_vm(
     .await
     .map_err(|_| ApiError::internal("VM lookup task failed"))??
     .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
-    let scratch = vm.scratch.ok_or_else(|| {
-        ApiError::bad_request("not_scratch_vm", "VM does not belong to a scratch session.")
-    })?;
+    let scratch = vm
+        .scratch
+        .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
     let label = short_vm_label(&vm_id);
     let spec = LaunchSpec::AttachVm {
         owner: TabOwner::Scratch(ScratchSession {
@@ -1245,7 +1447,7 @@ async fn attach_scratch_vm(
         vm_id,
         label,
     };
-    open_terminal_tab(context, spec, size).await
+    open_terminal_tab(context, spec, size, None).await
 }
 
 fn find_vm_scratch_dir(

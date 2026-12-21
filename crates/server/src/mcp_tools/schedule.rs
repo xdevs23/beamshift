@@ -9,7 +9,8 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::access::{AccessStore, McpSubjectKind};
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpSubject};
 use beamshift_core::schedule::{
@@ -145,8 +146,22 @@ pub(super) async fn handle_schedule_create(
         max_fires: args.max_fires,
     };
     let store = Arc::clone(ctx.store);
-    let created = run_store(move || store.create_schedule(&input)).await?;
-    notify_schedules_changed(ctx);
+    let role_id = principal.role_id;
+    let link_id = principal.link_id;
+    let created = run_store(move || {
+        let created = store.create_schedule(&input)?;
+        if let Some(role_id) = role_id {
+            store.set_mcp_subject_binding(
+                McpSubjectKind::Schedule,
+                &created.id.as_i64().to_string(),
+                role_id,
+                link_id,
+            )?;
+        }
+        Ok(created)
+    })
+    .await?;
+    notify_schedules_changed(ctx, &principal.project_id);
     encode_json_result(&ScheduleOutput::from(&created))
 }
 
@@ -232,14 +247,28 @@ pub(super) async fn handle_schedule_update(
         conversation_id,
     };
     let store = Arc::clone(ctx.store);
-    let updated =
-        run_store(move || store.update_owned_schedule(schedule_id, &expected_owner, &patch))
-            .await?;
+    let role_id = principal.role_id;
+    let link_id = principal.link_id;
+    let updated = run_store(move || {
+        let updated = store.update_owned_schedule(schedule_id, &expected_owner, &patch)?;
+        if let Some(ref record) = updated
+            && let Some(role_id) = role_id
+        {
+            store.set_mcp_subject_binding(
+                McpSubjectKind::Schedule,
+                &record.schedule.id.as_i64().to_string(),
+                role_id,
+                link_id,
+            )?;
+        }
+        Ok(updated)
+    })
+    .await?;
     let Some(updated) = updated else {
         return Err(ToolCallError::Schedule(ScheduleToolError::NotFound));
     };
     if updated.changed {
-        notify_schedules_changed(ctx);
+        notify_schedules_changed(ctx, &principal.project_id);
     }
     encode_json_result(&ScheduleOutput::from(&updated.schedule))
 }
@@ -257,12 +286,21 @@ pub(super) async fn handle_schedule_cancel(
         conversation_id,
     };
     let store = Arc::clone(ctx.store);
-    let removed =
-        run_store(move || store.delete_owned_schedule(schedule_id, &expected_owner)).await?;
+    let removed = run_store(move || {
+        let removed = store.delete_owned_schedule(schedule_id, &expected_owner)?;
+        if let Some(ref record) = removed {
+            store.delete_mcp_subject_binding(
+                McpSubjectKind::Schedule,
+                &record.id.as_i64().to_string(),
+            )?;
+        }
+        Ok(removed)
+    })
+    .await?;
     let Some(removed) = removed else {
         return Err(ToolCallError::Schedule(ScheduleToolError::NotFound));
     };
-    notify_schedules_changed(ctx);
+    notify_schedules_changed(ctx, &principal.project_id);
     encode_json_result(&ScheduleCancelOutput {
         id: removed.id.as_i64(),
         label: removed.label,
@@ -297,7 +335,13 @@ fn parse_status_change(raw: &str) -> Result<ScheduleStatusChange, ToolCallError>
     }
 }
 
-fn notify_schedules_changed(ctx: &McpToolContext<'_>) {
-    ctx.bus.push(ChangeTopic::Schedules);
+fn notify_schedules_changed(
+    ctx: &McpToolContext<'_>,
+    project_id: &beamshift_core::project::ProjectId,
+) {
+    ctx.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Schedules,
+        project_id.clone(),
+    ));
     ctx.schedule_notify.notify_one();
 }

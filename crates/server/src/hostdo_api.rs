@@ -11,6 +11,7 @@ use beamshift_contracts::{
     ApiErrorResponse, DecideHostCommandRequest, HostCommandDecisionActionWire, HostCommandRecord,
     HostCommandSnapshotRecord, HostCommandStatusWire, HostPromptKindWire,
 };
+use beamshift_core::access::Permission;
 use beamshift_core::host_command::{
     HostCommandDecision, HostCommandDecisionAction, HostCommandDecisionRejection, HostCommandId,
     HostCommandRequest, HostCommandStatus, HostCommandStore, HostPromptKind, SecretAnswer,
@@ -19,11 +20,14 @@ use beamshift_store::{SqliteStore, StoreError};
 use tokio::task;
 use tracing::{error, warn};
 
+use crate::api::ApiError;
+use crate::auth::AuthenticatedSession;
 use crate::routes::ServerContext;
 
 const RECENT_HOST_COMMANDS: usize = 50;
 
 pub enum HostCommandApiError {
+    Auth(ApiError),
     NotFound,
     AlreadyConcluded { status: HostCommandStatus },
     Rejected(HostCommandDecisionRejection),
@@ -34,6 +38,7 @@ pub enum HostCommandApiError {
 impl IntoResponse for HostCommandApiError {
     fn into_response(self) -> Response {
         let (status, code, message) = match self {
+            Self::Auth(err) => return err.into_response(),
             Self::NotFound => (
                 StatusCode::NOT_FOUND,
                 "host_command_not_found",
@@ -72,8 +77,12 @@ impl IntoResponse for HostCommandApiError {
 }
 
 pub async fn list_host_commands(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<HostCommandSnapshotRecord>, HostCommandApiError> {
+    session
+        .require_untargeted(Permission::HostCommandsRead)
+        .map_err(HostCommandApiError::Auth)?;
     let snapshot = run_storage(&context.store, |store| {
         store.list_host_commands(RECENT_HOST_COMMANDS)
     })
@@ -93,10 +102,14 @@ pub async fn list_host_commands(
 }
 
 pub async fn decide_host_command(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(raw_id): Path<String>,
     Json(payload): Json<DecideHostCommandRequest>,
 ) -> Result<Json<HostCommandRecord>, HostCommandApiError> {
+    session
+        .require_untargeted(Permission::HostCommandsDecide)
+        .map_err(HostCommandApiError::Auth)?;
     let id = HostCommandId::new(&raw_id).map_err(|_| HostCommandApiError::NotFound)?;
     context
         .host_command_tasks

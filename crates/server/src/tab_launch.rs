@@ -3,6 +3,8 @@
 use std::error::Error;
 use std::sync::Arc;
 
+use beamshift_core::access::{AccessStore, McpSubjectKind};
+use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::mcp_auth::McpTabScope;
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{
@@ -16,6 +18,7 @@ use uuid::Uuid;
 
 use crate::api::ApiError;
 use crate::harness_consent_api::ensure_entrypoint_allowed_async;
+use crate::mcp_auth::McpAccessPolicy;
 use crate::opening_tabs::OpeningTab;
 use crate::routes::ServerContext;
 use crate::scratch;
@@ -24,17 +27,22 @@ pub async fn open_terminal_tab(
     context: Arc<ServerContext>,
     spec: LaunchSpec,
     size: TerminalSize,
+    policy: Option<McpAccessPolicy>,
 ) -> Result<TabMeta, ApiError> {
-    complete_detached(async move { open_reserved_project_tab(&context, spec, size).await }).await
+    complete_detached(async move {
+        open_reserved_project_tab(&context, spec, size, policy.as_ref()).await
+    })
+    .await
 }
 
 pub async fn open_reserved_project_tab(
     context: &ServerContext,
     spec: LaunchSpec,
     size: TerminalSize,
+    policy: Option<&McpAccessPolicy>,
 ) -> Result<TabMeta, ApiError> {
     let opening = context.opening_tabs.begin(new_tab_id());
-    open_reserved_tab(context, &opening, spec, size).await
+    open_reserved_tab(context, &opening, spec, size, policy).await
 }
 
 pub async fn launch_scratch_tab(
@@ -95,7 +103,7 @@ async fn open_scratch_launch_tab(
         entrypoint,
         label,
     };
-    open_reserved_tab(context, opening, spec, size).await
+    open_reserved_tab(context, opening, spec, size, None).await
 }
 
 struct AttachedVmCredentials {
@@ -108,6 +116,7 @@ async fn open_reserved_tab(
     opening: &OpeningTab,
     spec: LaunchSpec,
     size: TerminalSize,
+    policy: Option<&McpAccessPolicy>,
 ) -> Result<TabMeta, ApiError> {
     if let LaunchSpec::LaunchVm { entrypoint, .. } = &spec {
         ensure_entrypoint_allowed_async(&context.store, &context.harnesses, entrypoint.as_deref())
@@ -115,7 +124,20 @@ async fn open_reserved_tab(
     }
     let tab_id = opening.tab_id().clone();
     let attached = attached_vm_credentials(&spec);
-    let host_files = provision_tab_host_files(context, &tab_id, &spec).await?;
+    if matches!(
+        &spec,
+        LaunchSpec::LaunchVm {
+            owner: TabOwner::Project(_),
+            ..
+        } | LaunchSpec::AttachVm {
+            owner: TabOwner::Project(_),
+            ..
+        }
+    ) && let Some(role_id) = policy.and_then(|value| value.role_id)
+    {
+        persist_tab_mcp_binding(context, &tab_id, role_id, policy.and_then(|v| v.link_id)).await;
+    }
+    let host_files = provision_tab_host_files(context, &tab_id, &spec, policy).await?;
     match context
         .daemon
         .open_tab(tab_id.clone(), spec, size, host_files)
@@ -123,8 +145,15 @@ async fn open_reserved_tab(
     {
         Ok(opened) => {
             if let Some(credentials) = attached {
-                bind_attached_vm_credentials(context, &opened.id, credentials).await;
+                bind_attached_vm_credentials(context, &opened.id, credentials, policy).await;
             }
+            let scope = match &opened.owner {
+                TabOwner::Project(project_id) => ChangeScope::Project(project_id.clone()),
+                TabOwner::Scratch(_) => ChangeScope::Scratch,
+            };
+            context
+                .bus
+                .push(ChangeSignal::scoped(ChangeTopic::Tabs, scope));
             Ok(opened)
         }
         Err(err) => {
@@ -137,6 +166,47 @@ async fn open_reserved_tab(
                 }
             }
             Err(ApiError::from_daemon(&err))
+        }
+    }
+}
+
+async fn persist_tab_mcp_binding(
+    context: &ServerContext,
+    tab_id: &TabId,
+    role_id: beamshift_core::access::RoleId,
+    link_id: Option<beamshift_core::access::AccessLinkId>,
+) {
+    let store = Arc::clone(&context.store);
+    let subject_id = tab_id.as_str().to_owned();
+    match task::spawn_blocking(move || {
+        store.set_mcp_subject_binding(McpSubjectKind::Tab, &subject_id, role_id, link_id)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            warn!(tab = %tab_id, role_id = role_id.as_i64(), %err, "failed to persist tab MCP access binding");
+        }
+        Err(err) => {
+            warn!(tab = %tab_id, role_id = role_id.as_i64(), %err, "tab MCP access binding persistence task failed");
+        }
+    }
+}
+
+async fn delete_tab_mcp_binding(context: &ServerContext, tab_id: &TabId) {
+    let store = Arc::clone(&context.store);
+    let subject_id = tab_id.as_str().to_owned();
+    match task::spawn_blocking(move || {
+        store.delete_mcp_subject_binding(McpSubjectKind::Tab, &subject_id)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            warn!(tab = %tab_id, %err, "failed to delete tab MCP access binding");
+        }
+        Err(err) => {
+            warn!(tab = %tab_id, %err, "tab MCP access binding cleanup task failed");
         }
     }
 }
@@ -165,6 +235,7 @@ async fn provision_tab_host_files(
     context: &ServerContext,
     tab_id: &TabId,
     spec: &LaunchSpec,
+    policy: Option<&McpAccessPolicy>,
 ) -> Result<Vec<HostFileWire>, ApiError> {
     let LaunchSpec::LaunchVm {
         owner,
@@ -193,7 +264,13 @@ async fn provision_tab_host_files(
             let author_label = entrypoint.clone().unwrap_or_else(|| label.clone());
             match context
                 .mcp_auth
-                .provision_tab(tab_id, project_id, McpTabScope::ManualSession, author_label)
+                .provision_tab(
+                    tab_id,
+                    project_id,
+                    McpTabScope::ManualSession,
+                    author_label,
+                    policy,
+                )
                 .await
             {
                 Ok(path) => Some(path),
@@ -217,6 +294,7 @@ async fn bind_attached_vm_credentials(
     context: &ServerContext,
     tab_id: &TabId,
     credentials: AttachedVmCredentials,
+    policy: Option<&McpAccessPolicy>,
 ) {
     context.clipboard.bind_vm(tab_id, &credentials.vm_id).await;
     context.agentd.bind_vm(tab_id, &credentials.vm_id).await;
@@ -229,6 +307,7 @@ async fn bind_attached_vm_credentials(
                 &project_id,
                 McpTabScope::ManualSession,
                 author_label,
+                policy,
             )
             .await
     {
@@ -258,6 +337,7 @@ async fn release_tab_credentials(context: &ServerContext, tab_id: &TabId) {
     context.clipboard.release_tab(tab_id).await;
     context.mcp_auth.release_tab(tab_id).await;
     context.agentd.release_tab(tab_id).await;
+    delete_tab_mcp_binding(context, tab_id).await;
 }
 
 fn new_tab_id() -> TabId {

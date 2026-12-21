@@ -567,12 +567,13 @@ async fn axum_handler_enforces_auth_forbidden_roles_query_clamping_and_filtered_
             &project_id,
             McpTabScope::ManualSession,
             String::from("manual-agent"),
+            None,
         )
         .await?;
     let manual_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&manual_file)?)?;
 
     let pm_file = broker
-        .provision_manager_conversation(ConversationId::new(12), &project_id)
+        .provision_manager_conversation(ConversationId::new(12), &project_id, None)
         .await?;
     let pm_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&pm_file)?)?;
 

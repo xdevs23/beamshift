@@ -46,6 +46,8 @@ fn sample_claims(iss: &str) -> JwtClaims {
         sub: principal.sub.to_string(),
         project_id: principal.project_id.as_str().to_owned(),
         role: principal.role.as_str().to_owned(),
+        role_id: None,
+        link_id: None,
         author_label: principal.author_label,
         perms: principal
             .permissions
@@ -333,6 +335,7 @@ async fn broker_provisions_authenticates_and_revokes_tab_and_manager_sessions()
             &project_id,
             McpTabScope::ManualSession,
             String::from("manual-agent"),
+            None,
         )
         .await?;
     let tab_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&tab_file)?)?;
@@ -361,6 +364,7 @@ async fn broker_provisions_authenticates_and_revokes_tab_and_manager_sessions()
             &project_id,
             McpTabScope::OrchestratedAgent(orch_task_id),
             String::from("worker"),
+            None,
         )
         .await?;
     let orch_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&orch_file)?)?;
@@ -385,7 +389,7 @@ async fn broker_provisions_authenticates_and_revokes_tab_and_manager_sessions()
 
     let conv_id = ConversationId::new(17);
     let mgr_file = broker
-        .provision_manager_conversation(conv_id, &project_id)
+        .provision_manager_conversation(conv_id, &project_id, None)
         .await?;
     let mgr_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&mgr_file)?)?;
     assert_eq!(
@@ -428,10 +432,11 @@ async fn reconcile_live_tabs_then_sweep_stale_manager_files_preserves_kept_tabs(
             &project_id,
             McpTabScope::ManualSession,
             String::from("manual-agent"),
+            None,
         )
         .await?;
     let stale_conv_file = broker
-        .provision_manager_conversation(ConversationId::new(91), &project_id)
+        .provision_manager_conversation(ConversationId::new(91), &project_id, None)
         .await?;
     credentials.shutdown().await;
 
@@ -495,6 +500,7 @@ fn stale_write_seq_does_not_clobber_newer_session_registration() {
             jti: String::from("jti-newer"),
             subject: McpSubject::Vm(vm_id.to_owned()),
             role: McpRole::ManualSession,
+            access_binding: super::LiveAccessBinding::Unconstrained,
             scoped_task_id: None,
             subagent_depth: 0,
             project_id: project_id.clone(),
@@ -508,6 +514,7 @@ fn stale_write_seq_does_not_clobber_newer_session_registration() {
             jti: String::from("jti-stale"),
             subject: McpSubject::Vm(vm_id.to_owned()),
             role: McpRole::ManualSession,
+            access_binding: super::LiveAccessBinding::Unconstrained,
             scoped_task_id: None,
             subagent_depth: 0,
             project_id: project_id.clone(),
@@ -528,6 +535,7 @@ fn stale_write_seq_does_not_clobber_newer_session_registration() {
             jti: String::from("mgr-newer"),
             subject: McpSubject::ManagerConversation(conv_id),
             role: McpRole::ProjectManager,
+            access_binding: super::LiveAccessBinding::Unconstrained,
             scoped_task_id: None,
             subagent_depth: 0,
             project_id: project_id.clone(),
@@ -540,6 +548,7 @@ fn stale_write_seq_does_not_clobber_newer_session_registration() {
             jti: String::from("mgr-stale"),
             subject: McpSubject::ManagerConversation(conv_id),
             role: McpRole::ProjectManager,
+            access_binding: super::LiveAccessBinding::Unconstrained,
             scoped_task_id: None,
             subagent_depth: 0,
             project_id,
@@ -638,7 +647,7 @@ async fn subagent_provision_authenticates_attenuated_principal_and_rejects_escal
     let subagent_dir = temp.path.join("session-101-mcp");
 
     let parent_file = broker
-        .provision_manager_conversation(parent_conv, &project_id)
+        .provision_manager_conversation(parent_conv, &project_id, None)
         .await?;
     let parent_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&parent_file)?)?;
     let parent_principal = broker.authenticate(&parent_cfg.token)?;
@@ -731,7 +740,7 @@ async fn provision_manager_config(
     project_id: &ProjectId,
 ) -> Result<(PathBuf, McpBridgeConfig, McpPrincipal), SubagentAuthTestError> {
     let path = broker
-        .provision_manager_conversation(conv_id, project_id)
+        .provision_manager_conversation(conv_id, project_id, None)
         .await?;
     let cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&path)?)?;
     let principal = broker.authenticate(&cfg.token)?;
@@ -886,6 +895,8 @@ fn verify_jwt_rejects_forged_subagent_submit_result_and_subagent_escalations()
         sub: String::from("subagent:5"),
         project_id: String::from("proj-1"),
         role: String::from("project_manager"),
+        role_id: None,
+        link_id: None,
         author_label: String::from("Sub"),
         perms: vec![
             String::from("schedules:manage_own"),
@@ -914,6 +925,8 @@ fn verify_jwt_rejects_forged_subagent_submit_result_and_subagent_escalations()
         sub: String::from("subagent:6"),
         project_id: String::from("proj-1"),
         role: String::from("project_manager"),
+        role_id: None,
+        link_id: None,
         author_label: String::from("Sub"),
         perms: vec![String::from("subagents:submit_result")],
         tracks: vec![String::from("manual")],
@@ -939,6 +952,8 @@ fn verify_jwt_rejects_forged_subagent_submit_result_and_subagent_escalations()
         sub: String::from("subagent:7"),
         project_id: String::from("proj-1"),
         role: String::from("project_manager"),
+        role_id: None,
+        link_id: None,
         author_label: String::from("Sub"),
         perms: vec![
             String::from("board:evidence:write"),
@@ -970,6 +985,8 @@ fn subagent_claims(jti: &str, sub: &str, perms: Vec<&str>, subagent_depth: u32) 
         sub: sub.to_owned(),
         project_id: String::from("proj-1"),
         role: String::from("project_manager"),
+        role_id: None,
+        link_id: None,
         author_label: String::from("Sub"),
         perms: perms.into_iter().map(str::to_owned).collect(),
         tracks: vec![String::from("manual")],
@@ -1185,6 +1202,7 @@ async fn provision_subagent_rejects_revoked_parent_and_mismatched_parent_ownersh
             &project_id,
             McpTabScope::ManualSession,
             String::from("manual"),
+            None,
         )
         .await?;
     let tab_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&tab_file)?)?;
@@ -1308,7 +1326,7 @@ async fn coding_conversation_token_uses_manual_session_role_and_revokes()
     let project_id = ProjectId::new("proj-coding-mcp");
 
     let config_path = broker
-        .provision_coding_conversation(conv_id, &project_id)
+        .provision_coding_conversation(conv_id, &project_id, None)
         .await?;
     let config: McpBridgeConfig = serde_json::from_slice(&fs::read(&config_path)?)?;
     assert_eq!(config.notify_enabled, Some(false));
@@ -1400,10 +1418,10 @@ async fn adopt_conversation_reloads_persisted_jwt_and_rejects_mismatches()
             credentials.handle(),
         );
         let mgr_path = broker
-            .provision_manager_conversation(mgr_conv, &project_id)
+            .provision_manager_conversation(mgr_conv, &project_id, None)
             .await?;
         let coding_path = broker
-            .provision_coding_conversation(coding_conv, &project_id)
+            .provision_coding_conversation(coding_conv, &project_id, None)
             .await?;
         let mgr_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&mgr_path)?)?;
         let coding_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&coding_path)?)?;
@@ -1644,6 +1662,7 @@ async fn vm_and_tab_sessions_omit_and_reject_subagents_manage() -> Result<(), Su
             &project_id,
             McpTabScope::ManualSession,
             String::from("Terminal"),
+            None,
         )
         .await?;
     let tab_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&tab_path)?)?;
@@ -1705,7 +1724,7 @@ async fn provision_coding_subagent_tree(
         credentials.handle(),
     );
     let coding_path = broker
-        .provision_coding_conversation(conv_id, project_id)
+        .provision_coding_conversation(conv_id, project_id, None)
         .await?;
     let coding_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&coding_path)?)?;
     let coding_principal = broker.authenticate(&coding_cfg.token)?;
@@ -1828,5 +1847,132 @@ async fn coding_conversation_spawns_nested_and_adopts_subagent_after_restart()
     ));
 
     restarted_creds.shutdown().await;
+    Ok(())
+}
+
+fn assert_no_board_write_or_schedule_permissions(principal: &McpPrincipal) {
+    use beamshift_core::mcp_auth::McpPermission;
+
+    for denied in [
+        McpPermission::BoardEvidenceWrite,
+        McpPermission::BoardCommentsCreate,
+        McpPermission::BoardCommentsReply,
+        McpPermission::BoardRequestsCreate,
+        McpPermission::BoardTasksMoveStatus,
+        McpPermission::BoardTasksCreate,
+        McpPermission::BoardTasksEditFields,
+        McpPermission::BoardMilestonesWrite,
+        McpPermission::BoardSnippetsWrite,
+        McpPermission::SchedulesManageOwn,
+    ] {
+        assert!(!principal.has_permission(denied));
+    }
+}
+
+#[tokio::test]
+async fn role_attenuation_strips_disallowed_board_and_schedule_permissions()
+-> Result<(), Box<dyn Error>> {
+    use beamshift_core::access::{
+        LedgerEventType, Permission as AccessPermission, PermissionLedgerEvent, PermissionRegistry,
+        PermissionScope, fold_role_permissions,
+    };
+    use beamshift_core::mcp_auth::McpPermission;
+
+    let temp = TempDirGuard::new("beamshift-mcp-role-attenuation")?;
+    let creds_dir = temp.path.join("creds");
+    let signing_key = super::load_or_create_signing_key(&temp.path)?;
+    let credentials = GuestCredentials::start(creds_dir).await?;
+    let broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        signing_key,
+        credentials.handle(),
+    );
+
+    let p1 = ProjectId::new("proj-attenuated-1");
+    let p2 = ProjectId::new("proj-attenuated-2");
+    let registry = PermissionRegistry::build_builtin()?;
+
+    let board_read_only = super::McpAccessPolicy {
+        role_id: None,
+        link_id: None,
+        effective: std::sync::Arc::new(fold_role_permissions(
+            &registry,
+            [
+                PermissionLedgerEvent {
+                    permission: AccessPermission::ProjectBoardRead,
+                    scope: PermissionScope::Project(p1.clone()),
+                    event_type: LedgerEventType::Granted,
+                },
+                PermissionLedgerEvent {
+                    permission: AccessPermission::ProjectVmUse,
+                    scope: PermissionScope::Project(p1.clone()),
+                    event_type: LedgerEventType::Granted,
+                },
+            ],
+        )?),
+    };
+
+    let tab_file = broker
+        .provision_tab(
+            &TabId::new("tab-ro-1"),
+            &p1,
+            McpTabScope::ManualSession,
+            String::from("manual-ro"),
+            Some(&board_read_only),
+        )
+        .await?;
+    let tab_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&tab_file)?)?;
+    assert_eq!(tab_cfg.notify_enabled, Some(true));
+    let tab_principal = broker.authenticate(&tab_cfg.token)?;
+    assert!(tab_principal.has_permission(McpPermission::BoardTasksRead));
+    assert!(tab_principal.has_permission(McpPermission::BoardMilestonesRead));
+    assert!(tab_principal.has_permission(McpPermission::BoardDraftsRead));
+    assert!(tab_principal.has_permission(McpPermission::BoardCommentsRead));
+    assert_no_board_write_or_schedule_permissions(&tab_principal);
+
+    let tab_no_board_file = broker
+        .provision_tab(
+            &TabId::new("tab-no-board-1"),
+            &p2,
+            McpTabScope::ManualSession,
+            String::from("manual-no-board"),
+            Some(&board_read_only),
+        )
+        .await?;
+    let tab_no_board_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&tab_no_board_file)?)?;
+    assert_eq!(tab_no_board_cfg.notify_enabled, Some(false));
+    let tab_no_board_principal = broker.authenticate(&tab_no_board_cfg.token)?;
+    assert!(!tab_no_board_principal.has_permission(McpPermission::BoardTasksRead));
+    assert_no_board_write_or_schedule_permissions(&tab_no_board_principal);
+
+    let coding_file = broker
+        .provision_coding_conversation(ConversationId::new(77), &p1, Some(&board_read_only))
+        .await?;
+    let coding_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&coding_file)?)?;
+    let coding_principal = broker.authenticate(&coding_cfg.token)?;
+    assert!(coding_principal.has_permission(McpPermission::BoardTasksRead));
+    assert_no_board_write_or_schedule_permissions(&coding_principal);
+
+    let mgr_ro_file = broker
+        .provision_manager_conversation(ConversationId::new(78), &p1, Some(&board_read_only))
+        .await?;
+    let mgr_ro_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&mgr_ro_file)?)?;
+    assert_eq!(mgr_ro_cfg.notify_enabled, Some(false));
+    let mgr_ro_principal = broker.authenticate(&mgr_ro_cfg.token)?;
+    assert!(mgr_ro_principal.has_permission(McpPermission::BoardTasksRead));
+    assert_no_board_write_or_schedule_permissions(&mgr_ro_principal);
+
+    let mgr_no_board_file = broker
+        .provision_manager_conversation(ConversationId::new(79), &p2, Some(&board_read_only))
+        .await?;
+    let mgr_no_board_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&mgr_no_board_file)?)?;
+    assert_eq!(mgr_no_board_cfg.notify_enabled, Some(false));
+    let mgr_no_board_principal = broker.authenticate(&mgr_no_board_cfg.token)?;
+    assert!(!mgr_no_board_principal.has_permission(McpPermission::BoardTasksRead));
+    assert!(!mgr_no_board_principal.has_permission(McpPermission::BoardDraftsRead));
+    assert!(!mgr_no_board_principal.has_permission(McpPermission::BoardCommentsRead));
+    assert_no_board_write_or_schedule_permissions(&mgr_no_board_principal);
+
+    credentials.shutdown().await;
     Ok(())
 }

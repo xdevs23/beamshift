@@ -26,11 +26,13 @@ use beamshift_contracts::{
     HarnessId, ManagerNixProgressDto, ManagerOwningVmDto, ManagerOwningVmState, ManagerRunStage,
     ManagerRunStatusDto,
 };
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::access::{AccessLinkId, AccessStore, McpSubjectKind, RoleId};
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::imported_terminal_session::ImportedTerminalSessionStore;
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionRecord, ManagerSessionStore, VmId};
 use beamshift_core::project::{ProjectId, ProjectStore};
+use beamshift_core::schedule::ScheduleId;
 use beamshift_core::subagent::{SubagentRun, SubagentStatus, SubagentStore};
 use beamshift_core::worktree::WorktreeId;
 use beamshift_daemon_protocol::run_dir::RunDirectory;
@@ -59,7 +61,7 @@ use crate::fs_browse::path_has_control_chars;
 use crate::git_repos;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_runner::{ManagerRunnerError, resolve_vm_launch_mode};
-use crate::mcp_auth::{McpAuthError, McpTokenBroker};
+use crate::mcp_auth::{McpAccessPolicy, McpAuthError, McpTokenBroker};
 use crate::private_files::{PreviousAccess, create_private_dir};
 use crate::vms;
 
@@ -1620,7 +1622,9 @@ impl ManagerVmPool {
                 count = adopted_conv_ids.len(),
                 "adopted surviving manager VMs on startup"
             );
-            self.bus.push(ChangeTopic::Ledger);
+            for conv_id in adopted_conv_ids {
+                self.push_conversation_ledger_change(conv_id).await;
+            }
         }
     }
 
@@ -2541,7 +2545,7 @@ impl ManagerVmPool {
             );
         }
         if has_vm_id {
-            self.bus.push(ChangeTopic::Ledger);
+            self.push_conversation_ledger_change(conv_id).await;
         }
     }
 
@@ -2690,6 +2694,188 @@ impl ManagerVmPool {
         }
     }
 
+    pub async fn record_conversation_access_binding(
+        &self,
+        conv_id: ConversationId,
+        role_id: RoleId,
+        link_id: Option<AccessLinkId>,
+    ) {
+        self.mcp_auth
+            .update_conversation_access_binding(conv_id, Some((role_id, link_id)));
+        let store = Arc::clone(&self.store);
+        let subject_id = conv_id.as_i64().to_string();
+        match task::spawn_blocking(move || {
+            store.set_mcp_subject_binding(
+                McpSubjectKind::Conversation,
+                &subject_id,
+                role_id,
+                link_id,
+            )
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    role_id = role_id.as_i64(),
+                    %err,
+                    "failed to persist conversation MCP access binding"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    role_id = role_id.as_i64(),
+                    %err,
+                    "conversation MCP access binding persistence task failed"
+                );
+            }
+        }
+    }
+
+    pub async fn bind_conversation_from_schedule(
+        &self,
+        conv_id: ConversationId,
+        schedule_id: ScheduleId,
+    ) {
+        let store = Arc::clone(&self.store);
+        let schedule_key = schedule_id.as_i64().to_string();
+        let binding = match task::spawn_blocking(move || {
+            store.get_mcp_subject_binding(McpSubjectKind::Schedule, &schedule_key)
+        })
+        .await
+        {
+            Ok(Ok(binding)) => binding,
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    schedule_id = schedule_id.as_i64(),
+                    %err,
+                    "failed to load schedule MCP access binding; failing closed"
+                );
+                None
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    schedule_id = schedule_id.as_i64(),
+                    %err,
+                    "schedule MCP access binding lookup task failed; failing closed"
+                );
+                None
+            }
+        };
+        match binding {
+            Some(bound) => {
+                self.record_conversation_access_binding(conv_id, bound.role_id, bound.link_id)
+                    .await;
+            }
+            None => {
+                self.clear_conversation_access_binding(conv_id).await;
+            }
+        }
+    }
+
+    pub async fn clear_conversation_access_binding(&self, conv_id: ConversationId) {
+        self.mcp_auth
+            .update_conversation_access_binding(conv_id, None);
+        let store = Arc::clone(&self.store);
+        let subject_id = conv_id.as_i64().to_string();
+        match task::spawn_blocking(move || {
+            store.delete_mcp_subject_binding(McpSubjectKind::Conversation, &subject_id)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "failed to clear conversation MCP access binding"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "conversation MCP access binding cleanup task failed"
+                );
+            }
+        }
+    }
+
+    pub async fn conversation_project_id(&self, conv_id: ConversationId) -> Option<ProjectId> {
+        let store = Arc::clone(&self.store);
+        match task::spawn_blocking(move || store.conversation_project_id(conv_id)).await {
+            Ok(Ok(project_id)) => project_id,
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "failed to look up conversation project_id"
+                );
+                None
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "conversation project_id lookup task failed"
+                );
+                None
+            }
+        }
+    }
+
+    async fn push_conversation_ledger_change(&self, conv_id: ConversationId) {
+        if let Some(project_id) = self.conversation_project_id(conv_id).await {
+            self.bus
+                .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+        }
+    }
+
+    async fn resolve_conversation_launch_policy(&self, conv_id: ConversationId) -> McpAccessPolicy {
+        let store = Arc::clone(&self.store);
+        let subject_id = conv_id.as_i64().to_string();
+        let loaded = task::spawn_blocking(move || {
+            let Some(binding) =
+                store.get_mcp_subject_binding(McpSubjectKind::Conversation, &subject_id)?
+            else {
+                return Ok::<_, StoreError>(None);
+            };
+            let Some(effective) = store.effective_role_permissions(binding.role_id)? else {
+                return Ok(None);
+            };
+            Ok(Some(McpAccessPolicy::bound(
+                binding.role_id,
+                binding.link_id,
+                effective,
+            )))
+        })
+        .await;
+        match loaded {
+            Ok(Ok(Some(policy))) => policy,
+            Ok(Ok(None)) => McpAccessPolicy::fail_closed(),
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "failed to load conversation launch MCP binding; failing closed"
+                );
+                McpAccessPolicy::fail_closed()
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "conversation launch MCP binding task failed; failing closed"
+                );
+                McpAccessPolicy::fail_closed()
+            }
+        }
+    }
+
     async fn prepare_cold_boot(
         &self,
         conv_id: ConversationId,
@@ -2727,13 +2913,14 @@ impl ManagerVmPool {
         .await
         .map_err(|source| ManagerVmLeaseError::BlockingTask { source })??;
 
+        let launch_policy = self.resolve_conversation_launch_policy(conv_id).await;
         let mcp_host_file = if is_coding {
             self.mcp_auth
-                .provision_coding_conversation(conv_id, project_id)
+                .provision_coding_conversation(conv_id, project_id, Some(&launch_policy))
                 .await
         } else {
             self.mcp_auth
-                .provision_manager_conversation(conv_id, project_id)
+                .provision_manager_conversation(conv_id, project_id, Some(&launch_policy))
                 .await
         }
         .map_err(|source| ManagerVmLeaseError::ProvisionMcp { source })?;
@@ -2879,7 +3066,7 @@ impl ManagerVmPool {
             }
         }
         if had_vm {
-            self.bus.push(ChangeTopic::Ledger);
+            self.push_conversation_ledger_change(conv_id).await;
         }
         true
     }
@@ -4471,11 +4658,11 @@ mod launch_mode_tests {
             credentials.handle(),
         ));
         let live_mcp = mcp
-            .provision_manager_conversation(input.live_conv_id, input.project_id)
+            .provision_manager_conversation(input.live_conv_id, input.project_id, None)
             .await?;
         let live_agentd = agentd.provision_conversation(input.live_conv_id).await?;
         let dead_mcp = mcp
-            .provision_manager_conversation(input.dead_conv_id, input.project_id)
+            .provision_manager_conversation(input.dead_conv_id, input.project_id, None)
             .await?;
         let dead_agentd = agentd.provision_conversation(input.dead_conv_id).await?;
 

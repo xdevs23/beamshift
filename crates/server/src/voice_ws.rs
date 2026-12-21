@@ -11,7 +11,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{VoiceClientMessage, VoiceErrorCode, VoiceServerMessage};
-use beamshift_core::terminal::TabId;
+use beamshift_core::access::Permission;
+use beamshift_core::terminal::{TabId, TabKind};
 use beamshift_daemon_protocol::client::DaemonClientError;
 use beamshift_voice::{
     AudioRejected, RecognizerLease, SampleRate, VoiceError, VoicePrepProgress, VoiceSession,
@@ -19,9 +20,15 @@ use beamshift_voice::{
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use crate::api::ApiError;
+use crate::auth::AuthenticatedSession;
 use crate::routes::ServerContext;
+use crate::session_sockets::{
+    SessionSocketGuard, SocketPermissionCheck, register_and_verify_socket, wait_until_unix_millis,
+};
 
 type VoiceSink = SplitSink<WebSocket, Message>;
 type VoiceStream = SplitStream<WebSocket>;
@@ -41,13 +48,14 @@ impl fmt::Display for VoiceTarget {
 }
 
 pub async fn upgrade(
+    session: AuthenticatedSession,
     upgrade: WebSocketUpgrade,
     Path(tab_id): Path<String>,
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
     let id = TabId::new(tab_id);
-    match context.daemon.get_tab(&id).await {
-        Ok(Some(_)) => {}
+    let tab = match context.daemon.get_tab(&id).await {
+        Ok(Some(tab)) => tab,
         Ok(None) => {
             debug!(tab = %id, "voice dictation requested for an unknown tab");
             return StatusCode::NOT_FOUND.into_response();
@@ -56,20 +64,89 @@ pub async fn upgrade(
             warn!(tab = %id, error = &error as &dyn Error, "failed to look up the tab for voice dictation");
             return StatusCode::NOT_FOUND.into_response();
         }
+    };
+    if session.require_tab_access(&tab).is_err() {
+        return StatusCode::NOT_FOUND.into_response();
     }
-    upgrade.on_upgrade(move |socket| serve_voice(socket, VoiceTarget::Terminal(id), context))
+    let required_check = SocketPermissionCheck::Tab {
+        owner: tab.owner,
+        is_local_shell: tab.kind == TabKind::Local,
+    };
+    let socket_guard =
+        match register_and_verify_socket(&context, &session, required_check, true).await {
+            Ok(guard) => guard,
+            Err(rejection) => return rejection.into_response(),
+        };
+    let expires_at = session.session.effective_expires_at();
+    upgrade.on_upgrade(move |socket| {
+        serve_voice(
+            socket,
+            VoiceTarget::Terminal(id),
+            expires_at,
+            socket_guard,
+            context,
+        )
+    })
 }
 
 pub async fn upgrade_dictate(
+    session: AuthenticatedSession,
     upgrade: WebSocketUpgrade,
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
-    upgrade.on_upgrade(move |socket| serve_voice(socket, VoiceTarget::BrowserText, context))
+    if !session.allows_any_project(Permission::ProjectManagerWrite)
+        && !session.allows_any_project(Permission::ProjectVmUse)
+    {
+        return ApiError::forbidden(
+            "forbidden",
+            "You do not have permission to perform this action.",
+        )
+        .into_response();
+    }
+    let socket_guard =
+        match register_and_verify_socket(&context, &session, SocketPermissionCheck::Dictate, false)
+            .await
+        {
+            Ok(guard) => guard,
+            Err(rejection) => return rejection.into_response(),
+        };
+    let expires_at = session.session.effective_expires_at();
+    upgrade.on_upgrade(move |socket| {
+        serve_voice(
+            socket,
+            VoiceTarget::BrowserText,
+            expires_at,
+            socket_guard,
+            context,
+        )
+    })
 }
 
-async fn serve_voice(socket: WebSocket, target: VoiceTarget, context: Arc<ServerContext>) {
+async fn serve_voice(
+    socket: WebSocket,
+    target: VoiceTarget,
+    expires_at: i64,
+    socket_guard: SessionSocketGuard,
+    context: Arc<ServerContext>,
+) {
+    let stop = socket_guard.token().child_token();
     let (mut sink, mut stream) = socket.split();
-    let end = run_dictation(&mut sink, &mut stream, &target, &context).await;
+    let expiry_watcher = async {
+        tokio::select! {
+            () = stop.cancelled() => {}
+            () = wait_until_unix_millis(expires_at) => {
+                stop.cancel();
+            }
+        }
+    };
+    let (end, ()) = tokio::join!(
+        async {
+            let outcome = run_dictation(&mut sink, &mut stream, &target, &context, &stop).await;
+            stop.cancel();
+            outcome
+        },
+        expiry_watcher
+    );
     match &end {
         DictationEnd::Failed(failure) => {
             warn!(%target, error = failure as &dyn Error, "voice dictation failed");
@@ -94,6 +171,7 @@ async fn serve_voice(socket: WebSocket, target: VoiceTarget, context: Arc<Server
     if let Err(error) = sink.send(Message::Close(None)).await {
         debug!(%target, %error, "failed to close voice WebSocket");
     }
+    drop(socket_guard);
 }
 
 async fn run_dictation(
@@ -101,10 +179,11 @@ async fn run_dictation(
     stream: &mut VoiceStream,
     target: &VoiceTarget,
     context: &ServerContext,
+    stop: &CancellationToken,
 ) -> DictationEnd {
     let started = async {
-        let sample_rate = await_start(sink, stream, context).await?;
-        let lease = prepare_recognizer(sink, stream, context).await?;
+        let sample_rate = await_start(sink, stream, stop).await?;
+        let lease = prepare_recognizer(sink, stream, context, stop).await?;
         let session = lease.start_session(sample_rate);
         if let Err(end) = send_status(sink, &VoiceServerMessage::Listening).await {
             session.cancel();
@@ -113,7 +192,7 @@ async fn run_dictation(
         Ok(session)
     };
     match started.await {
-        Ok(session) => listen(sink, stream, target, context, session).await,
+        Ok(session) => listen(sink, stream, target, context, stop, session).await,
         Err(end) => end,
     }
 }
@@ -121,11 +200,11 @@ async fn run_dictation(
 async fn await_start(
     sink: &mut VoiceSink,
     stream: &mut VoiceStream,
-    context: &ServerContext,
+    stop: &CancellationToken,
 ) -> Result<SampleRate, DictationEnd> {
     loop {
         tokio::select! {
-            () = context.shutdown.cancelled() => return Err(DictationEnd::ServerShutdown),
+            () = stop.cancelled() => return Err(DictationEnd::ServerShutdown),
             frame = stream.next() => match read_frame(frame) {
                 ClientFrame::Control(VoiceClientMessage::Start { sample_rate }) => {
                     return SampleRate::new(sample_rate).ok_or(DictationEnd::Failed(
@@ -147,6 +226,7 @@ async fn prepare_recognizer(
     sink: &mut VoiceSink,
     stream: &mut VoiceStream,
     context: &ServerContext,
+    stop: &CancellationToken,
 ) -> Result<RecognizerLease, DictationEnd> {
     let (progress_sender, mut progress) = watch::channel(None);
     let mut preparing = pin!(context.voice.prepare(&context.shutdown, |update| {
@@ -154,7 +234,7 @@ async fn prepare_recognizer(
     }));
     loop {
         tokio::select! {
-            () = context.shutdown.cancelled() => return Err(DictationEnd::ServerShutdown),
+            () = stop.cancelled() => return Err(DictationEnd::ServerShutdown),
             prepared = &mut preparing => {
                 return prepared.map_err(|error| DictationEnd::Failed(DictationFailure::Voice(error)));
             }
@@ -183,11 +263,12 @@ async fn listen(
     stream: &mut VoiceStream,
     target: &VoiceTarget,
     context: &ServerContext,
+    stop: &CancellationToken,
     mut session: VoiceSession,
 ) -> DictationEnd {
     loop {
         tokio::select! {
-            () = context.shutdown.cancelled() => {
+            () = stop.cancelled() => {
                 session.cancel();
                 return DictationEnd::ServerShutdown;
             }
@@ -208,7 +289,7 @@ async fn listen(
                     }
                 }
                 ClientFrame::Control(VoiceClientMessage::Stop) => {
-                    return finish_dictation(sink, stream, target, context, session).await;
+                    return finish_dictation(sink, stream, target, context, stop, session).await;
                 }
                 ClientFrame::Control(VoiceClientMessage::Cancel) => {
                     session.cancel();
@@ -235,6 +316,7 @@ async fn finish_dictation(
     stream: &mut VoiceStream,
     target: &VoiceTarget,
     context: &ServerContext,
+    stop: &CancellationToken,
     mut session: VoiceSession,
 ) -> DictationEnd {
     if let Err(error) = session.stop().await {
@@ -242,7 +324,7 @@ async fn finish_dictation(
     }
     loop {
         tokio::select! {
-            () = context.shutdown.cancelled() => {
+            () = stop.cancelled() => {
                 session.cancel();
                 return DictationEnd::ServerShutdown;
             }

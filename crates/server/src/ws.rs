@@ -4,33 +4,64 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
     ChangeTopic as WireTopic, ClientMessage, PROTOCOL_VERSION, ServerMessage,
 };
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::access::{AccessibleProjects, EffectiveRolePermissions, Permission, RoleId};
+use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::store::Database;
 use beamshift_ledger::bus::AttachOutcome;
+use beamshift_store::SqliteStore;
 use futures_util::{SinkExt, StreamExt};
+use tokio::task;
 use tracing::{debug, warn};
 
+use crate::auth::AuthenticatedSession;
 use crate::routes::ServerContext;
+use crate::session_sockets::{
+    SessionSocketGuard, SocketPermissionCheck, register_and_verify_socket, wait_until_unix_millis,
+};
 
 pub async fn upgrade(
+    session: AuthenticatedSession,
     upgrade: WebSocketUpgrade,
     State(context): State<Arc<ServerContext>>,
-) -> impl IntoResponse {
-    upgrade.on_upgrade(move |socket| serve_socket(socket, context))
+) -> Response {
+    let socket_guard = match register_and_verify_socket(
+        &context,
+        &session,
+        SocketPermissionCheck::EventsStream,
+        false,
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let role_id = session.session.role_id;
+    let expires_at = session.session.effective_expires_at();
+    upgrade
+        .on_upgrade(move |socket| serve_socket(socket, role_id, expires_at, socket_guard, context))
 }
 
-async fn serve_socket(socket: WebSocket, context: Arc<ServerContext>) {
+async fn serve_socket(
+    socket: WebSocket,
+    role_id: RoleId,
+    expires_at: i64,
+    socket_guard: SessionSocketGuard,
+    context: Arc<ServerContext>,
+) {
+    let stop = socket_guard.token().clone();
     let (mut sink, mut stream) = socket.split();
 
     let schema_version = match context.store.status() {
         Ok(status) => status.schema_version.as_u32(),
         Err(error) => {
             warn!(%error, "failed to read store status for WebSocket handshake");
-            let _close_result = sink.send(Message::Close(None)).await;
+            if let Err(err) = sink.send(Message::Close(None)).await {
+                debug!(%err, "failed to send WebSocket close frame after handshake error");
+            }
             return;
         }
     };
@@ -47,12 +78,21 @@ async fn serve_socket(socket: WebSocket, context: Arc<ServerContext>) {
 
     let (mut changes, _fresh_attach_replays_nothing) = context.bus.attach(None);
     let mut last_seen_seq = None;
-    let shutdown = context.shutdown.clone();
+    let expiry = wait_until_unix_millis(expires_at);
+    tokio::pin!(expiry);
 
     loop {
         tokio::select! {
-            () = shutdown.cancelled() => {
-                let _close_result = sink.send(Message::Close(None)).await;
+            () = stop.cancelled() => {
+                if let Err(err) = sink.send(Message::Close(None)).await {
+                    debug!(%err, "failed to send WebSocket close frame on cancellation");
+                }
+                break;
+            }
+            () = &mut expiry => {
+                if let Err(err) = sink.send(Message::Close(None)).await {
+                    debug!(%err, "failed to send WebSocket close frame on session expiry");
+                }
                 break;
             }
             incoming = stream.next() => {
@@ -81,6 +121,20 @@ async fn serve_socket(socket: WebSocket, context: Arc<ServerContext>) {
             pushed = changes.recv() => {
                 let topic = if let Some(envelope) = pushed {
                     last_seen_seq = Some(envelope.seq);
+                    match load_live_permissions(&context.store, role_id).await {
+                        LivePermissionLookup::Allowed(perms) => {
+                            if !signal_allowed_for_permissions(&envelope.event, &perms) {
+                                continue;
+                            }
+                        }
+                        LivePermissionLookup::RoleMissing => {
+                            if let Err(err) = sink.send(Message::Close(None)).await {
+                                debug!(%err, "failed to close WebSocket after role removal");
+                            }
+                            break;
+                        }
+                        LivePermissionLookup::Error => continue,
+                    }
                     map_topic(envelope.event.topic)
                 } else {
                     let (reattached, outcome) = context.bus.attach(last_seen_seq);
@@ -95,6 +149,97 @@ async fn serve_socket(socket: WebSocket, context: Arc<ServerContext>) {
                     break;
                 }
             }
+        }
+    }
+    drop(socket_guard);
+}
+
+enum LivePermissionLookup {
+    Allowed(Arc<EffectiveRolePermissions>),
+    RoleMissing,
+    Error,
+}
+
+async fn load_live_permissions(store: &Arc<SqliteStore>, role_id: RoleId) -> LivePermissionLookup {
+    if let Some(perms) = store.effective_role_permissions_cached(role_id) {
+        return LivePermissionLookup::Allowed(perms);
+    }
+    let store = Arc::clone(store);
+    match task::spawn_blocking(move || store.effective_role_permissions(role_id)).await {
+        Ok(Ok(Some(perms))) => LivePermissionLookup::Allowed(perms),
+        Ok(Ok(None)) => LivePermissionLookup::RoleMissing,
+        Ok(Err(err)) => {
+            warn!(%err, role_id = role_id.as_i64(), "failed to resolve live role permissions for WebSocket");
+            LivePermissionLookup::Error
+        }
+        Err(err) => {
+            warn!(%err, role_id = role_id.as_i64(), "live role permission task failed for WebSocket");
+            LivePermissionLookup::Error
+        }
+    }
+}
+
+pub(crate) fn signal_allowed_for_permissions(
+    signal: &ChangeSignal,
+    perms: &EffectiveRolePermissions,
+) -> bool {
+    match &signal.scope {
+        ChangeScope::Global => match signal.topic {
+            ChangeTopic::System | ChangeTopic::Catalog | ChangeTopic::Voice => true,
+            ChangeTopic::Projects => {
+                perms.allows_untargeted(Permission::ProjectsRead)
+                    || perms.allows_any_project(Permission::ProjectRead)
+            }
+            ChangeTopic::Tabs => {
+                perms.accessible_project_ids(Permission::ProjectVmRead) == AccessibleProjects::All
+                    || perms.accessible_project_ids(Permission::ProjectShellLocal)
+                        == AccessibleProjects::All
+                    || perms.allows_untargeted(Permission::HostScratchUse)
+            }
+            ChangeTopic::Board => {
+                perms.accessible_project_ids(Permission::ProjectBoardRead)
+                    == AccessibleProjects::All
+            }
+            ChangeTopic::Ledger => {
+                perms.accessible_project_ids(Permission::ProjectManagerRead)
+                    == AccessibleProjects::All
+                    || perms.accessible_project_ids(Permission::ProjectVmRead)
+                        == AccessibleProjects::All
+            }
+            ChangeTopic::Schedules => {
+                perms.accessible_project_ids(Permission::ProjectManagerRead)
+                    == AccessibleProjects::All
+            }
+            ChangeTopic::Hostdo => perms.allows_untargeted(Permission::HostCommandsRead),
+        },
+        ChangeScope::Projects => perms.allows_untargeted(Permission::ProjectsRead),
+        ChangeScope::Project(project_id) => match signal.topic {
+            ChangeTopic::Projects => {
+                perms.allows_untargeted(Permission::ProjectsRead)
+                    || perms.allows_project(Permission::ProjectRead, project_id)
+            }
+            ChangeTopic::Board => perms.allows_project(Permission::ProjectBoardRead, project_id),
+            ChangeTopic::Ledger => {
+                perms.allows_project(Permission::ProjectManagerRead, project_id)
+                    || perms.allows_project(Permission::ProjectVmRead, project_id)
+            }
+            ChangeTopic::Schedules => {
+                perms.allows_project(Permission::ProjectManagerRead, project_id)
+            }
+            ChangeTopic::Tabs => {
+                perms.allows_project(Permission::ProjectVmRead, project_id)
+                    || perms.allows_project(Permission::ProjectShellLocal, project_id)
+            }
+            ChangeTopic::System => perms.allows_project(Permission::ProjectRead, project_id),
+            ChangeTopic::Hostdo | ChangeTopic::Catalog | ChangeTopic::Voice => false,
+        },
+        ChangeScope::Scratch => perms.allows_untargeted(Permission::HostScratchUse),
+        ChangeScope::HostCommands => perms.allows_untargeted(Permission::HostCommandsRead),
+        ChangeScope::HostDashboard => perms.allows_untargeted(Permission::HostDashboardRead),
+        ChangeScope::Catalog | ChangeScope::Voice => true,
+        ChangeScope::Access => {
+            perms.allows_untargeted(Permission::AccessRolesRead)
+                || perms.allows_untargeted(Permission::AccessLinksRead)
         }
     }
 }

@@ -11,6 +11,8 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use beamshift_confined_fs::resolve_existing_path;
 use beamshift_contracts::{CreateWorktreeRequest, ProjectWorktreeRecord};
+use beamshift_core::access::Permission;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::project::{Project, ProjectId, ProjectStore};
 use beamshift_core::terminal::{TabMeta, TabState};
 use beamshift_core::worktree::{NewProjectWorktree, ProjectWorktree, WorktreeId, WorktreeStore};
@@ -21,6 +23,7 @@ use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::api::ApiError;
+use crate::auth::AuthenticatedSession;
 use crate::fs_browse;
 use crate::git_repos::{self, GitOperation, GitRepoError, WorktreeGitState};
 use crate::routes::ServerContext;
@@ -51,11 +54,13 @@ struct CreatedWorktreeRecord {
 }
 
 pub async fn list_worktrees(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath(project_id): AxumPath<String>,
 ) -> Result<Json<Vec<ProjectWorktreeRecord>>, ApiError> {
-    let store = Arc::clone(&context.store);
     let pid = ProjectId::new(project_id);
+    session.require_project(Permission::ProjectWorktreesRead, &pid)?;
+    let store = Arc::clone(&context.store);
 
     let records = task::spawn_blocking(move || -> Result<Vec<ProjectWorktreeRecord>, ApiError> {
         let project = store
@@ -82,14 +87,16 @@ pub async fn list_worktrees(
 }
 
 pub async fn create_worktree(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath(project_id): AxumPath<String>,
     Json(payload): Json<CreateWorktreeRequest>,
 ) -> Result<(StatusCode, Json<ProjectWorktreeRecord>), ApiError> {
+    let pid = ProjectId::new(project_id);
+    session.require_project(Permission::ProjectWorktreesWrite, &pid)?;
     let lifecycle_guard = context.project_lifecycle_lock.lock().await;
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
-    let pid = ProjectId::new(project_id);
 
     let result = task::spawn_blocking(move || -> Result<ProjectWorktreeRecord, ApiError> {
         let project = store
@@ -121,12 +128,14 @@ pub async fn create_worktree(
 }
 
 pub async fn delete_worktree(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath((project_id, worktree_id)): AxumPath<(String, String)>,
     Query(query): Query<DeleteWorktreeQuery>,
 ) -> Result<StatusCode, ApiError> {
     let force = query.force.unwrap_or(0) != 0;
     let pid = ProjectId::new(project_id);
+    session.require_project(Permission::ProjectWorktreesWrite, &pid)?;
     let wt_id = WorktreeId::new(worktree_id);
 
     let lifecycle_guard = context.project_lifecycle_lock.lock().await;
@@ -139,11 +148,12 @@ pub async fn delete_worktree(
 
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
+    let pid_for_delete = pid.clone();
     let result = task::spawn_blocking(move || -> Result<(), ApiError> {
         delete_worktree_blocking(
             &data_dir,
             store.as_ref(),
-            &pid,
+            &pid_for_delete,
             &wt_id,
             &live_tabs,
             &active_coding_worktrees,
@@ -155,6 +165,9 @@ pub async fn delete_worktree(
     drop(lifecycle_guard);
 
     result?;
+    context
+        .bus
+        .push(ChangeSignal::for_project(ChangeTopic::Projects, pid));
     Ok(StatusCode::NO_CONTENT)
 }
 

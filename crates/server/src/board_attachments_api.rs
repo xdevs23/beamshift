@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_confined_fs::ConfinedPathError;
 use beamshift_contracts::{ApiErrorResponse, BoardAttachmentUploadResponse};
+use beamshift_core::access::Permission;
 use beamshift_core::board::BoardStore;
 use beamshift_core::board_comment::CommentAttachmentId;
 use beamshift_core::project::{ProjectId, ProjectStore};
@@ -16,10 +17,12 @@ use beamshift_store::SqliteStore;
 use tokio::task;
 use tracing::{error, warn};
 
+use crate::api::ApiError;
 use crate::attachment_name::{AttachmentFileName, AttachmentNameHeaderError};
 use crate::attachment_serving::{
     AttachmentDownloadQuery, ServeConfinedAttachmentError, serve_confined_attachment,
 };
+use crate::auth::AuthenticatedSession;
 use crate::board_attachments::{
     BoardAttachmentDeleteError, BoardAttachmentStore, BoardAttachmentStoreError,
     open_project_attachments_dir_under,
@@ -43,6 +46,7 @@ impl FromRef<Arc<ServerContext>> for BoardAttachmentServeState {
 }
 
 pub enum BoardAttachmentApiError {
+    Auth(ApiError),
     MissingFileName,
     UnreadableFileName,
     InvalidProjectId,
@@ -58,6 +62,7 @@ pub enum BoardAttachmentApiError {
 impl BoardAttachmentApiError {
     const fn status(&self) -> StatusCode {
         match self {
+            Self::Auth(err) => err.status_code(),
             Self::MissingFileName
             | Self::UnreadableFileName
             | Self::InvalidProjectId
@@ -71,6 +76,7 @@ impl BoardAttachmentApiError {
 
     const fn code(&self) -> &'static str {
         match self {
+            Self::Auth(err) => err.error_code(),
             Self::MissingFileName => "missing_file_name",
             Self::UnreadableFileName => "unreadable_file_name",
             Self::InvalidProjectId => "invalid_project_id",
@@ -84,8 +90,9 @@ impl BoardAttachmentApiError {
         }
     }
 
-    const fn message(&self) -> &'static str {
+    fn message(&self) -> &str {
         match self {
+            Self::Auth(err) => err.message(),
             Self::MissingFileName => "Missing file name header",
             Self::UnreadableFileName => "Invalid file name",
             Self::InvalidProjectId => "Invalid project identifier",
@@ -116,16 +123,20 @@ impl IntoResponse for BoardAttachmentApiError {
 }
 
 pub async fn upload_attachment(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath(project_id): AxumPath<String>,
     request: Request,
 ) -> Result<Json<BoardAttachmentUploadResponse>, BoardAttachmentApiError> {
+    let project_id = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectBoardWrite, &project_id)
+        .map_err(BoardAttachmentApiError::Auth)?;
     let filename =
         AttachmentFileName::sanitized_from_headers(request.headers()).map_err(|err| match err {
             AttachmentNameHeaderError::Missing => BoardAttachmentApiError::MissingFileName,
             AttachmentNameHeaderError::Unreadable => BoardAttachmentApiError::UnreadableFileName,
         })?;
-    let project_id = ProjectId::new(project_id);
     ensure_project_exists_async(&context, &project_id).await?;
 
     let staged = context
@@ -154,13 +165,18 @@ pub async fn upload_attachment(
 }
 
 pub async fn delete_attachment(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     AxumPath((project_id, attachment_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, BoardAttachmentApiError> {
+    let project_id = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectBoardWrite, &project_id)
+        .map_err(BoardAttachmentApiError::Auth)?;
     delete_pending_attachment_inner(
         &context.store,
         &context.board_attachments,
-        &ProjectId::new(project_id),
+        &project_id,
         &attachment_id,
     )
     .await
@@ -208,11 +224,24 @@ async fn delete_pending_attachment_inner(
 }
 
 pub async fn serve_attachment(
+    session: AuthenticatedSession,
     State(state): State<BoardAttachmentServeState>,
     AxumPath((project_id, raw_attachment_id)): AxumPath<(String, String)>,
     Query(query): Query<AttachmentDownloadQuery>,
 ) -> Result<Response, BoardAttachmentApiError> {
     let project_id = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectBoardRead, &project_id)
+        .map_err(BoardAttachmentApiError::Auth)?;
+    serve_attachment_inner(&state, project_id, raw_attachment_id, query).await
+}
+
+async fn serve_attachment_inner(
+    state: &BoardAttachmentServeState,
+    project_id: ProjectId,
+    raw_attachment_id: String,
+    query: AttachmentDownloadQuery,
+) -> Result<Response, BoardAttachmentApiError> {
     let attachment_id = CommentAttachmentId::new(raw_attachment_id);
     let record = resolve_comment_attachment(&state.store, &project_id, &attachment_id).await?;
 
@@ -383,7 +412,14 @@ mod tests {
         attachment_id: &str,
         download: Option<&str>,
     ) -> Response {
+        let session = match crate::auth_test_support::owner_session(&state.store) {
+            Ok(session) => session,
+            Err(err) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+            }
+        };
         serve_attachment(
+            session,
             State(state),
             AxumPath((project_id.as_str().to_owned(), attachment_id.to_owned())),
             Query(AttachmentDownloadQuery {

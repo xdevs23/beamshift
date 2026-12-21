@@ -11,7 +11,7 @@ use std::sync::Arc;
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{DiscoveredHarness, HarnessDiscoveryError};
 use beamshift_contracts::HarnessId;
-use beamshift_core::change::ChangeTopic;
+use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::manager_session::VmId;
 use beamshift_isolated_vm::find_running_vms_for_workdir;
 use beamshift_store::StoreError;
@@ -152,7 +152,10 @@ impl InFlightTaskGuard {
         let waiters = self
             .pool
             .take_in_flight_waiters(&self.key, self.discovery_id);
-        self.pool.bus.push(ChangeTopic::Catalog);
+        self.pool.bus.push(ChangeSignal::scoped(
+            ChangeTopic::Catalog,
+            ChangeScope::Catalog,
+        ));
         broadcast_discovery_outcome(waiters, outcome);
     }
 }
@@ -163,7 +166,10 @@ impl Drop for InFlightTaskGuard {
             let waiters = self
                 .pool
                 .take_in_flight_waiters(&self.key, self.discovery_id);
-            self.pool.bus.push(ChangeTopic::Catalog);
+            self.pool.bus.push(ChangeSignal::scoped(
+                ChangeTopic::Catalog,
+                ChangeScope::Catalog,
+            ));
             warn!(
                 discovery_id = %self.discovery_id,
                 waiters = waiters.len(),
@@ -231,7 +237,10 @@ impl ManagerVmPool {
             cancelled,
             "cancelled in-flight catalog discoveries for revoked harness"
         );
-        self.bus.push(ChangeTopic::Catalog);
+        self.bus.push(ChangeSignal::scoped(
+            ChangeTopic::Catalog,
+            ChangeScope::Catalog,
+        ));
         if rescued.is_empty() || self.shutdown.is_cancelled() {
             return;
         }
@@ -359,7 +368,10 @@ impl ManagerVmPool {
         };
 
         if let Some(task_cancel) = spawned_cancel {
-            self.bus.push(ChangeTopic::Catalog);
+            self.bus.push(ChangeSignal::scoped(
+                ChangeTopic::Catalog,
+                ChangeScope::Catalog,
+            ));
             let pool = Arc::clone(self);
             let task_key = allowed_harnesses;
             let handle = self.discovery_tasks.spawn(async move {

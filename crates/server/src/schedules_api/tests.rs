@@ -237,7 +237,8 @@ impl TestServer {
                 ))
                 .with_state(state)
         } else {
-            routes().with_state(state)
+            let owner = crate::auth_test_support::owner_session(&store)?;
+            routes().layer(axum::Extension(owner)).with_state(state)
         };
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;

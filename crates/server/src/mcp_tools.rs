@@ -923,7 +923,15 @@ pub async fn call_tool(
             handle_create_task_relation(ctx.store, principal, arguments).await
         }
         BoardTool::DeleteTaskRelation => {
-            handle_delete_task_relation(ctx.store, principal, arguments).await
+            let result = handle_delete_task_relation(ctx.store, principal, arguments).await;
+            if result.is_ok() {
+                ctx.bus
+                    .push(beamshift_core::change::ChangeSignal::for_project(
+                        beamshift_core::change::ChangeTopic::Board,
+                        principal.project_id.clone(),
+                    ));
+            }
+            result
         }
         BoardTool::ScheduleCreate => {
             schedule::handle_schedule_create(ctx, principal, arguments).await
@@ -956,7 +964,15 @@ pub async fn call_tool(
             snippets::handle_add_snippet(ctx.store, principal, arguments).await
         }
         BoardTool::DeleteSnippet => {
-            snippets::handle_delete_snippet(ctx.store, principal, arguments).await
+            let result = snippets::handle_delete_snippet(ctx.store, principal, arguments).await;
+            if result.is_ok() {
+                ctx.bus
+                    .push(beamshift_core::change::ChangeSignal::for_project(
+                        beamshift_core::change::ChangeTopic::Board,
+                        principal.project_id.clone(),
+                    ));
+            }
+            result
         }
     };
     ToolInvocation::Result(match outcome {

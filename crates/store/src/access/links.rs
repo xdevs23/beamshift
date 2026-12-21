@@ -484,6 +484,8 @@ pub(super) fn redeem_access_link_in_tx(
     let (session_id, session_grant) =
         insert_redeemed_session(tx, link_id, session_expires_at, now)?;
 
+    let link_expires_at = if single_use { None } else { expires_at };
+
     Ok(Some((
         session_grant,
         ResolvedAuthSession {
@@ -493,6 +495,7 @@ pub(super) fn redeem_access_link_in_tx(
             role_id,
             role_name,
             expires_at: session_expires_at,
+            link_expires_at,
         },
     )))
 }
@@ -586,7 +589,9 @@ pub(super) fn resolve_auth_session_in_conn(
                  l.label,
                  r.id,
                  r.name,
-                 s.expires_at
+                 s.expires_at,
+                 l.single_use,
+                 l.expires_at
              FROM auth_sessions AS s
              JOIN access_links AS l ON l.id = s.link_id
              JOIN roles AS r ON r.id = l.role_id
@@ -603,6 +608,8 @@ pub(super) fn resolve_auth_session_in_conn(
                     row.get::<_, i64>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
                 ))
             },
         )
@@ -612,9 +619,24 @@ pub(super) fn resolve_auth_session_in_conn(
             source,
         })?;
 
-    let Some((raw_session_id, raw_link_id, link_label, raw_role_id, role_name, expires_at)) = found
+    let Some((
+        raw_session_id,
+        raw_link_id,
+        link_label,
+        raw_role_id,
+        role_name,
+        expires_at,
+        raw_single_use,
+        raw_link_expires_at,
+    )) = found
     else {
         return Ok(None);
+    };
+    let single_use = parse_sqlite_bool("access_links.single_use", raw_single_use)?;
+    let link_expires_at = if single_use {
+        None
+    } else {
+        raw_link_expires_at
     };
 
     Ok(Some(ResolvedAuthSession {
@@ -627,5 +649,56 @@ pub(super) fn resolve_auth_session_in_conn(
             .map_err(|source| AccessStoreError::InvalidStoredId { source })?,
         role_name,
         expires_at,
+        link_expires_at,
     }))
+}
+
+pub(super) fn is_auth_session_active_in_conn(
+    connection: &Connection,
+    session_id: AuthSessionId,
+    now: i64,
+) -> Result<bool, StoreError> {
+    let active: Option<i64> = connection
+        .query_row(
+            "SELECT 1
+             FROM auth_sessions AS s
+             JOIN access_links AS l ON l.id = s.link_id
+             JOIN roles AS r ON r.id = l.role_id
+             WHERE s.id = ?1
+               AND s.expires_at > ?2
+               AND l.revoked_at IS NULL
+               AND (l.single_use = 1 OR l.expires_at IS NULL OR l.expires_at > ?2);",
+            params![session_id.as_i64(), now],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "is_auth_session_active",
+            source,
+        })?;
+    Ok(active.is_some())
+}
+
+pub(super) fn is_access_link_active_in_conn(
+    connection: &Connection,
+    link_id: AccessLinkId,
+    now: i64,
+) -> Result<bool, StoreError> {
+    let active: Option<i64> = connection
+        .query_row(
+            "SELECT 1
+             FROM access_links AS l
+             JOIN roles AS r ON r.id = l.role_id
+             WHERE l.id = ?1
+               AND l.revoked_at IS NULL
+               AND (l.single_use = 1 OR l.expires_at IS NULL OR l.expires_at > ?2);",
+            params![link_id.as_i64(), now],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "is_access_link_active",
+            source,
+        })?;
+    Ok(active.is_some())
 }

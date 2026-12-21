@@ -11,13 +11,16 @@ use beamshift_contracts::{ApiErrorResponse, AttachmentUploadResponse};
 use beamshift_core::terminal::{TabId, TabKind, TabMeta};
 use tracing::{error, warn};
 
+use crate::api::ApiError;
 use crate::attachment_name::{AttachmentFileName, AttachmentNameHeaderError};
+use crate::auth::AuthenticatedSession;
 use crate::local_attachments::LocalAttachmentError;
 use crate::routes::ServerContext;
 use crate::vm_files::VmUploadFailure;
 
 #[derive(Debug)]
 pub enum AttachmentError {
+    Auth(ApiError),
     MissingFileName,
     UnreadableFileName,
     TabLookup,
@@ -33,6 +36,7 @@ pub enum AttachmentError {
 impl AttachmentError {
     const fn status(&self) -> StatusCode {
         match self {
+            Self::Auth(err) => err.status_code(),
             Self::MissingFileName | Self::UnreadableFileName | Self::UploadInterrupted => {
                 StatusCode::BAD_REQUEST
             }
@@ -47,6 +51,7 @@ impl AttachmentError {
 
     const fn code(&self) -> &'static str {
         match self {
+            Self::Auth(err) => err.error_code(),
             Self::MissingFileName => "missing_file_name",
             Self::UnreadableFileName => "unreadable_file_name",
             Self::TabLookup => "tab_lookup_failed",
@@ -60,8 +65,9 @@ impl AttachmentError {
         }
     }
 
-    const fn message(&self) -> &'static str {
+    fn message(&self) -> &str {
         match self {
+            Self::Auth(err) => err.message(),
             Self::MissingFileName => "Missing file name header",
             Self::UnreadableFileName => "Invalid file name",
             Self::TabLookup => "Couldn't look up terminal tab",
@@ -116,16 +122,20 @@ impl IntoResponse for AttachmentError {
 }
 
 pub async fn upload_attachment(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(tab_id): Path<String>,
     request: Request,
 ) -> Result<Json<AttachmentUploadResponse>, AttachmentError> {
+    let tab = find_tab(&context, &TabId::new(tab_id)).await?;
+    session
+        .require_tab_access(&tab)
+        .map_err(AttachmentError::Auth)?;
     let filename =
         AttachmentFileName::from_headers(request.headers()).map_err(|err| match err {
             AttachmentNameHeaderError::Missing => AttachmentError::MissingFileName,
             AttachmentNameHeaderError::Unreadable => AttachmentError::UnreadableFileName,
         })?;
-    let tab = find_tab(&context, &TabId::new(tab_id)).await?;
     let body = request.into_body();
     let path = match tab.kind {
         TabKind::Local => {

@@ -355,6 +355,7 @@ fn active_turn_handle(turn_id: &TurnId) -> (ActiveTurnHandle, watch::Sender<bool
     (
         ActiveTurnHandle {
             turn_id: turn_id.clone(),
+            project_id: None,
             harness: None,
             peer_id: None,
             turn_accepted: false,

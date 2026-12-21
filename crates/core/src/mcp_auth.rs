@@ -8,6 +8,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use crate::access::{AccessLinkId, RoleId};
 use crate::board::{
     AuthorKind, SnippetWriteGuard, TaskId, TaskStatus, TaskStatusGuard, TaskStatusTransition,
     TaskTrack, TaskWriteGuard,
@@ -485,6 +486,8 @@ pub struct McpPrincipal {
     pub sub: McpSubject,
     pub project_id: ProjectId,
     pub role: McpRole,
+    pub role_id: Option<RoleId>,
+    pub link_id: Option<AccessLinkId>,
     pub author_label: String,
     pub scoped_task_id: Option<TaskId>,
     pub subagent_depth: u32,
@@ -509,6 +512,8 @@ impl McpPrincipal {
             sub,
             project_id,
             role,
+            role_id: None,
+            link_id: None,
             author_label,
             scoped_task_id: None,
             subagent_depth: 0,
@@ -517,6 +522,17 @@ impl McpPrincipal {
             allowed_target_statuses: role.default_allowed_target_statuses(),
             allowed_subtask_target_statuses: role.default_allowed_subtask_target_statuses(),
         }
+    }
+
+    #[must_use]
+    pub const fn with_access_binding(
+        mut self,
+        role_id: Option<RoleId>,
+        link_id: Option<AccessLinkId>,
+    ) -> Self {
+        self.role_id = role_id;
+        self.link_id = link_id;
+        self
     }
 
     #[must_use]
@@ -582,6 +598,8 @@ impl McpPrincipal {
             sub: McpSubject::Subagent(subagent_id),
             project_id: self.project_id.clone(),
             role: self.role,
+            role_id: self.role_id,
+            link_id: self.link_id,
             author_label: author_label.to_owned(),
             scoped_task_id,
             subagent_depth: child_depth,

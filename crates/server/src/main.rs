@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod access_enforcement_tests;
 mod agentd_bridge;
 mod api;
 mod assets;
@@ -9,6 +11,8 @@ mod attachment_name;
 mod attachment_serving;
 mod attachments_api;
 mod auth;
+#[cfg(test)]
+mod auth_test_support;
 mod board_api;
 mod board_attachments;
 mod board_attachments_api;
@@ -59,6 +63,7 @@ mod scratch;
 mod scratch_cleanup;
 mod session_git;
 mod session_git_api;
+mod session_sockets;
 mod staged_attachment_store;
 mod subagent_api;
 mod subagent_manager;
@@ -114,7 +119,7 @@ use board_attachments::BoardAttachmentStore;
 use board_notifier::{BoardNotifier, BoardNotifierConfig};
 use bus::ChangeHub;
 use clipboard::ClipboardBroker;
-use daemon_events::DaemonEventHandler;
+use daemon_events::{DaemonEventHandler, DaemonEventHandlerConfig};
 use dashboard::DashboardHub;
 use error::ServerError;
 use file_share::FileShareBroker;
@@ -129,6 +134,7 @@ use opening_tabs::OpeningTabs;
 use routes::{ServerContext, build_router};
 use scheduler::{Scheduler, SchedulerConfig, SystemScheduleClock};
 use scratch_cleanup::ScratchCleanup;
+use session_sockets::ActiveSessionSockets;
 use subagent_manager::{SubagentManager, SubagentManagerConfig};
 use tcp_listener::bind_tcp_listener;
 use title_generator::{AgentdTitleDeriver, TitleGenerator, TitleGeneratorConfig};
@@ -217,7 +223,8 @@ async fn run(args: Args) -> Result<(), ServerError> {
     let (bus, tabs_changed) = ChangeHub::new();
     let bus = Arc::new(bus);
 
-    let brokers = init_vm_brokers(local_addr, tls_config.is_some(), &paths.data_dir).await?;
+    let brokers =
+        init_vm_brokers(local_addr, tls_config.is_some(), &paths.data_dir, &store).await?;
     let shutdown = CancellationToken::new();
     let shutdown_runner = Arc::new(OnceLock::<Arc<ManagerRunner>>::new());
     let shutdown_watcher =
@@ -276,7 +283,6 @@ async fn initialize_runtime(
         shutdown_watcher,
     } = inputs;
     let boot_id = Uuid::new_v4().to_string();
-    let manager_toolchain = paths.toolchain.clone();
     let connected = connect_runtime_daemon(
         &paths,
         &boot_id,
@@ -295,7 +301,7 @@ async fn initialize_runtime(
     let Some((manager_runtime, daemon_event_relay, shutdown_watcher)) = init_manager_or_cleanup(
         ManagerStartupInputs {
             data_dir: paths.data_dir.clone(),
-            toolchain: manager_toolchain,
+            toolchain: paths.toolchain,
             store: &store,
             harnesses: &harnesses,
             bus: &bus,
@@ -313,8 +319,8 @@ async fn initialize_runtime(
     else {
         return Ok(None);
     };
-    let voice = Arc::new(VoiceRuntime::new(&paths.data_dir));
     let context = Arc::new(ServerContext {
+        voice: Arc::new(VoiceRuntime::new(&paths.data_dir)),
         data_dir: paths.data_dir,
         store,
         harnesses,
@@ -343,7 +349,7 @@ async fn initialize_runtime(
         manager_attachments: connected.manager_attachments,
         board_attachments: connected.board_attachments,
         opening_tabs: connected.opening_tabs,
-        voice,
+        session_sockets: Arc::new(ActiveSessionSockets::new()),
         fonts: FontAssetCache::new(paths.fonts_dir),
         tls_enabled,
         boot_id,
@@ -397,7 +403,7 @@ async fn connect_runtime_daemon(
     board_attachments.clear_pending().await;
     let opening_tabs = Arc::new(OpeningTabs::default());
     let host_command_conclusions = Arc::new(Mutex::new(()));
-    let daemon_handler = DaemonEventHandler {
+    let daemon_handler = DaemonEventHandler::new(DaemonEventHandlerConfig {
         server_id: boot_id.to_owned(),
         store: Arc::clone(store),
         clipboard: Arc::clone(&brokers.clipboard),
@@ -408,7 +414,7 @@ async fn connect_runtime_daemon(
         opening_tabs: Arc::clone(&opening_tabs),
         bus: Arc::clone(bus),
         host_command_conclusions: Arc::clone(&host_command_conclusions),
-    };
+    });
     let (daemon, daemon_event_relay, shutdown_watcher) = connect_daemon_or_cancel(
         paths.data_dir.clone(),
         paths.daemon_bin.clone(),
@@ -584,6 +590,7 @@ fn start_background_tasks(
         &context.store,
         inputs.tabs_changed,
         &context.voice,
+        Arc::clone(&context.session_sockets),
         Arc::clone(&context.bus),
         shutdown.clone(),
     );
@@ -905,16 +912,27 @@ async fn connect_daemon(
 }
 
 fn spawn_change_bridge(
-    store: &SqliteStore,
+    store: &Arc<SqliteStore>,
     tabs_changed: DeferSignal,
     voice: &VoiceRuntime,
+    session_sockets: Arc<crate::session_sockets::ActiveSessionSockets>,
     bus: Arc<ChangeHub>,
     shutdown: CancellationToken,
 ) -> task::JoinHandle<()> {
+    let store = Arc::clone(store);
     let committed = store.change_log().consumer();
     let voice_model_changes = voice.subscribe_model_install_changes();
     tokio::spawn(async move {
-        change_bridge::run(committed, tabs_changed, voice_model_changes, &bus, shutdown).await;
+        change_bridge::run(
+            store,
+            committed,
+            tabs_changed,
+            voice_model_changes,
+            session_sockets,
+            &bus,
+            shutdown,
+        )
+        .await;
     })
 }
 
@@ -954,6 +972,7 @@ async fn init_vm_brokers(
     local_addr: SocketAddr,
     tls_enabled: bool,
     data_dir: &Path,
+    store: &Arc<SqliteStore>,
 ) -> Result<VmBrokers, ServerError> {
     let (bridge_urls, listener) = resolve_vm_bridge_urls(local_addr, tls_enabled, data_dir).await?;
     let guest_credentials = Arc::new(
@@ -973,11 +992,10 @@ async fn init_vm_brokers(
         bridge_urls.clipboard_base,
         credentials_handle.clone(),
     ));
-    let mcp_auth = Arc::new(McpTokenBroker::new(
-        bridge_urls.mcp,
-        mcp_signing_key,
-        credentials_handle.clone(),
-    ));
+    let mcp_auth = Arc::new(
+        McpTokenBroker::new(bridge_urls.mcp, mcp_signing_key, credentials_handle.clone())
+            .with_store(Arc::clone(store)),
+    );
     let agentd = Arc::new(AgentdBroker::new(bridge_urls.agentd_ws, credentials_handle));
     Ok(VmBrokers {
         guest_credentials,

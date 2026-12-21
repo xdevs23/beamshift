@@ -9,16 +9,21 @@ use beamshift_contracts::{
     AttachmentBlockDto, CommentBlockRecord, CreateTaskCommentRequest, TaskCommentRecord,
     is_safe_inline_image,
 };
+use beamshift_core::access::Permission;
 use beamshift_core::board::{BoardAuthor, BoardStore, TaskId};
 use beamshift_core::board_comment::{
     CommentBlock, MAX_COMMENT_BODY_CHARS, NewTaskComment, TaskComment, TaskCommentId,
     TaskCommentRejection,
 };
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_store::SqliteStore;
 use tokio::task;
 use tracing::{error, warn};
 
-use crate::board_api::{BoardApiError, author_kind_to_wire};
+use crate::auth::AuthenticatedSession;
+use crate::board_api::{
+    BoardApiError, author_kind_to_wire, require_board_entity_access, require_board_entity_project,
+};
 use crate::board_attachments::{
     BoardAttachmentMaterializeError, BoardAttachmentResolveError, BoardAttachmentStore,
 };
@@ -26,11 +31,25 @@ use crate::board_relations_api::storage_task_failed;
 use crate::routes::ServerContext;
 
 pub async fn create_task_comment(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(task_id): Path<i64>,
     Json(payload): Json<CreateTaskCommentRequest>,
 ) -> Result<(StatusCode, Json<TaskCommentRecord>), BoardApiError> {
     let task_id = TaskId::new(task_id);
+    require_board_entity_access(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.task_project_id(task_id),
+        || {
+            BoardApiError::not_found(
+                "task_not_found",
+                format!("Task #{} not found.", task_id.as_i64()),
+            )
+        },
+    )
+    .await?;
     let store = Arc::clone(&context.store);
     let board_attachments = Arc::clone(&context.board_attachments);
     let created = task::spawn_blocking(move || {
@@ -99,11 +118,20 @@ fn commit_create_task_comment(
 }
 
 pub async fn delete_task_comment(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, BoardApiError> {
-    let store = Arc::clone(&context.store);
     let comment_id = TaskCommentId::new(id);
+    let owner_project_id = require_board_entity_project(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.task_comment_project_id(comment_id),
+        || BoardApiError::not_found("comment_not_found", "Comment not found."),
+    )
+    .await?;
+    let store = Arc::clone(&context.store);
     let deleted = task::spawn_blocking(move || store.delete_task_comment(comment_id))
         .await
         .map_err(|err| storage_task_failed(&err))?
@@ -129,6 +157,10 @@ pub async fn delete_task_comment(
         }
     }
 
+    context.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Board,
+        owner_project_id,
+    ));
     Ok(StatusCode::NO_CONTENT)
 }
 

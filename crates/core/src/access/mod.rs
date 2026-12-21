@@ -13,8 +13,9 @@ pub use fold::{
 };
 pub use models::{
     AccessLinkId, AccessLinkRecord, AccessLinkStatus, AccessStore, AppendPermissionEventSpec,
-    AuthSessionId, CreateAccessLinkSpec, PermissionLedgerEntry, ResolvedAuthSession,
-    RevokeAccessLinkResult, RoleId, RoleRecord, SEEDED_OWNER_ROLE_NAME, SessionTokenHash,
+    AuthSessionId, CreateAccessLinkSpec, McpSubjectBinding, McpSubjectKind,
+    McpSubjectKindParseError, PermissionLedgerEntry, ResolvedAuthSession, RevokeAccessLinkResult,
+    RoleId, RoleRecord, SEEDED_OWNER_ROLE_NAME, SessionTokenHash,
 };
 pub use permissions::{
     AccessParseError, NS_ACCESS, NS_ACCESS_LINKS, NS_ACCESS_ROLES, NS_HOST, NS_HOST_COMMANDS,

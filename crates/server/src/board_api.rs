@@ -13,6 +13,7 @@ use beamshift_contracts::{
     TaskEvidenceRecord, TaskRecord, TaskStatusWire, TaskTrackWire, TaskTypeWire,
     UpdateMilestoneRequest, UpdateTaskRequest,
 };
+use beamshift_core::access::Permission;
 use beamshift_core::board::{
     AuthorKind, BoardStore, BoardTextRejection, FieldPatch, Milestone, MilestoneId, MilestonePatch,
     NewMilestone, NewTask, ProjectBoard, Task, TaskId, TaskPatch, TaskStatus, TaskTrack, TaskType,
@@ -20,11 +21,14 @@ use beamshift_core::board::{
 };
 use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::project::ProjectId;
-use beamshift_store::{BoardTransitionError, StoreError};
+use beamshift_store::{BoardTransitionError, SqliteStore, StoreError};
 use tokio::task;
 use tracing::{error, warn};
 
+use crate::api::ApiError;
+use crate::auth::AuthenticatedSession;
 use crate::board_comments_api::task_comment_to_record;
 use crate::board_drafts_api::board_draft_to_record;
 use crate::board_relations_api::{milestone_dependency_to_record, task_relation_to_record};
@@ -37,6 +41,16 @@ pub struct BoardApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+}
+
+impl From<ApiError> for BoardApiError {
+    fn from(err: ApiError) -> Self {
+        Self {
+            status: err.status_code(),
+            code: err.error_code(),
+            message: err.message().to_owned(),
+        }
+    }
 }
 
 impl BoardApiError {
@@ -163,12 +177,51 @@ impl IntoResponse for BoardApiError {
     }
 }
 
+pub(crate) async fn require_board_entity_access(
+    store: &Arc<SqliteStore>,
+    session: &AuthenticatedSession,
+    permission: Permission,
+    lookup: impl FnOnce(&SqliteStore) -> Result<Option<ProjectId>, StoreError> + Send + 'static,
+    missing: impl FnOnce() -> BoardApiError,
+) -> Result<(), BoardApiError> {
+    require_board_entity_project(store, session, permission, lookup, missing)
+        .await
+        .map(|_| ())
+}
+
+pub(crate) async fn require_board_entity_project(
+    store: &Arc<SqliteStore>,
+    session: &AuthenticatedSession,
+    permission: Permission,
+    lookup: impl FnOnce(&SqliteStore) -> Result<Option<ProjectId>, StoreError> + Send + 'static,
+    missing: impl FnOnce() -> BoardApiError,
+) -> Result<ProjectId, BoardApiError> {
+    let store = Arc::clone(store);
+    let project_id = task::spawn_blocking(move || lookup(&store))
+        .await
+        .map_err(|_| BoardApiError::internal("Storage task failed."))?
+        .map_err(|err| BoardApiError::from_store(&err))?;
+    match project_id {
+        Some(pid) => {
+            session
+                .require_project(permission, &pid)
+                .map_err(|_| missing())?;
+            Ok(pid)
+        }
+        None => Err(missing()),
+    }
+}
+
 pub async fn get_board(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(project_id): Path<String>,
 ) -> Result<Json<BoardSnapshot>, BoardApiError> {
-    let store = Arc::clone(&context.store);
     let pid = ProjectId::new(project_id.clone());
+    session
+        .require_project(Permission::ProjectBoardRead, &pid)
+        .map_err(BoardApiError::from)?;
+    let store = Arc::clone(&context.store);
     let board = task::spawn_blocking(move || store.load_board(&pid))
         .await
         .map_err(|_| BoardApiError::internal("Storage task failed."))?
@@ -178,14 +231,19 @@ pub async fn get_board(
 }
 
 pub async fn create_milestone(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(project_id): Path<String>,
     Json(payload): Json<CreateMilestoneRequest>,
 ) -> Result<(StatusCode, Json<MilestoneRecord>), BoardApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectBoardWrite, &pid)
+        .map_err(BoardApiError::from)?;
     let title = validate_title(&payload.title, TitlePolicy::Required)?;
     let description = validate_description(&payload.description)?;
     let input = NewMilestone {
-        project_id: ProjectId::new(project_id),
+        project_id: pid,
         title,
         description,
     };
@@ -200,10 +258,20 @@ pub async fn create_milestone(
 }
 
 pub async fn update_milestone(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<i64>,
     Json(payload): Json<UpdateMilestoneRequest>,
 ) -> Result<Json<MilestoneRecord>, BoardApiError> {
+    let milestone_id = MilestoneId::new(id);
+    require_board_entity_access(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.milestone_project_id(milestone_id),
+        || BoardApiError::not_found("milestone_not_found", format!("Milestone M{id} not found.")),
+    )
+    .await?;
     let title = payload
         .title
         .as_deref()
@@ -216,7 +284,6 @@ pub async fn update_milestone(
         .transpose()?;
     let patch = MilestonePatch { title, description };
     let store = Arc::clone(&context.store);
-    let milestone_id = MilestoneId::new(id);
     let updated = task::spawn_blocking(move || {
         store.update_milestone(milestone_id, None, &patch, &BoardEventActor::user())
     })
@@ -228,17 +295,29 @@ pub async fn update_milestone(
 }
 
 pub async fn delete_milestone(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, BoardApiError> {
-    let store = Arc::clone(&context.store);
     let milestone_id = MilestoneId::new(id);
+    let project_id = require_board_entity_project(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.milestone_project_id(milestone_id),
+        || BoardApiError::not_found("milestone_not_found", format!("Milestone M{id} not found.")),
+    )
+    .await?;
+    let store = Arc::clone(&context.store);
     let deleted = task::spawn_blocking(move || store.delete_milestone(milestone_id))
         .await
         .map_err(|_| BoardApiError::internal("Storage task failed."))?
         .map_err(|err| BoardApiError::from_store(&err))?;
 
     if deleted {
+        context
+            .bus
+            .push(ChangeSignal::for_project(ChangeTopic::Board, project_id));
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(BoardApiError::not_found(
@@ -249,10 +328,15 @@ pub async fn delete_milestone(
 }
 
 pub async fn create_task(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(project_id): Path<String>,
     Json(payload): Json<CreateTaskRequest>,
 ) -> Result<(StatusCode, Json<TaskRecord>), BoardApiError> {
+    let pid = ProjectId::new(project_id.clone());
+    session
+        .require_project(Permission::ProjectBoardWrite, &pid)
+        .map_err(BoardApiError::from)?;
     let input = prepare_new_task(project_id, &payload)?;
     let store = Arc::clone(&context.store);
     let (created, rank) = task::spawn_blocking(move || {
@@ -271,13 +355,22 @@ pub async fn create_task(
 }
 
 pub async fn update_task(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<i64>,
     Json(payload): Json<UpdateTaskRequest>,
 ) -> Result<Json<TaskRecord>, BoardApiError> {
+    let task_id = TaskId::new(id);
+    require_board_entity_access(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.task_project_id(task_id),
+        || BoardApiError::not_found("task_not_found", format!("Task #{id} not found.")),
+    )
+    .await?;
     let patch = prepare_task_patch(&payload)?;
     let store = Arc::clone(&context.store);
-    let task_id = TaskId::new(id);
     let (updated, rank) = task::spawn_blocking(move || {
         let task = store.update_task(task_id, &patch, None)?;
         let rank = match task.parent_task_id {
@@ -340,11 +433,20 @@ fn prepare_task_patch(payload: &UpdateTaskRequest) -> Result<TaskPatch, BoardApi
 }
 
 pub async fn delete_task(
+    session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, BoardApiError> {
-    let store = Arc::clone(&context.store);
     let task_id = TaskId::new(id);
+    let owner_project_id = require_board_entity_project(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.task_project_id(task_id),
+        || BoardApiError::not_found("task_not_found", format!("Task #{id} not found.")),
+    )
+    .await?;
+    let store = Arc::clone(&context.store);
     let deleted = task::spawn_blocking(move || store.delete_task(task_id))
         .await
         .map_err(|_| BoardApiError::internal("Storage task failed."))?
@@ -377,6 +479,10 @@ pub async fn delete_task(
         }
     }
 
+    context.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Board,
+        owner_project_id,
+    ));
     Ok(StatusCode::NO_CONTENT)
 }
 

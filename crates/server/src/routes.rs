@@ -61,6 +61,7 @@ use crate::schedules_api;
 use crate::scratch_cleanup::ScratchCleanup;
 use crate::session_git::SessionGitSyncLocks;
 use crate::session_git_api;
+use crate::session_sockets::ActiveSessionSockets;
 use crate::subagent_api;
 use crate::subagent_manager::SubagentManager;
 use crate::term_ws;
@@ -102,6 +103,7 @@ pub struct ServerContext {
     pub board_attachments: Arc<BoardAttachmentStore>,
     pub opening_tabs: Arc<OpeningTabs>,
     pub voice: Arc<VoiceRuntime>,
+    pub session_sockets: Arc<ActiveSessionSockets>,
     pub fonts: FontAssetCache,
     pub tls_enabled: bool,
     pub boot_id: String,
@@ -399,12 +401,12 @@ fn manager_routes() -> Router<Arc<ServerContext>> {
         )
         .route(
             "/api/projects/{id}/manager/attachments",
-            post(manager_attachments_api::upload_attachment),
+            post(manager_attachments_api::upload_manager_attachment),
         )
         .route(
             "/api/projects/{id}/manager/attachments/{attachment_id}",
-            get(manager_attachments_api::serve_staged_attachment)
-                .delete(manager_attachments_api::delete_attachment),
+            get(manager_attachments_api::serve_manager_staged_attachment)
+                .delete(manager_attachments_api::delete_manager_attachment),
         )
         .route(
             "/api/projects/{id}/manager/messages",
@@ -502,12 +504,12 @@ fn session_routes() -> Router<Arc<ServerContext>> {
         )
         .route(
             "/api/projects/{id}/sessions/attachments",
-            post(manager_attachments_api::upload_attachment),
+            post(manager_attachments_api::upload_session_attachment),
         )
         .route(
             "/api/projects/{id}/sessions/attachments/{attachment_id}",
-            get(manager_attachments_api::serve_staged_attachment)
-                .delete(manager_attachments_api::delete_attachment),
+            get(manager_attachments_api::serve_session_staged_attachment)
+                .delete(manager_attachments_api::delete_session_attachment),
         )
         .route(
             "/api/projects/{id}/sessions/conversations/{conv_id}/attachments/{name}",

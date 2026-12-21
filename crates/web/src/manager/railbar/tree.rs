@@ -41,6 +41,7 @@ pub(super) struct TreeEntry {
     pub(super) effective_parent_id: Option<i64>,
     pub(super) guides: Vec<GuideColumn>,
     pub(super) is_unread: bool,
+    pub(super) has_forked_children: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +224,16 @@ pub(super) fn build_grouped_tree(
 ) -> Vec<GroupedTree> {
     let by_id: HashMap<i64, &ManagerConversationDto> =
         conversations.iter().map(|conv| (conv.id, conv)).collect();
+    let all_visible_ids: HashSet<i64> = conversations
+        .iter()
+        .filter(|conv| !hidden_ids.contains(&conv.id))
+        .map(|conv| conv.id)
+        .collect();
+    let parents_with_children: HashSet<i64> = conversations
+        .iter()
+        .filter(|conv| !hidden_ids.contains(&conv.id))
+        .filter_map(|conv| resolve_effective_parent(conv.id, &by_id, hidden_ids, &all_visible_ids))
+        .collect();
     let visible: Vec<&ManagerConversationDto> = conversations
         .iter()
         .filter(|conv| !hidden_ids.contains(&conv.id))
@@ -276,17 +287,16 @@ pub(super) fn build_grouped_tree(
         if group_roots.is_empty() {
             continue;
         }
+        let walk_ctx = TreeWalkCtx {
+            by_id: &by_id,
+            effective_parents: &effective_parents,
+            children: &children,
+            parents_with_children: &parents_with_children,
+            unread_ids,
+        };
         let mut items = Vec::new();
         for root_id in group_roots {
-            walk_tree(
-                root_id,
-                &[],
-                &by_id,
-                &effective_parents,
-                &children,
-                unread_ids,
-                &mut items,
-            );
+            walk_tree(root_id, &[], &walk_ctx, &mut items);
         }
         grouped.push(GroupedTree { group, items });
     }
@@ -316,16 +326,21 @@ fn populate_subtree_latest(
     memo.extend([(node_id, latest)]);
 }
 
+struct TreeWalkCtx<'a> {
+    by_id: &'a HashMap<i64, &'a ManagerConversationDto>,
+    effective_parents: &'a HashMap<i64, Option<i64>>,
+    children: &'a HashMap<i64, Vec<i64>>,
+    parents_with_children: &'a HashSet<i64>,
+    unread_ids: &'a HashSet<i64>,
+}
+
 fn walk_tree(
     node_id: i64,
     ancestor_has_next: &[bool],
-    by_id: &HashMap<i64, &ManagerConversationDto>,
-    effective_parents: &HashMap<i64, Option<i64>>,
-    children: &HashMap<i64, Vec<i64>>,
-    unread_ids: &HashSet<i64>,
+    ctx: &TreeWalkCtx<'_>,
     out: &mut Vec<TreeEntry>,
 ) {
-    let Some(conv) = by_id.get(&node_id) else {
+    let Some(conv) = ctx.by_id.get(&node_id) else {
         return;
     };
     let guides: Vec<GuideColumn> = ancestor_has_next
@@ -347,24 +362,17 @@ fn walk_tree(
         .collect();
     out.push(TreeEntry {
         conversation: (*conv).clone(),
-        effective_parent_id: effective_parents.get(&node_id).copied().flatten(),
+        effective_parent_id: ctx.effective_parents.get(&node_id).copied().flatten(),
         guides,
-        is_unread: unread_ids.contains(&node_id),
+        is_unread: ctx.unread_ids.contains(&node_id),
+        has_forked_children: ctx.parents_with_children.contains(&node_id),
     });
-    if let Some(kids) = children.get(&node_id) {
+    if let Some(kids) = ctx.children.get(&node_id) {
         let count = kids.len();
         for (idx, &kid_id) in kids.iter().enumerate() {
             let mut next_ancestors = ancestor_has_next.to_vec();
             next_ancestors.push(idx + 1 < count);
-            walk_tree(
-                kid_id,
-                &next_ancestors,
-                by_id,
-                effective_parents,
-                children,
-                unread_ids,
-                out,
-            );
+            walk_tree(kid_id, &next_ancestors, ctx, out);
         }
     }
 }

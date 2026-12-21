@@ -16,11 +16,20 @@ use crate::manager::chain_summary::{
 };
 use crate::manager::spine_chains::{QuietStep, ThinkingChainStepRow};
 use crate::manager::tool_view::{
-    AbsorbedWorkingMemos, ChainStableId, ExpandKey, InlineWorkingStatus, ShimmerPace, ToolStableId,
-    aria_expanded_str, is_expanded, pretty_json, render_absorbed_working_sr_status,
+    AbsorbedWorkingMemos, ChainStableId, ExpandKey, InlineWorkingStatus, ReadFileImagePreviewView,
+    ShimmerPace, ToolExecution, ToolStableId, aria_expanded_str, extract_command_with_extra_input,
+    is_expanded, pretty_json, render_absorbed_working_sr_status, resolve_read_file_image_preview,
     rotating_chevron_class, spine_item_class, spine_status_node, toggle_expand,
     toggle_standalone_expand,
 };
+use crate::markdown::MarkdownFileScope;
+
+#[derive(Clone, Copy)]
+pub(super) struct ExplorationFileScope {
+    pub(super) project_id: Memo<String>,
+    pub(super) project_root: Memo<String>,
+    pub(super) worktree_id: Memo<Option<String>>,
+}
 
 fn render_running_dot_status() -> AnyView {
     view! {
@@ -40,17 +49,18 @@ pub(super) fn StandaloneToolRow(
     tool: CollapsibleTool,
     has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
+    file_scope: ExplorationFileScope,
     inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
 ) -> impl IntoView {
     let stable_id = tool.stable_id();
     let item_key = StoredValue::new(ExpandKey::Tool(stable_id.clone()));
     let chain_key = StoredValue::new(ExpandKey::Chain(ChainStableId::Tool(stable_id)));
     let kind = tool.kind;
-    let base_running_pace = tool.is_running().then(|| kind.shimmer_pace());
+    let is_running = tool.is_running();
+    let base_running_pace = is_running.then(|| kind.shimmer_pace());
     let base_header = StoredValue::new(build_standalone_tool_header(&tool));
     let CollapsibleTool { tool: exec, .. } = tool;
-    let formatted_input = StoredValue::new(format_step_input(&exec.input));
-    let formatted_output = StoredValue::new(exec.output.as_deref().map(pretty_json));
+    let stored_exec = StoredValue::new(exec);
     let working_memos = AbsorbedWorkingMemos::new(base_running_pace.is_some(), inline_working);
     let resolved = Memo::new(move |_| {
         let working = inline_working.and_then(|signal| signal.get());
@@ -118,10 +128,12 @@ pub(super) fn StandaloneToolRow(
 
                 <Show when=move || item_key.with_value(|k| is_expanded(expanded, k))>
                     <div class="mt-1 mb-0.5 rounded-[11px] bg-surface/65 shadow-[inset_0_0_0_1px_var(--border)] px-3 py-2.5 flex flex-col gap-2 min-w-0">
-                        {render_step_details(
-                            formatted_input.get_value(),
-                            formatted_output.get_value(),
-                        )}
+                        <StepDetailsView
+                            kind=kind
+                            exec=stored_exec
+                            is_running=is_running
+                            file_scope=file_scope
+                        />
                     </div>
                 </Show>
             </div>
@@ -135,6 +147,7 @@ pub(super) fn ToolChainRow(
     tools: Vec<CollapsibleTool>,
     has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
+    file_scope: ExplorationFileScope,
     inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
 ) -> impl IntoView {
     let presentation = build_tool_chain_presentation(tools);
@@ -144,6 +157,7 @@ pub(super) fn ToolChainRow(
             presentation=presentation
             has_next=has_next
             expanded=expanded
+            file_scope=file_scope
             inline_working=inline_working
         />
     }
@@ -155,6 +169,7 @@ pub(super) fn ActivityChainRow(
     items: Vec<QuietStep>,
     has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
+    file_scope: ExplorationFileScope,
     inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
 ) -> impl IntoView {
     let presentation = build_activity_chain_presentation(items);
@@ -164,6 +179,7 @@ pub(super) fn ActivityChainRow(
             presentation=presentation
             has_next=has_next
             expanded=expanded
+            file_scope=file_scope
             inline_working=inline_working
         />
     }
@@ -235,6 +251,7 @@ fn ChainRow(
     presentation: ChainPresentation,
     has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
+    file_scope: ExplorationFileScope,
     inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
 ) -> impl IntoView {
     let ChainPresentation {
@@ -296,11 +313,21 @@ fn ChainRow(
                             .into_iter()
                             .map(|item| match item {
                                 ChainDisplayItem::Tool(tool) => view! {
-                                    <ChainStepRow tool=*tool expanded=expanded nested=false />
+                                    <ChainStepRow
+                                        tool=*tool
+                                        expanded=expanded
+                                        file_scope=file_scope
+                                        nested=false
+                                    />
                                 }
                                 .into_any(),
                                 ChainDisplayItem::SchemaBatch { id, tools } => view! {
-                                    <SchemaBatchRow id=id tools=tools expanded=expanded />
+                                    <SchemaBatchRow
+                                        id=id
+                                        tools=tools
+                                        expanded=expanded
+                                        file_scope=file_scope
+                                    />
                                 }
                                 .into_any(),
                                 ChainDisplayItem::Thinking(step) => view! {
@@ -353,6 +380,7 @@ fn SchemaBatchRow(
     id: ToolStableId,
     tools: Vec<CollapsibleTool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
+    file_scope: ExplorationFileScope,
 ) -> impl IntoView {
     let key = StoredValue::new(ExpandKey::SchemaBatch(id));
     let (any_running, summary) = schema_batch_summary(&tools);
@@ -405,7 +433,14 @@ fn SchemaBatchRow(
                     {stored
                         .get_value()
                         .into_iter()
-                        .map(|tool| view! { <ChainStepRow tool=tool expanded=expanded nested=true /> })
+                        .map(|tool| view! {
+                            <ChainStepRow
+                                tool=tool
+                                expanded=expanded
+                                file_scope=file_scope
+                                nested=true
+                            />
+                        })
                         .collect_view()}
                 </div>
             </Show>
@@ -417,6 +452,7 @@ fn SchemaBatchRow(
 fn ChainStepRow(
     tool: CollapsibleTool,
     expanded: RwSignal<HashSet<ExpandKey>>,
+    file_scope: ExplorationFileScope,
     nested: bool,
 ) -> impl IntoView {
     let item_key = StoredValue::new(ExpandKey::Tool(tool.stable_id()));
@@ -425,8 +461,7 @@ fn ChainStepRow(
     let verb = step_action_verb(kind, is_running);
     let target = step_target_text(&tool);
     let target_tooltip = target.clone();
-    let formatted_input = StoredValue::new(format_step_input(&tool.tool.input));
-    let formatted_output = StoredValue::new(tool.tool.output.as_deref().map(pretty_json));
+    let stored_exec = StoredValue::new(tool.tool);
 
     let row_cls = if nested {
         "w-full min-h-[30px] px-2.5 py-1 flex items-center gap-2 min-w-0 hover:bg-hover/60 cursor-pointer transition-colors text-left"
@@ -480,21 +515,63 @@ fn ChainStepRow(
             </button>
             <Show when=move || item_key.with_value(|k| is_expanded(expanded, k))>
                 <div class="px-3 pb-2.5 pt-1 flex flex-col gap-2 min-w-0">
-                    {render_step_details(
-                        formatted_input.get_value(),
-                        formatted_output.get_value(),
-                    )}
+                    <StepDetailsView
+                        kind=kind
+                        exec=stored_exec
+                        is_running=is_running
+                        file_scope=file_scope
+                    />
                 </div>
             </Show>
         </div>
     }
 }
 
-fn render_step_details(
-    formatted_input: Option<String>,
-    formatted_output: Option<String>,
+#[component]
+fn StepDetailsView(
+    kind: CollapsibleToolKind,
+    exec: StoredValue<ToolExecution>,
+    is_running: bool,
+    file_scope: ExplorationFileScope,
 ) -> impl IntoView {
+    let (command_text, formatted_input) = if kind == CollapsibleToolKind::Command {
+        exec.with_value(|tool| {
+            let (command, extra) = extract_command_with_extra_input(&tool.input);
+            let input = if command.is_some() {
+                extra
+            } else {
+                format_step_input(&tool.input)
+            };
+            (command, input)
+        })
+    } else {
+        (None, exec.with_value(|tool| format_step_input(&tool.input)))
+    };
+    let formatted_output =
+        StoredValue::new(exec.with_value(|tool| tool.output.as_deref().map(pretty_json)));
+    let image_preview = Memo::new(move |_| {
+        let pid = file_scope.project_id.get();
+        let root = file_scope.project_root.get();
+        let wt_id = file_scope.worktree_id.get();
+        exec.with_value(|tool| {
+            resolve_read_file_image_preview(
+                tool,
+                MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
+            )
+        })
+    });
+
     view! {
+        {command_text.map(|command| {
+            view! {
+                <div class="min-w-0">
+                    <div class="text-[11px] font-medium text-text-muted mb-1">"Command"</div>
+                    <pre class="font-mono text-[11.5px] leading-[1.55] text-text-strong bg-well rounded-[8px] px-2.5 py-2 overflow-x-auto whitespace-pre-wrap break-all max-h-60">
+                        {command}
+                    </pre>
+                </div>
+            }
+        })}
         {formatted_input.map(|input_text| {
             view! {
                 <div class="min-w-0">
@@ -505,11 +582,26 @@ fn render_step_details(
                 </div>
             }
         })}
-        {render_step_output(formatted_output)}
+        {move || {
+            if let Some(preview) = image_preview.get() {
+                view! {
+                    <div class="min-w-0">
+                        <div class="text-[11px] font-medium text-text-muted mb-1">"Output"</div>
+                        <ReadFileImagePreviewView
+                            preview=preview
+                            fallback_text=formatted_output.get_value()
+                        />
+                    </div>
+                }
+                .into_any()
+            } else {
+                render_step_output(formatted_output.get_value(), is_running)
+            }
+        }}
     }
 }
 
-fn render_step_output(output: Option<String>) -> AnyView {
+fn render_step_output(output: Option<String>, is_running: bool) -> AnyView {
     match output {
         Some(text) if !text.trim().is_empty() => view! {
             <div class="min-w-0">
@@ -524,8 +616,12 @@ fn render_step_output(output: Option<String>) -> AnyView {
             <div class="text-[12px] text-text-muted">"Completed with empty output."</div>
         }
         .into_any(),
-        None => view! {
+        None if is_running => view! {
             <div class="text-[12px] text-text-muted">"Running…"</div>
+        }
+        .into_any(),
+        None => view! {
+            <div class="text-[12px] text-text-muted">"No output captured."</div>
         }
         .into_any(),
     }

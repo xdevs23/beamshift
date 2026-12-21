@@ -478,7 +478,13 @@ fn build_agy_summary_session(
                 .as_deref()
                 .and_then(derive_title_from_prompt)
         })
-        .or_else(|| row.preview.as_deref().and_then(derive_title_from_prompt));
+        .or_else(|| {
+            row.preview
+                .as_deref()
+                .map(unwrap_agy_user_text)
+                .as_deref()
+                .and_then(derive_title_from_prompt)
+        });
 
     let turn_count = u32::try_from(parsed_tx.turns.len())
         .ok()
@@ -704,7 +710,9 @@ fn apply_agy_transcript_entry(parsed: &mut ParsedAgyTranscript, entry: &AgyTrans
                 .map_or(ts_ms, |prev| prev.max(ts_ms)),
         );
     }
-    if entry.status.as_deref() == Some("cancelled") {
+    if entry.status.as_deref().is_some_and(|status| {
+        status.eq_ignore_ascii_case("cancelled") || status.eq_ignore_ascii_case("canceled")
+    }) {
         return;
     }
     if let Some(step) = entry.step_index
@@ -726,8 +734,13 @@ fn apply_agy_transcript_entry(parsed: &mut ParsedAgyTranscript, entry: &AgyTrans
     let Some(content) = entry.content.as_ref() else {
         return;
     };
-    let text = extract_text_from_value(content);
-    let clean = sanitize_preview_text(&text, MAX_PREVIEW_TURN_CHARS);
+    let raw_text = extract_text_from_value(content);
+    let unwrapped = if role == TerminalSessionPreviewRole::User {
+        unwrap_agy_user_text(&raw_text)
+    } else {
+        raw_text
+    };
+    let clean = sanitize_preview_text(&unwrapped, MAX_PREVIEW_TURN_CHARS);
     if clean.is_empty() {
         return;
     }
@@ -741,26 +754,125 @@ fn apply_agy_transcript_entry(parsed: &mut ParsedAgyTranscript, entry: &AgyTrans
     });
 }
 
+const AGY_USER_STRIPPED_TAGS: [&str; 3] =
+    ["ADDITIONAL_METADATA", "CONTEXT_SUMMARY", "SYSTEM_MESSAGE"];
+
+fn strip_xml_wrapper_blocks(input: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(&open) {
+        if let Some(before) = rest.get(..start) {
+            out.push_str(before);
+        }
+        let Some(after_open) = rest.get(start + open.len()..) else {
+            out.push_str(rest.get(start..).unwrap_or(""));
+            return out;
+        };
+        if let Some(end) = after_open.find(&close) {
+            rest = after_open.get(end + close.len()..).unwrap_or("");
+        } else {
+            out.push_str(rest.get(start..).unwrap_or(""));
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn trim_trailing_wrapper_blocks<'a>(input: &'a str, close_user_request: &str) -> &'a str {
+    let mut current = input.trim_end();
+    loop {
+        let mut stripped_any = false;
+        for tag in AGY_USER_STRIPPED_TAGS {
+            let open = format!("<{tag}>");
+            let close = format!("</{tag}>");
+            if let Some(before_close) = current.strip_suffix(&close)
+                && let Some(open_pos) = before_close.rfind(&open)
+                && before_close
+                    .get(..open_pos)
+                    .is_some_and(|prefix| prefix.contains(close_user_request))
+            {
+                current = before_close.get(..open_pos).unwrap_or("").trim_end();
+                stripped_any = true;
+                break;
+            }
+        }
+        if !stripped_any {
+            return current;
+        }
+    }
+}
+
+fn extract_user_requests(raw: &str) -> Option<Vec<&str>> {
+    const OPEN_USER_REQUEST: &str = "<USER_REQUEST>";
+    const CLOSE_USER_REQUEST: &str = "</USER_REQUEST>";
+
+    if !raw.contains(OPEN_USER_REQUEST) {
+        return None;
+    }
+    let trimmed = trim_trailing_wrapper_blocks(raw, CLOSE_USER_REQUEST);
+    let mut requests = Vec::new();
+    let mut found_closed = false;
+    let mut rest = trimmed;
+    while let Some(start) = rest.find(OPEN_USER_REQUEST) {
+        let Some(after_open) = rest.get(start + OPEN_USER_REQUEST.len()..) else {
+            break;
+        };
+        let next_open = after_open.find(OPEN_USER_REQUEST);
+        let search_slice = next_open.map_or(after_open, |pos| after_open.get(..pos).unwrap_or(""));
+        let Some(end) = search_slice.rfind(CLOSE_USER_REQUEST) else {
+            if let Some(pos) = next_open {
+                rest = after_open.get(pos..).unwrap_or("");
+                continue;
+            }
+            break;
+        };
+        found_closed = true;
+        let inner = search_slice.get(..end).unwrap_or("").trim();
+        if !inner.is_empty() {
+            requests.push(inner);
+        }
+        rest = next_open.map_or("", |pos| after_open.get(pos..).unwrap_or(""));
+    }
+    found_closed.then_some(requests)
+}
+
+fn unwrap_agy_user_text(raw: &str) -> String {
+    if let Some(requests) = extract_user_requests(raw) {
+        return requests.join("\n\n");
+    }
+
+    let mut stripped = raw.to_owned();
+    for tag in AGY_USER_STRIPPED_TAGS {
+        stripped = strip_xml_wrapper_blocks(&stripped, tag);
+    }
+
+    stripped.trim().to_owned()
+}
+
 fn parse_agy_role(entry: &AgyTranscriptLine) -> Option<TerminalSessionPreviewRole> {
-    if let Some(source) = entry.source.as_deref() {
-        match source.trim().to_ascii_lowercase().as_str() {
-            "user" | "human" => return Some(TerminalSessionPreviewRole::User),
-            "assistant" | "model" | "agent" => return Some(TerminalSessionPreviewRole::Assistant),
-            _ => {}
-        }
-    }
-    if let Some(kind) = entry.kind.as_deref() {
-        match kind.trim().to_ascii_lowercase().as_str() {
-            "user" | "user_input" | "user_message" => {
-                return Some(TerminalSessionPreviewRole::User);
-            }
+    if let Some(kind) = entry
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+    {
+        return match kind.to_ascii_lowercase().as_str() {
+            "user" | "user_input" | "user_message" => Some(TerminalSessionPreviewRole::User),
             "assistant" | "assistant_message" | "planner_response" | "model_response" => {
-                return Some(TerminalSessionPreviewRole::Assistant);
+                Some(TerminalSessionPreviewRole::Assistant)
             }
-            _ => {}
-        }
+            _ => None,
+        };
     }
-    None
+    let source = entry.source.as_deref()?.trim().to_ascii_lowercase();
+    match source.as_str() {
+        "user" | "human" => Some(TerminalSessionPreviewRole::User),
+        "assistant" | "model" | "agent" => Some(TerminalSessionPreviewRole::Assistant),
+        _ => None,
+    }
 }
 
 fn extract_text_from_value(value: &Value) -> String {
@@ -918,7 +1030,8 @@ mod tests {
 
     use super::{
         agy_imported_session_vm_mount, discover_agy_terminal_sessions, find_agy_terminal_session,
-        prepare_agy_imported_fork, read_agy_terminal_transcript,
+        parse_agy_transcript_file, prepare_agy_imported_fork, read_agy_terminal_transcript,
+        unwrap_agy_user_text,
     };
 
     struct TempDir {
@@ -1139,6 +1252,75 @@ mod tests {
         assert_eq!(
             rules[1].namespace_dst,
             home.join(".gemini/antigravity-cli/brain/agy-main-1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn skips_non_dialogue_entries_and_unwraps_agy_user_request_xml()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDir::new("beamshift-agy-transcript-clean-test")?;
+        let tx_path = root.path.join("transcript.jsonl");
+        fs::write(
+            &tx_path,
+            concat!(
+                "{\"step_index\":1,\"source\":\"USER\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<SYSTEM_MESSAGE>\\nSubagent finished\\n</SYSTEM_MESSAGE>\\n<ADDITIONAL_METADATA>\\nThe current local time is: 2026-12-21\\n</ADDITIONAL_METADATA>\"}\n",
+                "{\"step_index\":2,\"source\":\"USER\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>\\ndo we have png already?\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nThe current local time is: 2026-12-21\\n</ADDITIONAL_METADATA>\"}\n",
+                "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"Created At: 2026-12-21 Command output: logo.png\"}\n",
+                "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"TOOL_CALL\",\"status\":\"DONE\",\"content\":\"read_file\"}\n",
+                "{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"TOOL_RESULT\",\"status\":\"DONE\",\"content\":\"ok\"}\n",
+                "{\"step_index\":6,\"source\":\"MODEL\",\"type\":\"THINKING\",\"status\":\"DONE\",\"content\":\"Checking assets\"}\n",
+                "{\"step_index\":7,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Yes, logo.png is already in assets/.\"}\n",
+                "{\"step_index\":8,\"source\":\"user\",\"status\":\"CANCELLED\",\"content\":\"Aborted turn\"}\n",
+                "{\"step_index\":9,\"source\":\"user\",\"status\":\"CANCELED\",\"content\":\"Aborted turn US\"}\n",
+                "{\"step_index\":10,\"source\":\"user\",\"status\":\"DONE\",\"content\":\"Thanks!\"}\n"
+            ),
+        )?;
+
+        let parsed = parse_agy_transcript_file(&tx_path)?;
+        assert_eq!(parsed.turns.len(), 3);
+        assert_eq!(parsed.turns[0].role, TerminalSessionPreviewRole::User);
+        assert_eq!(parsed.turns[0].text, "do we have png already?");
+        assert_eq!(
+            parsed.first_user_prompt.as_deref(),
+            Some("do we have png already?")
+        );
+        assert_eq!(parsed.turns[1].role, TerminalSessionPreviewRole::Assistant);
+        assert_eq!(parsed.turns[1].text, "Yes, logo.png is already in assets/.");
+        assert_eq!(parsed.turns[2].role, TerminalSessionPreviewRole::User);
+        assert_eq!(parsed.turns[2].text, "Thanks!");
+
+        assert_eq!(
+            unwrap_agy_user_text(
+                "<CONTEXT_SUMMARY>old</CONTEXT_SUMMARY>\n<USER_REQUEST>\nfirst\n</USER_REQUEST>\n<USER_REQUEST>\nsecond\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"
+            ),
+            "first\n\nsecond"
+        );
+        assert_eq!(
+            unwrap_agy_user_text(
+                "<SYSTEM_MESSAGE>internal</SYSTEM_MESSAGE>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"
+            ),
+            ""
+        );
+        assert_eq!(
+            unwrap_agy_user_text(
+                "<USER_REQUEST>\nExplain <SYSTEM_MESSAGE>foo</SYSTEM_MESSAGE> and <ADDITIONAL_METADATA>bar</ADDITIONAL_METADATA>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>real</ADDITIONAL_METADATA>"
+            ),
+            "Explain <SYSTEM_MESSAGE>foo</SYSTEM_MESSAGE> and <ADDITIONAL_METADATA>bar</ADDITIONAL_METADATA>"
+        );
+        assert_eq!(
+            unwrap_agy_user_text(
+                "<USER_REQUEST>\nFix </USER_REQUEST> parsing\n</USER_REQUEST>\n<ADDITIONAL_METADATA>real </USER_REQUEST></ADDITIONAL_METADATA>"
+            ),
+            "Fix </USER_REQUEST> parsing"
+        );
+        assert_eq!(
+            unwrap_agy_user_text("Keep <SYSTEM_MESSAGE>unclosed text intact"),
+            "Keep <SYSTEM_MESSAGE>unclosed text intact"
+        );
+        assert_eq!(
+            unwrap_agy_user_text("<USER_REQUEST>unclosed prompt <ADDITIONAL_METADATA>still here"),
+            "<USER_REQUEST>unclosed prompt <ADDITIONAL_METADATA>still here"
         );
         Ok(())
     }

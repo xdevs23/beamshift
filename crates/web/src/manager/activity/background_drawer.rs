@@ -23,7 +23,17 @@ fn BackgroundDrawerHeader(
             <div class="flex-1 min-w-0 flex flex-col gap-0.5">
                 <div class="flex items-center gap-2 min-w-0">
                     <IconTerminal class="!w-4 !h-4 text-review flex-none" />
-                    <h2 class="font-mono text-[13.5px] font-semibold text-text-strong truncate min-w-0">
+                    <h2
+                        class="font-mono text-[13.5px] font-semibold text-text-strong truncate min-w-0"
+                        title=move || {
+                            active_task.with(|item| {
+                                item.as_ref().map_or_else(
+                                    || String::from("Background task"),
+                                    |task| task.full_command.clone(),
+                                )
+                            })
+                        }
+                    >
                         {move || {
                             active_task.with(|item| {
                                 item.as_ref().map_or_else(
@@ -178,7 +188,7 @@ fn BackgroundDrawerBody(
                                 <span class="text-text-strong text-center select-none" aria-hidden="true">
                                     "\u{203a}"
                                 </span>
-                                <pre class="text-text-strong whitespace-pre-wrap [overflow-wrap:anywhere] m-0">
+                                <pre class="text-text-strong whitespace-pre-wrap break-all overflow-x-auto m-0">
                                     {task.full_command}
                                 </pre>
                             </div>

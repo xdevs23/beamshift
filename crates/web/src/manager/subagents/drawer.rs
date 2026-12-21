@@ -72,7 +72,7 @@ pub fn SubagentInspectDrawer(ctx: SubagentDrawerCtx) -> impl IntoView {
     view! {
         <Show when=move || is_open.get()>
             <div
-                class="fixed inset-0 z-[95] bg-dock-scrim backdrop-blur-[3px]"
+                class="fixed inset-0 z-[110] bg-dock-scrim backdrop-blur-[3px] flex items-center justify-center p-6 max-sm:p-2"
                 on:click=move |event| {
                     event.stop_propagation();
                     ctx.inspected_id.set(None);
@@ -85,7 +85,7 @@ pub fn SubagentInspectDrawer(ctx: SubagentDrawerCtx) -> impl IntoView {
                     aria-modal="true"
                     aria-label=aria_label
                     class=format!(
-                        "{GLASS_SHEET} fixed top-3 bottom-3 right-3 max-sm:inset-x-2 max-sm:top-14 max-sm:bottom-2 max-sm:right-2 w-[min(600px,calc(100vw-24px))] max-sm:w-auto !rounded-[16px] flex flex-col overflow-hidden focus:outline-none motion-safe:animate-rise"
+                        "{GLASS_SHEET} w-full max-w-4xl max-h-[calc(100dvh-48px)] max-sm:max-h-[calc(100dvh-16px)] !rounded-[16px] flex flex-col overflow-hidden focus:outline-none motion-safe:animate-rise"
                     )
                     on:click=move |event| event.stop_propagation()
                 >

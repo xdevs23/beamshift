@@ -131,6 +131,8 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
     let is_imported = Memo::new(move |_| {
         current_entry.with(|entry| entry.conversation.imported_origin.is_some())
     });
+    let has_forked_children =
+        Memo::new(move |_| current_entry.with(|entry| entry.has_forked_children));
     let worktree_branch = Memo::new(move |_| {
         current_entry.with(|entry| {
             entry
@@ -225,8 +227,13 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
         } else {
             "min-h-[46px] px-2 py-1.5"
         };
+        let layout_cls = if is_confirming.get() {
+            "flex-col items-stretch gap-1.5"
+        } else {
+            "items-center gap-2"
+        };
         let base = format!(
-            "pm-chat-row relative flex-1 min-w-0 {pad_cls} my-[1px] rounded-[9px] flex items-center gap-2 text-left transition-[background-color,box-shadow] duration-[120ms] {busy_cls}"
+            "pm-chat-row relative flex-1 min-w-0 {pad_cls} my-[1px] rounded-[9px] flex {layout_cls} text-left transition-[background-color,box-shadow] duration-[120ms] {busy_cls}"
         );
         let state_cls = if is_confirming.get() {
             "bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)]"
@@ -248,7 +255,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
 
     let preview_cls = move || {
         if is_confirming.get() {
-            "text-[11.8px] font-medium text-danger-text truncate"
+            "text-[11.5px] leading-[1.4] font-medium text-danger-text whitespace-normal"
         } else {
             "text-[11.8px] text-text-muted truncate"
         }
@@ -342,7 +349,11 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                 <span class=preview_cls>
                                     {move || {
                                         if is_confirming.get() {
-                                            String::from("Delete this chat?")
+                                            delete_confirmation_copy(
+                                                is_imported.get(),
+                                                has_forked_children.get(),
+                                            )
+                                            .to_owned()
                                         } else {
                                             current_entry.with(|entry| {
                                                 conversation_preview(&entry.conversation).to_owned()
@@ -535,7 +546,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                             }
                         }
                     >
-                        <div class="inline-flex items-center gap-1 flex-none">
+                        <div class="inline-flex items-center justify-end gap-1.5 flex-none">
                             <button
                                 node_ref=confirm_delete_ref
                                 type="button"
@@ -567,6 +578,23 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                 </Show>
             </div>
         </div>
+    }
+}
+
+#[must_use]
+pub(super) const fn delete_confirmation_copy(
+    is_imported: bool,
+    has_forked_children: bool,
+) -> &'static str {
+    match (is_imported, has_forked_children) {
+        (false, false) => "Delete this chat?",
+        (true, false) => {
+            "Delete this imported chat? Removes this chat here; original session stays untouched."
+        }
+        (false, true) => "Delete this chat? Forked child chats will move up and stay intact.",
+        (true, true) => {
+            "Delete this imported chat? Removes this chat here; original session stays untouched, and forked child chats will move up intact."
+        }
     }
 }
 

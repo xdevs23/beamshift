@@ -802,3 +802,28 @@ fn formats_running_and_completed_elapsed_durations() {
     assert_eq!(format_elapsed_ms(10_000, Some(10_250), 99_000), "<1s");
     assert_eq!(format_elapsed_ms(10_000, Some(51_000), 99_000), "41s");
 }
+
+#[test]
+fn preserves_multiline_command_line_in_full_command_while_keeping_single_line_summary() {
+    let multiline = "claude -p --model claude-opus-5-5 --effort high \\\n  --no-session-persistence \\\n  -- \"review\"";
+    let blocks = vec![
+        user_block(1, 1_000, "Review diff"),
+        tool_call_block(
+            2,
+            1_100,
+            "call-multiline",
+            "run_command",
+            ManagerToolKind::Command,
+            "claude -p --model claude-opus-5-5 --effort high \\",
+            &serde_json::json!({ "CommandLine": multiline }).to_string(),
+        ),
+    ];
+    let mut starts = HashMap::new();
+    let tasks = extract_background_tasks(&blocks, &[], true, &mut starts);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0].command,
+        "claude -p --model claude-opus-5-5 --effort high \\"
+    );
+    assert_eq!(tasks[0].full_command, multiline);
+}

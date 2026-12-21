@@ -6,6 +6,7 @@ use beamshift_contracts::{
     DraftKindWire, ManagerRunStatusDto, ManagerToolKind, first_non_empty_line,
 };
 use leptos::prelude::*;
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::api;
@@ -194,10 +195,225 @@ impl ToolExecution {
     }
 
     pub fn output_preview(&self) -> String {
-        let Some(raw) = self.output.as_deref() else {
-            return String::from("Running…");
-        };
-        first_non_empty_line(raw).unwrap_or("Completed").to_owned()
+        if let Some(raw) = self.output.as_deref()
+            && let Some(first) = first_non_empty_line(raw)
+        {
+            return first.to_owned();
+        }
+        match self.status {
+            ToolRunStatus::Running => String::from("Running…"),
+            ToolRunStatus::Done => String::from("Completed"),
+            ToolRunStatus::Error => String::from("Interrupted"),
+        }
+    }
+}
+
+fn deserialize_lossy_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_str().map(str::to_owned))
+}
+
+#[derive(Default, Deserialize)]
+struct CommandToolInput {
+    #[serde(
+        default,
+        rename = "CommandLine",
+        alias = "command_line",
+        deserialize_with = "deserialize_lossy_opt_string"
+    )]
+    command_line: Option<String>,
+    #[serde(
+        default,
+        alias = "Command",
+        deserialize_with = "deserialize_lossy_opt_string"
+    )]
+    command: Option<String>,
+    #[serde(
+        default,
+        alias = "Cmd",
+        deserialize_with = "deserialize_lossy_opt_string"
+    )]
+    cmd: Option<String>,
+}
+
+const COMMAND_INPUT_KEYS: [&str; 6] = [
+    "CommandLine",
+    "command_line",
+    "command",
+    "Command",
+    "cmd",
+    "Cmd",
+];
+
+#[must_use]
+pub fn extract_command_from_input(raw_input: &str) -> Option<String> {
+    let parsed: CommandToolInput = serde_json::from_str(raw_input).ok()?;
+    [parsed.command_line, parsed.command, parsed.cmd]
+        .into_iter()
+        .flatten()
+        .find_map(|candidate| {
+            let trimmed = candidate.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+}
+
+#[must_use]
+pub fn extract_command_with_extra_input(raw_input: &str) -> (Option<String>, Option<String>) {
+    let command = extract_command_from_input(raw_input);
+    if command.is_none() {
+        return (None, None);
+    }
+    let extra = serde_json::from_str::<Value>(raw_input)
+        .ok()
+        .and_then(|value| match value {
+            Value::Object(mut map) => {
+                for key in COMMAND_INPUT_KEYS {
+                    if map.get(key).is_some_and(Value::is_string) {
+                        drop(map.remove(key));
+                    }
+                }
+                (!map.is_empty())
+                    .then(|| serde_json::to_string_pretty(&Value::Object(map)).ok())
+                    .flatten()
+            }
+            _ => None,
+        });
+    (command, extra)
+}
+
+#[derive(Default, Deserialize)]
+struct ReadFileToolInput {
+    #[serde(
+        default,
+        alias = "Path",
+        alias = "TargetFile",
+        alias = "AbsolutePath",
+        deserialize_with = "deserialize_lossy_opt_string"
+    )]
+    path: Option<String>,
+    #[serde(
+        default,
+        alias = "FilePath",
+        deserialize_with = "deserialize_lossy_opt_string"
+    )]
+    file_path: Option<String>,
+    #[serde(
+        default,
+        alias = "File",
+        deserialize_with = "deserialize_lossy_opt_string"
+    )]
+    file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadFileImagePreview {
+    pub href: String,
+    pub alt: String,
+}
+
+#[must_use]
+pub fn is_previewable_image_path(path: &str) -> bool {
+    let without_fragment = path.split('#').next().unwrap_or(path).trim();
+    let filename = without_fragment
+        .rsplit('/')
+        .next()
+        .unwrap_or(without_fragment);
+    let Some((stem, ext)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif"
+    )
+}
+
+fn is_file_read_tool(tool: &ToolExecution) -> bool {
+    tool.kind == ManagerToolKind::FileRead
+        || matches!(
+            tool.name.trim().to_ascii_lowercase().as_str(),
+            "read_file" | "view_file" | "read"
+        )
+}
+
+fn extract_read_file_path(tool: &ToolExecution) -> Option<String> {
+    if let Ok(parsed) = serde_json::from_str::<ReadFileToolInput>(&tool.input)
+        && let Some(found) = [parsed.path, parsed.file_path, parsed.file]
+            .into_iter()
+            .flatten()
+            .find_map(|candidate| {
+                let trimmed = candidate.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+    {
+        return Some(found);
+    }
+    let summary = tool.summary.trim();
+    (!summary.is_empty()).then(|| summary.to_owned())
+}
+
+#[must_use]
+pub fn resolve_read_file_image_preview(
+    tool: &ToolExecution,
+    scope: MarkdownFileScope<'_>,
+) -> Option<ReadFileImagePreview> {
+    if tool.status != ToolRunStatus::Done || !is_file_read_tool(tool) {
+        return None;
+    }
+    let raw_path = extract_read_file_path(tool)?;
+    if !is_previewable_image_path(&raw_path) {
+        return None;
+    }
+    let href = safe_project_file_href(&raw_path, scope)?;
+    let alt = raw_path
+        .rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(&raw_path)
+        .to_owned();
+    Some(ReadFileImagePreview { href, alt })
+}
+
+#[component]
+pub fn ReadFileImagePreviewView(
+    preview: ReadFileImagePreview,
+    fallback_text: Option<String>,
+) -> impl IntoView {
+    let load_failed = RwSignal::new(false);
+    let fallback = StoredValue::new(fallback_text);
+    let href = StoredValue::new(preview.href);
+    let alt = StoredValue::new(preview.alt);
+
+    view! {
+        <Show
+            when=move || !load_failed.get()
+            fallback=move || {
+                match fallback.get_value() {
+                    Some(text) if !text.trim().is_empty() => view! {
+                        <pre class="font-mono text-[11.5px] leading-[1.55] text-text bg-well rounded-[8px] px-2.5 py-2 overflow-x-auto whitespace-pre-wrap [overflow-wrap:anywhere] max-h-60">
+                            {text}
+                        </pre>
+                    }
+                    .into_any(),
+                    _ => view! {
+                        <div class="text-[12px] text-text-muted">"Image preview unavailable."</div>
+                    }
+                    .into_any(),
+                }
+            }
+        >
+            <img
+                src=move || href.get_value()
+                alt=move || alt.get_value()
+                loading="lazy"
+                class="block max-w-full max-h-64 rounded-lg border border-border object-contain bg-well"
+                on:error=move |_| load_failed.set(true)
+            />
+        </Show>
     }
 }
 
@@ -303,6 +519,8 @@ pub fn MilestoneToolRow(
 #[derive(Clone)]
 struct MilestoneBodyData {
     is_error: bool,
+    is_running: bool,
+    command_text: Option<String>,
     task_id: Option<i64>,
     draft_id: Option<i64>,
     draft_kind: Option<DraftKindWire>,
@@ -316,8 +534,14 @@ struct MilestoneBodyData {
 impl MilestoneBodyData {
     fn from_tool(tool: ToolExecution) -> Self {
         let is_error = tool.status == ToolRunStatus::Error;
+        let is_running = tool.status == ToolRunStatus::Running;
+        let command_text = (tool.kind == ManagerToolKind::Command)
+            .then(|| extract_command_from_input(&tool.input))
+            .flatten();
         Self {
             is_error,
+            is_running,
+            command_text,
             task_id: (!is_error).then_some(tool.task_id).flatten(),
             draft_id: (!is_error).then_some(tool.draft_id).flatten(),
             draft_kind: (!is_error).then_some(tool.draft_kind).flatten(),
@@ -391,7 +615,22 @@ fn MilestoneToolBody(
                     )
                 })
             })}
-            {render_milestone_output(body.is_error, has_structured, body.formatted_output.as_deref())}
+            {body.command_text.map(|command| {
+                view! {
+                    <div class="min-w-0">
+                        <div class="text-[11.5px] font-medium text-text-muted mb-1">"Command"</div>
+                        <pre class="font-mono text-[12px] leading-[1.6] text-text-strong bg-well rounded-[8px] px-3 py-2 overflow-x-auto whitespace-pre-wrap break-all max-h-60">
+                            {command}
+                        </pre>
+                    </div>
+                }
+            })}
+            {render_milestone_output(
+                body.is_error,
+                body.is_running,
+                has_structured,
+                body.formatted_output.as_deref(),
+            )}
             <div class="flex items-center gap-1.5 flex-wrap">
                 {body.task_id.map(|id| {
                     view! {
@@ -451,6 +690,7 @@ fn MilestoneRawJson(data: StoredValue<MilestoneBodyData>) -> impl IntoView {
 
 fn render_milestone_output(
     is_error: bool,
+    is_running: bool,
     has_structured: bool,
     formatted_output: Option<&str>,
 ) -> Option<AnyView> {
@@ -479,9 +719,15 @@ fn render_milestone_output(
             }
             .into_any(),
         ),
-        None => Some(
+        None if is_running => Some(
             view! {
                 <div class="text-[12.5px] text-text-muted">"Executing tool…"</div>
+            }
+            .into_any(),
+        ),
+        None => Some(
+            view! {
+                <div class="text-[12.5px] text-text-muted">"Completed."</div>
             }
             .into_any(),
         ),
@@ -840,9 +1086,13 @@ pub fn pretty_json(raw: &str) -> String {
 pub(super) mod tests {
     use beamshift_contracts::{DraftKindWire, ManagerRunStatusDto, ManagerToolKind};
 
+    use crate::markdown::MarkdownFileScope;
+
     use super::{
-        ShimmerPace, ToolExecution, ToolRunStatus, draft_card_href, draft_card_subtitle,
-        milestone_classes, working_dot_scale,
+        ReadFileImagePreview, ShimmerPace, ToolExecution, ToolRunStatus, draft_card_href,
+        draft_card_subtitle, extract_command_from_input, extract_command_with_extra_input,
+        is_previewable_image_path, milestone_classes, resolve_read_file_image_preview,
+        working_dot_scale,
     };
 
     pub(in crate::manager) fn sample_tool(
@@ -1060,5 +1310,107 @@ pub(super) mod tests {
         );
         assert!((working_dot_scale(Some(ManagerRunStatusDto::MAX_PROGRESS_BPS)) - 1.0).abs() < eps);
         assert!((working_dot_scale(Some(u16::MAX)) - 1.0).abs() < eps);
+    }
+
+    #[test]
+    fn resolves_inline_image_preview_for_completed_contained_read_file_only() {
+        let scope = MarkdownFileScope::chat("proj-1", "/repo", None);
+        let wt_scope = MarkdownFileScope::chat("proj-1", "/repo/wt-2", Some("wt-2"));
+
+        let mut png_read = sample_tool(
+            1,
+            ManagerToolKind::FileRead,
+            "logo.png",
+            "assets/logo.png",
+            ToolRunStatus::Done,
+            Some("Showing binary file of type image/png (MediaResolution=low)"),
+        );
+        png_read.name = String::from("read_file");
+        png_read.input = String::from(r#"{"Path":"/repo/assets/logo.png"}"#);
+        assert_eq!(
+            resolve_read_file_image_preview(&png_read, scope),
+            Some(ReadFileImagePreview {
+                href: String::from("/api/projects/proj-1/files/assets/logo.png"),
+                alt: String::from("logo.png"),
+            })
+        );
+
+        let mut vm_read = png_read.clone();
+        vm_read.name = String::from("view_file");
+        vm_read.input = format!(
+            r#"{{"Path":"{}/shots/hero.WEBP"}}"#,
+            beamshift_contracts::MANAGER_PROJECT_MOUNT_PATH
+        );
+        assert_eq!(
+            resolve_read_file_image_preview(&vm_read, wt_scope),
+            Some(ReadFileImagePreview {
+                href: String::from("/api/projects/proj-1/worktrees/wt-2/files/shots/hero.WEBP"),
+                alt: String::from("hero.WEBP"),
+            })
+        );
+
+        let mut outside = png_read.clone();
+        outside.input = String::from(r#"{"Path":"/etc/secret.png"}"#);
+        assert_eq!(resolve_read_file_image_preview(&outside, scope), None);
+
+        let mut traversal = png_read.clone();
+        traversal.input = String::from(r#"{"Path":"../outside.png"}"#);
+        assert_eq!(resolve_read_file_image_preview(&traversal, scope), None);
+
+        let mut non_image = png_read.clone();
+        non_image.input = String::from(r#"{"Path":"/repo/src/main.rs"}"#);
+        assert_eq!(resolve_read_file_image_preview(&non_image, scope), None);
+
+        let mut running = png_read.clone();
+        running.status = ToolRunStatus::Running;
+        assert_eq!(resolve_read_file_image_preview(&running, scope), None);
+
+        let mut cmd = png_read;
+        cmd.kind = ManagerToolKind::Command;
+        cmd.name = String::from("run_command");
+        assert_eq!(resolve_read_file_image_preview(&cmd, scope), None);
+
+        for ext in ["png", "jpg", "jpeg", "webp", "gif"] {
+            assert!(is_previewable_image_path(&format!("img/sample.{ext}")));
+        }
+        for ext in ["svg", "avif", "bmp"] {
+            assert!(!is_previewable_image_path(&format!("img/sample.{ext}")));
+        }
+        assert!(!is_previewable_image_path("img/.png"));
+        assert!(!is_previewable_image_path("dir.png/file.txt"));
+    }
+
+    #[test]
+    fn extracts_multiline_commands_from_all_command_input_keys() {
+        assert_eq!(
+            extract_command_from_input(
+                r#"{"CommandLine":"claude -p --model claude-opus-5-5 \\\n  --effort high"}"#
+            ),
+            Some(String::from(
+                "claude -p --model claude-opus-5-5 \\\n  --effort high"
+            ))
+        );
+        assert_eq!(
+            extract_command_from_input(r#"{"command":"echo line1\necho line2"}"#),
+            Some(String::from("echo line1\necho line2"))
+        );
+        assert_eq!(
+            extract_command_from_input(r#"{"Cmd":"ls -la\npwd"}"#),
+            Some(String::from("ls -la\npwd"))
+        );
+        assert_eq!(extract_command_from_input(r#"{"CommandLine":"   "}"#), None);
+
+        let (cmd, extra) = extract_command_with_extra_input(
+            r#"{"CommandLine":"cargo test","Cwd":"/repo","WaitMsBeforeAsync":5000}"#,
+        );
+        assert_eq!(cmd.as_deref(), Some("cargo test"));
+        let extra_text = extra.as_deref().unwrap_or("");
+        assert!(extra_text.contains("\"Cwd\": \"/repo\""));
+        assert!(extra_text.contains("\"WaitMsBeforeAsync\": 5000"));
+        assert!(!extra_text.contains("CommandLine"));
+
+        let (only_cmd, no_extra) = extract_command_with_extra_input(r#"{"CommandLine":"ls -la"}"#);
+        assert_eq!(only_cmd.as_deref(), Some("ls -la"));
+        assert_eq!(no_extra, None);
     }
 }

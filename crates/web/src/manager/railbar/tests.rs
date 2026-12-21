@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use beamshift_contracts::{MAX_CONVERSATION_TITLE_CHARS, ManagerConversationDto, TitleRejection};
 
+use super::chat_list::delete_confirmation_copy;
 use super::delete_flow::{
     ConfirmDeleteInput, ConfirmDeletePlan, DeleteFlowEffects, DeleteFlowState, DeleteNavigation,
     PendingDelete, UndoTimerAction, plan_confirm_delete,
@@ -712,4 +713,64 @@ fn inline_rename_flow_normalizes_submits_cancels_and_handles_blur() {
     assert!(flow.active.is_some());
     assert_eq!(flow.cancel(), Some((RenameSurface::StageHeader, 14)));
     assert!(flow.active.is_none());
+}
+
+#[test]
+fn delete_confirmation_copy_clarifies_imported_and_forked_child_behavior() {
+    assert_eq!(delete_confirmation_copy(false, false), "Delete this chat?");
+    assert_eq!(
+        delete_confirmation_copy(true, false),
+        "Delete this imported chat? Removes this chat here; original session stays untouched."
+    );
+
+    let with_forks = delete_confirmation_copy(false, true);
+    assert!(with_forks.contains("Forked child chats"));
+    assert!(with_forks.contains("intact"));
+
+    assert_eq!(
+        delete_confirmation_copy(true, true),
+        "Delete this imported chat? Removes this chat here; original session stays untouched, and forked child chats will move up intact."
+    );
+
+    let bounds = Some(sample_bounds());
+    let list = vec![
+        chat(
+            12,
+            None,
+            Some("Parent"),
+            "Root",
+            NOW_MS - 20 * 60_000,
+            false,
+        ),
+        chat(
+            15,
+            Some(12),
+            Some("Forked child"),
+            "Child",
+            NOW_MS - 10 * 60_000,
+            false,
+        ),
+    ];
+    let grouped = build_grouped_tree(
+        &list,
+        &HashSet::new(),
+        &HashSet::new(),
+        FilterMode::All,
+        "Parent",
+        bounds,
+    );
+    assert_eq!(grouped.len(), 1);
+    assert_eq!(grouped[0].items.len(), 1);
+    assert_eq!(grouped[0].items[0].conversation.id, 12);
+    assert!(grouped[0].items[0].has_forked_children);
+
+    let child_deleted = build_grouped_tree(
+        &list,
+        &HashSet::from([15]),
+        &HashSet::new(),
+        FilterMode::All,
+        "",
+        bounds,
+    );
+    assert!(!child_deleted[0].items[0].has_forked_children);
 }

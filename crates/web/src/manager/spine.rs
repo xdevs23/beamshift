@@ -25,7 +25,9 @@ use crate::icons::{
 use crate::manager::attachments::conversation_attachments_base_url;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
 use crate::manager::chain_summary::CollapsibleTool;
-use crate::manager::exploration::{ActivityChainRow, StandaloneToolRow, ToolChainRow};
+use crate::manager::exploration::{
+    ActivityChainRow, ExplorationFileScope, StandaloneToolRow, ToolChainRow,
+};
 use crate::manager::spine_chains::{
     ApprovalOutcome, QuietStep, RawTraceEntry, SpineNode, ThinkingChainRow, ThinkingSpineRow,
     ThinkingStep, group_trace_entries,
@@ -1790,6 +1792,18 @@ fn SlashCommandItem(name: String, args: String, harness: String) -> impl IntoVie
     }
 }
 
+fn copy_button_segment_index(segments: &[AssistantSegment], copy_text: &str) -> Option<usize> {
+    if copy_text.trim().is_empty() {
+        return None;
+    }
+    segments.iter().rposition(|segment| {
+        matches!(
+            segment,
+            AssistantSegment::Prose { .. } | AssistantSegment::CommandOutput { .. }
+        )
+    })
+}
+
 #[component]
 fn AssistantTurnItem(
     segments: Vec<AssistantSegment>,
@@ -1807,7 +1821,7 @@ fn AssistantTurnItem(
     show_toast: Callback<(String, bool)>,
     subagents: Option<SubagentSpineContext>,
 ) -> impl IntoView {
-    let has_copy = !copy_text.trim().is_empty();
+    let copy_idx = copy_button_segment_index(&segments, &copy_text);
 
     let segment_count = segments.len();
     let ends_with_spine = matches!(segments.last(), Some(AssistantSegment::Spine(_)));
@@ -1837,29 +1851,55 @@ fn AssistantTurnItem(
                             />
                         }
                         .into_any(),
-                        AssistantSegment::Prose { content, streaming } => view! {
-                            <div class="min-w-0">
-                                {move || {
-                                    let pid = project_id.get();
-                                    let root = project_root.get();
-                                    let wt_id = worktree_id.get();
-                                    render_markdown_prose(
-                                        &content,
-                                        MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
-                                        streaming,
-                                    )
-                                }}
-                            </div>
+                        AssistantSegment::Prose { content, streaming } => {
+                            let trailing_copy = (copy_idx == Some(idx)).then(|| copy_text.clone());
+                            view! {
+                                <div class="min-w-0 flex flex-col gap-1.5">
+                                    {move || {
+                                        let pid = project_id.get();
+                                        let root = project_root.get();
+                                        let wt_id = worktree_id.get();
+                                        render_markdown_prose(
+                                            &content,
+                                            MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
+                                            streaming,
+                                        )
+                                    }}
+                                    {trailing_copy.map(|markdown| {
+                                        view! {
+                                            <div class="flex items-center">
+                                                <RichCopyButton
+                                                    markdown=markdown
+                                                    show_toast=show_toast
+                                                />
+                                            </div>
+                                        }
+                                    })}
+                                </div>
+                            }
+                            .into_any()
                         }
-                        .into_any(),
                         AssistantSegment::CommandOutput { content, is_error } => {
+                            let trailing_copy = (copy_idx == Some(idx)).then(|| copy_text.clone());
                             let pre_cls = if is_error {
                                 "m-0 min-w-0 rounded-[12px] bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)] px-3.5 py-2.5 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-[1.55] text-danger-text focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                             } else {
                                 "m-0 min-w-0 rounded-[12px] bg-well shadow-[inset_0_0_0_1px_var(--border)] px-3.5 py-2.5 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-[1.55] text-text focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                             };
                             view! {
-                                <pre tabindex="0" class=pre_cls>{content}</pre>
+                                <div class="min-w-0 flex flex-col gap-1.5">
+                                    <pre tabindex="0" class=pre_cls>{content}</pre>
+                                    {trailing_copy.map(|markdown| {
+                                        view! {
+                                            <div class="flex items-center">
+                                                <RichCopyButton
+                                                    markdown=markdown
+                                                    show_toast=show_toast
+                                                />
+                                            </div>
+                                        }
+                                    })}
+                                </div>
                             }
                             .into_any()
                         }
@@ -1874,16 +1914,6 @@ fn AssistantTurnItem(
                     />
                 </div>
             </Show>
-            {has_copy.then(|| {
-                view! {
-                    <div class="flex items-center -mt-1.5">
-                        <RichCopyButton
-                            markdown=copy_text
-                            show_toast=show_toast
-                        />
-                    </div>
-                }
-            })}
         </div>
     }
 }
@@ -1904,6 +1934,11 @@ fn SpineRun(
     subagents: Option<SubagentSpineContext>,
 ) -> impl IntoView {
     let total = nodes.len();
+    let file_scope = ExplorationFileScope {
+        project_id,
+        project_root,
+        worktree_id,
+    };
     view! {
         <div class="flex flex-col gap-2 min-w-0">
             {nodes
@@ -1940,6 +1975,7 @@ fn SpineRun(
                                 tool=tool
                                 has_next=has_next
                                 expanded=expanded
+                                file_scope=file_scope
                                 inline_working=inline_working
                             />
                         }
@@ -1950,6 +1986,7 @@ fn SpineRun(
                                 tools=tools
                                 has_next=has_next
                                 expanded=expanded
+                                file_scope=file_scope
                                 inline_working=inline_working
                             />
                         }
@@ -1960,6 +1997,7 @@ fn SpineRun(
                                 items=items
                                 has_next=has_next
                                 expanded=expanded
+                                file_scope=file_scope
                                 inline_working=inline_working
                             />
                         }
@@ -2492,10 +2530,11 @@ impl TurnBuilder {
 
     fn push_block(
         &mut self,
+        block_idx: usize,
         block: &ManagerBlockDto,
         prev_block_id: Option<i64>,
         index: &BlockOutcomeIndex,
-        allow_running: bool,
+        liveness: &TurnLivenessWindow,
     ) {
         if let Some(boundary) = boundary_turn_item(block) {
             self.push_boundary(block.id, boundary);
@@ -2519,7 +2558,7 @@ impl TurnBuilder {
                 content,
                 queued_from,
             } => self.push_user_text(block.id, prev_block_id, content.clone(), *queued_from),
-            _ => self.push_assistant_block(block, index, allow_running),
+            _ => self.push_assistant_block(block_idx, block, index, liveness),
         }
     }
 
@@ -2543,9 +2582,10 @@ impl TurnBuilder {
 
     fn push_assistant_block(
         &mut self,
+        block_idx: usize,
         block: &ManagerBlockDto,
         index: &BlockOutcomeIndex,
-        allow_running: bool,
+        liveness: &TurnLivenessWindow,
     ) {
         match &block.payload {
             ManagerBlockPayloadDto::Text {
@@ -2583,6 +2623,7 @@ impl TurnBuilder {
                 self.ensure_key(format!("a-{}", block.id));
                 self.seen_calls.extend(std::iter::once(call_id.clone()));
                 let outcome = index.results_by_block.get(&block.id);
+                let allow_running = liveness.allows_running_tool(block_idx);
                 let tool = build_tool_execution(
                     block.id,
                     call_id,
@@ -2643,7 +2684,12 @@ impl TurnBuilder {
         }
     }
 
-    fn push_streaming_tail(&mut self, tail: &ManagerStreamingTailDto) {
+    fn push_streaming_tail(
+        &mut self,
+        tail: &ManagerStreamingTailDto,
+        tail_idx: usize,
+        liveness: &TurnLivenessWindow,
+    ) {
         self.stream_id_seq -= 1;
         let synthetic_id = self.stream_id_seq;
         self.ensure_key(format!("stream-{}", tail.stream_id));
@@ -2663,6 +2709,7 @@ impl TurnBuilder {
                 presentation,
             } => {
                 if !self.seen_calls.contains(call_id) {
+                    let allow_running = liveness.allows_running_tool(tail_idx);
                     let tool = build_tool_execution(
                         synthetic_id,
                         call_id,
@@ -2670,7 +2717,7 @@ impl TurnBuilder {
                         &tail.content,
                         presentation.as_ref(),
                         None,
-                        true,
+                        allow_running,
                     );
                     self.trace.push(RawTraceEntry::Tool {
                         tool,
@@ -2873,28 +2920,94 @@ fn build_tool_execution(
     }
 }
 
+struct TurnLivenessWindow {
+    is_running: bool,
+    active_turn_start: usize,
+    last_terminal_idx: Option<usize>,
+    last_assistant_text_idx: Option<usize>,
+    has_streaming_text: bool,
+}
+
+impl TurnLivenessWindow {
+    fn from_turn(
+        blocks: &[ManagerBlockDto],
+        streaming_tails: &[ManagerStreamingTailDto],
+        is_running: bool,
+    ) -> Self {
+        let active_turn_start = blocks
+            .iter()
+            .rposition(|block| is_turn_boundary_block(&block.payload))
+            .unwrap_or(0);
+        if !is_running {
+            return Self {
+                is_running: false,
+                active_turn_start,
+                last_terminal_idx: None,
+                last_assistant_text_idx: None,
+                has_streaming_text: false,
+            };
+        }
+        let mut last_terminal_idx = None;
+        let mut last_assistant_text_idx = None;
+        for (idx, block) in blocks.iter().enumerate().skip(active_turn_start) {
+            match &block.payload {
+                ManagerBlockPayloadDto::Status {
+                    kind: ManagerStatusKind::Interrupted,
+                    ..
+                }
+                | ManagerBlockPayloadDto::TurnError { .. } => {
+                    last_terminal_idx = Some(idx);
+                }
+                ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::Assistant,
+                    ..
+                }
+                | ManagerBlockPayloadDto::CommandOutput { .. } => {
+                    last_assistant_text_idx = Some(idx);
+                }
+                _ => {}
+            }
+        }
+        let has_streaming_text = streaming_tails
+            .iter()
+            .any(|tail| matches!(tail.kind, ManagerStreamKind::Text));
+        Self {
+            is_running: true,
+            active_turn_start,
+            last_terminal_idx,
+            last_assistant_text_idx,
+            has_streaming_text,
+        }
+    }
+
+    fn allows_running_tool(&self, idx: usize) -> bool {
+        self.is_running
+            && idx >= self.active_turn_start
+            && self.last_terminal_idx.is_none_or(|last| last <= idx)
+            && !self.has_streaming_text
+            && self.last_assistant_text_idx.is_none_or(|last| last <= idx)
+    }
+}
+
 fn build_turns_with_running(
     blocks: &[ManagerBlockDto],
     streaming_tails: &[ManagerStreamingTailDto],
     is_running: bool,
 ) -> Vec<TurnItem> {
     let index = BlockOutcomeIndex::from_blocks(blocks);
-    let active_turn_start = blocks
-        .iter()
-        .rposition(|block| is_turn_boundary_block(&block.payload))
-        .unwrap_or(0);
+    let liveness = TurnLivenessWindow::from_turn(blocks, streaming_tails, is_running);
     let mut builder = TurnBuilder::default();
     let mut prev_visible_block_id: Option<i64> = None;
     for (idx, block) in blocks.iter().enumerate() {
-        let allow_running = is_running && idx >= active_turn_start;
-        builder.push_block(block, prev_visible_block_id, &index, allow_running);
+        builder.push_block(idx, block, prev_visible_block_id, &index, &liveness);
         if !matches!(block.payload, ManagerBlockPayloadDto::ModelSwitch { .. }) {
             prev_visible_block_id = Some(block.id);
         }
     }
     if is_running {
+        let tail_idx = blocks.len();
         for tail in streaming_tails {
-            builder.push_streaming_tail(tail);
+            builder.push_streaming_tail(tail, tail_idx, &liveness);
         }
     }
     builder.finish()
@@ -2909,8 +3022,8 @@ mod tests {
     };
 
     use super::{
-        AssistantSegment, SpineNode, TurnItem, build_turns_with_running, format_compaction_reason,
-        format_model_switch_labels,
+        AssistantSegment, SpineNode, TurnItem, build_turns_with_running, copy_button_segment_index,
+        format_compaction_reason, format_model_switch_labels, segment_has_active_indicator,
     };
 
     fn build_turns(
@@ -3248,6 +3361,21 @@ mod tests {
                 },
             },
             ManagerBlockDto {
+                id: 9,
+                created_at: 1_700_000_020_500,
+                payload: ManagerBlockPayloadDto::ToolResult {
+                    call_id: String::from("e1"),
+                    source_block_id: 3,
+                    content: String::from("ok"),
+                    render_version: 1,
+                    task_id: None,
+                    draft_path: None,
+                    status_label: None,
+                    description: None,
+                    quotes: Vec::new(),
+                },
+            },
+            ManagerBlockDto {
                 id: 4,
                 created_at: 1_700_000_021_000,
                 payload: ManagerBlockPayloadDto::ToolCall {
@@ -3256,6 +3384,21 @@ mod tests {
                     input: String::new(),
                     interactive: false,
                     presentation: presentation(ManagerToolKind::Edit, "b.rs", "b.rs"),
+                },
+            },
+            ManagerBlockDto {
+                id: 10,
+                created_at: 1_700_000_021_500,
+                payload: ManagerBlockPayloadDto::ToolResult {
+                    call_id: String::from("e2"),
+                    source_block_id: 4,
+                    content: String::from("ok"),
+                    render_version: 1,
+                    task_id: None,
+                    draft_path: None,
+                    status_label: None,
+                    description: None,
+                    quotes: Vec::new(),
                 },
             },
             ManagerBlockDto {
@@ -3619,7 +3762,8 @@ mod tests {
         };
         assert!(matches!(
             nodes.as_slice(),
-            [SpineNode::Tool(_), SpineNode::Stopped { detail: None, .. }]
+            [SpineNode::Milestone(tool), SpineNode::Stopped { detail: None, .. }]
+                if tool.status == ToolRunStatus::Error
         ));
         assert_eq!(
             turns[3],
@@ -4915,6 +5059,186 @@ mod tests {
                 content: String::from("Command failed."),
                 is_error: true,
             }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn finished_turn_and_superseded_read_chains_settle_without_shimmer() -> Result<(), &'static str>
+    {
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c-unclosed-read"),
+                    name: String::from("read_file"),
+                    input: String::from(r#"{"Path":"assets/logo.png"}"#),
+                    interactive: false,
+                    presentation: presentation(ManagerToolKind::FileRead, "logo.png", "logo.png"),
+                },
+            },
+            ManagerBlockDto {
+                id: 2,
+                created_at: 2,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c-done-read"),
+                    name: String::from("read_file"),
+                    input: String::from(r#"{"Path":"src/lib.rs"}"#),
+                    interactive: false,
+                    presentation: presentation(ManagerToolKind::FileRead, "lib.rs", "lib.rs"),
+                },
+            },
+            ManagerBlockDto {
+                id: 3,
+                created_at: 3,
+                payload: ManagerBlockPayloadDto::ToolResult {
+                    call_id: String::from("c-done-read"),
+                    source_block_id: 2,
+                    content: String::from("pub mod manager;"),
+                    render_version: 1,
+                    task_id: None,
+                    draft_path: None,
+                    status_label: None,
+                    description: None,
+                    quotes: Vec::new(),
+                },
+            },
+            ManagerBlockDto {
+                id: 4,
+                created_at: 4,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::Assistant,
+                    content: String::from("Checked both files."),
+                    queued_from: None,
+                },
+            },
+            ManagerBlockDto {
+                id: 5,
+                created_at: 5,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c-trailing-cmd"),
+                    name: String::from("run_command"),
+                    input: String::from(r#"{"CommandLine":"cargo test"}"#),
+                    interactive: false,
+                    presentation: presentation(
+                        ManagerToolKind::Command,
+                        "cargo test",
+                        "cargo test",
+                    ),
+                },
+            },
+        ];
+
+        let running_turns = build_turns_with_running(&blocks, &[], true);
+        let [
+            TurnItem::Assistant {
+                segments,
+                copy_text,
+                ..
+            },
+        ] = running_turns.as_slice()
+        else {
+            return Err("expected single assistant turn while running");
+        };
+        assert_eq!(segments.len(), 3);
+        assert!(
+            !segment_has_active_indicator(&segments[0]),
+            "superseded earlier explore chain must not stay live"
+        );
+        assert!(
+            segment_has_active_indicator(&segments[2]),
+            "latest trailing command must stay live while turn is running"
+        );
+        assert_eq!(copy_button_segment_index(segments, copy_text), Some(1));
+
+        let finished_turns = build_turns_with_running(&blocks, &[], false);
+        let [
+            TurnItem::Assistant {
+                segments: finished_segments,
+                ..
+            },
+        ] = finished_turns.as_slice()
+        else {
+            return Err("expected single assistant turn when finished");
+        };
+        assert!(
+            finished_segments
+                .iter()
+                .all(|seg| !segment_has_active_indicator(seg)),
+            "finished turn must not render any live/shimmering tool or chain"
+        );
+        let AssistantSegment::Spine(trailing_nodes) = &finished_segments[2] else {
+            return Err("expected trailing spine segment");
+        };
+        assert!(matches!(
+            trailing_nodes.as_slice(),
+            [SpineNode::Milestone(tool)] if tool.status == ToolRunStatus::Error
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_running_tools_stay_live_across_sibling_results_and_model_switches()
+    -> Result<(), &'static str> {
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c-parallel-a"),
+                    name: String::from("read_file"),
+                    input: String::from(r#"{"Path":"src/a.rs"}"#),
+                    interactive: false,
+                    presentation: presentation(ManagerToolKind::FileRead, "a.rs", "a.rs"),
+                },
+            },
+            ManagerBlockDto {
+                id: 2,
+                created_at: 2,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c-parallel-b"),
+                    name: String::from("read_file"),
+                    input: String::from(r#"{"Path":"src/b.rs"}"#),
+                    interactive: false,
+                    presentation: presentation(ManagerToolKind::FileRead, "b.rs", "b.rs"),
+                },
+            },
+            ManagerBlockDto {
+                id: 3,
+                created_at: 3,
+                payload: ManagerBlockPayloadDto::ToolResult {
+                    call_id: String::from("c-parallel-b"),
+                    source_block_id: 2,
+                    content: String::from("fn b() {}"),
+                    render_version: 1,
+                    task_id: None,
+                    draft_path: None,
+                    status_label: None,
+                    description: None,
+                    quotes: Vec::new(),
+                },
+            },
+            ManagerBlockDto {
+                id: 4,
+                created_at: 4,
+                payload: ManagerBlockPayloadDto::ModelSwitch {
+                    from_harness: None,
+                    from_model: None,
+                    to_harness: HarnessId::parse("agy").map_err(|_| "invalid harness id")?,
+                    to_model: String::from("m2"),
+                    compacted: false,
+                },
+            },
+        ];
+
+        let turns = build_turns_with_running(&blocks, &[], true);
+        let Some(TurnItem::Assistant { segments, .. }) = turns.first() else {
+            return Err("expected leading assistant turn");
+        };
+        assert!(
+            segments.iter().any(segment_has_active_indicator),
+            "parallel unfinished tool must remain running when sibling finishes or model switches"
         );
         Ok(())
     }

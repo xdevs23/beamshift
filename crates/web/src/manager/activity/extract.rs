@@ -7,30 +7,14 @@ use beamshift_contracts::{
     HarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerStreamKind, ManagerStreamingTailDto,
     ManagerSubagentDto, ManagerSubagentStatus, ManagerToolKind, first_non_empty_line,
 };
-use serde::Deserialize;
 
 use crate::manager::spine::{BlockOutcomeIndex, is_turn_boundary_block};
-use crate::manager::tool_view::ToolRunStatus;
+use crate::manager::tool_view::{ToolRunStatus, extract_command_from_input};
 
 use super::model::{
     ActivityBackgroundTask, ActivitySubagentItem, ActivityWorkflow, SubagentPartition,
     WorkflowPhase, background_status_sort_rank, sort_subagent_items,
 };
-
-#[derive(Deserialize)]
-struct CommandToolInput {
-    #[serde(default)]
-    command: Option<String>,
-    #[serde(default)]
-    cmd: Option<String>,
-}
-
-fn parse_command_from_input(raw_input: &str) -> Option<String> {
-    let parsed: CommandToolInput = serde_json::from_str(raw_input).ok()?;
-    let candidate = parsed.command.or(parsed.cmd)?;
-    let trimmed = candidate.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
 
 fn last_non_empty_line(raw: &str) -> Option<&str> {
     raw.lines()
@@ -70,13 +54,22 @@ fn resolve_command_strings(
     raw_input: &str,
     tool_name: &str,
 ) -> (String, String) {
-    let input_command = parse_command_from_input(raw_input);
+    let input_command = extract_command_from_input(raw_input);
     let short = first_non_empty_line(presentation_summary)
         .or_else(|| first_non_empty_line(presentation_label))
         .or_else(|| input_command.as_deref().and_then(first_non_empty_line))
         .unwrap_or(tool_name)
         .to_owned();
-    let full = input_command.unwrap_or_else(|| short.clone());
+    let full = input_command
+        .or_else(|| {
+            let trimmed = presentation_summary.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .or_else(|| {
+            let trimmed = presentation_label.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .unwrap_or_else(|| short.clone());
     (short, full)
 }
 

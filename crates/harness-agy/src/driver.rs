@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1377,9 +1377,147 @@ struct ActiveAgyTurn {
     cancel_requested: bool,
     open_stream: Option<OpenStream>,
     stream_seq: u64,
+    open_tool_calls: Vec<String>,
+    closed_tool_calls: HashSet<String>,
 }
 
 impl ActiveAgyTurn {
+    fn new(turn_id: String, prompt_rpc_id: u64) -> Self {
+        Self {
+            turn_id,
+            prompt_rpc_id,
+            cancel_requested: false,
+            open_stream: None,
+            stream_seq: 0,
+            open_tool_calls: Vec::new(),
+            closed_tool_calls: HashSet::new(),
+        }
+    }
+
+    fn record_open_tool_call(&mut self, call_id: &str) {
+        if !self.closed_tool_calls.contains(call_id)
+            && !self
+                .open_tool_calls
+                .iter()
+                .any(|existing| existing == call_id)
+        {
+            self.open_tool_calls.push(call_id.to_owned());
+        }
+    }
+
+    fn close_tool_call(&mut self, call_id: &str) -> bool {
+        if !self.closed_tool_calls.insert(call_id.to_owned()) {
+            return false;
+        }
+        if let Some(pos) = self
+            .open_tool_calls
+            .iter()
+            .position(|existing| existing == call_id)
+        {
+            drop(self.open_tool_calls.remove(pos));
+        }
+        true
+    }
+
+    fn flush_open_tool_calls(&mut self, error_message: Option<&str>, events: &dyn TurnEventSink) {
+        for call_id in self.open_tool_calls.drain(..) {
+            if !self.closed_tool_calls.insert(call_id.clone()) {
+                continue;
+            }
+            let event = match error_message {
+                Some(message) => HarnessTurnEvent::ToolError {
+                    call_id,
+                    message: message.to_owned(),
+                },
+                None => HarnessTurnEvent::ToolResult {
+                    call_id,
+                    content: String::new(),
+                },
+            };
+            emit_turn_event(events, &self.turn_id, event);
+        }
+    }
+
+    fn apply_session_update(&mut self, update: SessionUpdateBody, events: &dyn TurnEventSink) {
+        match update.session_update.as_str() {
+            "agent_message_chunk" => {
+                if let Some(text) = extract_chunk_text(update.content) {
+                    self.push_chunk(OpenStreamKind::Text, text, events);
+                }
+            }
+            "agent_thought_chunk" => {
+                if let Some(text) = extract_chunk_text(update.content) {
+                    self.push_chunk(OpenStreamKind::Thinking, text, events);
+                }
+            }
+            "tool_call" => {
+                self.flush_stream(events);
+                self.stream_seq += 1;
+                let stream_id = format!("{}-tool-{}", self.turn_id, self.stream_seq);
+                let call_id = update.tool_call_id.unwrap_or_else(|| stream_id.clone());
+                let (name, input) = normalize_acp_tool_call(
+                    update.title.as_deref(),
+                    update.kind.as_deref(),
+                    update.raw_input.as_ref(),
+                );
+                self.record_open_tool_call(&call_id);
+                emit_turn_event(
+                    events,
+                    &self.turn_id,
+                    HarnessTurnEvent::ToolCallStart {
+                        stream_id: stream_id.clone(),
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                    },
+                );
+                if !input.is_empty() {
+                    emit_turn_event(
+                        events,
+                        &self.turn_id,
+                        HarnessTurnEvent::ToolCallDelta {
+                            stream_id,
+                            call_id: call_id.clone(),
+                            delta: input.clone(),
+                        },
+                    );
+                }
+                emit_turn_event(
+                    events,
+                    &self.turn_id,
+                    HarnessTurnEvent::ToolCallEnd {
+                        call_id: call_id.clone(),
+                        name,
+                        input,
+                    },
+                );
+                if let Some(event) = terminal_tool_event(
+                    call_id.clone(),
+                    update.status.as_deref(),
+                    update.content.as_ref(),
+                    update.raw_output.as_ref(),
+                ) && self.close_tool_call(&call_id)
+                {
+                    emit_turn_event(events, &self.turn_id, event);
+                }
+            }
+            "tool_call_update" => {
+                let Some(call_id) = update.tool_call_id else {
+                    return;
+                };
+                if let Some(event) = terminal_tool_event(
+                    call_id.clone(),
+                    update.status.as_deref(),
+                    update.content.as_ref(),
+                    update.raw_output.as_ref(),
+                ) && self.close_tool_call(&call_id)
+                {
+                    emit_turn_event(events, &self.turn_id, event);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn flush_stream(&mut self, events: &dyn TurnEventSink) {
         if let Some(stream) = self.open_stream.take() {
             let event = match stream.kind {
@@ -1633,13 +1771,7 @@ impl AgySessionActor {
             prepared,
         );
         self.child.send_json(&prompt_req)?;
-        self.active_turn = Some(ActiveAgyTurn {
-            turn_id: request.turn_id,
-            prompt_rpc_id,
-            cancel_requested: false,
-            open_stream: None,
-            stream_seq: 0,
-        });
+        self.active_turn = Some(ActiveAgyTurn::new(request.turn_id, prompt_rpc_id));
         Ok(())
     }
 
@@ -1663,13 +1795,7 @@ impl AgySessionActor {
             },
         };
         self.child.send_json(&prompt_req)?;
-        self.active_turn = Some(ActiveAgyTurn {
-            turn_id: request.turn_id,
-            prompt_rpc_id,
-            cancel_requested: false,
-            open_stream: None,
-            stream_seq: 0,
-        });
+        self.active_turn = Some(ActiveAgyTurn::new(request.turn_id, prompt_rpc_id));
         Ok(())
     }
 
@@ -1904,8 +2030,10 @@ impl AgySessionActor {
             turn.flush_stream(self.events.as_ref());
             let event = if let Some(error) = incoming.error {
                 if turn.cancel_requested {
+                    turn.flush_open_tool_calls(Some("Tool call cancelled"), self.events.as_ref());
                     HarnessTurnEvent::TurnCompleted { cancelled: true }
                 } else {
+                    turn.flush_open_tool_calls(Some(&error.message), self.events.as_ref());
                     HarnessTurnEvent::TurnFailed {
                         message: error.message,
                     }
@@ -1915,8 +2043,14 @@ impl AgySessionActor {
                     .result
                     .and_then(|value| serde_json::from_value::<SessionPromptResult>(value).ok())
                     .and_then(|res| res.stop_reason);
-                let cancelled =
-                    turn.cancel_requested || stop_reason.as_deref() == Some("cancelled");
+                let cancelled = turn.cancel_requested
+                    || stop_reason.as_deref().is_some_and(|reason| {
+                        reason.eq_ignore_ascii_case("cancelled")
+                            || reason.eq_ignore_ascii_case("canceled")
+                    });
+                let flush_error =
+                    tool_flush_error_for_stop_reason(cancelled, stop_reason.as_deref());
+                turn.flush_open_tool_calls(flush_error.as_deref(), self.events.as_ref());
                 HarnessTurnEvent::TurnCompleted { cancelled }
             };
             emit_turn_event(self.events.as_ref(), &turn.turn_id, event);
@@ -1941,89 +2075,13 @@ impl AgySessionActor {
         let Some(turn) = &mut self.active_turn else {
             return;
         };
-        match update.session_update.as_str() {
-            "agent_message_chunk" => {
-                if let Some(text) = extract_chunk_text(update.content) {
-                    turn.push_chunk(OpenStreamKind::Text, text, self.events.as_ref());
-                }
-            }
-            "agent_thought_chunk" => {
-                if let Some(text) = extract_chunk_text(update.content) {
-                    turn.push_chunk(OpenStreamKind::Thinking, text, self.events.as_ref());
-                }
-            }
-            "tool_call" => {
-                turn.flush_stream(self.events.as_ref());
-                let call_id = update
-                    .tool_call_id
-                    .unwrap_or_else(|| format!("{}-tool", turn.turn_id));
-                let (name, input) = normalize_acp_tool_call(
-                    update.title.as_deref(),
-                    update.kind.as_deref(),
-                    update.raw_input.as_ref(),
-                );
-                turn.stream_seq += 1;
-                let stream_id = format!("{}-tool-{}", turn.turn_id, turn.stream_seq);
-                emit_turn_event(
-                    self.events.as_ref(),
-                    &turn.turn_id,
-                    HarnessTurnEvent::ToolCallStart {
-                        stream_id: stream_id.clone(),
-                        call_id: call_id.clone(),
-                        name: name.clone(),
-                    },
-                );
-                if !input.is_empty() {
-                    emit_turn_event(
-                        self.events.as_ref(),
-                        &turn.turn_id,
-                        HarnessTurnEvent::ToolCallDelta {
-                            stream_id,
-                            call_id: call_id.clone(),
-                            delta: input.clone(),
-                        },
-                    );
-                }
-                emit_turn_event(
-                    self.events.as_ref(),
-                    &turn.turn_id,
-                    HarnessTurnEvent::ToolCallEnd {
-                        call_id,
-                        name,
-                        input,
-                    },
-                );
-            }
-            "tool_call_update" => {
-                let Some(call_id) = update.tool_call_id else {
-                    return;
-                };
-                let status = update.status.as_deref().unwrap_or("");
-                if status == "completed" {
-                    let content =
-                        extract_tool_output(update.content.as_ref(), update.raw_output.as_ref());
-                    emit_turn_event(
-                        self.events.as_ref(),
-                        &turn.turn_id,
-                        HarnessTurnEvent::ToolResult { call_id, content },
-                    );
-                } else if status == "failed" {
-                    let message =
-                        extract_tool_output(update.content.as_ref(), update.raw_output.as_ref());
-                    emit_turn_event(
-                        self.events.as_ref(),
-                        &turn.turn_id,
-                        HarnessTurnEvent::ToolError { call_id, message },
-                    );
-                }
-            }
-            _ => {}
-        }
+        turn.apply_session_update(update, self.events.as_ref());
     }
 
     fn fail_active_turn(&mut self, message: String) {
         if let Some(mut turn) = self.active_turn.take() {
             turn.flush_stream(self.events.as_ref());
+            turn.flush_open_tool_calls(Some(&message), self.events.as_ref());
             emit_turn_event(
                 self.events.as_ref(),
                 &turn.turn_id,
@@ -2036,6 +2094,17 @@ impl AgySessionActor {
         let id = self.next_rpc_id;
         self.next_rpc_id += 1;
         id
+    }
+}
+
+fn tool_flush_error_for_stop_reason(cancelled: bool, stop_reason: Option<&str>) -> Option<String> {
+    if cancelled {
+        return Some(String::from("Tool call cancelled"));
+    }
+    match stop_reason {
+        Some("end_turn") => None,
+        Some(reason) => Some(format!("Tool call interrupted ({reason})")),
+        None => Some(String::from("Tool call interrupted before completion")),
     }
 }
 
@@ -2337,6 +2406,28 @@ fn extract_acp_output_value(val: &Value) -> Option<String> {
         }
     }
     serde_json::to_string(val).ok()
+}
+
+fn terminal_tool_event(
+    call_id: String,
+    status: Option<&str>,
+    content: Option<&Value>,
+    raw_output: Option<&Value>,
+) -> Option<HarnessTurnEvent> {
+    let normalized = status?.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "completed" | "done" | "succeeded" => Some(HarnessTurnEvent::ToolResult {
+            call_id,
+            content: extract_tool_output(content, raw_output),
+        }),
+        "failed" | "error" | "cancelled" | "canceled" | "skipped" => {
+            Some(HarnessTurnEvent::ToolError {
+                call_id,
+                message: extract_tool_output(content, raw_output),
+            })
+        }
+        _ => None,
+    }
 }
 
 fn extract_tool_output(content: Option<&Value>, raw_output: Option<&Value>) -> String {
@@ -3021,6 +3112,236 @@ done
         fs::remove_dir_all(&dir)?;
         assert!(wire.contains(r#""method":"session/fork""#));
         assert!(wire.contains("agy-orig-1"));
+        Ok(())
+    }
+
+    #[test]
+    fn maps_terminal_tool_statuses_case_insensitively() {
+        let ok = super::terminal_tool_event(
+            String::from("c-1"),
+            Some("COMPLETED"),
+            Some(&json!({"type": "text", "text": "ok"})),
+            None,
+        );
+        assert!(matches!(
+            ok,
+            Some(beamshift_agent_protocol::HarnessTurnEvent::ToolResult { call_id, content })
+                if call_id == "c-1" && content == "ok"
+        ));
+
+        let cancelled = super::terminal_tool_event(
+            String::from("c-2"),
+            Some("cancelled"),
+            None,
+            Some(&json!({"error": "aborted"})),
+        );
+        assert!(matches!(
+            cancelled,
+            Some(beamshift_agent_protocol::HarnessTurnEvent::ToolError { call_id, message })
+                if call_id == "c-2" && message == "aborted"
+        ));
+
+        let skipped = super::terminal_tool_event(
+            String::from("c-4"),
+            Some("skipped"),
+            None,
+            Some(&json!({"message": "skipped"})),
+        );
+        assert!(matches!(
+            skipped,
+            Some(beamshift_agent_protocol::HarnessTurnEvent::ToolError { call_id, message })
+                if call_id == "c-4" && message == "skipped"
+        ));
+
+        assert!(
+            super::terminal_tool_event(String::from("c-3"), Some("in_progress"), None, None)
+                .is_none()
+        );
+    }
+
+    struct RecordingSink(tokio::sync::mpsc::UnboundedSender<beamshift_harness::DriverTurnEvent>);
+    impl beamshift_harness::TurnEventSink for RecordingSink {
+        fn emit(&self, event: beamshift_harness::DriverTurnEvent) {
+            assert!(self.0.send(event).is_ok());
+        }
+
+        fn update_commands(&self, _commands: Vec<SlashCommandDescriptor>) {}
+    }
+
+    #[test]
+    fn active_turn_closes_immediate_completed_cancelled_and_turn_end_open_tool_calls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::sync::mpsc;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = RecordingSink(tx);
+        let mut turn = super::ActiveAgyTurn::new(String::from("turn-1"), 7);
+
+        let immediate: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-fast-read",
+            "title": "File SKILL.md",
+            "kind": "read",
+            "status": "completed",
+            "rawInput": { "Path": "SKILL.md" },
+            "rawOutput": { "text": "# Skill" }
+        }))?;
+        turn.apply_session_update(immediate, &sink);
+
+        let dup_update: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-fast-read",
+            "status": "completed",
+            "rawOutput": { "text": "duplicate" }
+        }))?;
+        turn.apply_session_update(dup_update, &sink);
+
+        let cancelled_call: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-cancel",
+            "title": "Command git status",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "CommandLine": "git status" }
+        }))?;
+        turn.apply_session_update(cancelled_call, &sink);
+
+        let cancelled_update: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-cancel",
+            "status": "cancelled",
+            "rawOutput": { "message": "user cancelled" }
+        }))?;
+        turn.apply_session_update(cancelled_update, &sink);
+
+        let unclosed_call: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-unclosed",
+            "title": "File README.md",
+            "kind": "read",
+            "status": "in_progress",
+            "rawInput": { "Path": "README.md" }
+        }))?;
+        turn.apply_session_update(unclosed_call, &sink);
+
+        assert_eq!(turn.open_tool_calls, vec![String::from("call-unclosed")]);
+        turn.flush_open_tool_calls(None, &sink);
+        assert!(turn.open_tool_calls.is_empty());
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev.event);
+        }
+
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                beamshift_agent_protocol::HarnessTurnEvent::ToolResult { call_id, content } => {
+                    Some((call_id.as_str(), content.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            vec![("call-fast-read", "# Skill"), ("call-unclosed", "")]
+        );
+
+        let errors: Vec<_> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                beamshift_agent_protocol::HarnessTurnEvent::ToolError { call_id, message } => {
+                    Some((call_id.as_str(), message.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, vec![("call-cancel", "user cancelled")]);
+        Ok(())
+    }
+
+    #[test]
+    fn active_turn_handles_out_of_order_updates_and_non_end_turn_flushes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::sync::mpsc;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = RecordingSink(tx);
+        let mut turn = super::ActiveAgyTurn::new(String::from("turn-2"), 8);
+
+        let early_update: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-update-first",
+            "status": "completed",
+            "rawOutput": { "text": "early result" }
+        }))?;
+        turn.apply_session_update(early_update, &sink);
+
+        let late_call: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-update-first",
+            "title": "File EARLY.md",
+            "kind": "read",
+            "status": "in_progress",
+            "rawInput": { "Path": "EARLY.md" }
+        }))?;
+        turn.apply_session_update(late_call, &sink);
+        assert!(turn.open_tool_calls.is_empty());
+
+        let max_tokens_call: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-max-tokens",
+            "title": "Command cargo build",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "CommandLine": "cargo build" }
+        }))?;
+        turn.apply_session_update(max_tokens_call, &sink);
+        let flush_err = super::tool_flush_error_for_stop_reason(false, Some("max_tokens"));
+        assert!(flush_err.is_some());
+        turn.flush_open_tool_calls(flush_err.as_deref(), &sink);
+        assert!(turn.open_tool_calls.is_empty());
+
+        assert_eq!(
+            super::tool_flush_error_for_stop_reason(false, Some("end_turn")),
+            None
+        );
+        assert!(super::tool_flush_error_for_stop_reason(false, Some("refusal")).is_some());
+        assert!(
+            super::tool_flush_error_for_stop_reason(false, Some("max_turn_requests")).is_some()
+        );
+        assert!(super::tool_flush_error_for_stop_reason(true, Some("end_turn")).is_some());
+        assert!(super::tool_flush_error_for_stop_reason(false, None).is_some());
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev.event);
+        }
+
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                beamshift_agent_protocol::HarnessTurnEvent::ToolResult { call_id, content } => {
+                    Some((call_id.as_str(), content.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, vec![("call-update-first", "early result")]);
+
+        let errors: Vec<_> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                beamshift_agent_protocol::HarnessTurnEvent::ToolError { call_id, message } => {
+                    Some((call_id.as_str(), message.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            errors,
+            vec![("call-max-tokens", "Tool call interrupted (max_tokens)")]
+        );
         Ok(())
     }
 }

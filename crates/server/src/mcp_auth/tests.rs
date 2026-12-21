@@ -1325,3 +1325,290 @@ async fn coding_conversation_token_uses_manual_session_role_and_revokes()
     }
     Ok(())
 }
+
+async fn assert_adopt_conversation_mismatches_rejected(
+    broker: &McpTokenBroker,
+    creds_dir: &std::path::Path,
+    project_id: &ProjectId,
+    mgr_conv: ConversationId,
+    coding_conv: ConversationId,
+    mgr_file_path: &std::path::Path,
+) -> Result<(), SubagentAuthTestError> {
+    use beamshift_core::ledger::ConversationKind;
+
+    assert!(matches!(
+        broker
+            .adopt_conversation(
+                mgr_conv,
+                &ProjectId::new("other-project"),
+                ConversationKind::Manager
+            )
+            .await,
+        Err(McpAuthError::InvalidClaims)
+    ));
+    assert!(matches!(
+        broker
+            .adopt_conversation(mgr_conv, project_id, ConversationKind::Coding)
+            .await,
+        Err(McpAuthError::InvalidClaims)
+    ));
+    assert!(matches!(
+        broker
+            .adopt_conversation(coding_conv, project_id, ConversationKind::Manager)
+            .await,
+        Err(McpAuthError::InvalidClaims)
+    ));
+
+    let wrong_conv = ConversationId::new(704);
+    let wrong_conv_path = creds_dir.join("mcp").join("conv-704.json");
+    assert!(fs::copy(mgr_file_path, &wrong_conv_path)? > 0);
+    assert!(matches!(
+        broker
+            .adopt_conversation(wrong_conv, project_id, ConversationKind::Manager)
+            .await,
+        Err(McpAuthError::InvalidClaims)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn adopt_conversation_reloads_persisted_jwt_and_rejects_mismatches()
+-> Result<(), SubagentAuthTestError> {
+    use beamshift_core::ledger::ConversationKind;
+
+    let temp = TempDirGuard::new("beamshift-mcp-adopt-conv")?;
+    let creds_dir = temp.path.join("guest-credentials");
+    let signing_key_dir = temp.path.join("keys");
+    let project_id = ProjectId::new("proj-adopt-mcp");
+    let mgr_conv = ConversationId::new(701);
+    let coding_conv = ConversationId::new(702);
+    let missing_conv = ConversationId::new(703);
+
+    let (mgr_token, coding_token, mgr_file_path) = {
+        let key = super::load_or_create_signing_key(&signing_key_dir)?;
+        let credentials = GuestCredentials::start(creds_dir.clone()).await?;
+        let broker = McpTokenBroker::new(
+            String::from("http://host.internal:8787/mcp"),
+            key,
+            credentials.handle(),
+        );
+        let mgr_path = broker
+            .provision_manager_conversation(mgr_conv, &project_id)
+            .await?;
+        let coding_path = broker
+            .provision_coding_conversation(coding_conv, &project_id)
+            .await?;
+        let mgr_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&mgr_path)?)?;
+        let coding_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&coding_path)?)?;
+        credentials.shutdown().await;
+        (mgr_cfg.token, coding_cfg.token, mgr_path)
+    };
+
+    let reloaded_key = super::load_or_create_signing_key(&signing_key_dir)?;
+    let restarted_creds = GuestCredentials::start(creds_dir.clone()).await?;
+    let restarted_broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        reloaded_key,
+        restarted_creds.handle(),
+    );
+
+    assert!(matches!(
+        restarted_broker.authenticate(&mgr_token),
+        Err(McpAuthError::Revoked)
+    ));
+    assert!(
+        !restarted_broker
+            .adopt_conversation(missing_conv, &project_id, ConversationKind::Manager)
+            .await?
+    );
+    assert_adopt_conversation_mismatches_rejected(
+        &restarted_broker,
+        &creds_dir,
+        &project_id,
+        mgr_conv,
+        coding_conv,
+        &mgr_file_path,
+    )
+    .await?;
+
+    assert!(
+        restarted_broker
+            .adopt_conversation(mgr_conv, &project_id, ConversationKind::Manager)
+            .await?
+    );
+    assert!(
+        restarted_broker
+            .adopt_conversation(coding_conv, &project_id, ConversationKind::Coding)
+            .await?
+    );
+    restarted_broker.sweep_stale_manager_files().await;
+    assert!(mgr_file_path.exists());
+
+    let mgr_principal = restarted_broker.authenticate(&mgr_token)?;
+    assert_eq!(mgr_principal.sub, McpSubject::ManagerConversation(mgr_conv));
+    assert_eq!(mgr_principal.role, McpRole::ProjectManager);
+    assert_eq!(mgr_principal.project_id, project_id);
+
+    let coding_principal = restarted_broker.authenticate(&coding_token)?;
+    assert_eq!(
+        coding_principal.sub,
+        McpSubject::CodingConversation(coding_conv)
+    );
+    assert_eq!(coding_principal.role, McpRole::ManualSession);
+
+    let wrong_key_broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        test_signing_key(0xAA),
+        restarted_creds.handle(),
+    );
+    assert!(matches!(
+        wrong_key_broker
+            .adopt_conversation(mgr_conv, &project_id, ConversationKind::Manager)
+            .await,
+        Err(McpAuthError::InvalidSignature)
+    ));
+
+    restarted_creds.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn adopt_subagent_config_restores_authentication_after_restart()
+-> Result<(), SubagentAuthTestError> {
+    use beamshift_confined_fs::ConfinedDir;
+    use beamshift_core::mcp_auth::SubagentTokenRequest;
+    use beamshift_core::subagent::{SubagentAttenuation, SubagentId};
+    use std::ffi::OsString;
+
+    let temp = TempDirGuard::new("beamshift-mcp-adopt-subagent")?;
+    let creds_dir = temp.path.join("guest-credentials");
+    let sessions_root = temp.path.join("sessions");
+    let signing_key_dir = temp.path.join("keys");
+    let project_id = ProjectId::new("proj-adopt-sub");
+    let conv_id = ConversationId::new(711);
+    let subagent_id = SubagentId::new(91);
+
+    let subagent_token = {
+        let key = super::load_or_create_signing_key(&signing_key_dir)?;
+        let credentials = GuestCredentials::start(creds_dir.clone()).await?;
+        let broker = McpTokenBroker::new(
+            String::from("http://host.internal:8787/mcp"),
+            key,
+            credentials.handle(),
+        );
+        let (_, _, parent_principal) =
+            provision_manager_config(&broker, conv_id, &project_id).await?;
+        let mcp_dir_path = sessions_root
+            .join("conv-711")
+            .join("subagents")
+            .join("subagent-91")
+            .join("mcp");
+        let confined_dir = ConfinedDir::ensure_private(&mcp_dir_path).map_err(|source| {
+            McpAuthError::SubagentConfigDir {
+                path: mcp_dir_path.clone(),
+                source,
+            }
+        })?;
+        let cfg_path = broker
+            .provision_subagent_in_confined_dir(
+                &SubagentTokenRequest {
+                    parent: parent_principal,
+                    parent_conversation_id: conv_id,
+                    subagent_id,
+                    author_label: String::from("Subagent #91: worker"),
+                    attenuation: SubagentAttenuation::default(),
+                },
+                confined_dir,
+                sessions_root.clone(),
+                vec![
+                    OsString::from("conv-711"),
+                    OsString::from("subagents"),
+                    OsString::from("subagent-91"),
+                    OsString::from("mcp"),
+                ],
+            )
+            .await?;
+        let cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(cfg_path)?)?;
+        credentials.shutdown().await;
+        cfg.token
+    };
+
+    let reloaded_key = super::load_or_create_signing_key(&signing_key_dir)?;
+    let restarted_creds = GuestCredentials::start(creds_dir).await?;
+    let restarted_broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        reloaded_key,
+        restarted_creds.handle(),
+    );
+
+    assert!(
+        restarted_broker
+            .adopt_conversation(
+                conv_id,
+                &project_id,
+                beamshift_core::ledger::ConversationKind::Manager
+            )
+            .await?
+    );
+    assert!(matches!(
+        restarted_broker
+            .adopt_subagent_config(conv_id, None, subagent_id, &project_id, 2, &sessions_root)
+            .await,
+        Err(McpAuthError::InvalidClaims)
+    ));
+    assert!(
+        restarted_broker
+            .adopt_subagent_config(conv_id, None, subagent_id, &project_id, 1, &sessions_root)
+            .await?
+    );
+    let sub_principal = restarted_broker.authenticate(&subagent_token)?;
+    assert_eq!(sub_principal.sub, McpSubject::Subagent(subagent_id));
+    assert_eq!(sub_principal.project_id, project_id);
+
+    restarted_creds.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn adopt_subagent_config_rejects_oversized_config_file() -> Result<(), SubagentAuthTestError>
+{
+    use beamshift_core::subagent::SubagentId;
+
+    let temp = TempDirGuard::new("beamshift-mcp-adopt-oversized")?;
+    let creds_dir = temp.path.join("guest-credentials");
+    let sessions_root = temp.path.join("sessions");
+    let signing_key_dir = temp.path.join("keys");
+    let project_id = ProjectId::new("proj-adopt-oversized");
+    let conv_id = ConversationId::new(712);
+    let subagent_id = SubagentId::new(92);
+
+    let mcp_dir_path = sessions_root
+        .join("conv-712")
+        .join("subagents")
+        .join("subagent-92")
+        .join("mcp");
+    fs::create_dir_all(&mcp_dir_path)?;
+    let oversized = vec![b'x'; 64 * 1024 + 1];
+    fs::write(mcp_dir_path.join("subagent-92.json"), oversized)?;
+
+    let key = super::load_or_create_signing_key(&signing_key_dir)?;
+    let credentials = GuestCredentials::start(creds_dir).await?;
+    let broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        key,
+        credentials.handle(),
+    );
+    let outcome = broker
+        .adopt_subagent_config(conv_id, None, subagent_id, &project_id, 1, &sessions_root)
+        .await;
+    assert!(matches!(
+        outcome,
+        Err(McpAuthError::ConfigTooLarge {
+            limit_bytes: 65_536,
+            ..
+        })
+    ));
+
+    credentials.shutdown().await;
+    Ok(())
+}

@@ -20,7 +20,7 @@ use std::io;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
-use beamshift_agent_protocol::{AgentErrorCode, HarnessTurnEvent, SessionKey};
+use beamshift_agent_protocol::{AgentErrorCode, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey};
 use beamshift_contracts::{
     HarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto, RecoverManagerTurnMode,
     SlashCommandDescriptor,
@@ -32,7 +32,7 @@ use beamshift_core::ledger::{
 };
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::{
-    HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId,
+    HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId, TurnReplayCursor, VmId,
 };
 use beamshift_core::project::ProjectStore;
 use beamshift_harness::COMPACT_COMMAND_NAME;
@@ -48,7 +48,9 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker, RunCommandParams, RunTurnParams};
+use crate::agentd_bridge::{
+    AgentdBridgeError, AgentdBroker, RunCommandParams, RunTurnParams, SequencedTurnEvent,
+};
 use crate::board_events_api::pm_flush::{FlushOutcome, flush_board_notifications_for_conversation};
 use crate::bus::ChangeHub;
 use crate::clock::current_unix_millis;
@@ -58,12 +60,14 @@ use crate::manager_vm::{
     BootStatusSink, EvictMatchingVmOutcome, ManagerVmLease, ManagerVmLeaseError, ManagerVmPool,
     VmLaunchMode, VmOwnership,
 };
+use crate::title_generator::is_title_gen_session_key;
 
-use events::{CANCELLED_TOOL_ERROR, TurnDispatchKind};
+use events::{CANCELLED_TOOL_ERROR, TurnDispatchKind, TurnStreamState};
 use prompt::{
     ResolvedTurnConfig, SessionSeed, TrailingSlashCommand, TrailingUserPrompt, TurnTrigger,
-    build_turn_attachments, build_turn_prompt_for_mode, extract_trailing_turn_trigger,
-    extract_trailing_user_prompt, resolve_turn_config, should_use_resume_continuation,
+    build_turn_attachments, build_turn_prompt_for_mode, detect_in_progress_turn_dispatch_kind,
+    extract_trailing_turn_trigger, extract_trailing_user_prompt, resolve_turn_config,
+    should_use_resume_continuation,
 };
 use session::{
     PeerSessionOptions, PreparedPeerSession, last_substantive_block_id, native_fork_source,
@@ -91,10 +95,17 @@ struct StartedPeerSession {
 }
 
 struct StartedTurn {
-    config: ResolvedTurnConfig,
+    harness: HarnessId,
     lease: ManagerVmLease,
-    event_rx: mpsc::Receiver<HarnessTurnEvent>,
+    event_rx: mpsc::Receiver<SequencedTurnEvent>,
     dispatch_kind: TurnDispatchKind,
+}
+
+struct ReattachedTurnSetup {
+    dispatch_kind: TurnDispatchKind,
+    initial_state: TurnStreamState,
+    after_seq: u64,
+    lease: ManagerVmLease,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +304,7 @@ pub struct ManagerRunner {
     live_session_commands: Arc<StdMutex<LiveSessionCommandsCache>>,
     waker_tx: mpsc::UnboundedSender<ConversationId>,
     tasks: TaskTracker,
+    detach_signal: CancellationToken,
     shutdown: CancellationToken,
 }
 
@@ -360,8 +372,19 @@ impl ManagerRunner {
             live_session_commands,
             waker_tx,
             tasks: TaskTracker::new(),
+            detach_signal: CancellationToken::new(),
             shutdown: config.shutdown,
         });
+        {
+            let weak_runner = Arc::downgrade(&runner);
+            runner
+                .agentd
+                .set_reconnect_listener(Arc::new(move |conv_id, peer_id, sessions| {
+                    if let Some(active_runner) = weak_runner.upgrade() {
+                        active_runner.handle_peer_sessions_snapshot(conv_id, peer_id, sessions);
+                    }
+                }));
+        }
         (runner, wake_rx)
     }
 
@@ -412,8 +435,10 @@ impl ManagerRunner {
         if self.shutdown.is_cancelled() {
             return;
         }
+        let adopted = self.manager_vms.adopted_conversation_ids().await;
         let store = Arc::clone(&self.store);
-        let recovered = task::spawn_blocking(move || recover_conversations_in_store(&store)).await;
+        let recovered =
+            task::spawn_blocking(move || recover_conversations_in_store(&store, &adopted)).await;
         match recovered {
             Ok(Ok(count)) if count > 0 => {
                 info!(
@@ -583,9 +608,9 @@ impl ManagerRunner {
         }
     }
 
-    async fn shutdown_background_work(&self) {
+    async fn shutdown_background_work(&self, preserve_running: bool) {
         for controller in self.background_work_controllers() {
-            controller.shutdown().await;
+            controller.shutdown(preserve_running).await;
         }
     }
 
@@ -849,7 +874,7 @@ impl ManagerRunner {
 
     fn register_active_turn(&self, conv_id: ConversationId) -> ScheduledTurn {
         let turn_id = TurnId::new(Uuid::new_v4().to_string());
-        let turn_cancel = self.shutdown.child_token();
+        let turn_cancel = CancellationToken::new();
         let (done_tx, done_rx) = watch::channel(false);
         {
             let mut guard = lock_unpoison(&self.active_turns);
@@ -873,6 +898,54 @@ impl ManagerRunner {
                 warn!(
                     conversation_id = conv_id.as_i64(),
                     "replaced existing active manager turn handle"
+                );
+            }
+        }
+        self.bus.push(ChangeTopic::Ledger);
+        ScheduledTurn {
+            guard: ActiveTurnGuard {
+                active_turns: Arc::clone(&self.active_turns),
+                conv_id,
+                turn_id: turn_id.clone(),
+                armed: true,
+            },
+            turn_id,
+            turn_cancel,
+            done_tx,
+        }
+    }
+
+    fn register_reattached_turn(
+        &self,
+        conv_id: ConversationId,
+        turn_id: TurnId,
+        harness: HarnessId,
+        peer_id: Uuid,
+    ) -> ScheduledTurn {
+        let turn_cancel = CancellationToken::new();
+        let (done_tx, done_rx) = watch::channel(false);
+        {
+            let mut guard = lock_unpoison(&self.active_turns);
+            if guard
+                .insert(
+                    conv_id,
+                    ActiveTurnHandle {
+                        turn_id: turn_id.clone(),
+                        harness: Some(harness),
+                        peer_id: Some(peer_id),
+                        turn_accepted: true,
+                        did_cold_boot: false,
+                        run_status: None,
+                        cancel: turn_cancel.clone(),
+                        cancel_sent: false,
+                        done_rx,
+                    },
+                )
+                .is_some()
+            {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    "replaced existing active manager turn handle on reconnect"
                 );
             }
         }
@@ -1007,49 +1080,616 @@ impl ManagerRunner {
         }
     }
 
-    pub async fn shutdown(&self) {
+    pub fn begin_detach_for_shutdown(&self) {
+        self.detach_signal.cancel();
+        for controller in self.background_work_controllers() {
+            controller.begin_detach_for_shutdown();
+        }
+    }
+
+    pub async fn detach_for_shutdown(&self) {
+        self.begin_detach_for_shutdown();
         self.shutdown.cancel();
         lock_unpoison(&self.pending_wakes).clear();
         lock_unpoison(&self.pending_recoveries).clear();
-        let active: Vec<(TurnId, Uuid)> = {
-            let mut guard = lock_unpoison(&self.active_turns);
-            guard
-                .values_mut()
-                .filter_map(|handle| {
-                    handle.cancel.cancel();
-                    if !handle.turn_accepted || handle.cancel_sent {
-                        return None;
-                    }
-                    let peer_id = handle.peer_id?;
-                    handle.cancel_sent = true;
-                    Some((handle.turn_id.clone(), peer_id))
-                })
-                .collect()
-        };
-        for (turn_id, peer_id) in active {
-            if let Err(err) = self
-                .agentd
-                .cancel_turn(peer_id, &SessionKey::primary(), &turn_id)
-            {
-                debug!(
-                    %peer_id,
-                    error = &err as &dyn Error,
-                    "agentd cancel_turn during shutdown returned error"
-                );
-            }
-        }
         if !self.tasks.close() {
             debug!("manager runner task tracker was already closed");
         }
         self.tasks.wait().await;
-        self.shutdown_background_work().await;
+        self.shutdown_background_work(true).await;
+    }
+
+    fn signal_pending_wake_if_queued(&self, conv_id: ConversationId) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        if lock_unpoison(&self.pending_wakes).contains(&conv_id)
+            && self.waker_tx.send(conv_id).is_err()
+        {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "manager runner wake channel closed while re-signaling deferred wake"
+            );
+        }
+    }
+
+    fn handle_peer_sessions_snapshot(
+        self: &Arc<Self>,
+        conv_id: ConversationId,
+        peer_id: Uuid,
+        sessions: Vec<LiveSessionSnapshot>,
+    ) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let runner = Arc::clone(self);
+        let handle = self.tasks.spawn(async move {
+            runner
+                .process_peer_sessions_snapshot(conv_id, peer_id, sessions)
+                .await;
+        });
+        debug!(
+            conversation_id = conv_id.as_i64(),
+            %peer_id,
+            task_id = %handle.id(),
+            "spawned peer reconnect snapshot handler"
+        );
+    }
+
+    pub async fn recover_dead_adopted_vm_conversation(&self, conv_id: ConversationId) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let stop_lock = self.conversation_stop_lock(conv_id);
+        let stop_guard = stop_lock.lock().await;
+        if !self.shutdown.is_cancelled() {
+            let already_active = lock_unpoison(&self.active_turns).contains_key(&conv_id);
+            let has_pending_wake = lock_unpoison(&self.pending_wakes).contains(&conv_id);
+            if !already_active && !has_pending_wake {
+                self.recover_idle_reconnected_conversation(conv_id).await;
+            }
+        }
+        drop(stop_guard);
+        drop(stop_lock);
+        self.prune_stop_lock(conv_id);
+        self.signal_pending_wake_if_queued(conv_id);
+    }
+
+    pub(super) async fn persist_turn_cursor(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        event_seq: u64,
+        completed: bool,
+    ) {
+        let store = Arc::clone(&self.store);
+        let turn_id_owned = turn_id.clone();
+        match task::spawn_blocking(move || {
+            store.set_manager_session_turn_cursor(conv_id, &turn_id_owned, event_seq, completed)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    event_seq,
+                    completed,
+                    error = &err as &dyn Error,
+                    "failed to persist manager turn replay cursor"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    event_seq,
+                    completed,
+                    %err,
+                    "persisting manager turn replay cursor task ended abnormally"
+                );
+            }
+        }
+    }
+
+    async fn has_streaming_tails(&self, conv_id: ConversationId) -> bool {
+        self.run_store_op(
+            conv_id,
+            "check streaming tails on reconnect",
+            move |store| Ok(!store.list_streaming_tails(conv_id)?.is_empty()),
+        )
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn process_peer_sessions_snapshot(
+        self: Arc<Self>,
+        conv_id: ConversationId,
+        peer_id: Uuid,
+        sessions: Vec<LiveSessionSnapshot>,
+    ) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let was_adopted = self.manager_vms.take_adopted(conv_id).await;
+        let mut primary_session = None;
+        let mut subagent_sessions = Vec::new();
+        for session in sessions {
+            if session.session_key.is_primary() {
+                primary_session = Some(session);
+            } else if is_title_gen_session_key(&session.session_key) {
+                if let Err(err) = self
+                    .agentd
+                    .send_close_session_nowait(peer_id, &session.session_key)
+                {
+                    debug!(
+                        conversation_id = conv_id.as_i64(),
+                        %peer_id,
+                        session_key = %session.session_key,
+                        error = &err as &dyn Error,
+                        "failed to close orphaned title-gen session after reconnect"
+                    );
+                }
+            } else {
+                subagent_sessions.push(session);
+            }
+        }
+
+        for controller in self.background_work_controllers() {
+            controller
+                .on_peer_reconnected(conv_id, peer_id, subagent_sessions.clone())
+                .await;
+        }
+
+        let stop_lock = self.conversation_stop_lock(conv_id);
+        let stop_guard = stop_lock.lock().await;
+        let mut spawned_reattach = false;
+        if !self.shutdown.is_cancelled() {
+            let already_active = lock_unpoison(&self.active_turns).contains_key(&conv_id);
+            let has_pending_wake = lock_unpoison(&self.pending_wakes).contains(&conv_id);
+            spawned_reattach = if let Some(primary) = primary_session {
+                self.apply_primary_reconnect_snapshot(
+                    conv_id,
+                    peer_id,
+                    primary,
+                    already_active,
+                    has_pending_wake,
+                    was_adopted,
+                )
+                .await
+            } else {
+                if !already_active
+                    && !has_pending_wake
+                    && (was_adopted || self.has_streaming_tails(conv_id).await)
+                {
+                    self.recover_idle_reconnected_conversation(conv_id).await;
+                }
+                false
+            };
+            if !spawned_reattach {
+                self.sync_vm_busy_state(conv_id).await;
+            }
+        }
+        drop(stop_guard);
+        drop(stop_lock);
+        self.prune_stop_lock(conv_id);
+        if !spawned_reattach {
+            self.signal_pending_wake_if_queued(conv_id);
+        }
+    }
+
+    async fn load_persisted_turn_cursor(
+        &self,
+        conv_id: ConversationId,
+    ) -> Option<TurnReplayCursor> {
+        self.run_store_op(
+            conv_id,
+            "load persisted manager turn cursor on reconnect",
+            move |store| store.get_manager_session_turn_cursor(conv_id),
+        )
+        .await
+        .flatten()
+    }
+
+    async fn apply_primary_reconnect_snapshot(
+        self: &Arc<Self>,
+        conv_id: ConversationId,
+        peer_id: Uuid,
+        primary: LiveSessionSnapshot,
+        already_active: bool,
+        has_pending_wake: bool,
+        was_adopted: bool,
+    ) -> bool {
+        let harness = primary.harness.clone();
+        {
+            let mut guard = lock_unpoison(&self.peer_sessions);
+            guard.retain(|_, existing| existing.conv_id != conv_id);
+            if guard
+                .insert(
+                    peer_id,
+                    StartedPeerSession {
+                        conv_id,
+                        harness: harness.clone(),
+                    },
+                )
+                .is_some()
+            {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    %peer_id,
+                    "updated tracked peer session from reconnect snapshot"
+                );
+            }
+        }
+        if lock_unpoison(&self.live_session_commands).apply_live_update(
+            conv_id,
+            Some(harness.clone()),
+            primary.commands.clone(),
+        ) {
+            self.bus.push(ChangeTopic::Ledger);
+        }
+        if !primary.session_id.trim().is_empty() {
+            let existing_vm_id = self
+                .manager_vms
+                .owning_vm(conv_id)
+                .await
+                .map(|dto| VmId::new(dto.vm_id));
+            self.persist_manager_session(
+                conv_id,
+                harness.clone(),
+                Some(HarnessSessionId::new(primary.session_id.clone())),
+                existing_vm_id,
+            )
+            .await;
+        }
+        if already_active {
+            return false;
+        }
+        let persisted_cursor = self.load_persisted_turn_cursor(conv_id).await;
+        let primary_key = SessionKey::primary();
+        let mut turns_to_reattach: Vec<LiveTurnSnapshot> = Vec::new();
+        for live_turn in primary.into_unacked_turns() {
+            if persisted_cursor.as_ref().is_some_and(|cursor| {
+                cursor.turn_id.as_str() == live_turn.turn_id && cursor.completed
+            }) {
+                let turn_id = TurnId::new(live_turn.turn_id);
+                if !live_turn.completed
+                    && let Err(err) = self.agentd.cancel_turn(peer_id, &primary_key, &turn_id)
+                {
+                    debug!(
+                        conversation_id = conv_id.as_i64(),
+                        %peer_id,
+                        error = &err as &dyn Error,
+                        "failed to cancel already-completed manager turn on reconnect"
+                    );
+                }
+                self.agentd
+                    .ack_turn_events_nowait(peer_id, &primary_key, &turn_id, u64::MAX);
+            } else {
+                turns_to_reattach.push(live_turn);
+            }
+        }
+        if let Some(first_turn) = turns_to_reattach.first() {
+            let first_turn_id = TurnId::new(first_turn.turn_id.clone());
+            let scheduled =
+                self.register_reattached_turn(conv_id, first_turn_id, harness.clone(), peer_id);
+            self.sync_vm_busy_state(conv_id).await;
+            let runner = Arc::clone(self);
+            let handle = self.tasks.spawn(async move {
+                runner
+                    .run_reattached_turns(conv_id, peer_id, harness, turns_to_reattach, scheduled)
+                    .await;
+            });
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                %peer_id,
+                task_id = %handle.id(),
+                "spawned reattached manager turn task from reconnect snapshot"
+            );
+            true
+        } else {
+            if !has_pending_wake && (was_adopted || self.has_streaming_tails(conv_id).await) {
+                self.recover_idle_reconnected_conversation(conv_id).await;
+            }
+            false
+        }
+    }
+
+    async fn recover_idle_reconnected_conversation(&self, conv_id: ConversationId) {
+        self.clear_streaming_tails(conv_id).await;
+        if self
+            .run_store_op(
+                conv_id,
+                "recover idle reconnected conversation",
+                move |store| {
+                    recover_conversation_blocks(
+                        store,
+                        conv_id,
+                        RESTART_INTERRUPTED_TOOL_ERROR,
+                        true,
+                    )
+                },
+            )
+            .await
+            .is_some_and(|recovered| recovered)
+        {
+            info!(
+                conversation_id = conv_id.as_i64(),
+                "recovered conversation whose reconnected VM had no active turn"
+            );
+            self.bus.push(ChangeTopic::Ledger);
+        }
+    }
+
+    async fn build_reattached_turn_setup(
+        &self,
+        conv_id: ConversationId,
+        peer_id: Uuid,
+        turn_id: &TurnId,
+    ) -> Result<ReattachedTurnSetup, ManagerRunnerError> {
+        let store = Arc::clone(&self.store);
+        let (blocks, persisted_cursor) = task::spawn_blocking(move || {
+            let blocks = store
+                .list_blocks(conv_id)
+                .map_err(|source| ManagerRunnerError::LoadBlocks { source })?;
+            let cursor = store
+                .get_manager_session_turn_cursor(conv_id)
+                .map_err(|source| ManagerRunnerError::LoadSession { source })?;
+            Ok::<_, ManagerRunnerError>((blocks, cursor))
+        })
+        .await
+        .map_err(|source| ManagerRunnerError::BlockingTask {
+            operation: "load blocks and cursor for reattached turn",
+            source,
+        })??;
+
+        let dispatch_kind = detect_in_progress_turn_dispatch_kind(&blocks);
+        let after_seq = match persisted_cursor {
+            Some(cursor) if cursor.turn_id == *turn_id => cursor.event_seq,
+            _ => 0,
+        };
+        let initial_state =
+            TurnStreamState::from_existing_blocks(dispatch_kind, &blocks, after_seq);
+        let vm_paths = self.manager_vms.conversation_vm_paths(conv_id).await;
+        let vm_id = self
+            .manager_vms
+            .owning_vm(conv_id)
+            .await
+            .map(|dto| VmId::new(dto.vm_id));
+        let lease = ManagerVmLease {
+            peer_id,
+            vm_id,
+            workspace_dir: vm_paths.workspace_dir,
+            session_dir: vm_paths.session_dir,
+            mounted_git_dir: None,
+            mounted_project_dir: None,
+        };
+        Ok(ReattachedTurnSetup {
+            dispatch_kind,
+            initial_state,
+            after_seq,
+            lease,
+        })
+    }
+
+    async fn execute_reattached_turn_resume(
+        &self,
+        conv_id: ConversationId,
+        peer_id: Uuid,
+        harness: HarnessId,
+        turn_id: &TurnId,
+        turn_cancel: &CancellationToken,
+        setup: ReattachedTurnSetup,
+    ) {
+        let ReattachedTurnSetup {
+            dispatch_kind,
+            initial_state,
+            after_seq,
+            lease,
+        } = setup;
+        let primary_key = SessionKey::primary();
+        let resume_outcome = tokio::select! {
+            biased;
+            () = turn_cancel.cancelled() => {
+                self.send_cancel_turn_once(conv_id, turn_id, peer_id);
+                None
+            }
+            () = self.detach_signal.cancelled() => None,
+            outcome = self.agentd.resume_turn_stream(
+                peer_id,
+                &primary_key,
+                turn_id,
+                after_seq,
+                turn_cancel,
+            ) => Some(outcome),
+        };
+
+        match resume_outcome {
+            Some(Ok(event_rx)) => {
+                let started = StartedTurn {
+                    harness,
+                    lease,
+                    event_rx,
+                    dispatch_kind,
+                };
+                let outcome = self
+                    .stream_turn_events_with_state(
+                        conv_id,
+                        turn_id,
+                        started,
+                        initial_state,
+                        turn_cancel,
+                    )
+                    .await;
+                self.finalize_turn(conv_id, turn_id, peer_id, outcome, turn_cancel)
+                    .await;
+            }
+            Some(Err(AgentdBridgeError::CommandFailed {
+                code: AgentErrorCode::SessionNotActive,
+                ..
+            })) => {
+                self.recover_idle_reconnected_conversation(conv_id).await;
+            }
+            Some(Err(AgentdBridgeError::Cancelled)) if turn_cancel.is_cancelled() => {
+                self.send_cancel_turn_once(conv_id, turn_id, peer_id);
+                self.persist_turn_cursor(conv_id, turn_id, after_seq, true)
+                    .await;
+                self.agentd
+                    .ack_turn_events_nowait(peer_id, &primary_key, turn_id, u64::MAX);
+            }
+            Some(Err(err)) if !turn_cancel.is_cancelled() && !self.detach_signal.is_cancelled() => {
+                self.clear_streaming_tails(conv_id).await;
+                self.record_turn_error(
+                    conv_id,
+                    format!("Failed to resume manager turn after reconnect: {err}"),
+                )
+                .await;
+                self.persist_turn_cursor(conv_id, turn_id, after_seq, true)
+                    .await;
+                self.send_cancel_turn_once(conv_id, turn_id, peer_id);
+                self.agentd
+                    .ack_turn_events_nowait(peer_id, &primary_key, turn_id, u64::MAX);
+            }
+            Some(Err(err)) => {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "reattached manager turn resume stopped during cancel or shutdown detach"
+                );
+            }
+            None => {
+                if turn_cancel.is_cancelled() {
+                    self.persist_turn_cursor(conv_id, turn_id, after_seq, true)
+                        .await;
+                    self.agentd
+                        .ack_turn_events_nowait(peer_id, &primary_key, turn_id, u64::MAX);
+                }
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    "reattached manager turn stopped before resume completed"
+                );
+            }
+        }
+    }
+
+    async fn run_reattached_turns(
+        self: Arc<Self>,
+        conv_id: ConversationId,
+        peer_id: Uuid,
+        harness: HarnessId,
+        turns: Vec<LiveTurnSnapshot>,
+        scheduled: ScheduledTurn,
+    ) {
+        let ScheduledTurn {
+            mut turn_id,
+            turn_cancel,
+            done_tx,
+            guard: mut drop_guard,
+        } = scheduled;
+
+        for (index, live_turn) in turns.into_iter().enumerate() {
+            if turn_cancel.is_cancelled() || self.detach_signal.is_cancelled() {
+                break;
+            }
+            let current_turn_id = TurnId::new(live_turn.turn_id);
+            if index > 0 {
+                let mut guard = lock_unpoison(&self.active_turns);
+                if let Some(handle) = guard
+                    .get_mut(&conv_id)
+                    .filter(|handle| handle.turn_id == turn_id)
+                {
+                    handle.turn_id = current_turn_id.clone();
+                    handle.cancel_sent = false;
+                }
+                drop_guard.turn_id = current_turn_id.clone();
+                turn_id = current_turn_id.clone();
+            }
+
+            match self
+                .build_reattached_turn_setup(conv_id, peer_id, &current_turn_id)
+                .await
+            {
+                Ok(setup) => {
+                    self.execute_reattached_turn_resume(
+                        conv_id,
+                        peer_id,
+                        harness.clone(),
+                        &current_turn_id,
+                        &turn_cancel,
+                        setup,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to load state for reattached manager turn"
+                    );
+                    if !turn_cancel.is_cancelled() && !self.detach_signal.is_cancelled() {
+                        self.clear_streaming_tails(conv_id).await;
+                        self.record_turn_error(
+                            conv_id,
+                            format!("Failed to load conversation state while resuming turn: {err}"),
+                        )
+                        .await;
+                        self.persist_turn_cursor(conv_id, &current_turn_id, 0, true)
+                            .await;
+                        self.send_cancel_turn_once(conv_id, &current_turn_id, peer_id);
+                        self.agentd.ack_turn_events_nowait(
+                            peer_id,
+                            &SessionKey::primary(),
+                            &current_turn_id,
+                            u64::MAX,
+                        );
+                    }
+                }
+            }
+        }
+
+        drop_guard.disarm();
+        if !remove_active_turn_if_matching(&self.active_turns, conv_id, &turn_id) {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "reattached active manager turn handle already removed before cleanup"
+            );
+        }
+        self.sync_vm_busy_state(conv_id).await;
+        self.session.mark_turn_finished(conv_id).await;
+        if done_tx.send(true).is_err() {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "no waiters listening for reattached manager turn"
+            );
+        }
+        self.bus.push(ChangeTopic::Ledger);
+
+        if !turn_cancel.is_cancelled() && !self.shutdown.is_cancelled() {
+            self.wake(conv_id);
+            self.schedule_notify.notify_one();
+            self.board_notify.notify_one();
+        }
     }
 
     async fn handle_tick(self: &Arc<Self>, conv_id: ConversationId) {
         let stop_lock = self.conversation_stop_lock(conv_id);
         let stop_guard = stop_lock.lock().await;
         let mut turn_registered = false;
-        if !self.shutdown.is_cancelled() {
+        let already_active = lock_unpoison(&self.active_turns).contains_key(&conv_id);
+        if !self.shutdown.is_cancelled() && !already_active {
+            if self
+                .manager_vms
+                .is_awaiting_adopted_reconnect(conv_id)
+                .await
+            {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    "deferring manager wake while adopted VM awaits agentd reconnect"
+                );
+                drop(stop_guard);
+                drop(stop_lock);
+                self.prune_stop_lock(conv_id);
+                return;
+            }
             match self.session.tick(conv_id).await {
                 Ok(outcome) => {
                     if outcome.dispatch.contains(&WorkRequest::ModelTurn) {
@@ -1253,17 +1893,23 @@ impl ManagerRunner {
         turn_id: &TurnId,
         turn_cancel: &CancellationToken,
     ) {
-        let started = match self.start_turn_stream(conv_id, turn_id, turn_cancel).await {
-            Ok(Some(started)) => started,
-            Ok(None) | Err(ManagerRunnerError::Cancelled) => return,
-            Err(err) => {
-                if !turn_cancel.is_cancelled() {
-                    self.record_turn_error(conv_id, err.to_string()).await;
+        let started = tokio::select! {
+            biased;
+            () = turn_cancel.cancelled() => return,
+            () = self.shutdown.cancelled() => return,
+            outcome = self.start_turn_stream(conv_id, turn_id, turn_cancel) => match outcome {
+                Ok(Some(started)) => started,
+                Ok(None) | Err(ManagerRunnerError::Cancelled) => return,
+                Err(err) => {
+                    if !turn_cancel.is_cancelled() && !self.shutdown.is_cancelled() {
+                        self.record_turn_error(conv_id, err.to_string()).await;
+                    }
+                    return;
                 }
-                return;
             }
         };
 
+        let peer_id = started.lease.peer_id;
         let status_changed = mark_turn_accepted(&self.active_turns, conv_id, turn_id);
         if status_changed {
             self.bus.push(ChangeTopic::Ledger);
@@ -1273,7 +1919,8 @@ impl ManagerRunner {
             .stream_turn_events(conv_id, turn_id, started, turn_cancel)
             .await;
 
-        self.finalize_turn(conv_id, state, turn_cancel).await;
+        self.finalize_turn(conv_id, turn_id, peer_id, state, turn_cancel)
+            .await;
     }
 
     fn record_turn_harness(&self, conv_id: ConversationId, turn_id: &TurnId, harness: HarnessId) {
@@ -1368,7 +2015,7 @@ impl ManagerRunner {
         if let Some(session_id) = prepared.commit_session_id {
             self.record_peer_session(
                 conv_id,
-                config,
+                &config.harness,
                 lease,
                 session_id,
                 prepared.discovered_commands,
@@ -1566,7 +2213,7 @@ impl ManagerRunner {
             .await;
 
         Ok(Some(StartedTurn {
-            config,
+            harness: config.harness,
             lease,
             event_rx,
             dispatch_kind: TurnDispatchKind::SlashCommand,
@@ -1703,7 +2350,7 @@ impl ManagerRunner {
         if let Some(session_id) = dispatch.prepared.commit_session_id {
             self.record_peer_session(
                 conv_id,
-                &dispatch.config,
+                &dispatch.config.harness,
                 &dispatch.lease,
                 session_id,
                 dispatch.prepared.discovered_commands,
@@ -1712,7 +2359,7 @@ impl ManagerRunner {
         }
 
         Ok(Some(StartedTurn {
-            config: dispatch.config,
+            harness: dispatch.config.harness,
             lease: dispatch.lease,
             event_rx,
             dispatch_kind: TurnDispatchKind::Prompt,
@@ -2031,16 +2678,24 @@ impl ManagerRunner {
         }
     }
 
-    pub(super) async fn finalize_tail(
+    pub(super) async fn finalize_tail_with_cursor(
         &self,
         conv_id: ConversationId,
         stream_id: StreamId,
         block: NewBlock,
+        cursor: Option<TurnReplayCursor>,
     ) -> Option<BlockId> {
         let block_id = self
-            .run_store_op(conv_id, "finalize streaming block", move |store| {
-                store.finalize_streaming_block(conv_id, &stream_id, &block)
-            })
+            .run_store_op(
+                conv_id,
+                "finalize streaming block",
+                move |store| match cursor {
+                    Some(cursor) => store.finalize_streaming_block_with_turn_cursor(
+                        conv_id, &stream_id, &block, &cursor,
+                    ),
+                    None => store.finalize_streaming_block(conv_id, &stream_id, &block),
+                },
+            )
             .await;
         if block_id.is_some() {
             self.clear_accepted_run_status(conv_id);
@@ -2073,14 +2728,26 @@ impl ManagerRunner {
         conv_id: ConversationId,
         batch: Vec<NewBlock>,
     ) -> Result<Vec<BlockId>, ManagerRunnerError> {
+        self.append_blocks_with_cursor(conv_id, batch, None).await
+    }
+
+    pub(super) async fn append_blocks_with_cursor(
+        &self,
+        conv_id: ConversationId,
+        batch: Vec<NewBlock>,
+        cursor: Option<TurnReplayCursor>,
+    ) -> Result<Vec<BlockId>, ManagerRunnerError> {
         let store = Arc::clone(&self.store);
-        let ids = task::spawn_blocking(move || store.append_blocks(conv_id, &batch))
-            .await
-            .map_err(|source| ManagerRunnerError::BlockingTask {
-                operation: "append blocks",
-                source,
-            })?
-            .map_err(|source| ManagerRunnerError::AppendBlocks { source })?;
+        let ids = task::spawn_blocking(move || match cursor {
+            Some(cursor) => store.append_blocks_with_turn_cursor(conv_id, &batch, &cursor),
+            None => store.append_blocks(conv_id, &batch),
+        })
+        .await
+        .map_err(|source| ManagerRunnerError::BlockingTask {
+            operation: "append blocks",
+            source,
+        })?
+        .map_err(|source| ManagerRunnerError::AppendBlocks { source })?;
         if !ids.is_empty() {
             self.clear_accepted_run_status(conv_id);
         }
@@ -2120,10 +2787,16 @@ impl ManagerRunner {
     }
 }
 
-fn recover_conversations_in_store(store: &SqliteStore) -> Result<usize, StoreError> {
+fn recover_conversations_in_store(
+    store: &SqliteStore,
+    adopted: &HashSet<ConversationId>,
+) -> Result<usize, StoreError> {
     let conversations = store.list_all_conversations()?;
     let mut recovered = 0usize;
     for conversation in conversations {
+        if adopted.contains(&conversation.id) {
+            continue;
+        }
         if recover_conversation_blocks(
             store,
             conversation.id,
@@ -2381,6 +3054,59 @@ fn pending_recovery_matches_blocks(blocks: &[Block], expected_frontier_block_id:
         return false;
     }
     false
+}
+
+#[cfg(test)]
+mod test_teardown {
+    use std::error::Error;
+
+    use beamshift_actor::lock_unpoison;
+    use beamshift_agent_protocol::SessionKey;
+    use beamshift_core::manager_session::TurnId;
+    use tracing::debug;
+    use uuid::Uuid;
+
+    use super::ManagerRunner;
+
+    impl ManagerRunner {
+        pub async fn shutdown(&self) {
+            lock_unpoison(&self.pending_wakes).clear();
+            lock_unpoison(&self.pending_recoveries).clear();
+            let active: Vec<(TurnId, Uuid)> = {
+                let mut guard = lock_unpoison(&self.active_turns);
+                guard
+                    .values_mut()
+                    .filter_map(|handle| {
+                        handle.cancel.cancel();
+                        if !handle.turn_accepted || handle.cancel_sent {
+                            return None;
+                        }
+                        let peer_id = handle.peer_id?;
+                        handle.cancel_sent = true;
+                        Some((handle.turn_id.clone(), peer_id))
+                    })
+                    .collect()
+            };
+            self.shutdown.cancel();
+            for (turn_id, peer_id) in active {
+                if let Err(err) = self
+                    .agentd
+                    .cancel_turn(peer_id, &SessionKey::primary(), &turn_id)
+                {
+                    debug!(
+                        %peer_id,
+                        error = &err as &dyn Error,
+                        "agentd cancel_turn during shutdown returned error"
+                    );
+                }
+            }
+            if !self.tasks.close() {
+                debug!("manager runner task tracker was already closed");
+            }
+            self.tasks.wait().await;
+            self.shutdown_background_work(false).await;
+        }
+    }
 }
 
 #[cfg(test)]

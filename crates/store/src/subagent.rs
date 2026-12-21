@@ -7,7 +7,10 @@ mod tests;
 use std::str::FromStr;
 
 use beamshift_core::HarnessId;
-use beamshift_core::ledger::{ConversationId, ConversationKind, ReasoningEffort};
+use beamshift_core::ledger::{
+    BlockId, ConversationId, ConversationKind, NewBlock, ReasoningEffort, StreamId,
+};
+use beamshift_core::manager_session::{TurnId, TurnReplayCursor};
 use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{
     NewSubagentRun, SubagentId, SubagentResult, SubagentRun, SubagentStatus, SubagentStore,
@@ -17,7 +20,8 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 pub use error::SubagentStoreError;
 
-use crate::ledger::StoredSpelling;
+use crate::ledger::{StoredSpelling, finalize_streaming_block_in_tx, insert_blocks_in_tx};
+use crate::turn_cursor::{TurnCursorTable, read_turn_cursor, write_turn_cursor};
 use crate::{SqliteStore, StoreError, unix_millis_now};
 
 const SUBAGENT_SELECT_COLUMNS: &str = "id, parent_conversation_id, parent_subagent_id, project_id,
@@ -206,50 +210,89 @@ impl SubagentStore for SqliteStore {
         })
     }
 
-    fn mark_running_subagents_failed_on_startup(
+    fn get_subagent_turn_cursor(
         &self,
-        reason: &str,
-    ) -> Result<Vec<SubagentRun>, Self::Error> {
-        let reason = validate_error_message(reason)
-            .map_err(SubagentStoreError::from)?
-            .to_owned();
+        id: SubagentId,
+    ) -> Result<Option<TurnReplayCursor>, Self::Error> {
+        self.with_connection(move |connection| {
+            read_turn_cursor(connection, TurnCursorTable::Subagent(id))
+        })
+    }
+
+    fn set_subagent_turn_cursor(
+        &self,
+        id: SubagentId,
+        turn_id: &TurnId,
+        event_seq: u64,
+        completed: bool,
+    ) -> Result<(), Self::Error> {
+        let turn_id = turn_id.clone();
         let now = unix_millis_now()?;
         self.transact(move |tx| {
-            let running_ids = query_running_subagent_ids(tx)?;
-            if running_ids.is_empty() {
-                return Ok(Vec::new());
-            }
-            let updated = tx
-                .execute(
-                    "UPDATE subagents
-                     SET status = ?1,
-                         error_message = ?2,
-                         updated_at = ?3,
-                         finished_at = ?3
-                     WHERE status = ?4;",
-                    params![
-                        SubagentStatus::Failed.as_str(),
-                        reason,
-                        now,
-                        SubagentStatus::Running.as_str()
-                    ],
-                )
-                .map_err(|source| StoreError::Query {
-                    operation: "mark running subagents failed on startup",
-                    source,
-                })?;
-            if updated != running_ids.len() {
-                return Err(StoreError::UnexpectedRowCount {
-                    operation: "mark running subagents failed on startup",
-                    expected: running_ids.len(),
-                    actual: updated,
-                });
-            }
-            let mut failed = Vec::with_capacity(running_ids.len());
-            for id in running_ids {
-                failed.push(require_subagent_row(tx, id)?);
-            }
-            Ok(failed)
+            write_turn_cursor(
+                tx,
+                TurnCursorTable::Subagent(id),
+                &turn_id,
+                event_seq,
+                completed,
+                now,
+            )
+        })
+    }
+
+    fn append_subagent_blocks_with_turn_cursor(
+        &self,
+        id: SubagentId,
+        ledger_conversation_id: ConversationId,
+        blocks: &[NewBlock],
+        cursor: &TurnReplayCursor,
+    ) -> Result<Vec<BlockId>, Self::Error> {
+        let blocks = blocks.to_vec();
+        let cursor = cursor.clone();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let ids = insert_blocks_in_tx(tx, ledger_conversation_id, &blocks, now)?;
+            write_turn_cursor(
+                tx,
+                TurnCursorTable::Subagent(id),
+                &cursor.turn_id,
+                cursor.event_seq,
+                cursor.completed,
+                now,
+            )?;
+            Ok(ids)
+        })
+    }
+
+    fn finalize_subagent_streaming_block_with_turn_cursor(
+        &self,
+        id: SubagentId,
+        ledger_conversation_id: ConversationId,
+        stream_id: &StreamId,
+        block: &NewBlock,
+        cursor: &TurnReplayCursor,
+    ) -> Result<BlockId, Self::Error> {
+        let stream_id = stream_id.clone();
+        let block = block.clone();
+        let cursor = cursor.clone();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let block_id = finalize_streaming_block_in_tx(
+                tx,
+                ledger_conversation_id,
+                &stream_id,
+                &block,
+                now,
+            )?;
+            write_turn_cursor(
+                tx,
+                TurnCursorTable::Subagent(id),
+                &cursor.turn_id,
+                cursor.event_seq,
+                cursor.completed,
+                now,
+            )?;
+            Ok(block_id)
         })
     }
 }
@@ -583,28 +626,6 @@ fn diagnose_non_running_or_overflow(
         }
     })?;
     Ok(SubagentStoreError::NudgeCountOverflow { id, current }.into())
-}
-
-fn query_running_subagent_ids(connection: &Connection) -> Result<Vec<SubagentId>, StoreError> {
-    let mut statement = connection
-        .prepare("SELECT id FROM subagents WHERE status = ?1 ORDER BY id ASC;")
-        .map_err(|source| StoreError::Query {
-            operation: "prepare running subagent ids",
-            source,
-        })?;
-    let rows = statement
-        .query_map(params![SubagentStatus::Running.as_str()], |row| {
-            row.get::<_, i64>(0).map(SubagentId::new)
-        })
-        .map_err(|source| StoreError::Query {
-            operation: "query running subagent ids",
-            source,
-        })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|source| StoreError::Query {
-            operation: "read running subagent id",
-            source,
-        })
 }
 
 fn require_subagent_row(

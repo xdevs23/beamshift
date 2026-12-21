@@ -11,14 +11,16 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use beamshift_actor::lock_unpoison;
-use beamshift_agent_protocol::SessionKey;
+use beamshift_agent_protocol::{AGENTD_MAX_RECONNECT_DELAY, SessionKey};
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError, ConfinedRoot};
 use beamshift_contracts::{
     HarnessId, ManagerNixProgressDto, ManagerOwningVmDto, ManagerOwningVmState, ManagerRunStage,
@@ -26,15 +28,16 @@ use beamshift_contracts::{
 };
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
-use beamshift_core::manager_session::{ManagerSessionStore, VmId};
-use beamshift_core::project::ProjectId;
+use beamshift_core::manager_session::{ManagerSessionRecord, ManagerSessionStore, VmId};
+use beamshift_core::project::{ProjectId, ProjectStore};
+use beamshift_core::subagent::{SubagentRun, SubagentStatus, SubagentStore};
 use beamshift_core::worktree::WorktreeId;
 use beamshift_daemon_protocol::run_dir::RunDirectory;
 use beamshift_isolated_vm::{
-    VmStopOutcome, VmToolchain, find_running_vms_for_workdir, find_running_vms_under_dir,
+    LiveVmEntry, VmStopOutcome, VmToolchain, find_running_vms_for_workdir, scan_live_vm_entries,
     stop_vm_async, try_is_vm_running,
 };
-use beamshift_store::SqliteStore;
+use beamshift_store::{SqliteStore, StoreError, SubagentStoreError};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
@@ -50,6 +53,7 @@ use crate::dashboard::{HostMemorySample, read_host_memory_sample};
 use crate::fs_browse::path_has_control_chars;
 use crate::git_repos;
 use crate::harness_policy::HarnessPolicy;
+use crate::manager_runner::resolve_vm_launch_mode;
 use crate::mcp_auth::{McpAuthError, McpTokenBroker};
 use crate::private_files::{PreviousAccess, create_private_dir};
 
@@ -67,6 +71,8 @@ pub(crate) use beamshift_contracts::MANAGER_PROJECT_MOUNT_PATH;
 const MANAGER_WORKSPACES_DIR: &str = "manager-workspaces";
 const LAUNCHER_STDERR_TAIL_BYTES: usize = 8 * 1024;
 const LAUNCHER_STDERR_READ_CHUNK_BYTES: usize = 1024;
+const ADOPTED_RECONNECT_TIMEOUT: Duration =
+    Duration::from_secs(AGENTD_MAX_RECONNECT_DELAY.as_secs() * 2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProjectMountDir {
@@ -112,6 +118,11 @@ pub fn workspace_dir_for(data_dir: &Path, conv_id: ConversationId) -> PathBuf {
 }
 
 pub type BootStatusSink = Arc<dyn Fn(ManagerRunStatusDto) + Send + Sync>;
+pub type DeadAdoptedVmCallback =
+    Arc<dyn Fn(ConversationId) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+const FAILED_ADOPTED_SUBAGENT_REASON: &str =
+    "Subagent MCP credentials could not be restored after server restart.";
 
 #[derive(Debug)]
 pub enum ManagerVmError {
@@ -434,8 +445,24 @@ struct ManagedVmEntry {
     child: Option<Child>,
     stderr_drain: Option<StderrDrainHandle>,
     launch_mode: Option<ValidatedLaunchMode>,
+    booting: bool,
     busy: bool,
+    adopted: bool,
+    adopted_at: Option<Instant>,
     last_active_at: Instant,
+}
+
+enum WarmVmAcquireOutcome {
+    Ready(ManagerVmLease),
+    ColdBoot { dead_adopted: bool },
+}
+
+struct AdoptionMetadata {
+    project_id: ProjectId,
+    conversation_kind: ConversationKind,
+    launch_mode: VmLaunchMode,
+    has_streaming_tails: bool,
+    running_subagents: Vec<SubagentRun>,
 }
 
 pub(super) struct IdleVmCandidate {
@@ -477,6 +504,7 @@ pub struct ManagerVmPool {
     in_flight_discovery: StdMutex<HashMap<Vec<HarnessId>, InFlightCatalogDiscovery>>,
     catalog_persist_lock: AsyncMutex<()>,
     discovery_tasks: TaskTracker,
+    on_dead_adopted_vm: StdMutex<Option<DeadAdoptedVmCallback>>,
     shutdown: CancellationToken,
 }
 
@@ -517,7 +545,17 @@ impl ManagerVmPool {
             in_flight_discovery: StdMutex::new(HashMap::new()),
             catalog_persist_lock: AsyncMutex::new(()),
             discovery_tasks: TaskTracker::new(),
+            on_dead_adopted_vm: StdMutex::new(None),
             shutdown: config.shutdown,
+        }
+    }
+
+    pub fn set_dead_adopted_vm_listener(&self, callback: DeadAdoptedVmCallback) {
+        if lock_unpoison(&self.on_dead_adopted_vm)
+            .replace(callback)
+            .is_some()
+        {
+            debug!("replaced dead adopted VM listener");
         }
     }
 
@@ -644,19 +682,46 @@ impl ManagerVmPool {
         }
 
         let conv_lock = self.conversation_lock(conv_id);
-        let conv_guard = tokio::select! {
-            () = cancel.cancelled() => return Err(ManagerVmLeaseError::Cancelled),
-            () = self.shutdown.cancelled() => return Err(ManagerVmLeaseError::Cancelled),
-            guard = conv_lock.lock() => guard,
+        let conv_guard = loop {
+            let guard = tokio::select! {
+                () = cancel.cancelled() => return Err(ManagerVmLeaseError::Cancelled),
+                () = self.shutdown.cancelled() => return Err(ManagerVmLeaseError::Cancelled),
+                guard = conv_lock.lock() => guard,
+            };
+            match self
+                .try_acquire_warm_vm_locked(
+                    conv_id,
+                    &workspace_dir,
+                    &session_dir,
+                    &validated_mode,
+                    cancel,
+                )
+                .await
+            {
+                Ok(WarmVmAcquireOutcome::Ready(lease)) => {
+                    drop(guard);
+                    return Ok(lease);
+                }
+                Ok(WarmVmAcquireOutcome::ColdBoot {
+                    dead_adopted: false,
+                }) => break guard,
+                Ok(WarmVmAcquireOutcome::ColdBoot { dead_adopted: true }) => {
+                    drop(guard);
+                    self.notify_dead_adopted_vm(conv_id).await;
+                    if cancel.is_cancelled() || self.shutdown.is_cancelled() {
+                        drop(conv_lock);
+                        self.prune_conversation_lock(conv_id);
+                        return Err(ManagerVmLeaseError::Cancelled);
+                    }
+                }
+                Err(err) => {
+                    drop(guard);
+                    drop(conv_lock);
+                    self.prune_conversation_lock(conv_id);
+                    return Err(err);
+                }
+            }
         };
-
-        if let Some(lease) = self
-            .try_acquire_warm_vm_locked(conv_id, &workspace_dir, &session_dir, &validated_mode)
-            .await
-        {
-            drop(conv_guard);
-            return Ok(lease);
-        }
         if cancel.is_cancelled() || self.shutdown.is_cancelled() {
             drop(conv_guard);
             return Err(ManagerVmLeaseError::Cancelled);
@@ -1091,27 +1156,159 @@ impl ManagerVmPool {
         guard
     }
 
+    pub async fn adopted_conversation_ids(&self) -> HashSet<ConversationId> {
+        self.vms
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(&conv_id, entry)| entry.adopted.then_some(conv_id))
+            .collect()
+    }
+
+    pub async fn take_adopted(&self, conv_id: ConversationId) -> bool {
+        let mut guard = self.vms.lock().await;
+        guard.get_mut(&conv_id).is_some_and(|entry| {
+            entry.adopted_at = None;
+            std::mem::replace(&mut entry.adopted, false)
+        })
+    }
+
+    pub async fn is_awaiting_adopted_reconnect(&self, conv_id: ConversationId) -> bool {
+        let is_adopted = self
+            .vms
+            .lock()
+            .await
+            .get(&conv_id)
+            .is_some_and(|entry| entry.adopted);
+        is_adopted
+            && self
+                .agentd
+                .connected_peer_for_conversation(conv_id)
+                .is_none()
+    }
+
+    async fn notify_dead_adopted_vm(&self, conv_id: ConversationId) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let listener = lock_unpoison(&self.on_dead_adopted_vm).clone();
+        if let Some(callback) = listener {
+            callback(conv_id).await;
+        }
+    }
+
+    pub(super) async fn sweep_dead_adopted_vms(&self) {
+        let candidates: Vec<ConversationId> = {
+            let guard = self.vms.lock().await;
+            guard
+                .iter()
+                .filter_map(|(&conv_id, entry)| {
+                    (entry.adopted
+                        && self
+                            .agentd
+                            .connected_peer_for_conversation(conv_id)
+                            .is_none())
+                    .then_some(conv_id)
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let mut dead_conv_ids = Vec::new();
+        for conv_id in candidates {
+            if self.shutdown.is_cancelled() {
+                return;
+            }
+            let conv_lock = self.conversation_lock(conv_id);
+            let Ok(conv_guard) = conv_lock.try_lock() else {
+                continue;
+            };
+            let adopted_state = {
+                let guard = self.vms.lock().await;
+                guard.get(&conv_id).and_then(|entry| {
+                    (entry.adopted
+                        && self
+                            .agentd
+                            .connected_peer_for_conversation(conv_id)
+                            .is_none())
+                    .then(|| (entry.vm_id.clone(), entry.adopted_at))
+                })
+            };
+            let Some((vm_id, adopted_at)) = adopted_state else {
+                drop(conv_guard);
+                drop(conv_lock);
+                continue;
+            };
+            let timed_out = adopted_at.is_some_and(|at| at.elapsed() >= ADOPTED_RECONNECT_TIMEOUT);
+            let workspace_dir = self.workspace_dir(conv_id);
+            let is_dead = timed_out
+                || matches!(
+                    check_adopted_vm_presence(vm_id.as_ref(), &workspace_dir).await,
+                    VmPresence::NotRunning
+                );
+            if is_dead
+                && self
+                    .agentd
+                    .connected_peer_for_conversation(conv_id)
+                    .is_none()
+            {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    timed_out,
+                    "adopted manager VM became unresponsive or exited before agentd reconnected; evicting and recovering"
+                );
+                if !self.evict_conversation_locked(conv_id).await {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        "dead adopted manager VM did not confirm clean eviction"
+                    );
+                }
+                dead_conv_ids.push(conv_id);
+            }
+            drop(conv_guard);
+            drop(conv_lock);
+            if is_dead {
+                self.prune_conversation_lock(conv_id);
+            }
+        }
+        for conv_id in dead_conv_ids {
+            if self.shutdown.is_cancelled() {
+                return;
+            }
+            self.notify_dead_adopted_vm(conv_id).await;
+        }
+    }
+
     pub async fn reconcile_startup(&self) {
         if self.shutdown.is_cancelled() {
             return;
         }
-        let store = Arc::clone(&self.store);
-        let clear_outcome = task::spawn_blocking(move || store.clear_all_streaming_tails()).await;
-        match clear_outcome {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                error!(
-                    error = &err as &dyn Error,
-                    "failed to clear interrupted streaming tails on startup"
-                );
-            }
-            Err(err) => {
-                error!(%err, "startup streaming tail cleanup task ended abnormally");
-            }
-        }
+        let live_entries = match task::spawn_blocking(scan_live_vm_entries).await {
+            Ok(Ok(scan)) => Ok(scan.entries),
+            Ok(Err(err)) => Err(err),
+            Err(err) => Err(io::Error::other(err)),
+        };
+        self.reconcile_startup_with_live_vms(live_entries).await;
+    }
+
+    pub(crate) async fn reconcile_startup_with_live_vms(
+        &self,
+        live_entries_result: Result<Vec<LiveVmEntry>, io::Error>,
+    ) {
         if self.shutdown.is_cancelled() {
             return;
         }
+        let live_entries = match live_entries_result {
+            Ok(entries) => Some(entries),
+            Err(err) => {
+                warn!(
+                    %err,
+                    "failed to read VM registry during startup manager VM reconciliation"
+                );
+                None
+            }
+        };
 
         let store = Arc::clone(&self.store);
         let sessions =
@@ -1130,55 +1327,53 @@ impl ManagerVmPool {
                 }
             };
 
-        let mut conversation_ids = Vec::with_capacity(sessions.len());
-        {
-            let mut guard = self.vms.lock().await;
-            let now = Instant::now();
-            for session in sessions {
-                conversation_ids.push(session.conversation_id);
-                if guard
-                    .insert(
-                        session.conversation_id,
-                        ManagedVmEntry {
-                            vm_id: session.vm_id,
-                            child: None,
-                            stderr_drain: None,
-                            launch_mode: None,
-                            busy: false,
-                            last_active_at: now,
-                        },
-                    )
-                    .is_some()
-                {
-                    debug!(
-                        conversation_id = session.conversation_id.as_i64(),
-                        "replaced tracked manager VM entry during startup reconciliation"
-                    );
-                }
-            }
-        }
+        let mut adopted_conv_ids = HashSet::new();
+        let mut adopted_vm_ids = HashSet::new();
+        let mut adopted_subagent_ledger_ids = HashSet::new();
+        let mut dead_sessions = Vec::new();
 
-        let mut all_tracked_evicted = true;
-        for conv_id in conversation_ids {
+        for session in sessions {
             if self.shutdown.is_cancelled() {
                 return;
             }
-            if !self.evict_conversation(conv_id).await {
-                all_tracked_evicted = false;
+            let workspace_dir = self.workspace_dir(session.conversation_id);
+            let matched_live_vm = live_entries.as_deref().and_then(|entries| {
+                find_live_vm_id_for_session(entries, session.vm_id.as_ref(), &workspace_dir)
+            });
+            if let Some(live_vm_id) = matched_live_vm
+                && let Some(subagent_ledgers) =
+                    self.try_adopt_conversation_vm(&session, &live_vm_id).await
+            {
+                adopted_conv_ids.extend([session.conversation_id]);
+                adopted_vm_ids.extend([live_vm_id]);
+                adopted_subagent_ledger_ids.extend(subagent_ledgers);
+                continue;
             }
+            dead_sessions.push(session);
         }
+
+        let all_tracked_evicted = self.evict_dead_startup_sessions(dead_sessions).await;
         if self.shutdown.is_cancelled() {
             return;
         }
 
-        let orphans_reconciled = self.stop_orphan_manager_vms().await;
+        self.clear_non_adopted_streaming_tails(&adopted_conv_ids, &adopted_subagent_ledger_ids)
+            .await;
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+
+        let orphans_reconciled = self
+            .stop_orphan_manager_vms(&adopted_vm_ids, live_entries.as_deref())
+            .await;
         if self.shutdown.is_cancelled() {
             return;
         }
 
         if all_tracked_evicted && orphans_reconciled {
             self.cleanup_stale_discovery_workspaces().await;
-            self.cleanup_orphan_conversation_dirs().await;
+            self.cleanup_orphan_conversation_dirs(&adopted_conv_ids)
+                .await;
         } else {
             warn!(
                 all_tracked_evicted,
@@ -1191,9 +1386,363 @@ impl ManagerVmPool {
         }
 
         self.sweep_stale_credentials().await;
+        if !adopted_conv_ids.is_empty() {
+            info!(
+                count = adopted_conv_ids.len(),
+                "adopted surviving manager VMs on startup"
+            );
+            self.bus.push(ChangeTopic::Ledger);
+        }
     }
 
-    async fn cleanup_orphan_conversation_dirs(&self) {
+    async fn evict_dead_startup_sessions(&self, dead_sessions: Vec<ManagerSessionRecord>) -> bool {
+        let mut dead_conv_ids = Vec::with_capacity(dead_sessions.len());
+        {
+            let mut guard = self.vms.lock().await;
+            let now = Instant::now();
+            for session in dead_sessions {
+                dead_conv_ids.push(session.conversation_id);
+                if guard
+                    .insert(
+                        session.conversation_id,
+                        ManagedVmEntry {
+                            vm_id: session.vm_id,
+                            child: None,
+                            stderr_drain: None,
+                            launch_mode: None,
+                            booting: false,
+                            busy: false,
+                            adopted: false,
+                            adopted_at: None,
+                            last_active_at: now,
+                        },
+                    )
+                    .is_some()
+                {
+                    debug!(
+                        conversation_id = session.conversation_id.as_i64(),
+                        "replaced tracked manager VM entry during startup reconciliation"
+                    );
+                }
+            }
+        }
+        let mut all_tracked_evicted = true;
+        for conv_id in dead_conv_ids {
+            if self.shutdown.is_cancelled() {
+                return false;
+            }
+            if !self.evict_conversation(conv_id).await {
+                all_tracked_evicted = false;
+            }
+        }
+        all_tracked_evicted
+    }
+
+    async fn load_adoption_metadata(&self, conv_id: ConversationId) -> Option<AdoptionMetadata> {
+        let store = Arc::clone(&self.store);
+        match task::spawn_blocking(move || {
+            let Some(conversation) = store.get_conversation(conv_id)? else {
+                return Ok(None);
+            };
+            let Some(project) = store.get_project(&conversation.project_id)? else {
+                return Ok(None);
+            };
+            let has_streaming_tails = !store.list_streaming_tails(conv_id)?.is_empty();
+            let mut running_subagents: Vec<_> = store
+                .list_subagents_for_conversation(conv_id)?
+                .into_iter()
+                .filter(|run| run.status == SubagentStatus::Running)
+                .collect();
+            running_subagents.sort_by_key(|run| (run.depth, run.id));
+            let launch_mode = match resolve_vm_launch_mode(
+                &store,
+                &project,
+                conv_id,
+                conversation.kind,
+                conversation.worktree_id.as_ref(),
+            ) {
+                Ok(mode) => mode,
+                Err(err) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to resolve launch mode while adopting surviving VM; rejecting adoption"
+                    );
+                    return Ok(None);
+                }
+            };
+            Ok::<_, StoreError>(Some(AdoptionMetadata {
+                project_id: project.id,
+                conversation_kind: conversation.kind,
+                launch_mode,
+                has_streaming_tails,
+                running_subagents,
+            }))
+        })
+        .await
+        {
+            Ok(Ok(data)) => data,
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to load conversation metadata while adopting surviving VM"
+                );
+                None
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "loading conversation metadata task failed while adopting surviving VM"
+                );
+                None
+            }
+        }
+    }
+
+    async fn adopt_conversation_credentials(
+        &self,
+        conv_id: ConversationId,
+        expected_project_id: &ProjectId,
+        expected_kind: ConversationKind,
+        live_vm_id: &str,
+    ) -> bool {
+        if !self.agentd.adopt_conversation(conv_id).await {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                vm_id = live_vm_id,
+                "could not adopt persisted agentd credential for surviving VM; evicting"
+            );
+            return false;
+        }
+        match self
+            .mcp_auth
+            .adopt_conversation(conv_id, expected_project_id, expected_kind)
+            .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    vm_id = live_vm_id,
+                    "missing persisted MCP credential for surviving VM; evicting"
+                );
+                false
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    vm_id = live_vm_id,
+                    error = &err as &dyn Error,
+                    "invalid persisted MCP credential for surviving VM; evicting"
+                );
+                false
+            }
+        }
+    }
+
+    async fn adopt_running_subagent_configs(
+        &self,
+        conv_id: ConversationId,
+        running_subagents: &[SubagentRun],
+    ) -> Vec<ConversationId> {
+        let sessions_root = self.sessions_root();
+        let mut adopted_ledgers = Vec::with_capacity(running_subagents.len());
+        let mut failed_subagents = Vec::new();
+        for run in running_subagents {
+            match self
+                .mcp_auth
+                .adopt_subagent_config(
+                    conv_id,
+                    run.parent_subagent_id,
+                    run.id,
+                    &run.project_id,
+                    run.depth,
+                    &sessions_root,
+                )
+                .await
+            {
+                Ok(true) => adopted_ledgers.push(run.ledger_conversation_id),
+                Ok(false) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        subagent_id = run.id.as_i64(),
+                        "missing persisted MCP config for running subagent during adoption; failing subagent"
+                    );
+                    failed_subagents.push((run.id, run.ledger_conversation_id));
+                }
+                Err(err) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        subagent_id = run.id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to adopt persisted MCP config for running subagent; failing subagent"
+                    );
+                    failed_subagents.push((run.id, run.ledger_conversation_id));
+                }
+            }
+        }
+        if !failed_subagents.is_empty() {
+            let store = Arc::clone(&self.store);
+            match task::spawn_blocking(move || -> Result<(), StoreError> {
+                for (subagent_id, ledger_conv_id) in failed_subagents {
+                    match store.fail_subagent(subagent_id, FAILED_ADOPTED_SUBAGENT_REASON) {
+                        Ok(_) => store.clear_streaming_tails(ledger_conv_id)?,
+                        Err(StoreError::Subagent(
+                            SubagentStoreError::AlreadyTerminal { .. }
+                            | SubagentStoreError::NotFound { .. },
+                        )) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(())
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to mark unadopted subagents failed in store"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        %err,
+                        "task marking unadopted subagents failed ended abnormally"
+                    );
+                }
+            }
+        }
+        adopted_ledgers
+    }
+
+    async fn try_adopt_conversation_vm(
+        &self,
+        session: &ManagerSessionRecord,
+        live_vm_id: &str,
+    ) -> Option<Vec<ConversationId>> {
+        let conv_id = session.conversation_id;
+        let metadata = self.load_adoption_metadata(conv_id).await?;
+        let validated_mode = match self
+            .validate_launch_mode(&metadata.project_id, &metadata.launch_mode)
+            .await
+        {
+            Ok(validated) => validated,
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    vm_id = live_vm_id,
+                    error = &err as &dyn Error,
+                    "failed to validate launch mode while adopting surviving VM; rejecting adoption"
+                );
+                return None;
+            }
+        };
+        if !self
+            .adopt_conversation_credentials(
+                conv_id,
+                &metadata.project_id,
+                metadata.conversation_kind,
+                live_vm_id,
+            )
+            .await
+        {
+            return None;
+        }
+        let adopted_subagent_ledgers = self
+            .adopt_running_subagent_configs(conv_id, &metadata.running_subagents)
+            .await;
+
+        let initially_busy = metadata.has_streaming_tails || !adopted_subagent_ledgers.is_empty();
+        let vm_id_typed = VmId::new(live_vm_id.to_owned());
+        let now = Instant::now();
+        {
+            let mut guard = self.vms.lock().await;
+            if guard
+                .insert(
+                    conv_id,
+                    ManagedVmEntry {
+                        vm_id: Some(vm_id_typed.clone()),
+                        child: None,
+                        stderr_drain: None,
+                        launch_mode: Some(validated_mode),
+                        booting: false,
+                        busy: initially_busy,
+                        adopted: true,
+                        adopted_at: Some(now),
+                        last_active_at: now,
+                    },
+                )
+                .is_some()
+            {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    "replaced tracked manager VM entry while adopting surviving VM"
+                );
+            }
+        }
+        if session.vm_id.as_ref().map(VmId::as_str) != Some(live_vm_id) {
+            self.persist_vm_id(conv_id, &vm_id_typed).await;
+        }
+        Some(adopted_subagent_ledgers)
+    }
+
+    async fn clear_non_adopted_streaming_tails(
+        &self,
+        adopted_conv_ids: &HashSet<ConversationId>,
+        adopted_subagent_ledger_ids: &HashSet<ConversationId>,
+    ) {
+        if adopted_conv_ids.is_empty() && adopted_subagent_ledger_ids.is_empty() {
+            let store = Arc::clone(&self.store);
+            match task::spawn_blocking(move || store.clear_all_streaming_tails()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    error!(
+                        error = &err as &dyn Error,
+                        "failed to clear interrupted streaming tails on startup"
+                    );
+                }
+                Err(err) => {
+                    error!(%err, "startup streaming tail cleanup task ended abnormally");
+                }
+            }
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let preserved: HashSet<ConversationId> = adopted_conv_ids
+            .iter()
+            .chain(adopted_subagent_ledger_ids.iter())
+            .copied()
+            .collect();
+        match task::spawn_blocking(move || -> Result<(), beamshift_store::StoreError> {
+            let conversations = store.list_all_conversations()?;
+            for conv in conversations {
+                if !preserved.contains(&conv.id) {
+                    store.clear_streaming_tails(conv.id)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                error!(
+                    error = &err as &dyn Error,
+                    "failed to clear non-adopted streaming tails on startup"
+                );
+            }
+            Err(err) => {
+                error!(%err, "startup non-adopted streaming tail cleanup task ended abnormally");
+            }
+        }
+    }
+
+    async fn cleanup_orphan_conversation_dirs(&self, adopted_conv_ids: &HashSet<ConversationId>) {
         let store = Arc::clone(&self.store);
         let existing_ids: HashSet<ConversationId> =
             match task::spawn_blocking(move || store.list_all_conversations()).await {
@@ -1238,7 +1787,7 @@ impl ManagerVmPool {
             if self.shutdown.is_cancelled() {
                 return;
             }
-            if existing_ids.contains(&conv_id) {
+            if existing_ids.contains(&conv_id) || adopted_conv_ids.contains(&conv_id) {
                 continue;
             }
             let store = Arc::clone(&self.store);
@@ -1279,23 +1828,16 @@ impl ManagerVmPool {
         }
     }
 
-    async fn stop_orphan_manager_vms(&self) -> bool {
-        let workspaces_root = self.workspaces_root();
-        let orphan_vm_ids = match task::spawn_blocking(move || {
-            find_running_vms_under_dir(&workspaces_root)
-        })
-        .await
-        {
-            Ok(Ok(ids)) => ids,
-            Ok(Err(err)) => {
-                warn!(%err, "failed to read VM registry during startup orphan manager VM scan");
-                return false;
-            }
-            Err(err) => {
-                warn!(%err, "startup orphan manager VM scan task ended abnormally");
-                return false;
-            }
+    async fn stop_orphan_manager_vms(
+        &self,
+        adopted_vm_ids: &HashSet<String>,
+        live_entries: Option<&[LiveVmEntry]>,
+    ) -> bool {
+        let Some(entries) = live_entries else {
+            return false;
         };
+        let workspaces_root = self.workspaces_root();
+        let orphan_vm_ids = find_orphan_vm_ids_under_dir(entries, &workspaces_root, adopted_vm_ids);
         let mut all_stopped = true;
         for vm_id in orphan_vm_ids {
             if self.shutdown.is_cancelled() {
@@ -1381,18 +1923,31 @@ impl ManagerVmPool {
         stopped
     }
 
-    pub async fn shutdown_all(&self) {
-        let conv_ids: Vec<ConversationId> = {
-            let guard = self.vms.lock().await;
-            let mut ids: Vec<ConversationId> = guard.keys().copied().collect();
-            ids.sort();
-            ids
+    pub async fn detach_for_shutdown(&self) {
+        let (booting_conv_ids, drains): (
+            Vec<ConversationId>,
+            Vec<(ConversationId, StderrDrainHandle)>,
+        ) = {
+            let mut guard = self.vms.lock().await;
+            let mut booting = Vec::new();
+            let mut drains = Vec::new();
+            for (&conv_id, entry) in guard.iter_mut() {
+                if entry.booting {
+                    booting.push(conv_id);
+                } else if let Some(drain) = entry.stderr_drain.take() {
+                    drains.push((conv_id, drain));
+                }
+            }
+            (booting, drains)
         };
-        for conv_id in conv_ids {
+        for (conv_id, drain) in drains {
+            abort_stderr_drain(Some(conv_id), Some(drain)).await;
+        }
+        for conv_id in booting_conv_ids {
             if !self.evict_conversation(conv_id).await {
                 warn!(
                     conversation_id = conv_id.as_i64(),
-                    "manager VM did not confirm stop during shutdown"
+                    "in-flight booting manager VM did not confirm stop during shutdown detach"
                 );
             }
         }
@@ -1400,7 +1955,6 @@ impl ManagerVmPool {
             debug!("catalog discovery task tracker was already closed");
         }
         self.discovery_tasks.wait().await;
-        hostdo_deny::remove_socket_file(&self.deny_socket_path);
     }
 
     async fn idle_candidates_oldest_first(
@@ -1525,33 +2079,41 @@ impl ManagerVmPool {
         workspace_dir: &Path,
         session_dir: &Path,
         launch_mode: &ValidatedLaunchMode,
-    ) -> Option<ManagerVmLease> {
+        cancel: &CancellationToken,
+    ) -> Result<WarmVmAcquireOutcome, ManagerVmLeaseError> {
         let mut needs_cleanup = false;
+        let mut adopted_wait: Option<(Option<VmId>, Instant)> = None;
         {
             let mut guard = self.vms.lock().await;
             if let Some(entry) = guard.get_mut(&conv_id) {
-                let mode_matches = entry.launch_mode.as_ref() == Some(launch_mode);
-                if mode_matches
+                let mode_compatible = entry.launch_mode.as_ref() == Some(launch_mode);
+                if mode_compatible
                     && let Some(peer_id) = self.agentd.connected_peer_for_conversation(conv_id)
                 {
+                    entry.adopted_at = None;
                     entry.busy = true;
                     entry.last_active_at = Instant::now();
-                    return Some(ManagerVmLease {
+                    return Ok(WarmVmAcquireOutcome::Ready(ManagerVmLease {
                         peer_id,
                         vm_id: entry.vm_id.clone(),
                         workspace_dir: workspace_dir.to_path_buf(),
                         session_dir: session_dir.to_path_buf(),
                         mounted_git_dir: launch_mode.mounted_git_dir(),
                         mounted_project_dir: launch_mode.mounted_project_dir(),
-                    });
+                    }));
                 }
-                if !mode_matches {
-                    info!(
-                        conversation_id = conv_id.as_i64(),
-                        "VM launch mode or mounts changed; evicting warm VM for fresh boot"
-                    );
+                if mode_compatible && entry.adopted {
+                    let adopted_at = entry.adopted_at.unwrap_or(entry.last_active_at);
+                    adopted_wait = Some((entry.vm_id.clone(), adopted_at));
+                } else {
+                    if !mode_compatible {
+                        info!(
+                            conversation_id = conv_id.as_i64(),
+                            "VM launch mode or mounts changed; evicting warm VM for fresh boot"
+                        );
+                    }
+                    needs_cleanup = true;
                 }
-                needs_cleanup = true;
             } else if self
                 .agentd
                 .connected_peer_for_conversation(conv_id)
@@ -1560,13 +2122,109 @@ impl ManagerVmPool {
                 needs_cleanup = true;
             }
         }
+        let mut dead_adopted = false;
+        if let Some((adopted_vm_id, adopted_at)) = adopted_wait {
+            if let Some(peer_id) = self
+                .wait_for_adopted_peer(
+                    conv_id,
+                    adopted_vm_id.as_ref(),
+                    adopted_at,
+                    workspace_dir,
+                    cancel,
+                )
+                .await?
+            {
+                let mut guard = self.vms.lock().await;
+                let vm_id = if let Some(entry) = guard.get_mut(&conv_id) {
+                    entry.adopted_at = None;
+                    entry.busy = true;
+                    entry.last_active_at = Instant::now();
+                    entry.vm_id.clone()
+                } else {
+                    adopted_vm_id
+                };
+                return Ok(WarmVmAcquireOutcome::Ready(ManagerVmLease {
+                    peer_id,
+                    vm_id,
+                    workspace_dir: workspace_dir.to_path_buf(),
+                    session_dir: session_dir.to_path_buf(),
+                    mounted_git_dir: launch_mode.mounted_git_dir(),
+                    mounted_project_dir: launch_mode.mounted_project_dir(),
+                }));
+            }
+            dead_adopted = true;
+            needs_cleanup = true;
+        }
         if needs_cleanup && !self.evict_conversation_locked(conv_id).await {
             warn!(
                 conversation_id = conv_id.as_i64(),
                 "stale manager VM did not confirm stop before cold boot"
             );
         }
-        None
+        Ok(WarmVmAcquireOutcome::ColdBoot { dead_adopted })
+    }
+
+    async fn wait_for_adopted_peer(
+        &self,
+        conv_id: ConversationId,
+        vm_id: Option<&VmId>,
+        adopted_at: Instant,
+        workspace_dir: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Uuid>, ManagerVmLeaseError> {
+        if adopted_at.elapsed() >= ADOPTED_RECONNECT_TIMEOUT
+            || matches!(
+                check_adopted_vm_presence(vm_id, workspace_dir).await,
+                VmPresence::NotRunning
+            )
+        {
+            return Ok(self.agentd.connected_peer_for_conversation(conv_id));
+        }
+
+        let deadline = tokio::time::Instant::from_std(
+            adopted_at
+                .checked_add(ADOPTED_RECONNECT_TIMEOUT)
+                .unwrap_or_else(Instant::now),
+        );
+        let peer_wait = self.agentd.wait_for_conversation_peer(conv_id, cancel);
+        tokio::pin!(peer_wait);
+        let mut liveness_ticks = self.memory_samples.clone();
+        let mut liveness_closed = false;
+
+        loop {
+            tokio::select! {
+                () = self.shutdown.cancelled() => {
+                    return Err(ManagerVmLeaseError::Cancelled);
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    return Ok(self.agentd.connected_peer_for_conversation(conv_id));
+                }
+                peer_result = &mut peer_wait => {
+                    return peer_result.map(Some).map_err(|source| {
+                        if matches!(source, AgentdBridgeError::Cancelled)
+                            || cancel.is_cancelled()
+                            || self.shutdown.is_cancelled()
+                        {
+                            ManagerVmLeaseError::Cancelled
+                        } else {
+                            ManagerVmLeaseError::WaitForPeer { source }
+                        }
+                    });
+                }
+                tick = liveness_ticks.changed(), if !liveness_closed => {
+                    if tick.is_err() {
+                        liveness_closed = true;
+                        continue;
+                    }
+                    if matches!(
+                        check_adopted_vm_presence(vm_id, workspace_dir).await,
+                        VmPresence::NotRunning
+                    ) {
+                        return Ok(self.agentd.connected_peer_for_conversation(conv_id));
+                    }
+                }
+            }
+        }
     }
 
     async fn reserve_booting_entry(
@@ -1583,7 +2241,10 @@ impl ManagerVmPool {
                     child: None,
                     stderr_drain: None,
                     launch_mode: Some(launch_mode),
+                    booting: true,
                     busy: true,
+                    adopted: false,
+                    adopted_at: None,
                     last_active_at: Instant::now(),
                 },
             )
@@ -1628,7 +2289,10 @@ impl ManagerVmPool {
                         child,
                         stderr_drain,
                         launch_mode: Some(launch_mode),
+                        booting: false,
                         busy: true,
+                        adopted: false,
+                        adopted_at: None,
                         last_active_at: Instant::now(),
                     },
                 )
@@ -2041,7 +2705,10 @@ impl ManagerVmPool {
                     child: None,
                     stderr_drain: None,
                     launch_mode: None,
+                    booting: false,
                     busy: false,
+                    adopted: false,
+                    adopted_at: None,
                     last_active_at: Instant::now(),
                 },
             )
@@ -2332,6 +2999,31 @@ enum VmPresence {
     Running,
     NotRunning,
     Unknown,
+}
+
+async fn check_adopted_vm_presence(vm_id: Option<&VmId>, workspace_dir: &Path) -> VmPresence {
+    if let Some(vm_id) = vm_id {
+        let vm_id_owned = vm_id.as_str().to_owned();
+        return match task::spawn_blocking(move || try_is_vm_running(&vm_id_owned)).await {
+            Ok(Ok(true)) => VmPresence::Running,
+            Ok(Ok(false)) => VmPresence::NotRunning,
+            Ok(Err(err)) => {
+                warn!(
+                    %err,
+                    "failed to read VM registry while checking adopted manager VM liveness"
+                );
+                VmPresence::Unknown
+            }
+            Err(err) => {
+                warn!(
+                    %err,
+                    "adopted manager VM liveness check task ended abnormally"
+                );
+                VmPresence::Unknown
+            }
+        };
+    }
+    check_running_vm_for_workdir(workspace_dir).await
 }
 
 async fn check_running_vm_for_workdir(workspace_dir: &Path) -> VmPresence {
@@ -2651,6 +3343,58 @@ pub(super) async fn terminate_launcher_child(conv_id: Option<ConversationId>, mu
     }
 }
 
+fn find_live_vm_id_for_session(
+    entries: &[LiveVmEntry],
+    persisted_vm_id: Option<&VmId>,
+    workspace_dir: &Path,
+) -> Option<String> {
+    if let Some(vm_id) = persisted_vm_id
+        && entries.iter().any(|entry| entry.id == vm_id.as_str())
+    {
+        return Some(vm_id.as_str().to_owned());
+    }
+    let target = workspace_dir.to_str()?;
+    if target.is_empty() {
+        return None;
+    }
+    let canonical_target = fs::canonicalize(workspace_dir).ok();
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let actual = entry.project_path.as_deref()?;
+            let matched = actual == target
+                || canonical_target.as_deref().is_some_and(|target_canon| {
+                    fs::canonicalize(actual).is_ok_and(|actual_canon| actual_canon == target_canon)
+                });
+            matched.then(|| entry.id.clone())
+        })
+        .min()
+}
+
+fn find_orphan_vm_ids_under_dir(
+    entries: &[LiveVmEntry],
+    parent_dir: &Path,
+    adopted_vm_ids: &HashSet<String>,
+) -> Vec<String> {
+    let canonical_parent = fs::canonicalize(parent_dir).ok();
+    let mut matches: Vec<String> = entries
+        .iter()
+        .filter(|entry| !adopted_vm_ids.contains(&entry.id))
+        .filter_map(|entry| {
+            let actual = entry.project_path.as_deref()?;
+            let actual_path = Path::new(actual);
+            let direct_match = actual_path.starts_with(parent_dir);
+            let canonical_match = canonical_parent.as_deref().is_some_and(|parent| {
+                fs::canonicalize(actual_path).is_ok_and(|canonical| canonical.starts_with(parent))
+            });
+            (direct_match || canonical_match).then(|| entry.id.clone())
+        })
+        .collect();
+    matches.sort();
+    matches.dedup();
+    matches
+}
+
 fn conversation_dir_name(conv_id: ConversationId) -> String {
     format!("conv-{}", conv_id.as_i64())
 }
@@ -2874,7 +3618,7 @@ pub(crate) mod test_support {
         conv_id: ConversationId,
         busy: bool,
     ) {
-        insert_tracked_vm_entry(pool, conv_id, None, busy).await;
+        insert_tracked_vm_entry(pool, conv_id, None, busy, false).await;
     }
 
     pub(crate) async fn insert_tracked_vm_with_id(
@@ -2883,7 +3627,16 @@ pub(crate) mod test_support {
         vm_id: VmId,
         busy: bool,
     ) {
-        insert_tracked_vm_entry(pool, conv_id, Some(vm_id), busy).await;
+        insert_tracked_vm_entry(pool, conv_id, Some(vm_id), busy, false).await;
+    }
+
+    pub(crate) async fn insert_adopted_vm_with_id(
+        pool: &ManagerVmPool,
+        conv_id: ConversationId,
+        vm_id: VmId,
+        busy: bool,
+    ) {
+        insert_tracked_vm_entry(pool, conv_id, Some(vm_id), busy, true).await;
     }
 
     async fn insert_tracked_vm_entry(
@@ -2891,8 +3644,10 @@ pub(crate) mod test_support {
         conv_id: ConversationId,
         vm_id: Option<VmId>,
         busy: bool,
+        adopted: bool,
     ) {
         let mut guard = pool.vms.lock().await;
+        let now = Instant::now();
         let replaced = guard.insert(
             conv_id,
             ManagedVmEntry {
@@ -2900,8 +3655,11 @@ pub(crate) mod test_support {
                 child: None,
                 stderr_drain: None,
                 launch_mode: None,
+                booting: false,
                 busy,
-                last_active_at: Instant::now(),
+                adopted,
+                adopted_at: adopted.then_some(now),
+                last_active_at: now,
             },
         );
         tracing::debug!(
@@ -2915,6 +3673,30 @@ pub(crate) mod test_support {
     pub(crate) async fn is_vm_busy(pool: &ManagerVmPool, conv_id: ConversationId) -> Option<bool> {
         let guard = pool.vms.lock().await;
         guard.get(&conv_id).map(|entry| entry.busy)
+    }
+
+    impl ManagerVmPool {
+        pub async fn shutdown_all(&self) {
+            let conv_ids: Vec<ConversationId> = {
+                let guard = self.vms.lock().await;
+                let mut ids: Vec<ConversationId> = guard.keys().copied().collect();
+                ids.sort();
+                ids
+            };
+            for conv_id in conv_ids {
+                if !self.evict_conversation(conv_id).await {
+                    tracing::warn!(
+                        conversation_id = conv_id.as_i64(),
+                        "manager VM did not confirm stop during shutdown"
+                    );
+                }
+            }
+            if !self.discovery_tasks.close() {
+                tracing::debug!("catalog discovery task tracker was already closed");
+            }
+            self.discovery_tasks.wait().await;
+            super::hostdo_deny::remove_socket_file(&self.deny_socket_path);
+        }
     }
 }
 
@@ -3036,5 +3818,291 @@ mod launch_mode_tests {
             manager_envs.get(OsStr::new("BEAMSHIFT_GIT_REPO_DIR")),
             Some(&None)
         );
+    }
+
+    struct ProvisionedTestCreds {
+        live_mcp: PathBuf,
+        live_agentd: PathBuf,
+        dead_mcp: PathBuf,
+        dead_agentd: PathBuf,
+    }
+
+    struct AdoptVmFixtureInput<'a> {
+        temp_dir: &'a std::path::Path,
+        creds_dir: &'a std::path::Path,
+        store: &'a std::sync::Arc<beamshift_store::SqliteStore>,
+        harnesses: &'a std::sync::Arc<crate::harness_policy::HarnessPolicy>,
+        project_id: &'a beamshift_core::project::ProjectId,
+        live_conv_id: beamshift_core::ledger::ConversationId,
+        dead_conv_id: beamshift_core::ledger::ConversationId,
+        live_vm_id: &'a beamshift_core::manager_session::VmId,
+    }
+
+    async fn provision_and_detach_test_vms(
+        input: AdoptVmFixtureInput<'_>,
+    ) -> Result<ProvisionedTestCreds, Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_isolated_vm::VmToolchain;
+        use tokio::sync::watch;
+        use tokio_util::sync::CancellationToken;
+
+        use super::{ManagerVmPool, ManagerVmPoolConfig};
+        use crate::agentd_bridge::AgentdBroker;
+        use crate::bus::ChangeHub;
+        use crate::guest_credentials::GuestCredentials;
+        use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
+
+        let credentials = GuestCredentials::start(input.creds_dir.to_path_buf()).await?;
+        let signing_key = load_or_create_signing_key(input.temp_dir)?;
+        let mcp = Arc::new(McpTokenBroker::new(
+            String::from("http://127.0.0.1:0/mcp"),
+            signing_key,
+            credentials.handle(),
+        ));
+        let agentd = Arc::new(AgentdBroker::new(
+            String::from("ws://127.0.0.1:0/agentd"),
+            credentials.handle(),
+        ));
+        let live_mcp = mcp
+            .provision_manager_conversation(input.live_conv_id, input.project_id)
+            .await?;
+        let live_agentd = agentd.provision_conversation(input.live_conv_id).await?;
+        let dead_mcp = mcp
+            .provision_manager_conversation(input.dead_conv_id, input.project_id)
+            .await?;
+        let dead_agentd = agentd.provision_conversation(input.dead_conv_id).await?;
+
+        let (bus, tabs_signal) = ChangeHub::new();
+        let (mem_tx, mem_rx) = watch::channel(None);
+        let shutdown = CancellationToken::new();
+        let pool = ManagerVmPool::new(ManagerVmPoolConfig {
+            data_dir: input.temp_dir.to_path_buf(),
+            toolchain: VmToolchain::with_default_nix(),
+            store: Arc::clone(input.store),
+            harnesses: Arc::clone(input.harnesses),
+            bus: Arc::new(bus),
+            agentd: Arc::clone(&agentd),
+            mcp_auth: Arc::clone(&mcp),
+            memory_samples: mem_rx,
+            shutdown: shutdown.clone(),
+        });
+        super::test_support::insert_tracked_vm_with_id(
+            &pool,
+            input.live_conv_id,
+            input.live_vm_id.clone(),
+            true,
+        )
+        .await;
+        pool.detach_for_shutdown().await;
+        assert!(pool.owning_vm(input.live_conv_id).await.is_some());
+        assert!(
+            !pool
+                .adopted_conversation_ids()
+                .await
+                .contains(&input.live_conv_id)
+        );
+        assert!(live_mcp.exists() && live_agentd.exists());
+
+        shutdown.cancel();
+        agentd.shutdown();
+        credentials.shutdown().await;
+        drop((mem_tx, tabs_signal));
+        Ok(ProvisionedTestCreds {
+            live_mcp,
+            live_agentd,
+            dead_mcp,
+            dead_agentd,
+        })
+    }
+
+    fn seed_adopt_vm_store(
+        temp_dir: &std::path::Path,
+        project_root: &std::path::Path,
+        project_id: &beamshift_core::project::ProjectId,
+        live_vm_id: &beamshift_core::manager_session::VmId,
+        dead_vm_id: &beamshift_core::manager_session::VmId,
+    ) -> Result<
+        (
+            std::sync::Arc<beamshift_store::SqliteStore>,
+            beamshift_core::ledger::ConversationId,
+            beamshift_core::ledger::ConversationId,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        use std::sync::Arc;
+
+        use beamshift_contracts::HarnessId;
+        use beamshift_core::ledger::{LedgerStore, StreamId, StreamingDelta, StreamingKind};
+        use beamshift_core::manager_session::ManagerSessionStore;
+        use beamshift_core::project::{NewProject, ProjectSourceKind, ProjectStore};
+        use beamshift_store::SqliteStore;
+
+        let store = Arc::new(SqliteStore::open(temp_dir)?);
+        assert_eq!(
+            store
+                .create_project(&NewProject {
+                    id: project_id.clone(),
+                    name: String::from("Adopt VM"),
+                    root_path: project_root.to_string_lossy().into_owned(),
+                    source_kind: ProjectSourceKind::Local,
+                    remote_url: None,
+                })?
+                .id,
+            *project_id
+        );
+        let live_conv = store.create_conversation(project_id)?;
+        let dead_conv = store.create_conversation(project_id)?;
+        let pi = HarnessId::parse("pi")?;
+        for (conv_id, vm_id, stream) in [
+            (live_conv.id, live_vm_id, "s-live"),
+            (dead_conv.id, dead_vm_id, "s-dead"),
+        ] {
+            assert_eq!(
+                store
+                    .upsert_manager_session(conv_id, &pi, None, Some(vm_id))?
+                    .conversation_id,
+                conv_id
+            );
+            let tail = store.upsert_streaming_tail(
+                conv_id,
+                &StreamingDelta {
+                    stream_id: StreamId::new(stream),
+                    kind: StreamingKind::Text,
+                    delta: String::from("streaming"),
+                },
+            )?;
+            assert_eq!(tail.conversation_id, conv_id);
+        }
+        Ok((store, live_conv.id, dead_conv.id))
+    }
+
+    fn fake_live_vm_entry(
+        temp_dir: &std::path::Path,
+        vm_id: &beamshift_core::manager_session::VmId,
+        workspace: &std::path::Path,
+    ) -> beamshift_isolated_vm::LiveVmEntry {
+        beamshift_isolated_vm::LiveVmEntry {
+            path: temp_dir.join(format!("{}.json", vm_id.as_str())),
+            id: vm_id.as_str().to_owned(),
+            pid: Some(std::process::id()),
+            launcher: None,
+            entrypoint: None,
+            project_path: Some(workspace.to_string_lossy().into_owned()),
+            vm_dir: None,
+            file_server: None,
+            voidport_namespace: None,
+            voidport_control: None,
+            started_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn detach_for_shutdown_preserves_vms_and_reconcile_startup_adopts_live_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+        use std::sync::Arc;
+
+        use beamshift_core::ledger::LedgerStore;
+        use beamshift_core::manager_session::VmId;
+        use beamshift_core::project::ProjectId;
+        use beamshift_isolated_vm::VmToolchain;
+        use tokio::sync::watch;
+        use tokio_util::sync::CancellationToken;
+        use uuid::Uuid;
+
+        use super::{ManagerVmPool, ManagerVmPoolConfig};
+        use crate::agentd_bridge::AgentdBroker;
+        use crate::bus::ChangeHub;
+        use crate::guest_credentials::GuestCredentials;
+        use crate::harness_policy::test_support::test_harness_policy;
+        use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
+
+        let temp_dir = std::env::temp_dir().join(format!("beamshift-vm-adopt-{}", Uuid::new_v4()));
+        let project_root = temp_dir.join("project-repo");
+        fs::create_dir_all(&project_root)?;
+        let project_id = ProjectId::new("proj-adopt-vm");
+        let live_vm_id = VmId::new(String::from("vm-live-1"));
+        let dead_vm_id = VmId::new(String::from("vm-dead-2"));
+        let (store, live_conv_id, dead_conv_id) = seed_adopt_vm_store(
+            &temp_dir,
+            &project_root,
+            &project_id,
+            &live_vm_id,
+            &dead_vm_id,
+        )?;
+
+        let creds_dir = temp_dir.join("guest-credentials");
+        let harnesses = test_harness_policy()?;
+        let creds = provision_and_detach_test_vms(AdoptVmFixtureInput {
+            temp_dir: &temp_dir,
+            creds_dir: &creds_dir,
+            store: &store,
+            harnesses: &harnesses,
+            project_id: &project_id,
+            live_conv_id,
+            dead_conv_id,
+            live_vm_id: &live_vm_id,
+        })
+        .await?;
+
+        let restarted_creds = GuestCredentials::start(creds_dir).await?;
+        let restarted_mcp = Arc::new(McpTokenBroker::new(
+            String::from("http://127.0.0.1:0/mcp"),
+            load_or_create_signing_key(&temp_dir)?,
+            restarted_creds.handle(),
+        ));
+        let restarted_agentd = Arc::new(AgentdBroker::new(
+            String::from("ws://127.0.0.1:0/agentd"),
+            restarted_creds.handle(),
+        ));
+        let (bus, tabs_signal) = ChangeHub::new();
+        let (mem_tx, mem_rx) = watch::channel(None);
+        let shutdown = CancellationToken::new();
+        let restarted_pool = ManagerVmPool::new(ManagerVmPoolConfig {
+            data_dir: temp_dir.clone(),
+            toolchain: VmToolchain::with_default_nix(),
+            store: Arc::clone(&store),
+            harnesses,
+            bus: Arc::new(bus),
+            agentd: Arc::clone(&restarted_agentd),
+            mcp_auth: Arc::clone(&restarted_mcp),
+            memory_samples: mem_rx,
+            shutdown: shutdown.clone(),
+        });
+
+        let live_workspace = restarted_pool.workspace_dir(live_conv_id);
+        fs::create_dir_all(&live_workspace)?;
+        restarted_pool
+            .reconcile_startup_with_live_vms(Ok(vec![fake_live_vm_entry(
+                &temp_dir,
+                &live_vm_id,
+                &live_workspace,
+            )]))
+            .await;
+
+        let adopted = restarted_pool.adopted_conversation_ids().await;
+        assert!(adopted.contains(&live_conv_id) && !adopted.contains(&dead_conv_id));
+        assert_eq!(
+            super::test_support::is_vm_busy(&restarted_pool, live_conv_id).await,
+            Some(true)
+        );
+        assert!(creds.live_mcp.exists() && creds.live_agentd.exists());
+        assert!(!creds.dead_mcp.exists() && !creds.dead_agentd.exists());
+        assert!(!store.list_streaming_tails(live_conv_id)?.is_empty());
+        assert!(store.list_streaming_tails(dead_conv_id)?.is_empty());
+        let live_mcp_cfg: beamshift_guest_wire::McpBridgeConfig =
+            serde_json::from_slice(&fs::read(&creds.live_mcp)?)?;
+        assert!(restarted_mcp.authenticate(&live_mcp_cfg.token).is_ok());
+
+        shutdown.cancel();
+        restarted_pool.detach_for_shutdown().await;
+        restarted_agentd.shutdown();
+        restarted_creds.shutdown().await;
+        drop((mem_tx, tabs_signal));
+        if let Err(err) = fs::remove_dir_all(&temp_dir) {
+            tracing::warn!(path = %temp_dir.display(), %err, "failed to clean adopt VM test dir");
+        }
+        Ok(())
     }
 }

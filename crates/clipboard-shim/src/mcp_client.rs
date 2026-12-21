@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use beamshift_guest_wire::{MCP_CONFIG_ENV_VAR, MCP_CONFIG_FILE_NAME, McpBridgeConfig};
 use serde::Serialize;
@@ -16,6 +16,9 @@ use super::{
 };
 
 const MCP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const MCP_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const MCP_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(2);
+const MCP_DEFAULT_RETRY_BUDGET: Duration = Duration::from_secs(45);
 const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const JSONRPC_TRANSPORT_ERROR: i32 = -32000;
 const JSONRPC_INVALID_REQUEST: i32 = -32600;
@@ -179,29 +182,164 @@ fn read_bounded_line<R: BufRead>(
     Ok(LineRead::Line)
 }
 
+#[derive(Clone, Copy)]
+struct RetryPolicy {
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    budget: Duration,
+}
+
+const DEFAULT_RETRY_POLICY: RetryPolicy = RetryPolicy {
+    initial_backoff: MCP_RETRY_INITIAL_BACKOFF,
+    max_backoff: MCP_RETRY_MAX_BACKOFF,
+    budget: MCP_DEFAULT_RETRY_BUDGET,
+};
+
+enum McpAttemptError {
+    Transient,
+    Unauthorized(ShimError),
+    Permanent(ShimError),
+}
+
+fn is_midflight_disconnect_kind(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+    )
+}
+
+fn classify_mcp_error(err: ShimError) -> McpAttemptError {
+    match &err {
+        ShimError::Http { source } => match source.as_ref() {
+            ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => McpAttemptError::Transient,
+            ureq::Error::Io(io_err) if io_err.kind() == io::ErrorKind::ConnectionRefused => {
+                McpAttemptError::Transient
+            }
+            ureq::Error::Io(io_err) if is_midflight_disconnect_kind(io_err.kind()) => {
+                McpAttemptError::Permanent(ShimError::ServerDisconnected)
+            }
+            _ => McpAttemptError::Permanent(err),
+        },
+        ShimError::Io { source } if is_midflight_disconnect_kind(source.kind()) => {
+            McpAttemptError::Permanent(ShimError::ServerDisconnected)
+        }
+        ShimError::Server { status: 503, .. } => McpAttemptError::Transient,
+        ShimError::Server { status: 401, .. } => McpAttemptError::Unauthorized(err),
+        _ => McpAttemptError::Permanent(err),
+    }
+}
+
 fn send_with_reauth(
     cached_config: &mut Option<McpConfig>,
     body: &[u8],
 ) -> Result<Option<String>, ShimError> {
-    let config = if let Some(existing) = cached_config.as_ref() {
-        existing.clone()
-    } else {
-        let loaded = load_mcp_config()?;
-        *cached_config = Some(loaded.clone());
-        loaded
-    };
-    match post_mcp_json(&config, body) {
-        Err(ShimError::Server { status: 401, .. }) => {
-            let fresh = load_mcp_config()?;
+    send_with_retry(cached_config, body, DEFAULT_RETRY_POLICY, load_mcp_config)
+}
+
+fn reload_config_for_retry<F>(
+    cached_config: &mut Option<McpConfig>,
+    config: &mut McpConfig,
+    load_config: &mut F,
+) where
+    F: FnMut() -> Result<McpConfig, ShimError>,
+{
+    match load_config() {
+        Ok(fresh) => {
             *cached_config = Some(fresh.clone());
-            post_mcp_json(&fresh, body)
+            *config = fresh;
         }
-        other => other,
+        Err(reload_err) => {
+            write_stderr_line(format_args!(
+                "beamshift-mcp-stdio: failed to reload config during retry: {reload_err}"
+            ));
+        }
     }
 }
 
-pub(crate) fn post_mcp_json(config: &McpConfig, body: &[u8]) -> Result<Option<String>, ShimError> {
-    let agent = build_agent(RequestTimeouts::mcp(MCP_WRITE_TIMEOUT));
+fn sleep_within_budget(deadline: Instant, backoff: &mut Duration, max_backoff: Duration) -> bool {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    let sleep_for = (*backoff).min(remaining);
+    std::thread::sleep(sleep_for);
+    *backoff = backoff
+        .checked_mul(2)
+        .map_or(max_backoff, |next| next.min(max_backoff));
+    !deadline.saturating_duration_since(Instant::now()).is_zero()
+}
+
+fn send_with_retry<F>(
+    cached_config: &mut Option<McpConfig>,
+    body: &[u8],
+    policy: RetryPolicy,
+    mut load_config: F,
+) -> Result<Option<String>, ShimError>
+where
+    F: FnMut() -> Result<McpConfig, ShimError>,
+{
+    let mut config = if let Some(existing) = cached_config.as_ref() {
+        existing.clone()
+    } else {
+        let loaded = load_config()?;
+        *cached_config = Some(loaded.clone());
+        loaded
+    };
+
+    let deadline = Instant::now()
+        .checked_add(policy.budget)
+        .unwrap_or_else(Instant::now);
+    let mut backoff = policy.initial_backoff;
+    let mut attempted_immediate_reauth = false;
+    let mut last_retry_error = ShimError::ServerUnavailable;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_retry_error);
+        }
+        let connect_timeout = MCP_WRITE_TIMEOUT.min(remaining);
+        match post_mcp_json(&config, body, connect_timeout) {
+            Ok(response) => return Ok(response),
+            Err(err) => match classify_mcp_error(err) {
+                McpAttemptError::Permanent(permanent) => return Err(permanent),
+                McpAttemptError::Unauthorized(auth_err) => {
+                    let prev_token = config.token.clone();
+                    let prev_url = config.url.clone();
+                    reload_config_for_retry(cached_config, &mut config, &mut load_config);
+                    let changed = config.token != prev_token || config.url != prev_url;
+                    if changed && !attempted_immediate_reauth {
+                        attempted_immediate_reauth = true;
+                        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                            return Err(auth_err);
+                        }
+                        last_retry_error = auth_err;
+                        continue;
+                    }
+                    if !sleep_within_budget(deadline, &mut backoff, policy.max_backoff) {
+                        return Err(auth_err);
+                    }
+                    last_retry_error = auth_err;
+                    reload_config_for_retry(cached_config, &mut config, &mut load_config);
+                }
+                McpAttemptError::Transient => {
+                    if !sleep_within_budget(deadline, &mut backoff, policy.max_backoff) {
+                        return Err(ShimError::ServerUnavailable);
+                    }
+                    last_retry_error = ShimError::ServerUnavailable;
+                    reload_config_for_retry(cached_config, &mut config, &mut load_config);
+                }
+            },
+        }
+    }
+}
+
+pub(crate) fn post_mcp_json(
+    config: &McpConfig,
+    body: &[u8],
+    connect_timeout: Duration,
+) -> Result<Option<String>, ShimError> {
+    let agent = build_agent(RequestTimeouts::mcp(connect_timeout, MCP_WRITE_TIMEOUT));
     let mut response = agent
         .post(&config.url)
         .header("Authorization", &bearer_header(&config.token))
@@ -306,5 +444,352 @@ pub(crate) fn classify_incoming_id(input: &str) -> IncomingId {
                 IncomingId::Malformed
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fmt;
+    use std::io::{self, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::{McpConfig, RetryPolicy, send_with_retry};
+    use crate::ShimError;
+    use crate::tests::{join_mock_server, read_http_request};
+
+    #[derive(Debug)]
+    enum McpClientTestError {
+        Io(io::Error),
+        Shim(ShimError),
+        Assertion(&'static str),
+    }
+
+    impl fmt::Display for McpClientTestError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Io(err) => err.fmt(formatter),
+                Self::Shim(err) => err.fmt(formatter),
+                Self::Assertion(msg) => formatter.write_str(msg),
+            }
+        }
+    }
+
+    impl Error for McpClientTestError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            match self {
+                Self::Io(err) => Some(err),
+                Self::Shim(err) => Some(err),
+                Self::Assertion(_) => None,
+            }
+        }
+    }
+
+    impl From<io::Error> for McpClientTestError {
+        fn from(err: io::Error) -> Self {
+            Self::Io(err)
+        }
+    }
+
+    impl From<ShimError> for McpClientTestError {
+        fn from(err: ShimError) -> Self {
+            Self::Shim(err)
+        }
+    }
+
+    const FAST_RETRY_POLICY: RetryPolicy = RetryPolicy {
+        initial_backoff: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(40),
+        budget: Duration::from_millis(500),
+    };
+
+    #[test]
+    fn retries_503_until_server_recovers() -> Result<(), McpClientTestError> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+
+        let server = thread::spawn(move || -> Result<(), io::Error> {
+            let (mut s503, peer) = listener.accept()?;
+            assert!(peer.ip().is_loopback());
+            let first_req = read_http_request(&mut s503)?;
+            assert!(first_req.head.starts_with("POST /mcp "));
+            assert_eq!(server_attempts.fetch_add(1, Ordering::SeqCst), 0);
+            s503.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 10\r\nConnection: close\r\n\r\nrestarting",
+            )?;
+
+            let (mut ok_stream, peer) = listener.accept()?;
+            assert!(peer.ip().is_loopback());
+            let second_req = read_http_request(&mut ok_stream)?;
+            assert!(second_req.head.starts_with("POST /mcp "));
+            assert_eq!(server_attempts.fetch_add(1, Ordering::SeqCst), 1);
+            let reply = r#"{"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            ok_stream.write_all(response.as_bytes())?;
+            Ok(())
+        });
+
+        let config = McpConfig {
+            url: format!("http://{addr}/mcp"),
+            token: String::from("mcp-tok"),
+            events_url: None,
+            notify_enabled: true,
+        };
+        let mut cached = Some(config.clone());
+        let body = br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
+        let reply = send_with_retry(&mut cached, body, FAST_RETRY_POLICY, || Ok(config.clone()))?;
+        assert_eq!(
+            reply.as_deref(),
+            Some(r#"{"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#)
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        join_mock_server(server, "mock MCP 503 retry server")?;
+        Ok(())
+    }
+
+    #[test]
+    fn midflight_disconnect_after_request_is_not_retried() -> Result<(), McpClientTestError> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+
+        let server = thread::spawn(move || -> Result<(), io::Error> {
+            let (mut drop_stream, peer) = listener.accept()?;
+            assert!(peer.ip().is_loopback());
+            let req = read_http_request(&mut drop_stream)?;
+            assert!(req.head.starts_with("POST /mcp "));
+            assert_eq!(server_attempts.fetch_add(1, Ordering::SeqCst), 0);
+            drop(drop_stream);
+            Ok(())
+        });
+
+        let config = McpConfig {
+            url: format!("http://{addr}/mcp"),
+            token: String::from("mcp-tok"),
+            events_url: None,
+            notify_enabled: true,
+        };
+        let mut cached = Some(config.clone());
+        let Err(err) = send_with_retry(
+            &mut cached,
+            br#"{"jsonrpc":"2.0","id":8,"method":"tools/call"}"#,
+            FAST_RETRY_POLICY,
+            || Ok(config.clone()),
+        ) else {
+            return Err(McpClientTestError::Assertion(
+                "expected ServerDisconnected error",
+            ));
+        };
+        assert!(matches!(err, ShimError::ServerDisconnected));
+        assert_eq!(
+            err.to_string(),
+            "The workspace server disconnected while handling this request (it may be restarting). Check current state before retrying."
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        join_mock_server(server, "mock MCP disconnect server")?;
+        Ok(())
+    }
+
+    #[test]
+    fn retries_401_with_backoff_until_server_accepts_token() -> Result<(), McpClientTestError> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+
+        let server = thread::spawn(move || -> Result<(), io::Error> {
+            for expected_idx in 0..2 {
+                let (mut unauth, peer) = listener.accept()?;
+                assert!(peer.ip().is_loopback());
+                let req = read_http_request(&mut unauth)?;
+                assert!(req.head.starts_with("POST /mcp "));
+                assert_eq!(server_attempts.fetch_add(1, Ordering::SeqCst), expected_idx);
+                unauth.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized",
+                )?;
+            }
+
+            let (mut ok_stream, peer) = listener.accept()?;
+            assert!(peer.ip().is_loopback());
+            let req = read_http_request(&mut ok_stream)?;
+            assert!(req.head.starts_with("POST /mcp "));
+            assert_eq!(server_attempts.fetch_add(1, Ordering::SeqCst), 2);
+            let reply = r#"{"jsonrpc":"2.0","id":11,"result":{"authed":true}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            ok_stream.write_all(response.as_bytes())?;
+            Ok(())
+        });
+
+        let config = McpConfig {
+            url: format!("http://{addr}/mcp"),
+            token: String::from("mcp-tok"),
+            events_url: None,
+            notify_enabled: true,
+        };
+        let mut cached = Some(config.clone());
+        let reply = send_with_retry(
+            &mut cached,
+            br#"{"jsonrpc":"2.0","id":11,"method":"ping"}"#,
+            FAST_RETRY_POLICY,
+            || Ok(config.clone()),
+        )?;
+        assert_eq!(
+            reply.as_deref(),
+            Some(r#"{"jsonrpc":"2.0","id":11,"result":{"authed":true}}"#)
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        join_mock_server(server, "mock MCP 401 retry server")?;
+        Ok(())
+    }
+
+    #[test]
+    fn retries_connection_refused_and_reloads_config_for_recovered_server()
+    -> Result<(), McpClientTestError> {
+        let dead_listener = TcpListener::bind("127.0.0.1:0")?;
+        let dead_addr = dead_listener.local_addr()?;
+        drop(dead_listener);
+
+        let live_listener = TcpListener::bind("127.0.0.1:0")?;
+        let live_addr = live_listener.local_addr()?;
+        let server = thread::spawn(move || -> Result<(), io::Error> {
+            let (mut ok_stream, peer) = live_listener.accept()?;
+            assert!(peer.ip().is_loopback());
+            let req = read_http_request(&mut ok_stream)?;
+            assert!(req.head.starts_with("POST /mcp "));
+            let reply = r#"{"jsonrpc":"2.0","id":9,"result":{"recovered":true}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            ok_stream.write_all(response.as_bytes())?;
+            Ok(())
+        });
+
+        let stale_config = McpConfig {
+            url: format!("http://{dead_addr}/mcp"),
+            token: String::from("old-tok"),
+            events_url: None,
+            notify_enabled: true,
+        };
+        let fresh_config = McpConfig {
+            url: format!("http://{live_addr}/mcp"),
+            token: String::from("new-tok"),
+            events_url: None,
+            notify_enabled: true,
+        };
+        let mut cached = Some(stale_config);
+        let body = br#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#;
+        let reply = send_with_retry(&mut cached, body, FAST_RETRY_POLICY, || {
+            Ok(fresh_config.clone())
+        })?;
+        assert_eq!(
+            reply.as_deref(),
+            Some(r#"{"jsonrpc":"2.0","id":9,"result":{"recovered":true}}"#)
+        );
+
+        join_mock_server(server, "mock MCP reconnect server")?;
+        Ok(())
+    }
+
+    #[test]
+    fn permanent_errors_fail_immediately_without_retrying() -> Result<(), McpClientTestError> {
+        for (status, reason) in [
+            (400_u16, "Bad Request"),
+            (403_u16, "Forbidden"),
+            (502_u16, "Bad Gateway"),
+            (504_u16, "Gateway Timeout"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let server_attempts = Arc::clone(&attempts);
+
+            let server = thread::spawn(move || -> Result<(), io::Error> {
+                let (mut stream, peer) = listener.accept()?;
+                assert!(peer.ip().is_loopback());
+                let req = read_http_request(&mut stream)?;
+                assert!(req.head.starts_with("POST /mcp "));
+                assert_eq!(server_attempts.fetch_add(1, Ordering::SeqCst), 0);
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"
+                );
+                stream.write_all(resp.as_bytes())?;
+                Ok(())
+            });
+
+            let config = McpConfig {
+                url: format!("http://{addr}/mcp"),
+                token: String::from("mcp-tok"),
+                events_url: None,
+                notify_enabled: true,
+            };
+            let mut cached = Some(config.clone());
+            let result = send_with_retry(
+                &mut cached,
+                br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                FAST_RETRY_POLICY,
+                || Ok(config.clone()),
+            );
+            assert!(matches!(
+                result,
+                Err(ShimError::Server { status: got, .. }) if got == status
+            ));
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+            join_mock_server(server, "mock MCP permanent-error server")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exhausting_retry_budget_returns_restarting_message() -> Result<(), McpClientTestError> {
+        let dead_listener = TcpListener::bind("127.0.0.1:0")?;
+        let dead_addr = dead_listener.local_addr()?;
+        drop(dead_listener);
+
+        let config = McpConfig {
+            url: format!("http://{dead_addr}/mcp"),
+            token: String::from("mcp-tok"),
+            events_url: None,
+            notify_enabled: true,
+        };
+        let short_policy = RetryPolicy {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            budget: Duration::from_millis(50),
+        };
+        let mut cached = Some(config.clone());
+        let Err(err) = send_with_retry(
+            &mut cached,
+            br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            short_policy,
+            || Ok(config.clone()),
+        ) else {
+            return Err(McpClientTestError::Assertion(
+                "expected ServerUnavailable error",
+            ));
+        };
+        assert!(matches!(err, ShimError::ServerUnavailable));
+        assert_eq!(
+            err.to_string(),
+            "The workspace server is currently restarting or offline. Wait for it to come back online before retrying."
+        );
+        Ok(())
     }
 }

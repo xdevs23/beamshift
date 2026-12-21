@@ -12,10 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use beamshift_actor::lock_unpoison;
-use beamshift_agent_protocol::{SessionKey, StartSessionSpec};
+use beamshift_agent_protocol::{LiveSessionSnapshot, SessionKey, StartSessionSpec};
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::board::MAX_AUTHOR_LABEL_CHARS;
@@ -32,7 +32,7 @@ use beamshift_core::subagent::{
     SubagentStatus, SubagentStore, normalize_workspace_subdir, validate_result_submission,
 };
 use beamshift_store::{SqliteStore, StoreError, SubagentStoreError};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -57,7 +57,10 @@ use crate::mcp_auth::McpTokenBroker;
 pub use error::SubagentRuntimeError;
 
 use prompt::build_subagent_system_prompt;
-use runner::{SubagentLaunch, run_subagent_lifecycle};
+use runner::{
+    SubagentLaunch, SubagentReattachLaunch, run_reattached_subagent_lifecycle,
+    run_subagent_lifecycle,
+};
 
 const RESTART_FAILED_SUBAGENT_REASON: &str = "Interrupted by server restart.";
 const EMPTY_TURN_FAILURE_MESSAGE: &str = "Harness turn failed without an error message.";
@@ -126,9 +129,39 @@ struct SpawnCallerContext {
 #[derive(Default)]
 struct SubagentRuntimeState {
     active: HashMap<SubagentId, ActiveSubagentHandle>,
+    spawning_subagents: HashSet<SubagentId>,
     stopping_conversations: HashMap<ConversationId, usize>,
     pending_child_deliveries: HashMap<SubagentId, usize>,
     shutting_down: bool,
+}
+
+struct SpawningSubagentGuard {
+    state: Arc<StdMutex<SubagentRuntimeState>>,
+    subagent_id: SubagentId,
+    armed: bool,
+}
+
+impl SpawningSubagentGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SpawningSubagentGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if lock_unpoison(&self.state)
+            .spawning_subagents
+            .remove(&self.subagent_id)
+        {
+            debug!(
+                subagent_id = self.subagent_id.as_i64(),
+                "cleared spawning subagent guard on drop"
+            );
+        }
+    }
 }
 
 struct StoppingConversationGuard<'a> {
@@ -270,7 +303,20 @@ impl Drop for PendingChildDeliveryGuard {
     }
 }
 
+pub(crate) const SUBAGENT_SESSION_KEY_PREFIX: &str = "subagent-";
+
+#[must_use]
+pub(crate) fn parse_subagent_session_key(session_key: &SessionKey) -> Option<SubagentId> {
+    session_key
+        .as_str()
+        .strip_prefix(SUBAGENT_SESSION_KEY_PREFIX)?
+        .parse::<i64>()
+        .ok()
+        .map(SubagentId::new)
+}
+
 pub struct SubagentManager {
+    self_weak: Weak<Self>,
     store: Arc<SqliteStore>,
     harnesses: Arc<HarnessPolicy>,
     bus: Arc<ChangeHub>,
@@ -278,16 +324,19 @@ pub struct SubagentManager {
     mcp_auth: Arc<McpTokenBroker>,
     manager_vms: Arc<ManagerVmPool>,
     manager_runner: Arc<ManagerRunner>,
-    state: StdMutex<SubagentRuntimeState>,
+    state: Arc<StdMutex<SubagentRuntimeState>>,
+    reconcile_lock: RwLock<()>,
     active_revision: watch::Sender<u64>,
     tasks: TaskTracker,
+    detach_signal: CancellationToken,
     shutdown: CancellationToken,
 }
 
 impl SubagentManager {
     #[must_use]
     pub fn new(config: SubagentManagerConfig) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|self_weak| Self {
+            self_weak: self_weak.clone(),
             store: config.store,
             harnesses: config.harnesses,
             bus: config.bus,
@@ -295,11 +344,17 @@ impl SubagentManager {
             mcp_auth: config.mcp_auth,
             manager_vms: config.manager_vms,
             manager_runner: config.manager_runner,
-            state: StdMutex::new(SubagentRuntimeState::default()),
+            state: Arc::new(StdMutex::new(SubagentRuntimeState::default())),
+            reconcile_lock: RwLock::new(()),
             active_revision: watch::Sender::new(0_u64),
             tasks: TaskTracker::new(),
+            detach_signal: CancellationToken::new(),
             shutdown: config.shutdown,
         })
+    }
+
+    pub fn begin_detach_for_shutdown(&self) {
+        self.detach_signal.cancel();
     }
 
     fn notify_active_changed(&self) {
@@ -330,12 +385,26 @@ impl SubagentManager {
         if self.shutdown.is_cancelled() {
             return;
         }
+        let adopted = self.manager_vms.adopted_conversation_ids().await;
         let store = Arc::clone(&self.store);
         let recovered = task::spawn_blocking(move || -> Result<Vec<SubagentRun>, StoreError> {
-            let failed =
-                store.mark_running_subagents_failed_on_startup(RESTART_FAILED_SUBAGENT_REASON)?;
-            for run in &failed {
-                store.clear_streaming_tails(run.ledger_conversation_id)?;
+            let running = store.list_running_subagents()?;
+            let mut failed = Vec::new();
+            for run in running {
+                if adopted.contains(&run.parent_conversation_id) {
+                    continue;
+                }
+                match store.fail_subagent(run.id, RESTART_FAILED_SUBAGENT_REASON) {
+                    Ok(updated) => {
+                        store.clear_streaming_tails(updated.ledger_conversation_id)?;
+                        failed.push(updated);
+                    }
+                    Err(StoreError::Subagent(
+                        SubagentStoreError::AlreadyTerminal { .. }
+                        | SubagentStoreError::NotFound { .. },
+                    )) => {}
+                    Err(err) => return Err(err),
+                }
             }
             Ok(failed)
         })
@@ -434,7 +503,7 @@ impl SubagentManager {
             .conversation_vm_paths(validated.new_run.parent_conversation_id)
             .await;
 
-        let run = self
+        let (run, mut spawn_guard) = self
             .create_subagent_record(validated.new_run, validated.config.clone())
             .await?;
         self.bus.push(ChangeTopic::Ledger);
@@ -484,7 +553,10 @@ impl SubagentManager {
 
         let (cancel, steering_rx, done_tx) =
             match self.register_active_subagent(&run, validated.peer_id, &session_key) {
-                Ok(channels) => channels,
+                Ok(channels) => {
+                    spawn_guard.disarm();
+                    channels
+                }
                 Err(err) => {
                     self.cleanup_failed_spawn(run.id, &err.to_string()).await;
                     return Err(err);
@@ -610,7 +682,7 @@ impl SubagentManager {
         ),
         SubagentRuntimeError,
     > {
-        let cancel = self.shutdown.child_token();
+        let cancel = CancellationToken::new();
         let (steering_tx, steering_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = watch::channel(false);
         let mut state = lock_unpoison(&self.state);
@@ -651,6 +723,12 @@ impl SubagentManager {
             warn!(
                 subagent_id = run.id.as_i64(),
                 "replaced existing active subagent handle"
+            );
+        }
+        if state.spawning_subagents.remove(&run.id) {
+            debug!(
+                subagent_id = run.id.as_i64(),
+                "promoted spawning subagent to active handle"
             );
         }
         drop(state);
@@ -1038,6 +1116,20 @@ impl SubagentManager {
         let mut state = lock_unpoison(&self.state);
         if let Some(handle) = state.active.get_mut(&subagent_id) {
             handle.current_turn_id = turn_id;
+        }
+    }
+
+    pub(super) fn detach_on_runner_exit(&self, subagent_id: SubagentId) {
+        if lock_unpoison(&self.state)
+            .active
+            .remove(&subagent_id)
+            .is_some()
+        {
+            self.notify_active_changed();
+            debug!(
+                subagent_id = subagent_id.as_i64(),
+                "detached active subagent handle on server shutdown"
+            );
         }
     }
 
@@ -1450,13 +1542,29 @@ impl SubagentManager {
         &self,
         new_run: NewSubagentRun,
         config: ConversationConfig,
-    ) -> Result<SubagentRun, SubagentRuntimeError> {
+    ) -> Result<(SubagentRun, SpawningSubagentGuard), SubagentRuntimeError> {
         let store = Arc::clone(&self.store);
+        let state = Arc::clone(&self.state);
+        let reconcile_read = self.reconcile_lock.read().await;
         let outcome = task::spawn_blocking(
-            move || -> Result<SubagentRun, (Option<SubagentId>, SubagentRuntimeError)> {
+            move || -> Result<(SubagentRun, SpawningSubagentGuard), (Option<SubagentId>, SubagentRuntimeError)> {
                 let run = store
                     .create_subagent(&new_run)
                     .map_err(|err| (None, map_subagent_store_error(err)))?;
+                let guard = {
+                    let mut locked = lock_unpoison(&state);
+                    if !locked.spawning_subagents.insert(run.id) {
+                        debug!(
+                            subagent_id = run.id.as_i64(),
+                            "spawning subagent id was already registered"
+                        );
+                    }
+                    SpawningSubagentGuard {
+                        state: Arc::clone(&state),
+                        subagent_id: run.id,
+                        armed: true,
+                    }
+                };
                 let initial_blocks = vec![
                     config_block(config),
                     NewBlock::visible(BlockPayload::Text {
@@ -1473,13 +1581,14 @@ impl SubagentManager {
                     appended = appended.len(),
                     "persisted initial subagent ledger blocks"
                 );
-                Ok(run)
+                Ok((run, guard))
             },
         )
-        .await
-        .map_err(|source| SubagentRuntimeError::BlockingTask { source })?;
+        .await;
+        drop(reconcile_read);
+        let outcome = outcome.map_err(|source| SubagentRuntimeError::BlockingTask { source })?;
         match outcome {
-            Ok(run) => Ok(run),
+            Ok(pair) => Ok(pair),
             Err((Some(subagent_id), err)) => {
                 self.cleanup_failed_spawn(subagent_id, &err.to_string())
                     .await;
@@ -1576,6 +1685,363 @@ impl SubagentManager {
         }
     }
 
+    pub async fn fail_running_for_dead_adopted_vm(
+        self: &Arc<Self>,
+        parent_conv_id: ConversationId,
+    ) {
+        if self.shutdown.is_cancelled() || lock_unpoison(&self.state).shutting_down {
+            return;
+        }
+        let reconcile_write = self.reconcile_lock.write().await;
+        let store = Arc::clone(&self.store);
+        let running_runs: Vec<SubagentRun> = match task::spawn_blocking(move || {
+            store.list_subagents_for_conversation(parent_conv_id)
+        })
+        .await
+        {
+            Ok(Ok(runs)) => runs
+                .into_iter()
+                .filter(|run| run.status == SubagentStatus::Running)
+                .collect(),
+            Ok(Err(err)) => {
+                drop(reconcile_write);
+                warn!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to query subagents for dead adopted VM"
+                );
+                return;
+            }
+            Err(err) => {
+                drop(reconcile_write);
+                warn!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    %err,
+                    "subagent lookup task failed for dead adopted VM"
+                );
+                return;
+            }
+        };
+        let runs_to_fail: Vec<SubagentRun> = {
+            let state = lock_unpoison(&self.state);
+            running_runs
+                .into_iter()
+                .filter(|run| {
+                    !state.active.contains_key(&run.id)
+                        && !state.spawning_subagents.contains(&run.id)
+                })
+                .collect()
+        };
+        drop(reconcile_write);
+        let mut failed_any = false;
+        for run in runs_to_fail {
+            self.mcp_auth.revoke_subagent(run.id).await;
+            let store = Arc::clone(&self.store);
+            let run_id = run.id;
+            let ledger_conv_id = run.ledger_conversation_id;
+            match task::spawn_blocking(move || -> Result<bool, StoreError> {
+                match store.fail_subagent(run_id, RESTART_FAILED_SUBAGENT_REASON) {
+                    Ok(_) => {
+                        store.clear_streaming_tails(ledger_conv_id)?;
+                        Ok(true)
+                    }
+                    Err(StoreError::Subagent(
+                        SubagentStoreError::AlreadyTerminal { .. }
+                        | SubagentStoreError::NotFound { .. },
+                    )) => Ok(false),
+                    Err(err) => Err(err),
+                }
+            })
+            .await
+            {
+                Ok(Ok(true)) => failed_any = true,
+                Ok(Ok(false)) => {}
+                Ok(Err(err)) => {
+                    warn!(
+                        subagent_id = run.id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to fail subagent for dead adopted VM"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        subagent_id = run.id.as_i64(),
+                        %err,
+                        "failing subagent task for dead adopted VM ended abnormally"
+                    );
+                }
+            }
+        }
+        if failed_any {
+            self.bus.push(ChangeTopic::Ledger);
+            self.manager_runner
+                .notify_background_work_changed(parent_conv_id)
+                .await;
+        }
+    }
+
+    async fn handle_peer_reconnected(
+        self: &Arc<Self>,
+        parent_conv_id: ConversationId,
+        peer_id: Uuid,
+        subagent_sessions: Vec<LiveSessionSnapshot>,
+    ) {
+        if self.shutdown.is_cancelled() || lock_unpoison(&self.state).shutting_down {
+            return;
+        }
+        let reconcile_write = self.reconcile_lock.write().await;
+        let Some(running_runs) = self
+            .load_running_subagents_for_reconnect(parent_conv_id)
+            .await
+        else {
+            drop(reconcile_write);
+            return;
+        };
+
+        let mut sessions_by_key: HashMap<SessionKey, LiveSessionSnapshot> = subagent_sessions
+            .into_iter()
+            .map(|session| (session.session_key.clone(), session))
+            .collect();
+
+        let ReconnectSubagentPartition { launches, to_fail } =
+            self.partition_reconnected_subagents(running_runs, peer_id, &mut sessions_by_key);
+        drop(reconcile_write);
+
+        let attached_any = !launches.is_empty();
+        for launch in launches {
+            let subagent_id = launch.run.id;
+            let manager = Arc::clone(self);
+            let handle = self.tasks.spawn(async move {
+                run_reattached_subagent_lifecycle(manager, launch).await;
+            });
+            debug!(
+                subagent_id = subagent_id.as_i64(),
+                task_id = %handle.id(),
+                "spawned reattached subagent lifecycle task"
+            );
+        }
+
+        self.fail_unreattached_subagents(parent_conv_id, peer_id, to_fail)
+            .await;
+        self.close_orphaned_subagent_sessions(parent_conv_id, peer_id, sessions_by_key);
+
+        if attached_any {
+            self.manager_runner
+                .notify_background_work_changed(parent_conv_id)
+                .await;
+        }
+    }
+
+    async fn load_running_subagents_for_reconnect(
+        &self,
+        parent_conv_id: ConversationId,
+    ) -> Option<Vec<SubagentRun>> {
+        let store = Arc::clone(&self.store);
+        let mut running_runs: Vec<SubagentRun> = match task::spawn_blocking(move || {
+            store.list_subagents_for_conversation(parent_conv_id)
+        })
+        .await
+        {
+            Ok(Ok(runs)) => runs
+                .into_iter()
+                .filter(|run| run.status == SubagentStatus::Running)
+                .collect(),
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to load subagents during peer reconnect"
+                );
+                return None;
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    %err,
+                    "subagent lookup task failed during peer reconnect"
+                );
+                return None;
+            }
+        };
+        running_runs.sort_by_key(|run| (run.depth, run.id));
+        Some(running_runs)
+    }
+
+    fn partition_reconnected_subagents(
+        &self,
+        running_runs: Vec<SubagentRun>,
+        peer_id: Uuid,
+        sessions_by_key: &mut HashMap<SessionKey, LiveSessionSnapshot>,
+    ) -> ReconnectSubagentPartition {
+        let mut failed_ids = HashSet::new();
+        let mut to_fail = Vec::new();
+        let mut launches = Vec::new();
+
+        for run in running_runs {
+            if self.shutdown.is_cancelled() || lock_unpoison(&self.state).shutting_down {
+                break;
+            }
+            let session_key = match subagent_session_key(run.id) {
+                Ok(key) => key,
+                Err(err) => {
+                    warn!(
+                        subagent_id = run.id.as_i64(),
+                        error = &err as &dyn Error,
+                        "invalid subagent session key during reconnect"
+                    );
+                    continue;
+                }
+            };
+            let already_tracked = {
+                let state = lock_unpoison(&self.state);
+                state.active.contains_key(&run.id) || state.spawning_subagents.contains(&run.id)
+            };
+            if already_tracked {
+                if sessions_by_key.remove(&session_key).is_some() {
+                    debug!(
+                        subagent_id = run.id.as_i64(),
+                        "skipping reconnect attach for active or spawning subagent"
+                    );
+                }
+                continue;
+            }
+
+            let parent_failed = run
+                .parent_subagent_id
+                .is_some_and(|parent_id| failed_ids.contains(&parent_id));
+            let snapshot = sessions_by_key.remove(&session_key);
+            let has_mcp_session = self.mcp_auth.has_subagent_session(run.id);
+
+            if parent_failed || snapshot.is_none() || !has_mcp_session {
+                let guest_session_key = snapshot.map(|_| session_key);
+                failed_ids.extend([run.id]);
+                to_fail.push(FailedReconnectSubagent {
+                    run,
+                    guest_session_key,
+                    notify_parent: !parent_failed,
+                });
+                continue;
+            }
+            let Some(snapshot) = snapshot else {
+                continue;
+            };
+            match self.register_active_subagent(&run, peer_id, &session_key) {
+                Ok((cancel, steering_rx, done_tx)) => {
+                    let effort = effort_to_wire(run.reasoning_effort);
+                    launches.push(SubagentReattachLaunch {
+                        run,
+                        peer_id,
+                        session_key,
+                        effort,
+                        pending_turns: snapshot.into_unacked_turns(),
+                        cancel,
+                        steering_rx,
+                        done_tx,
+                    });
+                }
+                Err(err) => {
+                    warn!(
+                        subagent_id = run.id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to register surviving subagent on reconnect"
+                    );
+                    failed_ids.extend([run.id]);
+                    to_fail.push(FailedReconnectSubagent {
+                        run,
+                        guest_session_key: Some(session_key),
+                        notify_parent: true,
+                    });
+                }
+            }
+        }
+        ReconnectSubagentPartition { launches, to_fail }
+    }
+
+    async fn fail_unreattached_subagents(
+        self: &Arc<Self>,
+        parent_conv_id: ConversationId,
+        peer_id: Uuid,
+        runs_to_fail: Vec<FailedReconnectSubagent>,
+    ) {
+        for FailedReconnectSubagent {
+            run,
+            guest_session_key,
+            notify_parent,
+        } in runs_to_fail
+        {
+            if let Some(key) = guest_session_key
+                && let Err(err) = self.agentd.send_close_session_nowait(peer_id, &key)
+            {
+                debug!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    subagent_id = run.id.as_i64(),
+                    %peer_id,
+                    session_key = %key,
+                    error = &err as &dyn Error,
+                    "failed to close guest session for failed subagent on reconnect"
+                );
+            }
+            self.mcp_auth.revoke_subagent(run.id).await;
+            if notify_parent {
+                self.fail_from_runner(run.id, String::from(RESTART_FAILED_SUBAGENT_REASON))
+                    .await;
+            } else {
+                let store = Arc::clone(&self.store);
+                let run_id = run.id;
+                let ledger_conv_id = run.ledger_conversation_id;
+                match task::spawn_blocking(move || -> Result<(), StoreError> {
+                    match store.fail_subagent(run_id, RESTART_FAILED_SUBAGENT_REASON) {
+                        Ok(_) => store.clear_streaming_tails(ledger_conv_id),
+                        Err(StoreError::Subagent(
+                            SubagentStoreError::AlreadyTerminal { .. }
+                            | SubagentStoreError::NotFound { .. },
+                        )) => Ok(()),
+                        Err(err) => Err(err),
+                    }
+                })
+                .await
+                {
+                    Ok(Ok(())) => self.bus.push(ChangeTopic::Ledger),
+                    Ok(Err(err)) => {
+                        warn!(
+                            subagent_id = run.id.as_i64(),
+                            error = &err as &dyn Error,
+                            "failed to cascade-fail descendant subagent on reconnect"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            subagent_id = run.id.as_i64(),
+                            %err,
+                            "cascade-fail descendant subagent task ended abnormally"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn close_orphaned_subagent_sessions(
+        &self,
+        parent_conv_id: ConversationId,
+        peer_id: Uuid,
+        sessions_by_key: HashMap<SessionKey, LiveSessionSnapshot>,
+    ) {
+        for (stale_key, _) in sessions_by_key {
+            if parse_subagent_session_key(&stale_key).is_some()
+                && let Err(err) = self.agentd.send_close_session_nowait(peer_id, &stale_key)
+            {
+                debug!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    %peer_id,
+                    session_key = %stale_key,
+                    error = &err as &dyn Error,
+                    "failed to close orphaned subagent session after reconnect"
+                );
+            }
+        }
+    }
+
     async fn stop_all_for_conversation(&self, conv_id: ConversationId) {
         let (stopping_guard, removed) = StoppingConversationGuard::acquire(&self.state, conv_id);
         if !removed.is_empty() {
@@ -1647,23 +2113,61 @@ impl BackgroundWorkController for SubagentManager {
         Box::pin(self.stop_all_for_conversation(conv_id))
     }
 
-    fn shutdown(&self) -> BackgroundWorkFuture<'_> {
+    fn begin_detach_for_shutdown(&self) {
+        Self::begin_detach_for_shutdown(self);
+    }
+
+    fn shutdown(&self, preserve_running: bool) -> BackgroundWorkFuture<'_> {
         Box::pin(async move {
-            let all_handles: Vec<(SubagentId, ActiveSubagentHandle)> = {
-                let mut state = lock_unpoison(&self.state);
-                state.shutting_down = true;
-                state.active.drain().collect()
-            };
-            if !all_handles.is_empty() {
-                self.notify_active_changed();
+            if preserve_running {
+                self.detach_signal.cancel();
+                {
+                    let mut state = lock_unpoison(&self.state);
+                    state.shutting_down = true;
+                }
+            } else {
+                let all_handles: Vec<(SubagentId, ActiveSubagentHandle)> = {
+                    let mut state = lock_unpoison(&self.state);
+                    state.shutting_down = true;
+                    state.active.drain().collect()
+                };
+                if !all_handles.is_empty() {
+                    self.notify_active_changed();
+                }
+                self.stop_removed_handles_silently(all_handles).await;
             }
-            self.stop_removed_handles_silently(all_handles).await;
             if !self.tasks.close() {
                 debug!("subagent manager task tracker was already closed");
             }
             self.tasks.wait().await;
         })
     }
+
+    fn on_peer_reconnected(
+        &self,
+        conv_id: ConversationId,
+        peer_id: Uuid,
+        sessions: Vec<LiveSessionSnapshot>,
+    ) -> BackgroundWorkFuture<'_> {
+        Box::pin(async move {
+            if let Some(manager) = self.self_weak.upgrade() {
+                manager
+                    .handle_peer_reconnected(conv_id, peer_id, sessions)
+                    .await;
+            }
+        })
+    }
+}
+
+struct FailedReconnectSubagent {
+    run: SubagentRun,
+    guest_session_key: Option<SessionKey>,
+    notify_parent: bool,
+}
+
+struct ReconnectSubagentPartition {
+    launches: Vec<SubagentReattachLaunch>,
+    to_fail: Vec<FailedReconnectSubagent>,
 }
 
 struct ValidatedSpawnPlan {
@@ -1770,7 +2274,7 @@ fn path_to_utf8(path: &Path, kind: &'static str) -> Result<String, SubagentRunti
 }
 
 fn subagent_session_key(id: SubagentId) -> Result<SessionKey, SubagentRuntimeError> {
-    let raw = format!("subagent-{}", id.as_i64());
+    let raw = format!("{SUBAGENT_SESSION_KEY_PREFIX}{}", id.as_i64());
     SessionKey::parse(raw).map_err(|source| SubagentRuntimeError::InvalidSessionKey { source })
 }
 

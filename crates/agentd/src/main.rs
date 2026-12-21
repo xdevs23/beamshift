@@ -4,6 +4,7 @@
 mod client;
 #[cfg(test)]
 mod multiplex_tests;
+mod relay;
 mod session_worker;
 
 use std::error::Error;

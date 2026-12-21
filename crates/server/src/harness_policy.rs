@@ -415,6 +415,7 @@ pub(crate) mod test_support {
             },
             native_session_resume: true,
             image_prompt_support: ImagePromptSupport::Always,
+            loads_guest_vm_prompt_natively: false,
         },
     };
 
@@ -439,6 +440,7 @@ pub(crate) mod test_support {
             },
             native_session_resume: true,
             image_prompt_support: ImagePromptSupport::Always,
+            loads_guest_vm_prompt_natively: false,
         },
     };
 
@@ -459,6 +461,7 @@ pub(crate) mod test_support {
             compact: CompactSupport::HandoffOnly,
             native_session_resume: true,
             image_prompt_support: ImagePromptSupport::Negotiated,
+            loads_guest_vm_prompt_natively: true,
         },
     };
 

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
-    AGENT_PROTOCOL_VERSION, AgentCapability, AgentErrorCode, AgentdClientConfig, AgentdToHost,
+    AGENTD_MAX_RECONNECT_DELAY, AgentErrorCode, AgentdClientConfig, AgentdToHost,
     DiscoveredHarness, DiscoveredModel, HarnessDiscoveryError, HostToAgentd, extract_request_id,
 };
 use beamshift_harness::{HarnessId, HarnessLayer, SlashCommandRequest, TurnRequest};
@@ -25,12 +25,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::{debug, info, warn};
 
-use crate::session_worker::{
-    SessionRegistry, SessionWorkerCommand, emit_command_error, emit_event, handle_cancel_turn,
-};
+use crate::relay::OutboundRelay;
+use crate::session_worker::{SessionRegistry, SessionWorkerCommand};
 
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
-const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 
 type DiscoveryOutcome = (Vec<DiscoveredHarness>, Vec<HarnessDiscoveryError>);
 
@@ -255,10 +253,22 @@ fn harness_sort_key<'a>(layer: &HarnessLayer, id: &'a HarnessId) -> (u16, &'a st
     (sort_order, id.as_str())
 }
 
-struct ConnectionDispatch {
+struct ConnectionDispatch<'a> {
     coalescer: Arc<DiscoveryCoalescer>,
-    outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
+    relay: Arc<OutboundRelay>,
+    sessions: &'a mut SessionRegistry,
+}
+
+async fn shutdown_daemon(
+    cancel_tx: watch::Sender<bool>,
+    coalescer: &DiscoveryCoalescer,
     sessions: SessionRegistry,
+) {
+    if cancel_tx.send(true).is_err() {
+        debug!("all session workers exited before daemon shutdown cancellation");
+    }
+    coalescer.abort_all().await;
+    sessions.shutdown_all().await;
 }
 
 pub async fn run_client(config_path: &Path, layer: Arc<HarnessLayer>) -> Result<(), ClientError> {
@@ -275,6 +285,9 @@ pub async fn run_client(config_path: &Path, layer: Arc<HarnessLayer>) -> Result<
         })?;
 
     let coalescer = Arc::new(DiscoveryCoalescer::new(Arc::clone(&layer)));
+    let relay = Arc::new(OutboundRelay::new());
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let mut sessions = SessionRegistry::new(Arc::clone(&layer), Arc::clone(&relay), cancel_rx);
     let mut sigterm =
         signal(SignalKind::terminate()).map_err(|source| ClientError::SignalSetup { source })?;
     let mut backoff = INITIAL_RECONNECT_DELAY;
@@ -282,18 +295,25 @@ pub async fn run_client(config_path: &Path, layer: Arc<HarnessLayer>) -> Result<
     loop {
         let request = build_ws_request(&config)?;
         info!(url = %config.url, "connecting to beamshift host");
-        let connect_outcome = tokio::select! {
-            res = connect_async(request) => res,
-            _ = tokio::signal::ctrl_c() => {
-                info!("received SIGINT during connect, exiting");
-                coalescer.abort_all().await;
-                return Ok(());
+        let connect_fut = connect_async(request);
+        tokio::pin!(connect_fut);
+        let connect_outcome = loop {
+            tokio::select! {
+                res = &mut connect_fut => break Some(res),
+                () = sessions.reap_next_task(), if sessions.has_background_tasks() => {}
+                _ = tokio::signal::ctrl_c() => {
+                    info!("received SIGINT during connect, exiting");
+                    break None;
+                }
+                _ = sigterm.recv() => {
+                    info!("received SIGTERM during connect, exiting");
+                    break None;
+                }
             }
-            _ = sigterm.recv() => {
-                info!("received SIGTERM during connect, exiting");
-                coalescer.abort_all().await;
-                return Ok(());
-            }
+        };
+        let Some(connect_outcome) = connect_outcome else {
+            shutdown_daemon(cancel_tx, &coalescer, sessions).await;
+            return Ok(());
         };
 
         match connect_outcome {
@@ -302,13 +322,14 @@ pub async fn run_client(config_path: &Path, layer: Arc<HarnessLayer>) -> Result<
                 info!(url = %config.url, "connected to beamshift host");
                 let shutdown = run_connection(
                     stream,
-                    Arc::clone(&layer),
                     Arc::clone(&coalescer),
+                    Arc::clone(&relay),
+                    &mut sessions,
                     &mut sigterm,
                 )
                 .await;
                 if shutdown {
-                    coalescer.abort_all().await;
+                    shutdown_daemon(cancel_tx, &coalescer, sessions).await;
                     return Ok(());
                 }
                 warn!("disconnected from beamshift host, reconnecting");
@@ -318,22 +339,31 @@ pub async fn run_client(config_path: &Path, layer: Arc<HarnessLayer>) -> Result<
             }
         }
 
-        tokio::select! {
-            () = tokio::time::sleep(backoff) => {}
-            _ = tokio::signal::ctrl_c() => {
-                info!("received SIGINT during reconnect wait, exiting");
-                coalescer.abort_all().await;
-                return Ok(());
+        let sleep_fut = tokio::time::sleep(backoff);
+        tokio::pin!(sleep_fut);
+        let wait_completed = loop {
+            tokio::select! {
+                () = &mut sleep_fut => break true,
+                () = sessions.reap_next_task(), if sessions.has_background_tasks() => {}
+                _ = tokio::signal::ctrl_c() => {
+                    info!("received SIGINT during reconnect wait, exiting");
+                    break false;
+                }
+                _ = sigterm.recv() => {
+                    info!("received SIGTERM during reconnect wait, exiting");
+                    break false;
+                }
             }
-            _ = sigterm.recv() => {
-                info!("received SIGTERM during reconnect wait, exiting");
-                coalescer.abort_all().await;
-                return Ok(());
-            }
+        };
+        if !wait_completed {
+            shutdown_daemon(cancel_tx, &coalescer, sessions).await;
+            return Ok(());
         }
         backoff = backoff
             .checked_mul(2)
-            .map_or(MAX_RECONNECT_DELAY, |next| next.min(MAX_RECONNECT_DELAY));
+            .map_or(AGENTD_MAX_RECONNECT_DELAY, |next| {
+                next.min(AGENTD_MAX_RECONNECT_DELAY)
+            });
     }
 }
 
@@ -357,8 +387,9 @@ fn build_ws_request(config: &AgentdClientConfig) -> Result<http::Request<()>, Cl
 
 pub(crate) async fn run_connection<S>(
     stream: tokio_tungstenite::WebSocketStream<S>,
-    layer: Arc<HarnessLayer>,
     coalescer: Arc<DiscoveryCoalescer>,
+    relay: Arc<OutboundRelay>,
+    sessions: &mut SessionRegistry,
     sigterm: &mut tokio::signal::unix::Signal,
 ) -> bool
 where
@@ -366,15 +397,13 @@ where
 {
     let (mut ws_tx, mut ws_rx) = stream.split();
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<AgentdToHost>();
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let mut async_tasks = JoinSet::new();
+    let mut discovery_tasks = JoinSet::new();
 
-    let sessions = SessionRegistry::new(layer, outbound_tx.clone(), cancel_rx);
-    emit_hello(&outbound_tx);
+    relay.attach_connection(outbound_tx.clone());
 
     let mut dispatch = ConnectionDispatch {
         coalescer,
-        outbound_tx,
+        relay: Arc::clone(&relay),
         sessions,
     };
 
@@ -391,21 +420,12 @@ where
                 shutdown_requested = true;
                 break;
             }
-            Some(join_res) = async_tasks.join_next(), if !async_tasks.is_empty() => {
+            Some(join_res) = discovery_tasks.join_next(), if !discovery_tasks.is_empty() => {
                 if let Err(err) = join_res {
-                    warn!(error = %err, "async agentd command task failed");
+                    warn!(error = %err, "async agentd discovery task failed");
                 }
             }
-            Some(join_res) = dispatch.sessions.join_next_worker(), if dispatch.sessions.has_workers() => {
-                match join_res {
-                    Ok((task_id, (session_key, generation))) => {
-                        dispatch.sessions.reap_worker(task_id, &session_key, generation);
-                    }
-                    Err(err) => {
-                        dispatch.sessions.reap_failed_worker(&err);
-                    }
-                }
-            }
+            () = dispatch.sessions.reap_next_task(), if dispatch.sessions.has_background_tasks() => {}
             outbound = outbound_rx.recv() => {
                 let Some(message) = outbound else {
                     break;
@@ -419,7 +439,7 @@ where
                     incoming,
                     &mut ws_tx,
                     &mut dispatch,
-                    &mut async_tasks,
+                    &mut discovery_tasks,
                 )
                 .await
                 {
@@ -429,43 +449,22 @@ where
         }
     }
 
-    if cancel_tx.send(true).is_err() {
-        debug!("all session workers exited before disconnect cancellation");
-    }
-    let ConnectionDispatch {
-        coalescer,
-        outbound_tx,
-        sessions,
-    } = dispatch;
-    drop(coalescer);
+    relay.detach_connection(&outbound_tx);
+    drop(dispatch);
     drop(outbound_tx);
-    async_tasks.abort_all();
-    while let Some(res) = async_tasks.join_next().await {
+    discovery_tasks.abort_all();
+    while let Some(res) = discovery_tasks.join_next().await {
         if let Err(err) = res
             && !err.is_cancelled()
         {
-            debug!(error = %err, "aborted async command task on disconnect");
+            debug!(error = %err, "aborted discovery task on disconnect");
         }
     }
-    sessions.shutdown_all().await;
     if let Err(err) = ws_tx.close().await {
         debug!(error = %err, "websocket close frame send ended with error");
     }
 
     shutdown_requested
-}
-
-fn emit_hello(outbound_tx: &mpsc::UnboundedSender<AgentdToHost>) {
-    emit_event(
-        outbound_tx,
-        AgentdToHost::Hello {
-            protocol_version: AGENT_PROTOCOL_VERSION,
-            capabilities: AgentCapability::ALL
-                .into_iter()
-                .map(|capability| capability.as_str().to_owned())
-                .collect(),
-        },
-    );
 }
 
 async fn send_outbound_message<S>(
@@ -492,15 +491,15 @@ where
 async fn handle_ws_incoming<S>(
     incoming: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
     ws_tx: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
-    dispatch: &mut ConnectionDispatch,
-    async_tasks: &mut JoinSet<()>,
+    dispatch: &mut ConnectionDispatch<'_>,
+    discovery_tasks: &mut JoinSet<()>,
 ) -> bool
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     match incoming {
         Some(Ok(Message::Text(text))) => {
-            dispatch_host_text(text.as_str(), dispatch, async_tasks);
+            dispatch_host_text(text.as_str(), dispatch, discovery_tasks);
             true
         }
         Some(Ok(Message::Ping(payload))) => {
@@ -525,16 +524,15 @@ where
 
 fn dispatch_host_text(
     text: &str,
-    dispatch: &mut ConnectionDispatch,
-    async_tasks: &mut JoinSet<()>,
+    dispatch: &mut ConnectionDispatch<'_>,
+    discovery_tasks: &mut JoinSet<()>,
 ) {
     let command: HostToAgentd = match serde_json::from_str(text) {
         Ok(cmd) => cmd,
         Err(err) => {
             warn!(error = %err, "failed to parse host command");
             let request_id = extract_request_id(text).unwrap_or_default();
-            emit_command_error(
-                &dispatch.outbound_tx,
+            dispatch.relay.emit_command_error(
                 request_id,
                 AgentErrorCode::InvalidRequest,
                 format!("invalid host message: {err}"),
@@ -549,17 +547,14 @@ fn dispatch_host_text(
             harnesses,
         } => {
             let coalescer = Arc::clone(&dispatch.coalescer);
-            let tx = dispatch.outbound_tx.clone();
-            let handle = async_tasks.spawn(async move {
+            let relay = Arc::clone(&dispatch.relay);
+            let handle = discovery_tasks.spawn(async move {
                 if let Some((discovered, errors)) = coalescer.discover(harnesses).await {
-                    emit_event(
-                        &tx,
-                        AgentdToHost::CatalogResult {
-                            request_id,
-                            harnesses: discovered,
-                            errors,
-                        },
-                    );
+                    relay.emit(AgentdToHost::CatalogResult {
+                        request_id,
+                        harnesses: discovered,
+                        errors,
+                    });
                 }
             });
             debug!(?handle, "dispatched coalesced catalog discovery task");
@@ -569,22 +564,36 @@ fn dispatch_host_text(
             session_key,
             turn_id,
         } => {
-            let sender = dispatch.sessions.active_sender(&session_key);
-            let tx = dispatch.outbound_tx.clone();
-            let handle = async_tasks.spawn(async move {
-                handle_cancel_turn(request_id, turn_id, &tx, sender).await;
-            });
-            debug!(?handle, "dispatched turn cancel task");
+            dispatch
+                .sessions
+                .dispatch_cancel(request_id, &session_key, turn_id);
         }
         HostToAgentd::CloseSession {
             request_id,
             session_key,
         } => {
-            dispatch
-                .sessions
-                .dispatch_close(request_id, session_key, async_tasks);
+            dispatch.sessions.dispatch_close(request_id, session_key);
         }
-        other => dispatch_session_command(other, &mut dispatch.sessions),
+        HostToAgentd::AckTurnEvents {
+            session_key,
+            turn_id,
+            through_seq,
+        } => {
+            dispatch
+                .relay
+                .ack_turn_events(&session_key, &turn_id, through_seq);
+        }
+        HostToAgentd::ResumeTurnStream {
+            request_id,
+            session_key,
+            turn_id,
+            after_seq,
+        } => {
+            dispatch
+                .relay
+                .resume_turn_stream(request_id, &session_key, &turn_id, after_seq);
+        }
+        other => dispatch_session_command(other, dispatch.sessions),
     }
 }
 
@@ -673,7 +682,9 @@ fn dispatch_session_command(command: HostToAgentd, sessions: &mut SessionRegistr
         }
         HostToAgentd::DiscoverCatalog { .. }
         | HostToAgentd::CancelTurn { .. }
-        | HostToAgentd::CloseSession { .. } => {}
+        | HostToAgentd::CloseSession { .. }
+        | HostToAgentd::AckTurnEvents { .. }
+        | HostToAgentd::ResumeTurnStream { .. } => {}
     }
 }
 
@@ -683,6 +694,10 @@ mod tests {
     use std::error::Error;
     use std::ffi::OsString;
     use std::fmt;
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use beamshift_agent_protocol::StartSessionSpec;
@@ -697,10 +712,41 @@ mod tests {
     use beamshift_registry::Registry;
 
     use super::{discover_protocol_harnesses, normalize_harness_targets};
-    use crate::session_worker::session_spec_from_protocol;
+    use crate::session_worker::{load_guest_vm_prompt, session_spec_from_protocol};
+
+    static PROMPT_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempPromptFile(PathBuf);
+
+    impl TempPromptFile {
+        fn write(content: &str) -> Result<Self, io::Error> {
+            let seq = PROMPT_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "beamshift_agentd_prompt_test_{}_{seq}.md",
+                std::process::id()
+            ));
+            fs::write(&path, content)?;
+            Ok(Self(path))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempPromptFile {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_file(&self.0)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                tracing::debug!(path = %self.0.display(), error = %err, "failed to clean up temp prompt file");
+            }
+        }
+    }
 
     #[derive(Debug)]
     enum ClientTestError {
+        Io(io::Error),
         Layer(HarnessLayerError),
         Manifest(HarnessManifestError),
         InvalidId(InvalidHarnessId),
@@ -709,6 +755,7 @@ mod tests {
     impl fmt::Display for ClientTestError {
         fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
+                Self::Io(err) => err.fmt(formatter),
                 Self::Layer(err) => err.fmt(formatter),
                 Self::Manifest(err) => err.fmt(formatter),
                 Self::InvalidId(err) => err.fmt(formatter),
@@ -719,10 +766,17 @@ mod tests {
     impl Error for ClientTestError {
         fn source(&self) -> Option<&(dyn Error + 'static)> {
             match self {
+                Self::Io(err) => Some(err),
                 Self::Layer(err) => Some(err),
                 Self::Manifest(err) => Some(err),
                 Self::InvalidId(err) => Some(err),
             }
+        }
+    }
+
+    impl From<io::Error> for ClientTestError {
+        fn from(err: io::Error) -> Self {
+            Self::Io(err)
         }
     }
 
@@ -749,6 +803,7 @@ mod tests {
         compact: CompactSupport::Unsupported,
         native_session_resume: false,
         image_prompt_support: ImagePromptSupport::Unsupported,
+        loads_guest_vm_prompt_natively: false,
     };
 
     const FIRST_DESC: HarnessDescriptor = HarnessDescriptor {
@@ -870,7 +925,7 @@ mod tests {
             disable_subagents: true,
             disable_tools: true,
         };
-        let mapped = session_spec_from_protocol(spec);
+        let mapped = session_spec_from_protocol(spec, None);
         assert_eq!(mapped.harness, pi);
         assert_eq!(mapped.cwd, "/workspace");
         assert_eq!(mapped.session_dir, "/sessions");
@@ -881,6 +936,74 @@ mod tests {
         assert_eq!(mapped.mcp_config_path.as_deref(), Some("/etc/mcp.json"));
         assert!(mapped.disable_subagents);
         assert!(mapped.disable_tools);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn loads_and_merges_guest_vm_prompt() -> Result<(), ClientTestError> {
+        let prompt_file = TempPromptFile::write("\nVM sandbox prompt\n")?;
+        let empty_prompt_file = TempPromptFile::write("   \n\t  ")?;
+        let missing_path = std::env::temp_dir().join(format!(
+            "beamshift_missing_prompt_{}.md",
+            std::process::id()
+        ));
+
+        let loaded = load_guest_vm_prompt(prompt_file.path()).await;
+        assert_eq!(loaded.as_deref(), Some("VM sandbox prompt"));
+        assert_eq!(load_guest_vm_prompt(empty_prompt_file.path()).await, None);
+        assert_eq!(load_guest_vm_prompt(&missing_path).await, None);
+
+        let build_spec = |harness: &str,
+                          append: Option<&str>,
+                          disable_tools: bool|
+         -> Result<StartSessionSpec, ClientTestError> {
+            Ok(StartSessionSpec {
+                harness: HarnessId::parse(harness)?,
+                cwd: String::from("/workspace"),
+                session_dir: String::from("/sessions"),
+                resume_session_id: None,
+                model: String::from("model-a"),
+                reasoning_effort: ReasoningEffortLevel::High,
+                system_prompt_append: append.map(str::to_owned),
+                mcp_config_path: None,
+                disable_subagents: false,
+                disable_tools,
+            })
+        };
+
+        let without_existing =
+            session_spec_from_protocol(build_spec("cc", None, false)?, loaded.as_deref());
+        assert_eq!(
+            without_existing.system_prompt_append.as_deref(),
+            Some("VM sandbox prompt")
+        );
+
+        let with_existing = session_spec_from_protocol(
+            build_spec("pi", Some("session instructions"), false)?,
+            loaded.as_deref(),
+        );
+        assert_eq!(
+            with_existing.system_prompt_append.as_deref(),
+            Some("VM sandbox prompt\n\nsession instructions")
+        );
+
+        let without_vm_prompt = session_spec_from_protocol(
+            build_spec("codex", Some("session instructions"), false)?,
+            None,
+        );
+        assert_eq!(
+            without_vm_prompt.system_prompt_append.as_deref(),
+            Some("session instructions")
+        );
+
+        let blank_vm_prompt = session_spec_from_protocol(
+            build_spec("cc", Some("session instructions"), false)?,
+            Some("   \n\t  "),
+        );
+        assert_eq!(
+            blank_vm_prompt.system_prompt_append.as_deref(),
+            Some("session instructions")
+        );
         Ok(())
     }
 

@@ -98,10 +98,16 @@ impl BackgroundWorkController for FakeBackgroundWork {
         Box::pin(ready(()))
     }
 
-    fn shutdown(&self) -> BackgroundWorkFuture<'_> {
-        lock_unpoison(&self.active).clear();
+    fn shutdown(&self, preserve_running: bool) -> BackgroundWorkFuture<'_> {
+        if !preserve_running {
+            lock_unpoison(&self.active).clear();
+        }
         let previous = self.shutdown_count.fetch_add(1, Ordering::SeqCst);
-        tracing::debug!(previous, "fake background work shutdown invoked");
+        tracing::debug!(
+            previous,
+            preserve_running,
+            "fake background work shutdown invoked"
+        );
         Box::pin(ready(()))
     }
 }

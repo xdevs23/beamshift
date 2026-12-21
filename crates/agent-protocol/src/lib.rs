@@ -5,11 +5,13 @@ use std::borrow::Borrow;
 use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescriptor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub const AGENT_PROTOCOL_VERSION: u32 = 1;
+pub const AGENTD_MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 
 const PRIMARY_SESSION_KEY: &str = "primary";
 
@@ -41,16 +43,18 @@ pub enum AgentCapability {
     Compact,
     Multiplex,
     SlashCommands,
+    ReconnectResume,
 }
 
 impl AgentCapability {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Discover,
         Self::Session,
         Self::Fork,
         Self::Compact,
         Self::Multiplex,
         Self::SlashCommands,
+        Self::ReconnectResume,
     ];
 
     #[must_use]
@@ -62,6 +66,7 @@ impl AgentCapability {
             Self::Compact => "compact",
             Self::Multiplex => "multiplex",
             Self::SlashCommands => "slash_commands",
+            Self::ReconnectResume => "reconnect_resume",
         }
     }
 }
@@ -83,6 +88,7 @@ impl FromStr for AgentCapability {
             "compact" => Ok(Self::Compact),
             "multiplex" => Ok(Self::Multiplex),
             "slash_commands" => Ok(Self::SlashCommands),
+            "reconnect_resume" => Ok(Self::ReconnectResume),
             other => Err(UnknownAgentCapability {
                 raw: other.to_owned(),
             }),
@@ -386,6 +392,40 @@ pub struct TurnAttachment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveTurnSnapshot {
+    pub turn_id: String,
+    pub completed: bool,
+    #[serde(default)]
+    pub first_available_seq: u64,
+    pub last_seq: u64,
+    pub buffered_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveSessionSnapshot {
+    #[serde(default = "SessionKey::primary")]
+    pub session_key: SessionKey,
+    pub session_id: String,
+    pub harness: HarnessId,
+    #[serde(default)]
+    pub commands: Vec<SlashCommandDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn: Option<LiveTurnSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_unacked_turns: Vec<LiveTurnSnapshot>,
+}
+
+impl LiveSessionSnapshot {
+    #[must_use]
+    pub fn into_unacked_turns(mut self) -> Vec<LiveTurnSnapshot> {
+        if let Some(active) = self.active_turn.take() {
+            self.completed_unacked_turns.push(active);
+        }
+        self.completed_unacked_turns
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostToAgentd {
     DiscoverCatalog {
@@ -451,6 +491,20 @@ pub enum HostToAgentd {
         #[serde(default = "SessionKey::primary")]
         session_key: SessionKey,
     },
+    AckTurnEvents {
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
+        turn_id: String,
+        through_seq: u64,
+    },
+    ResumeTurnStream {
+        request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
+        turn_id: String,
+        #[serde(default)]
+        after_seq: u64,
+    },
 }
 
 impl HostToAgentd {
@@ -464,7 +518,9 @@ impl HostToAgentd {
             | Self::CancelTurn { session_key, .. }
             | Self::ForkSession { session_key, .. }
             | Self::CompactSession { session_key, .. }
-            | Self::CloseSession { session_key, .. } => Some(session_key),
+            | Self::CloseSession { session_key, .. }
+            | Self::AckTurnEvents { session_key, .. }
+            | Self::ResumeTurnStream { session_key, .. } => Some(session_key),
         }
     }
 }
@@ -475,6 +531,9 @@ pub enum AgentdToHost {
     Hello {
         protocol_version: u32,
         capabilities: Vec<String>,
+    },
+    ActiveSessionsSnapshot {
+        sessions: Vec<LiveSessionSnapshot>,
     },
     CatalogResult {
         request_id: String,
@@ -505,6 +564,8 @@ pub enum AgentdToHost {
         #[serde(default = "SessionKey::primary")]
         session_key: SessionKey,
         turn_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_seq: Option<u64>,
         event: HarnessTurnEvent,
     },
     ForkResult {
@@ -543,8 +604,8 @@ mod tests {
 
     use super::{
         AgentCapability, AgentErrorCode, AgentdToHost, DiscoveredHarness, HarnessTurnEvent,
-        HostToAgentd, InvalidSessionKey, SessionKey, StartSessionSpec, TurnAttachment,
-        UnknownAgentCapability, extract_request_id,
+        HostToAgentd, InvalidSessionKey, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
+        StartSessionSpec, TurnAttachment, UnknownAgentCapability, extract_request_id,
     };
 
     #[derive(Debug)]
@@ -747,6 +808,7 @@ mod tests {
             AgentdToHost::TurnEvent {
                 session_key: sub_key.clone(),
                 turn_id: String::from("t1"),
+                event_seq: Some(7),
                 event: HarnessTurnEvent::TextDelta {
                     stream_id: String::from("s1"),
                     delta: String::from("chunk"),
@@ -885,12 +947,15 @@ mod tests {
         let cmd_out = AgentdToHost::TurnEvent {
             session_key: primary.clone(),
             turn_id: String::from("turn-9"),
+            event_seq: None,
             event: HarnessTurnEvent::CommandOutput {
                 content: String::from("42% context used"),
                 is_error: false,
             },
         };
-        let decoded_out: AgentdToHost = serde_json::from_str(&serde_json::to_string(&cmd_out)?)?;
+        let cmd_out_json = serde_json::to_string(&cmd_out)?;
+        assert!(!cmd_out_json.contains("event_seq"));
+        let decoded_out: AgentdToHost = serde_json::from_str(&cmd_out_json)?;
         assert_eq!(decoded_out, cmd_out);
 
         let catalog = AgentdToHost::CatalogResult {
@@ -936,6 +1001,139 @@ mod tests {
         assert!(matches!(
             legacy_ready,
             AgentdToHost::SessionReady { commands, .. } if commands.is_empty()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn round_trips_reconnect_resume_host_messages() -> Result<(), ProtocolTestError> {
+        let primary = SessionKey::primary();
+        let sub = SessionKey::parse("subagent-7")?;
+
+        assert_eq!(
+            "reconnect_resume".parse::<AgentCapability>()?,
+            AgentCapability::ReconnectResume
+        );
+        assert!(AgentCapability::ALL.contains(&AgentCapability::ReconnectResume));
+
+        let ack = HostToAgentd::AckTurnEvents {
+            session_key: sub.clone(),
+            turn_id: String::from("turn-1"),
+            through_seq: 12,
+        };
+        assert_eq!(ack.session_key(), Some(&sub));
+        let decoded_ack: HostToAgentd = serde_json::from_str(&serde_json::to_string(&ack)?)?;
+        assert_eq!(decoded_ack, ack);
+
+        let resume = HostToAgentd::ResumeTurnStream {
+            request_id: String::from("res-1"),
+            session_key: sub.clone(),
+            turn_id: String::from("turn-1"),
+            after_seq: 4,
+        };
+        assert_eq!(resume.session_key(), Some(&sub));
+        let decoded_resume: HostToAgentd = serde_json::from_str(&serde_json::to_string(&resume)?)?;
+        assert_eq!(decoded_resume, resume);
+
+        let default_ack: HostToAgentd =
+            serde_json::from_str(r#"{"type":"ack_turn_events","turn_id":"t1","through_seq":3}"#)?;
+        assert_eq!(
+            default_ack,
+            HostToAgentd::AckTurnEvents {
+                session_key: primary.clone(),
+                turn_id: String::from("t1"),
+                through_seq: 3,
+            }
+        );
+
+        let default_resume: HostToAgentd = serde_json::from_str(
+            r#"{"type":"resume_turn_stream","request_id":"res-2","turn_id":"t1"}"#,
+        )?;
+        assert_eq!(
+            default_resume,
+            HostToAgentd::ResumeTurnStream {
+                request_id: String::from("res-2"),
+                session_key: primary,
+                turn_id: String::from("t1"),
+                after_seq: 0,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn round_trips_active_sessions_snapshot_and_turn_event_seq() -> Result<(), ProtocolTestError> {
+        let primary = SessionKey::primary();
+        let sub = SessionKey::parse("subagent-7")?;
+        let pi = HarnessId::parse("pi")?;
+        let cc = HarnessId::parse("cc")?;
+
+        let snapshot = AgentdToHost::ActiveSessionsSnapshot {
+            sessions: vec![
+                LiveSessionSnapshot {
+                    session_key: primary.clone(),
+                    session_id: String::from("sess-p"),
+                    harness: pi,
+                    commands: vec![SlashCommandDescriptor {
+                        name: String::from("compact"),
+                        description: String::from("Compact context"),
+                        argument_hint: None,
+                    }],
+                    active_turn: Some(LiveTurnSnapshot {
+                        turn_id: String::from("turn-p"),
+                        completed: false,
+                        first_available_seq: 7,
+                        last_seq: 9,
+                        buffered_count: 3,
+                    }),
+                    completed_unacked_turns: vec![LiveTurnSnapshot {
+                        turn_id: String::from("turn-prev"),
+                        completed: true,
+                        first_available_seq: 1,
+                        last_seq: 4,
+                        buffered_count: 4,
+                    }],
+                },
+                LiveSessionSnapshot {
+                    session_key: sub,
+                    session_id: String::from("sess-s"),
+                    harness: cc.clone(),
+                    commands: Vec::new(),
+                    active_turn: None,
+                    completed_unacked_turns: Vec::new(),
+                },
+            ],
+        };
+        let encoded_snapshot = serde_json::to_string(&snapshot)?;
+        let decoded_snapshot: AgentdToHost = serde_json::from_str(&encoded_snapshot)?;
+        assert_eq!(decoded_snapshot, snapshot);
+
+        let minimal_snapshot: AgentdToHost = serde_json::from_str(
+            r#"{"type":"active_sessions_snapshot","sessions":[{"session_id":"s0","harness":"cc"}]}"#,
+        )?;
+        assert_eq!(
+            minimal_snapshot,
+            AgentdToHost::ActiveSessionsSnapshot {
+                sessions: vec![LiveSessionSnapshot {
+                    session_key: primary,
+                    session_id: String::from("s0"),
+                    harness: cc,
+                    commands: Vec::new(),
+                    active_turn: None,
+                    completed_unacked_turns: Vec::new(),
+                }],
+            }
+        );
+
+        let legacy_event: AgentdToHost = serde_json::from_str(
+            r#"{"type":"turn_event","turn_id":"t1","event":{"type":"turn_completed","cancelled":false}}"#,
+        )?;
+        assert!(matches!(
+            legacy_event,
+            AgentdToHost::TurnEvent {
+                event_seq: None,
+                ..
+            }
         ));
         Ok(())
     }

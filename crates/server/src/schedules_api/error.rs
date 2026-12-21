@@ -138,7 +138,9 @@ impl SchedulesApiError {
                 | ScheduleStoreError::InvalidStoredReasoningEffort { .. }
                 | ScheduleStoreError::InvalidStoredOutcome { .. }
                 | ScheduleStoreError::InvalidStoredActiveState { .. },
-            )) => {
+            )
+            | StoreError::BlankTurnId { .. }
+            | StoreError::TurnEventSeqOverflow { .. }) => {
                 error!(
                     error = &err as &dyn Error,
                     "schedule storage operation failed"

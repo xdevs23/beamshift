@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::agentd_bridge::{AgentdBroker, RunTurnParams};
+use crate::agentd_bridge::{AgentdBroker, RunTurnParams, SequencedTurnEvent};
 use crate::manager_runner::{ManagerRunner, resolve_vm_launch_mode};
 use crate::manager_vm::{ManagerVmLeaseError, ManagerVmPool, VmLaunchMode};
 
@@ -24,6 +24,14 @@ use super::{
 };
 
 const TITLE_GEN_SCRATCH_BASE: &str = "/tmp/beamshift-title-gen";
+pub(crate) const TITLE_GEN_SESSION_KEY_PREFIX: &str = "title-gen-";
+
+#[must_use]
+pub(crate) fn is_title_gen_session_key(session_key: &SessionKey) -> bool {
+    session_key
+        .as_str()
+        .starts_with(TITLE_GEN_SESSION_KEY_PREFIX)
+}
 
 pub struct AgentdTitleDeriver {
     store: Arc<SqliteStore>,
@@ -137,7 +145,7 @@ impl AgentdTitleDeriver {
         cancel: &CancellationToken,
     ) -> Result<String, TitleDeriveError> {
         let run_uuid = Uuid::new_v4();
-        let session_key = SessionKey::parse(format!("title-gen-{run_uuid}"))
+        let session_key = SessionKey::parse(format!("{TITLE_GEN_SESSION_KEY_PREFIX}{run_uuid}"))
             .map_err(TitleDeriveError::SessionKey)?;
         let spec = build_isolated_title_session_spec(run_uuid, &request);
 
@@ -332,7 +340,7 @@ pub(super) async fn collect_turn_text(
     peer_id: Uuid,
     session_key: &SessionKey,
     turn_id: &TurnId,
-    mut event_rx: mpsc::Receiver<HarnessTurnEvent>,
+    mut event_rx: mpsc::Receiver<SequencedTurnEvent>,
     cancel: &CancellationToken,
 ) -> Result<String, TitleDeriveError> {
     let mut stream_order: Vec<String> = Vec::new();
@@ -348,9 +356,12 @@ pub(super) async fn collect_turn_text(
             }
             event = event_rx.recv() => event,
         };
-        let Some(event) = next_event else {
+        let Some(SequencedTurnEvent { event_seq, event }) = next_event else {
             return Err(TitleDeriveError::ConnectionClosed);
         };
+        if let Some(seq) = event_seq {
+            agentd.ack_turn_events_nowait(peer_id, session_key, turn_id, seq);
+        }
         match event {
             HarnessTurnEvent::TextStart { stream_id } => {
                 if !stream_buffers.contains_key(&stream_id) {

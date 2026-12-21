@@ -60,6 +60,7 @@ pub const CC_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         },
         native_session_resume: true,
         image_prompt_support: ImagePromptSupport::Always,
+        loads_guest_vm_prompt_natively: false,
     },
 };
 

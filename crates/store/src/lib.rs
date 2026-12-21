@@ -28,6 +28,7 @@ mod manager_sessions;
 mod migrations;
 mod schedule;
 mod subagent;
+mod turn_cursor;
 mod worktrees;
 mod writer;
 

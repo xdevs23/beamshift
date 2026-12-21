@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
     AGENT_PROTOCOL_VERSION, AgentCapability, AgentErrorCode, AgentdToHost, HarnessTurnEvent,
-    HostToAgentd, InvalidSessionKey, SessionKey, StartSessionSpec,
+    HostToAgentd, InvalidSessionKey, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
+    StartSessionSpec,
 };
 use beamshift_contracts::{HarnessId, InvalidHarnessId, ReasoningEffortLevel};
 use beamshift_harness::{
@@ -23,12 +24,14 @@ use beamshift_registry::Registry;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{DuplexStream, duplex};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{WebSocketStream, accept_async, client_async};
 
 use crate::client::{DiscoveryCoalescer, run_connection};
+use crate::relay::OutboundRelay;
+use crate::session_worker::SessionRegistry;
 
 #[derive(Debug)]
 enum MultiplexTestError {
@@ -39,6 +42,7 @@ enum MultiplexTestError {
     InvalidHarness(InvalidHarnessId),
     InvalidSessionKey(InvalidSessionKey),
     Join(tokio::task::JoinError),
+    OneshotRecv(oneshot::error::RecvError),
     Protocol(&'static str),
 }
 
@@ -52,6 +56,7 @@ impl fmt::Display for MultiplexTestError {
             Self::InvalidHarness(err) => err.fmt(formatter),
             Self::InvalidSessionKey(err) => err.fmt(formatter),
             Self::Join(err) => err.fmt(formatter),
+            Self::OneshotRecv(err) => err.fmt(formatter),
             Self::Protocol(msg) => formatter.write_str(msg),
         }
     }
@@ -67,6 +72,7 @@ impl Error for MultiplexTestError {
             Self::InvalidHarness(err) => Some(err),
             Self::InvalidSessionKey(err) => Some(err),
             Self::Join(err) => Some(err),
+            Self::OneshotRecv(err) => Some(err),
             Self::Protocol(_) => None,
         }
     }
@@ -114,11 +120,18 @@ impl From<tokio::task::JoinError> for MultiplexTestError {
     }
 }
 
+impl From<oneshot::error::RecvError> for MultiplexTestError {
+    fn from(err: oneshot::error::RecvError) -> Self {
+        Self::OneshotRecv(err)
+    }
+}
+
 const TEST_CAPS: HarnessCapabilities = HarnessCapabilities {
     fork: ForkSupport::Unsupported,
     compact: CompactSupport::Unsupported,
     native_session_resume: false,
     image_prompt_support: ImagePromptSupport::Unsupported,
+    loads_guest_vm_prompt_natively: false,
 };
 
 const MOCK_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
@@ -141,7 +154,7 @@ struct DriverSharedState {
     live_sessions: AtomicUsize,
     started_specs: Mutex<Vec<(String, SessionStartSpec)>>,
     lifecycle_events: Mutex<Vec<String>>,
-    turn_releases: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    turn_releases: Mutex<HashMap<String, oneshot::Sender<Option<oneshot::Sender<()>>>>>,
     close_gates: Mutex<HashMap<String, oneshot::Receiver<()>>>,
     close_entered: Mutex<HashMap<String, oneshot::Sender<()>>>,
     panic_on_start_cwds: Mutex<HashSet<String>>,
@@ -169,9 +182,24 @@ impl DriverSharedState {
         let sender = lock_unpoison(&self.turn_releases)
             .remove(turn_id)
             .ok_or(MultiplexTestError::Protocol("turn release handle missing"))?;
-        sender
-            .send(())
-            .map_err(|()| MultiplexTestError::Protocol("turn receiver dropped"))
+        if let Err(unsent) = sender.send(None) {
+            drop(unsent);
+            return Err(MultiplexTestError::Protocol("turn receiver dropped"));
+        }
+        Ok(())
+    }
+
+    async fn release_turn_and_wait(&self, turn_id: &str) -> Result<(), MultiplexTestError> {
+        let sender = lock_unpoison(&self.turn_releases)
+            .remove(turn_id)
+            .ok_or(MultiplexTestError::Protocol("turn release handle missing"))?;
+        let (done_tx, done_rx) = oneshot::channel();
+        if let Err(unsent) = sender.send(Some(done_tx)) {
+            drop(unsent);
+            return Err(MultiplexTestError::Protocol("turn receiver dropped"));
+        }
+        done_rx.await?;
+        Ok(())
     }
 
     fn arm_close_gate(&self, session_id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -269,7 +297,7 @@ impl HarnessDriver for ControlledDriver {
 struct ActiveMockTurn {
     turn_id: String,
     prompt: String,
-    release_rx: oneshot::Receiver<()>,
+    release_rx: oneshot::Receiver<Option<oneshot::Sender<()>>>,
 }
 
 async fn run_mock_session(
@@ -288,7 +316,7 @@ async fn run_mock_session(
         if let Some(mut turn) = active_turn.take() {
             tokio::select! {
                 release = &mut turn.release_rx => {
-                    if release.is_ok() {
+                    if let Ok(done_tx) = release {
                         events.emit(DriverTurnEvent {
                             turn_id: turn.turn_id.clone(),
                             event: HarnessTurnEvent::TextDelta {
@@ -300,6 +328,11 @@ async fn run_mock_session(
                             turn_id: turn.turn_id,
                             event: HarnessTurnEvent::TurnCompleted { cancelled: false },
                         });
+                        if let Some(done_tx) = done_tx
+                            && done_tx.send(()).is_err()
+                        {
+                            tracing::debug!("turn completion observer dropped");
+                        }
                     }
                 }
                 cmd = cmd_rx.recv() => {
@@ -473,40 +506,41 @@ async fn run_close_gate(session_id: &str, state: &Arc<DriverSharedState>) {
     }
 }
 
-struct AgentdHarness {
-    host_ws: WebSocketStream<DuplexStream>,
+struct DisconnectedAgentd {
     driver_state: Arc<DriverSharedState>,
-    conn_task: JoinHandle<bool>,
+    coalescer: Arc<DiscoveryCoalescer>,
+    relay: Arc<OutboundRelay>,
+    cancel_tx: watch::Sender<bool>,
+    sessions: SessionRegistry,
 }
 
-impl AgentdHarness {
-    async fn start() -> Result<Self, MultiplexTestError> {
-        let driver_state = Arc::new(DriverSharedState::new());
-        let mut registry = Registry::new();
-        registry.push::<dyn HarnessDriver>(Arc::new(ControlledDriver {
-            state: Arc::clone(&driver_state),
-        }));
-        let layer = Arc::new(HarnessLayer::from_registry(
-            &registry,
-            HarnessManifest::default(),
-        )?);
-        let coalescer = Arc::new(DiscoveryCoalescer::new(Arc::clone(&layer)));
-
+impl DisconnectedAgentd {
+    async fn reconnect(
+        self,
+    ) -> Result<(AgentdHarness, Vec<LiveSessionSnapshot>), MultiplexTestError> {
         let (host_io, client_io) = duplex(64 * 1024);
         let server_task = tokio::spawn(accept_async(host_io));
         let (client_ws, _) = client_async("ws://localhost/agentd", client_io).await?;
         let host_ws = server_task.await??;
 
+        let coalescer = Arc::clone(&self.coalescer);
+        let relay = Arc::clone(&self.relay);
+        let mut sessions = self.sessions;
         let conn_task = tokio::spawn(async move {
             let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
-                return false;
+                return (false, sessions);
             };
-            run_connection(client_ws, layer, coalescer, &mut sigterm).await
+            let shutdown =
+                run_connection(client_ws, coalescer, relay, &mut sessions, &mut sigterm).await;
+            (shutdown, sessions)
         });
 
-        let mut harness = Self {
+        let mut harness = AgentdHarness {
             host_ws,
-            driver_state,
+            driver_state: self.driver_state,
+            coalescer: self.coalescer,
+            relay: self.relay,
+            cancel_tx: self.cancel_tx,
             conn_task,
         };
         let hello = harness.recv().await?;
@@ -521,9 +555,62 @@ impl AgentdHarness {
                     .filter_map(|cap| cap.parse::<AgentCapability>().ok())
                     .collect();
                 assert!(parsed.contains(&AgentCapability::Multiplex));
+                assert!(parsed.contains(&AgentCapability::ReconnectResume));
             }
             _ => return Err(MultiplexTestError::Protocol("expected hello frame first")),
         }
+        let AgentdToHost::ActiveSessionsSnapshot { sessions: snapshot } = harness.recv().await?
+        else {
+            return Err(MultiplexTestError::Protocol(
+                "expected active_sessions_snapshot immediately after hello",
+            ));
+        };
+        Ok((harness, snapshot))
+    }
+
+    async fn shutdown_daemon(self) -> Arc<DriverSharedState> {
+        if self.cancel_tx.send(true).is_err() {
+            tracing::debug!("all test workers exited before daemon shutdown");
+        }
+        self.sessions.shutdown_all().await;
+        self.driver_state
+    }
+}
+
+struct AgentdHarness {
+    host_ws: WebSocketStream<DuplexStream>,
+    driver_state: Arc<DriverSharedState>,
+    coalescer: Arc<DiscoveryCoalescer>,
+    relay: Arc<OutboundRelay>,
+    cancel_tx: watch::Sender<bool>,
+    conn_task: JoinHandle<(bool, SessionRegistry)>,
+}
+
+impl AgentdHarness {
+    async fn start() -> Result<Self, MultiplexTestError> {
+        let driver_state = Arc::new(DriverSharedState::new());
+        let mut registry = Registry::new();
+        registry.push::<dyn HarnessDriver>(Arc::new(ControlledDriver {
+            state: Arc::clone(&driver_state),
+        }));
+        let layer = Arc::new(HarnessLayer::from_registry(
+            &registry,
+            HarnessManifest::default(),
+        )?);
+        let coalescer = Arc::new(DiscoveryCoalescer::new(Arc::clone(&layer)));
+        let relay = Arc::new(OutboundRelay::new());
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let sessions = SessionRegistry::new(layer, Arc::clone(&relay), cancel_rx);
+
+        let disconnected = DisconnectedAgentd {
+            driver_state,
+            coalescer,
+            relay,
+            cancel_tx,
+            sessions,
+        };
+        let (harness, initial_snapshot) = disconnected.reconnect().await?;
+        assert!(initial_snapshot.is_empty());
         Ok(harness)
     }
 
@@ -548,12 +635,23 @@ impl AgentdHarness {
         ))
     }
 
-    async fn shutdown(mut self) -> Result<Arc<DriverSharedState>, MultiplexTestError> {
+    async fn disconnect(mut self) -> Result<DisconnectedAgentd, MultiplexTestError> {
         self.host_ws.close(None).await?;
         drop(self.host_ws);
-        let shutdown_flag = self.conn_task.await?;
+        let (shutdown_flag, sessions) = self.conn_task.await?;
         assert!(!shutdown_flag);
-        Ok(self.driver_state)
+        Ok(DisconnectedAgentd {
+            driver_state: self.driver_state,
+            coalescer: self.coalescer,
+            relay: self.relay,
+            cancel_tx: self.cancel_tx,
+            sessions,
+        })
+    }
+
+    async fn shutdown(self) -> Result<Arc<DriverSharedState>, MultiplexTestError> {
+        let disconnected = self.disconnect().await?;
+        Ok(disconnected.shutdown_daemon().await)
     }
 }
 
@@ -640,8 +738,12 @@ async fn await_turns_started(
             AgentdToHost::TurnEvent {
                 session_key,
                 turn_id,
+                event_seq,
                 event: HarnessTurnEvent::TextDelta { delta, .. },
-            } => started_deltas.push((session_key, turn_id, delta)),
+            } => {
+                assert_eq!(event_seq, Some(1));
+                started_deltas.push((session_key, turn_id, delta));
+            }
             _ => return Err(MultiplexTestError::Protocol("unexpected startup message")),
         }
     }
@@ -676,8 +778,10 @@ async fn recv_turn_finish_events(
             AgentdToHost::TurnEvent {
                 session_key,
                 turn_id,
+                event_seq,
                 event,
             } => {
+                assert!(event_seq.is_some());
                 assert_eq!(session_key, *expected_key);
                 assert_eq!(turn_id, expected_turn_id);
                 events.push(event);
@@ -803,8 +907,10 @@ async fn cancelling_one_session_does_not_disturb_sibling_session() -> Result<(),
         AgentdToHost::TurnEvent {
             session_key,
             turn_id,
+            event_seq,
             event: HarnessTurnEvent::TurnCompleted { cancelled },
         } => {
+            assert_eq!(event_seq, Some(2));
             assert_eq!(session_key, primary);
             assert_eq!(turn_id, "turn-p");
             assert!(cancelled);
@@ -986,9 +1092,7 @@ async fn rapid_close_and_restart_same_key_serializes_cleanly() -> Result<(), Mul
         })
         .await?;
 
-    close_entered_rx
-        .await
-        .map_err(|_| MultiplexTestError::Protocol("close gate never entered"))?;
+    close_entered_rx.await?;
     close_gate_tx
         .send(())
         .map_err(|()| MultiplexTestError::Protocol("close gate receiver dropped"))?;
@@ -1036,8 +1140,229 @@ async fn rapid_close_and_restart_same_key_serializes_cleanly() -> Result<(), Mul
     Ok(())
 }
 
+async fn resume_turn_expect_accepted(
+    harness: &mut AgentdHarness,
+    request_id: &str,
+    session_key: &SessionKey,
+    turn_id: &str,
+    after_seq: u64,
+) -> Result<(), MultiplexTestError> {
+    harness
+        .send(&HostToAgentd::ResumeTurnStream {
+            request_id: request_id.to_owned(),
+            session_key: session_key.clone(),
+            turn_id: turn_id.to_owned(),
+            after_seq,
+        })
+        .await?;
+    match harness.recv().await? {
+        AgentdToHost::TurnAccepted {
+            request_id: got_req,
+            session_key: got_key,
+            turn_id: got_turn,
+        } => {
+            assert_eq!(got_req, request_id);
+            assert_eq!(got_key, *session_key);
+            assert_eq!(got_turn, turn_id);
+            Ok(())
+        }
+        _ => Err(MultiplexTestError::Protocol(
+            "expected TurnAccepted for resume",
+        )),
+    }
+}
+
+async fn recv_sequenced_turn_events(
+    harness: &mut AgentdHarness,
+    expected_key: &SessionKey,
+    expected_turn_id: &str,
+    count: usize,
+) -> Result<Vec<(Option<u64>, HarnessTurnEvent)>, MultiplexTestError> {
+    let mut events = Vec::with_capacity(count);
+    for _ in 0..count {
+        match harness.recv().await? {
+            AgentdToHost::TurnEvent {
+                session_key,
+                turn_id,
+                event_seq,
+                event,
+            } => {
+                assert_eq!(session_key, *expected_key);
+                assert_eq!(turn_id, expected_turn_id);
+                events.push((event_seq, event));
+            }
+            _ => return Err(MultiplexTestError::Protocol("expected turn event")),
+        }
+    }
+    Ok(events)
+}
+
+async fn send_ack(
+    harness: &mut AgentdHarness,
+    session_key: &SessionKey,
+    turn_id: &str,
+    through_seq: u64,
+) -> Result<(), MultiplexTestError> {
+    harness
+        .send(&HostToAgentd::AckTurnEvents {
+            session_key: session_key.clone(),
+            turn_id: turn_id.to_owned(),
+            through_seq,
+        })
+        .await
+}
+
+fn expected_turn_finish(prompt: &str) -> Vec<(Option<u64>, HarnessTurnEvent)> {
+    vec![
+        (
+            Some(2),
+            HarnessTurnEvent::TextDelta {
+                stream_id: String::from("s1"),
+                delta: format!("end:{prompt}"),
+            },
+        ),
+        (
+            Some(3),
+            HarnessTurnEvent::TurnCompleted { cancelled: false },
+        ),
+    ]
+}
+
+async fn verify_reconnected_turn_replay_and_ack(
+    harness: &mut AgentdHarness,
+    primary: &SessionKey,
+    sub1: &SessionKey,
+    sub2: &SessionKey,
+) -> Result<(), MultiplexTestError> {
+    harness
+        .send(&HostToAgentd::ResumeTurnStream {
+            request_id: String::from("res-missing"),
+            session_key: sub2.clone(),
+            turn_id: String::from("no-such-turn"),
+            after_seq: 0,
+        })
+        .await?;
+    recv_command_error(harness, "res-missing", AgentErrorCode::SessionNotActive).await?;
+
+    resume_turn_expect_accepted(harness, "res-p", primary, "t-p", 1).await?;
+    let primary_replayed = recv_sequenced_turn_events(harness, primary, "t-p", 2).await?;
+    assert_eq!(primary_replayed, expected_turn_finish("alpha"));
+    send_ack(harness, primary, "t-p", 3).await?;
+
+    resume_turn_expect_accepted(harness, "res-1", sub1, "t-1", 1).await?;
+    harness.driver_state.release_turn("t-1")?;
+    let sub1_live = recv_sequenced_turn_events(harness, sub1, "t-1", 2).await?;
+    assert_eq!(sub1_live, expected_turn_finish("beta"));
+    send_ack(harness, sub1, "t-1", 3).await?;
+    Ok(())
+}
+
 #[tokio::test]
-async fn disconnect_cleans_up_all_concurrent_sessions() -> Result<(), MultiplexTestError> {
+async fn disconnect_preserves_sessions_and_replays_buffered_events_on_reconnect()
+-> Result<(), MultiplexTestError> {
+    let mut harness = AgentdHarness::start().await?;
+    let primary = SessionKey::primary();
+    let sub1 = SessionKey::parse("subagent-1")?;
+    let sub2 = SessionKey::parse("subagent-2")?;
+    let pi = HarnessId::parse("pi")?;
+
+    let primary_sid = start_session_expect_ready(
+        &mut harness,
+        "s-p",
+        &primary,
+        test_spec("/work/p", None, true)?,
+    )
+    .await?;
+    let first_sub_sid = start_session_expect_ready(
+        &mut harness,
+        "s-1",
+        &sub1,
+        test_spec("/work/s1", None, true)?,
+    )
+    .await?;
+    let second_sub_sid = start_session_expect_ready(
+        &mut harness,
+        "s-2",
+        &sub2,
+        test_spec("/work/s2", None, true)?,
+    )
+    .await?;
+    assert_eq!(harness.driver_state.live_count(), 3);
+
+    send_run_turn(&mut harness, "r-p", &primary, "t-p", "alpha").await?;
+    send_run_turn(&mut harness, "r-1", &sub1, "t-1", "beta").await?;
+    let (accepted, _) = await_turns_started(&mut harness, 2).await?;
+    assert_eq!(accepted.len(), 2);
+    send_ack(&mut harness, &primary, "t-p", 1).await?;
+
+    let disconnected = harness.disconnect().await?;
+    assert_eq!(disconnected.driver_state.live_count(), 3);
+    disconnected
+        .driver_state
+        .release_turn_and_wait("t-p")
+        .await?;
+
+    let (mut harness, snapshot) = disconnected.reconnect().await?;
+    assert_eq!(
+        snapshot,
+        vec![
+            LiveSessionSnapshot {
+                session_key: primary.clone(),
+                session_id: primary_sid,
+                harness: pi.clone(),
+                commands: Vec::new(),
+                active_turn: Some(LiveTurnSnapshot {
+                    turn_id: String::from("t-p"),
+                    completed: true,
+                    first_available_seq: 2,
+                    last_seq: 3,
+                    buffered_count: 2,
+                }),
+                completed_unacked_turns: Vec::new(),
+            },
+            LiveSessionSnapshot {
+                session_key: sub1.clone(),
+                session_id: first_sub_sid,
+                harness: pi.clone(),
+                commands: Vec::new(),
+                active_turn: Some(LiveTurnSnapshot {
+                    turn_id: String::from("t-1"),
+                    completed: false,
+                    first_available_seq: 1,
+                    last_seq: 1,
+                    buffered_count: 1,
+                }),
+                completed_unacked_turns: Vec::new(),
+            },
+            LiveSessionSnapshot {
+                session_key: sub2.clone(),
+                session_id: second_sub_sid,
+                harness: pi,
+                commands: Vec::new(),
+                active_turn: None,
+                completed_unacked_turns: Vec::new(),
+            },
+        ]
+    );
+
+    verify_reconnected_turn_replay_and_ack(&mut harness, &primary, &sub1, &sub2).await?;
+
+    let disconnected_again = harness.disconnect().await?;
+    assert_eq!(disconnected_again.driver_state.live_count(), 3);
+    let (harness, cleared_snapshot) = disconnected_again.reconnect().await?;
+    assert!(
+        cleared_snapshot
+            .iter()
+            .all(|entry| entry.active_turn.is_none() && entry.completed_unacked_turns.is_empty())
+    );
+
+    let state = harness.shutdown().await?;
+    assert_eq!(state.live_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_shutdown_cleans_up_all_concurrent_sessions() -> Result<(), MultiplexTestError> {
     let mut harness = AgentdHarness::start().await?;
     let primary = SessionKey::primary();
     let sub1 = SessionKey::parse("subagent-1")?;
@@ -1200,6 +1525,188 @@ async fn malformed_wire_frame_preserves_request_id_in_command_error()
     )
     .await?;
     assert!(!sid.is_empty());
+
+    let state = harness.shutdown().await?;
+    assert_eq!(state.live_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_after_partial_ack_reports_first_available_seq_and_replays_remaining_tail()
+-> Result<(), MultiplexTestError> {
+    let mut harness = AgentdHarness::start().await?;
+    let primary = SessionKey::primary();
+    let sid = start_session_expect_ready(
+        &mut harness,
+        "s-trim",
+        &primary,
+        test_spec("/work/trim", None, true)?,
+    )
+    .await?;
+
+    send_run_turn(&mut harness, "r-trim", &primary, "t-trim", "delta").await?;
+    let (accepted, _) = await_turns_started(&mut harness, 1).await?;
+    assert_eq!(accepted, vec![(primary.clone(), String::from("t-trim"))]);
+
+    harness.driver_state.release_turn("t-trim")?;
+    let live_finish = recv_sequenced_turn_events(&mut harness, &primary, "t-trim", 2).await?;
+    assert_eq!(live_finish, expected_turn_finish("delta"));
+
+    send_ack(&mut harness, &primary, "t-trim", 2).await?;
+
+    let disconnected = harness.disconnect().await?;
+    let (mut harness, snapshot) = disconnected.reconnect().await?;
+    assert_eq!(
+        snapshot,
+        vec![LiveSessionSnapshot {
+            session_key: primary.clone(),
+            session_id: sid,
+            harness: HarnessId::parse("pi")?,
+            commands: Vec::new(),
+            active_turn: Some(LiveTurnSnapshot {
+                turn_id: String::from("t-trim"),
+                completed: true,
+                first_available_seq: 3,
+                last_seq: 3,
+                buffered_count: 1,
+            }),
+            completed_unacked_turns: Vec::new(),
+        }]
+    );
+
+    resume_turn_expect_accepted(&mut harness, "res-trim", &primary, "t-trim", 0).await?;
+    let replayed = recv_sequenced_turn_events(&mut harness, &primary, "t-trim", 1).await?;
+    assert_eq!(
+        replayed,
+        vec![(
+            Some(3),
+            HarnessTurnEvent::TurnCompleted { cancelled: false },
+        )]
+    );
+    send_ack(&mut harness, &primary, "t-trim", 3).await?;
+
+    let state = harness.shutdown().await?;
+    assert_eq!(state.live_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_on_same_connection_does_not_duplicate_already_forwarded_live_events()
+-> Result<(), MultiplexTestError> {
+    let mut harness = AgentdHarness::start().await?;
+    let primary = SessionKey::primary();
+    let sid = start_session_expect_ready(
+        &mut harness,
+        "s-dedup",
+        &primary,
+        test_spec("/work/dedup", None, true)?,
+    )
+    .await?;
+    assert!(!sid.is_empty());
+
+    send_run_turn(&mut harness, "r-dedup", &primary, "t-dedup", "live").await?;
+    let (accepted, _) = await_turns_started(&mut harness, 1).await?;
+    assert_eq!(accepted, vec![(primary.clone(), String::from("t-dedup"))]);
+
+    resume_turn_expect_accepted(&mut harness, "res-dedup", &primary, "t-dedup", 0).await?;
+    harness.driver_state.release_turn("t-dedup")?;
+    let live_finish = recv_sequenced_turn_events(&mut harness, &primary, "t-dedup", 2).await?;
+    assert_eq!(live_finish, expected_turn_finish("live"));
+    send_ack(&mut harness, &primary, "t-dedup", 3).await?;
+
+    let state = harness.shutdown().await?;
+    assert_eq!(state.live_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn starting_new_turn_preserves_unacked_completed_turn_for_resume_and_snapshot()
+-> Result<(), MultiplexTestError> {
+    let mut harness = AgentdHarness::start().await?;
+    let primary = SessionKey::primary();
+    let sid = start_session_expect_ready(
+        &mut harness,
+        "s-multi",
+        &primary,
+        test_spec("/work/multi", None, true)?,
+    )
+    .await?;
+
+    send_run_turn(&mut harness, "r-1", &primary, "t-1", "first").await?;
+    let (accepted, _) = await_turns_started(&mut harness, 1).await?;
+    assert_eq!(accepted, vec![(primary.clone(), String::from("t-1"))]);
+    harness.driver_state.release_turn("t-1")?;
+    let first_finish = recv_sequenced_turn_events(&mut harness, &primary, "t-1", 2).await?;
+    assert_eq!(first_finish, expected_turn_finish("first"));
+
+    send_run_turn(&mut harness, "r-2", &primary, "t-2", "second").await?;
+    let (accepted2, _) = await_turns_started(&mut harness, 1).await?;
+    assert_eq!(accepted2, vec![(primary.clone(), String::from("t-2"))]);
+
+    let disconnected = harness.disconnect().await?;
+    let (mut harness, snapshot) = disconnected.reconnect().await?;
+    assert_eq!(
+        snapshot,
+        vec![LiveSessionSnapshot {
+            session_key: primary.clone(),
+            session_id: sid.clone(),
+            harness: HarnessId::parse("pi")?,
+            commands: Vec::new(),
+            active_turn: Some(LiveTurnSnapshot {
+                turn_id: String::from("t-2"),
+                completed: false,
+                first_available_seq: 1,
+                last_seq: 1,
+                buffered_count: 1,
+            }),
+            completed_unacked_turns: vec![LiveTurnSnapshot {
+                turn_id: String::from("t-1"),
+                completed: true,
+                first_available_seq: 1,
+                last_seq: 3,
+                buffered_count: 3,
+            }],
+        }]
+    );
+
+    resume_turn_expect_accepted(&mut harness, "res-t1", &primary, "t-1", 1).await?;
+    let replayed_t1 = recv_sequenced_turn_events(&mut harness, &primary, "t-1", 2).await?;
+    assert_eq!(replayed_t1, expected_turn_finish("first"));
+
+    resume_turn_expect_accepted(&mut harness, "res-t2", &primary, "t-2", 1).await?;
+    harness.driver_state.release_turn("t-2")?;
+    let live_t2 = recv_sequenced_turn_events(&mut harness, &primary, "t-2", 2).await?;
+    assert_eq!(live_t2, expected_turn_finish("second"));
+    send_ack(&mut harness, &primary, "t-2", 3).await?;
+
+    let disconnected_again = harness.disconnect().await?;
+    let (mut harness, snapshot_unacked) = disconnected_again.reconnect().await?;
+    assert_eq!(
+        snapshot_unacked,
+        vec![LiveSessionSnapshot {
+            session_key: primary.clone(),
+            session_id: sid,
+            harness: HarnessId::parse("pi")?,
+            commands: Vec::new(),
+            active_turn: None,
+            completed_unacked_turns: vec![LiveTurnSnapshot {
+                turn_id: String::from("t-1"),
+                completed: true,
+                first_available_seq: 1,
+                last_seq: 3,
+                buffered_count: 3,
+            }],
+        }]
+    );
+
+    send_ack(&mut harness, &primary, "t-1", 3).await?;
+    let disconnected_clean = harness.disconnect().await?;
+    let (harness, clean_snapshot) = disconnected_clean.reconnect().await?;
+    assert!(
+        clean_snapshot
+            .iter()
+            .all(|entry| entry.active_turn.is_none() && entry.completed_unacked_turns.is_empty())
+    );
 
     let state = harness.shutdown().await?;
     assert_eq!(state.live_count(), 0);

@@ -30,7 +30,7 @@ use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::agentd_bridge::AgentdBroker;
+use crate::agentd_bridge::{AgentdBroker, SequencedTurnEvent};
 use crate::bus::ChangeHub;
 use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
 use crate::harness_policy::HarnessPolicy;
@@ -934,10 +934,13 @@ async fn isolated_deriver_spec_disables_tools_and_collect_turn_text_aborts_on_to
 
     let (tx, rx) = mpsc::channel(8);
     assert!(
-        tx.send(HarnessTurnEvent::ToolCallStart {
-            stream_id: String::from("s1"),
-            call_id: String::from("c1"),
-            name: String::from("shell"),
+        tx.send(SequencedTurnEvent {
+            event_seq: None,
+            event: HarnessTurnEvent::ToolCallStart {
+                stream_id: String::from("s1"),
+                call_id: String::from("c1"),
+                name: String::from("shell"),
+            },
         })
         .await
         .is_ok()
@@ -970,7 +973,14 @@ async fn isolated_deriver_spec_disables_tools_and_collect_turn_text_aborts_on_to
         },
         HarnessTurnEvent::TurnCompleted { cancelled: false },
     ] {
-        assert!(tx2.send(ev).await.is_ok());
+        assert!(
+            tx2.send(SequencedTurnEvent {
+                event_seq: None,
+                event: ev,
+            })
+            .await
+            .is_ok()
+        );
     }
     let final_only =
         collect_turn_text(&agentd, peer_id, &session_key, &turn_id, rx2, &cancel).await;

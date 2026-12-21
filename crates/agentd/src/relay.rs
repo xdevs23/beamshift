@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use beamshift_actor::lock_unpoison;
+use beamshift_agent_protocol::{
+    AGENT_PROTOCOL_VERSION, AgentCapability, AgentErrorCode, AgentdToHost, HarnessTurnEvent,
+    LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
+};
+use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
+use beamshift_harness::DriverTurnEvent;
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+
+struct TurnReplayBuffer {
+    turn_id: String,
+    next_seq: u64,
+    completed: bool,
+    awaiting_resume: bool,
+    forwarded_through_seq: u64,
+    events: VecDeque<(u64, HarnessTurnEvent)>,
+}
+
+impl TurnReplayBuffer {
+    fn new(turn_id: String, awaiting_resume: bool) -> Self {
+        Self {
+            turn_id,
+            next_seq: 1,
+            completed: false,
+            awaiting_resume,
+            forwarded_through_seq: 0,
+            events: VecDeque::new(),
+        }
+    }
+
+    fn last_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
+    fn first_available_seq(&self) -> u64 {
+        self.events.front().map_or(0, |(seq, _)| *seq)
+    }
+
+    fn snapshot(&self) -> LiveTurnSnapshot {
+        LiveTurnSnapshot {
+            turn_id: self.turn_id.clone(),
+            completed: self.completed,
+            first_available_seq: self.first_available_seq(),
+            last_seq: self.last_seq(),
+            buffered_count: self.events.len(),
+        }
+    }
+
+    fn detach(&mut self) {
+        self.awaiting_resume = true;
+        self.forwarded_through_seq = 0;
+    }
+
+    fn ack(&mut self, through_seq: u64) -> bool {
+        while let Some((seq, _)) = self.events.front() {
+            if *seq <= through_seq {
+                drop(self.events.pop_front());
+            } else {
+                break;
+            }
+        }
+        self.completed && self.events.is_empty() && through_seq >= self.last_seq()
+    }
+}
+
+struct LiveSessionRecord {
+    instance_id: u64,
+    worker_generation: u64,
+    session_id: String,
+    harness: HarnessId,
+    commands: Vec<SlashCommandDescriptor>,
+    active_turn: Option<TurnReplayBuffer>,
+    completed_unacked: VecDeque<TurnReplayBuffer>,
+}
+
+impl LiveSessionRecord {
+    fn detach(&mut self) {
+        if let Some(turn) = self.active_turn.as_mut() {
+            turn.detach();
+        }
+        for turn in &mut self.completed_unacked {
+            turn.detach();
+        }
+    }
+
+    fn find_turn(&self, turn_id: &str) -> Option<&TurnReplayBuffer> {
+        if let Some(turn) = self.active_turn.as_ref()
+            && turn.turn_id == turn_id
+        {
+            return Some(turn);
+        }
+        self.completed_unacked
+            .iter()
+            .find(|turn| turn.turn_id == turn_id)
+    }
+
+    fn find_turn_mut(&mut self, turn_id: &str) -> Option<&mut TurnReplayBuffer> {
+        if let Some(turn) = self.active_turn.as_mut()
+            && turn.turn_id == turn_id
+        {
+            return Some(turn);
+        }
+        self.completed_unacked
+            .iter_mut()
+            .find(|turn| turn.turn_id == turn_id)
+    }
+
+    fn archive_active_turn(&mut self) {
+        if let Some(previous) = self.active_turn.take() {
+            self.completed_unacked.push_back(previous);
+        }
+    }
+}
+
+struct RelayState {
+    outbound: Option<mpsc::UnboundedSender<AgentdToHost>>,
+    sessions: BTreeMap<SessionKey, LiveSessionRecord>,
+    pending_commands: BTreeMap<(SessionKey, u64), Option<Vec<SlashCommandDescriptor>>>,
+}
+
+impl RelayState {
+    fn detach(&mut self) {
+        self.outbound = None;
+        for record in self.sessions.values_mut() {
+            record.detach();
+        }
+    }
+
+    fn send_now(&mut self, message: AgentdToHost) -> bool {
+        let Some(outbound) = self.outbound.as_ref() else {
+            return false;
+        };
+        if outbound.send(message).is_err() {
+            warn!("host outbound channel closed while emitting agentd message");
+            self.detach();
+            return false;
+        }
+        true
+    }
+
+    fn snapshot_sessions(&self) -> Vec<LiveSessionSnapshot> {
+        self.sessions
+            .iter()
+            .map(|(session_key, record)| LiveSessionSnapshot {
+                session_key: session_key.clone(),
+                session_id: record.session_id.clone(),
+                harness: record.harness.clone(),
+                commands: record.commands.clone(),
+                active_turn: record.active_turn.as_ref().map(TurnReplayBuffer::snapshot),
+                completed_unacked_turns: record
+                    .completed_unacked
+                    .iter()
+                    .map(TurnReplayBuffer::snapshot)
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
+pub(crate) struct StartedSessionRegistration {
+    pub(crate) request_id: String,
+    pub(crate) session_key: SessionKey,
+    pub(crate) instance_id: u64,
+    pub(crate) worker_generation: u64,
+    pub(crate) session_id: String,
+    pub(crate) harness: HarnessId,
+    pub(crate) commands: Vec<SlashCommandDescriptor>,
+}
+
+pub(crate) struct OutboundRelay {
+    next_instance_id: AtomicU64,
+    state: StdMutex<RelayState>,
+}
+
+impl OutboundRelay {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_instance_id: AtomicU64::new(1),
+            state: StdMutex::new(RelayState {
+                outbound: None,
+                sessions: BTreeMap::new(),
+                pending_commands: BTreeMap::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn allocate_instance_id(&self) -> u64 {
+        self.next_instance_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn begin_session_start(&self, session_key: &SessionKey, instance_id: u64) {
+        let mut state = lock_unpoison(&self.state);
+        if state
+            .pending_commands
+            .insert((session_key.clone(), instance_id), None)
+            .is_some()
+        {
+            debug!(
+                %session_key,
+                instance_id,
+                "replaced pending startup command slot for session"
+            );
+        }
+    }
+
+    pub(crate) fn clear_pending_commands(&self, session_key: &SessionKey, instance_id: u64) {
+        let mut state = lock_unpoison(&self.state);
+        drop(
+            state
+                .pending_commands
+                .remove(&(session_key.clone(), instance_id)),
+        );
+    }
+
+    pub(crate) fn attach_connection(&self, outbound_tx: mpsc::UnboundedSender<AgentdToHost>) {
+        let mut state = lock_unpoison(&self.state);
+        state.outbound = Some(outbound_tx);
+        let hello = AgentdToHost::Hello {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            capabilities: AgentCapability::ALL
+                .into_iter()
+                .map(|capability| capability.as_str().to_owned())
+                .collect(),
+        };
+        if !state.send_now(hello) {
+            return;
+        }
+        let snapshot = AgentdToHost::ActiveSessionsSnapshot {
+            sessions: state.snapshot_sessions(),
+        };
+        if !state.send_now(snapshot) {
+            debug!("host outbound channel closed before snapshot flushed");
+        }
+    }
+
+    pub(crate) fn detach_connection(&self, outbound_tx: &mpsc::UnboundedSender<AgentdToHost>) {
+        let mut state = lock_unpoison(&self.state);
+        if state
+            .outbound
+            .as_ref()
+            .is_some_and(|current| current.same_channel(outbound_tx))
+        {
+            state.detach();
+        }
+    }
+
+    pub(crate) fn emit(&self, message: AgentdToHost) {
+        let mut state = lock_unpoison(&self.state);
+        if !state.send_now(message) {
+            debug!("dropped non-buffered agentd message while host disconnected");
+        }
+    }
+
+    pub(crate) fn emit_command_error(
+        &self,
+        request_id: String,
+        code: AgentErrorCode,
+        message: String,
+    ) {
+        self.emit(AgentdToHost::CommandError {
+            request_id,
+            code,
+            message,
+        });
+    }
+
+    pub(crate) fn register_session_and_emit_ready(&self, registration: StartedSessionRegistration) {
+        let StartedSessionRegistration {
+            request_id,
+            session_key,
+            instance_id,
+            worker_generation,
+            session_id,
+            harness,
+            commands,
+        } = registration;
+        let mut state = lock_unpoison(&self.state);
+        let commands = state
+            .pending_commands
+            .remove(&(session_key.clone(), instance_id))
+            .flatten()
+            .unwrap_or(commands);
+        let record = LiveSessionRecord {
+            instance_id,
+            worker_generation,
+            session_id: session_id.clone(),
+            harness: harness.clone(),
+            commands: commands.clone(),
+            active_turn: None,
+            completed_unacked: VecDeque::new(),
+        };
+        if state.sessions.insert(session_key.clone(), record).is_some() {
+            debug!(%session_key, instance_id, "replaced live session metadata in relay");
+        }
+        let ready = AgentdToHost::SessionReady {
+            request_id,
+            session_key,
+            session_id,
+            harness,
+            commands,
+        };
+        if !state.send_now(ready) {
+            debug!("host disconnected before session_ready could be sent");
+        }
+    }
+
+    pub(crate) fn remove_session(&self, session_key: &SessionKey, instance_id: u64) {
+        let mut state = lock_unpoison(&self.state);
+        if state
+            .sessions
+            .get(session_key)
+            .is_some_and(|record| record.instance_id == instance_id)
+        {
+            drop(state.sessions.remove(session_key));
+        }
+    }
+
+    pub(crate) fn remove_session_for_worker(
+        &self,
+        session_key: &SessionKey,
+        worker_generation: u64,
+    ) {
+        let mut state = lock_unpoison(&self.state);
+        if state
+            .sessions
+            .get(session_key)
+            .is_some_and(|record| record.worker_generation == worker_generation)
+        {
+            drop(state.sessions.remove(session_key));
+        }
+    }
+
+    pub(crate) fn record_turn_started_and_accept(
+        &self,
+        request_id: String,
+        session_key: &SessionKey,
+        instance_id: u64,
+        turn_id: String,
+    ) {
+        let mut state = lock_unpoison(&self.state);
+        let is_disconnected = state.outbound.is_none();
+        if let Some(record) = state
+            .sessions
+            .get_mut(session_key)
+            .filter(|rec| rec.instance_id == instance_id)
+            && record.find_turn(&turn_id).is_none()
+        {
+            record.archive_active_turn();
+            record.active_turn = Some(TurnReplayBuffer::new(turn_id.clone(), is_disconnected));
+        }
+        let accepted = AgentdToHost::TurnAccepted {
+            request_id,
+            session_key: session_key.clone(),
+            turn_id,
+        };
+        if !state.send_now(accepted) {
+            debug!("host disconnected before turn_accepted could be sent");
+        }
+    }
+
+    pub(crate) fn emit_turn_event(
+        &self,
+        session_key: &SessionKey,
+        instance_id: u64,
+        event: DriverTurnEvent,
+    ) {
+        let mut state = lock_unpoison(&self.state);
+        let is_disconnected = state.outbound.is_none();
+        let Some(record) = state
+            .sessions
+            .get_mut(session_key)
+            .filter(|rec| rec.instance_id == instance_id)
+        else {
+            debug!(
+                %session_key,
+                instance_id,
+                "ignoring turn event from stale or closed session instance"
+            );
+            return;
+        };
+        if let HarnessTurnEvent::SessionUpdated { session_id } = &event.event {
+            record.session_id.clone_from(session_id);
+        }
+        let turn_id = event.turn_id.clone();
+        if record.find_turn(&turn_id).is_none() {
+            record.archive_active_turn();
+            record.active_turn = Some(TurnReplayBuffer::new(turn_id.clone(), is_disconnected));
+        }
+        let Some(turn) = record.find_turn_mut(&turn_id) else {
+            return;
+        };
+        let seq = turn.next_seq;
+        turn.next_seq = turn.next_seq.saturating_add(1);
+        if matches!(
+            event.event,
+            HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. }
+        ) {
+            turn.completed = true;
+        }
+        turn.events.push_back((seq, event.event.clone()));
+        let should_forward = !turn.awaiting_resume;
+        if should_forward {
+            let outbound_msg = AgentdToHost::TurnEvent {
+                session_key: session_key.clone(),
+                turn_id: event.turn_id,
+                event_seq: Some(seq),
+                event: event.event,
+            };
+            if state.send_now(outbound_msg) {
+                if let Some(turn) = state
+                    .sessions
+                    .get_mut(session_key)
+                    .and_then(|record| record.find_turn_mut(&turn_id))
+                {
+                    turn.forwarded_through_seq = turn.forwarded_through_seq.max(seq);
+                }
+            } else {
+                debug!(%session_key, seq, "buffered turn event while host disconnected");
+            }
+        }
+    }
+
+    pub(crate) fn update_commands(
+        &self,
+        session_key: &SessionKey,
+        instance_id: u64,
+        commands: Vec<SlashCommandDescriptor>,
+    ) {
+        let mut state = lock_unpoison(&self.state);
+        let Some(record) = state
+            .sessions
+            .get_mut(session_key)
+            .filter(|rec| rec.instance_id == instance_id)
+        else {
+            if let Some(pending) = state
+                .pending_commands
+                .get_mut(&(session_key.clone(), instance_id))
+            {
+                *pending = Some(commands);
+                debug!(
+                    %session_key,
+                    instance_id,
+                    "buffered command update received before session_ready"
+                );
+                return;
+            }
+            debug!(
+                %session_key,
+                instance_id,
+                "ignoring command update from stale or closed session instance"
+            );
+            return;
+        };
+        record.commands.clone_from(&commands);
+        let msg = AgentdToHost::SessionCommandsUpdated {
+            session_key: session_key.clone(),
+            commands,
+        };
+        if !state.send_now(msg) {
+            debug!(%session_key, "stored session command update while host disconnected");
+        }
+    }
+
+    pub(crate) fn resume_turn_stream(
+        &self,
+        request_id: String,
+        session_key: &SessionKey,
+        turn_id: &str,
+        after_seq: u64,
+    ) {
+        let mut state = lock_unpoison(&self.state);
+        let replay_plan: Option<(u64, Vec<(u64, HarnessTurnEvent)>)> = state
+            .sessions
+            .get(session_key)
+            .and_then(|record| record.find_turn(turn_id))
+            .map(|turn| {
+                let effective_after = after_seq.max(turn.forwarded_through_seq);
+                let events = turn
+                    .events
+                    .iter()
+                    .filter(|(seq, _)| *seq > effective_after)
+                    .cloned()
+                    .collect();
+                (effective_after, events)
+            });
+
+        let Some((mut last_sent_seq, replay_events)) = replay_plan else {
+            let err = AgentdToHost::CommandError {
+                request_id,
+                code: AgentErrorCode::SessionNotActive,
+                message: format!("no active turn '{turn_id}' for session '{session_key}'"),
+            };
+            if !state.send_now(err) {
+                debug!(%session_key, %turn_id, "host disconnected before resume error sent");
+            }
+            return;
+        };
+
+        let accepted = AgentdToHost::TurnAccepted {
+            request_id,
+            session_key: session_key.clone(),
+            turn_id: turn_id.to_owned(),
+        };
+        if !state.send_now(accepted) {
+            return;
+        }
+        for (seq, event) in replay_events {
+            let msg = AgentdToHost::TurnEvent {
+                session_key: session_key.clone(),
+                turn_id: turn_id.to_owned(),
+                event_seq: Some(seq),
+                event,
+            };
+            if !state.send_now(msg) {
+                return;
+            }
+            last_sent_seq = last_sent_seq.max(seq);
+        }
+        if let Some(turn) = state
+            .sessions
+            .get_mut(session_key)
+            .and_then(|record| record.find_turn_mut(turn_id))
+        {
+            turn.forwarded_through_seq = turn.forwarded_through_seq.max(last_sent_seq);
+            turn.awaiting_resume = false;
+        }
+    }
+
+    pub(crate) fn ack_turn_events(
+        &self,
+        session_key: &SessionKey,
+        turn_id: &str,
+        through_seq: u64,
+    ) {
+        let mut state = lock_unpoison(&self.state);
+        let Some(record) = state.sessions.get_mut(session_key) else {
+            return;
+        };
+        if let Some(turn) = record
+            .active_turn
+            .as_mut()
+            .filter(|turn| turn.turn_id == turn_id)
+        {
+            if turn.ack(through_seq) {
+                record.active_turn = None;
+            }
+            return;
+        }
+        if let Some(idx) = record
+            .completed_unacked
+            .iter()
+            .position(|turn| turn.turn_id == turn_id)
+            && let Some(turn) = record.completed_unacked.get_mut(idx)
+            && turn.ack(through_seq)
+        {
+            drop(record.completed_unacked.remove(idx));
+        }
+    }
+}

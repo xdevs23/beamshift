@@ -408,6 +408,48 @@ pub(super) fn extract_trailing_turn_trigger(blocks: &[Block]) -> Option<TurnTrig
     extract_trailing_user_prompt(blocks).map(TurnTrigger::Prompt)
 }
 
+pub(super) fn detect_in_progress_turn_dispatch_kind(blocks: &[Block]) -> super::TurnDispatchKind {
+    let mut in_retry = false;
+    for block in blocks.iter().rev() {
+        if block.frontier_transparent() {
+            continue;
+        }
+        match &block.payload {
+            BlockPayload::SlashCommand { .. } => {
+                return super::TurnDispatchKind::SlashCommand;
+            }
+            BlockPayload::TurnRetry { .. } => {
+                in_retry = true;
+            }
+            BlockPayload::CommandOutput { .. }
+            | BlockPayload::Thinking { .. }
+            | BlockPayload::ToolCall { .. }
+            | BlockPayload::ToolResult { .. }
+            | BlockPayload::ToolError { .. }
+            | BlockPayload::ApprovalRequest { .. }
+            | BlockPayload::ApprovalDecision { .. }
+            | BlockPayload::GateResponse { .. }
+            | BlockPayload::Text {
+                role: Role::Assistant,
+                ..
+            }
+            | BlockPayload::Attachment {
+                role: Role::Assistant,
+                ..
+            }
+            | BlockPayload::Status {
+                kind: StatusKind::Compacted { .. },
+            } => {}
+            BlockPayload::TurnError { .. }
+            | BlockPayload::Status {
+                kind: StatusKind::Interrupted { .. },
+            } if in_retry => {}
+            _ => return super::TurnDispatchKind::Prompt,
+        }
+    }
+    super::TurnDispatchKind::Prompt
+}
+
 fn extract_trailing_slash_command(blocks: &[Block]) -> Option<TrailingSlashCommand> {
     let mut in_retry = false;
     for block in blocks.iter().rev() {
@@ -3093,5 +3135,85 @@ mod tests {
         assert!(transcript.contains("[User ran slash command: /status]"));
         assert!(transcript.contains("[Command output]\nContext: 22%"));
         assert_eq!(transcript.matches("[Command output]").count(), 1);
+    }
+
+    #[test]
+    fn detect_in_progress_turn_dispatch_kind_scans_past_committed_output_blocks() {
+        use crate::manager_runner::TurnDispatchKind;
+        use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role};
+
+        let make_block = |id: i64, payload: BlockPayload| Block {
+            id: BlockId::new(id),
+            created_at: id,
+            frontend_visible: true,
+            payload,
+        };
+
+        let slash_with_output = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("Earlier prompt"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::SlashCommand {
+                    name: String::from("status"),
+                    args: String::new(),
+                    harness: String::from("pi"),
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::Thinking {
+                    content: String::from("checking status"),
+                },
+            ),
+            make_block(
+                4,
+                BlockPayload::CommandOutput {
+                    content: String::from("ok"),
+                    is_error: false,
+                },
+            ),
+        ];
+        assert_eq!(
+            super::detect_in_progress_turn_dispatch_kind(&slash_with_output),
+            TurnDispatchKind::SlashCommand
+        );
+
+        let prompt_with_output = vec![
+            make_block(
+                1,
+                BlockPayload::SlashCommand {
+                    name: String::from("status"),
+                    args: String::new(),
+                    harness: String::from("pi"),
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("Now do work"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("Working"),
+                    queued_from: None,
+                },
+            ),
+        ];
+        assert_eq!(
+            super::detect_in_progress_turn_dispatch_kind(&prompt_with_output),
+            TurnDispatchKind::Prompt
+        );
     }
 }

@@ -5,9 +5,11 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
+use beamshift_agent_protocol::LiveSessionSnapshot;
 use beamshift_core::ledger::ConversationId;
 use beamshift_store::StoreError;
 use tokio::task;
+use uuid::Uuid;
 
 pub type BackgroundWorkFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
@@ -16,7 +18,25 @@ pub trait BackgroundWorkController: Send + Sync {
 
     fn stop_conversation(&self, conv_id: ConversationId) -> BackgroundWorkFuture<'_>;
 
-    fn shutdown(&self) -> BackgroundWorkFuture<'_>;
+    fn begin_detach_for_shutdown(&self) {}
+
+    fn shutdown(&self, preserve_running: bool) -> BackgroundWorkFuture<'_>;
+
+    fn on_peer_reconnected(
+        &self,
+        conv_id: ConversationId,
+        peer_id: Uuid,
+        sessions: Vec<LiveSessionSnapshot>,
+    ) -> BackgroundWorkFuture<'_> {
+        Box::pin(async move {
+            tracing::trace!(
+                conversation_id = conv_id.as_i64(),
+                %peer_id,
+                session_count = sessions.len(),
+                "background work controller ignored reconnected peer sessions"
+            );
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

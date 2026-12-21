@@ -50,6 +50,7 @@ pub const AGY_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         compact: CompactSupport::HandoffOnly,
         native_session_resume: true,
         image_prompt_support: ImagePromptSupport::Negotiated,
+        loads_guest_vm_prompt_natively: true,
     },
 };
 

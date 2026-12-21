@@ -606,7 +606,7 @@ impl ManagerRunner {
     pub(super) async fn record_peer_session(
         &self,
         conv_id: ConversationId,
-        config: &ResolvedTurnConfig,
+        harness: &HarnessId,
         lease: &ManagerVmLease,
         session_id: HarnessSessionId,
         discovered_commands: Option<(Vec<SlashCommandDescriptor>, u64)>,
@@ -619,7 +619,7 @@ impl ManagerRunner {
                     lease.peer_id,
                     StartedPeerSession {
                         conv_id,
-                        harness: config.harness.clone(),
+                        harness: harness.clone(),
                     },
                 )
                 .is_some()
@@ -632,11 +632,11 @@ impl ManagerRunner {
             }
         }
         if let Some((commands, start_rev)) = discovered_commands {
-            self.apply_session_ready_commands(conv_id, config.harness.clone(), commands, start_rev);
+            self.apply_session_ready_commands(conv_id, harness.clone(), commands, start_rev);
         }
         self.persist_manager_session(
             conv_id,
-            config.harness.clone(),
+            harness.clone(),
             Some(session_id),
             lease.vm_id.clone(),
         )
@@ -774,7 +774,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{PeerSessionOptions, PeerSessionPlan, native_fork_source, plan_peer_session_start};
-    use crate::agentd_bridge::{AgentdBroker, handle_agentd_ws};
+    use crate::agentd_bridge::{AgentdBroker, SequencedTurnEvent, handle_agentd_ws};
     use crate::bus::ChangeHub;
     use crate::guest_credentials::GuestCredentials;
     use crate::harness_policy::test_support::test_harness_policy;
@@ -1333,7 +1333,15 @@ mod tests {
             },
             HarnessTurnEvent::TurnCompleted { cancelled: false },
         ] {
-            assert!(event_tx.send(event).await.is_ok());
+            assert!(
+                event_tx
+                    .send(SequencedTurnEvent {
+                        event_seq: None,
+                        event,
+                    })
+                    .await
+                    .is_ok()
+            );
         }
         drop(event_tx);
 
@@ -1342,8 +1350,9 @@ mod tests {
             model: String::from("beta-model"),
             effort: ReasoningEffortLevel::Medium,
         };
+        let peer_id = Uuid::new_v4();
         let lease = ManagerVmLease {
-            peer_id: Uuid::new_v4(),
+            peer_id,
             vm_id: None,
             workspace_dir: project_root,
             session_dir: fixture.temp_dir.path.join("session-stream"),
@@ -1351,13 +1360,14 @@ mod tests {
             mounted_project_dir: None,
         };
         let cancel = CancellationToken::new();
+        let turn_id = TurnId::new(String::from("turn-stream"));
         let state = fixture
             .runner
             .stream_turn_events(
                 conv.id,
-                &TurnId::new(String::from("turn-stream")),
+                &turn_id,
                 crate::manager_runner::StartedTurn {
-                    config,
+                    harness: config.harness,
                     lease,
                     event_rx,
                     dispatch_kind: crate::manager_runner::TurnDispatchKind::Prompt,
@@ -1365,7 +1375,10 @@ mod tests {
                 &cancel,
             )
             .await;
-        fixture.runner.finalize_turn(conv.id, state, &cancel).await;
+        fixture
+            .runner
+            .finalize_turn(conv.id, &turn_id, peer_id, state, &cancel)
+            .await;
         assert!(drain_has_ledger_topic(&mut bus_rx));
 
         let blocks = fixture.store.list_blocks(conv.id)?;
@@ -1749,6 +1762,306 @@ mod tests {
         assert!(!spec.disable_subagents);
         assert!(!spec.disable_tools);
         assert_eq!(spec.system_prompt_append, Some(prompt));
+        Ok(())
+    }
+
+    type SessionWsStream = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn connect_session_test_peer(
+        fixture: &SessionCompactionFixture,
+        conv_id: ConversationId,
+        capabilities: Vec<String>,
+    ) -> Result<(Uuid, SessionWsStream), SessionTestError> {
+        let token_path = fixture.agentd.provision_conversation(conv_id).await?;
+        let client_cfg: AgentdClientConfig = serde_json::from_slice(&fs::read(token_path)?)?;
+        let mut request = format!("ws://{}/agentd", fixture.ws_addr).into_client_request()?;
+        let auth_val =
+            axum::http::HeaderValue::from_str(&format!("Bearer {}", client_cfg.token.as_str()))?;
+        assert!(
+            request
+                .headers_mut()
+                .insert("authorization", auth_val)
+                .is_none()
+        );
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async(request).await?;
+        let hello = serde_json::to_string(&AgentdToHost::Hello {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            capabilities,
+        })?;
+        ws_stream.send(ClientMessage::Text(hello.into())).await?;
+        let cancel = CancellationToken::new();
+        let peer_id = fixture
+            .agentd
+            .wait_for_conversation_peer(conv_id, &cancel)
+            .await?;
+        Ok((peer_id, ws_stream))
+    }
+
+    fn spawn_reconnect_resume_peer(
+        ws_stream: SessionWsStream,
+    ) -> tokio::task::JoinHandle<Result<Vec<u64>, SessionTestError>> {
+        tokio::spawn(async move {
+            let (mut sink, mut stream) = ws_stream.split();
+            let mut acked = Vec::new();
+            while let Some(frame) = stream.next().await {
+                let ClientMessage::Text(text) = frame? else {
+                    continue;
+                };
+                match serde_json::from_str::<HostToAgentd>(text.as_str())? {
+                    HostToAgentd::ResumeTurnStream {
+                        request_id,
+                        session_key,
+                        turn_id,
+                        after_seq,
+                    } => {
+                        assert_eq!(after_seq, 0);
+                        for message in [
+                            AgentdToHost::TurnAccepted {
+                                request_id,
+                                session_key: session_key.clone(),
+                                turn_id: turn_id.clone(),
+                            },
+                            AgentdToHost::TurnEvent {
+                                session_key: session_key.clone(),
+                                turn_id: turn_id.clone(),
+                                event_seq: Some(1),
+                                event: HarnessTurnEvent::ToolResult {
+                                    call_id: String::from("call-1"),
+                                    content: String::from("file contents"),
+                                },
+                            },
+                            AgentdToHost::TurnEvent {
+                                session_key: session_key.clone(),
+                                turn_id: turn_id.clone(),
+                                event_seq: Some(2),
+                                event: HarnessTurnEvent::TextEnd {
+                                    stream_id: String::from("s-final"),
+                                    content: String::from("Resumed answer after restart."),
+                                },
+                            },
+                            AgentdToHost::TurnEvent {
+                                session_key,
+                                turn_id,
+                                event_seq: Some(3),
+                                event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+                            },
+                        ] {
+                            let encoded = serde_json::to_string(&message)?;
+                            sink.send(ClientMessage::Text(encoded.into())).await?;
+                        }
+                    }
+                    HostToAgentd::AckTurnEvents { through_seq, .. } => {
+                        acked.push(through_seq);
+                        if through_seq >= 3 {
+                            break;
+                        }
+                    }
+                    _ => return Err(SessionTestError::Protocol("unexpected reconnect command")),
+                }
+            }
+            Ok(acked)
+        })
+    }
+
+    #[tokio::test]
+    async fn reconnect_snapshot_resumes_active_turn_commits_blocks_and_acks_events()
+    -> Result<(), SessionTestError> {
+        use beamshift_agent_protocol::{
+            AgentCapability, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
+        };
+        use beamshift_core::ledger::{StreamId, StreamingDelta, StreamingKind};
+        use beamshift_core::manager_session::VmId;
+
+        let fixture = SessionCompactionFixture::new("beamshift-e2e-reconnect").await?;
+        let (conv, project_root) = seed_handoff_conversation(&fixture, "proj-e2e-reconnect")?;
+        assert!(project_root.is_dir());
+        let pi = HarnessId::parse("pi")?;
+
+        let tool_call_block_id = fixture.store.append_blocks(
+            conv.id,
+            &[NewBlock::visible(BlockPayload::ToolCall {
+                call_id: String::from("call-1"),
+                name: String::from("read_file"),
+                input: String::from("{}"),
+                interactive: false,
+            })],
+        )?[0];
+        let tail = fixture.store.upsert_streaming_tail(
+            conv.id,
+            &StreamingDelta {
+                stream_id: StreamId::new("s-prev"),
+                kind: StreamingKind::Text,
+                delta: String::from("partial"),
+            },
+        )?;
+        assert_eq!(tail.conversation_id, conv.id);
+        crate::manager_vm::test_support::insert_adopted_vm_with_id(
+            &fixture.pool,
+            conv.id,
+            VmId::new(String::from("vm-reattach-1")),
+            false,
+        )
+        .await;
+        fixture.runner.recover_interrupted_conversations().await;
+        assert!(
+            !fixture
+                .store
+                .list_blocks(conv.id)?
+                .iter()
+                .any(|block| matches!(block.payload, BlockPayload::Status { .. }))
+        );
+
+        let (peer_id, mut ws_stream) = connect_session_test_peer(
+            &fixture,
+            conv.id,
+            vec![
+                AgentCapability::Session.as_str().to_owned(),
+                AgentCapability::ReconnectResume.as_str().to_owned(),
+            ],
+        )
+        .await?;
+        assert!(!peer_id.is_nil());
+
+        let snapshot = AgentdToHost::ActiveSessionsSnapshot {
+            sessions: vec![LiveSessionSnapshot {
+                session_key: SessionKey::primary(),
+                session_id: String::from("sess-reattached"),
+                harness: pi,
+                commands: Vec::new(),
+                active_turn: Some(LiveTurnSnapshot {
+                    turn_id: String::from("turn-reattach-1"),
+                    completed: true,
+                    first_available_seq: 1,
+                    last_seq: 3,
+                    buffered_count: 3,
+                }),
+                completed_unacked_turns: Vec::new(),
+            }],
+        };
+        ws_stream
+            .send(ClientMessage::Text(
+                serde_json::to_string(&snapshot)?.into(),
+            ))
+            .await?;
+
+        assert_eq!(
+            spawn_reconnect_resume_peer(ws_stream).await??,
+            vec![1, 2, 3]
+        );
+        let blocks = fixture.store.list_blocks(conv.id)?;
+        assert!(blocks.iter().any(|block| matches!(
+            &block.payload,
+            BlockPayload::ToolResult {
+                call_id,
+                source_block_id,
+                content,
+                ..
+            } if call_id == "call-1"
+                && *source_block_id == tool_call_block_id
+                && content == "file contents"
+        )));
+        assert!(blocks.iter().any(|block| matches!(
+            &block.payload,
+            BlockPayload::Text {
+                role: Role::Assistant,
+                content,
+                ..
+            } if content == "Resumed answer after restart."
+        )));
+        assert!(fixture.store.list_streaming_tails(conv.id)?.is_empty());
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn detach_for_shutdown_does_not_cancel_guest_turn_or_write_interrupted()
+    -> Result<(), SessionTestError> {
+        use beamshift_core::ledger::{StreamId, StreamingDelta, StreamingKind};
+
+        let fixture = SessionCompactionFixture::new("beamshift-detach-turn").await?;
+        let (conv, project_root) = seed_handoff_conversation(&fixture, "proj-detach-turn")?;
+        let (event_tx, event_rx) = mpsc::channel(8);
+        let tail = fixture.store.upsert_streaming_tail(
+            conv.id,
+            &StreamingDelta {
+                stream_id: StreamId::new("s-detach"),
+                kind: StreamingKind::Text,
+                delta: String::from("still streaming"),
+            },
+        )?;
+        assert_eq!(tail.conversation_id, conv.id);
+
+        let (peer_id, mut ws_stream) =
+            connect_session_test_peer(&fixture, conv.id, Vec::new()).await?;
+        let peer_task = tokio::spawn(async move {
+            let mut saw_cancel = false;
+            while let Some(frame) = ws_stream.next().await {
+                let Ok(ClientMessage::Text(text)) = frame else {
+                    continue;
+                };
+                if matches!(
+                    serde_json::from_str::<HostToAgentd>(text.as_str()),
+                    Ok(HostToAgentd::CancelTurn { .. })
+                ) {
+                    saw_cancel = true;
+                }
+            }
+            saw_cancel
+        });
+
+        let config = ResolvedTurnConfig {
+            harness: HarnessId::parse("pi")?,
+            model: String::from("beta-model"),
+            effort: ReasoningEffortLevel::Medium,
+        };
+        let lease = ManagerVmLease {
+            peer_id,
+            vm_id: None,
+            workspace_dir: project_root,
+            session_dir: fixture.temp_dir.path.join("session-detach"),
+            mounted_git_dir: None,
+            mounted_project_dir: None,
+        };
+        let turn_id = TurnId::new(String::from("turn-detach"));
+        let turn_cancel = CancellationToken::new();
+        let runner = Arc::clone(&fixture.runner);
+        let stream_task = tokio::spawn(async move {
+            let state = runner
+                .stream_turn_events(
+                    conv.id,
+                    &turn_id,
+                    crate::manager_runner::StartedTurn {
+                        harness: config.harness,
+                        lease,
+                        event_rx,
+                        dispatch_kind: crate::manager_runner::TurnDispatchKind::Prompt,
+                    },
+                    &turn_cancel,
+                )
+                .await;
+            runner
+                .finalize_turn(conv.id, &turn_id, peer_id, state, &turn_cancel)
+                .await;
+        });
+
+        fixture.runner.detach_for_shutdown().await;
+        stream_task.await?;
+        drop(event_tx);
+        fixture.agentd.shutdown();
+        assert!(!peer_task.await?);
+        assert!(!fixture.store.list_streaming_tails(conv.id)?.is_empty());
+        assert!(
+            !fixture
+                .store
+                .list_blocks(conv.id)?
+                .iter()
+                .any(|block| matches!(block.payload, BlockPayload::Status { .. }))
+        );
+
+        fixture.finish().await;
         Ok(())
     }
 }

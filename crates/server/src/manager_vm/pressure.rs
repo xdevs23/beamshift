@@ -246,6 +246,7 @@ pub(super) fn spawn_pressure_evictor(
                     }
                 }
             }
+            pool.sweep_dead_adopted_vms().await;
             let Some(sample) = *samples.borrow_and_update() else {
                 continue;
             };

@@ -77,7 +77,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -100,7 +100,7 @@ use tokio::sync::{Mutex, Notify};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -215,13 +215,15 @@ async fn run(args: Args) -> Result<(), ServerError> {
 
     let brokers = init_vm_brokers(local_addr, tls_config.is_some(), &paths.data_dir).await?;
     let shutdown = CancellationToken::new();
-    let shutdown_watcher = match watch_shutdown_signal(shutdown.clone()) {
-        Ok(fut) => tokio::spawn(fut),
-        Err(err) => {
-            brokers.guest_credentials.shutdown().await;
-            return Err(err);
-        }
-    };
+    let shutdown_runner = Arc::new(OnceLock::<Arc<ManagerRunner>>::new());
+    let shutdown_watcher =
+        match watch_shutdown_signal(shutdown.clone(), Arc::clone(&shutdown_runner)) {
+            Ok(fut) => tokio::spawn(fut),
+            Err(err) => {
+                brokers.guest_credentials.shutdown().await;
+                return Err(err);
+            }
+        };
     let Some((context, tasks)) = initialize_runtime(StartupRuntimeInputs {
         paths,
         store,
@@ -231,6 +233,7 @@ async fn run(args: Args) -> Result<(), ServerError> {
         brokers,
         tls_enabled: tls_config.is_some(),
         shutdown,
+        shutdown_runner,
         shutdown_watcher,
     })
     .await?
@@ -249,6 +252,7 @@ struct StartupRuntimeInputs {
     brokers: VmBrokers,
     tls_enabled: bool,
     shutdown: CancellationToken,
+    shutdown_runner: Arc<OnceLock<Arc<ManagerRunner>>>,
     shutdown_watcher: task::JoinHandle<()>,
 }
 
@@ -264,6 +268,7 @@ async fn initialize_runtime(
         brokers,
         tls_enabled,
         shutdown,
+        shutdown_runner,
         shutdown_watcher,
     } = inputs;
     let boot_id = Uuid::new_v4().to_string();
@@ -295,6 +300,7 @@ async fn initialize_runtime(
             schedule_notify: &schedule_notify,
             board_notify: &board_notify,
             shutdown: &shutdown,
+            shutdown_runner: &shutdown_runner,
         },
         connected.daemon_event_relay,
         connected.shutdown_watcher,
@@ -496,6 +502,7 @@ struct ManagerStartupInputs<'a> {
     schedule_notify: &'a Arc<Notify>,
     board_notify: &'a Arc<Notify>,
     shutdown: &'a CancellationToken,
+    shutdown_runner: &'a Arc<OnceLock<Arc<ManagerRunner>>>,
 }
 
 type StartedManager = (ManagerRuntime, task::JoinHandle<()>, task::JoinHandle<()>);
@@ -648,6 +655,7 @@ async fn start_manager_runtime(
         schedule_notify,
         board_notify,
         shutdown,
+        shutdown_runner,
     } = inputs;
     let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
         data_dir,
@@ -681,6 +689,10 @@ async fn start_manager_runtime(
         shutdown: shutdown.clone(),
     });
     runner.register_background_work(Arc::clone(&subagents) as Arc<dyn BackgroundWorkController>);
+    if shutdown_runner.set(Arc::clone(&runner)).is_err() {
+        debug!("shutdown manager runner hook was already initialized");
+    }
+    wire_dead_adopted_vm_listener(&pool, &runner, &subagents);
     let title_deriver = Arc::new(AgentdTitleDeriver::new(
         Arc::clone(store),
         Arc::clone(&brokers.agentd),
@@ -722,6 +734,23 @@ async fn start_manager_runtime(
     }))
 }
 
+fn wire_dead_adopted_vm_listener(
+    pool: &ManagerVmPool,
+    runner: &Arc<ManagerRunner>,
+    subagents: &Arc<SubagentManager>,
+) {
+    let runner_for_dead_vm = Arc::clone(runner);
+    let subagents_for_dead_vm = Arc::clone(subagents);
+    pool.set_dead_adopted_vm_listener(Arc::new(move |conv_id| {
+        let runner = Arc::clone(&runner_for_dead_vm);
+        let subagents = Arc::clone(&subagents_for_dead_vm);
+        Box::pin(async move {
+            subagents.fail_running_for_dead_adopted_vm(conv_id).await;
+            runner.recover_dead_adopted_vm_conversation(conv_id).await;
+        })
+    }));
+}
+
 async fn serve_and_shutdown(
     listener: TcpListener,
     local_addr: SocketAddr,
@@ -733,6 +762,7 @@ async fn serve_and_shutdown(
     let router = build_router(Arc::clone(context));
     log_server_listening(local_addr, tls_config.is_some(), &context.store, status);
     let serve_result = serve_router(listener, tls_config, router, context.shutdown.clone()).await;
+    context.manager_runner.begin_detach_for_shutdown();
     context.shutdown.cancel();
     shutdown_background_tasks(context, tasks).await;
     serve_result
@@ -760,8 +790,8 @@ async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTas
     join_background_task(tasks.board_notifier_loop, "board notifier loop").await;
     join_background_task(tasks.title_generator_loop, "title generator loop").await;
     context.title_generator.shutdown().await;
-    context.manager_runner.shutdown().await;
-    context.manager_vms.shutdown_all().await;
+    context.manager_runner.detach_for_shutdown().await;
+    context.manager_vms.detach_for_shutdown().await;
     context.agentd.shutdown();
     context.dashboard.shutdown().await;
     context.vm_files.shutdown().await;
@@ -1015,6 +1045,7 @@ fn resolve_toolchain(args: &Args) -> VmToolchain {
 
 fn watch_shutdown_signal(
     shutdown: CancellationToken,
+    shutdown_runner: Arc<OnceLock<Arc<ManagerRunner>>>,
 ) -> Result<impl Future<Output = ()>, ServerError> {
     #[cfg(unix)]
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
@@ -1043,6 +1074,9 @@ fn watch_shutdown_signal(
         tokio::select! {
             () = received => {
                 info!("shutdown signal received");
+                if let Some(runner) = shutdown_runner.get() {
+                    runner.begin_detach_for_shutdown();
+                }
                 shutdown.cancel();
             }
             () = shutdown.cancelled() => {}

@@ -6,11 +6,11 @@
         "ultra-vm": "ultra-vm"
       },
       "locked": {
-        "lastModified": 1797808665,
-        "narHash": "sha256-XBTqkhS4dmvRrlikYY/R7LG+grB1xmwJGwiSXunT0QU=",
+        "lastModified": 1797809828,
+        "narHash": "sha256-FNX/x+B046N1xt+GEhKx1QuzCNaszgkJ36+gyU49Mos=",
         "owner": "xdevs23",
         "repo": "agentic-vm",
-        "rev": "2464b4d887832cda6067b5af90bbd88ff0946cb4",
+        "rev": "b689de2928edbaa7b509104a8db7eb607c09d0eb",
         "type": "github"
       },
       "original": {

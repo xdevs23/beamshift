@@ -4,20 +4,22 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, SessionKey};
+use beamshift_contracts::HarnessId;
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
-    BlockId, BlockPayload, BlockRef, CompactionCause, ConversationId, NewBlock, RenderVersion,
-    Role, StatusKind, StreamId, StreamableBlockKind, StreamingDelta, StreamingKind,
+    Block, BlockId, BlockPayload, BlockRef, CompactionCause, ConversationId, NewBlock,
+    RenderVersion, Role, StatusKind, StreamId, StreamableBlockKind, StreamingDelta, StreamingKind,
 };
-use beamshift_core::manager_session::{HarnessSessionId, TurnId};
+use beamshift_core::manager_session::{HarnessSessionId, TurnId, TurnReplayCursor};
+use beamshift_ledger::agency::Agency;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::agentd_bridge::SequencedTurnEvent;
 use crate::manager_vm::ManagerVmLease;
 
 use super::error::ManagerRunnerError;
-use super::prompt::ResolvedTurnConfig;
 use super::{ManagerRunner, StartedTurn};
 
 pub(super) const CANCELLED_TOOL_ERROR: &str = "Cancelled.";
@@ -48,6 +50,19 @@ pub(super) enum TurnDispatchKind {
 }
 
 #[derive(Default)]
+enum TurnStopReason {
+    #[default]
+    Completed,
+    CancelledByHarness,
+    Failed(String),
+}
+
+pub(super) enum TurnStreamOutcome {
+    DetachedForShutdown,
+    Finished(Box<TurnStreamState>),
+}
+
+#[derive(Default)]
 pub(super) struct TurnStreamState {
     thinking_streams: HashMap<String, ThinkingStreamState>,
     stream_id_by_call_id: HashMap<String, StreamId>,
@@ -57,8 +72,36 @@ pub(super) struct TurnStreamState {
     appended_any_block: bool,
     emitted_assistant_text_since_tool: bool,
     dispatch_kind: TurnDispatchKind,
-    failure_message: Option<String>,
-    cancelled_by_harness: bool,
+    stop_reason: TurnStopReason,
+    last_event_seq: u64,
+    terminal_event_seq: Option<u64>,
+}
+
+fn current_turn_slice(blocks: &[Block]) -> &[Block] {
+    let mut start_idx = blocks.len();
+    for (idx, block) in blocks.iter().enumerate().rev() {
+        if block.frontier_transparent() {
+            start_idx = idx;
+            continue;
+        }
+        match &block.payload {
+            BlockPayload::Text {
+                role: Role::Assistant,
+                ..
+            }
+            | BlockPayload::ToolCall { .. }
+            | BlockPayload::ToolResult { .. }
+            | BlockPayload::ToolError { .. }
+            | BlockPayload::CommandOutput { .. }
+            | BlockPayload::Status {
+                kind: StatusKind::Compacted { .. },
+            } => {
+                start_idx = idx;
+            }
+            _ => break,
+        }
+    }
+    &blocks[start_idx..]
 }
 
 impl TurnStreamState {
@@ -67,6 +110,87 @@ impl TurnStreamState {
             dispatch_kind,
             ..Self::default()
         }
+    }
+
+    pub(super) fn from_existing_blocks(
+        dispatch_kind: TurnDispatchKind,
+        blocks: &[Block],
+        after_seq: u64,
+    ) -> Self {
+        let mut state = Self::for_turn(dispatch_kind);
+        state.last_event_seq = after_seq;
+        let turn_blocks = current_turn_slice(blocks);
+        let mut resolved_ids = std::collections::HashSet::new();
+        for block in turn_blocks {
+            match &block.payload {
+                BlockPayload::ToolCall { call_id, .. } => {
+                    if state
+                        .committed_tool_calls
+                        .insert(call_id.clone(), block.id)
+                        .is_some()
+                    {
+                        debug!(%call_id, "overwrote committed tool call while seeding resumed turn state");
+                    }
+                    if state
+                        .unresolved_tool_calls
+                        .insert(block.id, call_id.clone())
+                        .is_some()
+                    {
+                        debug!(
+                            block_id = block.id.as_i64(),
+                            "overwrote unresolved tool call while seeding resumed turn state"
+                        );
+                    }
+                }
+                BlockPayload::ToolResult {
+                    source_block_id, ..
+                }
+                | BlockPayload::ToolError {
+                    source_block_id, ..
+                } => {
+                    resolved_ids.extend([*source_block_id]);
+                }
+                _ => {}
+            }
+        }
+        state
+            .unresolved_tool_calls
+            .retain(|block_id, _| !resolved_ids.contains(block_id));
+
+        let mut seen_tool_after_tail = false;
+        for block in turn_blocks.iter().rev() {
+            if block.frontier_transparent() {
+                if matches!(block.payload, BlockPayload::Thinking { .. }) {
+                    state.appended_any_block = true;
+                }
+                continue;
+            }
+            match &block.payload {
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    ..
+                } => {
+                    state.appended_any_block = true;
+                    if !seen_tool_after_tail {
+                        state.emitted_assistant_text_since_tool = true;
+                    }
+                }
+                BlockPayload::ToolCall { .. }
+                | BlockPayload::ToolResult { .. }
+                | BlockPayload::ToolError { .. } => {
+                    state.appended_any_block = true;
+                    seen_tool_after_tail = true;
+                }
+                BlockPayload::CommandOutput { .. }
+                | BlockPayload::Status {
+                    kind: StatusKind::Compacted { .. },
+                } => {
+                    state.appended_any_block = true;
+                }
+                _ => break,
+            }
+        }
+        state
     }
     fn start_thinking(&mut self, stream_id: &str) {
         if self
@@ -132,10 +256,22 @@ impl ManagerRunner {
         &self,
         conv_id: ConversationId,
         turn_id: &TurnId,
-        mut started: StartedTurn,
+        started: StartedTurn,
         turn_cancel: &CancellationToken,
-    ) -> TurnStreamState {
-        let mut state = TurnStreamState::for_turn(started.dispatch_kind);
+    ) -> TurnStreamOutcome {
+        let initial_state = TurnStreamState::for_turn(started.dispatch_kind);
+        self.stream_turn_events_with_state(conv_id, turn_id, started, initial_state, turn_cancel)
+            .await
+    }
+
+    pub(super) async fn stream_turn_events_with_state(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        mut started: StartedTurn,
+        mut state: TurnStreamState,
+        turn_cancel: &CancellationToken,
+    ) -> TurnStreamOutcome {
         loop {
             let next_event = tokio::select! {
                 biased;
@@ -143,12 +279,20 @@ impl ManagerRunner {
                     self.abort_cancelled_turn(conv_id, turn_id, started.lease.peer_id);
                     break;
                 }
+                () = self.detach_signal.cancelled() => {
+                    self.agentd
+                        .unsubscribe_turn(started.lease.peer_id, &SessionKey::primary(), turn_id);
+                    return TurnStreamOutcome::DetachedForShutdown;
+                }
                 event = started.event_rx.recv() => event,
             };
-            let Some(event) = next_event else {
+            let Some(SequencedTurnEvent { event_seq, event }) = next_event else {
+                if self.detach_signal.is_cancelled() && !turn_cancel.is_cancelled() {
+                    return TurnStreamOutcome::DetachedForShutdown;
+                }
                 self.forget_peer_session(started.lease.peer_id);
                 if !turn_cancel.is_cancelled() {
-                    state.failure_message = Some(String::from(
+                    state.stop_reason = TurnStopReason::Failed(String::from(
                         "Manager agent connection closed before the turn completed.",
                     ));
                 }
@@ -156,27 +300,55 @@ impl ManagerRunner {
             };
             match event {
                 HarnessTurnEvent::TurnCompleted { cancelled } => {
-                    state.cancelled_by_harness = cancelled;
+                    state.stop_reason = if cancelled {
+                        TurnStopReason::CancelledByHarness
+                    } else {
+                        TurnStopReason::Completed
+                    };
+                    if let Some(seq) = event_seq {
+                        state.last_event_seq = state.last_event_seq.max(seq);
+                    }
+                    state.terminal_event_seq = event_seq;
                     break;
                 }
                 HarnessTurnEvent::TurnFailed { message } => {
                     self.forget_peer_session(started.lease.peer_id);
-                    state.failure_message = Some(message);
+                    state.stop_reason = TurnStopReason::Failed(message);
+                    if let Some(seq) = event_seq {
+                        state.last_event_seq = state.last_event_seq.max(seq);
+                    }
+                    state.terminal_event_seq = event_seq;
                     break;
                 }
                 other => {
-                    self.apply_turn_event(
-                        conv_id,
-                        &started.config,
-                        &started.lease,
-                        &mut state,
-                        other,
-                    )
-                    .await;
+                    let turn_cursor = event_seq.map(|seq| TurnReplayCursor {
+                        turn_id: turn_id.clone(),
+                        event_seq: seq,
+                        completed: false,
+                    });
+                    let committed = self
+                        .apply_turn_event(
+                            conv_id,
+                            &started.harness,
+                            &started.lease,
+                            &mut state,
+                            other,
+                            turn_cursor,
+                        )
+                        .await;
+                    if committed && let Some(seq) = event_seq {
+                        state.last_event_seq = state.last_event_seq.max(seq);
+                        self.agentd.ack_turn_events_nowait(
+                            started.lease.peer_id,
+                            &SessionKey::primary(),
+                            turn_id,
+                            seq,
+                        );
+                    }
                 }
             }
         }
-        state
+        TurnStreamOutcome::Finished(Box::new(state))
     }
 
     fn abort_cancelled_turn(&self, conv_id: ConversationId, turn_id: &TurnId, peer_id: Uuid) {
@@ -189,11 +361,12 @@ impl ManagerRunner {
     async fn apply_turn_event(
         &self,
         conv_id: ConversationId,
-        config: &ResolvedTurnConfig,
+        harness: &HarnessId,
         lease: &ManagerVmLease,
         state: &mut TurnStreamState,
         event: HarnessTurnEvent,
-    ) {
+        turn_cursor: Option<TurnReplayCursor>,
+    ) -> bool {
         match event {
             HarnessTurnEvent::TextStart { .. }
             | HarnessTurnEvent::TextDelta { .. }
@@ -201,39 +374,47 @@ impl ManagerRunner {
             | HarnessTurnEvent::ThinkingStart { .. }
             | HarnessTurnEvent::ThinkingDelta { .. }
             | HarnessTurnEvent::ThinkingEnd { .. } => {
-                self.apply_text_or_thinking_event(conv_id, state, event)
-                    .await;
+                self.apply_text_or_thinking_event(conv_id, state, event, turn_cursor)
+                    .await
             }
             HarnessTurnEvent::ToolCallStart { .. }
             | HarnessTurnEvent::ToolCallDelta { .. }
             | HarnessTurnEvent::ToolCallEnd { .. }
             | HarnessTurnEvent::ToolResult { .. }
             | HarnessTurnEvent::ToolError { .. } => {
-                self.apply_tool_event(conv_id, state, event).await;
+                self.apply_tool_event(conv_id, state, event, turn_cursor)
+                    .await
             }
             HarnessTurnEvent::SessionUpdated { session_id } => {
                 self.record_peer_session(
                     conv_id,
-                    config,
+                    harness,
                     lease,
                     HarnessSessionId::new(session_id),
                     None,
                 )
                 .await;
+                false
             }
             HarnessTurnEvent::ContextCompacted { reason } => {
                 match self
-                    .record_context_compacted(conv_id, compaction_reason_to_cause(reason))
+                    .record_context_compacted_with_cursor(
+                        conv_id,
+                        compaction_reason_to_cause(reason),
+                        turn_cursor,
+                    )
                     .await
                 {
                     Ok(true) => {
                         state.appended_any_block = true;
+                        true
                     }
                     Ok(false) => {
                         warn!(
                             conversation_id = conv_id.as_i64(),
                             "appending manager context compaction block returned no block ids"
                         );
+                        false
                     }
                     Err(err) => {
                         warn!(
@@ -241,20 +422,26 @@ impl ManagerRunner {
                             error = &err as &dyn Error,
                             "failed to append manager context compaction block"
                         );
+                        false
                     }
                 }
             }
             HarnessTurnEvent::CommandOutput { content, is_error } => {
-                match self.record_command_output(conv_id, content, is_error).await {
+                match self
+                    .record_command_output_with_cursor(conv_id, content, is_error, turn_cursor)
+                    .await
+                {
                     Ok(()) => {
                         state.appended_any_block = true;
+                        true
                     }
                     Err(err) => {
-                        state.failure_message = Some(err.to_string());
+                        state.stop_reason = TurnStopReason::Failed(err.to_string());
+                        false
                     }
                 }
             }
-            HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. } => {}
+            HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. } => false,
         }
     }
 
@@ -263,7 +450,8 @@ impl ManagerRunner {
         conv_id: ConversationId,
         state: &mut TurnStreamState,
         event: HarnessTurnEvent,
-    ) {
+        turn_cursor: Option<TurnReplayCursor>,
+    ) -> bool {
         match event {
             HarnessTurnEvent::TextStart { stream_id } => {
                 self.upsert_tail(
@@ -275,6 +463,7 @@ impl ManagerRunner {
                     },
                 )
                 .await;
+                false
             }
             HarnessTurnEvent::TextDelta { stream_id, delta } => {
                 self.upsert_tail(
@@ -286,6 +475,7 @@ impl ManagerRunner {
                     },
                 )
                 .await;
+                false
             }
             HarnessTurnEvent::TextEnd { stream_id, content } => {
                 let block = NewBlock::visible(BlockPayload::Text {
@@ -294,28 +484,39 @@ impl ManagerRunner {
                     queued_from: None,
                 });
                 if self
-                    .finalize_tail(conv_id, StreamId::new(stream_id), block)
+                    .finalize_tail_with_cursor(
+                        conv_id,
+                        StreamId::new(stream_id),
+                        block,
+                        turn_cursor,
+                    )
                     .await
                     .is_some()
                 {
                     state.appended_any_block = true;
                     state.emitted_assistant_text_since_tool = true;
+                    true
+                } else {
+                    false
                 }
             }
             HarnessTurnEvent::ThinkingStart { stream_id } => {
                 state.start_thinking(&stream_id);
+                false
             }
             HarnessTurnEvent::ThinkingDelta { stream_id, delta } => {
                 if let Some(streaming_delta) = state.push_thinking_delta(stream_id, delta) {
                     self.upsert_tail(conv_id, streaming_delta).await;
                 }
+                false
             }
             HarnessTurnEvent::ThinkingEnd { stream_id, content } => {
                 match state.finish_thinking(stream_id, content) {
-                    ThinkingFinishAction::Ignore => {}
+                    ThinkingFinishAction::Ignore => false,
                     ThinkingFinishAction::DeleteTail(typed_stream_id) => {
                         self.delete_tail(conv_id, typed_stream_id, StreamableBlockKind::Thinking)
                             .await;
+                        false
                     }
                     ThinkingFinishAction::FinalizeBlock {
                         stream_id: typed_stream_id,
@@ -323,16 +524,19 @@ impl ManagerRunner {
                     } => {
                         let block = NewBlock::visible(BlockPayload::Thinking { content });
                         if self
-                            .finalize_tail(conv_id, typed_stream_id, block)
+                            .finalize_tail_with_cursor(conv_id, typed_stream_id, block, turn_cursor)
                             .await
                             .is_some()
                         {
                             state.appended_any_block = true;
+                            true
+                        } else {
+                            false
                         }
                     }
                 }
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -341,7 +545,8 @@ impl ManagerRunner {
         conv_id: ConversationId,
         state: &mut TurnStreamState,
         event: HarnessTurnEvent,
-    ) {
+        turn_cursor: Option<TurnReplayCursor>,
+    ) -> bool {
         match event {
             HarnessTurnEvent::ToolCallStart {
                 stream_id,
@@ -372,6 +577,7 @@ impl ManagerRunner {
                     },
                 )
                 .await;
+                false
             }
             HarnessTurnEvent::ToolCallDelta {
                 stream_id,
@@ -384,7 +590,7 @@ impl ManagerRunner {
                         %call_id,
                         "ignoring streaming tool call delta before tool call start"
                     );
-                    return;
+                    return false;
                 };
                 self.upsert_tail(
                     conv_id,
@@ -395,17 +601,18 @@ impl ManagerRunner {
                     },
                 )
                 .await;
+                false
             }
             HarnessTurnEvent::ToolCallEnd {
                 call_id,
                 name,
                 input,
             } => {
-                self.record_tool_call_end(conv_id, state, call_id, name, input)
-                    .await;
+                self.record_tool_call_end(conv_id, state, call_id, name, input, turn_cursor)
+                    .await
             }
             HarnessTurnEvent::ToolResult { call_id, content } => {
-                self.record_tool_outcome(conv_id, state, &call_id, |source_block_id| {
+                self.record_tool_outcome(conv_id, state, &call_id, turn_cursor, |source_block_id| {
                     BlockPayload::ToolResult {
                         call_id: call_id.clone(),
                         source_block_id: source_block_id.into(),
@@ -413,19 +620,19 @@ impl ManagerRunner {
                         render_version: RenderVersion::new(1),
                     }
                 })
-                .await;
+                .await
             }
             HarnessTurnEvent::ToolError { call_id, message } => {
-                self.record_tool_outcome(conv_id, state, &call_id, |source_block_id| {
+                self.record_tool_outcome(conv_id, state, &call_id, turn_cursor, |source_block_id| {
                     BlockPayload::ToolError {
                         call_id: call_id.clone(),
                         source_block_id: source_block_id.into(),
                         message,
                     }
                 })
-                .await;
+                .await
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -436,7 +643,8 @@ impl ManagerRunner {
         call_id: String,
         name: String,
         input: String,
-    ) {
+        turn_cursor: Option<TurnReplayCursor>,
+    ) -> bool {
         let stream_id = state.stream_id_by_call_id.remove(&call_id);
         if let Some(previous_name) = state.name_by_call_id.remove(&call_id)
             && previous_name != name
@@ -449,6 +657,18 @@ impl ManagerRunner {
                 "tool call finished with updated name"
             );
         }
+        if state.committed_tool_calls.contains_key(&call_id) {
+            if let Some(stream_id) = stream_id {
+                self.delete_tail(conv_id, stream_id, StreamableBlockKind::ToolCall)
+                    .await;
+            }
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                %call_id,
+                "skipping already-committed replayed manager tool call"
+            );
+            return false;
+        }
         let block = NewBlock::visible(BlockPayload::ToolCall {
             call_id: call_id.clone(),
             name,
@@ -456,8 +676,14 @@ impl ManagerRunner {
             interactive: false,
         });
         let block_id = match stream_id {
-            Some(stream_id) => self.finalize_tail(conv_id, stream_id, block).await,
-            None => match self.append_blocks(conv_id, vec![block]).await {
+            Some(stream_id) => {
+                self.finalize_tail_with_cursor(conv_id, stream_id, block, turn_cursor)
+                    .await
+            }
+            None => match self
+                .append_blocks_with_cursor(conv_id, vec![block], turn_cursor)
+                .await
+            {
                 Ok(ids) => ids.into_iter().next(),
                 Err(err) => {
                     warn!(
@@ -491,6 +717,9 @@ impl ManagerRunner {
             }
             state.appended_any_block = true;
             state.emitted_assistant_text_since_tool = false;
+            true
+        } else {
+            false
         }
     }
 
@@ -499,13 +728,26 @@ impl ManagerRunner {
         conv_id: ConversationId,
         state: &mut TurnStreamState,
         call_id: &str,
+        turn_cursor: Option<TurnReplayCursor>,
         build_payload: impl FnOnce(BlockId) -> BlockPayload<BlockRef>,
-    ) {
+    ) -> bool {
         let Some(source_block_id) = state.committed_tool_calls.get(call_id).copied() else {
-            return;
+            return false;
         };
+        if !state.unresolved_tool_calls.contains_key(&source_block_id) {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                %call_id,
+                block_id = source_block_id.as_i64(),
+                "skipping already-resolved replayed manager tool outcome"
+            );
+            return false;
+        }
         let block = NewBlock::visible(build_payload(source_block_id));
-        match self.append_blocks(conv_id, vec![block]).await {
+        match self
+            .append_blocks_with_cursor(conv_id, vec![block], turn_cursor)
+            .await
+        {
             Ok(ids) if !ids.is_empty() => {
                 if state
                     .unresolved_tool_calls
@@ -520,6 +762,7 @@ impl ManagerRunner {
                 }
                 state.appended_any_block = true;
                 state.emitted_assistant_text_since_tool = false;
+                true
             }
             Ok(_) => {
                 warn!(
@@ -527,6 +770,7 @@ impl ManagerRunner {
                     %call_id,
                     "appending manager tool outcome returned no block ids"
                 );
+                false
             }
             Err(err) => {
                 warn!(
@@ -535,6 +779,7 @@ impl ManagerRunner {
                     error = &err as &dyn Error,
                     "failed to append manager tool outcome"
                 );
+                false
             }
         }
     }
@@ -542,36 +787,75 @@ impl ManagerRunner {
     pub(super) async fn finalize_turn(
         &self,
         conv_id: ConversationId,
-        state: TurnStreamState,
+        turn_id: &TurnId,
+        peer_id: Uuid,
+        outcome: TurnStreamOutcome,
         turn_cancel: &CancellationToken,
     ) {
+        let state = match outcome {
+            TurnStreamOutcome::DetachedForShutdown => return,
+            TurnStreamOutcome::Finished(state) => *state,
+        };
+
+        let last_event_seq = state.last_event_seq;
+        let terminal_event_seq = state.terminal_event_seq;
         self.clear_streaming_tails(conv_id).await;
 
         if turn_cancel.is_cancelled() {
             self.finalize_cancelled_turn(conv_id, state.unresolved_tool_calls)
                 .await;
-            return;
-        }
-
-        if let Some(error_message) = state.failure_message {
-            self.record_turn_error(conv_id, error_message).await;
-            return;
-        }
-
-        if state.cancelled_by_harness {
-            let mut batch =
-                unresolved_tool_error_blocks(state.unresolved_tool_calls, CANCELLED_TOOL_ERROR);
-            batch.push(NewBlock::visible(BlockPayload::Status {
-                kind: StatusKind::Interrupted { detail: None },
-            }));
-            self.append_blocks_logged(conv_id, batch, "harness cancellation finalization")
+            self.persist_turn_cursor(conv_id, turn_id, last_event_seq, true)
                 .await;
+            self.agentd
+                .ack_turn_events_nowait(peer_id, &SessionKey::primary(), turn_id, u64::MAX);
             return;
+        }
+
+        match state.stop_reason {
+            TurnStopReason::Failed(error_message) => {
+                self.record_turn_error(conv_id, error_message).await;
+                self.complete_and_ack_turn(
+                    conv_id,
+                    peer_id,
+                    turn_id,
+                    last_event_seq,
+                    terminal_event_seq,
+                )
+                .await;
+                return;
+            }
+            TurnStopReason::CancelledByHarness => {
+                let mut batch =
+                    unresolved_tool_error_blocks(state.unresolved_tool_calls, CANCELLED_TOOL_ERROR);
+                batch.push(NewBlock::visible(BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                }));
+                self.append_blocks_logged(conv_id, batch, "harness cancellation finalization")
+                    .await;
+                self.complete_and_ack_turn(
+                    conv_id,
+                    peer_id,
+                    turn_id,
+                    last_event_seq,
+                    terminal_event_seq,
+                )
+                .await;
+                return;
+            }
+            TurnStopReason::Completed => {}
         }
 
         if !state.unresolved_tool_calls.is_empty() {
             self.record_turn_error(conv_id, String::from(UNFINISHED_TOOL_TURN_ERROR))
                 .await;
+            self.complete_and_ack_turn(
+                conv_id,
+                peer_id,
+                turn_id,
+                last_event_seq,
+                terminal_event_seq,
+            )
+            .await;
             return;
         }
 
@@ -583,6 +867,14 @@ impl ManagerRunner {
             {
                 self.record_turn_error(conv_id, err.to_string()).await;
             }
+            self.complete_and_ack_turn(
+                conv_id,
+                peer_id,
+                turn_id,
+                last_event_seq,
+                terminal_event_seq,
+            )
+            .await;
             return;
         }
 
@@ -590,6 +882,30 @@ impl ManagerRunner {
             self.record_turn_error(conv_id, String::from(EMPTY_RESPONSE_TURN_ERROR))
                 .await;
         }
+        self.complete_and_ack_turn(
+            conv_id,
+            peer_id,
+            turn_id,
+            last_event_seq,
+            terminal_event_seq,
+        )
+        .await;
+    }
+
+    async fn complete_and_ack_turn(
+        &self,
+        conv_id: ConversationId,
+        peer_id: Uuid,
+        turn_id: &TurnId,
+        last_event_seq: u64,
+        terminal_event_seq: Option<u64>,
+    ) {
+        let final_seq = terminal_event_seq.unwrap_or(last_event_seq);
+        self.persist_turn_cursor(conv_id, turn_id, final_seq, true)
+            .await;
+        let ack_seq = terminal_event_seq.unwrap_or(u64::MAX);
+        self.agentd
+            .ack_turn_events_nowait(peer_id, &SessionKey::primary(), turn_id, ack_seq);
     }
 
     async fn finalize_cancelled_turn(
@@ -616,10 +932,22 @@ impl ManagerRunner {
         conv_id: ConversationId,
         cause: CompactionCause,
     ) -> Result<bool, ManagerRunnerError> {
+        self.record_context_compacted_with_cursor(conv_id, cause, None)
+            .await
+    }
+
+    async fn record_context_compacted_with_cursor(
+        &self,
+        conv_id: ConversationId,
+        cause: CompactionCause,
+        cursor: Option<TurnReplayCursor>,
+    ) -> Result<bool, ManagerRunnerError> {
         let block = NewBlock::visible(BlockPayload::Status {
             kind: StatusKind::Compacted { cause },
         });
-        let ids = self.append_blocks(conv_id, vec![block]).await?;
+        let ids = self
+            .append_blocks_with_cursor(conv_id, vec![block], cursor)
+            .await?;
         if ids.is_empty() {
             return Ok(false);
         }
@@ -633,8 +961,21 @@ impl ManagerRunner {
         content: String,
         is_error: bool,
     ) -> Result<(), ManagerRunnerError> {
+        self.record_command_output_with_cursor(conv_id, content, is_error, None)
+            .await
+    }
+
+    async fn record_command_output_with_cursor(
+        &self,
+        conv_id: ConversationId,
+        content: String,
+        is_error: bool,
+        cursor: Option<TurnReplayCursor>,
+    ) -> Result<(), ManagerRunnerError> {
         let block = NewBlock::visible(BlockPayload::CommandOutput { content, is_error });
-        let ids = self.append_blocks(conv_id, vec![block]).await?;
+        let ids = self
+            .append_blocks_with_cursor(conv_id, vec![block], cursor)
+            .await?;
         if ids.is_empty() {
             return Err(ManagerRunnerError::CommandOutputRecordEmpty);
         }

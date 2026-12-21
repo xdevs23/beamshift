@@ -1106,8 +1106,13 @@ font.save(sys.argv[2])
               systemd.services.beamshift-agentd = {
                 description = "Beamshift VM agent harness daemon";
                 wantedBy = [ "multi-user.target" ];
-                after = [ "isolated-vm-setup.service" "isolated-vm-voidport.service" "network.target" ]
-                  ++ setupServices;
+                after = [
+                  "isolated-vm-setup.service"
+                  "isolated-vm-voidport.service"
+                  "agentic-vm-render-prompt.service"
+                  "network.target"
+                ] ++ setupServices;
+                wants = [ "agentic-vm-render-prompt.service" ];
                 requires = [ "isolated-vm-voidport.service" ];
                 unitConfig.ConditionPathExists = agentdConfigPath;
                 environment = {

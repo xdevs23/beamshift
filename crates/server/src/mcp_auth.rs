@@ -5,14 +5,15 @@ use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_confined_fs::{ConfinedDir, ConfinedFileMoveError, ConfinedPathError};
 use beamshift_core::board::{TaskId, TaskStatus, TaskTrack};
-use beamshift_core::ledger::ConversationId;
+use beamshift_core::ledger::{ConversationId, ConversationKind};
 use beamshift_core::mcp_auth::{
     McpPermission, McpPrincipal, McpRole, McpSubject, McpTabScope, SubagentMcpBroker,
     SubagentTokenRequest,
@@ -42,6 +43,7 @@ const SIGNING_KEY_FILE_NAME: &str = "mcp-signing-key";
 const JWT_ISSUER: &str = "beamshift";
 const JWT_TYP_JWT: &str = "JWT";
 const SIGNING_KEY_LEN: usize = 32;
+const MAX_MCP_CONFIG_BYTES: u64 = 64 * 1024;
 
 pub struct McpSigningKey([u8; SIGNING_KEY_LEN]);
 
@@ -87,6 +89,9 @@ pub enum McpAuthError {
     EncodeConfig {
         source: serde_json::Error,
     },
+    DecodeConfig {
+        source: serde_json::Error,
+    },
     Credentials(GuestCredentialsError),
     Attenuation(SubagentAttenuationError),
     SubagentConfigDir {
@@ -96,6 +101,14 @@ pub enum McpAuthError {
     SubagentConfigTarget {
         path: PathBuf,
         source: ConfinedPathError,
+    },
+    ReadSubagentConfig {
+        path: PathBuf,
+        source: io::Error,
+    },
+    ConfigTooLarge {
+        path: PathBuf,
+        limit_bytes: u64,
     },
     WriteSubagentConfig {
         path: PathBuf,
@@ -138,6 +151,7 @@ impl fmt::Display for McpAuthError {
             Self::RandomKey { .. } => formatter.write_str("failed to generate MCP signing key"),
             Self::EncodeToken { .. } => formatter.write_str("failed to encode MCP JWT"),
             Self::EncodeConfig { .. } => formatter.write_str("failed to encode MCP config"),
+            Self::DecodeConfig { .. } => formatter.write_str("failed to decode MCP config"),
             Self::Credentials(err) => write!(formatter, "MCP credential storage failed: {err}"),
             Self::Attenuation(err) => write!(formatter, "subagent MCP attenuation failed: {err}"),
             Self::SubagentConfigDir { path, source } => {
@@ -151,6 +165,20 @@ impl fmt::Display for McpAuthError {
                 write!(
                     formatter,
                     "invalid subagent MCP config target {}: {source}",
+                    path.display()
+                )
+            }
+            Self::ReadSubagentConfig { path, .. } => {
+                write!(
+                    formatter,
+                    "failed to read subagent MCP config {}",
+                    path.display()
+                )
+            }
+            Self::ConfigTooLarge { path, limit_bytes } => {
+                write!(
+                    formatter,
+                    "subagent MCP config {} exceeds the {limit_bytes}-byte limit",
                     path.display()
                 )
             }
@@ -183,21 +211,22 @@ impl fmt::Display for McpAuthError {
 impl Error for McpAuthError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::ReadSigningKey { source, .. } | Self::WriteSigningKey { source, .. } => {
-                Some(source)
-            }
+            Self::ReadSigningKey { source, .. }
+            | Self::WriteSigningKey { source, .. }
+            | Self::ReadSubagentConfig { source, .. }
+            | Self::WriteSubagentConfig { source, .. } => Some(source),
             Self::RandomKey { source } => Some(source),
             Self::EncodeToken { source } => Some(source),
-            Self::EncodeConfig { source } => Some(source),
+            Self::EncodeConfig { source } | Self::DecodeConfig { source } => Some(source),
             Self::Credentials(source) => Some(source),
             Self::Attenuation(source) => Some(source),
             Self::SubagentConfigDir { source, .. } | Self::SubagentConfigTarget { source, .. } => {
                 Some(source)
             }
-            Self::WriteSubagentConfig { source, .. } => Some(source),
             Self::ReplaceSubagentConfig { source, .. } => Some(source),
             Self::BlockingTask { source } => Some(source),
             Self::InvalidSigningKey { .. }
+            | Self::ConfigTooLarge { .. }
             | Self::InvalidTokenFormat
             | Self::InvalidSignature
             | Self::InvalidHeader
@@ -553,15 +582,14 @@ impl SessionRegistry {
         }
     }
 
-    fn register_subagent_if_parent_active(
+    fn insert_subagent_session(
         &mut self,
-        parent: &McpPrincipal,
         parent_conversation_id: ConversationId,
+        parent_subagent: Option<SubagentId>,
         subagent_id: SubagentId,
         config_location: SubagentConfigLocation,
         reg: SessionRegistration,
-    ) -> Result<Option<SubagentConfigLocation>, McpAuthError> {
-        let parent_subagent = self.validate_subagent_parent(parent, parent_conversation_id)?;
+    ) -> Option<SubagentConfigLocation> {
         let mut replaced_location = None;
         if let Some(previous) = self.jti_by_subagent.remove(&subagent_id) {
             if previous.jti != reg.jti && self.by_jti.remove(&previous.jti).is_some() {
@@ -614,7 +642,77 @@ impl SessionRegistry {
                 "replaced an existing MCP subagent session binding"
             );
         }
-        Ok(replaced_location)
+        replaced_location
+    }
+
+    fn register_subagent_if_parent_active(
+        &mut self,
+        parent: &McpPrincipal,
+        parent_conversation_id: ConversationId,
+        subagent_id: SubagentId,
+        config_location: SubagentConfigLocation,
+        reg: SessionRegistration,
+    ) -> Result<Option<SubagentConfigLocation>, McpAuthError> {
+        let parent_subagent = self.validate_subagent_parent(parent, parent_conversation_id)?;
+        Ok(self.insert_subagent_session(
+            parent_conversation_id,
+            parent_subagent,
+            subagent_id,
+            config_location,
+            reg,
+        ))
+    }
+
+    fn register_adopted_subagent(
+        &mut self,
+        parent_conversation_id: ConversationId,
+        parent_subagent: Option<SubagentId>,
+        subagent_id: SubagentId,
+        config_location: SubagentConfigLocation,
+        reg: SessionRegistration,
+    ) -> Result<(), McpAuthError> {
+        let Some(manager_jti) = self.jti_by_manager.get(&parent_conversation_id) else {
+            return Err(McpAuthError::Revoked);
+        };
+        let Some(manager_session) = self.by_jti.get(manager_jti) else {
+            return Err(McpAuthError::Revoked);
+        };
+        if manager_session.project_id != reg.project_id || manager_session.role != reg.role {
+            return Err(McpAuthError::InvalidClaims);
+        }
+        if let Some(parent_sid) = parent_subagent {
+            let Some(parent_entry) = self.jti_by_subagent.get(&parent_sid) else {
+                return Err(McpAuthError::Revoked);
+            };
+            let Some(parent_session) = self.by_jti.get(&parent_entry.jti) else {
+                return Err(McpAuthError::Revoked);
+            };
+            if parent_entry.parent_conversation_id != parent_conversation_id
+                || parent_session.project_id != reg.project_id
+                || parent_session.role != reg.role
+                || parent_session.subagent_depth.checked_add(1) != Some(reg.subagent_depth)
+            {
+                return Err(McpAuthError::InvalidClaims);
+            }
+        } else if reg.subagent_depth != 1 {
+            return Err(McpAuthError::InvalidClaims);
+        }
+        if self
+            .insert_subagent_session(
+                parent_conversation_id,
+                parent_subagent,
+                subagent_id,
+                config_location,
+                reg,
+            )
+            .is_some()
+        {
+            debug!(
+                subagent_id = subagent_id.as_i64(),
+                "replaced previous config path when adopting subagent MCP session"
+            );
+        }
+        Ok(())
     }
 
     fn revoke_subagent(&mut self, root_id: SubagentId) -> Vec<SubagentConfigLocation> {
@@ -722,6 +820,7 @@ pub struct McpTokenBroker {
     mcp_url: String,
     signing_key: McpSigningKey,
     credentials: GuestCredentialsHandle,
+    next_subagent_write_seq: AtomicU64,
     registry: Mutex<SessionRegistry>,
 }
 
@@ -736,8 +835,13 @@ impl McpTokenBroker {
             mcp_url,
             signing_key,
             credentials,
+            next_subagent_write_seq: AtomicU64::new(1),
             registry: Mutex::new(SessionRegistry::default()),
         }
+    }
+
+    fn allocate_subagent_write_seq(&self) -> u64 {
+        self.next_subagent_write_seq.fetch_add(1, Ordering::Relaxed)
     }
 
     pub async fn provision_tab(
@@ -857,6 +961,117 @@ impl McpTokenBroker {
             },
         );
         Ok(provisioned.path)
+    }
+
+    pub async fn adopt_conversation(
+        &self,
+        conv_id: ConversationId,
+        expected_project_id: &ProjectId,
+        expected_kind: ConversationKind,
+    ) -> Result<bool, McpAuthError> {
+        let (expected_subject, expected_role) = match expected_kind {
+            ConversationKind::Manager => (
+                McpSubject::ManagerConversation(conv_id),
+                McpRole::ProjectManager,
+            ),
+            ConversationKind::Coding => (
+                McpSubject::CodingConversation(conv_id),
+                McpRole::ManualSession,
+            ),
+            ConversationKind::Subagent => return Err(McpAuthError::InvalidClaims),
+        };
+        let Some(loaded) = self
+            .credentials
+            .read_host_file(
+                GuestService::Mcp,
+                CredentialOwner::ManagerConversation(conv_id),
+            )
+            .await
+            .map_err(McpAuthError::Credentials)?
+        else {
+            return Ok(false);
+        };
+        let config: McpBridgeConfig = serde_json::from_slice(&loaded.bytes)
+            .map_err(|source| McpAuthError::DecodeConfig { source })?;
+        let principal = verify_jwt(&self.signing_key, &config.token)?;
+        if principal.project_id != *expected_project_id
+            || principal.sub != expected_subject
+            || principal.role != expected_role
+            || principal.scoped_task_id.is_some()
+            || principal.subagent_depth != 0
+        {
+            return Err(McpAuthError::InvalidClaims);
+        }
+        lock_unpoison(&self.registry).register_manager_conversation(
+            conv_id,
+            SessionRegistration {
+                jti: principal.jti,
+                subject: principal.sub,
+                role: principal.role,
+                scoped_task_id: principal.scoped_task_id,
+                subagent_depth: principal.subagent_depth,
+                project_id: principal.project_id,
+                write_seq: loaded.write_seq,
+            },
+        );
+        Ok(true)
+    }
+
+    pub async fn adopt_subagent_config(
+        &self,
+        parent_conversation_id: ConversationId,
+        parent_subagent_id: Option<SubagentId>,
+        subagent_id: SubagentId,
+        expected_project_id: &ProjectId,
+        expected_depth: u32,
+        sessions_root: &Path,
+    ) -> Result<bool, McpAuthError> {
+        let config_location = SubagentConfigLocation {
+            anchor_dir: sessions_root.to_path_buf(),
+            rel_subdirs: vec![
+                OsString::from(format!("conv-{}", parent_conversation_id.as_i64())),
+                OsString::from("subagents"),
+                OsString::from(format!("subagent-{}", subagent_id.as_i64())),
+                OsString::from("mcp"),
+            ],
+            file_name: OsString::from(format!("subagent-{}.json", subagent_id.as_i64())),
+        };
+        let location_for_read = config_location.clone();
+        let bytes = task::spawn_blocking(move || read_subagent_config_file(&location_for_read))
+            .await
+            .map_err(|source| McpAuthError::BlockingTask { source })??;
+        let Some(bytes) = bytes else {
+            return Ok(false);
+        };
+        let config: McpBridgeConfig = serde_json::from_slice(&bytes)
+            .map_err(|source| McpAuthError::DecodeConfig { source })?;
+        let principal = verify_jwt(&self.signing_key, &config.token)?;
+        if principal.sub != McpSubject::Subagent(subagent_id)
+            || principal.project_id != *expected_project_id
+            || principal.role != McpRole::ProjectManager
+            || principal.subagent_depth != expected_depth
+            || !principal.has_permission(McpPermission::SubagentSubmitResult)
+            || principal.has_permission(McpPermission::SchedulesManageOwn)
+        {
+            return Err(McpAuthError::InvalidClaims);
+        }
+        let write_seq = self.allocate_subagent_write_seq();
+        lock_unpoison(&self.registry).register_adopted_subagent(
+            parent_conversation_id,
+            parent_subagent_id,
+            subagent_id,
+            config_location,
+            SessionRegistration {
+                jti: principal.jti,
+                subject: principal.sub,
+                role: principal.role,
+                scoped_task_id: principal.scoped_task_id,
+                subagent_depth: principal.subagent_depth,
+                project_id: principal.project_id,
+                write_seq,
+            },
+        )?;
+        Ok(true)
     }
 
     pub async fn bind_vm(&self, tab_id: &TabId, vm_id: &str) {
@@ -1143,6 +1358,12 @@ impl McpTokenBroker {
         lock_unpoison(&self.registry).jti_by_vm.contains_key(vm_id)
     }
 
+    pub fn has_subagent_session(&self, subagent_id: SubagentId) -> bool {
+        lock_unpoison(&self.registry)
+            .jti_by_subagent
+            .contains_key(&subagent_id)
+    }
+
     pub fn authenticate(&self, bearer_token: &str) -> Result<McpPrincipal, McpAuthError> {
         let principal = verify_jwt(&self.signing_key, bearer_token)?;
         let active = {
@@ -1210,6 +1431,7 @@ impl McpTokenBroker {
             .await
             .map_err(|source| McpAuthError::BlockingTask { source })??;
 
+        let write_seq = self.allocate_subagent_write_seq();
         let registration = lock_unpoison(&self.registry).register_subagent_if_parent_active(
             &request.parent,
             request.parent_conversation_id,
@@ -1222,7 +1444,7 @@ impl McpTokenBroker {
                 scoped_task_id: principal.scoped_task_id,
                 subagent_depth: principal.subagent_depth,
                 project_id: principal.project_id,
-                write_seq: 0,
+                write_seq,
             },
         );
         match registration {
@@ -1366,6 +1588,50 @@ fn open_confined_location(
         current = current.open_subdir_nofollow(segment)?;
     }
     Ok(current)
+}
+
+fn read_subagent_config_file(
+    location: &SubagentConfigLocation,
+) -> Result<Option<Vec<u8>>, McpAuthError> {
+    let confined_dir = match open_confined_location(&location.anchor_dir, &location.rel_subdirs) {
+        Ok(dir) => dir,
+        Err(ConfinedPathError::NotFound) => return Ok(None),
+        Err(source) => {
+            return Err(McpAuthError::SubagentConfigDir {
+                path: location.display_path(),
+                source,
+            });
+        }
+    };
+    let Some(file) = confined_dir
+        .open_regular_file_nofollow(&location.file_name)
+        .map_err(|source| McpAuthError::ReadSubagentConfig {
+            path: location.display_path(),
+            source,
+        })?
+    else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    let read_bytes = file
+        .take(MAX_MCP_CONFIG_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| McpAuthError::ReadSubagentConfig {
+            path: location.display_path(),
+            source,
+        })?;
+    if u64::try_from(bytes.len()).is_ok_and(|len| len > MAX_MCP_CONFIG_BYTES) {
+        return Err(McpAuthError::ConfigTooLarge {
+            path: location.display_path(),
+            limit_bytes: MAX_MCP_CONFIG_BYTES,
+        });
+    }
+    debug!(
+        path = %location.display_path().display(),
+        bytes = read_bytes,
+        "loaded persisted subagent MCP config"
+    );
+    Ok(Some(bytes))
 }
 
 fn mint_jwt(

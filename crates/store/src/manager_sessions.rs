@@ -3,15 +3,20 @@
 use std::str::FromStr;
 
 use beamshift_core::HarnessId;
-use beamshift_core::ledger::ConversationId;
+use beamshift_core::ledger::{BlockId, ConversationId, NewBlock, StreamId};
 use beamshift_core::manager_session::{
-    HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, VmId,
+    HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId, TurnReplayCursor, VmId,
 };
 use rusqlite::{OptionalExtension, Row, params};
 use tracing::debug;
 
 use crate::error::StoredValueError;
-use crate::ledger::ensure_conversation_exists;
+use crate::ledger::{
+    ensure_conversation_exists, finalize_streaming_block_in_tx, insert_blocks_in_tx,
+};
+use crate::turn_cursor::{
+    TurnCursorTable, normalize_optional_field, read_turn_cursor, write_turn_cursor,
+};
 use crate::{SqliteStore, StoreError, unix_millis_now};
 
 impl ManagerSessionStore for SqliteStore {
@@ -174,6 +179,85 @@ impl ManagerSessionStore for SqliteStore {
             Ok(sessions)
         })
     }
+
+    fn get_manager_session_turn_cursor(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<TurnReplayCursor>, Self::Error> {
+        self.with_connection(move |connection| {
+            read_turn_cursor(connection, TurnCursorTable::ManagerSession(conversation_id))
+        })
+    }
+
+    fn set_manager_session_turn_cursor(
+        &self,
+        conversation_id: ConversationId,
+        turn_id: &TurnId,
+        event_seq: u64,
+        completed: bool,
+    ) -> Result<(), Self::Error> {
+        let turn_id = turn_id.clone();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            write_turn_cursor(
+                tx,
+                TurnCursorTable::ManagerSession(conversation_id),
+                &turn_id,
+                event_seq,
+                completed,
+                now,
+            )
+        })
+    }
+
+    fn append_blocks_with_turn_cursor(
+        &self,
+        conversation_id: ConversationId,
+        blocks: &[NewBlock],
+        cursor: &TurnReplayCursor,
+    ) -> Result<Vec<BlockId>, Self::Error> {
+        let blocks = blocks.to_vec();
+        let cursor = cursor.clone();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let ids = insert_blocks_in_tx(tx, conversation_id, &blocks, now)?;
+            write_turn_cursor(
+                tx,
+                TurnCursorTable::ManagerSession(conversation_id),
+                &cursor.turn_id,
+                cursor.event_seq,
+                cursor.completed,
+                now,
+            )?;
+            Ok(ids)
+        })
+    }
+
+    fn finalize_streaming_block_with_turn_cursor(
+        &self,
+        conversation_id: ConversationId,
+        stream_id: &StreamId,
+        block: &NewBlock,
+        cursor: &TurnReplayCursor,
+    ) -> Result<BlockId, Self::Error> {
+        let stream_id = stream_id.clone();
+        let block = block.clone();
+        let cursor = cursor.clone();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let block_id =
+                finalize_streaming_block_in_tx(tx, conversation_id, &stream_id, &block, now)?;
+            write_turn_cursor(
+                tx,
+                TurnCursorTable::ManagerSession(conversation_id),
+                &cursor.turn_id,
+                cursor.event_seq,
+                cursor.completed,
+                now,
+            )?;
+            Ok(block_id)
+        })
+    }
 }
 
 struct RawManagerSessionRow {
@@ -204,10 +288,4 @@ fn parse_raw_session(raw: &RawManagerSessionRow) -> Result<ManagerSessionRecord,
         vm_id: normalize_optional_field(raw.vm_id.as_deref()).map(VmId::new),
         updated_at: raw.updated_at,
     })
-}
-
-fn normalize_optional_field(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
 }

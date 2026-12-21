@@ -551,10 +551,7 @@ impl LedgerStore for SqliteStore {
     ) -> Result<Vec<BlockId>, Self::Error> {
         let blocks = blocks.to_vec();
         let now = unix_millis_now()?;
-        self.transact(move |tx| {
-            ensure_conversation_exists(tx, id)?;
-            block_insert::insert_blocks(tx, id, &blocks, now)
-        })
+        self.transact(move |tx| insert_blocks_in_tx(tx, id, &blocks, now))
     }
 
     fn append_blocks_if_unchanged(
@@ -663,17 +660,7 @@ impl LedgerStore for SqliteStore {
         let stream_id = stream_id.clone();
         let block = block.clone();
         let now = unix_millis_now()?;
-        self.transact(move |tx| {
-            ensure_conversation_exists(tx, id)?;
-            let kind = block.payload.kind();
-            let streamable_kind = StreamableBlockKind::from_block_kind(kind).ok_or_else(|| {
-                StoreError::from(LedgerError::BlockNotStreamable {
-                    block_type: kind.spelling(),
-                })
-            })?;
-            streaming::delete_tail(tx, id, &stream_id, streamable_kind)?;
-            block_insert::insert_block(tx, id, &block, &[], now)
-        })
+        self.transact(move |tx| finalize_streaming_block_in_tx(tx, id, &stream_id, &block, now))
     }
 
     fn delete_streaming_tail(
@@ -1589,4 +1576,32 @@ fn parse_raw_conversation(raw: RawConversationRow) -> Result<Conversation, Store
         board_notifications_enabled: raw.board_notifications_enabled,
         board_notifications_cursor: raw.board_notifications_cursor,
     })
+}
+
+pub(crate) fn insert_blocks_in_tx(
+    tx: &Transaction<'_>,
+    id: ConversationId,
+    blocks: &[NewBlock],
+    now: i64,
+) -> Result<Vec<BlockId>, StoreError> {
+    ensure_conversation_exists(tx, id)?;
+    block_insert::insert_blocks(tx, id, blocks, now)
+}
+
+pub(crate) fn finalize_streaming_block_in_tx(
+    tx: &Transaction<'_>,
+    id: ConversationId,
+    stream_id: &StreamId,
+    block: &NewBlock,
+    now: i64,
+) -> Result<BlockId, StoreError> {
+    ensure_conversation_exists(tx, id)?;
+    let kind = block.payload.kind();
+    let streamable_kind = StreamableBlockKind::from_block_kind(kind).ok_or_else(|| {
+        StoreError::from(LedgerError::BlockNotStreamable {
+            block_type: kind.spelling(),
+        })
+    })?;
+    streaming::delete_tail(tx, id, stream_id, streamable_kind)?;
+    block_insert::insert_block(tx, id, block, &[], now)
 }

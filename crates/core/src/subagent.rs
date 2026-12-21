@@ -7,7 +7,8 @@ use std::str::FromStr;
 
 use crate::HarnessId;
 use crate::board::{TaskId, TaskStatus, TaskTrack};
-use crate::ledger::{ConversationId, ReasoningEffort};
+use crate::ledger::{BlockId, ConversationId, NewBlock, ReasoningEffort, StreamId};
+use crate::manager_session::{TurnId, TurnReplayCursor};
 use crate::mcp_auth::McpPermission;
 use crate::project::ProjectId;
 
@@ -463,10 +464,35 @@ pub trait SubagentStore: Send + Sync {
 
     fn stop_subagent(&self, id: SubagentId) -> Result<SubagentRun, Self::Error>;
 
-    fn mark_running_subagents_failed_on_startup(
+    fn get_subagent_turn_cursor(
         &self,
-        reason: &str,
-    ) -> Result<Vec<SubagentRun>, Self::Error>;
+        id: SubagentId,
+    ) -> Result<Option<TurnReplayCursor>, Self::Error>;
+
+    fn set_subagent_turn_cursor(
+        &self,
+        id: SubagentId,
+        turn_id: &TurnId,
+        event_seq: u64,
+        completed: bool,
+    ) -> Result<(), Self::Error>;
+
+    fn append_subagent_blocks_with_turn_cursor(
+        &self,
+        id: SubagentId,
+        ledger_conversation_id: ConversationId,
+        blocks: &[NewBlock],
+        cursor: &TurnReplayCursor,
+    ) -> Result<Vec<BlockId>, Self::Error>;
+
+    fn finalize_subagent_streaming_block_with_turn_cursor(
+        &self,
+        id: SubagentId,
+        ledger_conversation_id: ConversationId,
+        stream_id: &StreamId,
+        block: &NewBlock,
+        cursor: &TurnReplayCursor,
+    ) -> Result<BlockId, Self::Error>;
 }
 
 #[cfg(test)]

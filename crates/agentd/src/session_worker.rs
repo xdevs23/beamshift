@@ -15,60 +15,56 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{Id as TaskId, JoinError, JoinSet};
 use tracing::{debug, warn};
 
+use crate::relay::{OutboundRelay, StartedSessionRegistration};
+
+const GUEST_VM_PROMPT_PATH: &str = "/run/agentic-vm-prompt.md";
 pub(crate) type ActiveSessionSender = Arc<StdMutex<Option<mpsc::UnboundedSender<SessionCommand>>>>;
 type ActiveRequestId = Arc<StdMutex<Option<String>>>;
 
 struct OutboundTurnSink {
     session_key: SessionKey,
-    outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
+    instance_id: u64,
+    relay: Arc<OutboundRelay>,
 }
 
 impl TurnEventSink for OutboundTurnSink {
     fn emit(&self, event: DriverTurnEvent) {
-        emit_event(
-            &self.outbound_tx,
-            AgentdToHost::TurnEvent {
-                session_key: self.session_key.clone(),
-                turn_id: event.turn_id,
-                event: event.event,
-            },
-        );
+        self.relay
+            .emit_turn_event(&self.session_key, self.instance_id, event);
     }
 
     fn update_commands(&self, commands: Vec<SlashCommandDescriptor>) {
-        emit_event(
-            &self.outbound_tx,
-            AgentdToHost::SessionCommandsUpdated {
-                session_key: self.session_key.clone(),
-                commands,
-            },
-        );
+        self.relay
+            .update_commands(&self.session_key, self.instance_id, commands);
     }
 }
 
-pub(crate) fn emit_event(events: &mpsc::UnboundedSender<AgentdToHost>, message: AgentdToHost) {
-    if events.send(message).is_err() {
-        warn!("host outbound channel closed while emitting agentd message");
+pub(crate) async fn load_guest_vm_prompt(path: &Path) -> Option<String> {
+    let raw = match tokio::fs::read_to_string(path).await {
+        Ok(content) => content,
+        Err(err) => {
+            if err.kind() != io::ErrorKind::NotFound {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to read guest VM prompt file"
+                );
+            }
+            return None;
+        }
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
     }
 }
 
-pub(crate) fn emit_command_error(
-    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
-    request_id: String,
-    code: AgentErrorCode,
-    message: String,
-) {
-    emit_event(
-        outbound_tx,
-        AgentdToHost::CommandError {
-            request_id,
-            code,
-            message,
-        },
-    );
-}
-
-pub(crate) fn session_spec_from_protocol(spec: StartSessionSpec) -> SessionStartSpec {
+pub(crate) fn session_spec_from_protocol(
+    spec: StartSessionSpec,
+    guest_vm_prompt: Option<&str>,
+) -> SessionStartSpec {
     let StartSessionSpec {
         harness,
         cwd,
@@ -81,6 +77,14 @@ pub(crate) fn session_spec_from_protocol(spec: StartSessionSpec) -> SessionStart
         disable_subagents,
         disable_tools,
     } = spec;
+    let trimmed_vm_prompt = guest_vm_prompt.map(str::trim).filter(|s| !s.is_empty());
+    let system_prompt_append = match (trimmed_vm_prompt, system_prompt_append) {
+        (Some(vm_prompt), Some(existing)) if !existing.trim().is_empty() => {
+            Some(format!("{vm_prompt}\n\n{existing}"))
+        }
+        (Some(vm_prompt), _) => Some(vm_prompt.to_owned()),
+        (None, existing) => existing,
+    };
     SessionStartSpec {
         harness,
         cwd,
@@ -173,41 +177,57 @@ struct TrackedWorker {
 
 pub(crate) struct SessionRegistry {
     layer: Arc<HarnessLayer>,
-    outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
+    relay: Arc<OutboundRelay>,
     cancel_rx: watch::Receiver<bool>,
     next_generation: u64,
     slots: HashMap<SessionKey, SessionSlot>,
     retiring: HashMap<SessionKey, RetiringWorker>,
     worker_ids: HashMap<TaskId, TrackedWorker>,
     workers: JoinSet<(SessionKey, u64)>,
+    control_tasks: JoinSet<()>,
 }
 
 impl SessionRegistry {
     pub(crate) fn new(
         layer: Arc<HarnessLayer>,
-        outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
+        relay: Arc<OutboundRelay>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Self {
         Self {
             layer,
-            outbound_tx,
+            relay,
             cancel_rx,
             next_generation: 0,
             slots: HashMap::new(),
             retiring: HashMap::new(),
             worker_ids: HashMap::new(),
             workers: JoinSet::new(),
+            control_tasks: JoinSet::new(),
         }
     }
 
-    pub(crate) fn has_workers(&self) -> bool {
-        !self.workers.is_empty()
+    pub(crate) fn has_background_tasks(&self) -> bool {
+        !self.workers.is_empty() || !self.control_tasks.is_empty()
     }
 
-    pub(crate) async fn join_next_worker(
-        &mut self,
-    ) -> Option<Result<(TaskId, (SessionKey, u64)), JoinError>> {
-        self.workers.join_next_with_id().await
+    pub(crate) async fn reap_next_task(&mut self) {
+        tokio::select! {
+            Some(join_res) = self.workers.join_next_with_id(), if !self.workers.is_empty() => {
+                match join_res {
+                    Ok((task_id, (session_key, generation))) => {
+                        self.reap_worker(task_id, &session_key, generation);
+                    }
+                    Err(err) => {
+                        self.reap_failed_worker(&err);
+                    }
+                }
+            }
+            Some(join_res) = self.control_tasks.join_next(), if !self.control_tasks.is_empty() => {
+                if let Err(err) = join_res {
+                    warn!(error = %err, "session control task failed");
+                }
+            }
+        }
     }
 
     pub(crate) fn reap_worker(
@@ -224,6 +244,8 @@ impl SessionRegistry {
                 "session worker task id already removed"
             );
         }
+        self.relay
+            .remove_session_for_worker(session_key, generation);
         self.remove_worker_entries(session_key, generation);
     }
 
@@ -240,10 +262,11 @@ impl SessionRegistry {
             error = %err,
             "session worker task ended abnormally"
         );
+        self.relay
+            .remove_session_for_worker(&tracked.session_key, tracked.generation);
         self.remove_worker_entries(&tracked.session_key, tracked.generation);
         if let Some(request_id) = lock_unpoison(&tracked.in_flight_request).take() {
-            emit_command_error(
-                &self.outbound_tx,
+            self.relay.emit_command_error(
                 request_id,
                 AgentErrorCode::Internal,
                 format!("session worker terminated abnormally: {err}"),
@@ -280,8 +303,7 @@ impl SessionRegistry {
             self.spawn_slot(session_key.clone());
         }
         let Some(slot) = self.slots.get_mut(session_key) else {
-            emit_command_error(
-                &self.outbound_tx,
+            self.relay.emit_command_error(
                 request_id,
                 AgentErrorCode::Internal,
                 "session worker is not running".to_owned(),
@@ -295,7 +317,7 @@ impl SessionRegistry {
             request_id: request_id.clone(),
             spec,
         };
-        enqueue_session_command(&slot.session_tx, &self.outbound_tx, &request_id, command);
+        enqueue_session_command(&slot.session_tx, &self.relay, &request_id, command);
     }
 
     pub(crate) fn dispatch_existing(
@@ -305,8 +327,7 @@ impl SessionRegistry {
         build_command: impl FnOnce(u64, String) -> SessionWorkerCommand,
     ) {
         let Some(slot) = self.slots.get_mut(session_key) else {
-            emit_command_error(
-                &self.outbound_tx,
+            self.relay.emit_command_error(
                 request_id,
                 AgentErrorCode::SessionNotActive,
                 "no active session".to_owned(),
@@ -315,24 +336,27 @@ impl SessionRegistry {
         };
         slot.next_seq += 1;
         let command = build_command(slot.next_seq, request_id.clone());
-        enqueue_session_command(&slot.session_tx, &self.outbound_tx, &request_id, command);
+        enqueue_session_command(&slot.session_tx, &self.relay, &request_id, command);
     }
 
-    pub(crate) fn active_sender(
-        &self,
-        session_key: &SessionKey,
-    ) -> Option<mpsc::UnboundedSender<SessionCommand>> {
-        self.slots
-            .get(session_key)
-            .and_then(|slot| lock_unpoison(&slot.active_sender).clone())
-    }
-
-    pub(crate) fn dispatch_close(
+    pub(crate) fn dispatch_cancel(
         &mut self,
         request_id: String,
-        session_key: SessionKey,
-        async_tasks: &mut JoinSet<()>,
+        session_key: &SessionKey,
+        turn_id: String,
     ) {
+        let sender = self
+            .slots
+            .get(session_key)
+            .and_then(|slot| lock_unpoison(&slot.active_sender).clone());
+        let relay = Arc::clone(&self.relay);
+        let handle = self.control_tasks.spawn(async move {
+            handle_cancel_turn(request_id, turn_id, &relay, sender).await;
+        });
+        debug!(?handle, "dispatched turn cancel task");
+    }
+
+    pub(crate) fn dispatch_close(&mut self, request_id: String, session_key: SessionKey) {
         if let Some(mut slot) = self.slots.remove(&session_key) {
             slot.next_seq += 1;
             let seq = slot.next_seq;
@@ -344,8 +368,7 @@ impl SessionRegistry {
                 })
                 .is_err()
             {
-                emit_command_error(
-                    &self.outbound_tx,
+                self.relay.emit_command_error(
                     request_id,
                     AgentErrorCode::Internal,
                     "session worker is not running".to_owned(),
@@ -374,19 +397,16 @@ impl SessionRegistry {
         if let Some(retiring) = self.retiring.get(&session_key) {
             let mut done_rx = retiring.done_rx.clone();
             let mut cancel_rx = self.cancel_rx.clone();
-            let outbound_tx = self.outbound_tx.clone();
-            let handle = async_tasks.spawn(async move {
+            let relay = Arc::clone(&self.relay);
+            let handle = self.control_tasks.spawn(async move {
                 tokio::select! {
                     biased;
                     () = wait_watch_true(&mut cancel_rx) => {}
                     () = wait_watch_true(&mut done_rx) => {
-                        emit_event(
-                            &outbound_tx,
-                            AgentdToHost::SessionClosed {
-                                request_id,
-                                session_key,
-                            },
-                        );
+                        relay.emit(AgentdToHost::SessionClosed {
+                            request_id,
+                            session_key,
+                        });
                     }
                 }
             });
@@ -397,13 +417,10 @@ impl SessionRegistry {
             return;
         }
 
-        emit_event(
-            &self.outbound_tx,
-            AgentdToHost::SessionClosed {
-                request_id,
-                session_key,
-            },
-        );
+        self.relay.emit(AgentdToHost::SessionClosed {
+            request_id,
+            session_key,
+        });
     }
 
     pub(crate) async fn shutdown_all(mut self) {
@@ -413,6 +430,11 @@ impl SessionRegistry {
         while let Some(res) = self.workers.join_next().await {
             if let Err(err) = res {
                 warn!(error = %err, "session worker task ended abnormally");
+            }
+        }
+        while let Some(res) = self.control_tasks.join_next().await {
+            if let Err(err) = res {
+                warn!(error = %err, "session control task ended abnormally");
             }
         }
     }
@@ -436,7 +458,7 @@ impl SessionRegistry {
             rx: session_rx,
             close_rx,
             layer: Arc::clone(&self.layer),
-            outbound_tx: self.outbound_tx.clone(),
+            relay: Arc::clone(&self.relay),
             active_sender: Arc::clone(&active_sender),
             in_flight_request: Arc::clone(&in_flight_request),
             cancel_rx: self.cancel_rx.clone(),
@@ -483,13 +505,12 @@ impl SessionRegistry {
 
 fn enqueue_session_command(
     session_tx: &mpsc::UnboundedSender<SessionWorkerCommand>,
-    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    relay: &OutboundRelay,
     request_id: &str,
     command: SessionWorkerCommand,
 ) {
     if session_tx.send(command).is_err() {
-        emit_command_error(
-            outbound_tx,
+        relay.emit_command_error(
             request_id.to_owned(),
             AgentErrorCode::Internal,
             "session worker is not running".to_owned(),
@@ -513,7 +534,7 @@ struct SessionWorkerInit {
     rx: mpsc::UnboundedReceiver<SessionWorkerCommand>,
     close_rx: mpsc::UnboundedReceiver<CloseCommand>,
     layer: Arc<HarnessLayer>,
-    outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
+    relay: Arc<OutboundRelay>,
     active_sender: ActiveSessionSender,
     in_flight_request: ActiveRequestId,
     cancel_rx: watch::Receiver<bool>,
@@ -522,34 +543,40 @@ struct SessionWorkerInit {
 }
 
 enum WorkerStep {
-    Disconnect,
+    Shutdown,
     Close(CloseCommand),
     Command(SessionWorkerCommand),
 }
 
 enum WorkerFlow {
     Continue,
-    Disconnect,
+    Shutdown,
 }
 
 enum CommandOutcome {
     Completed,
-    Disconnected,
+    Shutdown,
     CloseRequested(CloseCommand),
+}
+
+struct RunningSession {
+    handle: LiveSessionHandle,
+    instance_id: u64,
 }
 
 struct ActiveSessionState {
     sender: ActiveSessionSender,
-    handle: Option<LiveSessionHandle>,
+    running: Option<RunningSession>,
     ephemeral_scratch_dir: Option<PathBuf>,
 }
 
 struct SessionWorker {
     session_key: SessionKey,
+    generation: u64,
     rx: mpsc::UnboundedReceiver<SessionWorkerCommand>,
     close_rx: mpsc::UnboundedReceiver<CloseCommand>,
     layer: Arc<HarnessLayer>,
-    outbound_tx: mpsc::UnboundedSender<AgentdToHost>,
+    relay: Arc<OutboundRelay>,
     session: ActiveSessionState,
     in_flight_request: ActiveRequestId,
     cancel_rx: watch::Receiver<bool>,
@@ -573,26 +600,28 @@ impl SessionWorker {
 
         loop {
             let flow = match self.next_step().await {
-                WorkerStep::Disconnect => WorkerFlow::Disconnect,
+                WorkerStep::Shutdown => WorkerFlow::Shutdown,
                 WorkerStep::Close(close_cmd) => self.run_idle_close(close_cmd).await,
                 WorkerStep::Command(cmd) => self.run_command(cmd).await,
             };
-            if matches!(flow, WorkerFlow::Disconnect) {
+            if matches!(flow, WorkerFlow::Shutdown) {
                 break;
             }
         }
 
         *lock_unpoison(&self.session.sender) = None;
-        if let Some(session) = self.session.handle.take() {
+        if let Some(running) = self.session.running.take() {
             if self.interrupted_in_flight {
-                session.abort_and_join().await;
-            } else if let Err(err) = session.close().await {
+                running.handle.abort_and_join().await;
+            } else if let Err(err) = running.handle.close().await {
                 warn!(
                     session_key = %self.session_key,
                     error = %err,
-                    "failed to close active session on disconnect"
+                    "failed to close active session on shutdown"
                 );
             }
+            self.relay
+                .remove_session(&self.session_key, running.instance_id);
         }
         if let Some(scratch_dir) = self.session.ephemeral_scratch_dir.take() {
             cleanup_ephemeral_scratch_dir(&scratch_dir).await;
@@ -601,7 +630,7 @@ impl SessionWorker {
 
     async fn next_step(&mut self) -> WorkerStep {
         if *self.cancel_rx.borrow() {
-            WorkerStep::Disconnect
+            WorkerStep::Shutdown
         } else if let Ok(close_cmd) = self.close_rx.try_recv() {
             WorkerStep::Close(close_cmd)
         } else if let Some(cmd) = self.pending_cmd.take() {
@@ -609,11 +638,11 @@ impl SessionWorker {
         } else {
             tokio::select! {
                 biased;
-                () = wait_watch_true(&mut self.cancel_rx) => WorkerStep::Disconnect,
+                () = wait_watch_true(&mut self.cancel_rx) => WorkerStep::Shutdown,
                 Some(close_cmd) = self.close_rx.recv() => WorkerStep::Close(close_cmd),
                 cmd = self.rx.recv() => match cmd {
                     Some(cmd) => WorkerStep::Command(cmd),
-                    None => WorkerStep::Disconnect,
+                    None => WorkerStep::Shutdown,
                 },
             }
         }
@@ -624,16 +653,16 @@ impl SessionWorker {
             close_cmd.seq,
             &mut self.pending_cmd,
             &mut self.rx,
-            &self.outbound_tx,
+            &self.relay,
         );
         *lock_unpoison(&self.in_flight_request) = Some(close_cmd.request_id.clone());
         let flow = tokio::select! {
             biased;
-            () = wait_watch_true(&mut self.cancel_rx) => WorkerFlow::Disconnect,
+            () = wait_watch_true(&mut self.cancel_rx) => WorkerFlow::Shutdown,
             () = handle_close_session(
                 close_cmd.request_id,
                 &self.session_key,
-                &self.outbound_tx,
+                &self.relay,
                 &mut self.session,
             ) => WorkerFlow::Continue,
         };
@@ -646,8 +675,7 @@ impl SessionWorker {
             if close_cmd.seq < cmd.seq() {
                 self.pending_cmd = Some(cmd);
             } else {
-                emit_command_error(
-                    &self.outbound_tx,
+                self.relay.emit_command_error(
                     cmd.request_id().to_owned(),
                     AgentErrorCode::SessionNotActive,
                     "session closed before command completed".to_owned(),
@@ -660,13 +688,14 @@ impl SessionWorker {
         *lock_unpoison(&self.in_flight_request) = Some(interrupted_req_id.clone());
         let outcome = tokio::select! {
             biased;
-            () = wait_watch_true(&mut self.cancel_rx) => CommandOutcome::Disconnected,
+            () = wait_watch_true(&mut self.cancel_rx) => CommandOutcome::Shutdown,
             Some(close_cmd) = self.close_rx.recv() => CommandOutcome::CloseRequested(close_cmd),
             () = process_session_command(
                 cmd,
                 &self.session_key,
+                self.generation,
                 &self.layer,
-                &self.outbound_tx,
+                &self.relay,
                 &mut self.session,
             ) => CommandOutcome::Completed,
         };
@@ -675,10 +704,10 @@ impl SessionWorker {
                 *lock_unpoison(&self.in_flight_request) = None;
                 WorkerFlow::Continue
             }
-            CommandOutcome::Disconnected => {
+            CommandOutcome::Shutdown => {
                 *lock_unpoison(&self.in_flight_request) = None;
                 self.interrupted_in_flight = true;
-                WorkerFlow::Disconnect
+                WorkerFlow::Shutdown
             }
             CommandOutcome::CloseRequested(close_cmd) => {
                 if close_cmd.seq <= cmd_seq {
@@ -689,16 +718,17 @@ impl SessionWorker {
                         "close command sequence did not follow in-flight command"
                     );
                 }
-                emit_command_error(
-                    &self.outbound_tx,
+                self.relay.emit_command_error(
                     interrupted_req_id,
                     AgentErrorCode::SessionNotActive,
                     "session closed before command completed".to_owned(),
                 );
                 *lock_unpoison(&self.in_flight_request) = Some(close_cmd.request_id.clone());
                 *lock_unpoison(&self.session.sender) = None;
-                if let Some(session) = self.session.handle.take() {
-                    session.abort_and_join().await;
+                if let Some(running) = self.session.running.take() {
+                    self.relay
+                        .remove_session(&self.session_key, running.instance_id);
+                    running.handle.abort_and_join().await;
                 }
                 if let Some(scratch_dir) = self.session.ephemeral_scratch_dir.take() {
                     cleanup_ephemeral_scratch_dir(&scratch_dir).await;
@@ -707,15 +737,12 @@ impl SessionWorker {
                     close_cmd.seq,
                     &mut self.pending_cmd,
                     &mut self.rx,
-                    &self.outbound_tx,
+                    &self.relay,
                 );
-                emit_event(
-                    &self.outbound_tx,
-                    AgentdToHost::SessionClosed {
-                        request_id: close_cmd.request_id,
-                        session_key: self.session_key.clone(),
-                    },
-                );
+                self.relay.emit(AgentdToHost::SessionClosed {
+                    request_id: close_cmd.request_id,
+                    session_key: self.session_key.clone(),
+                });
                 *lock_unpoison(&self.in_flight_request) = None;
                 WorkerFlow::Continue
             }
@@ -729,13 +756,14 @@ async fn run_session_worker(init: SessionWorkerInit) -> (SessionKey, u64) {
     let generation = init.generation;
     SessionWorker {
         session_key: init.session_key,
+        generation,
         rx: init.rx,
         close_rx: init.close_rx,
         layer: init.layer,
-        outbound_tx: init.outbound_tx,
+        relay: init.relay,
         session: ActiveSessionState {
             sender: init.active_sender,
-            handle: None,
+            running: None,
             ephemeral_scratch_dir: None,
         },
         in_flight_request: init.in_flight_request,
@@ -754,12 +782,11 @@ fn drain_stale_commands(
     close_seq: u64,
     pending_cmd: &mut Option<SessionWorkerCommand>,
     rx: &mut mpsc::UnboundedReceiver<SessionWorkerCommand>,
-    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    relay: &OutboundRelay,
 ) {
     if let Some(cmd) = pending_cmd.take() {
         if cmd.seq() < close_seq {
-            emit_command_error(
-                outbound_tx,
+            relay.emit_command_error(
                 cmd.request_id().to_owned(),
                 AgentErrorCode::SessionNotActive,
                 "session closed before command started".to_owned(),
@@ -771,8 +798,7 @@ fn drain_stale_commands(
     }
     while let Ok(queued) = rx.try_recv() {
         if queued.seq() < close_seq {
-            emit_command_error(
-                outbound_tx,
+            relay.emit_command_error(
                 queued.request_id().to_owned(),
                 AgentErrorCode::SessionNotActive,
                 "session closed before command started".to_owned(),
@@ -798,43 +824,39 @@ async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
 async fn process_session_command(
     command: SessionWorkerCommand,
     session_key: &SessionKey,
+    worker_generation: u64,
     layer: &Arc<HarnessLayer>,
-    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    relay: &Arc<OutboundRelay>,
     session: &mut ActiveSessionState,
 ) {
     match command {
         SessionWorkerCommand::StartSession {
             request_id, spec, ..
         } => {
-            handle_start_session(request_id, session_key, spec, layer, outbound_tx, session).await;
+            handle_start_session(
+                request_id,
+                session_key,
+                worker_generation,
+                spec,
+                layer,
+                relay,
+                session,
+            )
+            .await;
         }
         SessionWorkerCommand::RunTurn {
             request_id,
             request,
             ..
         } => {
-            handle_run_turn(
-                request_id,
-                session_key,
-                request,
-                outbound_tx,
-                session.handle.as_ref(),
-            )
-            .await;
+            handle_run_turn(request_id, session_key, request, relay, session).await;
         }
         SessionWorkerCommand::RunCommand {
             request_id,
             request,
             ..
         } => {
-            handle_run_command(
-                request_id,
-                session_key,
-                request,
-                outbound_tx,
-                session.handle.as_ref(),
-            )
-            .await;
+            handle_run_command(request_id, session_key, request, relay, session).await;
         }
         SessionWorkerCommand::ForkSession {
             request_id,
@@ -847,8 +869,8 @@ async fn process_session_command(
                 session_key,
                 source_session_id,
                 target_entry_id,
-                outbound_tx,
-                session.handle.as_ref(),
+                relay,
+                session.running.as_ref().map(|running| &running.handle),
             )
             .await;
         }
@@ -861,8 +883,8 @@ async fn process_session_command(
                 request_id,
                 session_key,
                 instructions,
-                outbound_tx,
-                session.handle.as_ref(),
+                relay,
+                session.running.as_ref().map(|running| &running.handle),
             )
             .await;
         }
@@ -904,90 +926,123 @@ async fn cleanup_ephemeral_scratch_dir(path: &Path) {
     }
 }
 
+async fn prepare_ephemeral_scratch_for_session(
+    request_id: &str,
+    start_spec: &SessionStartSpec,
+    relay: &OutboundRelay,
+    session: &mut ActiveSessionState,
+) -> bool {
+    if !start_spec.disable_tools {
+        return true;
+    }
+    let Some(scratch_root) = ephemeral_scratch_root(&start_spec.cwd)
+        .or_else(|| ephemeral_scratch_root(&start_spec.session_dir))
+    else {
+        return true;
+    };
+    if let Err(err) = prepare_private_scratch_dir(Path::new(&start_spec.cwd)).await {
+        relay.emit_command_error(
+            request_id.to_owned(),
+            AgentErrorCode::SessionStartFailed,
+            format!("failed to prepare scratch cwd: {err}"),
+        );
+        return false;
+    }
+    if let Err(err) = prepare_private_scratch_dir(Path::new(&start_spec.session_dir)).await {
+        cleanup_ephemeral_scratch_dir(&scratch_root).await;
+        relay.emit_command_error(
+            request_id.to_owned(),
+            AgentErrorCode::SessionStartFailed,
+            format!("failed to prepare scratch session dir: {err}"),
+        );
+        return false;
+    }
+    session.ephemeral_scratch_dir = Some(scratch_root);
+    true
+}
+
 async fn handle_start_session(
     request_id: String,
     session_key: &SessionKey,
+    worker_generation: u64,
     spec: StartSessionSpec,
     layer: &Arc<HarnessLayer>,
-    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    relay: &Arc<OutboundRelay>,
     session: &mut ActiveSessionState,
 ) {
     *lock_unpoison(&session.sender) = None;
-    if let Some(existing) = session.handle.take()
-        && let Err(err) = existing.close().await
-    {
-        warn!(%session_key, error = %err, "failed to close prior session before start");
+    if let Some(existing) = session.running.take() {
+        if let Err(err) = existing.handle.close().await {
+            warn!(%session_key, error = %err, "failed to close prior session before start");
+        }
+        relay.remove_session(session_key, existing.instance_id);
     }
     if let Some(previous_scratch) = session.ephemeral_scratch_dir.take() {
         cleanup_ephemeral_scratch_dir(&previous_scratch).await;
     }
-    let start_spec = session_spec_from_protocol(spec);
-    if start_spec.disable_tools
-        && let Some(scratch_root) = ephemeral_scratch_root(&start_spec.cwd)
-            .or_else(|| ephemeral_scratch_root(&start_spec.session_dir))
-    {
-        if let Err(err) = prepare_private_scratch_dir(Path::new(&start_spec.cwd)).await {
-            emit_command_error(
-                outbound_tx,
-                request_id,
-                AgentErrorCode::SessionStartFailed,
-                format!("failed to prepare scratch cwd: {err}"),
-            );
-            return;
-        }
-        if let Err(err) = prepare_private_scratch_dir(Path::new(&start_spec.session_dir)).await {
-            cleanup_ephemeral_scratch_dir(&scratch_root).await;
-            emit_command_error(
-                outbound_tx,
-                request_id,
-                AgentErrorCode::SessionStartFailed,
-                format!("failed to prepare scratch session dir: {err}"),
-            );
-            return;
-        }
-        session.ephemeral_scratch_dir = Some(scratch_root);
-    }
-    let harness = start_spec.harness.clone();
-    let Some(driver) = layer.get(&start_spec.harness) else {
-        if let Some(scratch_root) = session.ephemeral_scratch_dir.take() {
-            cleanup_ephemeral_scratch_dir(&scratch_root).await;
-        }
-        emit_command_error(
-            outbound_tx,
+    let Some(driver) = layer.get(&spec.harness) else {
+        relay.emit_command_error(
             request_id,
             AgentErrorCode::UnsupportedHarness,
-            format!("unsupported harness: {}", start_spec.harness),
+            format!("unsupported harness: {}", spec.harness),
         );
         return;
     };
+    let guest_vm_prompt = if !spec.disable_tools
+        && !driver
+            .descriptor()
+            .capabilities
+            .loads_guest_vm_prompt_natively
+    {
+        load_guest_vm_prompt(Path::new(GUEST_VM_PROMPT_PATH)).await
+    } else {
+        None
+    };
+    let start_spec = session_spec_from_protocol(spec, guest_vm_prompt.as_deref());
+    if !prepare_ephemeral_scratch_for_session(&request_id, &start_spec, relay, session).await {
+        return;
+    }
+    let harness = start_spec.harness.clone();
+    let instance_id = relay.allocate_instance_id();
+    relay.begin_session_start(session_key, instance_id);
+    let pending_commands_guard = PendingStartCommandsGuard {
+        relay: Arc::clone(relay),
+        session_key: session_key.clone(),
+        instance_id,
+        armed: true,
+    };
     let sink: Arc<dyn TurnEventSink> = Arc::new(OutboundTurnSink {
         session_key: session_key.clone(),
-        outbound_tx: outbound_tx.clone(),
+        instance_id,
+        relay: Arc::clone(relay),
     });
     match driver
         .start_session(start_spec, layer.manifest(), sink)
         .await
     {
         Ok(started) => {
+            pending_commands_guard.disarm();
             *lock_unpoison(&session.sender) = Some(started.handle.commands_sender());
-            session.handle = Some(started.handle);
-            emit_event(
-                outbound_tx,
-                AgentdToHost::SessionReady {
-                    request_id,
-                    session_key: session_key.clone(),
-                    session_id: started.session_id,
-                    harness,
-                    commands: started.commands,
-                },
-            );
+            session.running = Some(RunningSession {
+                handle: started.handle,
+                instance_id,
+            });
+            relay.register_session_and_emit_ready(StartedSessionRegistration {
+                request_id,
+                session_key: session_key.clone(),
+                instance_id,
+                worker_generation,
+                session_id: started.session_id,
+                harness,
+                commands: started.commands,
+            });
         }
         Err(err) => {
+            drop(pending_commands_guard);
             if let Some(scratch_root) = session.ephemeral_scratch_dir.take() {
                 cleanup_ephemeral_scratch_dir(&scratch_root).await;
             }
-            emit_command_error(
-                outbound_tx,
+            relay.emit_command_error(
                 request_id,
                 AgentErrorCode::SessionStartFailed,
                 err.to_string(),
@@ -996,16 +1051,37 @@ async fn handle_start_session(
     }
 }
 
+struct PendingStartCommandsGuard {
+    relay: Arc<OutboundRelay>,
+    session_key: SessionKey,
+    instance_id: u64,
+    armed: bool,
+}
+
+impl PendingStartCommandsGuard {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingStartCommandsGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.relay
+                .clear_pending_commands(&self.session_key, self.instance_id);
+        }
+    }
+}
+
 async fn handle_run_turn(
     request_id: String,
     session_key: &SessionKey,
     request: TurnRequest,
-    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
-    active_session: Option<&LiveSessionHandle>,
+    relay: &OutboundRelay,
+    session_state: &ActiveSessionState,
 ) {
-    let Some(session) = active_session else {
-        emit_command_error(
-            outbound_tx,
+    let Some(running) = session_state.running.as_ref() else {
+        relay.emit_command_error(
             request_id,
             AgentErrorCode::SessionNotActive,
             "no active session".to_owned(),
@@ -1013,21 +1089,18 @@ async fn handle_run_turn(
         return;
     };
     let turn_id = request.turn_id.clone();
-    match session.run_turn(request).await {
-        Ok(()) => emit_event(
-            outbound_tx,
-            AgentdToHost::TurnAccepted {
+    match running.handle.run_turn(request).await {
+        Ok(()) => {
+            relay.record_turn_started_and_accept(
                 request_id,
-                session_key: session_key.clone(),
+                session_key,
+                running.instance_id,
                 turn_id,
-            },
-        ),
-        Err(err) => emit_command_error(
-            outbound_tx,
-            request_id,
-            AgentErrorCode::TurnFailed,
-            err.to_string(),
-        ),
+            );
+        }
+        Err(err) => {
+            relay.emit_command_error(request_id, AgentErrorCode::TurnFailed, err.to_string());
+        }
     }
 }
 
@@ -1035,12 +1108,11 @@ async fn handle_run_command(
     request_id: String,
     session_key: &SessionKey,
     request: SlashCommandRequest,
-    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
-    active_session: Option<&LiveSessionHandle>,
+    relay: &OutboundRelay,
+    session_state: &ActiveSessionState,
 ) {
-    let Some(session) = active_session else {
-        emit_command_error(
-            outbound_tx,
+    let Some(running) = session_state.running.as_ref() else {
+        relay.emit_command_error(
             request_id,
             AgentErrorCode::SessionNotActive,
             "no active session".to_owned(),
@@ -1048,28 +1120,27 @@ async fn handle_run_command(
         return;
     };
     let turn_id = request.turn_id.clone();
-    match session.run_command(request).await {
-        Ok(()) => emit_event(
-            outbound_tx,
-            AgentdToHost::TurnAccepted {
+    match running.handle.run_command(request).await {
+        Ok(()) => {
+            relay.record_turn_started_and_accept(
                 request_id,
-                session_key: session_key.clone(),
+                session_key,
+                running.instance_id,
                 turn_id,
-            },
-        ),
-        Err(err) => emit_command_error(outbound_tx, request_id, err.error_code(), err.to_string()),
+            );
+        }
+        Err(err) => relay.emit_command_error(request_id, err.error_code(), err.to_string()),
     }
 }
 
-pub(crate) async fn handle_cancel_turn(
+async fn handle_cancel_turn(
     request_id: String,
     turn_id: String,
-    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    relay: &OutboundRelay,
     sender: Option<mpsc::UnboundedSender<SessionCommand>>,
 ) {
     let Some(sender) = sender else {
-        emit_command_error(
-            outbound_tx,
+        relay.emit_command_error(
             request_id,
             AgentErrorCode::SessionNotActive,
             "no active session".to_owned(),
@@ -1084,8 +1155,7 @@ pub(crate) async fn handle_cancel_turn(
         })
         .is_err()
     {
-        emit_command_error(
-            outbound_tx,
+        relay.emit_command_error(
             request_id,
             AgentErrorCode::SessionNotActive,
             DriverError::SessionClosed.to_string(),
@@ -1094,7 +1164,7 @@ pub(crate) async fn handle_cancel_turn(
     }
     let outcome = reply_rx.await.unwrap_or(Err(DriverError::SessionClosed));
     if let Err(err) = outcome {
-        emit_command_error(outbound_tx, request_id, err.error_code(), err.to_string());
+        relay.emit_command_error(request_id, err.error_code(), err.to_string());
     }
 }
 
@@ -1103,12 +1173,11 @@ async fn handle_fork_session(
     session_key: &SessionKey,
     source_session_id: String,
     target_entry_id: Option<String>,
-    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    relay: &OutboundRelay,
     active_session: Option<&LiveSessionHandle>,
 ) {
     let Some(session) = active_session else {
-        emit_command_error(
-            outbound_tx,
+        relay.emit_command_error(
             request_id,
             AgentErrorCode::SessionNotActive,
             "no active session".to_owned(),
@@ -1120,16 +1189,13 @@ async fn handle_fork_session(
         .await
     {
         Ok(session_id) => {
-            emit_event(
-                outbound_tx,
-                AgentdToHost::ForkResult {
-                    request_id,
-                    session_key: session_key.clone(),
-                    session_id,
-                },
-            );
+            relay.emit(AgentdToHost::ForkResult {
+                request_id,
+                session_key: session_key.clone(),
+                session_id,
+            });
         }
-        Err(err) => emit_command_error(outbound_tx, request_id, err.error_code(), err.to_string()),
+        Err(err) => relay.emit_command_error(request_id, err.error_code(), err.to_string()),
     }
 }
 
@@ -1137,12 +1203,11 @@ async fn handle_compact_session(
     request_id: String,
     session_key: &SessionKey,
     instructions: Option<String>,
-    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    relay: &OutboundRelay,
     active_session: Option<&LiveSessionHandle>,
 ) {
     let Some(session) = active_session else {
-        emit_command_error(
-            outbound_tx,
+        relay.emit_command_error(
             request_id,
             AgentErrorCode::SessionNotActive,
             "no active session".to_owned(),
@@ -1151,28 +1216,27 @@ async fn handle_compact_session(
     };
     match session.compact_session(instructions).await {
         Ok(summary) => {
-            emit_event(
-                outbound_tx,
-                AgentdToHost::CompactResult {
-                    request_id,
-                    session_key: session_key.clone(),
-                    summary,
-                },
-            );
+            relay.emit(AgentdToHost::CompactResult {
+                request_id,
+                session_key: session_key.clone(),
+                summary,
+            });
         }
-        Err(err) => emit_command_error(outbound_tx, request_id, err.error_code(), err.to_string()),
+        Err(err) => relay.emit_command_error(request_id, err.error_code(), err.to_string()),
     }
 }
 
 async fn handle_close_session(
     request_id: String,
     session_key: &SessionKey,
-    outbound_tx: &mpsc::UnboundedSender<AgentdToHost>,
+    relay: &OutboundRelay,
     session: &mut ActiveSessionState,
 ) {
     *lock_unpoison(&session.sender) = None;
-    let close_err = if let Some(handle) = session.handle.take() {
-        handle.close().await.err()
+    let close_err = if let Some(running) = session.running.take() {
+        let close_err = running.handle.close().await.err();
+        relay.remove_session(session_key, running.instance_id);
+        close_err
     } else {
         None
     };
@@ -1180,14 +1244,11 @@ async fn handle_close_session(
         cleanup_ephemeral_scratch_dir(&scratch_dir).await;
     }
     if let Some(err) = close_err {
-        emit_command_error(outbound_tx, request_id, err.error_code(), err.to_string());
+        relay.emit_command_error(request_id, err.error_code(), err.to_string());
         return;
     }
-    emit_event(
-        outbound_tx,
-        AgentdToHost::SessionClosed {
-            request_id,
-            session_key: session_key.clone(),
-        },
-    );
+    relay.emit(AgentdToHost::SessionClosed {
+        request_id,
+        session_key: session_key.clone(),
+    });
 }

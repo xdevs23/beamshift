@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
 
-use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, SessionKey, StartSessionSpec};
+use beamshift_agent_protocol::{
+    AgentErrorCode, CompactionReason, HarnessTurnEvent, LiveTurnSnapshot, SessionKey,
+    StartSessionSpec,
+};
 use beamshift_contracts::ReasoningEffortLevel;
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
-    BlockId, BlockPayload, BlockRef, CompactionCause, ConversationId, LedgerStore, NewBlock,
+    Block, BlockId, BlockPayload, BlockRef, CompactionCause, ConversationId, LedgerStore, NewBlock,
     RenderVersion, Role, StatusKind, StreamId, StreamableBlockKind, StreamingDelta, StreamingKind,
 };
-use beamshift_core::manager_session::TurnId;
+use beamshift_core::manager_session::{TurnId, TurnReplayCursor};
 use beamshift_core::subagent::{SubagentId, SubagentRun, SubagentStatus, SubagentStore};
 use beamshift_store::{StoreError, SubagentStoreError};
 use tokio::sync::{mpsc, watch};
@@ -20,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::agentd_bridge::{AgentdBridgeError, RunTurnParams};
+use crate::agentd_bridge::{AgentdBridgeError, RunTurnParams, SequencedTurnEvent};
 
 use super::SubagentManager;
 use super::prompt::{MAX_SUBAGENT_NUDGES, build_nudge_prompt};
@@ -42,11 +45,23 @@ pub(super) struct SubagentLaunch {
     pub(super) done_tx: watch::Sender<bool>,
 }
 
+pub(super) struct SubagentReattachLaunch {
+    pub(super) run: SubagentRun,
+    pub(super) peer_id: Uuid,
+    pub(super) session_key: SessionKey,
+    pub(super) effort: ReasoningEffortLevel,
+    pub(super) pending_turns: Vec<LiveTurnSnapshot>,
+    pub(super) cancel: CancellationToken,
+    pub(super) steering_rx: mpsc::UnboundedReceiver<String>,
+    pub(super) done_tx: watch::Sender<bool>,
+}
+
 struct SubagentDoneGuard {
     manager: Arc<SubagentManager>,
     subagent_id: SubagentId,
     parent_conversation_id: ConversationId,
     ledger_conversation_id: ConversationId,
+    cancel: CancellationToken,
     done_tx: watch::Sender<bool>,
     finished: bool,
 }
@@ -58,11 +73,15 @@ impl SubagentDoneGuard {
     }
 
     fn cleanup(&self) {
-        self.manager.cleanup_on_runner_exit(
-            self.subagent_id,
-            self.parent_conversation_id,
-            self.ledger_conversation_id,
-        );
+        if self.manager.detach_signal.is_cancelled() && !self.cancel.is_cancelled() {
+            self.manager.detach_on_runner_exit(self.subagent_id);
+        } else {
+            self.manager.cleanup_on_runner_exit(
+                self.subagent_id,
+                self.parent_conversation_id,
+                self.ledger_conversation_id,
+            );
+        }
         if self.done_tx.send(true).is_err() {
             debug!(
                 subagent_id = self.subagent_id.as_i64(),
@@ -103,9 +122,67 @@ struct SubagentTurnStreamState {
     unresolved_tool_calls: BTreeMap<BlockId, String>,
     failure_message: Option<String>,
     cancelled_by_harness: bool,
+    detached_for_shutdown: bool,
+    last_event_seq: u64,
+    terminal_event_seq: Option<u64>,
 }
 
 impl SubagentTurnStreamState {
+    fn from_existing_blocks(blocks: &[Block], after_seq: u64) -> Self {
+        let mut state = Self {
+            last_event_seq: after_seq,
+            ..Self::default()
+        };
+        let turn_start_idx = blocks
+            .iter()
+            .rposition(|block| {
+                matches!(
+                    block.payload,
+                    BlockPayload::Text {
+                        role: Role::User,
+                        ..
+                    }
+                )
+            })
+            .map_or(0, |idx| idx.saturating_add(1));
+        let mut resolved_ids = HashSet::new();
+        for block in &blocks[turn_start_idx..] {
+            match &block.payload {
+                BlockPayload::ToolCall { call_id, .. } => {
+                    if state
+                        .committed_tool_calls
+                        .insert(call_id.clone(), block.id)
+                        .is_some()
+                    {
+                        debug!(%call_id, "overwrote committed subagent tool call on resume");
+                    }
+                    if state
+                        .unresolved_tool_calls
+                        .insert(block.id, call_id.clone())
+                        .is_some()
+                    {
+                        debug!(
+                            block_id = block.id.as_i64(),
+                            "overwrote unresolved subagent tool call on resume"
+                        );
+                    }
+                }
+                BlockPayload::ToolResult {
+                    source_block_id, ..
+                }
+                | BlockPayload::ToolError {
+                    source_block_id, ..
+                } => {
+                    resolved_ids.extend([*source_block_id]);
+                }
+                _ => {}
+            }
+        }
+        state
+            .unresolved_tool_calls
+            .retain(|block_id, _| !resolved_ids.contains(block_id));
+        state
+    }
     fn start_thinking(&mut self, stream_id: &str) {
         if self
             .thinking_streams
@@ -197,16 +274,28 @@ pub(super) async fn run_subagent_lifecycle(manager: Arc<SubagentManager>, launch
         subagent_id,
         parent_conversation_id: run.parent_conversation_id,
         ledger_conversation_id: run.ledger_conversation_id,
+        cancel: cancel.clone(),
         done_tx,
         finished: false,
     };
 
-    if let Err(err) = manager
-        .agentd
-        .start_session(peer_id, &session_key, start_spec, &cancel)
-        .await
-    {
-        if !cancel.is_cancelled() && !matches!(err, AgentdBridgeError::Cancelled) {
+    let start_result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            done_guard.finish();
+            return;
+        }
+        () = manager.shutdown.cancelled() => {
+            done_guard.finish();
+            return;
+        }
+        outcome = manager.agentd.start_session(peer_id, &session_key, start_spec, &cancel) => outcome,
+    };
+    if let Err(err) = start_result {
+        if !cancel.is_cancelled()
+            && !manager.shutdown.is_cancelled()
+            && !matches!(err, AgentdBridgeError::Cancelled)
+        {
             manager
                 .fail_from_runner(
                     subagent_id,
@@ -231,15 +320,17 @@ pub(super) async fn run_subagent_lifecycle(manager: Arc<SubagentManager>, launch
     let mut nudge_count = run.nudge_count;
 
     loop {
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || manager.shutdown.is_cancelled() {
             break;
         }
-        let Some(turn_state) = execute_subagent_turn(&manager, &ctx, next_prompt).await else {
+        let Some((turn_id, turn_state)) = execute_subagent_turn(&manager, &ctx, next_prompt).await
+        else {
             break;
         };
         match decide_next_turn(
             &manager,
             &ctx,
+            Some(&turn_id),
             turn_state,
             &mut steering_rx,
             &mut nudge_count,
@@ -253,16 +344,389 @@ pub(super) async fn run_subagent_lifecycle(manager: Arc<SubagentManager>, launch
     done_guard.finish();
 }
 
+pub(super) async fn run_reattached_subagent_lifecycle(
+    manager: Arc<SubagentManager>,
+    launch: SubagentReattachLaunch,
+) {
+    let SubagentReattachLaunch {
+        run,
+        peer_id,
+        session_key,
+        effort,
+        pending_turns,
+        cancel,
+        mut steering_rx,
+        done_tx,
+    } = launch;
+    let subagent_id = run.id;
+    let done_guard = SubagentDoneGuard {
+        manager: Arc::clone(&manager),
+        subagent_id,
+        parent_conversation_id: run.parent_conversation_id,
+        ledger_conversation_id: run.ledger_conversation_id,
+        cancel: cancel.clone(),
+        done_tx,
+        finished: false,
+    };
+
+    let ctx = SubagentTurnContext {
+        subagent_id,
+        ledger_conv_id: run.ledger_conversation_id,
+        peer_id,
+        session_key: &session_key,
+        model: &run.model,
+        effort,
+        cancel: &cancel,
+    };
+    let mut nudge_count = run.nudge_count;
+
+    let Some((initial_turn_id, initial_turn_state)) =
+        resume_pending_subagent_turns(&manager, &ctx, pending_turns).await
+    else {
+        done_guard.finish();
+        return;
+    };
+
+    let mut next_prompt = match decide_next_turn(
+        &manager,
+        &ctx,
+        initial_turn_id.as_ref(),
+        initial_turn_state,
+        &mut steering_rx,
+        &mut nudge_count,
+    )
+    .await
+    {
+        TurnLoopControl::Continue(prompt) => prompt,
+        TurnLoopControl::Stop => {
+            done_guard.finish();
+            return;
+        }
+    };
+
+    loop {
+        if cancel.is_cancelled() || manager.shutdown.is_cancelled() {
+            break;
+        }
+        let Some((turn_id, turn_state)) = execute_subagent_turn(&manager, &ctx, next_prompt).await
+        else {
+            break;
+        };
+        match decide_next_turn(
+            &manager,
+            &ctx,
+            Some(&turn_id),
+            turn_state,
+            &mut steering_rx,
+            &mut nudge_count,
+        )
+        .await
+        {
+            TurnLoopControl::Continue(prompt) => next_prompt = prompt,
+            TurnLoopControl::Stop => break,
+        }
+    }
+    done_guard.finish();
+}
+
+async fn resume_pending_subagent_turns(
+    manager: &Arc<SubagentManager>,
+    ctx: &SubagentTurnContext<'_>,
+    pending_turns: Vec<LiveTurnSnapshot>,
+) -> Option<(Option<TurnId>, SubagentTurnStreamState)> {
+    let mut initial_turn_id = None;
+    let mut initial_turn_state = SubagentTurnStreamState::default();
+    let mut resumed_any = false;
+    for live_turn in pending_turns {
+        match resume_subagent_turn(manager, ctx, live_turn).await {
+            ResumeSubagentTurnOutcome::Resumed(turn_id, state) => {
+                if let Some(prev_turn_id) = initial_turn_id.as_ref() {
+                    ack_subagent_terminal_turn(
+                        manager,
+                        ctx,
+                        Some(prev_turn_id),
+                        initial_turn_state.last_event_seq,
+                        initial_turn_state.terminal_event_seq,
+                    )
+                    .await;
+                }
+                initial_turn_id = Some(turn_id);
+                initial_turn_state = *state;
+                resumed_any = true;
+            }
+            ResumeSubagentTurnOutcome::SkippedAlreadyCompleted => {}
+            ResumeSubagentTurnOutcome::Stop => return None,
+        }
+    }
+    if !resumed_any {
+        manager
+            .clear_subagent_streaming_tails(ctx.ledger_conv_id)
+            .await;
+    }
+    Some((initial_turn_id, initial_turn_state))
+}
+
+enum LoadedSubagentResumeState {
+    AlreadyCompleted,
+    Ready(Box<SubagentTurnStreamState>, u64),
+    Failed,
+}
+
+enum ResumeSubagentTurnOutcome {
+    Resumed(TurnId, Box<SubagentTurnStreamState>),
+    SkippedAlreadyCompleted,
+    Stop,
+}
+
+async fn load_subagent_resume_state(
+    manager: &Arc<SubagentManager>,
+    ctx: &SubagentTurnContext<'_>,
+    turn_id: &TurnId,
+) -> LoadedSubagentResumeState {
+    let store = Arc::clone(&manager.store);
+    let ledger_conv_id = ctx.ledger_conv_id;
+    let subagent_id = ctx.subagent_id;
+    let loaded = match task::spawn_blocking(move || -> Result<_, StoreError> {
+        let blocks = store.list_blocks(ledger_conv_id)?;
+        let cursor = store.get_subagent_turn_cursor(subagent_id)?;
+        Ok((blocks, cursor))
+    })
+    .await
+    {
+        Ok(Ok(data)) => data,
+        Ok(Err(err)) => {
+            warn!(
+                subagent_id = ctx.subagent_id.as_i64(),
+                error = &err as &dyn Error,
+                "failed to load subagent blocks and cursor while resuming turn"
+            );
+            if !ctx.cancel.is_cancelled() && !manager.detach_signal.is_cancelled() {
+                manager
+                    .fail_from_runner(
+                        ctx.subagent_id,
+                        format!("Failed to load subagent state while resuming turn: {err}"),
+                    )
+                    .await;
+            }
+            return LoadedSubagentResumeState::Failed;
+        }
+        Err(err) => {
+            warn!(
+                subagent_id = ctx.subagent_id.as_i64(),
+                %err,
+                "subagent block load task failed while resuming turn"
+            );
+            if !ctx.cancel.is_cancelled() && !manager.detach_signal.is_cancelled() {
+                manager
+                    .fail_from_runner(
+                        ctx.subagent_id,
+                        format!("Failed to load subagent state while resuming turn: {err}"),
+                    )
+                    .await;
+            }
+            return LoadedSubagentResumeState::Failed;
+        }
+    };
+    let (blocks, persisted_cursor) = loaded;
+    if persisted_cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.turn_id == *turn_id && cursor.completed)
+    {
+        return LoadedSubagentResumeState::AlreadyCompleted;
+    }
+    let after_seq = match persisted_cursor {
+        Some(cursor) if cursor.turn_id == *turn_id => cursor.event_seq,
+        _ => 0,
+    };
+    let initial_state = SubagentTurnStreamState::from_existing_blocks(&blocks, after_seq);
+    LoadedSubagentResumeState::Ready(Box::new(initial_state), after_seq)
+}
+
+fn cancel_and_ack_guest_subagent_turn(
+    manager: &SubagentManager,
+    ctx: &SubagentTurnContext<'_>,
+    turn_id: &TurnId,
+    guest_completed: bool,
+    reason: &'static str,
+) {
+    if !guest_completed
+        && let Err(err) = manager
+            .agentd
+            .cancel_turn(ctx.peer_id, ctx.session_key, turn_id)
+    {
+        debug!(
+            subagent_id = ctx.subagent_id.as_i64(),
+            reason,
+            error = &err as &dyn Error,
+            "failed to cancel guest subagent turn"
+        );
+    }
+    manager
+        .agentd
+        .ack_turn_events_nowait(ctx.peer_id, ctx.session_key, turn_id, u64::MAX);
+}
+
+async fn finalize_aborted_subagent_resume(
+    manager: &Arc<SubagentManager>,
+    ctx: &SubagentTurnContext<'_>,
+    turn_id: &TurnId,
+    guest_completed: bool,
+    after_seq: u64,
+    err: AgentdBridgeError,
+) {
+    if ctx.cancel.is_cancelled() {
+        persist_subagent_turn_cursor(manager, ctx.subagent_id, turn_id, after_seq, true).await;
+        manager
+            .agentd
+            .ack_turn_events_nowait(ctx.peer_id, ctx.session_key, turn_id, u64::MAX);
+    } else if !manager.detach_signal.is_cancelled() && !matches!(err, AgentdBridgeError::Cancelled)
+    {
+        manager
+            .fail_from_runner(
+                ctx.subagent_id,
+                format!("Failed to resume subagent turn after reconnect: {err}"),
+            )
+            .await;
+        persist_subagent_turn_cursor(manager, ctx.subagent_id, turn_id, after_seq, true).await;
+        cancel_and_ack_guest_subagent_turn(
+            manager,
+            ctx,
+            turn_id,
+            guest_completed,
+            "resume failure",
+        );
+    }
+}
+
+async fn complete_cancelled_subagent_turn(
+    manager: &SubagentManager,
+    ctx: &SubagentTurnContext<'_>,
+    turn_id: &TurnId,
+    event_seq: u64,
+) {
+    persist_subagent_turn_cursor(manager, ctx.subagent_id, turn_id, event_seq, true).await;
+    manager
+        .agentd
+        .ack_turn_events_nowait(ctx.peer_id, ctx.session_key, turn_id, u64::MAX);
+}
+
+async fn resume_subagent_turn(
+    manager: &Arc<SubagentManager>,
+    ctx: &SubagentTurnContext<'_>,
+    live_turn: LiveTurnSnapshot,
+) -> ResumeSubagentTurnOutcome {
+    let turn_id = TurnId::new(live_turn.turn_id);
+    let (initial_state, after_seq) = match load_subagent_resume_state(manager, ctx, &turn_id).await
+    {
+        LoadedSubagentResumeState::AlreadyCompleted => {
+            cancel_and_ack_guest_subagent_turn(
+                manager,
+                ctx,
+                &turn_id,
+                live_turn.completed,
+                "already completed",
+            );
+            return ResumeSubagentTurnOutcome::SkippedAlreadyCompleted;
+        }
+        LoadedSubagentResumeState::Ready(state, seq) => (*state, seq),
+        LoadedSubagentResumeState::Failed => {
+            if !ctx.cancel.is_cancelled() && !manager.detach_signal.is_cancelled() {
+                persist_subagent_turn_cursor(manager, ctx.subagent_id, &turn_id, 0, true).await;
+                cancel_and_ack_guest_subagent_turn(
+                    manager,
+                    ctx,
+                    &turn_id,
+                    live_turn.completed,
+                    "load failure",
+                );
+            }
+            return ResumeSubagentTurnOutcome::Stop;
+        }
+    };
+    manager.set_active_turn_id(ctx.subagent_id, Some(turn_id.clone()));
+
+    let resume_outcome = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => {
+            manager.set_active_turn_id(ctx.subagent_id, None);
+            complete_cancelled_subagent_turn(manager, ctx, &turn_id, after_seq).await;
+            return ResumeSubagentTurnOutcome::Stop;
+        }
+        () = manager.detach_signal.cancelled() => {
+            manager.set_active_turn_id(ctx.subagent_id, None);
+            return ResumeSubagentTurnOutcome::Stop;
+        }
+        outcome = manager.agentd.resume_turn_stream(
+            ctx.peer_id,
+            ctx.session_key,
+            &turn_id,
+            after_seq,
+            ctx.cancel,
+        ) => outcome,
+    };
+
+    let event_rx = match resume_outcome {
+        Ok(rx) => rx,
+        Err(AgentdBridgeError::CommandFailed {
+            code: AgentErrorCode::SessionNotActive,
+            ..
+        }) => {
+            manager.set_active_turn_id(ctx.subagent_id, None);
+            manager
+                .clear_subagent_streaming_tails(ctx.ledger_conv_id)
+                .await;
+            return ResumeSubagentTurnOutcome::Resumed(turn_id, Box::new(initial_state));
+        }
+        Err(err) => {
+            manager.set_active_turn_id(ctx.subagent_id, None);
+            finalize_aborted_subagent_resume(
+                manager,
+                ctx,
+                &turn_id,
+                live_turn.completed,
+                after_seq,
+                err,
+            )
+            .await;
+            return ResumeSubagentTurnOutcome::Stop;
+        }
+    };
+
+    let turn_state =
+        stream_subagent_turn_events_with_state(manager, ctx, &turn_id, event_rx, initial_state)
+            .await;
+    manager.set_active_turn_id(ctx.subagent_id, None);
+    if turn_state.detached_for_shutdown && !ctx.cancel.is_cancelled() {
+        return ResumeSubagentTurnOutcome::Stop;
+    }
+    manager
+        .clear_subagent_streaming_tails(ctx.ledger_conv_id)
+        .await;
+    if ctx.cancel.is_cancelled() {
+        complete_cancelled_subagent_turn(manager, ctx, &turn_id, turn_state.last_event_seq).await;
+        return ResumeSubagentTurnOutcome::Stop;
+    }
+    ResumeSubagentTurnOutcome::Resumed(turn_id, Box::new(turn_state))
+}
+
 async fn execute_subagent_turn(
     manager: &Arc<SubagentManager>,
     ctx: &SubagentTurnContext<'_>,
     prompt: String,
-) -> Option<SubagentTurnStreamState> {
+) -> Option<(TurnId, SubagentTurnStreamState)> {
     let turn_id = TurnId::new(Uuid::new_v4().to_string());
     manager.set_active_turn_id(ctx.subagent_id, Some(turn_id.clone()));
-    let event_rx = match manager
-        .agentd
-        .run_turn(
+    let run_outcome = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => {
+            manager.set_active_turn_id(ctx.subagent_id, None);
+            return None;
+        }
+        () = manager.detach_signal.cancelled() => {
+            manager.set_active_turn_id(ctx.subagent_id, None);
+            return None;
+        }
+        outcome = manager.agentd.run_turn(
             ctx.peer_id,
             ctx.session_key,
             &turn_id,
@@ -273,13 +737,16 @@ async fn execute_subagent_turn(
                 reasoning_effort: Some(ctx.effort),
             },
             ctx.cancel,
-        )
-        .await
-    {
+        ) => outcome,
+    };
+    let event_rx = match run_outcome {
         Ok(rx) => rx,
         Err(err) => {
             manager.set_active_turn_id(ctx.subagent_id, None);
-            if !ctx.cancel.is_cancelled() && !matches!(err, AgentdBridgeError::Cancelled) {
+            if !ctx.cancel.is_cancelled()
+                && !manager.detach_signal.is_cancelled()
+                && !matches!(err, AgentdBridgeError::Cancelled)
+            {
                 manager
                     .fail_from_runner(
                         ctx.subagent_id,
@@ -291,53 +758,120 @@ async fn execute_subagent_turn(
         }
     };
 
-    let turn_state = stream_subagent_turn_events(
+    let turn_state = stream_subagent_turn_events_with_state(
         manager,
-        ctx.ledger_conv_id,
-        ctx.peer_id,
-        ctx.session_key,
+        ctx,
         &turn_id,
         event_rx,
-        ctx.cancel,
+        SubagentTurnStreamState::default(),
     )
     .await;
     manager.set_active_turn_id(ctx.subagent_id, None);
+    if turn_state.detached_for_shutdown && !ctx.cancel.is_cancelled() {
+        return None;
+    }
     manager
         .clear_subagent_streaming_tails(ctx.ledger_conv_id)
         .await;
-    Some(turn_state)
+    if ctx.cancel.is_cancelled() {
+        complete_cancelled_subagent_turn(manager, ctx, &turn_id, turn_state.last_event_seq).await;
+        return None;
+    }
+    Some((turn_id, turn_state))
+}
+
+async fn ack_subagent_terminal_turn(
+    manager: &SubagentManager,
+    ctx: &SubagentTurnContext<'_>,
+    turn_id: Option<&TurnId>,
+    last_event_seq: u64,
+    terminal_event_seq: Option<u64>,
+) {
+    if let Some(turn_id) = turn_id {
+        let final_seq = terminal_event_seq.unwrap_or(last_event_seq);
+        persist_subagent_turn_cursor(manager, ctx.subagent_id, turn_id, final_seq, true).await;
+        let ack_seq = terminal_event_seq.unwrap_or(u64::MAX);
+        manager
+            .agentd
+            .ack_turn_events_nowait(ctx.peer_id, ctx.session_key, turn_id, ack_seq);
+    }
 }
 
 async fn decide_next_turn(
     manager: &Arc<SubagentManager>,
     ctx: &SubagentTurnContext<'_>,
+    completed_turn_id: Option<&TurnId>,
     turn_state: SubagentTurnStreamState,
     steering_rx: &mut mpsc::UnboundedReceiver<String>,
     nudge_count: &mut u32,
 ) -> TurnLoopControl {
-    if ctx.cancel.is_cancelled() {
+    let last_event_seq = turn_state.last_event_seq;
+    let terminal_event_seq = turn_state.terminal_event_seq;
+    if ctx.cancel.is_cancelled() || manager.detach_signal.is_cancelled() {
         return TurnLoopControl::Stop;
     }
     if let Some(error_message) = turn_state.failure_message {
         manager
             .fail_from_runner(ctx.subagent_id, error_message)
             .await;
+        ack_subagent_terminal_turn(
+            manager,
+            ctx,
+            completed_turn_id,
+            last_event_seq,
+            terminal_event_seq,
+        )
+        .await;
         return TurnLoopControl::Stop;
     }
     if turn_state.cancelled_by_harness {
         manager
             .fail_from_runner(ctx.subagent_id, String::from(HARNESS_CANCELLED_ERROR))
             .await;
+        ack_subagent_terminal_turn(
+            manager,
+            ctx,
+            completed_turn_id,
+            last_event_seq,
+            terminal_event_seq,
+        )
+        .await;
         return TurnLoopControl::Stop;
     }
     if !is_subagent_still_running(manager, ctx.subagent_id).await {
+        ack_subagent_terminal_turn(
+            manager,
+            ctx,
+            completed_turn_id,
+            last_event_seq,
+            terminal_event_seq,
+        )
+        .await;
         return TurnLoopControl::Stop;
     }
     if let Ok(steering) = steering_rx.try_recv() {
         append_subagent_user_prompt(manager, ctx.ledger_conv_id, steering.clone()).await;
+        ack_subagent_terminal_turn(
+            manager,
+            ctx,
+            completed_turn_id,
+            last_event_seq,
+            terminal_event_seq,
+        )
+        .await;
         return TurnLoopControl::Continue(steering);
     }
+    let mut acked_terminal = false;
     if manager.has_active_children(ctx.subagent_id) {
+        ack_subagent_terminal_turn(
+            manager,
+            ctx,
+            completed_turn_id,
+            last_event_seq,
+            terminal_event_seq,
+        )
+        .await;
+        acked_terminal = true;
         match wait_for_active_children_or_steering(manager, ctx, steering_rx).await {
             ChildWaitOutcome::Steering(steering) => {
                 append_subagent_user_prompt(manager, ctx.ledger_conv_id, steering.clone()).await;
@@ -353,10 +887,41 @@ async fn decide_next_turn(
             }
         }
     }
+    decide_nudge_turn(
+        manager,
+        ctx,
+        if acked_terminal {
+            None
+        } else {
+            completed_turn_id
+        },
+        last_event_seq,
+        terminal_event_seq,
+        nudge_count,
+    )
+    .await
+}
+
+async fn decide_nudge_turn(
+    manager: &Arc<SubagentManager>,
+    ctx: &SubagentTurnContext<'_>,
+    completed_turn_id: Option<&TurnId>,
+    last_event_seq: u64,
+    terminal_event_seq: Option<u64>,
+    nudge_count: &mut u32,
+) -> TurnLoopControl {
     if *nudge_count >= MAX_SUBAGENT_NUDGES {
         manager
             .fail_from_runner(ctx.subagent_id, String::from(MAX_NUDGES_EXCEEDED_ERROR))
             .await;
+        ack_subagent_terminal_turn(
+            manager,
+            ctx,
+            completed_turn_id,
+            last_event_seq,
+            terminal_event_seq,
+        )
+        .await;
         return TurnLoopControl::Stop;
     }
     match increment_nudge_in_store(manager, ctx.subagent_id).await {
@@ -364,11 +929,37 @@ async fn decide_next_turn(
             *nudge_count = updated.nudge_count;
             let nudge_prompt = build_nudge_prompt(*nudge_count, MAX_SUBAGENT_NUDGES);
             append_subagent_user_prompt(manager, ctx.ledger_conv_id, nudge_prompt.clone()).await;
+            ack_subagent_terminal_turn(
+                manager,
+                ctx,
+                completed_turn_id,
+                last_event_seq,
+                terminal_event_seq,
+            )
+            .await;
             TurnLoopControl::Continue(nudge_prompt)
         }
-        Err(NudgeStepOutcome::AlreadyTerminal) => TurnLoopControl::Stop,
+        Err(NudgeStepOutcome::AlreadyTerminal) => {
+            ack_subagent_terminal_turn(
+                manager,
+                ctx,
+                completed_turn_id,
+                last_event_seq,
+                terminal_event_seq,
+            )
+            .await;
+            TurnLoopControl::Stop
+        }
         Err(NudgeStepOutcome::Failed(message)) => {
             manager.fail_from_runner(ctx.subagent_id, message).await;
+            ack_subagent_terminal_turn(
+                manager,
+                ctx,
+                completed_turn_id,
+                last_event_seq,
+                terminal_event_seq,
+            )
+            .await;
             TurnLoopControl::Stop
         }
     }
@@ -396,6 +987,7 @@ async fn wait_for_active_children_or_steering(
         tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => return ChildWaitOutcome::Stop,
+            () = manager.detach_signal.cancelled() => return ChildWaitOutcome::Stop,
             maybe_steering = steering_rx.recv() => {
                 return match maybe_steering {
                     Some(steering) => ChildWaitOutcome::Steering(steering),
@@ -477,27 +1069,67 @@ async fn append_subagent_user_prompt(
     append_ledger_blocks(manager, ledger_conv_id, vec![block]).await;
 }
 
-async fn stream_subagent_turn_events(
+async fn persist_subagent_turn_cursor(
     manager: &SubagentManager,
-    ledger_conv_id: ConversationId,
-    peer_id: Uuid,
-    session_key: &SessionKey,
+    subagent_id: SubagentId,
     turn_id: &TurnId,
-    mut event_rx: mpsc::Receiver<HarnessTurnEvent>,
-    cancel: &CancellationToken,
+    event_seq: u64,
+    completed: bool,
+) {
+    let store = Arc::clone(&manager.store);
+    let turn_id_owned = turn_id.clone();
+    match task::spawn_blocking(move || {
+        store.set_subagent_turn_cursor(subagent_id, &turn_id_owned, event_seq, completed)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            warn!(
+                subagent_id = subagent_id.as_i64(),
+                event_seq,
+                completed,
+                error = &err as &dyn Error,
+                "failed to persist subagent turn replay cursor"
+            );
+        }
+        Err(err) => {
+            warn!(
+                subagent_id = subagent_id.as_i64(),
+                event_seq,
+                completed,
+                %err,
+                "persisting subagent turn replay cursor task ended abnormally"
+            );
+        }
+    }
+}
+
+async fn stream_subagent_turn_events_with_state(
+    manager: &SubagentManager,
+    ctx: &SubagentTurnContext<'_>,
+    turn_id: &TurnId,
+    mut event_rx: mpsc::Receiver<SequencedTurnEvent>,
+    mut state: SubagentTurnStreamState,
 ) -> SubagentTurnStreamState {
-    let mut state = SubagentTurnStreamState::default();
     loop {
         let next_event = tokio::select! {
             biased;
-            () = cancel.cancelled() => {
-                manager.agentd.unsubscribe_turn(peer_id, session_key, turn_id);
+            () = ctx.cancel.cancelled() => {
+                manager.agentd.unsubscribe_turn(ctx.peer_id, ctx.session_key, turn_id);
+                break;
+            }
+            () = manager.detach_signal.cancelled() => {
+                manager.agentd.unsubscribe_turn(ctx.peer_id, ctx.session_key, turn_id);
+                state.detached_for_shutdown = true;
                 break;
             }
             event = event_rx.recv() => event,
         };
-        let Some(event) = next_event else {
-            if !cancel.is_cancelled() {
+        let Some(SequencedTurnEvent { event_seq, event }) = next_event else {
+            if manager.detach_signal.is_cancelled() && !ctx.cancel.is_cancelled() {
+                state.detached_for_shutdown = true;
+            } else if !ctx.cancel.is_cancelled() {
                 state.failure_message = Some(String::from(CONNECTION_CLOSED_ERROR));
             }
             break;
@@ -505,6 +1137,10 @@ async fn stream_subagent_turn_events(
         match event {
             HarnessTurnEvent::TurnCompleted { cancelled } => {
                 state.cancelled_by_harness = cancelled;
+                if let Some(seq) = event_seq {
+                    state.last_event_seq = state.last_event_seq.max(seq);
+                }
+                state.terminal_event_seq = event_seq;
                 break;
             }
             HarnessTurnEvent::TurnFailed { message } => {
@@ -514,10 +1150,29 @@ async fn stream_subagent_turn_events(
                     message
                 };
                 state.failure_message = Some(normalized);
+                if let Some(seq) = event_seq {
+                    state.last_event_seq = state.last_event_seq.max(seq);
+                }
+                state.terminal_event_seq = event_seq;
                 break;
             }
             other => {
-                apply_subagent_turn_event(manager, ledger_conv_id, &mut state, other).await;
+                let turn_cursor = event_seq.map(|seq| TurnReplayCursor {
+                    turn_id: turn_id.clone(),
+                    event_seq: seq,
+                    completed: false,
+                });
+                let committed =
+                    apply_subagent_turn_event(manager, ctx, &mut state, other, turn_cursor).await;
+                if committed && let Some(seq) = event_seq {
+                    state.last_event_seq = state.last_event_seq.max(seq);
+                    manager.agentd.ack_turn_events_nowait(
+                        ctx.peer_id,
+                        ctx.session_key,
+                        turn_id,
+                        seq,
+                    );
+                }
             }
         }
     }
@@ -526,10 +1181,12 @@ async fn stream_subagent_turn_events(
 
 async fn apply_subagent_turn_event(
     manager: &SubagentManager,
-    ledger_conv_id: ConversationId,
+    ctx: &SubagentTurnContext<'_>,
     state: &mut SubagentTurnStreamState,
     event: HarnessTurnEvent,
-) {
+    turn_cursor: Option<TurnReplayCursor>,
+) -> bool {
+    let ledger_conv_id = ctx.ledger_conv_id;
     match event {
         HarnessTurnEvent::TextStart { stream_id } => {
             upsert_tail(
@@ -542,6 +1199,7 @@ async fn apply_subagent_turn_event(
                 },
             )
             .await;
+            false
         }
         HarnessTurnEvent::TextDelta { stream_id, delta } => {
             upsert_tail(
@@ -554,6 +1212,7 @@ async fn apply_subagent_turn_event(
                 },
             )
             .await;
+            false
         }
         HarnessTurnEvent::TextEnd { stream_id, content } => {
             let block = NewBlock::visible(BlockPayload::Text {
@@ -561,33 +1220,38 @@ async fn apply_subagent_turn_event(
                 content,
                 queued_from: None,
             });
-            if finalize_tail(manager, ledger_conv_id, StreamId::new(stream_id), block)
+            if finalize_tail_with_cursor(manager, ctx, StreamId::new(stream_id), block, turn_cursor)
                 .await
-                .is_none()
+                .is_some()
             {
+                true
+            } else {
                 debug!(
                     conversation_id = ledger_conv_id.as_i64(),
                     "failed to finalize subagent text block"
                 );
+                false
             }
         }
         HarnessTurnEvent::ThinkingStart { stream_id } => {
             state.start_thinking(&stream_id);
+            false
         }
         HarnessTurnEvent::ThinkingDelta { stream_id, delta } => {
             if let Some(streaming_delta) = state.push_thinking_delta(stream_id, delta) {
                 upsert_tail(manager, ledger_conv_id, streaming_delta).await;
             }
+            false
         }
         HarnessTurnEvent::ThinkingEnd { stream_id, content } => {
-            apply_subagent_thinking_end(manager, ledger_conv_id, state, stream_id, content).await;
+            apply_subagent_thinking_end(manager, ctx, state, stream_id, content, turn_cursor).await
         }
         HarnessTurnEvent::ToolCallStart { .. }
         | HarnessTurnEvent::ToolCallDelta { .. }
         | HarnessTurnEvent::ToolCallEnd { .. }
         | HarnessTurnEvent::ToolResult { .. }
         | HarnessTurnEvent::ToolError { .. } => {
-            apply_subagent_tool_event(manager, ledger_conv_id, state, event).await;
+            apply_subagent_tool_event(manager, ctx, state, event, turn_cursor).await
         }
         HarnessTurnEvent::ContextCompacted { reason } => {
             let cause = match reason {
@@ -595,31 +1259,36 @@ async fn apply_subagent_turn_event(
                 CompactionReason::Manual => CompactionCause::Manual,
                 CompactionReason::Unknown => CompactionCause::Unknown,
             };
-            append_ledger_blocks(
+            !append_ledger_blocks_returning_ids_with_cursor(
                 manager,
+                ctx.subagent_id,
                 ledger_conv_id,
                 vec![NewBlock::visible(BlockPayload::Status {
                     kind: StatusKind::Compacted { cause },
                 })],
+                turn_cursor,
             )
-            .await;
+            .await
+            .is_empty()
         }
         HarnessTurnEvent::SessionUpdated { .. }
         | HarnessTurnEvent::CommandOutput { .. }
         | HarnessTurnEvent::TurnCompleted { .. }
-        | HarnessTurnEvent::TurnFailed { .. } => {}
+        | HarnessTurnEvent::TurnFailed { .. } => false,
     }
 }
 
 async fn apply_subagent_thinking_end(
     manager: &SubagentManager,
-    ledger_conv_id: ConversationId,
+    ctx: &SubagentTurnContext<'_>,
     state: &mut SubagentTurnStreamState,
     stream_id: String,
     content: String,
-) {
+    turn_cursor: Option<TurnReplayCursor>,
+) -> bool {
+    let ledger_conv_id = ctx.ledger_conv_id;
     match state.finish_thinking(stream_id, content) {
-        ThinkingFinishAction::Ignore => {}
+        ThinkingFinishAction::Ignore => false,
         ThinkingFinishAction::DeleteTail(typed_stream_id) => {
             delete_tail(
                 manager,
@@ -628,20 +1297,24 @@ async fn apply_subagent_thinking_end(
                 StreamableBlockKind::Thinking,
             )
             .await;
+            false
         }
         ThinkingFinishAction::FinalizeBlock {
             stream_id: typed_stream_id,
             content,
         } => {
             let block = NewBlock::visible(BlockPayload::Thinking { content });
-            if finalize_tail(manager, ledger_conv_id, typed_stream_id, block)
+            if finalize_tail_with_cursor(manager, ctx, typed_stream_id, block, turn_cursor)
                 .await
-                .is_none()
+                .is_some()
             {
+                true
+            } else {
                 debug!(
                     conversation_id = ledger_conv_id.as_i64(),
                     "failed to finalize subagent thinking block"
                 );
+                false
             }
         }
     }
@@ -649,10 +1322,12 @@ async fn apply_subagent_thinking_end(
 
 async fn apply_subagent_tool_event(
     manager: &SubagentManager,
-    ledger_conv_id: ConversationId,
+    ctx: &SubagentTurnContext<'_>,
     state: &mut SubagentTurnStreamState,
     event: HarnessTurnEvent,
-) {
+    turn_cursor: Option<TurnReplayCursor>,
+) -> bool {
+    let ledger_conv_id = ctx.ledger_conv_id;
     match event {
         HarnessTurnEvent::ToolCallStart {
             stream_id,
@@ -661,6 +1336,7 @@ async fn apply_subagent_tool_event(
         } => {
             start_subagent_tool_call(manager, ledger_conv_id, state, stream_id, call_id, name)
                 .await;
+            false
         }
         HarnessTurnEvent::ToolCallDelta {
             stream_id,
@@ -668,7 +1344,7 @@ async fn apply_subagent_tool_event(
             delta,
         } => {
             let Some(name) = state.name_by_call_id.get(&call_id).cloned() else {
-                return;
+                return false;
             };
             upsert_tail(
                 manager,
@@ -680,16 +1356,17 @@ async fn apply_subagent_tool_event(
                 },
             )
             .await;
+            false
         }
         HarnessTurnEvent::ToolCallEnd {
             call_id,
             name,
             input,
         } => {
-            finish_subagent_tool_call(manager, ledger_conv_id, state, call_id, name, input).await;
+            finish_subagent_tool_call(manager, ctx, state, call_id, name, input, turn_cursor).await
         }
         HarnessTurnEvent::ToolResult { call_id, content } => {
-            record_subagent_tool_outcome(manager, ledger_conv_id, state, &call_id, |source| {
+            record_subagent_tool_outcome(manager, ctx, state, &call_id, turn_cursor, |source| {
                 BlockPayload::ToolResult {
                     call_id: call_id.clone(),
                     source_block_id: source.into(),
@@ -697,17 +1374,17 @@ async fn apply_subagent_tool_event(
                     render_version: RenderVersion::new(1),
                 }
             })
-            .await;
+            .await
         }
         HarnessTurnEvent::ToolError { call_id, message } => {
-            record_subagent_tool_outcome(manager, ledger_conv_id, state, &call_id, |source| {
+            record_subagent_tool_outcome(manager, ctx, state, &call_id, turn_cursor, |source| {
                 BlockPayload::ToolError {
                     call_id: call_id.clone(),
                     source_block_id: source.into(),
                     message,
                 }
             })
-            .await;
+            .await
         }
         HarnessTurnEvent::TextStart { .. }
         | HarnessTurnEvent::TextDelta { .. }
@@ -719,7 +1396,7 @@ async fn apply_subagent_tool_event(
         | HarnessTurnEvent::CommandOutput { .. }
         | HarnessTurnEvent::SessionUpdated { .. }
         | HarnessTurnEvent::TurnCompleted { .. }
-        | HarnessTurnEvent::TurnFailed { .. } => {}
+        | HarnessTurnEvent::TurnFailed { .. } => false,
     }
 }
 
@@ -760,15 +1437,34 @@ async fn start_subagent_tool_call(
 
 async fn finish_subagent_tool_call(
     manager: &SubagentManager,
-    ledger_conv_id: ConversationId,
+    ctx: &SubagentTurnContext<'_>,
     state: &mut SubagentTurnStreamState,
     call_id: String,
     name: String,
     input: String,
-) {
+    turn_cursor: Option<TurnReplayCursor>,
+) -> bool {
+    let ledger_conv_id = ctx.ledger_conv_id;
     let stream_id = state.stream_id_by_call_id.remove(&call_id);
     if state.name_by_call_id.remove(&call_id).is_none() {
         debug!(conversation_id = ledger_conv_id.as_i64(), %call_id, "subagent tool call ended without start");
+    }
+    if state.committed_tool_calls.contains_key(&call_id) {
+        if let Some(stream_id) = stream_id {
+            delete_tail(
+                manager,
+                ledger_conv_id,
+                stream_id,
+                StreamableBlockKind::ToolCall,
+            )
+            .await;
+        }
+        debug!(
+            conversation_id = ledger_conv_id.as_i64(),
+            %call_id,
+            "skipping already-committed replayed subagent tool call"
+        );
+        return false;
     }
     let block = NewBlock::visible(BlockPayload::ToolCall {
         call_id: call_id.clone(),
@@ -777,11 +1473,19 @@ async fn finish_subagent_tool_call(
         interactive: false,
     });
     let block_id = match stream_id {
-        Some(stream_id) => finalize_tail(manager, ledger_conv_id, stream_id, block).await,
-        None => append_ledger_blocks_returning_ids(manager, ledger_conv_id, vec![block])
-            .await
-            .into_iter()
-            .next(),
+        Some(stream_id) => {
+            finalize_tail_with_cursor(manager, ctx, stream_id, block, turn_cursor).await
+        }
+        None => append_ledger_blocks_returning_ids_with_cursor(
+            manager,
+            ctx.subagent_id,
+            ledger_conv_id,
+            vec![block],
+            turn_cursor,
+        )
+        .await
+        .into_iter()
+        .next(),
     };
     if let Some(block_id) = block_id {
         if state
@@ -802,32 +1506,57 @@ async fn finish_subagent_tool_call(
                 "overwrote unresolved subagent tool call"
             );
         }
+        true
+    } else {
+        false
     }
 }
 
 async fn record_subagent_tool_outcome(
     manager: &SubagentManager,
-    ledger_conv_id: ConversationId,
+    ctx: &SubagentTurnContext<'_>,
     state: &mut SubagentTurnStreamState,
     call_id: &str,
+    turn_cursor: Option<TurnReplayCursor>,
     build_payload: impl FnOnce(BlockId) -> BlockPayload<BlockRef>,
-) {
+) -> bool {
+    let ledger_conv_id = ctx.ledger_conv_id;
     let Some(source_block_id) = state.committed_tool_calls.get(call_id).copied() else {
-        return;
+        return false;
     };
+    if !state.unresolved_tool_calls.contains_key(&source_block_id) {
+        debug!(
+            conversation_id = ledger_conv_id.as_i64(),
+            %call_id,
+            block_id = source_block_id.as_i64(),
+            "skipping already-resolved replayed subagent tool outcome"
+        );
+        return false;
+    }
     let block = NewBlock::visible(build_payload(source_block_id));
-    let ids = append_ledger_blocks_returning_ids(manager, ledger_conv_id, vec![block]).await;
-    if !ids.is_empty()
-        && state
+    let ids = append_ledger_blocks_returning_ids_with_cursor(
+        manager,
+        ctx.subagent_id,
+        ledger_conv_id,
+        vec![block],
+        turn_cursor,
+    )
+    .await;
+    if ids.is_empty() {
+        false
+    } else {
+        if state
             .unresolved_tool_calls
             .remove(&source_block_id)
             .is_none()
-    {
-        debug!(
-            conversation_id = ledger_conv_id.as_i64(),
-            block_id = source_block_id.as_i64(),
-            "subagent tool outcome resolved an already-closed tool call"
-        );
+        {
+            debug!(
+                conversation_id = ledger_conv_id.as_i64(),
+                block_id = source_block_id.as_i64(),
+                "subagent tool outcome resolved an already-closed tool call"
+            );
+        }
+        true
     }
 }
 
@@ -886,15 +1615,25 @@ async fn delete_tail(
     }
 }
 
-async fn finalize_tail(
+async fn finalize_tail_with_cursor(
     manager: &SubagentManager,
-    ledger_conv_id: ConversationId,
+    ctx: &SubagentTurnContext<'_>,
     stream_id: StreamId,
     block: NewBlock,
+    cursor: Option<TurnReplayCursor>,
 ) -> Option<BlockId> {
     let store = Arc::clone(&manager.store);
-    match task::spawn_blocking(move || {
-        store.finalize_streaming_block(ledger_conv_id, &stream_id, &block)
+    let subagent_id = ctx.subagent_id;
+    let ledger_conv_id = ctx.ledger_conv_id;
+    match task::spawn_blocking(move || match cursor {
+        Some(cursor) => store.finalize_subagent_streaming_block_with_turn_cursor(
+            subagent_id,
+            ledger_conv_id,
+            &stream_id,
+            &block,
+            &cursor,
+        ),
+        None => store.finalize_streaming_block(ledger_conv_id, &stream_id, &block),
     })
     .await
     {
@@ -926,22 +1665,53 @@ async fn append_ledger_blocks(
     ledger_conv_id: ConversationId,
     blocks: Vec<NewBlock>,
 ) {
-    let ids = append_ledger_blocks_returning_ids(manager, ledger_conv_id, blocks).await;
-    if ids.is_empty() {
-        debug!(
-            conversation_id = ledger_conv_id.as_i64(),
-            "subagent ledger block append returned no ids"
-        );
+    let store = Arc::clone(&manager.store);
+    match task::spawn_blocking(move || store.append_blocks(ledger_conv_id, &blocks)).await {
+        Ok(Ok(ids)) => {
+            manager.bus.push(ChangeTopic::Ledger);
+            if ids.is_empty() {
+                debug!(
+                    conversation_id = ledger_conv_id.as_i64(),
+                    "subagent ledger block append returned no ids"
+                );
+            }
+        }
+        Ok(Err(err)) => {
+            warn!(
+                conversation_id = ledger_conv_id.as_i64(),
+                error = &err as &dyn Error,
+                "failed to append subagent ledger blocks"
+            );
+        }
+        Err(err) => {
+            warn!(
+                conversation_id = ledger_conv_id.as_i64(),
+                %err,
+                "subagent ledger append task failed"
+            );
+        }
     }
 }
 
-async fn append_ledger_blocks_returning_ids(
+async fn append_ledger_blocks_returning_ids_with_cursor(
     manager: &SubagentManager,
+    subagent_id: SubagentId,
     ledger_conv_id: ConversationId,
     blocks: Vec<NewBlock>,
+    cursor: Option<TurnReplayCursor>,
 ) -> Vec<BlockId> {
     let store = Arc::clone(&manager.store);
-    match task::spawn_blocking(move || store.append_blocks(ledger_conv_id, &blocks)).await {
+    match task::spawn_blocking(move || match cursor {
+        Some(cursor) => store.append_subagent_blocks_with_turn_cursor(
+            subagent_id,
+            ledger_conv_id,
+            &blocks,
+            &cursor,
+        ),
+        None => store.append_blocks(ledger_conv_id, &blocks),
+    })
+    .await
+    {
         Ok(Ok(ids)) => {
             manager.bus.push(ChangeTopic::Ledger);
             ids

@@ -15,7 +15,7 @@ use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
     AGENT_PROTOCOL_VERSION, AgentCapability, AgentErrorCode, AgentdClientConfig, AgentdToHost,
     AgentdToken, DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd,
-    SessionKey, StartSessionSpec, TurnAttachment, extract_request_id,
+    LiveSessionSnapshot, SessionKey, StartSessionSpec, TurnAttachment, extract_request_id,
 };
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescriptor};
 use beamshift_core::ledger::ConversationId;
@@ -56,6 +56,7 @@ pub enum AgentdBridgeError {
     ConnectionClosed,
     MultiplexUnsupported,
     SlashCommandsUnsupported,
+    ReconnectResumeUnsupported,
     CommandFailed {
         code: AgentErrorCode,
         message: String,
@@ -85,6 +86,9 @@ impl fmt::Display for AgentdBridgeError {
             Self::SlashCommandsUnsupported => {
                 formatter.write_str("agentd peer does not support slash commands")
             }
+            Self::ReconnectResumeUnsupported => {
+                formatter.write_str("agentd peer does not support reconnect turn resume")
+            }
             Self::CommandFailed { code, message } => {
                 write!(formatter, "agentd command failed ({code:?}): {message}")
             }
@@ -109,6 +113,7 @@ impl Error for AgentdBridgeError {
             | Self::ConnectionClosed
             | Self::MultiplexUnsupported
             | Self::SlashCommandsUnsupported
+            | Self::ReconnectResumeUnsupported
             | Self::CommandFailed { .. }
             | Self::UnexpectedReply => None,
         }
@@ -197,8 +202,17 @@ pub struct StartedAgentdSession {
     pub commands: Vec<SlashCommandDescriptor>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequencedTurnEvent {
+    pub event_seq: Option<u64>,
+    pub event: HarnessTurnEvent,
+}
+
 pub type SessionCommandsListener =
     Arc<dyn Fn(ConversationId, Option<Vec<SlashCommandDescriptor>>) + Send + Sync>;
+
+pub type SessionReconnectListener =
+    Arc<dyn Fn(ConversationId, Uuid, Vec<LiveSessionSnapshot>) + Send + Sync>;
 
 enum PendingReply {
     Message(AgentdToHost),
@@ -210,7 +224,7 @@ struct PeerHandle {
     capabilities: BTreeSet<AgentCapability>,
     outbound_tx: mpsc::UnboundedSender<HostToAgentd>,
     pending_requests: HashMap<String, oneshot::Sender<PendingReply>>,
-    turn_subscribers: HashMap<(SessionKey, String), mpsc::Sender<HarnessTurnEvent>>,
+    turn_subscribers: HashMap<(SessionKey, String), mpsc::Sender<SequencedTurnEvent>>,
 }
 
 impl PeerHandle {
@@ -220,6 +234,11 @@ impl PeerHandle {
 
     fn supports_slash_commands(&self) -> bool {
         self.capabilities.contains(&AgentCapability::SlashCommands)
+    }
+
+    fn supports_reconnect_resume(&self) -> bool {
+        self.capabilities
+            .contains(&AgentCapability::ReconnectResume)
     }
 
     fn ensure_session_key_supported(
@@ -277,6 +296,7 @@ pub struct AgentdBroker {
     credentials: GuestCredentialsHandle,
     state: StdMutex<BrokerState>,
     commands_listener: StdMutex<Option<SessionCommandsListener>>,
+    reconnect_listener: StdMutex<Option<SessionReconnectListener>>,
     peer_connected: Notify,
 }
 
@@ -288,12 +308,17 @@ impl AgentdBroker {
             credentials,
             state: StdMutex::new(BrokerState::default()),
             commands_listener: StdMutex::new(None),
+            reconnect_listener: StdMutex::new(None),
             peer_connected: Notify::new(),
         }
     }
 
     pub fn set_commands_listener(&self, listener: SessionCommandsListener) {
         *lock_unpoison(&self.commands_listener) = Some(listener);
+    }
+
+    pub fn set_reconnect_listener(&self, listener: SessionReconnectListener) {
+        *lock_unpoison(&self.reconnect_listener) = Some(listener);
     }
 
     fn notify_session_commands(
@@ -304,6 +329,18 @@ impl AgentdBroker {
         let listener = lock_unpoison(&self.commands_listener).clone();
         if let Some(callback) = listener {
             callback(conv_id, commands);
+        }
+    }
+
+    fn notify_sessions_snapshot(
+        &self,
+        conv_id: ConversationId,
+        peer_id: Uuid,
+        sessions: Vec<LiveSessionSnapshot>,
+    ) {
+        let listener = lock_unpoison(&self.reconnect_listener).clone();
+        if let Some(callback) = listener {
+            callback(conv_id, peer_id, sessions);
         }
     }
 
@@ -645,6 +682,69 @@ impl AgentdBroker {
         Ok(path)
     }
 
+    pub async fn adopt_conversation(&self, conv_id: ConversationId) -> bool {
+        let loaded = match self
+            .credentials
+            .read_host_file(
+                GuestService::Agentd,
+                CredentialOwner::ManagerConversation(conv_id),
+            )
+            .await
+        {
+            Ok(Some(loaded)) => loaded,
+            Ok(None) => return false,
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to read persisted conversation agentd credential file"
+                );
+                return false;
+            }
+        };
+        let token = match decode_persisted_token(&loaded.bytes) {
+            Ok(Some(token)) => token,
+            Ok(None) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    "persisted conversation agentd credential file had an empty token"
+                );
+                return false;
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to decode persisted conversation agentd credential file"
+                );
+                return false;
+            }
+        };
+        match upsert_token(
+            &mut lock_unpoison(&self.state).tokens_by_conversation,
+            conv_id,
+            RegisteredToken {
+                token,
+                write_seq: loaded.write_seq,
+            },
+        ) {
+            TokenInsertOutcome::Inserted => {}
+            TokenInsertOutcome::Replaced => {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    "refreshed adopted conversation agentd credential"
+                );
+            }
+            TokenInsertOutcome::SkippedStale => {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    "skipped stale adopted conversation agentd credential"
+                );
+            }
+        }
+        true
+    }
+
     pub async fn revoke_conversation(&self, conv_id: ConversationId) {
         let closed = self.revoke_scoped_credential(&PeerOwner::Conversation(conv_id), |state| {
             state.tokens_by_conversation.remove(&conv_id)
@@ -844,7 +944,7 @@ impl AgentdBroker {
         turn_id: &TurnId,
         params: RunTurnParams,
         cancel: &CancellationToken,
-    ) -> Result<mpsc::Receiver<HarnessTurnEvent>, AgentdBridgeError> {
+    ) -> Result<mpsc::Receiver<SequencedTurnEvent>, AgentdBridgeError> {
         let (event_tx, event_rx) = mpsc::channel(TURN_EVENT_CHANNEL_CAPACITY);
         let subscriber_key = (session_key.clone(), turn_id.as_str().to_owned());
         {
@@ -900,7 +1000,7 @@ impl AgentdBroker {
         turn_id: &TurnId,
         params: RunCommandParams,
         cancel: &CancellationToken,
-    ) -> Result<mpsc::Receiver<HarnessTurnEvent>, AgentdBridgeError> {
+    ) -> Result<mpsc::Receiver<SequencedTurnEvent>, AgentdBridgeError> {
         let (event_tx, event_rx) = mpsc::channel(TURN_EVENT_CHANNEL_CAPACITY);
         let subscriber_key = (session_key.clone(), turn_id.as_str().to_owned());
         {
@@ -949,6 +1049,89 @@ impl AgentdBroker {
                 Ok(event_rx)
             }
             _ => Err(AgentdBridgeError::UnexpectedReply),
+        }
+    }
+
+    pub async fn resume_turn_stream(
+        &self,
+        peer_id: Uuid,
+        session_key: &SessionKey,
+        turn_id: &TurnId,
+        after_seq: u64,
+        cancel: &CancellationToken,
+    ) -> Result<mpsc::Receiver<SequencedTurnEvent>, AgentdBridgeError> {
+        let (event_tx, event_rx) = mpsc::channel(TURN_EVENT_CHANNEL_CAPACITY);
+        let subscriber_key = (session_key.clone(), turn_id.as_str().to_owned());
+        {
+            let mut guard = lock_unpoison(&self.state);
+            let Some(peer) = guard.peers.get_mut(&peer_id) else {
+                return Err(AgentdBridgeError::ConnectionClosed);
+            };
+            peer.ensure_session_key_supported(session_key)?;
+            if !peer.supports_reconnect_resume() {
+                return Err(AgentdBridgeError::ReconnectResumeUnsupported);
+            }
+            if peer
+                .turn_subscribers
+                .insert(subscriber_key, event_tx)
+                .is_some()
+            {
+                warn!(%peer_id, %session_key, %turn_id, "replaced existing turn event subscriber on resume");
+            }
+        }
+        let cleanup = TurnSubscriberGuard {
+            broker: self,
+            peer_id,
+            session_key: session_key.clone(),
+            turn_id: turn_id.clone(),
+            armed: true,
+        };
+        let request_id = Uuid::new_v4().to_string();
+        let command = HostToAgentd::ResumeTurnStream {
+            request_id: request_id.clone(),
+            session_key: session_key.clone(),
+            turn_id: turn_id.as_str().to_owned(),
+            after_seq,
+        };
+        match self
+            .send_request(peer_id, request_id, command, cancel)
+            .await?
+        {
+            AgentdToHost::TurnAccepted {
+                session_key: reply_key,
+                ..
+            } if reply_key == *session_key => {
+                cleanup.disarm();
+                Ok(event_rx)
+            }
+            _ => Err(AgentdBridgeError::UnexpectedReply),
+        }
+    }
+
+    pub fn ack_turn_events_nowait(
+        &self,
+        peer_id: Uuid,
+        session_key: &SessionKey,
+        turn_id: &TurnId,
+        through_seq: u64,
+    ) {
+        let guard = lock_unpoison(&self.state);
+        let Some(peer) = guard.peers.get(&peer_id) else {
+            return;
+        };
+        if !peer.supports_reconnect_resume() {
+            return;
+        }
+        if !session_key.is_primary() && !peer.supports_multiplex() {
+            return;
+        }
+        let command = HostToAgentd::AckTurnEvents {
+            session_key: session_key.clone(),
+            turn_id: turn_id.as_str().to_owned(),
+            through_seq,
+        };
+        if peer.outbound_tx.send(command).is_err() {
+            debug!(%peer_id, %session_key, %turn_id, through_seq, "failed to enqueue agentd turn event ack");
         }
     }
 
@@ -1207,6 +1390,27 @@ impl AgentdBroker {
             AgentdToHost::Hello { .. } => {
                 debug!(peer = peer_label, "ignoring duplicate agentd hello message");
             }
+            AgentdToHost::ActiveSessionsSnapshot { sessions } => {
+                let conversation_id = {
+                    let guard = lock_unpoison(&self.state);
+                    guard.peers.get(&conn_id).and_then(|peer| match peer.owner {
+                        PeerOwner::Conversation(conversation_id) => Some(conversation_id),
+                        PeerOwner::Tab { .. } | PeerOwner::Vm(_) | PeerOwner::Discovery(_) => None,
+                    })
+                };
+                if let Some(conversation_id) = conversation_id {
+                    if let Some(primary) = sessions
+                        .iter()
+                        .find(|session| session.session_key.is_primary())
+                    {
+                        self.notify_session_commands(
+                            conversation_id,
+                            Some(primary.commands.clone()),
+                        );
+                    }
+                    self.notify_sessions_snapshot(conversation_id, conn_id, sessions);
+                }
+            }
             AgentdToHost::SessionCommandsUpdated {
                 session_key,
                 commands,
@@ -1228,10 +1432,18 @@ impl AgentdBroker {
             AgentdToHost::TurnEvent {
                 session_key,
                 turn_id,
+                event_seq,
                 event,
             } => {
-                self.handle_turn_event(peer_label, conn_id, session_key, turn_id, event, shutdown)
-                    .await;
+                self.handle_turn_event(
+                    peer_label,
+                    conn_id,
+                    session_key,
+                    turn_id,
+                    SequencedTurnEvent { event_seq, event },
+                    shutdown,
+                )
+                .await;
             }
             AgentdToHost::CommandError {
                 ref request_id,
@@ -1271,11 +1483,11 @@ impl AgentdBroker {
         conn_id: Uuid,
         session_key: SessionKey,
         turn_id: String,
-        event: HarnessTurnEvent,
+        sequenced: SequencedTurnEvent,
         shutdown: &CancellationToken,
     ) {
         let terminal = matches!(
-            event,
+            sequenced.event,
             HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. }
         );
         let subscriber_key = (session_key, turn_id);
@@ -1293,7 +1505,7 @@ impl AgentdBroker {
         if let Some(tx) = subscriber {
             let send_outcome = tokio::select! {
                 () = shutdown.cancelled() => return,
-                outcome = tx.send(event) => outcome,
+                outcome = tx.send(sequenced) => outcome,
             };
             if send_outcome.is_err() && !terminal {
                 let mut guard = lock_unpoison(&self.state);
@@ -1836,6 +2048,7 @@ fn reply_request_id(message: &AgentdToHost) -> Option<&str> {
         | AgentdToHost::SessionClosed { request_id, .. }
         | AgentdToHost::CommandError { request_id, .. } => Some(request_id.as_str()),
         AgentdToHost::Hello { .. }
+        | AgentdToHost::ActiveSessionsSnapshot { .. }
         | AgentdToHost::SessionCommandsUpdated { .. }
         | AgentdToHost::TurnEvent { .. } => None,
     }
@@ -1882,8 +2095,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        AgentdBridgeError, AgentdBroker, RegisteredToken, RunTurnParams, TokenInsertOutcome,
-        handle_agentd_ws, upsert_token,
+        AgentdBridgeError, AgentdBroker, RegisteredToken, RunTurnParams, SequencedTurnEvent,
+        TokenInsertOutcome, handle_agentd_ws, upsert_token,
     };
     use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
 
@@ -2235,6 +2448,7 @@ mod tests {
                         let delta = AgentdToHost::TurnEvent {
                             session_key: key.clone(),
                             turn_id: tid.clone(),
+                            event_seq: None,
                             event: HarnessTurnEvent::TextDelta {
                                 stream_id: String::from("s1"),
                                 delta: format!("chunk-for-{}", key.as_str()),
@@ -2253,6 +2467,7 @@ mod tests {
                 let cancelled_evt = AgentdToHost::TurnEvent {
                     session_key,
                     turn_id,
+                    event_seq: None,
                     event: HarnessTurnEvent::TurnCompleted { cancelled: true },
                 };
                 send_agentd_frame(sink, &cancelled_evt).await?;
@@ -2261,6 +2476,7 @@ mod tests {
                         let done_evt = AgentdToHost::TurnEvent {
                             session_key: key.clone(),
                             turn_id: tid.clone(),
+                            event_seq: None,
                             event: HarnessTurnEvent::TurnCompleted { cancelled: false },
                         };
                         send_agentd_frame(sink, &done_evt).await?;
@@ -2403,19 +2619,23 @@ mod tests {
             )
             .await?;
 
+        let unsequenced = |event| SequencedTurnEvent {
+            event_seq: None,
+            event,
+        };
         assert_eq!(
             primary_rx.recv().await,
-            Some(HarnessTurnEvent::TextDelta {
+            Some(unsequenced(HarnessTurnEvent::TextDelta {
                 stream_id: String::from("s1"),
                 delta: String::from("chunk-for-primary"),
-            })
+            }))
         );
         assert_eq!(
             subagent_rx.recv().await,
-            Some(HarnessTurnEvent::TextDelta {
+            Some(unsequenced(HarnessTurnEvent::TextDelta {
                 stream_id: String::from("s1"),
                 delta: String::from("chunk-for-subagent-1"),
-            })
+            }))
         );
 
         server
@@ -2423,11 +2643,15 @@ mod tests {
             .cancel_turn(peer_id, &primary, &shared_turn_id)?;
         assert_eq!(
             primary_rx.recv().await,
-            Some(HarnessTurnEvent::TurnCompleted { cancelled: true })
+            Some(unsequenced(HarnessTurnEvent::TurnCompleted {
+                cancelled: true,
+            }))
         );
         assert_eq!(
             subagent_rx.recv().await,
-            Some(HarnessTurnEvent::TurnCompleted { cancelled: false })
+            Some(unsequenced(HarnessTurnEvent::TurnCompleted {
+                cancelled: false,
+            }))
         );
 
         server.broker.send_close_session_nowait(peer_id, &sub1)?;
@@ -2592,6 +2816,250 @@ mod tests {
 
         peer_task.await??;
         server.finish().await?;
+        Ok(())
+    }
+
+    async fn start_bridge_with_credentials_dir(
+        creds_dir: PathBuf,
+    ) -> Result<
+        (
+            GuestCredentials,
+            Arc<AgentdBroker>,
+            SocketAddr,
+            CancellationToken,
+            JoinHandle<()>,
+        ),
+        BridgeTestError,
+    > {
+        let credentials = GuestCredentials::start(creds_dir).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let ws_addr = listener.local_addr()?;
+        let broker = Arc::new(AgentdBroker::new(
+            format!("ws://{ws_addr}/agentd"),
+            credentials.handle(),
+        ));
+        let shutdown = CancellationToken::new();
+        let ws_broker = Arc::clone(&broker);
+        let ws_shutdown = shutdown.clone();
+        let app = Router::new().route(
+            "/agentd",
+            get(move |headers: HeaderMap, ws: WebSocketUpgrade| {
+                let broker_inner = Arc::clone(&ws_broker);
+                let shutdown_inner = ws_shutdown.clone();
+                async move { handle_agentd_ws(&headers, ws, broker_inner, shutdown_inner) }
+            }),
+        );
+        let serve_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+                serve_shutdown.cancelled().await;
+            });
+            if let Err(err) = server.await {
+                tracing::warn!(%err, "adopt bridge test server exited with error");
+            }
+        });
+        Ok((credentials, broker, ws_addr, shutdown, server_task))
+    }
+
+    fn spawn_resume_replay_peer(
+        ws_stream: TestWsStream,
+    ) -> JoinHandle<Result<Vec<u64>, BridgeTestError>> {
+        tokio::spawn(async move {
+            let (mut sink, mut stream) = ws_stream.split();
+            let mut acked = Vec::new();
+            while let Some(frame) = stream.next().await {
+                let ClientMessage::Text(text) = frame? else {
+                    continue;
+                };
+                match serde_json::from_str::<HostToAgentd>(text.as_str())? {
+                    HostToAgentd::ResumeTurnStream {
+                        request_id,
+                        session_key,
+                        turn_id,
+                        after_seq,
+                    } => {
+                        assert_eq!(after_seq, 0);
+                        for reply in [
+                            AgentdToHost::TurnAccepted {
+                                request_id,
+                                session_key: session_key.clone(),
+                                turn_id: turn_id.clone(),
+                            },
+                            AgentdToHost::TurnEvent {
+                                session_key: session_key.clone(),
+                                turn_id: turn_id.clone(),
+                                event_seq: Some(1),
+                                event: HarnessTurnEvent::TextEnd {
+                                    stream_id: String::from("s1"),
+                                    content: String::from("Recovered reply"),
+                                },
+                            },
+                            AgentdToHost::TurnEvent {
+                                session_key,
+                                turn_id,
+                                event_seq: Some(2),
+                                event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+                            },
+                        ] {
+                            send_agentd_frame(&mut sink, &reply).await?;
+                        }
+                    }
+                    HostToAgentd::AckTurnEvents { through_seq, .. } => {
+                        acked.push(through_seq);
+                        if through_seq >= 2 {
+                            break;
+                        }
+                    }
+                    _ => return Err(BridgeTestError::Protocol("unexpected resume command")),
+                }
+            }
+            Ok(acked)
+        })
+    }
+
+    async fn connect_ws_with_token(
+        ws_addr: SocketAddr,
+        token: &AgentdToken,
+        capabilities: Vec<String>,
+    ) -> Result<TestWsStream, BridgeTestError> {
+        let mut request = format!("ws://{ws_addr}/agentd").into_client_request()?;
+        let auth_val = axum::http::HeaderValue::from_str(&format!("Bearer {}", token.as_str()))?;
+        assert!(
+            request
+                .headers_mut()
+                .insert("authorization", auth_val)
+                .is_none()
+        );
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async(request).await?;
+        let hello = serde_json::to_string(&AgentdToHost::Hello {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            capabilities,
+        })?;
+        ws_stream.send(ClientMessage::Text(hello.into())).await?;
+        Ok(ws_stream)
+    }
+
+    async fn provision_persisted_conversation_token(
+        creds_dir: &std::path::Path,
+        conv_id: ConversationId,
+    ) -> Result<AgentdToken, BridgeTestError> {
+        let credentials = GuestCredentials::start(creds_dir.to_path_buf()).await?;
+        let broker = AgentdBroker::new(
+            String::from("ws://127.0.0.1:0/agentd"),
+            credentials.handle(),
+        );
+        let token_path = broker.provision_conversation(conv_id).await?;
+        let cfg: AgentdClientConfig = serde_json::from_slice(&fs::read(token_path)?)?;
+        broker.shutdown();
+        credentials.shutdown().await;
+        Ok(cfg.token)
+    }
+
+    #[tokio::test]
+    async fn adopt_conversation_accepts_reconnecting_peer_and_resumes_turn_stream()
+    -> Result<(), BridgeTestError> {
+        use beamshift_agent_protocol::{LiveSessionSnapshot, LiveTurnSnapshot};
+        use beamshift_contracts::SlashCommandDescriptor;
+
+        let temp_dir = TempDirGuard::new("beamshift-bridge-adopt")?;
+        let creds_dir = temp_dir.path.join("guest-credentials");
+        let conv_id = ConversationId::new(404);
+        let token_before_restart =
+            provision_persisted_conversation_token(&creds_dir, conv_id).await?;
+
+        let (restarted_creds, broker, ws_addr, shutdown, server_task) =
+            start_bridge_with_credentials_dir(creds_dir).await?;
+        let (snap_tx, mut snap_rx) = tokio::sync::mpsc::unbounded_channel();
+        broker.set_reconnect_listener(Arc::new(move |cid, pid, sessions| {
+            if snap_tx.send((cid, pid, sessions)).is_err() {
+                tracing::debug!("reconnect snapshot test receiver dropped");
+            }
+        }));
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        broker.set_commands_listener(Arc::new(move |cid, commands| {
+            if cmd_tx.send((cid, commands)).is_err() {
+                tracing::debug!("commands listener test receiver dropped");
+            }
+        }));
+
+        assert!(broker.adopt_conversation(conv_id).await);
+        broker.sweep_stale_runtime_files().await;
+
+        let mut ws_stream = connect_ws_with_token(
+            ws_addr,
+            &token_before_restart,
+            vec![
+                AgentCapability::Session.as_str().to_owned(),
+                AgentCapability::ReconnectResume.as_str().to_owned(),
+            ],
+        )
+        .await?;
+
+        let cancel = CancellationToken::new();
+        let peer_id = broker.wait_for_conversation_peer(conv_id, &cancel).await?;
+
+        let snapshot = AgentdToHost::ActiveSessionsSnapshot {
+            sessions: vec![LiveSessionSnapshot {
+                session_key: SessionKey::primary(),
+                session_id: String::from("sess-surviving"),
+                harness: HarnessId::parse("pi")?,
+                commands: vec![SlashCommandDescriptor {
+                    name: String::from("compact"),
+                    description: String::from("Compact context"),
+                    argument_hint: None,
+                }],
+                active_turn: Some(LiveTurnSnapshot {
+                    turn_id: String::from("turn-surviving"),
+                    completed: true,
+                    first_available_seq: 1,
+                    last_seq: 2,
+                    buffered_count: 2,
+                }),
+                completed_unacked_turns: Vec::new(),
+            }],
+        };
+        ws_stream
+            .send(ClientMessage::Text(
+                serde_json::to_string(&snapshot)?.into(),
+            ))
+            .await?;
+
+        let (seen_conv, seen_peer, seen_sessions) = snap_rx
+            .recv()
+            .await
+            .ok_or(BridgeTestError::Protocol("missing snapshot event"))?;
+        assert_eq!(
+            (seen_conv, seen_peer, seen_sessions.len()),
+            (conv_id, peer_id, 1)
+        );
+        let (cmd_conv, cmd_list) = cmd_rx
+            .recv()
+            .await
+            .ok_or(BridgeTestError::Protocol("missing commands notification"))?;
+        assert_eq!(
+            (cmd_conv, cmd_list.as_ref().map(Vec::len)),
+            (conv_id, Some(1))
+        );
+
+        let peer_task = spawn_resume_replay_peer(ws_stream);
+        let turn_id = TurnId::new(String::from("turn-surviving"));
+        let mut rx = broker
+            .resume_turn_stream(peer_id, &SessionKey::primary(), &turn_id, 0, &cancel)
+            .await?;
+        for expected_seq in [1_u64, 2_u64] {
+            let ev = rx
+                .recv()
+                .await
+                .ok_or(BridgeTestError::Protocol("missing replayed event"))?;
+            assert_eq!(ev.event_seq, Some(expected_seq));
+            broker.ack_turn_events_nowait(peer_id, &SessionKey::primary(), &turn_id, expected_seq);
+        }
+        assert_eq!(peer_task.await??, vec![1, 2]);
+        shutdown.cancel();
+        broker.shutdown();
+        restarted_creds.shutdown().await;
+        server_task.await?;
+        drop(temp_dir);
         Ok(())
     }
 }

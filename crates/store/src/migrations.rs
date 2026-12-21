@@ -1185,4 +1185,15 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(36),
+        name: "add_turn_replay_cursors",
+        sql: "ALTER TABLE manager_sessions ADD COLUMN last_turn_id TEXT;
+        ALTER TABLE manager_sessions ADD COLUMN last_turn_event_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_turn_event_seq >= 0);
+        ALTER TABLE manager_sessions ADD COLUMN last_turn_completed INTEGER NOT NULL DEFAULT 0 CHECK (last_turn_completed IN (0, 1));
+        ALTER TABLE subagents ADD COLUMN last_turn_id TEXT;
+        ALTER TABLE subagents ADD COLUMN last_turn_event_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_turn_event_seq >= 0);
+        ALTER TABLE subagents ADD COLUMN last_turn_completed INTEGER NOT NULL DEFAULT 0 CHECK (last_turn_completed IN (0, 1));",
+        disables_foreign_keys: false,
+    },
 ];

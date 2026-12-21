@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 
 use crate::HarnessId;
-use crate::ledger::ConversationId;
+use crate::ledger::{BlockId, ConversationId, NewBlock, StreamId};
 
 macro_rules! string_id_newtype {
     ($name:ident) => {
@@ -47,6 +47,13 @@ string_id_newtype!(VmId);
 string_id_newtype!(TurnId);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnReplayCursor {
+    pub turn_id: TurnId,
+    pub event_seq: u64,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerSessionRecord {
     pub conversation_id: ConversationId,
     pub harness: HarnessId,
@@ -80,4 +87,32 @@ pub trait ManagerSessionStore: Send + Sync {
     fn clear_manager_session_vm(&self, conversation_id: ConversationId) -> Result<(), Self::Error>;
 
     fn list_active_manager_sessions(&self) -> Result<Vec<ManagerSessionRecord>, Self::Error>;
+
+    fn get_manager_session_turn_cursor(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<TurnReplayCursor>, Self::Error>;
+
+    fn set_manager_session_turn_cursor(
+        &self,
+        conversation_id: ConversationId,
+        turn_id: &TurnId,
+        event_seq: u64,
+        completed: bool,
+    ) -> Result<(), Self::Error>;
+
+    fn append_blocks_with_turn_cursor(
+        &self,
+        conversation_id: ConversationId,
+        blocks: &[NewBlock],
+        cursor: &TurnReplayCursor,
+    ) -> Result<Vec<BlockId>, Self::Error>;
+
+    fn finalize_streaming_block_with_turn_cursor(
+        &self,
+        conversation_id: ConversationId,
+        stream_id: &StreamId,
+        block: &NewBlock,
+        cursor: &TurnReplayCursor,
+    ) -> Result<BlockId, Self::Error>;
 }

@@ -241,7 +241,7 @@ fn migration_28_upgrades_v27_db_and_enforces_subagent_constraints() -> Result<()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(35));
+    assert_eq!(status.schema_version, SchemaVersion::new(36));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v27");
@@ -731,50 +731,6 @@ fn moving_parent_conversation_updates_subagents_and_ledger_project_ids()
     assert_eq!(target_convs.len(), 1);
     assert_eq!(target_convs[0].id, parent.id);
     assert_eq!(store.list_blocks(sub1.ledger_conversation_id)?.len(), 1);
-    Ok(())
-}
-
-#[test]
-fn startup_recovery_marks_only_running_subagents_failed() -> Result<(), SubagentTestError> {
-    let dir = TempDirGuard::new("beamshift-subagent-startup")?;
-    let store = SqliteStore::open(&dir.path)?;
-    let project_id = create_project(&store, "proj-boot", "/tmp/proj-boot")?;
-    let parent = store.create_conversation(&project_id)?;
-
-    let running_a = store.create_subagent(&sample_new_subagent(parent.id, &project_id, "r1")?)?;
-    let completed = store.create_subagent(&sample_new_subagent(parent.id, &project_id, "done")?)?;
-    let completed = store.complete_subagent(completed.id, "done", "result body")?;
-    let stopped = store.create_subagent(&sample_new_subagent(parent.id, &project_id, "stop")?)?;
-    let stopped = store.stop_subagent(stopped.id)?;
-    let running_b = store.create_subagent(&sample_new_subagent(parent.id, &project_id, "r2")?)?;
-
-    assert_eq!(store.list_running_subagents()?.len(), 2);
-
-    let recovered = store.mark_running_subagents_failed_on_startup("  server restarted  ")?;
-    assert_eq!(recovered.len(), 2);
-    assert_eq!(recovered[0].id, running_a.id);
-    assert_eq!(recovered[1].id, running_b.id);
-    for run in &recovered {
-        assert_eq!(run.status, SubagentStatus::Failed);
-        assert_eq!(run.error_message.as_deref(), Some("server restarted"));
-        assert!(run.finished_at.is_some());
-    }
-    assert!(store.list_running_subagents()?.is_empty());
-
-    let still_completed = store
-        .get_subagent(completed.id)?
-        .ok_or(SubagentTestError::MissingSubagent(completed.id))?;
-    assert_eq!(still_completed, completed);
-    let still_stopped = store
-        .get_subagent(stopped.id)?
-        .ok_or(SubagentTestError::MissingSubagent(stopped.id))?;
-    assert_eq!(still_stopped, stopped);
-
-    assert!(
-        store
-            .mark_running_subagents_failed_on_startup("second pass")?
-            .is_empty()
-    );
     Ok(())
 }
 

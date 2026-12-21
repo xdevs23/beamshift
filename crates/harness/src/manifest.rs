@@ -322,6 +322,7 @@ mod tests {
         compact: CompactSupport::Unsupported,
         native_session_resume: false,
         image_prompt_support: ImagePromptSupport::Unsupported,
+        loads_guest_vm_prompt_natively: false,
     };
 
     const ALPHA_DESC: HarnessDescriptor = HarnessDescriptor {

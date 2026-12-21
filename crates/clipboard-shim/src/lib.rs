@@ -123,6 +123,8 @@ pub enum ShimError {
         status: u16,
         detail: String,
     },
+    ServerUnavailable,
+    ServerDisconnected,
     UploadDirectory {
         path: PathBuf,
         source: io::Error,
@@ -168,6 +170,12 @@ impl fmt::Display for ShimError {
                     write!(f, "{detail}")
                 }
             }
+            Self::ServerUnavailable => f.write_str(
+                "The workspace server is currently restarting or offline. Wait for it to come back online before retrying.",
+            ),
+            Self::ServerDisconnected => f.write_str(
+                "The workspace server disconnected while handling this request (it may be restarting). Check current state before retrying.",
+            ),
             Self::UploadDirectory { path, source } => {
                 write!(
                     f,
@@ -200,6 +208,8 @@ impl std::error::Error for ShimError {
             | Self::Protocol { .. }
             | Self::Empty
             | Self::Server { .. }
+            | Self::ServerUnavailable
+            | Self::ServerDisconnected
             | Self::UploadDirectoryNotPrivate { .. } => None,
         }
     }
@@ -245,9 +255,9 @@ impl RequestTimeouts {
         }
     }
 
-    pub(crate) const fn mcp(write_timeout: Duration) -> Self {
+    pub(crate) const fn mcp(connect_timeout: Duration, write_timeout: Duration) -> Self {
         Self {
-            connect: Some(write_timeout),
+            connect: Some(connect_timeout),
             send_request: Some(write_timeout),
             send_body: Some(write_timeout),
             recv_response: None,

@@ -696,6 +696,7 @@ async fn stream_sample_events_and_wait(
             &AgentdToHost::TurnEvent {
                 session_key: session_key.clone(),
                 turn_id: turn_id.to_owned(),
+                event_seq: None,
                 event,
             },
         )
@@ -960,6 +961,7 @@ async fn drive_exhausted_nudges(
                     &AgentdToHost::TurnEvent {
                         session_key,
                         turn_id,
+                        event_seq: None,
                         event: HarnessTurnEvent::TurnCompleted { cancelled: false },
                     },
                 )
@@ -1012,6 +1014,7 @@ async fn subagent_bounded_nudge_succeeds_on_second_nudge_and_fails_when_exhauste
                 &AgentdToHost::TurnEvent {
                     session_key: started.session_key.clone(),
                     turn_id,
+                    event_seq: None,
                     event: HarnessTurnEvent::TurnCompleted { cancelled: false },
                 },
             )
@@ -1127,6 +1130,7 @@ async fn subagent_steering_stop_and_background_controller_stop_conversation()
         &AgentdToHost::TurnEvent {
             session_key: started.session_key.clone(),
             turn_id: turn1_id,
+            event_seq: None,
             event: HarnessTurnEvent::TurnCompleted { cancelled: false },
         },
     )
@@ -1647,6 +1651,7 @@ async fn stop_conversation_and_empty_turn_failure_do_not_deadlock_on_stop_lock()
                     &AgentdToHost::TurnEvent {
                         session_key,
                         turn_id,
+                        event_seq: None,
                         event: HarnessTurnEvent::TurnFailed {
                             message: String::from("   \n\t  "),
                         },
@@ -1677,7 +1682,7 @@ async fn stop_conversation_and_empty_turn_failure_do_not_deadlock_on_stop_lock()
     assert!(fx.runtime.mcp_auth.authenticate(&started.token).is_err());
     assert!(!started.mcp_path.exists());
 
-    fx.runtime.subagents.shutdown().await;
+    fx.runtime.subagents.shutdown(false).await;
     assert!(fx.runtime.wake_rx.try_recv().is_err());
     fx.finish().await
 }
@@ -1705,6 +1710,7 @@ async fn assert_silent_child_stop_unblocks_parent_nudge(
         &AgentdToHost::TurnEvent {
             session_key: parent_session.session_key.clone(),
             turn_id: parent_turn_id,
+            event_seq: None,
             event: HarnessTurnEvent::TurnCompleted { cancelled: false },
         },
     )
@@ -1770,6 +1776,7 @@ async fn nested_parent_subagent_waits_for_running_child_without_spurious_nudge()
         &AgentdToHost::TurnEvent {
             session_key: parent_session.session_key.clone(),
             turn_id: parent_turn_1,
+            event_seq: None,
             event: HarnessTurnEvent::TurnCompleted { cancelled: false },
         },
     )

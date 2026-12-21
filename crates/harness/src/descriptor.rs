@@ -85,6 +85,7 @@ pub struct HarnessCapabilities {
     pub compact: CompactSupport,
     pub native_session_resume: bool,
     pub image_prompt_support: ImagePromptSupport,
+    pub loads_guest_vm_prompt_natively: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]

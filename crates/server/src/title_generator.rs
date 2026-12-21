@@ -47,6 +47,7 @@ use crate::manager_runner::ManagerRunnerError;
 use crate::manager_vm::ManagerVmLeaseError;
 
 pub use deriver::AgentdTitleDeriver;
+pub(crate) use deriver::is_title_gen_session_key;
 
 pub(crate) const TITLE_DERIVE_INSTRUCTION: &str = "Generate a concise title (3-7 words) for this conversation. Return only the title text with no quotes, markdown, numbering, or explanation.";
 

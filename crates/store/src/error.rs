@@ -117,6 +117,7 @@ pub enum StoredValueError {
     CommentBlockKind { raw: String },
     CommentBlockPayload { id: i64 },
     CommentAttachmentSize { raw: i64 },
+    TurnCompletedFlag { raw: i64 },
     ProjectSourceKind(UnknownProjectSourceKind),
     HarnessId(InvalidHarnessId),
 }
@@ -178,6 +179,9 @@ impl fmt::Display for StoredValueError {
                     "stored comment attachment size is negative: {raw}"
                 )
             }
+            Self::TurnCompletedFlag { raw } => {
+                write!(formatter, "stored turn completed flag is invalid: {raw}")
+            }
             Self::ProjectSourceKind(err) => {
                 write!(formatter, "stored {err}")
             }
@@ -207,7 +211,8 @@ impl Error for StoredValueError {
             | Self::BoardEventKind { .. }
             | Self::CommentBlockKind { .. }
             | Self::CommentBlockPayload { .. }
-            | Self::CommentAttachmentSize { .. } => None,
+            | Self::CommentAttachmentSize { .. }
+            | Self::TurnCompletedFlag { .. } => None,
         }
     }
 }
@@ -357,6 +362,14 @@ pub enum StoreError {
         raw: i64,
         source: TryFromIntError,
     },
+    BlankTurnId {
+        operation: &'static str,
+    },
+    TurnEventSeqOverflow {
+        operation: &'static str,
+        raw: u64,
+        source: TryFromIntError,
+    },
     DuplicateRootPath {
         root_path: String,
     },
@@ -451,6 +464,15 @@ impl fmt::Display for StoreError {
             }
             Self::InvalidCount { operation, raw, .. } => {
                 write!(f, "SQLite {operation} returned invalid count {raw}")
+            }
+            Self::BlankTurnId { operation } => {
+                write!(f, "SQLite {operation} received a blank turn id")
+            }
+            Self::TurnEventSeqOverflow { operation, raw, .. } => {
+                write!(
+                    f,
+                    "SQLite {operation} turn event seq {raw} exceeds SQLite integer range"
+                )
             }
             Self::RandomSource { code } => {
                 write!(f, "OS random number generator failed (code {code})")
@@ -568,7 +590,9 @@ impl Error for StoreError {
             | Self::Migration { source, .. }
             | Self::Query { source, .. } => Some(source),
             Self::Clock { source } => Some(source),
-            Self::InvalidCount { source, .. } => Some(source),
+            Self::InvalidCount { source, .. } | Self::TurnEventSeqOverflow { source, .. } => {
+                Some(source)
+            }
             Self::Writer(source) => Some(source),
             Self::Ledger(source) => Some(source),
             Self::Catalog(source) => Some(source),
@@ -599,7 +623,8 @@ impl Error for StoreError {
             | Self::CannotNestTaskWithChildren { .. }
             | Self::RandomSource { .. }
             | Self::CommentBlockPositionOverflow { .. }
-            | Self::CommentAttachmentSizeOverflow { .. } => None,
+            | Self::CommentAttachmentSizeOverflow { .. }
+            | Self::BlankTurnId { .. } => None,
         }
     }
 }

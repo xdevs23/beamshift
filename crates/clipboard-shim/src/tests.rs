@@ -57,7 +57,7 @@ impl Drop for RemoveDirOnDrop {
     }
 }
 
-fn join_mock_server(
+pub(crate) fn join_mock_server(
     handle: thread::JoinHandle<Result<(), io::Error>>,
     label: &str,
 ) -> Result<(), io::Error> {
@@ -92,8 +92,8 @@ fn unique_test_suffix() -> String {
     format!("{}_{seq}", std::process::id())
 }
 
-struct CapturedHttpRequest {
-    head: String,
+pub(crate) struct CapturedHttpRequest {
+    pub(crate) head: String,
     body: Vec<u8>,
 }
 
@@ -110,7 +110,7 @@ impl CapturedHttpRequest {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<CapturedHttpRequest, io::Error> {
+pub(crate) fn read_http_request(stream: &mut TcpStream) -> Result<CapturedHttpRequest, io::Error> {
     let mut raw = Vec::new();
     let mut chunk = [0_u8; 1024];
     let header_end = loop {
@@ -733,12 +733,12 @@ fn post_mcp_json_sends_jsonrpc_and_handles_responses() -> Result<(), Box<dyn std
         events_url: None,
         notify_enabled: true,
     };
-    let reply = post_mcp_json(&config, request_body)?;
+    let reply = post_mcp_json(&config, request_body, crate::IO_TIMEOUT)?;
     assert_eq!(
         reply.as_deref(),
         Some(r#"{ "jsonrpc":"2.0", "id":1e2, "result":{} }"#)
     );
-    let notify_reply = post_mcp_json(&config, notify_body)?;
+    let notify_reply = post_mcp_json(&config, notify_body, crate::IO_TIMEOUT)?;
     assert_eq!(notify_reply, None);
 
     join_mock_server(server, "mock MCP server thread")?;

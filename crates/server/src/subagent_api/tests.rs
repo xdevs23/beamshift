@@ -727,6 +727,9 @@ async fn stop_subagent_transitions_to_stopped_and_rejects_already_terminal()
     assert_eq!(stopped.subagent.status, ManagerSubagentStatus::Stopped);
     assert!(stopped.subagent.finished_at.is_some());
 
+    let woke = timeout(LIVE_TEST_TIMEOUT, server.runtime.wake_rx.recv()).await?;
+    assert_eq!(woke, Some(server.primary_chat));
+
     let topics = server.drain_bus_topics();
     assert!(topics.contains(&ChangeTopic::Ledger));
 

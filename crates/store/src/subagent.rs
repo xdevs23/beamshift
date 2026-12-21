@@ -8,17 +8,42 @@ use std::str::FromStr;
 
 use beamshift_core::HarnessId;
 use beamshift_core::ledger::{
-    BlockId, ConversationId, ConversationKind, NewBlock, ReasoningEffort, StreamId,
+    BlockId, BlockPayload, ConversationId, ConversationKind, NewBlock, ReasoningEffort, StreamId,
 };
 use beamshift_core::manager_session::{TurnId, TurnReplayCursor};
 use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{
-    NewSubagentRun, SubagentId, SubagentResult, SubagentRun, SubagentStatus, SubagentStore,
-    ValidatedNewSubagentRun, validate_error_message, validate_result_submission,
+    NewSubagentRun, ParentNotification, SubagentId, SubagentResult, SubagentRun, SubagentStatus,
+    SubagentStore, ValidatedNewSubagentRun, validate_error_message, validate_result_submission,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 pub use error::SubagentStoreError;
+
+pub fn format_terminal_notification_summary(
+    run: &SubagentRun,
+) -> Result<String, SubagentStoreError> {
+    match run.status {
+        SubagentStatus::Completed => run
+            .result
+            .as_ref()
+            .map(|result| result.summary.clone())
+            .ok_or(SubagentStoreError::InvalidStoredResultState {
+                id: run.id,
+                status: run.status,
+            }),
+        SubagentStatus::Failed => {
+            run.error_message
+                .clone()
+                .ok_or(SubagentStoreError::InvalidStoredResultState {
+                    id: run.id,
+                    status: run.status,
+                })
+        }
+        SubagentStatus::Stopped => Ok(String::from("Subagent was stopped.")),
+        SubagentStatus::Running => Err(SubagentStoreError::NotTerminal { id: run.id }),
+    }
+}
 
 use crate::ledger::{StoredSpelling, finalize_streaming_block_in_tx, insert_blocks_in_tx};
 use crate::turn_cursor::{TurnCursorTable, read_turn_cursor, write_turn_cursor};
@@ -27,7 +52,7 @@ use crate::{SqliteStore, StoreError, unix_millis_now};
 const SUBAGENT_SELECT_COLUMNS: &str = "id, parent_conversation_id, parent_subagent_id, project_id,
     ledger_conversation_id, role, task_prompt, workspace_subdir, harness, model, reasoning_effort,
     status, depth, nudge_count, result_summary, result_content, result_submitted_at, error_message,
-    created_at, updated_at, finished_at";
+    created_at, updated_at, finished_at, parent_notification_pending";
 
 impl SubagentStore for SqliteStore {
     type Error = StoreError;
@@ -54,6 +79,26 @@ impl SubagentStore for SqliteStore {
                     "SELECT {SUBAGENT_SELECT_COLUMNS}
                      FROM subagents
                      WHERE parent_conversation_id = ?1
+                     ORDER BY id ASC;"
+                ),
+                params![parent_conversation_id.as_i64()],
+            )
+        })
+    }
+
+    fn list_direct_subagents_for_conversation(
+        &self,
+        parent_conversation_id: ConversationId,
+    ) -> Result<Vec<SubagentRun>, Self::Error> {
+        self.with_connection(move |connection| {
+            query_subagent_list(
+                connection,
+                "list direct subagents for conversation",
+                &format!(
+                    "SELECT {SUBAGENT_SELECT_COLUMNS}
+                     FROM subagents
+                     WHERE parent_conversation_id = ?1
+                       AND parent_subagent_id IS NULL
                      ORDER BY id ASC;"
                 ),
                 params![parent_conversation_id.as_i64()],
@@ -123,7 +168,11 @@ impl SubagentStore for SqliteStore {
                          result_content = ?4,
                          result_submitted_at = ?5,
                          updated_at = ?5,
-                         finished_at = ?5
+                         finished_at = ?5,
+                         parent_notification_pending = CASE
+                             WHEN parent_subagent_id IS NULL THEN 1
+                             ELSE 0
+                         END
                      WHERE id = ?1 AND status = ?6;",
                     params![
                         id.as_i64(),
@@ -149,10 +198,12 @@ impl SubagentStore for SqliteStore {
         &self,
         id: SubagentId,
         error_message: &str,
+        notification: ParentNotification,
     ) -> Result<SubagentRun, Self::Error> {
         let error_message = validate_error_message(error_message)
             .map_err(SubagentStoreError::from)?
             .to_owned();
+        let notify_flag = i64::from(notification == ParentNotification::Notify);
         let now = unix_millis_now()?;
         self.transact(move |tx| {
             let updated = tx
@@ -161,14 +212,19 @@ impl SubagentStore for SqliteStore {
                      SET status = ?2,
                          error_message = ?3,
                          updated_at = ?4,
-                         finished_at = ?4
+                         finished_at = ?4,
+                         parent_notification_pending = CASE
+                             WHEN ?6 = 1 AND parent_subagent_id IS NULL THEN 1
+                             ELSE 0
+                         END
                      WHERE id = ?1 AND status = ?5;",
                     params![
                         id.as_i64(),
                         SubagentStatus::Failed.as_str(),
                         error_message,
                         now,
-                        SubagentStatus::Running.as_str()
+                        SubagentStatus::Running.as_str(),
+                        notify_flag
                     ],
                 )
                 .map_err(|source| StoreError::Query {
@@ -182,7 +238,12 @@ impl SubagentStore for SqliteStore {
         })
     }
 
-    fn stop_subagent(&self, id: SubagentId) -> Result<SubagentRun, Self::Error> {
+    fn stop_subagent(
+        &self,
+        id: SubagentId,
+        notification: ParentNotification,
+    ) -> Result<SubagentRun, Self::Error> {
+        let notify_flag = i64::from(notification == ParentNotification::Notify);
         let now = unix_millis_now()?;
         self.transact(move |tx| {
             let updated = tx
@@ -190,13 +251,18 @@ impl SubagentStore for SqliteStore {
                     "UPDATE subagents
                      SET status = ?2,
                          updated_at = ?3,
-                         finished_at = ?3
+                         finished_at = ?3,
+                         parent_notification_pending = CASE
+                             WHEN ?5 = 1 AND parent_subagent_id IS NULL THEN 1
+                             ELSE 0
+                         END
                      WHERE id = ?1 AND status = ?4;",
                     params![
                         id.as_i64(),
                         SubagentStatus::Stopped.as_str(),
                         now,
-                        SubagentStatus::Running.as_str()
+                        SubagentStatus::Running.as_str(),
+                        notify_flag
                     ],
                 )
                 .map_err(|source| StoreError::Query {
@@ -207,6 +273,162 @@ impl SubagentStore for SqliteStore {
                 return Err(diagnose_non_running(tx, id)?);
             }
             require_subagent_row(tx, id)
+        })
+    }
+
+    fn list_conversations_with_pending_parent_notifications(
+        &self,
+    ) -> Result<Vec<ConversationId>, Self::Error> {
+        self.with_connection(|connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT DISTINCT parent_conversation_id
+                     FROM subagents
+                     WHERE parent_notification_pending = 1
+                     ORDER BY parent_conversation_id ASC;",
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "list conversations with pending parent notifications",
+                    source,
+                })?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, i64>(0))
+                .map_err(|source| StoreError::Query {
+                    operation: "list conversations with pending parent notifications",
+                    source,
+                })?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let raw = row.map_err(|source| StoreError::Query {
+                    operation: "list conversations with pending parent notifications",
+                    source,
+                })?;
+                ids.push(ConversationId::new(raw));
+            }
+            Ok(ids)
+        })
+    }
+
+    fn mark_parent_notification_pending(&self, id: SubagentId) -> Result<bool, Self::Error> {
+        self.transact_immediate(move |tx| {
+            let updated = tx
+                .execute(
+                    "UPDATE subagents
+                     SET parent_notification_pending = 1
+                     WHERE id = ?1
+                       AND status != ?2
+                       AND parent_notification_pending = 0;",
+                    params![id.as_i64(), SubagentStatus::Running.as_str()],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "mark parent notification pending",
+                    source,
+                })?;
+            if updated == 1 {
+                return Ok(true);
+            }
+            let raw_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM subagents WHERE id = ?1;",
+                    params![id.as_i64()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|source| StoreError::Query {
+                    operation: "read subagent status after mark parent notification pending",
+                    source,
+                })?;
+            let Some(raw_status) = raw_status else {
+                return Err(SubagentStoreError::NotFound { id }.into());
+            };
+            let status = SubagentStatus::from_str(&raw_status)
+                .map_err(|source| SubagentStoreError::InvalidStoredStatus { id, source })?;
+            if status == SubagentStatus::Running {
+                return Err(SubagentStoreError::NotTerminal { id }.into());
+            }
+            Ok(false)
+        })
+    }
+
+    fn deliver_pending_parent_notifications(
+        &self,
+        parent_conversation_id: ConversationId,
+    ) -> Result<Vec<BlockId>, Self::Error> {
+        self.transact_immediate(move |tx| {
+            let now = unix_millis_now()?;
+            let pending = query_pending_parent_notifications(tx, parent_conversation_id)?;
+            if pending.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut blocks = Vec::with_capacity(pending.len());
+            for run in &pending {
+                let summary = format_terminal_notification_summary(run)?;
+                let notified_at = run
+                    .finished_at
+                    .ok_or(SubagentStoreError::MissingFinishedAt {
+                        id: run.id,
+                        status: run.status,
+                    })?;
+                blocks.push(NewBlock::visible(BlockPayload::SubagentNotification {
+                    subagent_id: Some(run.id),
+                    role: run.role.clone(),
+                    status: run.status,
+                    summary,
+                    notified_at,
+                }));
+            }
+            let block_ids = insert_blocks_in_tx(tx, parent_conversation_id, &blocks, now)?;
+            for run in &pending {
+                let cleared = tx
+                    .execute(
+                        "UPDATE subagents
+                         SET parent_notification_pending = 0
+                         WHERE id = ?1 AND parent_notification_pending = 1;",
+                        params![run.id.as_i64()],
+                    )
+                    .map_err(|source| StoreError::Query {
+                        operation: "clear delivered parent notification pending flag",
+                        source,
+                    })?;
+                verify_single_row("clear delivered parent notification pending flag", cleared)?;
+            }
+            Ok(block_ids)
+        })
+    }
+
+    fn discard_pending_parent_notifications(
+        &self,
+        parent_conversation_id: ConversationId,
+        subagent_ids: &[SubagentId],
+    ) -> Result<usize, Self::Error> {
+        if subagent_ids.is_empty() {
+            return Ok(0);
+        }
+        let ids = subagent_ids.to_vec();
+        self.transact_immediate(move |tx| {
+            let mut statement = tx
+                .prepare_cached(
+                    "UPDATE subagents
+                     SET parent_notification_pending = 0
+                     WHERE id = ?1
+                       AND parent_conversation_id = ?2
+                       AND parent_notification_pending = 1;",
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "discard pending parent notifications",
+                    source,
+                })?;
+            let mut discarded = 0_usize;
+            for id in ids {
+                let updated = statement
+                    .execute(params![id.as_i64(), parent_conversation_id.as_i64()])
+                    .map_err(|source| StoreError::Query {
+                        operation: "discard pending parent notifications",
+                        source,
+                    })?;
+                discarded = discarded.saturating_add(updated);
+            }
+            Ok(discarded)
         })
     }
 
@@ -466,6 +688,7 @@ fn insert_subagent(
         created_at: now,
         updated_at: now,
         finished_at: None,
+        parent_notification_pending: false,
     })
 }
 
@@ -650,6 +873,24 @@ fn query_subagent(
     raw.map(parse_raw_subagent).transpose()
 }
 
+fn query_pending_parent_notifications(
+    connection: &Connection,
+    parent_conversation_id: ConversationId,
+) -> Result<Vec<SubagentRun>, StoreError> {
+    query_subagent_list(
+        connection,
+        "list pending parent notifications",
+        &format!(
+            "SELECT {SUBAGENT_SELECT_COLUMNS}
+             FROM subagents
+             WHERE parent_conversation_id = ?1
+               AND parent_notification_pending = 1
+             ORDER BY finished_at ASC, id ASC;"
+        ),
+        params![parent_conversation_id.as_i64()],
+    )
+}
+
 fn query_subagent_list(
     connection: &Connection,
     operation: &'static str,
@@ -692,6 +933,7 @@ struct RawSubagentRow {
     created_at: i64,
     updated_at: i64,
     finished_at: Option<i64>,
+    parent_notification_pending: i64,
 }
 
 fn read_raw_subagent_row(row: &Row<'_>) -> rusqlite::Result<RawSubagentRow> {
@@ -717,6 +959,7 @@ fn read_raw_subagent_row(row: &Row<'_>) -> rusqlite::Result<RawSubagentRow> {
         created_at: row.get(18)?,
         updated_at: row.get(19)?,
         finished_at: row.get(20)?,
+        parent_notification_pending: row.get(21)?,
     })
 }
 
@@ -764,6 +1007,18 @@ fn parse_raw_subagent(raw: RawSubagentRow) -> Result<SubagentRun, StoreError> {
         ) => None,
         _ => return Err(SubagentStoreError::InvalidStoredResultState { id, status }.into()),
     };
+    let parent_notification_pending = match raw.parent_notification_pending {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(SubagentStoreError::InvalidStoredFlag {
+                column: "parent_notification_pending",
+                id,
+                raw: other,
+            }
+            .into());
+        }
+    };
     Ok(SubagentRun {
         id,
         parent_conversation_id: ConversationId::new(raw.parent_conversation_id),
@@ -784,6 +1039,7 @@ fn parse_raw_subagent(raw: RawSubagentRow) -> Result<SubagentRun, StoreError> {
         created_at: raw.created_at,
         updated_at: raw.updated_at,
         finished_at: raw.finished_at,
+        parent_notification_pending,
     })
 }
 

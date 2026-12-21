@@ -1354,4 +1354,15 @@ pub const MIGRATIONS: &[Migration] = &[
             WHERE actor_link_id IS NOT NULL;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(42),
+        name: "add_subagent_parent_notification_pending",
+        sql: "ALTER TABLE subagents
+            ADD COLUMN parent_notification_pending INTEGER NOT NULL DEFAULT 0
+            CHECK (parent_notification_pending IN (0, 1));
+        CREATE INDEX idx_subagents_parent_notification_pending
+            ON subagents(parent_conversation_id, finished_at, id)
+            WHERE parent_notification_pending = 1;",
+        disables_foreign_keys: false,
+    },
 ];

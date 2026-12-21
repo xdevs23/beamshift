@@ -76,6 +76,7 @@ pub(crate) struct TestSubagentRuntime {
     pub(crate) subagents: Arc<SubagentManager>,
     pub(crate) wake_rx: mpsc::UnboundedReceiver<ConversationId>,
     pub(crate) shutdown: CancellationToken,
+    notification_flusher: tokio::task::JoinHandle<()>,
     credentials: GuestCredentials,
     mem_tx: watch::Sender<Option<HostMemorySample>>,
 }
@@ -134,6 +135,7 @@ impl TestSubagentRuntime {
         });
         manager_runner
             .register_background_work(Arc::clone(&subagents) as Arc<dyn BackgroundWorkController>);
+        let notification_flusher = subagents.spawn_notification_flusher();
         Ok(Self {
             agentd,
             mcp_auth,
@@ -142,6 +144,7 @@ impl TestSubagentRuntime {
             subagents,
             wake_rx,
             shutdown,
+            notification_flusher,
             credentials,
             mem_tx,
         })
@@ -149,6 +152,9 @@ impl TestSubagentRuntime {
 
     pub(crate) async fn shutdown(self) {
         self.shutdown.cancel();
+        if let Err(err) = self.notification_flusher.await {
+            tracing::warn!(%err, "test subagent notification flusher exited abnormally");
+        }
         self.manager_runner.shutdown().await;
         self.agentd.shutdown();
         self.credentials.shutdown().await;

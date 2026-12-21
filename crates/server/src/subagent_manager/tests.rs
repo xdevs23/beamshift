@@ -18,7 +18,7 @@ use axum::http::HeaderMap;
 use axum::routing::get;
 use beamshift_agent_protocol::{
     AGENT_PROTOCOL_VERSION, AgentCapability, AgentdClientConfig, AgentdToHost, HarnessTurnEvent,
-    HostToAgentd, SessionKey,
+    HostToAgentd, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
 };
 use beamshift_contracts::{HarnessId, InvalidHarnessId};
 use beamshift_core::change::ChangeTopic;
@@ -27,6 +27,7 @@ use beamshift_core::ledger::{
     StreamId, StreamingDelta, StreamingKind,
 };
 use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
+use beamshift_core::manager_session::VmId;
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::subagent::{NewSubagentRun, SubagentId, SubagentStatus, SubagentStore};
@@ -47,7 +48,10 @@ use uuid::Uuid;
 use crate::agentd_bridge::{AgentdBridgeError, handle_agentd_ws};
 use crate::bus::ChangeHub;
 use crate::manager_catalog::{ConversationConfig, config_block};
-use crate::manager_runner::BackgroundWorkController;
+use crate::manager_runner::{
+    BackgroundWorkController, StopOwningVmOutcome, WakeEligibility, WakeEligibilityError,
+};
+use crate::manager_vm::test_support::{insert_tracked_vm, insert_tracked_vm_with_id};
 use crate::mcp_auth::McpAuthError;
 use crate::mcp_tools::{BoardTool, McpToolContext, ToolInvocation, call_tool, list_tools};
 
@@ -71,6 +75,7 @@ enum SubagentTestError {
     InvalidHarness(InvalidHarnessId),
     Join(tokio::task::JoinError),
     Timeout(tokio::time::error::Elapsed),
+    WakeEligibility(WakeEligibilityError),
     Unexpected(&'static str),
 }
 
@@ -89,6 +94,7 @@ impl fmt::Display for SubagentTestError {
             Self::InvalidHarness(err) => err.fmt(formatter),
             Self::Join(err) => err.fmt(formatter),
             Self::Timeout(err) => err.fmt(formatter),
+            Self::WakeEligibility(err) => err.fmt(formatter),
             Self::Unexpected(msg) => formatter.write_str(msg),
         }
     }
@@ -109,6 +115,7 @@ impl Error for SubagentTestError {
             Self::InvalidHarness(err) => Some(err),
             Self::Join(err) => Some(err),
             Self::Timeout(err) => Some(err),
+            Self::WakeEligibility(err) => Some(err),
             Self::Unexpected(_) => None,
         }
     }
@@ -183,6 +190,12 @@ impl From<tokio::task::JoinError> for SubagentTestError {
 impl From<tokio::time::error::Elapsed> for SubagentTestError {
     fn from(err: tokio::time::error::Elapsed) -> Self {
         Self::Timeout(err)
+    }
+}
+
+impl From<WakeEligibilityError> for SubagentTestError {
+    fn from(err: WakeEligibilityError) -> Self {
+        Self::WakeEligibility(err)
     }
 }
 
@@ -343,6 +356,36 @@ impl SubagentFixture {
         &self,
         conv_id: ConversationId,
     ) -> Result<MockWsStream, SubagentTestError> {
+        self.connect_mock_peer_with_capabilities(
+            conv_id,
+            vec![
+                AgentCapability::Session.as_str().to_owned(),
+                AgentCapability::Multiplex.as_str().to_owned(),
+            ],
+        )
+        .await
+    }
+
+    async fn connect_mock_peer_with_reconnect_resume(
+        &self,
+        conv_id: ConversationId,
+    ) -> Result<MockWsStream, SubagentTestError> {
+        self.connect_mock_peer_with_capabilities(
+            conv_id,
+            vec![
+                AgentCapability::Session.as_str().to_owned(),
+                AgentCapability::Multiplex.as_str().to_owned(),
+                AgentCapability::ReconnectResume.as_str().to_owned(),
+            ],
+        )
+        .await
+    }
+
+    async fn connect_mock_peer_with_capabilities(
+        &self,
+        conv_id: ConversationId,
+        capabilities: Vec<String>,
+    ) -> Result<MockWsStream, SubagentTestError> {
         let token_path = self.runtime.agentd.provision_conversation(conv_id).await?;
         let client_cfg: AgentdClientConfig = serde_json::from_slice(&fs::read(token_path)?)?;
         let mut request = format!("ws://{}/agentd", self.ws_addr).into_client_request()?;
@@ -357,10 +400,7 @@ impl SubagentFixture {
         let (mut ws, _) = tokio_tungstenite::connect_async(request).await?;
         let hello = serde_json::to_string(&AgentdToHost::Hello {
             protocol_version: AGENT_PROTOCOL_VERSION,
-            capabilities: vec![
-                AgentCapability::Session.as_str().to_owned(),
-                AgentCapability::Multiplex.as_str().to_owned(),
-            ],
+            capabilities,
         })?;
         ws.send(ClientMessage::Text(hello.into())).await?;
         let cancel = CancellationToken::new();
@@ -2031,5 +2071,903 @@ async fn coding_conversation_rejects_symlink_escape_in_workspace_subdir()
     assert!(escape_err.contains("Failed to prepare subagent directory"));
 
     drop(ws);
+    fx.finish().await
+}
+
+fn pending_parent_notification_ids(
+    store: &SqliteStore,
+    conv_id: ConversationId,
+) -> Result<Vec<SubagentId>, StoreError> {
+    Ok(store
+        .list_subagents_for_conversation(conv_id)?
+        .into_iter()
+        .filter(|run| run.parent_notification_pending)
+        .map(|run| run.id)
+        .collect())
+}
+
+async fn start_active_parent_turn_via_reconnect_for(
+    fx: &SubagentFixture,
+    conv_id: ConversationId,
+    ws: &mut MockWsStream,
+    turn_id: &str,
+) -> Result<(), SubagentTestError> {
+    let appended = fx.store.append_blocks(
+        conv_id,
+        &[NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: String::from("Coordinate workers"),
+            queued_from: None,
+        })],
+    )?;
+    assert_eq!(appended.len(), 1);
+
+    send_agentd_msg(
+        ws,
+        &AgentdToHost::ActiveSessionsSnapshot {
+            sessions: vec![LiveSessionSnapshot {
+                session_key: SessionKey::primary(),
+                session_id: String::from("sess-parent-live"),
+                harness: fx.harness.clone(),
+                commands: Vec::new(),
+                active_turn: Some(LiveTurnSnapshot {
+                    turn_id: turn_id.to_owned(),
+                    completed: false,
+                    first_available_seq: 1,
+                    last_seq: 0,
+                    buffered_count: 0,
+                }),
+                completed_unacked_turns: Vec::new(),
+            }],
+        },
+    )
+    .await?;
+
+    loop {
+        match recv_host_command(ws).await? {
+            HostToAgentd::ResumeTurnStream {
+                request_id,
+                session_key,
+                turn_id: resumed_turn_id,
+                ..
+            } if session_key.is_primary() && resumed_turn_id == turn_id => {
+                send_agentd_msg(
+                    ws,
+                    &AgentdToHost::TurnAccepted {
+                        request_id,
+                        session_key,
+                        turn_id: resumed_turn_id,
+                    },
+                )
+                .await?;
+                break;
+            }
+            HostToAgentd::CancelTurn { .. } | HostToAgentd::CloseSession { .. } => {}
+            other => {
+                tracing::debug!(
+                    ?other,
+                    "ignoring unrelated host command during parent turn setup"
+                );
+            }
+        }
+    }
+    assert!(fx.runtime.manager_runner.has_in_flight_turn(conv_id));
+    Ok(())
+}
+
+async fn start_active_parent_turn_via_reconnect(
+    fx: &SubagentFixture,
+    ws: &mut MockWsStream,
+    turn_id: &str,
+) -> Result<(), SubagentTestError> {
+    start_active_parent_turn_via_reconnect_for(fx, fx.conv_id, ws, turn_id).await
+}
+
+async fn finish_active_parent_turn(
+    ws: &mut MockWsStream,
+    turn_id: &str,
+    reply_text: &str,
+) -> Result<(), SubagentTestError> {
+    send_agentd_msg(
+        ws,
+        &AgentdToHost::TurnEvent {
+            session_key: SessionKey::primary(),
+            turn_id: turn_id.to_owned(),
+            event_seq: Some(1),
+            event: HarnessTurnEvent::TextDelta {
+                stream_id: String::from("parent-reply-stream"),
+                delta: reply_text.to_owned(),
+            },
+        },
+    )
+    .await?;
+    send_agentd_msg(
+        ws,
+        &AgentdToHost::TurnEvent {
+            session_key: SessionKey::primary(),
+            turn_id: turn_id.to_owned(),
+            event_seq: Some(2),
+            event: HarnessTurnEvent::TextEnd {
+                stream_id: String::from("parent-reply-stream"),
+                content: reply_text.to_owned(),
+            },
+        },
+    )
+    .await?;
+    send_agentd_msg(
+        ws,
+        &AgentdToHost::TurnEvent {
+            session_key: SessionKey::primary(),
+            turn_id: turn_id.to_owned(),
+            event_seq: Some(3),
+            event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+fn assert_notification_after_parent_reply(
+    store: &SqliteStore,
+    conv_id: ConversationId,
+    reply_text: &str,
+    sub_id: SubagentId,
+    expected_role: &str,
+    expected_summary: &str,
+) -> Result<(), SubagentTestError> {
+    let stored_after = store
+        .get_subagent(sub_id)?
+        .ok_or(SubagentTestError::Unexpected(
+            "missing subagent after flush",
+        ))?;
+    assert!(!stored_after.parent_notification_pending);
+
+    let parent_blocks = store.list_blocks(conv_id)?;
+    let reply_pos = parent_blocks
+        .iter()
+        .position(|b| {
+            matches!(
+                &b.payload,
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    content,
+                    ..
+                } if content == reply_text
+            )
+        })
+        .ok_or(SubagentTestError::Unexpected(
+            "missing parent assistant reply",
+        ))?;
+    let notif_pos = parent_blocks
+        .iter()
+        .position(|b| {
+            matches!(
+                &b.payload,
+                BlockPayload::SubagentNotification {
+                    subagent_id: Some(id),
+                    role,
+                    status: SubagentStatus::Completed,
+                    summary,
+                    ..
+                } if *id == sub_id && role == expected_role && summary == expected_summary
+            )
+        })
+        .ok_or(SubagentTestError::Unexpected(
+            "missing subagent notification",
+        ))?;
+    assert!(notif_pos > reply_pos);
+
+    let parent_conv = store
+        .get_conversation(conv_id)?
+        .ok_or(SubagentTestError::Unexpected("missing parent conversation"))?;
+    assert!(
+        beamshift_ledger::agency::ratchet::evaluate(&parent_conv, &parent_blocks)
+            .fires_model_turn()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_completion_during_active_parent_turn_defers_until_turn_ends_and_appends_after_reply()
+-> Result<(), SubagentTestError> {
+    let mut fx = SubagentFixture::new("beamshift-subagent-defer-busy").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx
+        .connect_mock_peer_with_reconnect_resume(fx.conv_id)
+        .await?;
+
+    let parent_turn_id = "parent-turn-busy-1";
+    start_active_parent_turn_via_reconnect(&fx, &mut ws, parent_turn_id).await?;
+
+    let spawned: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "worker-busy", "prompt": "Finish during parent turn" }),
+        )
+        .await?;
+    let sub_id = SubagentId::new(spawned.subagent_id);
+    let started = accept_started_session(&fx, &mut ws, "sess-sub-busy").await?;
+    let (sub_turn_id, _) = accept_turn(&mut ws, &started.session_key).await?;
+    assert!(!sub_turn_id.is_empty());
+
+    let submitted: SubmitOutput = fx
+        .call_ok(
+            &started.principal,
+            BoardTool::SubagentSubmitResult,
+            json!({ "summary": "Worker finished mid-turn", "content": "Detailed result" }),
+        )
+        .await?;
+    assert_eq!(submitted.status, "completed");
+
+    fx.runtime
+        .subagents
+        .flush_pending_parent_notifications_for_conversation(fx.conv_id)
+        .await;
+    assert!(
+        fx.store
+            .get_subagent(sub_id)?
+            .is_some_and(|sub| sub.parent_notification_pending)
+    );
+    assert!(
+        !fx.store
+            .list_blocks(fx.conv_id)?
+            .iter()
+            .any(|b| matches!(b.payload, BlockPayload::SubagentNotification { .. }))
+    );
+
+    finish_active_parent_turn(&mut ws, parent_turn_id, "Parent reply while waiting.").await?;
+    wait_for_ledger_condition(&fx.bus, || {
+        let pending = pending_parent_notification_ids(&fx.store, fx.conv_id)?;
+        let delivered = fx.store.list_blocks(fx.conv_id)?.iter().any(|b| {
+            matches!(
+                &b.payload,
+                BlockPayload::SubagentNotification {
+                    subagent_id: Some(id),
+                    ..
+                } if *id == sub_id
+            )
+        });
+        Ok((pending.is_empty() && delivered).then_some(()))
+    })
+    .await?;
+
+    let woke = timeout(TEST_TIMEOUT, fx.runtime.wake_rx.recv())
+        .await?
+        .ok_or(SubagentTestError::Unexpected(
+            "missing parent wake after busy turn",
+        ))?;
+    assert_eq!(woke, fx.conv_id);
+    assert_notification_after_parent_reply(
+        &fx.store,
+        fx.conv_id,
+        "Parent reply while waiting.",
+        sub_id,
+        "worker-busy",
+        "Worker finished mid-turn",
+    )?;
+
+    drop(ws);
+    fx.finish().await
+}
+
+fn assert_ordered_notifications_after_reply(
+    store: &SqliteStore,
+    conv_id: ConversationId,
+    reply_text: &str,
+    expected_ids: &[SubagentId],
+) -> Result<(), SubagentTestError> {
+    let parent_blocks = store.list_blocks(conv_id)?;
+    let reply_pos = parent_blocks
+        .iter()
+        .position(|b| {
+            matches!(
+                &b.payload,
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    content,
+                    ..
+                } if content == reply_text
+            )
+        })
+        .ok_or(SubagentTestError::Unexpected("missing parent reply"))?;
+    let notif_positions: Vec<(usize, SubagentId)> = parent_blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, block)| match block.payload {
+            BlockPayload::SubagentNotification {
+                subagent_id: Some(id),
+                ..
+            } => Some((idx, id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notif_positions.len(), expected_ids.len());
+    let mut prev_pos = reply_pos;
+    for (&(pos, id), &expected_id) in notif_positions.iter().zip(expected_ids) {
+        assert!(pos > prev_pos);
+        assert_eq!(id, expected_id);
+        prev_pos = pos;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn multiple_subagents_finishing_during_busy_parent_turn_flush_in_order_with_single_wake()
+-> Result<(), SubagentTestError> {
+    let mut fx = SubagentFixture::new("beamshift-subagent-multi-busy").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx
+        .connect_mock_peer_with_reconnect_resume(fx.conv_id)
+        .await?;
+
+    let parent_turn_id = "parent-turn-multi-1";
+    start_active_parent_turn_via_reconnect(&fx, &mut ws, parent_turn_id).await?;
+
+    let first_spawn: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "worker-one", "prompt": "Work 1" }),
+        )
+        .await?;
+    let second_spawn: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "worker-two", "prompt": "Work 2" }),
+        )
+        .await?;
+    let first_id = SubagentId::new(first_spawn.subagent_id);
+    let second_id = SubagentId::new(second_spawn.subagent_id);
+    let (first_principal, second_principal) = accept_two_subagent_principals(
+        &fx,
+        &mut ws,
+        first_spawn.subagent_id,
+        second_spawn.subagent_id,
+    )
+    .await?;
+
+    let submitted_first: SubmitOutput = fx
+        .call_ok(
+            &first_principal,
+            BoardTool::SubagentSubmitResult,
+            json!({ "summary": "First done", "content": "Output 1" }),
+        )
+        .await?;
+    assert_eq!(submitted_first.status, "completed");
+    let submitted_second: SubmitOutput = fx
+        .call_ok(
+            &second_principal,
+            BoardTool::SubagentSubmitResult,
+            json!({ "summary": "Second done", "content": "Output 2" }),
+        )
+        .await?;
+    assert_eq!(submitted_second.status, "completed");
+
+    fx.runtime
+        .subagents
+        .flush_pending_parent_notifications_for_conversation(fx.conv_id)
+        .await;
+    let pending_ids = pending_parent_notification_ids(&fx.store, fx.conv_id)?;
+    assert_eq!(pending_ids, vec![first_id, second_id]);
+
+    finish_active_parent_turn(&mut ws, parent_turn_id, "Parent finished first turn.").await?;
+    wait_for_ledger_condition(&fx.bus, || {
+        let pending = pending_parent_notification_ids(&fx.store, fx.conv_id)?;
+        let notif_count = fx
+            .store
+            .list_blocks(fx.conv_id)?
+            .iter()
+            .filter(|b| matches!(b.payload, BlockPayload::SubagentNotification { .. }))
+            .count();
+        Ok((pending.is_empty() && notif_count == 2).then_some(()))
+    })
+    .await?;
+
+    assert_ordered_notifications_after_reply(
+        &fx.store,
+        fx.conv_id,
+        "Parent finished first turn.",
+        &[first_id, second_id],
+    )?;
+
+    let mut wakes = vec![
+        timeout(TEST_TIMEOUT, fx.runtime.wake_rx.recv())
+            .await?
+            .ok_or(SubagentTestError::Unexpected("missing parent wake"))?,
+    ];
+    while let Ok(extra) = fx.runtime.wake_rx.try_recv() {
+        wakes.push(extra);
+    }
+    assert!(wakes.iter().all(|&id| id == fx.conv_id));
+    assert!(wakes.len() <= 2);
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn pending_parent_notification_survives_restart_and_flushes_on_fresh_subagent_manager()
+-> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-subagent-restart-survive")?;
+    let store = Arc::new(SqliteStore::open(&dir.path)?);
+    let project_id = ProjectId::new("proj-restart");
+    let created = store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("Restart Project"),
+        root_path: dir.path.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(created.id, project_id);
+
+    let conv_id = store.create_conversation(&project_id)?.id;
+    let tail = store.upsert_streaming_tail(
+        conv_id,
+        &StreamingDelta {
+            stream_id: StreamId::new("parent-in-flight"),
+            kind: StreamingKind::Text,
+            delta: String::from("in progress"),
+        },
+    )?;
+    assert_eq!(tail.conversation_id, conv_id);
+
+    let run = store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: conv_id,
+        parent_subagent_id: None,
+        project_id: project_id.clone(),
+        role: String::from("survivor"),
+        task_prompt: String::from("Complete before restart"),
+        workspace_subdir: String::new(),
+        harness: HarnessId::parse("pi")?,
+        model: String::from("pi-fast"),
+        reasoning_effort: ReasoningEffort::Medium,
+        depth: 1,
+    })?;
+    let completed = store.complete_subagent(run.id, "Survived restart", "Full report")?;
+    assert!(completed.parent_notification_pending);
+
+    let (bus1, tabs1) = ChangeHub::new();
+    drop(tabs1);
+    let runtime1 =
+        TestSubagentRuntime::new_with_store(&dir.path, Arc::clone(&store), Arc::new(bus1)).await?;
+    runtime1.manager_runner.unlatch();
+    runtime1
+        .subagents
+        .flush_pending_parent_notifications_for_conversation(conv_id)
+        .await;
+    assert!(
+        store
+            .get_subagent(run.id)?
+            .is_some_and(|sub| sub.parent_notification_pending)
+    );
+    assert!(store.list_blocks(conv_id)?.is_empty());
+    runtime1.shutdown().await;
+
+    assert!(
+        store
+            .get_subagent(run.id)?
+            .is_some_and(|sub| sub.parent_notification_pending)
+    );
+    store.clear_streaming_tails(conv_id)?;
+
+    let (bus2, tabs2) = ChangeHub::new();
+    drop(tabs2);
+    let mut runtime2 =
+        TestSubagentRuntime::new_with_store(&dir.path, Arc::clone(&store), Arc::new(bus2)).await?;
+    runtime2
+        .subagents
+        .flush_pending_parent_notifications_for_conversation(conv_id)
+        .await;
+    assert!(
+        store
+            .get_subagent(run.id)?
+            .is_some_and(|sub| sub.parent_notification_pending)
+    );
+
+    runtime2.manager_runner.unlatch();
+    let woke = timeout(TEST_TIMEOUT, runtime2.wake_rx.recv())
+        .await?
+        .ok_or(SubagentTestError::Unexpected("missing wake after restart"))?;
+    assert_eq!(woke, conv_id);
+    assert!(
+        store
+            .get_subagent(run.id)?
+            .is_some_and(|sub| !sub.parent_notification_pending)
+    );
+    let blocks = store.list_blocks(conv_id)?;
+    assert!(matches!(
+        blocks.last().map(|b| &b.payload),
+        Some(BlockPayload::SubagentNotification {
+            subagent_id: Some(id),
+            role,
+            status: SubagentStatus::Completed,
+            summary,
+            ..
+        }) if *id == run.id && role == "survivor" && summary == "Survived restart"
+    ));
+
+    runtime2.shutdown().await;
+    Ok(())
+}
+
+fn create_completed_direct_subagent(
+    fx: &SubagentFixture,
+    conv_id: ConversationId,
+    role: &str,
+    summary: &str,
+) -> Result<SubagentId, SubagentTestError> {
+    let run = fx.store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: conv_id,
+        parent_subagent_id: None,
+        project_id: fx.project_id.clone(),
+        role: role.to_owned(),
+        task_prompt: format!("Work for {role}"),
+        workspace_subdir: String::new(),
+        harness: fx.harness.clone(),
+        model: String::from("pi-fast"),
+        reasoning_effort: ReasoningEffort::Medium,
+        depth: 1,
+    })?;
+    let completed = fx
+        .store
+        .complete_subagent(run.id, summary, "Detailed body")?;
+    assert!(completed.parent_notification_pending);
+    Ok(run.id)
+}
+
+async fn assert_explicit_user_stop_discards_pending(
+    fx: &mut SubagentFixture,
+) -> Result<(), SubagentTestError> {
+    let tail = fx.store.upsert_streaming_tail(
+        fx.conv_id,
+        &StreamingDelta {
+            stream_id: StreamId::new("explicit-stop-busy"),
+            kind: StreamingKind::Text,
+            delta: String::from("streaming before user stop"),
+        },
+    )?;
+    assert_eq!(tail.conversation_id, fx.conv_id);
+    let stopped_sub_id = create_completed_direct_subagent(
+        fx,
+        fx.conv_id,
+        "discarded-worker",
+        "Should discard on explicit stop",
+    )?;
+
+    let store_for_commit = Arc::clone(&fx.store);
+    let conv_id = fx.conv_id;
+    let appended = fx
+        .runtime
+        .manager_runner
+        .stop_conversations_and_commit(&[conv_id], || async move {
+            store_for_commit.append_blocks(
+                conv_id,
+                &[NewBlock::visible(BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                })],
+            )
+        })
+        .await?;
+    assert_eq!(appended.len(), 1);
+
+    assert!(
+        fx.store
+            .get_subagent(stopped_sub_id)?
+            .is_some_and(|sub| !sub.parent_notification_pending)
+    );
+    assert!(
+        !fx.store
+            .list_blocks(fx.conv_id)?
+            .iter()
+            .any(|b| matches!(b.payload, BlockPayload::SubagentNotification { .. }))
+    );
+    assert!(fx.runtime.wake_rx.try_recv().is_err());
+
+    let resumed = fx.store.append_blocks(
+        fx.conv_id,
+        &[NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: String::from("Resume after explicit stop"),
+            queued_from: None,
+        })],
+    )?;
+    assert_eq!(resumed.len(), 1);
+    fx.runtime
+        .subagents
+        .flush_pending_parent_notifications_for_conversation(fx.conv_id)
+        .await;
+    assert!(
+        !fx.store
+            .list_blocks(fx.conv_id)?
+            .iter()
+            .any(|b| matches!(b.payload, BlockPayload::SubagentNotification { .. }))
+    );
+    assert!(fx.runtime.wake_rx.try_recv().is_err());
+    Ok(())
+}
+
+async fn assert_delivered_subagent_notification(
+    fx: &mut SubagentFixture,
+    conv_id: ConversationId,
+    expected_sub_id: SubagentId,
+    expected_role: &str,
+    expected_summary: &str,
+) -> Result<(), SubagentTestError> {
+    let woke = timeout(TEST_TIMEOUT, fx.runtime.wake_rx.recv())
+        .await?
+        .ok_or(SubagentTestError::Unexpected("missing parent wake"))?;
+    assert_eq!(woke, conv_id);
+    assert!(
+        fx.store
+            .get_subagent(expected_sub_id)?
+            .is_some_and(|sub| !sub.parent_notification_pending)
+    );
+    assert!(matches!(
+        fx.store.list_blocks(conv_id)?.last().map(|b| &b.payload),
+        Some(BlockPayload::SubagentNotification {
+            subagent_id: Some(id),
+            role,
+            status: SubagentStatus::Completed,
+            summary,
+            ..
+        }) if *id == expected_sub_id && role == expected_role && summary == expected_summary
+    ));
+    Ok(())
+}
+
+async fn assert_vm_eviction_preserves_and_delivers_on_resume(
+    fx: &mut SubagentFixture,
+) -> Result<(), SubagentTestError> {
+    let prompt_ids = fx.store.append_blocks(
+        fx.other_conv_id,
+        &[NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: String::from("Inspect workspace before eviction"),
+            queued_from: None,
+        })],
+    )?;
+    assert_eq!(prompt_ids.len(), 1);
+    let tail = fx.store.upsert_streaming_tail(
+        fx.other_conv_id,
+        &StreamingDelta {
+            stream_id: StreamId::new("evict-busy"),
+            kind: StreamingKind::Text,
+            delta: String::from("still streaming"),
+        },
+    )?;
+    assert_eq!(tail.conversation_id, fx.other_conv_id);
+    insert_tracked_vm_with_id(
+        &fx.runtime.manager_vms,
+        fx.other_conv_id,
+        VmId::new("vm-evict-preserve"),
+        true,
+    )
+    .await;
+    fx.runtime.manager_runner.wake(fx.other_conv_id);
+    let queued_wake = timeout(TEST_TIMEOUT, fx.runtime.wake_rx.recv())
+        .await?
+        .ok_or(SubagentTestError::Unexpected("missing setup wake"))?;
+    assert_eq!(queued_wake, fx.other_conv_id);
+
+    let evicted_sub_id = create_completed_direct_subagent(
+        fx,
+        fx.other_conv_id,
+        "eviction-survivor",
+        "Must survive eviction",
+    )?;
+
+    let outcome = fx
+        .runtime
+        .manager_runner
+        .stop_owning_vm(fx.other_conv_id, "vm-evict-preserve")
+        .await;
+    assert_eq!(outcome, StopOwningVmOutcome::Stopped);
+    assert!(matches!(
+        fx.store
+            .list_blocks(fx.other_conv_id)?
+            .last()
+            .map(|b| &b.payload),
+        Some(BlockPayload::Status {
+            kind: StatusKind::Interrupted { .. }
+        })
+    ));
+    assert_eq!(
+        fx.runtime
+            .manager_runner
+            .can_deliver_subagent_notification(fx.other_conv_id)
+            .await?,
+        WakeEligibility::StoppedByUser
+    );
+
+    fx.runtime
+        .subagents
+        .flush_pending_parent_notifications_for_conversation(fx.other_conv_id)
+        .await;
+    assert!(
+        fx.store
+            .get_subagent(evicted_sub_id)?
+            .is_some_and(|sub| sub.parent_notification_pending)
+    );
+    assert!(
+        !fx.store
+            .list_blocks(fx.other_conv_id)?
+            .iter()
+            .any(|b| matches!(b.payload, BlockPayload::SubagentNotification { .. }))
+    );
+    assert!(fx.runtime.wake_rx.try_recv().is_err());
+
+    let resumed = fx.store.append_blocks(
+        fx.other_conv_id,
+        &[NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: String::from("Continue after VM eviction"),
+            queued_from: None,
+        })],
+    )?;
+    assert_eq!(resumed.len(), 1);
+    fx.runtime.subagents.on_conversation_idle(fx.other_conv_id);
+    assert_delivered_subagent_notification(
+        fx,
+        fx.other_conv_id,
+        evicted_sub_id,
+        "eviction-survivor",
+        "Must survive eviction",
+    )
+    .await
+}
+
+async fn assert_consent_revocation_preserves_and_delivers(
+    fx: &mut SubagentFixture,
+) -> Result<(), SubagentTestError> {
+    let consent_conv_id = fx.store.create_conversation(&fx.project_id)?.id;
+    let mut ws = fx
+        .connect_mock_peer_with_reconnect_resume(consent_conv_id)
+        .await?;
+    start_active_parent_turn_via_reconnect_for(
+        fx,
+        consent_conv_id,
+        &mut ws,
+        "parent-turn-consent-revoke-1",
+    )
+    .await?;
+    insert_tracked_vm(&fx.runtime.manager_vms, consent_conv_id, true).await;
+
+    let consent_sub_id = create_completed_direct_subagent(
+        fx,
+        consent_conv_id,
+        "consent-survivor",
+        "Must survive consent revocation",
+    )?;
+    fx.runtime
+        .subagents
+        .flush_pending_parent_notifications_for_conversation(consent_conv_id)
+        .await;
+    assert!(
+        fx.store
+            .get_subagent(consent_sub_id)?
+            .is_some_and(|sub| sub.parent_notification_pending)
+    );
+
+    fx.runtime
+        .manager_runner
+        .cancel_turns_for_harness(&fx.harness)
+        .await;
+
+    let woke = timeout(TEST_TIMEOUT, fx.runtime.wake_rx.recv())
+        .await?
+        .ok_or(SubagentTestError::Unexpected(
+            "missing wake after consent revocation",
+        ))?;
+    assert_eq!(woke, consent_conv_id);
+    assert!(
+        fx.store
+            .get_subagent(consent_sub_id)?
+            .is_some_and(|sub| !sub.parent_notification_pending)
+    );
+    assert!(matches!(
+        fx.store.list_blocks(consent_conv_id)?.last().map(|b| &b.payload),
+        Some(BlockPayload::SubagentNotification {
+            subagent_id: Some(id),
+            role,
+            status: SubagentStatus::Completed,
+            summary,
+            ..
+        }) if *id == consent_sub_id
+            && role == "consent-survivor"
+            && summary == "Must survive consent revocation"
+    ));
+
+    drop(ws);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopped_parent_discards_pending_notifications_while_vm_eviction_preserves_them()
+-> Result<(), SubagentTestError> {
+    let mut fx = SubagentFixture::new("beamshift-subagent-discard-vs-evict").await?;
+    assert_explicit_user_stop_discards_pending(&mut fx).await?;
+    assert_vm_eviction_preserves_and_delivers_on_resume(&mut fx).await?;
+    assert_consent_revocation_preserves_and_delivers(&mut fx).await?;
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn orphaned_child_subagent_falls_back_to_parent_conversation_notification()
+-> Result<(), SubagentTestError> {
+    let mut fx = SubagentFixture::new("beamshift-subagent-orphan-child").await?;
+    let parent_sub = fx.store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: fx.conv_id,
+        parent_subagent_id: None,
+        project_id: fx.project_id.clone(),
+        role: String::from("lead-worker"),
+        task_prompt: String::from("Spawn child worker"),
+        workspace_subdir: String::new(),
+        harness: fx.harness.clone(),
+        model: String::from("pi-fast"),
+        reasoning_effort: ReasoningEffort::Medium,
+        depth: 1,
+    })?;
+    let child_sub = fx.store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: fx.conv_id,
+        parent_subagent_id: Some(parent_sub.id),
+        project_id: fx.project_id.clone(),
+        role: String::from("orphan-child"),
+        task_prompt: String::from("Finish after parent ends"),
+        workspace_subdir: String::new(),
+        harness: fx.harness.clone(),
+        model: String::from("pi-fast"),
+        reasoning_effort: ReasoningEffort::Medium,
+        depth: 2,
+    })?;
+
+    assert!(
+        fx.store
+            .complete_subagent(parent_sub.id, "Parent done", "Parent output")?
+            .parent_notification_pending
+    );
+    assert_eq!(
+        fx.store
+            .discard_pending_parent_notifications(fx.conv_id, &[parent_sub.id])?,
+        1
+    );
+
+    let completed_child = fx
+        .runtime
+        .subagents
+        .submit_result(
+            child_sub.id,
+            &fx.project_id,
+            "Orphaned child finished",
+            "Child deliverable",
+        )
+        .await?;
+    assert_eq!(completed_child.status, SubagentStatus::Completed);
+
+    let woke = timeout(TEST_TIMEOUT, fx.runtime.wake_rx.recv())
+        .await?
+        .ok_or(SubagentTestError::Unexpected(
+            "missing parent wake for orphaned child",
+        ))?;
+    assert_eq!(woke, fx.conv_id);
+    assert!(
+        fx.store
+            .get_subagent(child_sub.id)?
+            .is_some_and(|sub| !sub.parent_notification_pending)
+    );
+    assert!(matches!(
+        fx.store.list_blocks(fx.conv_id)?.last().map(|b| &b.payload),
+        Some(BlockPayload::SubagentNotification {
+            subagent_id: Some(id),
+            role,
+            status: SubagentStatus::Completed,
+            summary,
+            ..
+        }) if *id == child_sub.id
+            && role == "orphan-child"
+            && summary == "Orphaned child finished"
+    ));
+
     fx.finish().await
 }

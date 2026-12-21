@@ -38,6 +38,7 @@ use beamshift_core::manager_session::{
     HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId, TurnReplayCursor, VmId,
 };
 use beamshift_core::project::{ProjectId, ProjectStore};
+use beamshift_core::subagent::SubagentStore;
 use beamshift_harness::COMPACT_COMMAND_NAME;
 use beamshift_ledger::agency::{
     Agency, SessionActor, SessionError, WorkRequest, interrupted_recovery_batch, ratchet,
@@ -67,10 +68,10 @@ use crate::title_generator::is_title_gen_session_key;
 
 use events::{CANCELLED_TOOL_ERROR, TurnDispatchKind, TurnStreamState};
 use prompt::{
-    ResolvedTurnConfig, SessionSeed, TrailingSlashCommand, TrailingUserPrompt, TurnTrigger,
-    build_turn_attachments, build_turn_prompt_for_mode, detect_in_progress_turn_dispatch_kind,
-    extract_trailing_turn_trigger, extract_trailing_user_prompt, resolve_turn_config,
-    should_use_resume_continuation,
+    DirectSubagentStatus, ResolvedTurnConfig, SessionSeed, TrailingSlashCommand,
+    TrailingUserPrompt, TurnTrigger, build_turn_attachments, build_turn_prompt_for_mode,
+    detect_in_progress_turn_dispatch_kind, extract_trailing_turn_trigger,
+    extract_trailing_user_prompt, resolve_turn_config, should_use_resume_continuation,
 };
 use session::{
     PeerSessionOptions, PreparedPeerSession, last_substantive_block_id, native_fork_source,
@@ -314,6 +315,12 @@ pub struct ManagerRunner {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusyCheckMode {
+    ActiveOrQueued,
+    ActiveOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopOwningVmOutcome {
     Stopped,
     NotOwned,
@@ -479,6 +486,9 @@ impl ManagerRunner {
 
     pub fn unlatch(&self) {
         self.session.unlatch();
+        for controller in self.background_work_controllers() {
+            controller.on_runner_unlatched();
+        }
     }
 
     #[must_use]
@@ -558,9 +568,13 @@ impl ManagerRunner {
     }
 
     #[must_use]
-    pub fn is_turn_running(&self, conv_id: ConversationId) -> bool {
+    pub fn has_in_flight_turn(&self, conv_id: ConversationId) -> bool {
         lock_unpoison(&self.active_turns).contains_key(&conv_id)
-            || lock_unpoison(&self.pending_wakes).contains(&conv_id)
+    }
+
+    #[must_use]
+    pub fn is_turn_running(&self, conv_id: ConversationId) -> bool {
+        self.has_in_flight_turn(conv_id) || lock_unpoison(&self.pending_wakes).contains(&conv_id)
     }
 
     #[must_use]
@@ -584,6 +598,23 @@ impl ManagerRunner {
         &self,
         conv_id: ConversationId,
     ) -> Result<WakeEligibility, WakeEligibilityError> {
+        self.evaluate_wake_eligibility(conv_id, BusyCheckMode::ActiveOrQueued)
+            .await
+    }
+
+    pub async fn can_deliver_subagent_notification(
+        &self,
+        conv_id: ConversationId,
+    ) -> Result<WakeEligibility, WakeEligibilityError> {
+        self.evaluate_wake_eligibility(conv_id, BusyCheckMode::ActiveOnly)
+            .await
+    }
+
+    async fn evaluate_wake_eligibility(
+        &self,
+        conv_id: ConversationId,
+        mode: BusyCheckMode,
+    ) -> Result<WakeEligibility, WakeEligibilityError> {
         let store = Arc::clone(&self.store);
         let snapshot = task::spawn_blocking(move || -> Result<_, StoreError> {
             let Some(conversation) = store.get_conversation(conv_id)? else {
@@ -606,10 +637,26 @@ impl ManagerRunner {
         if unresumed_interrupt(&conversation, &blocks).is_some() {
             return Ok(WakeEligibility::StoppedByUser);
         }
-        if self.is_turn_running(conv_id) || has_streaming_tails {
+        let turn_busy = match mode {
+            BusyCheckMode::ActiveOrQueued => self.is_turn_running(conv_id),
+            BusyCheckMode::ActiveOnly => {
+                self.has_in_flight_turn(conv_id)
+                    || self
+                        .manager_vms
+                        .is_awaiting_adopted_reconnect(conv_id)
+                        .await
+            }
+        };
+        if turn_busy || has_streaming_tails {
             return Ok(WakeEligibility::BusyTurn);
         }
         Ok(WakeEligibility::Ready)
+    }
+
+    fn notify_conversation_idle(&self, conv_id: ConversationId) {
+        for controller in self.background_work_controllers() {
+            controller.on_conversation_idle(conv_id);
+        }
     }
 
     fn background_work_controllers(&self) -> Vec<Arc<dyn BackgroundWorkController>> {
@@ -619,6 +666,14 @@ impl ManagerRunner {
     async fn stop_background_work(&self, conv_id: ConversationId) {
         for controller in self.background_work_controllers() {
             controller.stop_conversation(conv_id).await;
+        }
+    }
+
+    async fn discard_pending_background_notifications(&self, conv_id: ConversationId) {
+        for controller in self.background_work_controllers() {
+            controller
+                .discard_pending_parent_notifications(conv_id)
+                .await;
         }
     }
 
@@ -708,6 +763,7 @@ impl ManagerRunner {
         if had_active_work || outcome == StopOwningVmOutcome::Stopped {
             self.schedule_notify.notify_one();
             self.board_notify.notify_one();
+            self.notify_conversation_idle(conv_id);
         }
         outcome
     }
@@ -766,6 +822,9 @@ impl ManagerRunner {
         }
         self.forget_peer_sessions(conv_id);
         self.session.forget_conversation(conv_id);
+        if !self.has_in_flight_turn(conv_id) {
+            self.notify_conversation_idle(conv_id);
+        }
     }
 
     pub async fn stop_conversations_and_commit<T, Fut>(
@@ -787,11 +846,13 @@ impl ManagerRunner {
         }
         for &conv_id in &sorted_ids {
             self.cancel_turn_locked(conv_id).await;
+            self.discard_pending_background_notifications(conv_id).await;
         }
         let result = commit().await;
         drop(guards);
         for conv_id in sorted_ids {
             self.prune_stop_lock(conv_id);
+            self.notify_conversation_idle(conv_id);
         }
         result
     }
@@ -1200,6 +1261,7 @@ impl ManagerRunner {
         drop(stop_lock);
         self.prune_stop_lock(conv_id);
         self.signal_pending_wake_if_queued(conv_id);
+        self.notify_conversation_idle(conv_id);
     }
 
     pub(super) async fn persist_turn_cursor(
@@ -1321,6 +1383,7 @@ impl ManagerRunner {
         self.prune_stop_lock(conv_id);
         if !spawned_reattach {
             self.signal_pending_wake_if_queued(conv_id);
+            self.notify_conversation_idle(conv_id);
         }
     }
 
@@ -1715,10 +1778,13 @@ impl ManagerRunner {
         }
         push_conversation_ledger(&self.store, &self.bus, conv_id).await;
 
-        if !turn_cancel.is_cancelled() && !self.shutdown.is_cancelled() {
-            self.wake(conv_id);
-            self.schedule_notify.notify_one();
-            self.board_notify.notify_one();
+        if !self.shutdown.is_cancelled() {
+            if !turn_cancel.is_cancelled() {
+                self.wake(conv_id);
+                self.schedule_notify.notify_one();
+                self.board_notify.notify_one();
+            }
+            self.notify_conversation_idle(conv_id);
         }
     }
 
@@ -1799,6 +1865,7 @@ impl ManagerRunner {
         if notify_idle {
             self.schedule_notify.notify_one();
             self.board_notify.notify_one();
+            self.notify_conversation_idle(conv_id);
         }
     }
 
@@ -1895,6 +1962,7 @@ impl ManagerRunner {
         }
         self.schedule_notify.notify_one();
         self.board_notify.notify_one();
+        self.notify_conversation_idle(conv_id);
     }
 
     async fn cleanup_panicked_turn(
@@ -2358,11 +2426,13 @@ impl ManagerRunner {
             return Err(ManagerRunnerError::Cancelled);
         }
 
+        let direct_subagents = self.load_direct_subagents_for_prompt(conv_id).await?;
         let prompt = build_turn_prompt_for_mode(
             &dispatch.ctx.blocks,
             &dispatch.trailing_prompt,
             &dispatch.prepared.seed,
             dispatch.recovery_mode,
+            &direct_subagents,
         );
         let turn_attachments = if should_use_resume_continuation(
             &dispatch.trailing_prompt,
@@ -2561,6 +2631,24 @@ impl ManagerRunner {
             ));
         }
         Ok(())
+    }
+
+    async fn load_direct_subagents_for_prompt(
+        &self,
+        conv_id: ConversationId,
+    ) -> Result<Vec<DirectSubagentStatus>, ManagerRunnerError> {
+        let store = Arc::clone(&self.store);
+        task::spawn_blocking(move || {
+            let runs = store
+                .list_direct_subagents_for_conversation(conv_id)
+                .map_err(|source| ManagerRunnerError::LoadSubagents { source })?;
+            Ok(runs.into_iter().map(DirectSubagentStatus::from).collect())
+        })
+        .await
+        .map_err(|source| ManagerRunnerError::BlockingTask {
+            operation: "load direct subagents for prompt",
+            source,
+        })?
     }
 
     async fn load_turn_context(

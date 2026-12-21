@@ -23,6 +23,13 @@ pub enum SubagentStoreError {
         id: SubagentId,
         status: SubagentStatus,
     },
+    NotTerminal {
+        id: SubagentId,
+    },
+    MissingFinishedAt {
+        id: SubagentId,
+        status: SubagentStatus,
+    },
     ParentConversationNotFound {
         id: ConversationId,
     },
@@ -70,6 +77,11 @@ pub enum SubagentStoreError {
         raw: i64,
         source: TryFromIntError,
     },
+    InvalidStoredFlag {
+        column: &'static str,
+        id: SubagentId,
+        raw: i64,
+    },
     InvalidStoredResultState {
         id: SubagentId,
         status: SubagentStatus,
@@ -85,6 +97,15 @@ impl fmt::Display for SubagentStoreError {
                 write!(
                     formatter,
                     "subagent {id} is already in terminal state '{status}'"
+                )
+            }
+            Self::NotTerminal { id } => {
+                write!(formatter, "subagent {id} is not in a terminal state")
+            }
+            Self::MissingFinishedAt { id, status } => {
+                write!(
+                    formatter,
+                    "terminal subagent {id} with status '{status}' is missing finished_at"
                 )
             }
             Self::ParentConversationNotFound { id } => {
@@ -149,6 +170,10 @@ impl fmt::Display for SubagentStoreError {
                 formatter,
                 "stored subagent {id} has out-of-range {column}: {raw}"
             ),
+            Self::InvalidStoredFlag { column, id, raw } => write!(
+                formatter,
+                "stored subagent {id} has invalid boolean flag {column}: {raw}"
+            ),
             Self::InvalidStoredResultState { id, status } => write!(
                 formatter,
                 "stored subagent {id} has inconsistent result/error columns for status '{status}'"
@@ -167,6 +192,8 @@ impl Error for SubagentStoreError {
             Self::InvalidStoredCounter { source, .. } => Some(source),
             Self::NotFound { .. }
             | Self::AlreadyTerminal { .. }
+            | Self::NotTerminal { .. }
+            | Self::MissingFinishedAt { .. }
             | Self::ParentConversationNotFound { .. }
             | Self::ParentConversationNotManager { .. }
             | Self::ParentConversationProjectMismatch { .. }
@@ -174,6 +201,7 @@ impl Error for SubagentStoreError {
             | Self::ParentSubagentNotRunning { .. }
             | Self::ParentSubagentMismatch { .. }
             | Self::NudgeCountOverflow { .. }
+            | Self::InvalidStoredFlag { .. }
             | Self::InvalidStoredResultState { .. } => None,
         }
     }

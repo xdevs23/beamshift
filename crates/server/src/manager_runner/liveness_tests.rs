@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
+use beamshift_agent_protocol::LiveSessionSnapshot;
 use beamshift_contracts::{HarnessId, InvalidHarnessId};
 use beamshift_core::board::{BoardStore, NewTask, TaskStatus, TaskTrack};
 use beamshift_core::board_draft::{
@@ -54,6 +55,9 @@ use super::{
 pub(crate) struct FakeBackgroundWork {
     active: StdMutex<HashSet<ConversationId>>,
     stopped: StdMutex<Vec<ConversationId>>,
+    discarded_notifications: StdMutex<Vec<ConversationId>>,
+    idle_notifications: StdMutex<Vec<ConversationId>>,
+    unlatch_count: AtomicUsize,
     shutdown_count: AtomicUsize,
 }
 
@@ -77,6 +81,18 @@ impl FakeBackgroundWork {
         lock_unpoison(&self.stopped).clone()
     }
 
+    pub(crate) fn discarded_notifications(&self) -> Vec<ConversationId> {
+        lock_unpoison(&self.discarded_notifications).clone()
+    }
+
+    pub(crate) fn idle_notifications(&self) -> Vec<ConversationId> {
+        lock_unpoison(&self.idle_notifications).clone()
+    }
+
+    pub(crate) fn unlatch_count(&self) -> usize {
+        self.unlatch_count.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn shutdown_count(&self) -> usize {
         self.shutdown_count.load(Ordering::SeqCst)
     }
@@ -98,6 +114,14 @@ impl BackgroundWorkController for FakeBackgroundWork {
         Box::pin(ready(()))
     }
 
+    fn discard_pending_parent_notifications(
+        &self,
+        conv_id: ConversationId,
+    ) -> BackgroundWorkFuture<'_> {
+        lock_unpoison(&self.discarded_notifications).push(conv_id);
+        Box::pin(ready(()))
+    }
+
     fn shutdown(&self, preserve_running: bool) -> BackgroundWorkFuture<'_> {
         if !preserve_running {
             lock_unpoison(&self.active).clear();
@@ -109,6 +133,30 @@ impl BackgroundWorkController for FakeBackgroundWork {
             "fake background work shutdown invoked"
         );
         Box::pin(ready(()))
+    }
+
+    fn on_peer_reconnected(
+        &self,
+        conv_id: ConversationId,
+        peer_id: Uuid,
+        sessions: Vec<LiveSessionSnapshot>,
+    ) -> BackgroundWorkFuture<'_> {
+        tracing::debug!(
+            conversation_id = conv_id.as_i64(),
+            %peer_id,
+            session_count = sessions.len(),
+            "fake background work observed reconnected peer"
+        );
+        Box::pin(ready(()))
+    }
+
+    fn on_conversation_idle(&self, conv_id: ConversationId) {
+        lock_unpoison(&self.idle_notifications).push(conv_id);
+    }
+
+    fn on_runner_unlatched(&self) {
+        let previous = self.unlatch_count.fetch_add(1, Ordering::SeqCst);
+        tracing::debug!(previous, "fake background work observed runner unlatch");
     }
 }
 
@@ -390,6 +438,7 @@ async fn can_be_woken_up_reports_all_states_and_permits_background_work()
     );
 
     fixture.runner.unlatch();
+    assert_eq!(fixture.background.unlatch_count(), 1);
     assert_eq!(
         fixture.runner.can_be_woken_up(conv.id).await?,
         WakeEligibility::Ready
@@ -406,9 +455,17 @@ async fn can_be_woken_up_reports_all_states_and_permits_background_work()
 
     fixture.runner.wake(conv.id);
     assert!(fixture.runner.is_turn_running(conv.id));
+    assert!(!fixture.runner.has_in_flight_turn(conv.id));
     assert_eq!(
         fixture.runner.can_be_woken_up(conv.id).await?,
         WakeEligibility::BusyTurn
+    );
+    assert_eq!(
+        fixture
+            .runner
+            .can_deliver_subagent_notification(conv.id)
+            .await?,
+        WakeEligibility::Ready
     );
     fixture.runner.forget_conversation(conv.id);
 
@@ -416,8 +473,16 @@ async fn can_be_woken_up_reports_all_states_and_permits_background_work()
     let (handle, done_tx) = active_turn_handle(&turn_id);
     let inserted = lock_unpoison(&fixture.runner.active_turns).insert(conv.id, handle);
     assert!(inserted.is_none());
+    assert!(fixture.runner.has_in_flight_turn(conv.id));
     assert_eq!(
         fixture.runner.can_be_woken_up(conv.id).await?,
+        WakeEligibility::BusyTurn
+    );
+    assert_eq!(
+        fixture
+            .runner
+            .can_deliver_subagent_notification(conv.id)
+            .await?,
         WakeEligibility::BusyTurn
     );
     let removed = lock_unpoison(&fixture.runner.active_turns).remove(&conv.id);
@@ -435,6 +500,13 @@ async fn can_be_woken_up_reports_all_states_and_permits_background_work()
     assert_eq!(tail.conversation_id, conv.id);
     assert_eq!(
         fixture.runner.can_be_woken_up(conv.id).await?,
+        WakeEligibility::BusyTurn
+    );
+    assert_eq!(
+        fixture
+            .runner
+            .can_deliver_subagent_notification(conv.id)
+            .await?,
         WakeEligibility::BusyTurn
     );
     fixture.store.clear_streaming_tails(conv.id)?;
@@ -515,8 +587,10 @@ async fn stop_and_commit_tears_down_background_work_and_unpins_vm() -> Result<()
         .stop_and_commit(conv_id, || async move {
             assert!(!runner_inside.has_background_work(conv_id));
             assert_eq!(bg_inside.stopped_conversations(), vec![conv_id]);
+            assert_eq!(bg_inside.discarded_notifications(), vec![conv_id]);
         })
         .await;
+    assert_eq!(fixture.background.idle_notifications(), vec![conv.id]);
 
     assert_eq!(
         crate::manager_vm::test_support::is_vm_busy(&fixture.pool, conv.id).await,
@@ -670,6 +744,7 @@ async fn cancel_turns_for_harness_stops_background_work_and_clears_stale_peer_wi
 
     assert!(!fixture.runner.has_background_work(conv.id));
     assert_eq!(fixture.background.stopped_conversations(), vec![conv.id]);
+    assert!(fixture.background.discarded_notifications().is_empty());
     assert!(lock_unpoison(&fixture.runner.peer_sessions).is_empty());
     assert_eq!(
         crate::manager_vm::test_support::is_vm_busy(&fixture.pool, conv.id).await,

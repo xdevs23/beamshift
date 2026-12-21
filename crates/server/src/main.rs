@@ -618,6 +618,7 @@ fn start_background_tasks(
         debounce: Duration::from_millis(board_events_api::DEFAULT_DEBOUNCE_MS),
     })
     .spawn();
+    let subagent_notification_loop = context.subagents.spawn_notification_flusher();
     let title_generator_loop = context.title_generator.spawn();
     BackgroundTasks {
         daemon_event_relay: inputs.daemon_event_relay,
@@ -625,6 +626,7 @@ fn start_background_tasks(
         voice_reaper,
         scheduler_loop,
         board_notifier_loop,
+        subagent_notification_loop,
         title_generator_loop,
         manager_hostdo_deny: inputs.manager_tasks.hostdo_deny,
         manager_pressure_evictor: inputs.manager_tasks.pressure_evictor,
@@ -789,6 +791,7 @@ struct BackgroundTasks {
     voice_reaper: task::JoinHandle<()>,
     scheduler_loop: task::JoinHandle<()>,
     board_notifier_loop: task::JoinHandle<()>,
+    subagent_notification_loop: task::JoinHandle<()>,
     title_generator_loop: task::JoinHandle<()>,
     manager_hostdo_deny: task::JoinHandle<()>,
     manager_pressure_evictor: task::JoinHandle<()>,
@@ -803,6 +806,11 @@ async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTas
     context.clipboard.clear_pending();
     join_background_task(tasks.scheduler_loop, "scheduler loop").await;
     join_background_task(tasks.board_notifier_loop, "board notifier loop").await;
+    join_background_task(
+        tasks.subagent_notification_loop,
+        "subagent notification loop",
+    )
+    .await;
     join_background_task(tasks.title_generator_loop, "title generator loop").await;
     context.title_generator.shutdown().await;
     context.manager_runner.detach_for_shutdown().await;

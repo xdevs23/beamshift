@@ -33,7 +33,7 @@ use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionRecord, ManagerSessionStore, VmId};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::schedule::ScheduleId;
-use beamshift_core::subagent::{SubagentRun, SubagentStatus, SubagentStore};
+use beamshift_core::subagent::{ParentNotification, SubagentRun, SubagentStatus, SubagentStore};
 use beamshift_core::worktree::WorktreeId;
 use beamshift_daemon_protocol::run_dir::RunDirectory;
 use beamshift_harness::{
@@ -1821,7 +1821,11 @@ impl ManagerVmPool {
             let store = Arc::clone(&self.store);
             match task::spawn_blocking(move || -> Result<(), StoreError> {
                 for (subagent_id, ledger_conv_id) in failed_subagents {
-                    match store.fail_subagent(subagent_id, FAILED_ADOPTED_SUBAGENT_REASON) {
+                    match store.fail_subagent(
+                        subagent_id,
+                        FAILED_ADOPTED_SUBAGENT_REASON,
+                        ParentNotification::Silent,
+                    ) {
                         Ok(_) => store.clear_streaming_tails(ledger_conv_id)?,
                         Err(StoreError::Subagent(
                             SubagentStoreError::AlreadyTerminal { .. }

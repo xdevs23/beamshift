@@ -18,6 +18,11 @@ pub trait BackgroundWorkController: Send + Sync {
 
     fn stop_conversation(&self, conv_id: ConversationId) -> BackgroundWorkFuture<'_>;
 
+    fn discard_pending_parent_notifications(
+        &self,
+        conv_id: ConversationId,
+    ) -> BackgroundWorkFuture<'_>;
+
     fn begin_detach_for_shutdown(&self) {}
 
     fn shutdown(&self, preserve_running: bool) -> BackgroundWorkFuture<'_>;
@@ -27,16 +32,11 @@ pub trait BackgroundWorkController: Send + Sync {
         conv_id: ConversationId,
         peer_id: Uuid,
         sessions: Vec<LiveSessionSnapshot>,
-    ) -> BackgroundWorkFuture<'_> {
-        Box::pin(async move {
-            tracing::trace!(
-                conversation_id = conv_id.as_i64(),
-                %peer_id,
-                session_count = sessions.len(),
-                "background work controller ignored reconnected peer sessions"
-            );
-        })
-    }
+    ) -> BackgroundWorkFuture<'_>;
+
+    fn on_conversation_idle(&self, conv_id: ConversationId);
+
+    fn on_runner_unlatched(&self);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

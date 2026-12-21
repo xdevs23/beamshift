@@ -53,6 +53,9 @@ pub enum ManagerRunnerError {
     LoadConsent {
         source: StoreError,
     },
+    LoadSubagents {
+        source: StoreError,
+    },
     UnknownHarness {
         harness: HarnessId,
     },
@@ -111,6 +114,9 @@ impl ManagerRunnerError {
             }
             Self::LoadCatalog { source } => Some(("Failed to load manager model catalog", source)),
             Self::LoadConsent { source } => Some(("Failed to load harness consent state", source)),
+            Self::LoadSubagents { source } => {
+                Some(("Failed to load conversation subagents", source))
+            }
             Self::AppendBlocks { source } => {
                 Some(("Failed to append manager ledger blocks", source))
             }
@@ -190,6 +196,7 @@ impl fmt::Display for ManagerRunnerError {
             | Self::LoadParentSession { .. }
             | Self::LoadCatalog { .. }
             | Self::LoadConsent { .. }
+            | Self::LoadSubagents { .. }
             | Self::AppendBlocks { .. } => Ok(()),
         }
     }
@@ -209,6 +216,7 @@ impl Error for ManagerRunnerError {
             | Self::LoadParentSession { source }
             | Self::LoadCatalog { source }
             | Self::LoadConsent { source }
+            | Self::LoadSubagents { source }
             | Self::AppendBlocks { source } => Some(source),
             Self::BlockingTask { source, .. } => Some(source),
             Self::ConfigSelection { source } => Some(source),

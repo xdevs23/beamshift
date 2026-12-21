@@ -104,6 +104,12 @@ pub struct SubagentResult {
     pub submitted_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentNotification {
+    Notify,
+    Silent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentRun {
     pub id: SubagentId,
@@ -125,6 +131,7 @@ pub struct SubagentRun {
     pub created_at: i64,
     pub updated_at: i64,
     pub finished_at: Option<i64>,
+    pub parent_notification_pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -445,6 +452,11 @@ pub trait SubagentStore: Send + Sync {
         parent_conversation_id: ConversationId,
     ) -> Result<Vec<SubagentRun>, Self::Error>;
 
+    fn list_direct_subagents_for_conversation(
+        &self,
+        parent_conversation_id: ConversationId,
+    ) -> Result<Vec<SubagentRun>, Self::Error>;
+
     fn list_running_subagents(&self) -> Result<Vec<SubagentRun>, Self::Error>;
 
     fn increment_subagent_nudge(&self, id: SubagentId) -> Result<SubagentRun, Self::Error>;
@@ -460,9 +472,31 @@ pub trait SubagentStore: Send + Sync {
         &self,
         id: SubagentId,
         error_message: &str,
+        notification: ParentNotification,
     ) -> Result<SubagentRun, Self::Error>;
 
-    fn stop_subagent(&self, id: SubagentId) -> Result<SubagentRun, Self::Error>;
+    fn stop_subagent(
+        &self,
+        id: SubagentId,
+        notification: ParentNotification,
+    ) -> Result<SubagentRun, Self::Error>;
+
+    fn list_conversations_with_pending_parent_notifications(
+        &self,
+    ) -> Result<Vec<ConversationId>, Self::Error>;
+
+    fn mark_parent_notification_pending(&self, id: SubagentId) -> Result<bool, Self::Error>;
+
+    fn deliver_pending_parent_notifications(
+        &self,
+        parent_conversation_id: ConversationId,
+    ) -> Result<Vec<BlockId>, Self::Error>;
+
+    fn discard_pending_parent_notifications(
+        &self,
+        parent_conversation_id: ConversationId,
+        subagent_ids: &[SubagentId],
+    ) -> Result<usize, Self::Error>;
 
     fn get_subagent_turn_cursor(
         &self,

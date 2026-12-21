@@ -13,13 +13,16 @@ use beamshift_core::ledger::{
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::store::{Database, SchemaVersion};
 use beamshift_core::subagent::{
-    NewSubagentRun, SubagentId, SubagentStatus, SubagentStore, SubagentValidationError,
+    NewSubagentRun, ParentNotification, SubagentId, SubagentStatus, SubagentStore,
+    SubagentValidationError,
 };
 use beamshift_core::{HarnessId, InvalidHarnessId};
 use rusqlite::{Connection, ErrorCode, ffi, params};
 use uuid::Uuid;
 
-use crate::{LedgerError, SqliteStore, StoreError, SubagentStoreError};
+use crate::{
+    LedgerError, SqliteStore, StoreError, SubagentStoreError, format_terminal_notification_summary,
+};
 
 #[derive(Debug)]
 enum SubagentTestError {
@@ -241,7 +244,7 @@ fn migration_28_upgrades_v27_db_and_enforces_subagent_constraints() -> Result<()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(41));
+    assert_eq!(status.schema_version, SchemaVersion::new(42));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v27");
@@ -400,14 +403,14 @@ fn subagent_terminal_immutability_and_result_retention() -> Result<(), SubagentT
         })) if id == run.id
     ));
     assert!(matches!(
-        store.fail_subagent(run.id, "late error"),
+        store.fail_subagent(run.id, "late error", ParentNotification::Notify),
         Err(StoreError::Subagent(SubagentStoreError::AlreadyTerminal {
             id,
             status: SubagentStatus::Completed
         })) if id == run.id
     ));
     assert!(matches!(
-        store.stop_subagent(run.id),
+        store.stop_subagent(run.id, ParentNotification::Notify),
         Err(StoreError::Subagent(SubagentStoreError::AlreadyTerminal {
             id,
             status: SubagentStatus::Completed
@@ -422,12 +425,14 @@ fn subagent_terminal_immutability_and_result_retention() -> Result<(), SubagentT
     ));
 
     let second = store.create_subagent(&sample_new_subagent(parent.id, &project_id, "auditor")?)?;
-    let failed = store.fail_subagent(second.id, "  process exited  ")?;
+    let failed =
+        store.fail_subagent(second.id, "  process exited  ", ParentNotification::Notify)?;
     assert_eq!(failed.status, SubagentStatus::Failed);
+    assert!(failed.parent_notification_pending);
     assert_eq!(failed.error_message.as_deref(), Some("process exited"));
     assert!(failed.finished_at.is_some());
     assert!(matches!(
-        store.stop_subagent(second.id),
+        store.stop_subagent(second.id, ParentNotification::Silent),
         Err(StoreError::Subagent(SubagentStoreError::AlreadyTerminal {
             id,
             status: SubagentStatus::Failed
@@ -435,12 +440,13 @@ fn subagent_terminal_immutability_and_result_retention() -> Result<(), SubagentT
     ));
 
     let third = store.create_subagent(&sample_new_subagent(parent.id, &project_id, "explorer")?)?;
-    let stopped = store.stop_subagent(third.id)?;
+    let stopped = store.stop_subagent(third.id, ParentNotification::Silent)?;
     assert_eq!(stopped.status, SubagentStatus::Stopped);
+    assert!(!stopped.parent_notification_pending);
     assert!(stopped.finished_at.is_some());
     assert!(stopped.error_message.is_none());
     assert!(matches!(
-        store.fail_subagent(third.id, "too late"),
+        store.fail_subagent(third.id, "too late", ParentNotification::Silent),
         Err(StoreError::Subagent(SubagentStoreError::AlreadyTerminal {
             id,
             status: SubagentStatus::Stopped
@@ -448,7 +454,7 @@ fn subagent_terminal_immutability_and_result_retention() -> Result<(), SubagentT
     ));
 
     assert!(matches!(
-        store.stop_subagent(SubagentId::new(999_999)),
+        store.stop_subagent(SubagentId::new(999_999), ParentNotification::Silent),
         Err(StoreError::Subagent(SubagentStoreError::NotFound { .. }))
     ));
     Ok(())
@@ -530,7 +536,8 @@ fn create_subagent_validates_parent_conversation_and_nested_subagent()
     ));
 
     let failed_parent = store.create_subagent(&sample_new_subagent(conv_a.id, &proj_a, "f")?)?;
-    let failed_parent = store.fail_subagent(failed_parent.id, "boom")?;
+    let failed_parent =
+        store.fail_subagent(failed_parent.id, "boom", ParentNotification::Notify)?;
     let mut under_failed = sample_new_subagent(conv_a.id, &proj_a, "late-child-f")?;
     under_failed.parent_subagent_id = Some(failed_parent.id);
     under_failed.depth = 2;
@@ -545,7 +552,7 @@ fn create_subagent_validates_parent_conversation_and_nested_subagent()
     ));
 
     let stopped_parent = store.create_subagent(&sample_new_subagent(conv_a.id, &proj_a, "s")?)?;
-    let stopped_parent = store.stop_subagent(stopped_parent.id)?;
+    let stopped_parent = store.stop_subagent(stopped_parent.id, ParentNotification::Notify)?;
     let mut under_stopped = sample_new_subagent(conv_a.id, &proj_a, "late-child-s")?;
     under_stopped.parent_subagent_id = Some(stopped_parent.id);
     under_stopped.depth = 2;
@@ -861,5 +868,403 @@ fn deleting_project_cascades_subagents_and_releases_all_blocks() -> Result<(), S
     let remaining_subagents: i64 =
         conn.query_row("SELECT COUNT(*) FROM subagents;", [], |row| row.get(0))?;
     assert_eq!(remaining_subagents, 1);
+    Ok(())
+}
+
+fn assert_delivered_notification_blocks(
+    store: &SqliteStore,
+    conv_id: ConversationId,
+    first_id: SubagentId,
+    second_id: SubagentId,
+    ui_stop_id: SubagentId,
+) -> Result<(), SubagentTestError> {
+    let blocks = store.list_blocks(conv_id)?;
+    assert_eq!(blocks.len(), 3);
+    assert!(matches!(
+        &blocks[0].payload,
+        BlockPayload::SubagentNotification {
+            subagent_id: Some(id),
+            role,
+            status: SubagentStatus::Failed,
+            summary,
+            notified_at: 1000,
+        } if *id == second_id && role == "second" && summary == "boom"
+    ));
+    assert!(matches!(
+        &blocks[1].payload,
+        BlockPayload::SubagentNotification {
+            subagent_id: Some(id),
+            role,
+            status: SubagentStatus::Completed,
+            summary,
+            notified_at: 2000,
+        } if *id == first_id && role == "first" && summary == "first summary"
+    ));
+    assert!(matches!(
+        &blocks[2].payload,
+        BlockPayload::SubagentNotification {
+            subagent_id: Some(id),
+            role,
+            status: SubagentStatus::Stopped,
+            summary,
+            notified_at: 2000,
+        } if *id == ui_stop_id && role == "ui-stop" && summary == "Subagent was stopped."
+    ));
+    Ok(())
+}
+
+fn pending_subagent_ids(
+    store: &SqliteStore,
+    conv_id: ConversationId,
+) -> Result<Vec<SubagentId>, StoreError> {
+    Ok(store
+        .list_subagents_for_conversation(conv_id)?
+        .into_iter()
+        .filter(|run| run.parent_notification_pending)
+        .map(|run| run.id)
+        .collect())
+}
+
+fn set_subagent_finished_timestamps(
+    store: &SqliteStore,
+    updates: &[(SubagentId, i64)],
+) -> Result<(), SubagentTestError> {
+    let conn = Connection::open(store.path())?;
+    crate::configure_connection(&conn)?;
+    for &(id, finished_at) in updates {
+        assert_eq!(
+            conn.execute(
+                "UPDATE subagents SET finished_at = ?2 WHERE id = ?1;",
+                params![id.as_i64(), finished_at],
+            )?,
+            1
+        );
+    }
+    if let Some(&(first_id, _)) = updates.first() {
+        assert_check_constraint_failed(&conn.execute(
+            "UPDATE subagents SET parent_notification_pending = 2 WHERE id = ?1;",
+            params![first_id.as_i64()],
+        ));
+    }
+    Ok(())
+}
+
+fn assert_orphaned_child_pending_and_targeted_discard(
+    store: &SqliteStore,
+    conv_a: ConversationId,
+    conv_b: ConversationId,
+    nested_id: SubagentId,
+    other_sub_1: SubagentId,
+    other_sub_2: SubagentId,
+) -> Result<(), SubagentTestError> {
+    assert!(store.mark_parent_notification_pending(nested_id)?);
+    assert!(!store.mark_parent_notification_pending(nested_id)?);
+    assert_eq!(store.deliver_pending_parent_notifications(conv_a)?.len(), 1);
+    assert!(matches!(
+        store.list_blocks(conv_a)?.last().map(|block| &block.payload),
+        Some(BlockPayload::SubagentNotification {
+            subagent_id: Some(id),
+            role,
+            status: SubagentStatus::Completed,
+            summary,
+            ..
+        }) if *id == nested_id && role == "nested" && summary == "nested done"
+    ));
+
+    assert_eq!(
+        store.discard_pending_parent_notifications(conv_b, &[other_sub_1])?,
+        1
+    );
+    assert_eq!(pending_subagent_ids(store, conv_b)?, vec![other_sub_2]);
+    assert_eq!(
+        store.discard_pending_parent_notifications(conv_b, &[other_sub_2])?,
+        1
+    );
+    assert!(store.list_blocks(conv_b)?.is_empty());
+    assert!(
+        store
+            .list_conversations_with_pending_parent_notifications()?
+            .is_empty()
+    );
+    Ok(())
+}
+
+struct SeededPendingRuns {
+    first: SubagentId,
+    second: SubagentId,
+    ui_stop: SubagentId,
+    nested: SubagentId,
+    other_1: SubagentId,
+    other_2: SubagentId,
+}
+
+fn seed_pending_notification_runs(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    conv_a: ConversationId,
+    conv_b: ConversationId,
+) -> Result<SeededPendingRuns, SubagentTestError> {
+    let first = store.create_subagent(&sample_new_subagent(conv_a, project_id, "first")?)?;
+    let second = store.create_subagent(&sample_new_subagent(conv_a, project_id, "second")?)?;
+    let silent_stop =
+        store.create_subagent(&sample_new_subagent(conv_a, project_id, "silent-stop")?)?;
+    let ui_stop = store.create_subagent(&sample_new_subagent(conv_a, project_id, "ui-stop")?)?;
+    let mut nested_input = sample_new_subagent(conv_a, project_id, "nested")?;
+    nested_input.parent_subagent_id = Some(first.id);
+    nested_input.depth = 2;
+    let nested = store.create_subagent(&nested_input)?;
+    let other_1 =
+        store.create_subagent(&sample_new_subagent(conv_b, project_id, "other-worker")?)?;
+    let other_2 =
+        store.create_subagent(&sample_new_subagent(conv_b, project_id, "other-worker-2")?)?;
+
+    assert!(matches!(
+        format_terminal_notification_summary(&first),
+        Err(SubagentStoreError::NotTerminal { id }) if id == first.id
+    ));
+    assert!(matches!(
+        store.mark_parent_notification_pending(first.id),
+        Err(StoreError::Subagent(SubagentStoreError::NotTerminal { id })) if id == first.id
+    ));
+    let direct_ids: Vec<SubagentId> = store
+        .list_direct_subagents_for_conversation(conv_a)?
+        .into_iter()
+        .map(|run| run.id)
+        .collect();
+    assert_eq!(
+        direct_ids,
+        vec![first.id, second.id, silent_stop.id, ui_stop.id]
+    );
+
+    assert!(!first.parent_notification_pending);
+    assert!(!nested.parent_notification_pending);
+    assert!(
+        !store
+            .complete_subagent(nested.id, "nested done", "nested body")?
+            .parent_notification_pending
+    );
+    assert!(
+        !store
+            .stop_subagent(silent_stop.id, ParentNotification::Silent)?
+            .parent_notification_pending
+    );
+    assert!(
+        store
+            .fail_subagent(second.id, "boom", ParentNotification::Notify)?
+            .parent_notification_pending
+    );
+    assert!(
+        store
+            .complete_subagent(first.id, "first summary", "first body")?
+            .parent_notification_pending
+    );
+    assert!(
+        store
+            .stop_subagent(ui_stop.id, ParentNotification::Notify)?
+            .parent_notification_pending
+    );
+    assert!(
+        store
+            .complete_subagent(other_1.id, "other done", "other body")?
+            .parent_notification_pending
+    );
+    assert!(
+        store
+            .complete_subagent(other_2.id, "other 2 done", "other 2 body")?
+            .parent_notification_pending
+    );
+    Ok(SeededPendingRuns {
+        first: first.id,
+        second: second.id,
+        ui_stop: ui_stop.id,
+        nested: nested.id,
+        other_1: other_1.id,
+        other_2: other_2.id,
+    })
+}
+
+#[test]
+fn pending_parent_notifications_order_deliver_atomically_and_discard()
+-> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-subagent-pending-notif")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-pending", "/tmp/proj-pending")?;
+    let conv_a = store.create_conversation(&project_id)?;
+    let conv_b = store.create_conversation(&project_id)?;
+
+    let runs = seed_pending_notification_runs(&store, &project_id, conv_a.id, conv_b.id)?;
+    set_subagent_finished_timestamps(
+        &store,
+        &[
+            (runs.first, 2000),
+            (runs.second, 1000),
+            (runs.ui_stop, 2000),
+        ],
+    )?;
+    assert_eq!(
+        store.list_conversations_with_pending_parent_notifications()?,
+        vec![conv_a.id, conv_b.id]
+    );
+    assert_eq!(
+        pending_subagent_ids(&store, conv_a.id)?,
+        vec![runs.first, runs.second, runs.ui_stop]
+    );
+
+    assert_eq!(
+        store.deliver_pending_parent_notifications(conv_a.id)?.len(),
+        3
+    );
+    assert!(pending_subagent_ids(&store, conv_a.id)?.is_empty());
+    assert!(
+        store
+            .deliver_pending_parent_notifications(conv_a.id)?
+            .is_empty()
+    );
+    assert_eq!(
+        store.list_conversations_with_pending_parent_notifications()?,
+        vec![conv_b.id]
+    );
+    assert_delivered_notification_blocks(&store, conv_a.id, runs.first, runs.second, runs.ui_stop)?;
+
+    assert_orphaned_child_pending_and_targeted_discard(
+        &store,
+        conv_a.id,
+        conv_b.id,
+        runs.nested,
+        runs.other_1,
+        runs.other_2,
+    )
+}
+
+#[test]
+fn deliver_pending_parent_notifications_rolls_back_on_block_insert_failure()
+-> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-subagent-deliver-rollback")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-rollback", "/tmp/proj-rollback")?;
+    let conv = store.create_conversation(&project_id)?;
+
+    let first = store.create_subagent(&sample_new_subagent(conv.id, &project_id, "first")?)?;
+    let second = store.create_subagent(&sample_new_subagent(conv.id, &project_id, "second")?)?;
+    assert!(
+        store
+            .complete_subagent(first.id, "done 1", "body 1")?
+            .parent_notification_pending
+    );
+    assert!(
+        store
+            .complete_subagent(second.id, "done 2", "body 2")?
+            .parent_notification_pending
+    );
+
+    let sqlite_conn = Connection::open(store.path())?;
+    crate::configure_connection(&sqlite_conn)?;
+    assert_eq!(
+        sqlite_conn.execute(
+            "CREATE TRIGGER fail_block_insert
+             BEFORE INSERT ON blocks
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected block insert failure');
+             END;",
+            [],
+        )?,
+        0
+    );
+
+    let err = store.deliver_pending_parent_notifications(conv.id);
+    assert!(
+        matches!(
+            err,
+            Err(StoreError::Query {
+                source: rusqlite::Error::SqliteFailure(_, Some(ref msg)),
+                ..
+            }) if msg.contains("injected block insert failure")
+        ),
+        "expected trigger abort error, got {err:?}"
+    );
+    assert_eq!(
+        pending_subagent_ids(&store, conv.id)?,
+        vec![first.id, second.id]
+    );
+    assert!(store.list_blocks(conv.id)?.is_empty());
+
+    assert_eq!(
+        sqlite_conn.execute("DROP TRIGGER fail_block_insert;", [])?,
+        0
+    );
+    drop(sqlite_conn);
+
+    assert_eq!(
+        store.deliver_pending_parent_notifications(conv.id)?.len(),
+        2
+    );
+    assert!(pending_subagent_ids(&store, conv.id)?.is_empty());
+    assert_eq!(store.list_blocks(conv.id)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn migration_42_defaults_existing_subagents_to_not_pending_and_adds_partial_index()
+-> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-m42-upgrade")?;
+    let db_path = dir.path.join("state.db");
+    {
+        let mut conn = Connection::open(&db_path)?;
+        crate::configure_connection(&conn)?;
+        let pre_v42: Vec<_> = crate::migrations::MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version < SchemaVersion::new(42))
+            .copied()
+            .collect();
+        crate::apply_migrations(&mut conn, &pre_v42, &crate::build_permission_registry()?)?;
+        let statements = [
+            "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+             VALUES ('proj-v41', 'Pre-42', '/tmp/v41', 1, 1);",
+            "INSERT INTO conversations
+                (id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+                 created_at, board_notifications_enabled, board_notifications_cursor,
+                 conversation_kind, owner_conversation_id, worktree_id)
+             VALUES (51, 'proj-v41', NULL, 0, 0, 1, 0, 0, 'manager', NULL, NULL);",
+            "INSERT INTO conversations
+                (id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+                 created_at, board_notifications_enabled, board_notifications_cursor,
+                 conversation_kind, owner_conversation_id, worktree_id)
+             VALUES (52, 'proj-v41', NULL, 0, 0, 1, 0, 0, 'subagent', 51, NULL);",
+            "INSERT INTO subagents
+                (id, parent_conversation_id, parent_subagent_id, project_id,
+                 ledger_conversation_id, role, task_prompt, workspace_subdir, harness,
+                 model, reasoning_effort, status, depth, nudge_count,
+                 result_summary, result_content, result_submitted_at, error_message,
+                 created_at, updated_at, finished_at)
+             VALUES (7, 51, NULL, 'proj-v41', 52, 'legacy', 'Old work', '', 'pi',
+                     'pi-fast', 'medium', 'completed', 1, 0,
+                     'done', 'body', 10, NULL, 1, 10, 10);",
+        ];
+        for sql in statements {
+            assert_eq!(conn.execute(sql, [])?, 1);
+        }
+    }
+
+    let store = SqliteStore::open(&dir.path)?;
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(42));
+    let existing = store
+        .get_subagent(SubagentId::new(7))?
+        .ok_or(SubagentTestError::MissingSubagent(SubagentId::new(7)))?;
+    assert!(!existing.parent_notification_pending);
+    assert!(
+        store
+            .list_conversations_with_pending_parent_notifications()?
+            .is_empty()
+    );
+    drop(store);
+
+    let conn = Connection::open(&db_path)?;
+    let index_sql: String = conn.query_row(
+        "SELECT sql FROM sqlite_master
+         WHERE type = 'index' AND name = 'idx_subagents_parent_notification_pending';",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(index_sql.contains("parent_notification_pending = 1"));
     Ok(())
 }

@@ -30,11 +30,15 @@ use beamshift_core::mcp_auth::{
 };
 use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{
-    MAX_SUBAGENT_DEPTH, NewSubagentRun, SubagentAttenuation, SubagentId, SubagentRun,
-    SubagentStatus, SubagentStore, normalize_workspace_subdir, validate_result_submission,
+    MAX_SUBAGENT_DEPTH, NewSubagentRun, ParentNotification, SubagentAttenuation, SubagentId,
+    SubagentRun, SubagentStatus, SubagentStore, normalize_workspace_subdir,
+    validate_result_submission,
 };
-use beamshift_store::{SqliteStore, StoreError, SubagentStoreError};
-use tokio::sync::{RwLock, mpsc, oneshot, watch};
+use beamshift_store::{
+    SqliteStore, StoreError, SubagentStoreError, format_terminal_notification_summary,
+};
+use futures_util::future::join_all;
+use tokio::sync::{Notify, RwLock, mpsc, oneshot, watch};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -43,7 +47,6 @@ use uuid::Uuid;
 
 use crate::agentd_bridge::AgentdBroker;
 use crate::bus::{ChangeHub, push_conversation_ledger};
-use crate::clock::current_unix_millis;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
     ConversationConfig, config_block, effort_to_wire, filter_allowed_models, resolve_config,
@@ -142,6 +145,27 @@ struct SubagentRuntimeState {
     stopping_conversations: HashMap<ConversationId, usize>,
     pending_child_deliveries: HashMap<SubagentId, usize>,
     shutting_down: bool,
+}
+
+struct PendingFlushTargets {
+    flush_all: bool,
+    conversations: HashSet<ConversationId>,
+}
+
+impl PendingFlushTargets {
+    fn initial() -> Self {
+        Self {
+            flush_all: true,
+            conversations: HashSet::new(),
+        }
+    }
+
+    fn take(&mut self) -> (bool, Vec<ConversationId>) {
+        let flush_all = std::mem::replace(&mut self.flush_all, false);
+        let mut conversations: Vec<ConversationId> = self.conversations.drain().collect();
+        conversations.sort_unstable();
+        (flush_all, conversations)
+    }
 }
 
 struct SpawningSubagentGuard {
@@ -336,6 +360,8 @@ pub struct SubagentManager {
     state: Arc<StdMutex<SubagentRuntimeState>>,
     reconcile_lock: RwLock<()>,
     active_revision: watch::Sender<u64>,
+    pending_flush_targets: StdMutex<PendingFlushTargets>,
+    notification_notify: Arc<Notify>,
     tasks: TaskTracker,
     detach_signal: CancellationToken,
     shutdown: CancellationToken,
@@ -356,10 +382,356 @@ impl SubagentManager {
             state: Arc::new(StdMutex::new(SubagentRuntimeState::default())),
             reconcile_lock: RwLock::new(()),
             active_revision: watch::Sender::new(0_u64),
+            pending_flush_targets: StdMutex::new(PendingFlushTargets::initial()),
+            notification_notify: Arc::new(Notify::new()),
             tasks: TaskTracker::new(),
             detach_signal: CancellationToken::new(),
             shutdown: config.shutdown,
         })
+    }
+
+    #[must_use]
+    pub fn spawn_notification_flusher(self: &Arc<Self>) -> task::JoinHandle<()> {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            manager.run_notification_flusher().await;
+        })
+    }
+
+    fn schedule_notification_flush_all(&self) {
+        {
+            let mut targets = lock_unpoison(&self.pending_flush_targets);
+            targets.flush_all = true;
+            targets.conversations.clear();
+        }
+        self.notification_notify.notify_one();
+    }
+
+    fn schedule_notification_flush(&self, conv_id: ConversationId) {
+        {
+            let mut targets = lock_unpoison(&self.pending_flush_targets);
+            if !targets.flush_all && !targets.conversations.insert(conv_id) {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    "conversation already queued for subagent notification flush"
+                );
+            }
+        }
+        self.notification_notify.notify_one();
+    }
+
+    fn requeue_notification_flush_all(&self) {
+        let mut targets = lock_unpoison(&self.pending_flush_targets);
+        targets.flush_all = true;
+        targets.conversations.clear();
+    }
+
+    fn requeue_notification_flush(&self, conv_id: ConversationId) {
+        let mut targets = lock_unpoison(&self.pending_flush_targets);
+        if !targets.flush_all && !targets.conversations.insert(conv_id) {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "conversation already re-queued for subagent notification flush"
+            );
+        }
+    }
+
+    async fn run_notification_flusher(self: Arc<Self>) {
+        loop {
+            if self.shutdown.is_cancelled() {
+                break;
+            }
+            let notified = self.notification_notify.notified();
+            tokio::pin!(notified);
+            let already_notified = notified.as_mut().enable();
+            self.flush_pending_parent_notifications().await;
+            if self.shutdown.is_cancelled() {
+                break;
+            }
+            if already_notified {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => break,
+                () = &mut notified => {}
+            }
+        }
+    }
+
+    async fn flush_pending_parent_notifications(&self) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let (flush_all, conversations) = lock_unpoison(&self.pending_flush_targets).take();
+        if !flush_all && conversations.is_empty() {
+            return;
+        }
+        let targets = if flush_all {
+            let store = Arc::clone(&self.store);
+            match task::spawn_blocking(move || {
+                store.list_conversations_with_pending_parent_notifications()
+            })
+            .await
+            {
+                Ok(Ok(ids)) => ids,
+                Ok(Err(err)) => {
+                    warn!(
+                        error = &err as &dyn Error,
+                        "failed to list conversations with pending subagent notifications"
+                    );
+                    self.requeue_notification_flush_all();
+                    return;
+                }
+                Err(err) => {
+                    warn!(
+                        %err,
+                        "pending subagent notification listing task ended abnormally"
+                    );
+                    self.requeue_notification_flush_all();
+                    return;
+                }
+            }
+        } else {
+            conversations
+        };
+
+        if targets.len() <= 1 {
+            if let Some(&parent_conv_id) = targets.first() {
+                self.flush_pending_parent_notifications_for_conversation(parent_conv_id)
+                    .await;
+            }
+            return;
+        }
+
+        let completed = join_all(targets.into_iter().map(|parent_conv_id| {
+            self.flush_pending_parent_notifications_for_conversation(parent_conv_id)
+        }))
+        .await;
+        debug!(
+            conversations = completed.len(),
+            "completed concurrent subagent notification flush pass"
+        );
+    }
+
+    async fn flush_pending_parent_notifications_for_conversation(
+        &self,
+        parent_conv_id: ConversationId,
+    ) {
+        let should_requeue = self
+            .manager_runner
+            .with_conversation_stop_lock(parent_conv_id, || async move {
+                self.flush_pending_parent_notifications_locked(parent_conv_id)
+                    .await
+            })
+            .await;
+        if should_requeue && !self.shutdown.is_cancelled() {
+            self.requeue_notification_flush(parent_conv_id);
+        }
+    }
+
+    async fn flush_pending_parent_notifications_locked(
+        &self,
+        parent_conv_id: ConversationId,
+    ) -> bool {
+        if self.shutdown.is_cancelled() {
+            return false;
+        }
+        let Some(pending_ids) = self
+            .load_pending_parent_notification_ids(parent_conv_id)
+            .await
+        else {
+            return true;
+        };
+        if pending_ids.is_empty() {
+            return false;
+        }
+        match self
+            .manager_runner
+            .can_deliver_subagent_notification(parent_conv_id)
+            .await
+        {
+            Ok(WakeEligibility::Ready) => {
+                self.deliver_pending_parent_notifications_locked(parent_conv_id)
+                    .await
+            }
+            Ok(
+                WakeEligibility::BusyTurn
+                | WakeEligibility::Latched
+                | WakeEligibility::StoppedByUser,
+            ) => {
+                debug!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    "deferring pending subagent notifications until parent conversation is ready"
+                );
+                false
+            }
+            Ok(WakeEligibility::Missing) => {
+                self.discard_missing_conversation_notifications_locked(parent_conv_id, pending_ids)
+                    .await
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to evaluate parent wake eligibility for pending subagent notifications"
+                );
+                true
+            }
+        }
+    }
+
+    async fn load_pending_parent_notification_ids(
+        &self,
+        parent_conv_id: ConversationId,
+    ) -> Option<Vec<SubagentId>> {
+        let store = Arc::clone(&self.store);
+        match task::spawn_blocking(move || {
+            Ok::<_, StoreError>(
+                store
+                    .list_subagents_for_conversation(parent_conv_id)?
+                    .into_iter()
+                    .filter(|run| run.parent_notification_pending)
+                    .map(|run| run.id)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await
+        {
+            Ok(Ok(ids)) => Some(ids),
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to load pending subagent notifications for parent conversation"
+                );
+                None
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    %err,
+                    "load pending subagent notifications task ended abnormally"
+                );
+                None
+            }
+        }
+    }
+
+    async fn deliver_pending_parent_notifications_locked(
+        &self,
+        parent_conv_id: ConversationId,
+    ) -> bool {
+        let store = Arc::clone(&self.store);
+        match task::spawn_blocking(move || {
+            store.deliver_pending_parent_notifications(parent_conv_id)
+        })
+        .await
+        {
+            Ok(Ok(delivered)) if !delivered.is_empty() => {
+                push_conversation_ledger(&self.store, &self.bus, parent_conv_id).await;
+                if !self.shutdown.is_cancelled() {
+                    self.manager_runner.wake(parent_conv_id);
+                }
+                false
+            }
+            Ok(Ok(_)) => false,
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to deliver pending subagent notifications to parent conversation"
+                );
+                true
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    %err,
+                    "deliver pending subagent notifications task ended abnormally"
+                );
+                true
+            }
+        }
+    }
+
+    async fn discard_missing_conversation_notifications_locked(
+        &self,
+        parent_conv_id: ConversationId,
+        pending_ids: Vec<SubagentId>,
+    ) -> bool {
+        let store = Arc::clone(&self.store);
+        match task::spawn_blocking(move || {
+            store.discard_pending_parent_notifications(parent_conv_id, &pending_ids)
+        })
+        .await
+        {
+            Ok(Ok(discarded)) => {
+                debug!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    discarded,
+                    "discarded pending subagent notifications for missing parent conversation"
+                );
+                false
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to discard pending subagent notifications for missing parent conversation"
+                );
+                true
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    %err,
+                    "discard pending subagent notifications task ended abnormally"
+                );
+                true
+            }
+        }
+    }
+
+    async fn discard_pending_parent_notifications_for_conversation(
+        &self,
+        parent_conv_id: ConversationId,
+    ) {
+        let store = Arc::clone(&self.store);
+        match task::spawn_blocking(move || -> Result<usize, StoreError> {
+            let pending_ids: Vec<SubagentId> = store
+                .list_subagents_for_conversation(parent_conv_id)?
+                .into_iter()
+                .filter(|run| run.parent_notification_pending)
+                .map(|run| run.id)
+                .collect();
+            store.discard_pending_parent_notifications(parent_conv_id, &pending_ids)
+        })
+        .await
+        {
+            Ok(Ok(discarded)) if discarded > 0 => {
+                debug!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    discarded,
+                    "discarded pending subagent notifications on explicit conversation stop"
+                );
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to discard pending subagent notifications on explicit conversation stop"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = parent_conv_id.as_i64(),
+                    %err,
+                    "discard pending subagent notifications task ended abnormally"
+                );
+            }
+        }
     }
 
     pub fn begin_detach_for_shutdown(&self) {
@@ -403,7 +775,11 @@ impl SubagentManager {
                 if adopted.contains(&run.parent_conversation_id) {
                     continue;
                 }
-                match store.fail_subagent(run.id, RESTART_FAILED_SUBAGENT_REASON) {
+                match store.fail_subagent(
+                    run.id,
+                    RESTART_FAILED_SUBAGENT_REASON,
+                    ParentNotification::Silent,
+                ) {
                     Ok(updated) => {
                         store.clear_streaming_tails(updated.ledger_conversation_id)?;
                         failed.push(updated);
@@ -449,6 +825,7 @@ impl SubagentManager {
                 );
             }
         }
+        self.schedule_notification_flush_all();
     }
 
     pub async fn list_models(
@@ -934,9 +1311,15 @@ impl SubagentManager {
         }
 
         let store = Arc::clone(&self.store);
-        let stop_outcome = task::spawn_blocking(move || store.stop_subagent(subagent_id))
-            .await
-            .map_err(|source| SubagentRuntimeError::BlockingTask { source })?;
+        let notification = if wake_parent {
+            ParentNotification::Notify
+        } else {
+            ParentNotification::Silent
+        };
+        let stop_outcome =
+            task::spawn_blocking(move || store.stop_subagent(subagent_id, notification))
+                .await
+                .map_err(|source| SubagentRuntimeError::BlockingTask { source })?;
         let stopped = match stop_outcome {
             Ok(run) => run,
             Err(err) => {
@@ -1231,9 +1614,10 @@ impl SubagentManager {
         };
         self.stop_descendants(subagent_id).await;
         let store = Arc::clone(&self.store);
-        let outcome =
-            task::spawn_blocking(move || store.fail_subagent(subagent_id, &normalized_message))
-                .await;
+        let outcome = task::spawn_blocking(move || {
+            store.fail_subagent(subagent_id, &normalized_message, ParentNotification::Notify)
+        })
+        .await;
         let failed = match outcome {
             Ok(Ok(run)) => run,
             Ok(Err(StoreError::Subagent(
@@ -1387,23 +1771,38 @@ impl SubagentManager {
             }
             return;
         }
-        let summary = terminal_notification_summary(run);
-        let notified_at = run.finished_at.unwrap_or_else(current_unix_millis);
-
         if let Some(parent_sub_id) = run.parent_subagent_id {
-            let steering_message = format_subagent_notification(
-                Some(run.id),
-                &run.role,
-                run.status,
-                &summary,
-                notified_at,
-            );
-            let delivered = {
-                let state = lock_unpoison(&self.state);
-                state
-                    .active
-                    .get(&parent_sub_id)
-                    .is_some_and(|handle| handle.steering_tx.send(steering_message).is_ok())
+            let delivered = match (format_terminal_notification_summary(run), run.finished_at) {
+                (Ok(summary), Some(notified_at)) => {
+                    let steering_message = format_subagent_notification(
+                        Some(run.id),
+                        &run.role,
+                        run.status,
+                        &summary,
+                        notified_at,
+                    );
+                    let state = lock_unpoison(&self.state);
+                    state
+                        .active
+                        .get(&parent_sub_id)
+                        .is_some_and(|handle| handle.steering_tx.send(steering_message).is_ok())
+                }
+                (Err(err), _) => {
+                    warn!(
+                        subagent_id = run.id.as_i64(),
+                        error = &err as &dyn Error,
+                        "cannot format child subagent terminal notification summary"
+                    );
+                    false
+                }
+                (Ok(_), None) => {
+                    warn!(
+                        subagent_id = run.id.as_i64(),
+                        status = %run.status,
+                        "terminal child subagent is missing finished_at timestamp"
+                    );
+                    false
+                }
             };
             if let Some(guard) = pending_guard {
                 guard.finish();
@@ -1411,71 +1810,42 @@ impl SubagentManager {
             if delivered {
                 return;
             }
-        } else if let Some(guard) = pending_guard {
+            debug!(
+                subagent_id = run.id.as_i64(),
+                parent_subagent_id = parent_sub_id.as_i64(),
+                "parent subagent was no longer active; falling back to parent conversation notification"
+            );
+            let store = Arc::clone(&self.store);
+            let run_id = run.id;
+            match task::spawn_blocking(move || store.mark_parent_notification_pending(run_id)).await
+            {
+                Ok(Ok(_)) => {
+                    self.schedule_notification_flush(run.parent_conversation_id);
+                }
+                Ok(Err(StoreError::Subagent(SubagentStoreError::NotFound { .. }))) => {}
+                Ok(Err(err)) => {
+                    warn!(
+                        subagent_id = run.id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to mark orphaned child subagent notification pending"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        subagent_id = run.id.as_i64(),
+                        %err,
+                        "mark orphaned child subagent notification pending task ended abnormally"
+                    );
+                }
+            }
+            return;
+        }
+        if let Some(guard) = pending_guard {
             guard.finish();
         }
-
-        let parent_conv_id = run.parent_conversation_id;
-        let block = NewBlock::visible(BlockPayload::SubagentNotification {
-            subagent_id: Some(run.id),
-            role: run.role.clone(),
-            status: run.status,
-            summary,
-            notified_at,
-        });
-        let store = Arc::clone(&self.store);
-        let bus = Arc::clone(&self.bus);
-        let manager_runner = Arc::clone(&self.manager_runner);
-        self.manager_runner
-            .with_conversation_stop_lock(parent_conv_id, || async move {
-                match manager_runner.can_be_woken_up(parent_conv_id).await {
-                    Ok(WakeEligibility::Ready | WakeEligibility::BusyTurn) => {
-                        let store_for_append = Arc::clone(&store);
-                        match task::spawn_blocking(move || {
-                            store_for_append.append_blocks(parent_conv_id, &[block])
-                        })
-                        .await
-                        {
-                            Ok(Ok(_)) => {
-                                push_conversation_ledger(&store, &bus, parent_conv_id).await;
-                                manager_runner.wake(parent_conv_id);
-                            }
-                            Ok(Err(err)) => {
-                                warn!(
-                                    conversation_id = parent_conv_id.as_i64(),
-                                    error = &err as &dyn Error,
-                                    "failed to append subagent notification to parent conversation"
-                                );
-                            }
-                            Err(err) => {
-                                warn!(
-                                    conversation_id = parent_conv_id.as_i64(),
-                                    %err,
-                                    "parent subagent notification task failed"
-                                );
-                            }
-                        }
-                    }
-                    Ok(
-                        WakeEligibility::StoppedByUser
-                        | WakeEligibility::Latched
-                        | WakeEligibility::Missing,
-                    ) => {
-                        debug!(
-                            conversation_id = parent_conv_id.as_i64(),
-                            "skipping parent wake for subagent terminal event"
-                        );
-                    }
-                    Err(err) => {
-                        warn!(
-                            conversation_id = parent_conv_id.as_i64(),
-                            error = &err as &dyn Error,
-                            "failed to evaluate parent wake eligibility for subagent"
-                        );
-                    }
-                }
-            })
-            .await;
+        if run.parent_notification_pending {
+            self.schedule_notification_flush(run.parent_conversation_id);
+        }
     }
 
     async fn resolve_spawn_caller(
@@ -1731,7 +2101,11 @@ impl SubagentManager {
         self.mcp_auth.revoke_subagent(subagent_id).await;
         let store = Arc::clone(&self.store);
         let reason_owned = reason.to_owned();
-        match task::spawn_blocking(move || store.fail_subagent(subagent_id, &reason_owned)).await {
+        match task::spawn_blocking(move || {
+            store.fail_subagent(subagent_id, &reason_owned, ParentNotification::Silent)
+        })
+        .await
+        {
             Ok(Ok(run)) => {
                 self.bus.push(ChangeSignal::for_project(
                     ChangeTopic::Ledger,
@@ -1810,7 +2184,11 @@ impl SubagentManager {
             let run_id = run.id;
             let ledger_conv_id = run.ledger_conversation_id;
             match task::spawn_blocking(move || -> Result<bool, StoreError> {
-                match store.fail_subagent(run_id, RESTART_FAILED_SUBAGENT_REASON) {
+                match store.fail_subagent(
+                    run_id,
+                    RESTART_FAILED_SUBAGENT_REASON,
+                    ParentNotification::Silent,
+                ) {
                     Ok(_) => {
                         store.clear_streaming_tails(ledger_conv_id)?;
                         Ok(true)
@@ -1900,6 +2278,7 @@ impl SubagentManager {
                 .notify_background_work_changed(parent_conv_id)
                 .await;
         }
+        self.schedule_notification_flush(parent_conv_id);
     }
 
     async fn load_running_subagents_for_reconnect(
@@ -2060,7 +2439,11 @@ impl SubagentManager {
                 let run_id = run.id;
                 let ledger_conv_id = run.ledger_conversation_id;
                 match task::spawn_blocking(move || -> Result<(), StoreError> {
-                    match store.fail_subagent(run_id, RESTART_FAILED_SUBAGENT_REASON) {
+                    match store.fail_subagent(
+                        run_id,
+                        RESTART_FAILED_SUBAGENT_REASON,
+                        ParentNotification::Silent,
+                    ) {
                         Ok(_) => store.clear_streaming_tails(ledger_conv_id),
                         Err(StoreError::Subagent(
                             SubagentStoreError::AlreadyTerminal { .. }
@@ -2139,7 +2522,10 @@ impl SubagentManager {
         }
         for (subagent_id, mut handle) in handles {
             let store = Arc::clone(&self.store);
-            let stopped = task::spawn_blocking(move || store.stop_subagent(subagent_id)).await;
+            let stopped = task::spawn_blocking(move || {
+                store.stop_subagent(subagent_id, ParentNotification::Silent)
+            })
+            .await;
             let ledger_conv_id = match stopped {
                 Ok(Ok(run)) => run.ledger_conversation_id,
                 Ok(Err(StoreError::Subagent(
@@ -2188,6 +2574,13 @@ impl BackgroundWorkController for SubagentManager {
         Box::pin(self.stop_all_for_conversation(conv_id))
     }
 
+    fn discard_pending_parent_notifications(
+        &self,
+        conv_id: ConversationId,
+    ) -> BackgroundWorkFuture<'_> {
+        Box::pin(self.discard_pending_parent_notifications_for_conversation(conv_id))
+    }
+
     fn begin_detach_for_shutdown(&self) {
         Self::begin_detach_for_shutdown(self);
     }
@@ -2231,6 +2624,14 @@ impl BackgroundWorkController for SubagentManager {
                     .await;
             }
         })
+    }
+
+    fn on_conversation_idle(&self, conv_id: ConversationId) {
+        self.schedule_notification_flush(conv_id);
+    }
+
+    fn on_runner_unlatched(&self) {
+        self.schedule_notification_flush_all();
     }
 }
 
@@ -2433,22 +2834,6 @@ fn build_author_label(id: SubagentId, role: &str) -> String {
         out.push(ch);
     }
     out
-}
-
-fn terminal_notification_summary(run: &SubagentRun) -> String {
-    match run.status {
-        SubagentStatus::Completed => run
-            .result
-            .as_ref()
-            .map(|result| result.summary.clone())
-            .unwrap_or_default(),
-        SubagentStatus::Failed => run
-            .error_message
-            .clone()
-            .unwrap_or_else(|| String::from("Subagent failed.")),
-        SubagentStatus::Stopped => String::from("Subagent was stopped."),
-        SubagentStatus::Running => String::new(),
-    }
 }
 
 fn require_manage_access(principal: &McpPrincipal) -> Result<(), SubagentRuntimeError> {

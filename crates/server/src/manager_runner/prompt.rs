@@ -14,7 +14,7 @@ use beamshift_core::ledger::{
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::project::{Project, ProjectSourceKind};
 use beamshift_core::schedule::{DEFAULT_VM_TIMEZONE, MIN_RECURRING_INTERVAL_SECS, ScheduleId};
-use beamshift_core::subagent::{SubagentId, SubagentStatus};
+use beamshift_core::subagent::{SubagentId, SubagentRun, SubagentStatus};
 use beamshift_core::worktree::{ProjectWorktree, WorktreeId, WorktreeStore};
 use beamshift_ledger::agency::Agency;
 use beamshift_store::SqliteStore;
@@ -27,6 +27,7 @@ use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
 use crate::manager_catalog::{ConversationConfig, effort_to_wire, resolve_config};
 use crate::manager_records::{active_conversation_config, latest_conversation_config_for_harness};
 use crate::manager_vm::{MANAGER_PROJECT_MOUNT_PATH, ProjectMountDir, VmLaunchMode};
+use crate::mcp_tools::BoardTool;
 use crate::worktrees_api::select_default_session_worktree;
 
 use super::TurnContext;
@@ -83,12 +84,30 @@ impl TrailingTriggerFocus {
 const RESUME_CONTINUATION_PROMPT: &str =
     "Continue from where the previous turn stopped and complete your response.";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DirectSubagentStatus {
+    pub(super) id: SubagentId,
+    pub(super) role: String,
+    pub(super) status: SubagentStatus,
+}
+
+impl From<SubagentRun> for DirectSubagentStatus {
+    fn from(run: SubagentRun) -> Self {
+        Self {
+            id: run.id,
+            role: run.role,
+            status: run.status,
+        }
+    }
+}
+
 pub(super) struct TrailingUserPrompt {
     split_idx: usize,
     latest_prompt: String,
     post_failure_prompt: String,
     attachments: Vec<StoredAttachment>,
     focus: TrailingTriggerFocus,
+    has_subagent_notification: bool,
     had_partial_assistant_output: bool,
     completed_attempt_tools: Vec<String>,
 }
@@ -502,6 +521,7 @@ pub(super) fn extract_trailing_user_prompt(blocks: &[Block]) -> Option<TrailingU
         post_failure_prompt: trailing.post_failure_segments.join("\n\n"),
         attachments: trailing.attachments,
         focus: trailing.focus,
+        has_subagent_notification: trailing.has_subagent_notification,
         had_partial_assistant_output: trailing.had_partial_assistant_output,
         completed_attempt_tools: trailing.completed_attempt_tools,
     })
@@ -517,22 +537,61 @@ pub(super) fn should_use_resume_continuation(
         && trailing.had_partial_assistant_output
 }
 
+fn format_direct_subagent_status(
+    direct_subagents: &[DirectSubagentStatus],
+    trailing: &TrailingUserPrompt,
+    seed: &SessionSeed,
+) -> Option<String> {
+    if direct_subagents.is_empty() {
+        return None;
+    }
+    let has_running = direct_subagents
+        .iter()
+        .any(|sub| sub.status == SubagentStatus::Running);
+    if matches!(seed, SessionSeed::ContinueNative)
+        && !has_running
+        && !trailing.has_subagent_notification
+    {
+        return None;
+    }
+    let entries: Vec<String> = direct_subagents
+        .iter()
+        .map(|sub| format!("#{} {} ({})", sub.id, sub.role.trim(), sub.status.as_str()))
+        .collect();
+    let list_tool = BoardTool::SubagentList.as_str();
+    Some(format!(
+        "[Current subagents: {}. Call `{list_tool}` for full details.]",
+        entries.join(", ")
+    ))
+}
+
 pub(super) fn build_turn_prompt_for_mode(
     blocks: &[Block],
     trailing: &TrailingUserPrompt,
     seed: &SessionSeed,
     recovery_mode: Option<RecoverManagerTurnMode>,
+    direct_subagents: &[DirectSubagentStatus],
 ) -> String {
-    if should_use_resume_continuation(trailing, seed, recovery_mode) {
+    let base = if should_use_resume_continuation(trailing, seed, recovery_mode) {
         if trailing.post_failure_prompt.trim().is_empty() {
-            return String::from(RESUME_CONTINUATION_PROMPT);
+            String::from(RESUME_CONTINUATION_PROMPT)
+        } else {
+            format!(
+                "{RESUME_CONTINUATION_PROMPT}\n\n{}",
+                trailing.post_failure_prompt
+            )
         }
-        return format!(
-            "{RESUME_CONTINUATION_PROMPT}\n\n{}",
-            trailing.post_failure_prompt
-        );
+    } else {
+        build_turn_prompt(blocks, trailing, seed)
+    };
+    let Some(status_line) = format_direct_subagent_status(direct_subagents, trailing, seed) else {
+        return base;
+    };
+    if base.trim().is_empty() {
+        status_line
+    } else {
+        format!("{base}\n\n{status_line}")
     }
-    build_turn_prompt(blocks, trailing, seed)
 }
 
 pub(super) fn build_turn_attachments(
@@ -652,6 +711,7 @@ struct TrailingTriggerSegments {
     post_failure_segments: Vec<String>,
     attachments: Vec<StoredAttachment>,
     focus: TrailingTriggerFocus,
+    has_subagent_notification: bool,
     had_partial_assistant_output: bool,
     completed_attempt_tools: Vec<String>,
 }
@@ -1076,6 +1136,7 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
         post_failure_segments,
         attachments,
         focus,
+        has_subagent_notification,
         had_partial_assistant_output,
         completed_attempt_tools,
     })
@@ -1861,6 +1922,7 @@ mod tests {
                 size_bytes: 12,
             }],
             focus: TrailingTriggerFocus::UserMessage,
+            has_subagent_notification: false,
             had_partial_assistant_output: false,
             completed_attempt_tools: Vec::new(),
         };
@@ -2488,6 +2550,7 @@ mod tests {
                 &trailing,
                 &SessionSeed::ContinueNative,
                 Some(RecoverManagerTurnMode::Resume),
+                &[],
             ),
             "second question"
         );
@@ -2496,6 +2559,7 @@ mod tests {
             &trailing,
             &SessionSeed::PriorTranscript,
             Some(RecoverManagerTurnMode::Retry),
+            &[],
         );
         assert!(fresh_retry.contains("User:\nfirst question"));
         assert!(fresh_retry.contains("Assistant:\nfirst answer"));
@@ -2573,6 +2637,7 @@ mod tests {
                 &partial_trailing,
                 &SessionSeed::ContinueNative,
                 Some(RecoverManagerTurnMode::Resume),
+                &[],
             ),
             RESUME_CONTINUATION_PROMPT
         );
@@ -2582,6 +2647,7 @@ mod tests {
                 &partial_trailing,
                 &SessionSeed::PriorTranscript,
                 Some(RecoverManagerTurnMode::Retry),
+                &[],
             ),
             "inspect repo"
         );
@@ -2637,6 +2703,7 @@ mod tests {
             &trailing_after_retry,
             &SessionSeed::PriorTranscript,
             Some(RecoverManagerTurnMode::Retry),
+            &[],
         );
         assert!(retry_prompt.contains("User:\nprior request"));
         assert!(retry_prompt.contains("fix login timeout"));
@@ -2685,6 +2752,7 @@ mod tests {
             &trailing_interrupted,
             &SessionSeed::ContinueNative,
             Some(RecoverManagerTurnMode::Resume),
+            &[],
         );
         assert!(resume_prompt.starts_with(RESUME_CONTINUATION_PROMPT));
         assert!(resume_prompt.contains("Milestone updated"));
@@ -2735,6 +2803,7 @@ mod tests {
                 &trailing,
                 &SessionSeed::ContinueNative,
                 Some(RecoverManagerTurnMode::Resume),
+                &[],
             ),
             "audit metrics"
         );
@@ -2801,6 +2870,7 @@ mod tests {
             &trailing,
             &SessionSeed::PriorTranscript,
             Some(RecoverManagerTurnMode::Retry),
+            &[],
         );
         assert!(fresh_retry.contains("board_create_task"));
         assert!(!fresh_retry.contains("subagent_spawn"));
@@ -2811,13 +2881,14 @@ mod tests {
             &trailing,
             &SessionSeed::HandoffSummary(String::from("Prior context summary")),
             Some(RecoverManagerTurnMode::Retry),
+            &[],
         );
         assert!(handoff_retry.contains("Prior context summary"));
         assert!(handoff_retry.contains("board_create_task"));
         assert!(!handoff_retry.contains("subagent_spawn"));
 
         let native_prompt =
-            build_turn_prompt_for_mode(&blocks, &trailing, &SessionSeed::ContinueNative, None);
+            build_turn_prompt_for_mode(&blocks, &trailing, &SessionSeed::ContinueNative, None, &[]);
         assert_eq!(native_prompt, "create tracking task and spawn reviewer");
         Ok(())
     }
@@ -3220,5 +3291,113 @@ mod tests {
             super::detect_in_progress_turn_dispatch_kind(&prompt_with_output),
             TurnDispatchKind::Prompt
         );
+    }
+
+    fn subagent_status(
+        id: i64,
+        role: &str,
+        status: beamshift_core::subagent::SubagentStatus,
+    ) -> super::DirectSubagentStatus {
+        super::DirectSubagentStatus {
+            id: beamshift_core::subagent::SubagentId::new(id),
+            role: role.to_owned(),
+            status,
+        }
+    }
+
+    #[test]
+    fn direct_subagent_status_roster_formatting_and_continue_native_gating()
+    -> Result<(), PromptTestError> {
+        use beamshift_core::ledger::{BlockPayload, Role};
+        use beamshift_core::subagent::{SubagentId, SubagentStatus};
+
+        use super::{SessionSeed, build_turn_prompt_for_mode, extract_trailing_user_prompt};
+        use crate::mcp_tools::BoardTool;
+
+        let list_tool = BoardTool::SubagentList.as_str();
+        let finished_roster = vec![
+            subagent_status(1, "format-store-stride-fixer", SubagentStatus::Completed),
+            subagent_status(2, "host-cpu-affinity-fixer", SubagentStatus::Failed),
+        ];
+        let mixed_roster = vec![
+            subagent_status(1, "format-store-stride-fixer", SubagentStatus::Completed),
+            subagent_status(2, "host-cpu-affinity-fixer", SubagentStatus::Stopped),
+            subagent_status(
+                3,
+                "batch-upload-materialize-implementer",
+                SubagentStatus::Running,
+            ),
+        ];
+
+        let user_blocks = vec![make_text_block(1, Role::User, "What is the status?")];
+        let user_trailing = extract_trailing_user_prompt(&user_blocks)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+
+        let empty_prompt = build_turn_prompt_for_mode(
+            &user_blocks,
+            &user_trailing,
+            &SessionSeed::ContinueNative,
+            None,
+            &[],
+        );
+        assert_eq!(empty_prompt, "What is the status?");
+
+        let finished_native = build_turn_prompt_for_mode(
+            &user_blocks,
+            &user_trailing,
+            &SessionSeed::ContinueNative,
+            None,
+            &finished_roster,
+        );
+        assert_eq!(finished_native, "What is the status?");
+
+        let expected_mixed = format!(
+            "[Current subagents: #1 format-store-stride-fixer (completed), #2 host-cpu-affinity-fixer (stopped), #3 batch-upload-materialize-implementer (running). Call `{list_tool}` for full details.]"
+        );
+        let running_native = build_turn_prompt_for_mode(
+            &user_blocks,
+            &user_trailing,
+            &SessionSeed::ContinueNative,
+            None,
+            &mixed_roster,
+        );
+        assert_eq!(
+            running_native,
+            format!("What is the status?\n\n{expected_mixed}")
+        );
+
+        let wake_blocks = vec![
+            make_text_block(1, Role::User, "Run two fixers"),
+            make_text_block(2, Role::Assistant, "Spawned both."),
+            make_visible_block(
+                3,
+                BlockPayload::SubagentNotification {
+                    subagent_id: Some(SubagentId::new(2)),
+                    role: String::from("host-cpu-affinity-fixer"),
+                    status: SubagentStatus::Failed,
+                    summary: String::from("Exit status 1"),
+                    notified_at: 1_765_831_358_000,
+                },
+            ),
+        ];
+        let wake_trailing = extract_trailing_user_prompt(&wake_blocks)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        let expected_finished = format!(
+            "[Current subagents: #1 format-store-stride-fixer (completed), #2 host-cpu-affinity-fixer (failed). Call `{list_tool}` for full details.]"
+        );
+        for (blocks, trailing, seed) in [
+            (&wake_blocks, &wake_trailing, SessionSeed::ContinueNative),
+            (&user_blocks, &user_trailing, SessionSeed::PriorTranscript),
+            (
+                &user_blocks,
+                &user_trailing,
+                SessionSeed::HandoffSummary(String::from("Compacted earlier summary")),
+            ),
+        ] {
+            let prompt =
+                build_turn_prompt_for_mode(blocks, trailing, &seed, None, &finished_roster);
+            assert!(prompt.ends_with(&expected_finished));
+        }
+        Ok(())
     }
 }

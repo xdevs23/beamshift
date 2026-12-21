@@ -395,8 +395,8 @@ async fn get_me_returns_identity_effective_permissions_and_full_schema()
     );
 
     let registry = PermissionRegistry::build_builtin()?;
-    assert_eq!(me.schema.namespaces.len(), 17);
-    assert_eq!(me.schema.permissions.len(), 29);
+    assert_eq!(me.schema.namespaces.len(), registry.namespaces().len());
+    assert_eq!(me.schema.permissions.len(), Permission::ALL.len());
     assert_eq!(me.schema.implications.len(), registry.implications().len());
     assert!(
         me.schema

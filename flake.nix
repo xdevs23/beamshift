@@ -1174,7 +1174,10 @@ font.save(sys.argv[2])
                   "network.target"
                 ] ++ setupServices;
                 wants = [ "agentic-vm-render-prompt.service" ];
-                requires = [ "isolated-vm-voidport.service" ];
+                requires = [
+                  "isolated-vm-setup.service"
+                  "isolated-vm-voidport.service"
+                ];
                 unitConfig.ConditionPathExists = agentdConfigPath;
                 environment = {
                   HOME = "/root";
@@ -1191,6 +1194,7 @@ font.save(sys.argv[2])
                   CLAUDE_CODE_PLUGIN_DIRS = "${beamshiftCcBoardPlugin}";
                 };
                 serviceConfig = {
+                  EnvironmentFile = config.isolatedVm.envFile;
                   ExecStart = "${agentd}/bin/beamshift-agentd serve";
                   Restart = "always";
                   RestartSec = "2s";

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{AGENTD_MAX_RECONNECT_DELAY, SessionKey};
-use beamshift_confined_fs::{ConfinedDir, ConfinedPathError, ConfinedRoot};
+use beamshift_confined_fs::{ConfinedDir, ConfinedPathError, ConfinedRoot, resolve_existing_path};
 use beamshift_contracts::{
     HarnessId, ManagerNixProgressDto, ManagerOwningVmDto, ManagerOwningVmState, ManagerRunStage,
     ManagerRunStatusDto,
@@ -56,6 +56,7 @@ use crate::harness_policy::HarnessPolicy;
 use crate::manager_runner::resolve_vm_launch_mode;
 use crate::mcp_auth::{McpAuthError, McpTokenBroker};
 use crate::private_files::{PreviousAccess, create_private_dir};
+use crate::vms;
 
 pub use catalog_discovery::CatalogRefreshError;
 
@@ -440,15 +441,30 @@ struct SpawnedVmLauncher {
     uses_nix: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct ManagedVmSnapshot {
+    pub vm_id: Option<VmId>,
+    pub booting: bool,
+    pub started_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagedVmPhase {
+    Booting,
+    Active,
+    Evicting,
+}
+
 struct ManagedVmEntry {
     vm_id: Option<VmId>,
     child: Option<Child>,
     stderr_drain: Option<StderrDrainHandle>,
     launch_mode: Option<ValidatedLaunchMode>,
-    booting: bool,
+    phase: ManagedVmPhase,
     busy: bool,
     adopted: bool,
     adopted_at: Option<Instant>,
+    started_at: Instant,
     last_active_at: Instant,
 }
 
@@ -987,6 +1003,58 @@ impl ManagerVmPool {
         Some(ManagerOwningVmDto { vm_id, state })
     }
 
+    pub async fn live_vm_snapshots(&self) -> HashMap<ConversationId, ManagedVmSnapshot> {
+        self.vms
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, entry)| entry.phase != ManagedVmPhase::Evicting)
+            .map(|(&conv_id, entry)| {
+                (
+                    conv_id,
+                    ManagedVmSnapshot {
+                        vm_id: entry.vm_id.clone(),
+                        booting: entry.phase == ManagedVmPhase::Booting,
+                        started_at: entry.started_at,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    pub async fn owned_vm_ids(&self) -> HashSet<String> {
+        let mut owned: HashSet<String> = self
+            .vms
+            .lock()
+            .await
+            .values()
+            .filter_map(|entry| entry.vm_id.as_ref().map(|id| id.as_str().to_owned()))
+            .collect();
+        let store = Arc::clone(&self.store);
+        match task::spawn_blocking(move || store.list_active_manager_sessions()).await {
+            Ok(Ok(sessions)) => {
+                owned.extend(
+                    sessions
+                        .into_iter()
+                        .filter_map(|session| session.vm_id.map(VmId::into_inner)),
+                );
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    error = &err as &dyn Error,
+                    "failed to query persisted manager sessions while collecting owned VM ids"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    %err,
+                    "persisted manager session lookup task ended abnormally while collecting owned VM ids"
+                );
+            }
+        }
+        owned
+    }
+
     pub async fn conversation_for_vm(&self, vm_id: &str) -> Option<ConversationId> {
         let in_memory = {
             let guard = self.vms.lock().await;
@@ -1410,10 +1478,11 @@ impl ManagerVmPool {
                             child: None,
                             stderr_drain: None,
                             launch_mode: None,
-                            booting: false,
+                            phase: ManagedVmPhase::Evicting,
                             busy: false,
                             adopted: false,
                             adopted_at: None,
+                            started_at: now,
                             last_active_at: now,
                         },
                     )
@@ -1670,10 +1739,11 @@ impl ManagerVmPool {
                         child: None,
                         stderr_drain: None,
                         launch_mode: Some(validated_mode),
-                        booting: false,
+                        phase: ManagedVmPhase::Active,
                         busy: initially_busy,
                         adopted: true,
                         adopted_at: Some(now),
+                        started_at: now,
                         last_active_at: now,
                     },
                 )
@@ -1932,7 +2002,7 @@ impl ManagerVmPool {
             let mut booting = Vec::new();
             let mut drains = Vec::new();
             for (&conv_id, entry) in guard.iter_mut() {
-                if entry.booting {
+                if entry.phase == ManagedVmPhase::Booting {
                     booting.push(conv_id);
                 } else if let Some(drain) = entry.stderr_drain.take() {
                     drains.push((conv_id, drain));
@@ -2233,6 +2303,7 @@ impl ManagerVmPool {
         launch_mode: ValidatedLaunchMode,
     ) {
         let mut guard = self.vms.lock().await;
+        let now = Instant::now();
         if guard
             .insert(
                 conv_id,
@@ -2241,11 +2312,12 @@ impl ManagerVmPool {
                     child: None,
                     stderr_drain: None,
                     launch_mode: Some(launch_mode),
-                    booting: true,
+                    phase: ManagedVmPhase::Booting,
                     busy: true,
                     adopted: false,
                     adopted_at: None,
-                    last_active_at: Instant::now(),
+                    started_at: now,
+                    last_active_at: now,
                 },
             )
             .is_some()
@@ -2281,6 +2353,8 @@ impl ManagerVmPool {
         let has_vm_id = vm_id.is_some();
         let inserted_new = {
             let mut guard = self.vms.lock().await;
+            let now = Instant::now();
+            let started_at = guard.get(&conv_id).map_or(now, |entry| entry.started_at);
             guard
                 .insert(
                     conv_id,
@@ -2289,11 +2363,12 @@ impl ManagerVmPool {
                         child,
                         stderr_drain,
                         launch_mode: Some(launch_mode),
-                        booting: false,
+                        phase: ManagedVmPhase::Active,
                         busy: true,
                         adopted: false,
                         adopted_at: None,
-                        last_active_at: Instant::now(),
+                        started_at,
+                        last_active_at: now,
                     },
                 )
                 .is_none()
@@ -2697,6 +2772,7 @@ impl ManagerVmPool {
 
     async fn retain_unstopped_vm_entry(&self, conv_id: ConversationId, vm_id: VmId) {
         let mut guard = self.vms.lock().await;
+        let now = Instant::now();
         if guard
             .insert(
                 conv_id,
@@ -2705,11 +2781,12 @@ impl ManagerVmPool {
                     child: None,
                     stderr_drain: None,
                     launch_mode: None,
-                    booting: false,
+                    phase: ManagedVmPhase::Active,
                     busy: false,
                     adopted: false,
                     adopted_at: None,
-                    last_active_at: Instant::now(),
+                    started_at: now,
+                    last_active_at: now,
                 },
             )
             .is_some()
@@ -3376,18 +3453,14 @@ fn find_orphan_vm_ids_under_dir(
     parent_dir: &Path,
     adopted_vm_ids: &HashSet<String>,
 ) -> Vec<String> {
-    let canonical_parent = fs::canonicalize(parent_dir).ok();
+    let resolved_parent = resolve_existing_path(parent_dir).ok();
     let mut matches: Vec<String> = entries
         .iter()
         .filter(|entry| !adopted_vm_ids.contains(&entry.id))
         .filter_map(|entry| {
             let actual = entry.project_path.as_deref()?;
-            let actual_path = Path::new(actual);
-            let direct_match = actual_path.starts_with(parent_dir);
-            let canonical_match = canonical_parent.as_deref().is_some_and(|parent| {
-                fs::canonicalize(actual_path).is_ok_and(|canonical| canonical.starts_with(parent))
-            });
-            (direct_match || canonical_match).then(|| entry.id.clone())
+            vms::is_path_under_dir(actual, parent_dir, resolved_parent.as_deref())
+                .then(|| entry.id.clone())
         })
         .collect();
     matches.sort();
@@ -3611,14 +3684,34 @@ pub(crate) mod test_support {
     use beamshift_core::ledger::ConversationId;
     use beamshift_core::manager_session::VmId;
 
-    use super::{ManagedVmEntry, ManagerVmPool};
+    use super::{ManagedVmEntry, ManagedVmPhase, ManagerVmPool};
+
+    pub(crate) async fn insert_booting_vm(pool: &ManagerVmPool, conv_id: ConversationId) {
+        insert_tracked_vm_entry(pool, conv_id, None, ManagedVmPhase::Booting, true, false).await;
+    }
+
+    pub(crate) async fn insert_evicting_vm(
+        pool: &ManagerVmPool,
+        conv_id: ConversationId,
+        vm_id: VmId,
+    ) {
+        insert_tracked_vm_entry(
+            pool,
+            conv_id,
+            Some(vm_id),
+            ManagedVmPhase::Evicting,
+            false,
+            false,
+        )
+        .await;
+    }
 
     pub(crate) async fn insert_tracked_vm(
         pool: &ManagerVmPool,
         conv_id: ConversationId,
         busy: bool,
     ) {
-        insert_tracked_vm_entry(pool, conv_id, None, busy, false).await;
+        insert_tracked_vm_entry(pool, conv_id, None, ManagedVmPhase::Active, busy, false).await;
     }
 
     pub(crate) async fn insert_tracked_vm_with_id(
@@ -3627,7 +3720,15 @@ pub(crate) mod test_support {
         vm_id: VmId,
         busy: bool,
     ) {
-        insert_tracked_vm_entry(pool, conv_id, Some(vm_id), busy, false).await;
+        insert_tracked_vm_entry(
+            pool,
+            conv_id,
+            Some(vm_id),
+            ManagedVmPhase::Active,
+            busy,
+            false,
+        )
+        .await;
     }
 
     pub(crate) async fn insert_adopted_vm_with_id(
@@ -3636,13 +3737,22 @@ pub(crate) mod test_support {
         vm_id: VmId,
         busy: bool,
     ) {
-        insert_tracked_vm_entry(pool, conv_id, Some(vm_id), busy, true).await;
+        insert_tracked_vm_entry(
+            pool,
+            conv_id,
+            Some(vm_id),
+            ManagedVmPhase::Active,
+            busy,
+            true,
+        )
+        .await;
     }
 
     async fn insert_tracked_vm_entry(
         pool: &ManagerVmPool,
         conv_id: ConversationId,
         vm_id: Option<VmId>,
+        phase: ManagedVmPhase,
         busy: bool,
         adopted: bool,
     ) {
@@ -3655,10 +3765,11 @@ pub(crate) mod test_support {
                 child: None,
                 stderr_drain: None,
                 launch_mode: None,
-                booting: false,
+                phase,
                 busy,
                 adopted,
                 adopted_at: adopted.then_some(now),
+                started_at: now,
                 last_active_at: now,
             },
         );

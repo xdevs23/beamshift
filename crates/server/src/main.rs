@@ -34,6 +34,7 @@ mod git_repos;
 mod guest_credentials;
 mod harness_consent_api;
 mod harness_policy;
+mod headless_sessions_api;
 mod hostdo_api;
 mod hostdo_reconcile;
 mod http_ranges;

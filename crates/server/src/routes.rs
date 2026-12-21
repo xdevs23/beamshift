@@ -46,6 +46,7 @@ use crate::files_api;
 use crate::guest_credentials::GuestCredentials;
 use crate::harness_consent_api;
 use crate::harness_policy::HarnessPolicy;
+use crate::headless_sessions_api;
 use crate::hostdo_api;
 use crate::local_attachments::LocalAttachmentStore;
 use crate::manager_api;
@@ -449,6 +450,10 @@ fn manager_routes() -> Router<Arc<ServerContext>> {
 
 fn session_routes() -> Router<Arc<ServerContext>> {
     Router::new()
+        .route(
+            "/api/sessions/headless",
+            get(headless_sessions_api::list_headless_sessions),
+        )
         .route(
             "/api/projects/{id}/sessions/conversation",
             get(manager_api::get_session_conversation),

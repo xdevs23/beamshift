@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,6 +46,37 @@ pub fn discover_catalog(
         entrypoints: harnesses.terminal_entrypoints(),
         host_shell: Some(host_shell_name()),
     }
+}
+
+pub fn exclude_managed_vms(
+    running: &mut Vec<RunningVmSummary>,
+    owned_vm_ids: &HashSet<String>,
+    workspaces_root: &Path,
+) {
+    let resolved_root = resolve_existing_path(workspaces_root).ok();
+    running.retain(|vm| {
+        if owned_vm_ids.contains(&vm.id) {
+            return false;
+        }
+        let Some(actual) = vm.project_path.as_deref() else {
+            return true;
+        };
+        !is_path_under_dir(actual, workspaces_root, resolved_root.as_deref())
+    });
+}
+
+pub(crate) fn is_path_under_dir(actual: &str, dir: &Path, resolved_dir: Option<&Path>) -> bool {
+    let trimmed = actual.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let actual_path = Path::new(trimmed);
+    if actual_path.starts_with(dir) {
+        return true;
+    }
+    resolved_dir.is_some_and(|root| {
+        resolve_existing_path(actual_path).is_ok_and(|resolved| resolved.starts_with(root))
+    })
 }
 
 pub fn find_running_vm(vm_id: &str, project_roots: &ProjectRoots) -> Option<RunningVmSummary> {
@@ -174,5 +206,51 @@ fn build_running_vm_record(
         voidport_control: entry.voidport_control,
         uptime_secs,
         scratch,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::fs;
+
+    use beamshift_contracts::RunningVmSummary;
+    use uuid::Uuid;
+
+    use super::exclude_managed_vms;
+
+    fn sample_vm(id: &str, project_path: Option<&str>) -> RunningVmSummary {
+        RunningVmSummary {
+            id: id.to_owned(),
+            project_path: project_path.map(str::to_owned),
+            entrypoint: Some(String::from("codex")),
+            uptime_secs: Some(15),
+            scratch: None,
+        }
+    }
+
+    #[test]
+    fn exclude_managed_vms_filters_owned_and_workspace_vms() -> Result<(), std::io::Error> {
+        let base = std::env::temp_dir().join(format!("beamshift-vms-filter-{}", Uuid::new_v4()));
+        let workspaces_root = base.join("manager-workspaces");
+        let conv_dir = workspaces_root.join("conv-7");
+        let terminal_dir = base.join("project-terminal");
+        fs::create_dir_all(&conv_dir)?;
+        fs::create_dir_all(&terminal_dir)?;
+
+        let owned = HashSet::from([String::from("vm-owned")]);
+        let mut running = vec![
+            sample_vm("vm-owned", Some(&terminal_dir.to_string_lossy())),
+            sample_vm("vm-workspace", Some(&conv_dir.to_string_lossy())),
+            sample_vm("vm-terminal", Some(&terminal_dir.to_string_lossy())),
+            sample_vm("vm-no-path", None),
+        ];
+
+        exclude_managed_vms(&mut running, &owned, &workspaces_root);
+        let remaining: Vec<&str> = running.iter().map(|vm| vm.id.as_str()).collect();
+        assert_eq!(remaining, vec!["vm-terminal", "vm-no-path"]);
+
+        fs::remove_dir_all(&base)?;
+        Ok(())
     }
 }

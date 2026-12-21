@@ -12,13 +12,14 @@ use beamshift_contracts::{
     CreateTaskRelationRequest, CreateTaskRequest, CreateTaskSnippetRequest, CreateWorktreeRequest,
     DashboardSnapshot, DecideBoardDraftRequest, DecideHostCommandRequest, FileShareLinkResponse,
     ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
-    HarnessConsentResponse, HarnessId, HealthStatus, HostCommandRecord, HostCommandSnapshotRecord,
-    ManagerCatalogResponse, ManagerConversationResponse, ManagerConversationSettingsDto,
-    ManagerSubagentDetailResponse, MilestoneDependencyRecord, MilestoneRecord,
-    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, ProjectWorktreeRecord,
-    RecoverManagerTurnRequest, RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
-    RenameManagerConversationRequest, RenameManagerConversationResponse, ResolveTaskRequestRequest,
-    ScheduleDto, ScheduleListResponse, SendManagerMessageRequest, SendManagerMessageResponse,
+    HarnessConsentResponse, HarnessId, HeadlessSessionSummary, HealthStatus, HostCommandRecord,
+    HostCommandSnapshotRecord, ManagerCatalogResponse, ManagerConversationResponse,
+    ManagerConversationSettingsDto, ManagerSubagentDetailResponse, MilestoneDependencyRecord,
+    MilestoneRecord, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
+    ProjectWorktreeRecord, RecoverManagerTurnRequest, RecoverManagerTurnResponse,
+    RegenerateManagerTitleResponse, RenameManagerConversationRequest,
+    RenameManagerConversationResponse, ResolveTaskRequestRequest, ScheduleDto,
+    ScheduleListResponse, SendManagerMessageRequest, SendManagerMessageResponse,
     SendSlashCommandRequest, SendSlashCommandResponse, SetHarnessConsentRequest,
     SetManagerBoardNotificationsRequest, StopManagerConversationResponse,
     StopManagerSubagentResponse, StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord,
@@ -205,6 +206,10 @@ pub async fn fetch_tabs(project_id: Option<&str>) -> Result<Vec<TabSummary>, Cli
         None => String::from("/api/tabs"),
     };
     get_json(&url).await
+}
+
+pub async fn fetch_headless_sessions() -> Result<Vec<HeadlessSessionSummary>, ClientApiError> {
+    get_json("/api/sessions/headless").await
 }
 
 pub async fn open_tab(

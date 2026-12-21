@@ -2846,6 +2846,18 @@ fn assert_conversation_kind_isolation(
     assert_eq!(fx.store.list_all_conversations()?.len(), 2);
     assert_eq!(
         fx.store
+            .latest_conversation_config(manager.id)?
+            .map(|cfg| cfg.model),
+        Some(String::from("manager-model"))
+    );
+    assert_eq!(
+        fx.store
+            .latest_conversation_config(coding.id)?
+            .map(|cfg| cfg.model),
+        Some(String::from("coding-model"))
+    );
+    assert_eq!(
+        fx.store
             .latest_project_conversation_config_by_kind(&fx.proj_a, ConversationKind::Manager)?
             .map(|cfg| cfg.model),
         Some(String::from("manager-model"))

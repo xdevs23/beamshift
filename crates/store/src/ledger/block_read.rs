@@ -256,6 +256,29 @@ pub fn read_conversation_summaries(
     Ok(summaries)
 }
 
+pub fn read_latest_conversation_config(
+    connection: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Option<StoredConversationConfig>, StoreError> {
+    let stored: Option<(String, String, String)> = connection
+        .query_row(
+            "SELECT c.harness, c.model, c.reasoning_effort
+             FROM conversation_blocks AS cb
+             JOIN block_conversation_config AS c ON c.block_id = cb.block_id
+             WHERE cb.conversation_id = ?1
+             ORDER BY c.block_id DESC
+             LIMIT 1;",
+            params![conversation_id.as_i64()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "read latest conversation config",
+            source,
+        })?;
+    decode_stored_conversation_config(stored)
+}
+
 pub fn read_latest_project_conversation_config(
     connection: &Connection,
     project_id: &ProjectId,
@@ -278,6 +301,12 @@ pub fn read_latest_project_conversation_config(
             operation: "read latest project conversation config",
             source,
         })?;
+    decode_stored_conversation_config(stored)
+}
+
+fn decode_stored_conversation_config(
+    stored: Option<(String, String, String)>,
+) -> Result<Option<StoredConversationConfig>, StoreError> {
     stored
         .map(|(harness, model, reasoning_effort)| {
             Ok(StoredConversationConfig {

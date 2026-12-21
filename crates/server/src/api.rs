@@ -714,6 +714,8 @@ pub async fn list_vms(
 ) -> Result<Json<VmCatalogResponse>, ApiError> {
     let store = Arc::clone(&context.store);
     let harnesses = Arc::clone(&context.harnesses);
+    let owned_vm_ids = context.manager_vms.owned_vm_ids().await;
+    let workspaces_root = context.manager_vms.workspaces_root();
     let project_id = query.project_id;
 
     let catalog = task::spawn_blocking(move || -> Result<VmCatalogResponse, ApiError> {
@@ -739,11 +741,10 @@ pub async fn list_vms(
             _ => None,
         };
         let project_roots = load_project_roots(&store).map_err(ApiError::from_store)?;
-        Ok(vms::discover_catalog(
-            allowed_paths.as_deref(),
-            &project_roots,
-            &harnesses,
-        ))
+        let mut catalog =
+            vms::discover_catalog(allowed_paths.as_deref(), &project_roots, &harnesses);
+        vms::exclude_managed_vms(&mut catalog.running, &owned_vm_ids, &workspaces_root);
+        Ok(catalog)
     })
     .await
     .map_err(|_| ApiError::internal("VM catalog task failed"))??;
@@ -1292,7 +1293,7 @@ fn normalize_entrypoint(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 fn validate_vm_id(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();

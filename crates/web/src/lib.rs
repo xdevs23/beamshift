@@ -77,8 +77,8 @@ mod worktree_launcher;
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    BoardSnapshot, ProjectRecord, ProjectWorktreeRecord, RunningVmSummary, ScratchSummary,
-    TabSummary, VmCatalogResponse,
+    BoardSnapshot, HeadlessSessionSummary, ProjectRecord, ProjectWorktreeRecord, RunningVmSummary,
+    ScratchSummary, TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -167,6 +167,7 @@ fn App() -> impl IntoView {
     let project_form_submitting = RwSignal::new(false);
     let recent_project_ids = RwSignal::new(recall_recent_projects());
     let (all_tabs, set_all_tabs) = signal(Vec::<TabSummary>::new());
+    let (headless_sessions, set_headless_sessions) = signal(Vec::<HeadlessSessionSummary>::new());
     let tabs_fresh = RwSignal::new(false);
     let vms_fresh = RwSignal::new(false);
     let (board, set_board) = signal(Option::<BoardSnapshot>::None);
@@ -298,6 +299,14 @@ fn App() -> impl IntoView {
         set_vm_loading,
         show_toast,
     );
+    setup_headless_sessions_loader(
+        ledger_rev,
+        tabs_rev,
+        projects_rev,
+        open_popover,
+        switcher_dialog,
+        set_headless_sessions,
+    );
     setup_board_loader(board_rev, active_project, set_board, show_toast);
     setup_worktrees_loader(WorktreesLoaderDeps {
         projects_rev,
@@ -392,6 +401,15 @@ fn App() -> impl IntoView {
     setup_project_ui_tracking(active_project, url_state, tabs, session_deps.closed_tab_ids);
 
     let active_tab_id = Memo::new(move |_| active_tab.get().map(|tab| tab.id));
+    let active_session_target = Memo::new(move |_| {
+        url_state.with(|state| {
+            let tab_id = state
+                .is_terminal_mode()
+                .then(|| active_tab_id.get())
+                .flatten();
+            switcher::active_session_target_for_view(state, tab_id)
+        })
+    });
     let active_vm_id = Memo::new(move |_| active_tab.get().and_then(|tab| tab.vm_id));
     let active_scratch = Memo::new(move |_| {
         active_tab
@@ -435,16 +453,19 @@ fn App() -> impl IntoView {
             worktrees_by_project.with(|wt_map| {
                 all_tabs.with(|tab_list| {
                     all_vms.with(|catalog| {
-                        let running = catalog
-                            .as_ref()
-                            .map_or(&[][..], |catalog| catalog.running.as_slice());
-                        collect_sessions(
-                            tab_list,
-                            running,
-                            project_list,
-                            wt_map,
-                            current_unix_secs(),
-                        )
+                        headless_sessions.with(|headless_list| {
+                            let running = catalog
+                                .as_ref()
+                                .map_or(&[][..], |catalog| catalog.running.as_slice());
+                            collect_sessions(
+                                tab_list,
+                                running,
+                                headless_list,
+                                project_list,
+                                wt_map,
+                                current_unix_secs(),
+                            )
+                        })
                     })
                 })
             })
@@ -517,7 +538,7 @@ fn App() -> impl IntoView {
         worktrees_by_project,
         sessions,
         active_project,
-        active_tab_id,
+        active_session_target,
         vm_catalog: all_vms,
         vm_loading,
         open_popover,
@@ -1119,6 +1140,53 @@ fn setup_vms_loader(
         }
         open
     });
+}
+
+fn setup_headless_sessions_loader(
+    ledger_rev: ReadSignal<u64>,
+    tabs_rev: ReadSignal<u64>,
+    projects_rev: ReadSignal<u64>,
+    open_popover: ReadSignal<PopoverKind>,
+    switcher_dialog: RwSignal<Option<SwitcherDialog>>,
+    set_headless_sessions: WriteSignal<Vec<HeadlessSessionSummary>>,
+) {
+    let latest_request = StoredValue::new(0_u64);
+    let load = move || {
+        let request = latest_request.get_value().wrapping_add(1);
+        latest_request.set_value(request);
+        spawn_local(async move {
+            let fetched = api::fetch_headless_sessions().await;
+            if latest_request.get_value() != request {
+                return;
+            }
+            match fetched {
+                Ok(list) => set_headless_sessions.set(list),
+                Err(err) => {
+                    leptos::logging::warn!("could not refresh headless sessions: {err}");
+                }
+            }
+        });
+    };
+
+    let is_visible = Memo::new(move |_| {
+        open_popover.get() == PopoverKind::Projects
+            || switcher_dialog.get() == Some(SwitcherDialog::AllSessions)
+    });
+
+    let rev_loader = Effect::new(move |_| {
+        tabs_rev.track();
+        projects_rev.track();
+        load();
+    });
+    on_cleanup(move || rev_loader.stop());
+
+    let visible_loader = Effect::new(move |_| {
+        if is_visible.get() {
+            ledger_rev.track();
+            load();
+        }
+    });
+    on_cleanup(move || visible_loader.stop());
 }
 
 #[derive(Clone, Copy)]

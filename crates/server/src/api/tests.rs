@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use beamshift_confined_fs::resolve_or_keep;
+use beamshift_contracts::{HarnessId, InvalidHarnessId, RunningVmSummary};
 use beamshift_core::change::ChangeTopic;
-use beamshift_core::ledger::LedgerStore;
+use beamshift_core::ledger::{ConversationKind, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
 use beamshift_core::mcp_auth::McpTabScope;
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
@@ -36,7 +37,7 @@ use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use super::{
-    ApiError, create_init_git_project_blocking, persist_managed_project,
+    ApiError, VmCatalogQuery, create_init_git_project_blocking, list_vms, persist_managed_project,
     persist_managed_project_with_worktree_id, stop_vm,
 };
 use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
@@ -62,7 +63,7 @@ use crate::title_generator::{AgentdTitleDeriver, TitleGenerator, TitleGeneratorC
 use crate::vm_files::VmFileBroker;
 
 #[derive(Debug)]
-enum ApiTestError {
+pub(crate) enum ApiTestError {
     Io(io::Error),
     Store(StoreError),
     Git(GitRepoError),
@@ -73,13 +74,9 @@ enum ApiTestError {
     Agentd(AgentdBridgeError),
     LocalAttachments(LocalAttachmentError),
     StagedAttachments(ManagerAttachmentOpenError),
-    Api {
-        status: StatusCode,
-        code: &'static str,
-    },
-    GitCommandFailed {
-        stderr: String,
-    },
+    InvalidHarnessId(InvalidHarnessId),
+    Api(ApiError),
+    GitCommandFailed { stderr: String },
 }
 
 impl fmt::Display for ApiTestError {
@@ -95,7 +92,14 @@ impl fmt::Display for ApiTestError {
             Self::Agentd(err) => err.fmt(formatter),
             Self::LocalAttachments(err) => err.fmt(formatter),
             Self::StagedAttachments(err) => err.fmt(formatter),
-            Self::Api { status, code } => write!(formatter, "{status}: {code}"),
+            Self::InvalidHarnessId(err) => err.fmt(formatter),
+            Self::Api(err) => write!(
+                formatter,
+                "{}: {} ({})",
+                err.status_code(),
+                err.error_code(),
+                err.message()
+            ),
             Self::GitCommandFailed { stderr } => formatter.write_str(stderr),
         }
     }
@@ -114,7 +118,8 @@ impl Error for ApiTestError {
             Self::Agentd(err) => Some(err),
             Self::LocalAttachments(err) => Some(err),
             Self::StagedAttachments(err) => Some(err),
-            Self::Api { .. } | Self::GitCommandFailed { .. } => None,
+            Self::InvalidHarnessId(err) => Some(err),
+            Self::Api(_) | Self::GitCommandFailed { .. } => None,
         }
     }
 }
@@ -179,17 +184,20 @@ impl From<ManagerAttachmentOpenError> for ApiTestError {
     }
 }
 
-impl From<ApiError> for ApiTestError {
-    fn from(err: ApiError) -> Self {
-        Self::Api {
-            status: err.status_code(),
-            code: err.error_code(),
-        }
+impl From<InvalidHarnessId> for ApiTestError {
+    fn from(err: InvalidHarnessId) -> Self {
+        Self::InvalidHarnessId(err)
     }
 }
 
-struct TempDir {
-    path: PathBuf,
+impl From<ApiError> for ApiTestError {
+    fn from(err: ApiError) -> Self {
+        Self::Api(err)
+    }
+}
+
+pub(crate) struct TempDir {
+    pub(crate) path: PathBuf,
 }
 
 impl TempDir {
@@ -359,7 +367,7 @@ fn persist_managed_project_supports_cloned_empty_remote_and_rolls_back_on_failur
     Ok(())
 }
 
-async fn connect_ping_only_daemon(
+pub(crate) async fn connect_ping_only_daemon(
     data_dir: &Path,
 ) -> Result<(DaemonClient, tokio::task::JoinHandle<()>), ApiTestError> {
     let run_dir = RunDirectory::new(data_dir);
@@ -480,16 +488,16 @@ fn build_manager_test_stack(
     }
 }
 
-struct StopVmRouteFixture {
-    dir: TempDir,
-    context: Arc<ServerContext>,
+pub(crate) struct StopVmRouteFixture {
+    pub(crate) dir: TempDir,
+    pub(crate) context: Arc<ServerContext>,
     mem_tx: watch::Sender<Option<crate::dashboard::HostMemorySample>>,
     wake_rx: mpsc::UnboundedReceiver<beamshift_core::ledger::ConversationId>,
     daemon_task: tokio::task::JoinHandle<()>,
 }
 
 impl StopVmRouteFixture {
-    async fn new(
+    pub(crate) async fn new(
         prefix: &str,
     ) -> Result<(Self, beamshift_ledger::reactivity::DeferSignal), ApiTestError> {
         let dir = TempDir::new(prefix)?;
@@ -578,12 +586,22 @@ impl StopVmRouteFixture {
     }
 
     async fn shutdown(self, tabs_task: tokio::task::JoinHandle<()>) {
+        self.shutdown_inner(Some(tabs_task)).await;
+    }
+
+    pub(crate) async fn shutdown_context(self) {
+        self.shutdown_inner(None).await;
+    }
+
+    async fn shutdown_inner(self, tabs_task: Option<tokio::task::JoinHandle<()>>) {
         let guest_credentials = Arc::clone(&self.context.guest_credentials);
         self.context.shutdown.cancel();
         drop(self.mem_tx);
         drop(self.wake_rx);
         drop(self.context);
-        if let Err(err) = tabs_task.await {
+        if let Some(task) = tabs_task
+            && let Err(err) = task.await
+        {
             eprintln!("tabs watcher task join failed: {err}");
         }
         if let Err(err) = self.daemon_task.await {
@@ -681,5 +699,105 @@ async fn stop_vm_route_evicts_manager_vm_revokes_credentials_and_publishes_topic
     assert_eq!(tabs_rx.recv().await, Some(()));
 
     fixture.shutdown(tabs_task).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_vms_excludes_manager_pool_and_workspace_vms() -> Result<(), ApiTestError> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-api-list-vms").await?;
+    drop(defer_signal);
+    let project_id = ProjectId::new("proj-list-vms");
+    let project_root = fixture.dir.path.join("project-root");
+    fs::create_dir_all(&project_root)?;
+    let created = fixture.context.store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("List VMs Project"),
+        root_path: project_root.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(created.id, project_id);
+
+    let coding_conv = fixture.context.store.create_conversation_for_kind(
+        &project_id,
+        ConversationKind::Coding,
+        None,
+    )?;
+    let manager_conv = fixture.context.store.create_conversation(&project_id)?;
+
+    let owned_in_mem = VmId::new("vm-headless-in-mem");
+    insert_tracked_vm_with_id(
+        &fixture.context.manager_vms,
+        coding_conv.id,
+        owned_in_mem.clone(),
+        false,
+    )
+    .await;
+
+    let owned_persisted = VmId::new("vm-pm-persisted");
+    let harness = HarnessId::parse("codex")?;
+    let persisted_session = fixture.context.store.upsert_manager_session(
+        manager_conv.id,
+        &harness,
+        None,
+        Some(&owned_persisted),
+    )?;
+    assert_eq!(
+        persisted_session.vm_id.as_ref().map(VmId::as_str),
+        Some(owned_persisted.as_str())
+    );
+
+    let owned_ids = fixture.context.manager_vms.owned_vm_ids().await;
+    assert!(owned_ids.contains(owned_in_mem.as_str()));
+    assert!(owned_ids.contains(owned_persisted.as_str()));
+
+    let workspaces_root = fixture.context.manager_vms.workspaces_root();
+    let booting_workspace = workspaces_root.join("conv-99");
+    fs::create_dir_all(&booting_workspace)?;
+
+    let mut running = vec![
+        RunningVmSummary {
+            id: owned_in_mem.as_str().to_owned(),
+            project_path: Some(project_root.to_string_lossy().into_owned()),
+            entrypoint: Some(String::from("codex")),
+            uptime_secs: Some(12),
+            scratch: None,
+        },
+        RunningVmSummary {
+            id: owned_persisted.as_str().to_owned(),
+            project_path: Some(project_root.to_string_lossy().into_owned()),
+            entrypoint: Some(String::from("codex")),
+            uptime_secs: Some(20),
+            scratch: None,
+        },
+        RunningVmSummary {
+            id: String::from("vm-booting-workspace"),
+            project_path: Some(booting_workspace.to_string_lossy().into_owned()),
+            entrypoint: Some(String::from("beamshift-agentic-vm")),
+            uptime_secs: Some(3),
+            scratch: None,
+        },
+        RunningVmSummary {
+            id: String::from("vm-terminal-detached"),
+            project_path: Some(project_root.to_string_lossy().into_owned()),
+            entrypoint: Some(String::from("claude")),
+            uptime_secs: Some(45),
+            scratch: None,
+        },
+    ];
+
+    crate::vms::exclude_managed_vms(&mut running, &owned_ids, &workspaces_root);
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].id, "vm-terminal-detached");
+
+    let catalog = list_vms(
+        State(Arc::clone(&fixture.context)),
+        Query(VmCatalogQuery { project_id: None }),
+    )
+    .await?
+    .0;
+    assert!(catalog.running.iter().all(|vm| !owned_ids.contains(&vm.id)));
+
+    fixture.shutdown_context().await;
     Ok(())
 }

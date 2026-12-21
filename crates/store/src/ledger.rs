@@ -493,6 +493,15 @@ impl LedgerStore for SqliteStore {
         })
     }
 
+    fn latest_conversation_config(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<StoredConversationConfig>, Self::Error> {
+        self.with_connection(move |connection| {
+            block_read::read_latest_conversation_config(connection, conversation_id)
+        })
+    }
+
     fn latest_project_conversation_config_by_kind(
         &self,
         project_id: &ProjectId,

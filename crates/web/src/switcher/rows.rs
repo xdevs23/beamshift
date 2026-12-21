@@ -147,14 +147,30 @@ pub fn SessionRow(ctx: SwitcherCtx, entry: SessionEntry, fit: RowFit) -> impl In
     let is_active = move || ctx.is_active_session(&active_entry);
     let label = entry.label();
     let branch = entry.branch.clone();
+    let session_title = entry
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
     let uptime = entry.uptime_secs.map(format_uptime);
     let dot = status_dot_class(entry.status);
     let (tile, hover_title, body) = match entry.place.clone() {
         SessionPlace::Project(project) => {
+            let subtitle = match &session_title {
+                Some(heading) => format!("{} · {heading}", project.name),
+                None => project.name.clone(),
+            };
             let place_hint = project_hover_title(&project);
-            let tooltip = match &branch {
-                Some(branch_name) => format!("Open {label} · {branch_name} · {place_hint}"),
-                None => format!("Open {label} · {place_hint}"),
+            let tooltip = match (&branch, &session_title) {
+                (Some(branch_name), Some(heading)) => {
+                    format!("Open {label} · {branch_name} · {heading} · {place_hint}")
+                }
+                (Some(branch_name), None) => format!("Open {label} · {branch_name} · {place_hint}"),
+                (None, Some(heading)) => {
+                    format!("Open {label} · {heading} · {place_hint}")
+                }
+                (None, None) => format!("Open {label} · {place_hint}"),
             };
             (
                 project_tile(&project.id, &project.name, TileSize::Regular).into_any(),
@@ -168,7 +184,7 @@ pub fn SessionRow(ctx: SwitcherCtx, entry: SessionEntry, fit: RowFit) -> impl In
                         })}
                         <Uptime uptime=uptime />
                     </span>
-                    <span class="text-xs leading-[15px] text-text-muted truncate">{project.name}</span>
+                    <span class="text-xs leading-[15px] text-text-muted truncate">{subtitle}</span>
                 }
                 .into_any(),
             )

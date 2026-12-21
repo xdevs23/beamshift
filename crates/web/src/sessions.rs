@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use beamshift_contracts::{
-    HarnessId, ProjectRecord, ProjectWorktreeRecord, RunningVmSummary, ScratchSummary, TabKindWire,
-    TabOwnerWire, TabStateWire, TabSummary,
+    HarnessId, HeadlessSessionStatusWire, HeadlessSessionSummary, ProjectRecord,
+    ProjectWorktreeRecord, RunningVmSummary, ScratchSummary, TabKindWire, TabOwnerWire,
+    TabStateWire, TabSummary,
 };
 use leptos::prelude::*;
 use wasm_bindgen::JsValue;
@@ -106,6 +107,7 @@ pub enum SessionRequest {
 pub enum SessionTarget {
     Tab(String),
     DetachedVm(String),
+    Headless(i64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +145,7 @@ impl SessionStatus {
 pub enum SessionRuntime {
     Vm,
     Host,
+    Headless,
 }
 
 impl SessionRuntime {
@@ -150,6 +153,7 @@ impl SessionRuntime {
         match self {
             Self::Vm => "vm",
             Self::Host => "host",
+            Self::Headless => "headless",
         }
     }
 }
@@ -158,27 +162,24 @@ impl SessionRuntime {
 pub struct SessionEntry {
     pub target: SessionTarget,
     pub place: SessionPlace,
-    pub harness: String,
+    pub harness: Option<String>,
     pub runtime: SessionRuntime,
     pub status: SessionStatus,
     pub branch: Option<String>,
+    pub title: Option<String>,
     pub uptime_secs: Option<u64>,
 }
 
 impl SessionEntry {
     pub fn label(&self) -> String {
-        format!("{} · {}", self.harness, self.runtime.label())
+        match self.harness.as_deref().filter(|h| !h.is_empty()) {
+            Some(harness) => format!("{harness} · {}", self.runtime.label()),
+            None => self.runtime.label().to_owned(),
+        }
     }
 
     pub fn is_scratch(&self) -> bool {
         matches!(self.place, SessionPlace::Scratch(_))
-    }
-
-    pub fn tab_id(&self) -> Option<&str> {
-        match &self.target {
-            SessionTarget::Tab(id) => Some(id),
-            SessionTarget::DetachedVm(_) => None,
-        }
     }
 
     pub fn matches_query(&self, query: &str) -> bool {
@@ -197,6 +198,10 @@ impl SessionEntry {
                 .branch
                 .as_deref()
                 .is_some_and(|branch| branch.to_lowercase().contains(query))
+            || self
+                .title
+                .as_deref()
+                .is_some_and(|title| title.to_lowercase().contains(query))
     }
 }
 
@@ -215,6 +220,7 @@ pub fn is_vm_detached(vm: &RunningVmSummary, tabs: &[TabSummary]) -> bool {
 pub fn collect_sessions(
     tabs: &[TabSummary],
     vms: &[RunningVmSummary],
+    headless_sessions: &[HeadlessSessionSummary],
     projects: &[ProjectRecord],
     worktrees_by_project: &HashMap<String, Vec<ProjectWorktreeRecord>>,
     now_secs: u64,
@@ -226,7 +232,10 @@ pub fn collect_sessions(
         .iter()
         .filter(|vm| is_vm_detached(vm, tabs))
         .filter_map(|vm| detached_vm_entry(vm, projects, worktrees_by_project));
-    let mut entries: Vec<SessionEntry> = open.chain(detached).collect();
+    let headless = headless_sessions
+        .iter()
+        .filter_map(|session| headless_session_entry(session, projects));
+    let mut entries: Vec<SessionEntry> = open.chain(detached).chain(headless).collect();
     entries.sort_by(compare_most_recent_first);
     entries
 }
@@ -347,11 +356,12 @@ fn tab_entry(
     } else {
         SessionRuntime::Vm
     };
-    let harness = tab
-        .entrypoint
-        .clone()
-        .or_else(|| vm.and_then(|vm| vm.entrypoint.clone()))
-        .unwrap_or_else(|| tab.label.clone());
+    let harness = Some(
+        tab.entrypoint
+            .clone()
+            .or_else(|| vm.and_then(|vm| vm.entrypoint.clone()))
+            .unwrap_or_else(|| tab.label.clone()),
+    );
     let status = match tab.state {
         TabStateWire::Running => SessionStatus::Live,
         TabStateWire::Booting => SessionStatus::Booting,
@@ -373,6 +383,7 @@ fn tab_entry(
         runtime,
         status,
         branch,
+        title: None,
         uptime_secs: vm.and_then(|vm| vm.uptime_secs).or(tab_age),
     })
 }
@@ -413,14 +424,41 @@ fn detached_vm_entry(
     Some(SessionEntry {
         target: SessionTarget::DetachedVm(vm.id.clone()),
         place,
-        harness: vm
-            .entrypoint
-            .clone()
-            .unwrap_or_else(|| String::from("shell")),
+        harness: Some(
+            vm.entrypoint
+                .clone()
+                .unwrap_or_else(|| String::from("shell")),
+        ),
         runtime: SessionRuntime::Vm,
         status: SessionStatus::Live,
         branch,
+        title: None,
         uptime_secs: vm.uptime_secs,
+    })
+}
+
+fn headless_session_entry(
+    session: &HeadlessSessionSummary,
+    projects: &[ProjectRecord],
+) -> Option<SessionEntry> {
+    let project = projects
+        .iter()
+        .find(|project| project.id == session.project_id)?
+        .clone();
+    let status = match session.status {
+        HeadlessSessionStatusWire::Booting => SessionStatus::Booting,
+        HeadlessSessionStatusWire::Running | HeadlessSessionStatusWire::Idle => SessionStatus::Live,
+        HeadlessSessionStatusWire::Unknown => SessionStatus::Ended,
+    };
+    Some(SessionEntry {
+        target: SessionTarget::Headless(session.conversation_id),
+        place: SessionPlace::Project(project),
+        harness: session.harness.as_ref().map(|h| h.as_str().to_owned()),
+        runtime: SessionRuntime::Headless,
+        status,
+        branch: session.worktree_branch.clone(),
+        title: session.title.clone(),
+        uptime_secs: session.uptime_secs,
     })
 }
 
@@ -431,11 +469,174 @@ fn compare_most_recent_first(left: &SessionEntry, right: &SessionEntry) -> Order
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
     }
-    .then_with(|| target_key(&left.target).cmp(target_key(&right.target)))
+    .then_with(|| compare_target(&left.target, &right.target))
 }
 
-fn target_key(target: &SessionTarget) -> &str {
+const fn target_rank(target: &SessionTarget) -> u8 {
     match target {
-        SessionTarget::Tab(id) | SessionTarget::DetachedVm(id) => id,
+        SessionTarget::Tab(_) => 0,
+        SessionTarget::DetachedVm(_) => 1,
+        SessionTarget::Headless(_) => 2,
+    }
+}
+
+fn compare_target(left: &SessionTarget, right: &SessionTarget) -> Ordering {
+    target_rank(left)
+        .cmp(&target_rank(right))
+        .then_with(|| match (left, right) {
+            (SessionTarget::Tab(a), SessionTarget::Tab(b))
+            | (SessionTarget::DetachedVm(a), SessionTarget::DetachedVm(b)) => a.cmp(b),
+            (SessionTarget::Headless(left_conv), SessionTarget::Headless(right_conv)) => {
+                left_conv.cmp(right_conv)
+            }
+            _ => Ordering::Equal,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use beamshift_contracts::{
+        HarnessId, HeadlessSessionStatusWire, HeadlessSessionSummary, InvalidHarnessId,
+        ProjectRecord, ProjectSourceKindWire, RunningVmSummary, TabKindWire, TabOwnerWire,
+        TabStateWire, TabSummary,
+    };
+
+    use super::{SessionRuntime, SessionStatus, SessionTarget, collect_sessions};
+
+    fn sample_project(id: &str, name: &str, root_path: &str) -> ProjectRecord {
+        ProjectRecord {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            root_path: root_path.to_owned(),
+            source_kind: ProjectSourceKindWire::Local,
+            remote_url: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        }
+    }
+
+    #[test]
+    fn collect_sessions_merges_tabs_detached_vms_and_headless_sessions()
+    -> Result<(), InvalidHarnessId> {
+        let projects = vec![
+            sample_project("proj-a", "Alpha", "/work/alpha"),
+            sample_project("proj-b", "Beta", "/work/beta"),
+        ];
+        let tabs = vec![TabSummary {
+            id: String::from("tab-1"),
+            owner: TabOwnerWire::Project {
+                project_id: String::from("proj-a"),
+            },
+            kind: TabKindWire::Vm,
+            label: String::from("claude"),
+            entrypoint: Some(String::from("claude")),
+            vm_id: Some(String::from("vm-1")),
+            workdir: Some(String::from("/work/alpha")),
+            title: None,
+            state: TabStateWire::Running,
+            created_at: 9_900_000,
+        }];
+        let vms = vec![
+            RunningVmSummary {
+                id: String::from("vm-1"),
+                project_path: Some(String::from("/work/alpha")),
+                entrypoint: Some(String::from("claude")),
+                uptime_secs: Some(120),
+                scratch: None,
+            },
+            RunningVmSummary {
+                id: String::from("vm-detached"),
+                project_path: Some(String::from("/work/beta")),
+                entrypoint: Some(String::from("codex")),
+                uptime_secs: Some(60),
+                scratch: None,
+            },
+        ];
+        let headless = vec![
+            HeadlessSessionSummary {
+                conversation_id: 42,
+                project_id: String::from("proj-a"),
+                title: Some(String::from("Refactor switcher")),
+                harness: Some(HarnessId::parse("codex")?),
+                worktree_branch: Some(String::from("feat/switcher")),
+                status: HeadlessSessionStatusWire::Running,
+                uptime_secs: Some(30),
+                updated_at: 9_970_000,
+            },
+            HeadlessSessionSummary {
+                conversation_id: 43,
+                project_id: String::from("proj-b"),
+                title: None,
+                harness: None,
+                worktree_branch: None,
+                status: HeadlessSessionStatusWire::Booting,
+                uptime_secs: None,
+                updated_at: 9_990_000,
+            },
+            HeadlessSessionSummary {
+                conversation_id: 44,
+                project_id: String::from("proj-b"),
+                title: Some(String::from("Warm idle")),
+                harness: Some(HarnessId::parse("pi")?),
+                worktree_branch: None,
+                status: HeadlessSessionStatusWire::Idle,
+                uptime_secs: Some(200),
+                updated_at: 9_800_000,
+            },
+            HeadlessSessionSummary {
+                conversation_id: 45,
+                project_id: String::from("proj-b"),
+                title: None,
+                harness: Some(HarnessId::parse("pi")?),
+                worktree_branch: None,
+                status: HeadlessSessionStatusWire::Unknown,
+                uptime_secs: Some(300),
+                updated_at: 9_700_000,
+            },
+            HeadlessSessionSummary {
+                conversation_id: 99,
+                project_id: String::from("proj-missing"),
+                title: Some(String::from("Orphaned")),
+                harness: Some(HarnessId::parse("codex")?),
+                worktree_branch: None,
+                status: HeadlessSessionStatusWire::Running,
+                uptime_secs: Some(5),
+                updated_at: 9_995_000,
+            },
+        ];
+
+        let entries = collect_sessions(&tabs, &vms, &headless, &projects, &HashMap::new(), 10_000);
+        assert_eq!(entries.len(), 6);
+
+        assert_eq!(entries[0].target, SessionTarget::Headless(42));
+        assert_eq!(entries[0].status, SessionStatus::Live);
+        assert_eq!(entries[0].label(), "codex · headless");
+        assert_eq!(entries[0].title.as_deref(), Some("Refactor switcher"));
+        assert_eq!(entries[0].branch.as_deref(), Some("feat/switcher"));
+        assert!(entries[0].matches_query("refactor switcher"));
+        assert!(entries[0].matches_query("headless"));
+        assert!(entries[0].matches_query("codex"));
+        assert!(entries[0].matches_query("feat/switcher"));
+        assert!(entries[0].matches_query("alpha"));
+        assert!(!entries[0].matches_query("beta"));
+
+        assert_eq!(
+            entries[1].target,
+            SessionTarget::DetachedVm(String::from("vm-detached"))
+        );
+        assert_eq!(entries[2].target, SessionTarget::Tab(String::from("tab-1")));
+        assert_eq!(entries[3].target, SessionTarget::Headless(44));
+        assert_eq!(entries[3].status, SessionStatus::Live);
+        assert_eq!(entries[4].target, SessionTarget::Headless(45));
+        assert_eq!(entries[4].status, SessionStatus::Ended);
+
+        assert_eq!(entries[5].target, SessionTarget::Headless(43));
+        assert_eq!(entries[5].status, SessionStatus::Booting);
+        assert_eq!(entries[5].uptime_secs, None);
+        assert_eq!(entries[5].runtime, SessionRuntime::Headless);
+        assert_eq!(entries[5].label(), "headless");
+        Ok(())
     }
 }

@@ -37,7 +37,9 @@ mod client_state;
 mod clipboard;
 mod dashboard;
 mod dom_events;
+mod drawer_shell;
 mod float_convert;
+mod git_panel;
 mod harness_consent;
 mod horizontal_pill_strip;
 mod host_command_card;
@@ -92,6 +94,7 @@ use board::BoardStage;
 use browser::ProjectFormSheet;
 use client_state::{SessionsMode, setup_project_ui_tracking};
 use dashboard::{DashboardDeps, DashboardStage};
+use git_panel::{GitDrawer, GitPanelDeps, setup_git_panel};
 use harness_consent::{HarnessConsentCtx, HarnessUnlockDialog, setup_harness_consent_loader};
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
 use hotbar::{HotbarDeps, HotbarDragGhost, setup_hotbar};
@@ -605,6 +608,21 @@ fn App() -> impl IntoView {
         set_worktrees_rev.update(|rev| *rev = rev.wrapping_add(1));
     });
 
+    let git_panel = setup_git_panel(GitPanelDeps {
+        url_state,
+        current_stage,
+        active_project_id,
+        is_managed_git: is_managed_git_project,
+        active_worktrees,
+        active_tab,
+        all_vms,
+        ledger_rev,
+        worktrees_rev,
+        tabs_rev,
+        on_worktrees_changed,
+    });
+    provide_context(git_panel);
+
     let on_select_sessions_mode = Callback::new(move |mode: SessionsMode| {
         set_open_popover.set(PopoverKind::None);
         let Some(pid) = active_project_id.get_untracked() else {
@@ -734,6 +752,8 @@ fn App() -> impl IntoView {
         />
 
         <SwitcherDialogs ctx=switcher />
+
+        <GitDrawer ctx=git_panel />
 
         <HarnessUnlockDialog ctx=harness_consent />
 

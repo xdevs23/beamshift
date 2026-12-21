@@ -8,7 +8,8 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, EventTarget, HtmlElement, KeyboardEvent};
 
 use crate::clipboard::write_text_to_clipboard;
-use crate::manager::COPY_FEEDBACK_MS;
+
+pub(crate) const COPY_FEEDBACK_MS: i32 = 1_600;
 
 const DRAWER_TABBABLE_SELECTOR: &str = "a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), summary, [tabindex]";
 
@@ -92,6 +93,7 @@ fn trap_drawer_tab(dialog_ref: NodeRef<html::Aside>, backwards: bool) {
 fn attach_drawer_keydown(
     is_open: Memo<bool>,
     on_close: Callback<()>,
+    on_escape: Option<Callback<(), bool>>,
     dialog_ref: NodeRef<html::Aside>,
 ) -> Option<DrawerKeydownGuard> {
     let window = web_sys::window()?;
@@ -105,7 +107,10 @@ fn attach_drawer_keydown(
             event.prevent_default();
             event.stop_propagation();
             event.stop_immediate_propagation();
-            on_close.run(());
+            let handled = on_escape.is_some_and(|handler| handler.run(()));
+            if !handled {
+                on_close.run(());
+            }
         } else if key == "Tab" {
             event.prevent_default();
             event.stop_propagation();
@@ -126,9 +131,25 @@ fn attach_drawer_keydown(
     }
 }
 
-pub(in crate::manager) fn setup_modal_drawer_focus_and_keys(
+pub(crate) fn setup_modal_drawer_focus_and_keys(
     is_open: Memo<bool>,
     on_close: Callback<()>,
+    dialog_ref: NodeRef<html::Aside>,
+    close_btn_ref: NodeRef<html::Button>,
+) {
+    setup_modal_drawer_focus_and_keys_with_escape(
+        is_open,
+        on_close,
+        None,
+        dialog_ref,
+        close_btn_ref,
+    );
+}
+
+pub(crate) fn setup_modal_drawer_focus_and_keys_with_escape(
+    is_open: Memo<bool>,
+    on_close: Callback<()>,
+    on_escape: Option<Callback<(), bool>>,
     dialog_ref: NodeRef<html::Aside>,
     close_btn_ref: NodeRef<html::Button>,
 ) {
@@ -140,7 +161,9 @@ pub(in crate::manager) fn setup_modal_drawer_focus_and_keys(
         if open && !prev_open.unwrap_or(false) {
             return_focus.set_value(capture_active_html_element());
             if listener.with_value(Option::is_none) {
-                listener.set_value(attach_drawer_keydown(is_open, on_close, dialog_ref));
+                listener.set_value(attach_drawer_keydown(
+                    is_open, on_close, on_escape, dialog_ref,
+                ));
             }
             request_animation_frame(move || {
                 if let Some(button) = close_btn_ref.try_get_untracked().flatten() {
@@ -165,11 +188,11 @@ pub(in crate::manager) fn setup_modal_drawer_focus_and_keys(
     on_cleanup(move || {
         sync_open.stop();
         listener.set_value(None);
-        drop(return_focus.try_update_value(Option::take));
+        return_focus.set_value(None);
     });
 }
 
-pub(in crate::manager) fn trigger_copy_with_feedback(copied: RwSignal<bool>, text: String) {
+pub(crate) fn trigger_copy_with_feedback(copied: RwSignal<bool>, text: String) {
     spawn_local(async move {
         let Some(window) = web_sys::window() else {
             return;

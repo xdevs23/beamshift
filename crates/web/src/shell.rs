@@ -9,6 +9,7 @@ use leptos::prelude::*;
 use crate::attachments::AttachmentController;
 use crate::attachments_ui::AttachFilesDesktop;
 use crate::client_state::SessionsMode;
+use crate::git_panel::GitStatusTrigger;
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::host_commands::{HostCommandRail, HostCommandsCtx};
 use crate::hotbar::{HotbarCtx, ProjectHotbar};
@@ -642,6 +643,7 @@ fn DesktopTerminalDock(
                             on_select_mode=term_bar.on_select_sessions_mode
                             compact=true
                         />
+                        <GitStatusTrigger compact=true />
                         <span class="w-px h-4 bg-border-strong mx-0.5 flex-none" aria-hidden="true"></span>
                     </Show>
                     <div
@@ -724,6 +726,7 @@ pub fn MobileTerminalBarIsland(
                     on_select_mode=ctx.on_select_sessions_mode
                     compact=true
                 />
+                <GitStatusTrigger compact=true mobile=true />
             </Show>
 
             <div

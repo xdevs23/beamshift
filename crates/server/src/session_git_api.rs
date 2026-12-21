@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use beamshift_contracts::{
+    GitDiffQuery, GitFileDiffResponse, GitStatusQuery, GitStatusResponse, GitSyncAction,
+    GitSyncRequest, GitSyncResponse,
+};
+use beamshift_core::project::{ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_core::worktree::{WorktreeId, WorktreeStore};
+use beamshift_store::SqliteStore;
+use tokio::task;
+use tracing::{error, warn};
+
+use crate::api::ApiError;
+use crate::git_repos;
+use crate::routes::ServerContext;
+use crate::session_git::{self, SessionGitError, SessionGitOperation};
+use crate::worktrees_api;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedGitTarget {
+    pub(crate) repo_dir: PathBuf,
+    pub(crate) is_primary_worktree: bool,
+    pub(crate) display_path: String,
+}
+
+pub fn routes() -> Router<Arc<ServerContext>> {
+    let fetch_path = format!("/api/projects/{{id}}/git/{}", GitSyncAction::Fetch.as_str());
+    let pull_path = format!("/api/projects/{{id}}/git/{}", GitSyncAction::Pull.as_str());
+    let push_path = format!("/api/projects/{{id}}/git/{}", GitSyncAction::Push.as_str());
+    Router::new()
+        .route("/api/projects/{id}/git/status", get(get_status))
+        .route("/api/projects/{id}/git/diff", get(get_diff))
+        .route(&fetch_path, post(fetch))
+        .route(&pull_path, post(pull))
+        .route(&push_path, post(push))
+}
+
+pub async fn get_status(
+    State(context): State<Arc<ServerContext>>,
+    AxumPath(project_id): AxumPath<String>,
+    Query(query): Query<GitStatusQuery>,
+) -> Result<Json<GitStatusResponse>, ApiError> {
+    let store = Arc::clone(&context.store);
+    let data_dir = context.data_dir.clone();
+    let pid = ProjectId::new(project_id);
+
+    let status = task::spawn_blocking(move || -> Result<GitStatusResponse, ApiError> {
+        let target = resolve_target_repo_dir(
+            &data_dir,
+            store.as_ref(),
+            &pid,
+            query.worktree_id.as_deref(),
+        )?;
+        session_git::read_status(
+            &target.repo_dir,
+            target.is_primary_worktree,
+            target.display_path,
+        )
+        .map_err(|err| map_session_git_error(&err))
+    })
+    .await
+    .map_err(|err| {
+        error!(%err, "git status blocking task failed");
+        ApiError::internal("Git status task failed on the server.")
+    })??;
+
+    Ok(Json(status))
+}
+
+pub async fn get_diff(
+    State(context): State<Arc<ServerContext>>,
+    AxumPath(project_id): AxumPath<String>,
+    Query(query): Query<GitDiffQuery>,
+) -> Result<Json<GitFileDiffResponse>, ApiError> {
+    let store = Arc::clone(&context.store);
+    let data_dir = context.data_dir.clone();
+    let pid = ProjectId::new(project_id);
+
+    let diff = task::spawn_blocking(move || -> Result<GitFileDiffResponse, ApiError> {
+        let target = resolve_target_repo_dir(
+            &data_dir,
+            store.as_ref(),
+            &pid,
+            query.worktree_id.as_deref(),
+        )?;
+        let old_path = query.old_path.as_deref().filter(|value| !value.is_empty());
+        session_git::read_file_diff(&target.repo_dir, &query.path, old_path, query.group)
+            .map_err(|err| map_session_git_error(&err))
+    })
+    .await
+    .map_err(|err| {
+        error!(%err, "git diff blocking task failed");
+        ApiError::internal("Git diff task failed on the server.")
+    })??;
+
+    Ok(Json(diff))
+}
+
+pub async fn fetch(
+    State(context): State<Arc<ServerContext>>,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<GitSyncRequest>,
+) -> Result<Json<GitSyncResponse>, ApiError> {
+    run_sync_endpoint(context, project_id, payload, GitSyncAction::Fetch).await
+}
+
+pub async fn pull(
+    State(context): State<Arc<ServerContext>>,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<GitSyncRequest>,
+) -> Result<Json<GitSyncResponse>, ApiError> {
+    run_sync_endpoint(context, project_id, payload, GitSyncAction::Pull).await
+}
+
+pub async fn push(
+    State(context): State<Arc<ServerContext>>,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<GitSyncRequest>,
+) -> Result<Json<GitSyncResponse>, ApiError> {
+    run_sync_endpoint(context, project_id, payload, GitSyncAction::Push).await
+}
+
+async fn run_sync_endpoint(
+    context: Arc<ServerContext>,
+    project_id: String,
+    payload: GitSyncRequest,
+    action: GitSyncAction,
+) -> Result<Json<GitSyncResponse>, ApiError> {
+    let store = Arc::clone(&context.store);
+    let sync_locks = Arc::clone(&context.git_sync_locks);
+    let data_dir = context.data_dir.clone();
+    let pid = ProjectId::new(project_id);
+
+    let response = task::spawn_blocking(move || -> Result<GitSyncResponse, ApiError> {
+        let target = resolve_target_repo_dir(
+            &data_dir,
+            store.as_ref(),
+            &pid,
+            payload.worktree_id.as_deref(),
+        )?;
+        sync_locks
+            .with_lock(&target.repo_dir, || {
+                session_git::run_sync(
+                    &target.repo_dir,
+                    action,
+                    target.is_primary_worktree,
+                    target.display_path.clone(),
+                )
+            })
+            .map_err(|err| map_session_git_error(&err))
+    })
+    .await
+    .map_err(|err| {
+        error!(%err, "git sync blocking task failed");
+        ApiError::internal("Git sync task failed on the server.")
+    })??;
+
+    Ok(Json(response))
+}
+
+pub(crate) fn resolve_target_repo_dir(
+    data_dir: &Path,
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    raw_worktree_id: Option<&str>,
+) -> Result<ResolvedGitTarget, ApiError> {
+    let project = store
+        .get_project(project_id)
+        .map_err(ApiError::from_store)?
+        .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
+    let requested_wt = raw_worktree_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    match project.source_kind {
+        ProjectSourceKind::ManagedGit => {
+            let worktree = if let Some(wt_id_raw) = requested_wt {
+                let wt_id = WorktreeId::new(wt_id_raw);
+                store
+                    .get_worktree(&wt_id)
+                    .map_err(ApiError::from_store)?
+                    .filter(|item| item.project_id == project.id)
+                    .ok_or_else(|| {
+                        ApiError::not_found("worktree_not_found", "Worktree not found.")
+                    })?
+            } else {
+                let worktrees = store
+                    .list_worktrees(&project.id)
+                    .map_err(ApiError::from_store)?;
+                match worktrees_api::select_default_session_worktree(&worktrees) {
+                    Some(selected) => selected.clone(),
+                    None => store
+                        .get_primary_worktree(&project.id)
+                        .map_err(ApiError::from_store)?
+                        .ok_or_else(|| {
+                            ApiError::not_found("worktree_not_found", "Worktree not found.")
+                        })?,
+                }
+            };
+
+            let wt_path = Path::new(&worktree.path);
+            if !wt_path.is_dir() {
+                return Err(ApiError::not_found(
+                    "worktree_missing_on_disk",
+                    "Worktree directory is missing on disk.",
+                ));
+            }
+            let trusted = git_repos::resolve_trusted_worktree_path(
+                data_dir,
+                &project.id,
+                &worktree.id,
+                wt_path,
+            )
+            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+            Ok(ResolvedGitTarget {
+                repo_dir: trusted,
+                is_primary_worktree: worktree.is_primary,
+                display_path: worktree.path,
+            })
+        }
+        ProjectSourceKind::Local => {
+            if requested_wt.is_some() {
+                return Err(ApiError::bad_request(
+                    "worktrees_not_supported",
+                    "Worktrees are only supported on managed Git projects.",
+                ));
+            }
+            let root = PathBuf::from(&project.root_path);
+            if !root.is_dir() {
+                return Err(ApiError::not_found(
+                    "project_path_missing",
+                    "Project directory is missing on disk.",
+                ));
+            }
+            Ok(ResolvedGitTarget {
+                repo_dir: root,
+                is_primary_worktree: false,
+                display_path: project.root_path,
+            })
+        }
+    }
+}
+
+pub(crate) fn map_session_git_error(err: &SessionGitError) -> ApiError {
+    match err {
+        SessionGitError::NotAGitRepo => ApiError::bad_request("not_a_git_repo", err.to_string()),
+        SessionGitError::NoRemote => ApiError::conflict("no_git_remote", err.to_string()),
+        SessionGitError::NoUpstream { .. } => {
+            ApiError::conflict("no_git_upstream", err.to_string())
+        }
+        SessionGitError::DetachedHead { .. } => {
+            ApiError::conflict("detached_head", err.to_string())
+        }
+        SessionGitError::UnbornHead => ApiError::conflict("unborn_head", err.to_string()),
+        SessionGitError::SyncAlreadyInFlight => {
+            ApiError::conflict("git_sync_in_flight", err.to_string())
+        }
+        SessionGitError::InvalidPath => ApiError::bad_request("invalid_git_path", err.to_string()),
+        SessionGitError::InvalidGroup => {
+            ApiError::bad_request("invalid_git_group", err.to_string())
+        }
+        SessionGitError::FileNotFound => ApiError::not_found("git_file_not_found", err.to_string()),
+        SessionGitError::NotUntrackedFile => {
+            ApiError::not_found("git_not_untracked_file", err.to_string())
+        }
+        SessionGitError::SymlinkRejected => {
+            ApiError::forbidden("git_symlink_rejected", err.to_string())
+        }
+        SessionGitError::NotRegularFile => {
+            ApiError::bad_request("git_not_regular_file", err.to_string())
+        }
+        SessionGitError::OutputTooLarge { .. } => {
+            ApiError::conflict("git_output_too_large", err.to_string())
+        }
+        SessionGitError::GitCommandFailed {
+            operation,
+            status,
+            stderr,
+        } => {
+            warn!(%operation, ?status, %stderr, "session git command failed");
+            match operation {
+                SessionGitOperation::Fetch => {
+                    ApiError::conflict("git_fetch_failed", err.to_string())
+                }
+                SessionGitOperation::Pull => ApiError::conflict("git_pull_failed", err.to_string()),
+                SessionGitOperation::Push => ApiError::conflict("git_push_failed", err.to_string()),
+                SessionGitOperation::RevParse
+                | SessionGitOperation::RevList
+                | SessionGitOperation::Status
+                | SessionGitOperation::DiffNumstat
+                | SessionGitOperation::Diff
+                | SessionGitOperation::Remote => {
+                    ApiError::internal("Git inspection failed on the server.")
+                }
+            }
+        }
+        SessionGitError::ReadFile(_)
+        | SessionGitError::SpawnGit { .. }
+        | SessionGitError::ReadGitOutput { .. } => {
+            error!(%err, "session git I/O operation failed");
+            ApiError::internal("Git operation failed on the server.")
+        }
+    }
+}

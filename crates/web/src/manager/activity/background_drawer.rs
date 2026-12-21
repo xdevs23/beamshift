@@ -8,8 +8,8 @@ use crate::manager::time_format::format_elapsed_ms;
 use crate::manager::tool_view::ToolRunStatus;
 use crate::styles::{GLASS_SHEET, ICON_BTN};
 
-use super::drawer_shell::{setup_modal_drawer_focus_and_keys, trigger_copy_with_feedback};
 use super::model::{ActivityBackgroundTask, background_status_label};
+use crate::drawer_shell::{setup_modal_drawer_focus_and_keys, trigger_copy_with_feedback};
 
 #[component]
 fn BackgroundDrawerHeader(

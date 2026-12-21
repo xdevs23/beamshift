@@ -15,9 +15,9 @@ pub(crate) use autolink::autolink_external_urls;
 
 use crate::api::{project_file_url, project_worktree_file_url};
 use crate::clipboard::write_text_to_clipboard;
+use crate::drawer_shell::COPY_FEEDBACK_MS;
 use crate::icons::{IconCheck, IconCopy};
 use crate::links::{LinkTarget, split_line_col_suffix};
-use crate::manager::COPY_FEEDBACK_MS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarkdownFileScope<'a> {

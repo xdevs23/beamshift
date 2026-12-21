@@ -7,6 +7,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlInputElement, KeyboardEvent, MouseEvent};
 
+use crate::git_panel::GitStatusTrigger;
 use crate::icons::{
     IconBell, IconBellOff, IconCheck, IconChevronDown, IconClose, IconGitFork, IconMessageSquare,
     IconPencil, IconSparkles,
@@ -109,6 +110,7 @@ pub(in crate::manager) fn StageUtilityBar(
                     view! {
                         <>
                             <SessionWorktreeSelector ctx=session_controls />
+                            <GitStatusTrigger />
                             <SessionsModeSwitcher
                                 active_mode=session_controls.sessions_mode
                                 terminal_count=session_controls.terminal_count

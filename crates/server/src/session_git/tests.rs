@@ -1,0 +1,912 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::error::Error;
+use std::fmt::{self, Write as _};
+use std::fs;
+use std::io;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use beamshift_contracts::{
+    GitDiffLineKindWire, GitFileChangeKindWire, GitFileGroupWire, GitHeadState, GitRepoStatus,
+    GitStatusResponse, GitSyncAction, GitSyncActionWire,
+};
+use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_core::worktree::{NewProjectWorktree, WorktreeId, WorktreeStore};
+use beamshift_store::{SqliteStore, StoreError};
+use uuid::Uuid;
+
+use super::process::redact_url_credentials;
+use super::{
+    SessionGitError, SessionGitOperation, SessionGitSyncLocks, read_file_diff, read_status,
+    run_sync,
+};
+use crate::api::ApiError;
+use crate::git_repos::{self, GitRepoError};
+use crate::session_git_api::{map_session_git_error, resolve_target_repo_dir};
+
+#[derive(Debug)]
+enum TestError {
+    Io(io::Error),
+    Store(StoreError),
+    GitRepo(GitRepoError),
+    SessionGit(SessionGitError),
+    Json(serde_json::Error),
+    Api {
+        status: StatusCode,
+        code: &'static str,
+    },
+    Command(String),
+    Assertion(&'static str),
+}
+
+impl fmt::Display for TestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(formatter),
+            Self::Store(err) => err.fmt(formatter),
+            Self::GitRepo(err) => err.fmt(formatter),
+            Self::SessionGit(err) => err.fmt(formatter),
+            Self::Json(err) => err.fmt(formatter),
+            Self::Api { status, code } => write!(formatter, "{status}: {code}"),
+            Self::Command(msg) => formatter.write_str(msg),
+            Self::Assertion(msg) => formatter.write_str(msg),
+        }
+    }
+}
+
+impl Error for TestError {}
+
+impl From<fmt::Error> for TestError {
+    fn from(err: fmt::Error) -> Self {
+        Self::Command(err.to_string())
+    }
+}
+
+impl From<io::Error> for TestError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<StoreError> for TestError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<GitRepoError> for TestError {
+    fn from(err: GitRepoError) -> Self {
+        Self::GitRepo(err)
+    }
+}
+
+impl From<SessionGitError> for TestError {
+    fn from(err: SessionGitError) -> Self {
+        Self::SessionGit(err)
+    }
+}
+
+impl From<serde_json::Error> for TestError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err)
+    }
+}
+
+impl From<ApiError> for TestError {
+    fn from(err: ApiError) -> Self {
+        Self::Api {
+            status: err.status_code(),
+            code: err.error_code(),
+        }
+    }
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self, io::Error> {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.path) {
+            eprintln!("failed to clean up temp dir {}: {err}", self.path.display());
+        }
+    }
+}
+
+fn git_command_output(dir: &Path, args: &[&str]) -> Result<std::process::Output, TestError> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(TestError::Command(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output)
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> Result<String, TestError> {
+    let output = git_command_output(dir, args)?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<(), TestError> {
+    let output = git_command_output(dir, args)?;
+    assert!(output.status.success());
+    Ok(())
+}
+
+fn run_git_expect_conflict(dir: &Path, args: &[&str]) -> Result<(), TestError> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .args(args)
+        .output()?;
+    if output.status.success() {
+        return Err(TestError::Assertion("expected merge conflict exit status"));
+    }
+    Ok(())
+}
+
+fn init_repo(dir: &Path, branch: &str) -> Result<(), TestError> {
+    run_git(dir, &["init", "-b", branch])
+}
+
+fn display_of(dir: &Path) -> String {
+    dir.to_string_lossy().into_owned()
+}
+
+#[test]
+fn non_git_directory_returns_non_git_status_and_rejects_sync() -> Result<(), TestError> {
+    let dir = TempDir::new("beamshift-session-git-plain")?;
+    fs::write(dir.path.join("notes.txt"), "hello\n")?;
+
+    let status = read_status(&dir.path, false, display_of(&dir.path))?;
+    assert!(!status.is_git_repo());
+    assert_eq!(status.repo, GitRepoStatus::NotGitRepo);
+    assert_eq!(status.repo_path_display, display_of(&dir.path));
+
+    let encoded = serde_json::to_string(&status)?;
+    let decoded: GitStatusResponse = serde_json::from_str(&encoded)?;
+    assert_eq!(decoded, status);
+
+    let fetch_err = run_sync(
+        &dir.path,
+        GitSyncAction::Fetch,
+        false,
+        display_of(&dir.path),
+    );
+    assert!(matches!(fetch_err, Err(SessionGitError::NotAGitRepo)));
+    Ok(())
+}
+
+#[test]
+fn unborn_repo_reports_unborn_head_and_diffs_staged_files() -> Result<(), TestError> {
+    let dir = TempDir::new("beamshift-session-git-unborn")?;
+    init_repo(&dir.path, "main")?;
+    fs::write(dir.path.join("hello.rs"), "fn main() {}\n")?;
+    fs::write(dir.path.join("draft.txt"), "wip\n")?;
+    run_git(&dir.path, &["add", "hello.rs"])?;
+
+    let status = read_status(&dir.path, true, display_of(&dir.path))?;
+    assert!(status.is_git_repo());
+    assert!(status.is_primary_worktree);
+    let repo = status
+        .as_repo()
+        .ok_or(TestError::Assertion("expected git repo snapshot"))?;
+    assert_eq!(
+        repo.head,
+        GitHeadState::Unborn {
+            branch: Some(String::from("main")),
+        }
+    );
+    assert_eq!(repo.staged.len(), 1);
+    assert_eq!(repo.staged[0].path, "hello.rs");
+    assert_eq!(repo.staged[0].kind, GitFileChangeKindWire::Added);
+    assert_eq!(repo.staged[0].additions, Some(1));
+    assert_eq!(repo.untracked.len(), 1);
+    assert_eq!(repo.untracked[0].path, "draft.txt");
+
+    let staged_diff = read_file_diff(&dir.path, "hello.rs", None, GitFileGroupWire::Staged)?;
+    assert_eq!(staged_diff.additions, 1);
+    assert_eq!(staged_diff.deletions, 0);
+    assert!(!staged_diff.hunks.is_empty());
+    Ok(())
+}
+
+#[test]
+fn detached_head_reports_oid_and_blocks_pull_and_push() -> Result<(), TestError> {
+    let dir = TempDir::new("beamshift-session-git-detached")?;
+    let remote_dir = TempDir::new("beamshift-session-git-detached-remote")?;
+    run_git(&remote_dir.path, &["init", "--bare"])?;
+
+    init_repo(&dir.path, "main")?;
+    fs::write(dir.path.join("README.md"), "first\n")?;
+    run_git(&dir.path, &["add", "README.md"])?;
+    run_git(&dir.path, &["commit", "-m", "initial"])?;
+    let remote_str = remote_dir.path.to_string_lossy().into_owned();
+    run_git(&dir.path, &["remote", "add", "origin", &remote_str])?;
+    let oid = git_output(&dir.path, &["rev-parse", "HEAD"])?;
+    run_git(&dir.path, &["checkout", "--detach", &oid])?;
+
+    let status = read_status(&dir.path, false, display_of(&dir.path))?;
+    let repo = status
+        .as_repo()
+        .ok_or(TestError::Assertion("expected git repo snapshot"))?;
+    assert_eq!(
+        repo.head,
+        GitHeadState::Detached {
+            short_sha: oid[..7].to_owned(),
+        }
+    );
+    assert!(repo.has_remote);
+
+    assert!(matches!(
+        run_sync(&dir.path, GitSyncAction::Pull, false, display_of(&dir.path)),
+        Err(SessionGitError::DetachedHead {
+            action: GitSyncAction::Pull
+        })
+    ));
+    assert!(matches!(
+        run_sync(&dir.path, GitSyncAction::Push, false, display_of(&dir.path)),
+        Err(SessionGitError::DetachedHead {
+            action: GitSyncAction::Push
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn handles_staged_unstaged_untracked_spaces_binary_and_symlink_rejection() -> Result<(), TestError>
+{
+    let dir = TempDir::new("beamshift-session-git-changes")?;
+    let outside = TempDir::new("beamshift-session-git-outside")?;
+    let secret_file = outside.path.join("secret.txt");
+    fs::write(&secret_file, "outside secret\n")?;
+
+    init_repo(&dir.path, "main")?;
+    fs::create_dir_all(dir.path.join("docs dir"))?;
+    fs::write(dir.path.join("docs dir/guide file.md"), "line 1\nline 2\n")?;
+    fs::write(dir.path.join("img.bin"), [0_u8, 159, 146, 150, 0, 1])?;
+    run_git(&dir.path, &["add", "."])?;
+    run_git(&dir.path, &["commit", "-m", "seed"])?;
+
+    fs::write(
+        dir.path.join("docs dir/guide file.md"),
+        "line 1\nline 2 staged\nline 3\n",
+    )?;
+    run_git(&dir.path, &["add", "docs dir/guide file.md"])?;
+    fs::write(
+        dir.path.join("docs dir/guide file.md"),
+        "line 1\nline 2 staged\nline 3\nline 4 unstaged\n",
+    )?;
+    fs::write(dir.path.join("img.bin"), [0_u8, 1, 2, 3, 4, 5])?;
+    fs::write(dir.path.join("new note.txt"), "alpha\nbeta\n")?;
+    fs::write(dir.path.join("raw.bin"), [0_u8, 255, 1, 2])?;
+    symlink(&secret_file, dir.path.join("escape-link.txt"))?;
+
+    let status = read_status(&dir.path, false, display_of(&dir.path))?;
+    let repo = status
+        .as_repo()
+        .ok_or(TestError::Assertion("expected git repo snapshot"))?;
+    assert_eq!(repo.staged.len(), 1);
+    assert_eq!(repo.staged[0].path, "docs dir/guide file.md");
+    assert_eq!(repo.staged[0].additions, Some(2));
+    assert_eq!(repo.staged[0].deletions, Some(1));
+
+    assert_eq!(repo.unstaged.len(), 2);
+    let spaced_unstaged = repo
+        .unstaged
+        .iter()
+        .find(|f| f.path == "docs dir/guide file.md")
+        .ok_or(TestError::Assertion("missing spaced unstaged file"))?;
+    assert_eq!(spaced_unstaged.additions, Some(1));
+    assert_eq!(spaced_unstaged.deletions, Some(0));
+
+    let bin_unstaged = repo
+        .unstaged
+        .iter()
+        .find(|f| f.path == "img.bin")
+        .ok_or(TestError::Assertion("missing binary unstaged file"))?;
+    assert!(bin_unstaged.binary);
+
+    let staged_diff = read_file_diff(
+        &dir.path,
+        "docs dir/guide file.md",
+        None,
+        GitFileGroupWire::Staged,
+    )?;
+    assert_eq!(staged_diff.additions, 2);
+    assert_eq!(staged_diff.deletions, 1);
+
+    let unstaged_diff = read_file_diff(
+        &dir.path,
+        "docs dir/guide file.md",
+        None,
+        GitFileGroupWire::Unstaged,
+    )?;
+    assert_eq!(unstaged_diff.additions, 1);
+    assert_eq!(unstaged_diff.deletions, 0);
+
+    let tracked_bin_diff = read_file_diff(&dir.path, "img.bin", None, GitFileGroupWire::Unstaged)?;
+    assert!(tracked_bin_diff.is_binary);
+
+    let untracked_diff =
+        read_file_diff(&dir.path, "new note.txt", None, GitFileGroupWire::Untracked)?;
+    assert!(!untracked_diff.is_binary);
+    assert_eq!(untracked_diff.additions, 2);
+    assert_eq!(untracked_diff.hunks.len(), 1);
+    assert_eq!(
+        untracked_diff.hunks[0].lines[0].kind,
+        GitDiffLineKindWire::Addition
+    );
+    assert_eq!(untracked_diff.hunks[0].lines[0].content, "alpha");
+
+    let untracked_bin = read_file_diff(&dir.path, "raw.bin", None, GitFileGroupWire::Untracked)?;
+    assert!(untracked_bin.is_binary);
+
+    let symlink_err = read_file_diff(
+        &dir.path,
+        "escape-link.txt",
+        None,
+        GitFileGroupWire::Untracked,
+    );
+    assert!(matches!(symlink_err, Err(SessionGitError::SymlinkRejected)));
+
+    for bad in [
+        "../secret.txt",
+        "/etc/passwd",
+        "",
+        "a/../b",
+        ".git/config",
+        "sub/.git/HEAD",
+        "a\\b",
+    ] {
+        let path_err = read_file_diff(&dir.path, bad, None, GitFileGroupWire::Untracked);
+        assert!(matches!(path_err, Err(SessionGitError::InvalidPath)));
+    }
+    Ok(())
+}
+
+#[test]
+fn handles_staged_renames_with_old_path_and_three_token_numstat() -> Result<(), TestError> {
+    let dir = TempDir::new("beamshift-session-git-rename")?;
+    init_repo(&dir.path, "main")?;
+    fs::write(
+        dir.path.join("old_name.txt"),
+        "line 1\nline 2\nline 3\nline 4\nline 5\n",
+    )?;
+    run_git(&dir.path, &["add", "old_name.txt"])?;
+    run_git(&dir.path, &["commit", "-m", "initial"])?;
+
+    run_git(&dir.path, &["mv", "old_name.txt", "new_name.txt"])?;
+    fs::write(
+        dir.path.join("new_name.txt"),
+        "line 1\nline 2\nline 3 edited\nline 4\nline 5\n",
+    )?;
+    run_git(&dir.path, &["add", "new_name.txt"])?;
+
+    let status = read_status(&dir.path, false, display_of(&dir.path))?;
+    let repo = status
+        .as_repo()
+        .ok_or(TestError::Assertion("expected git repo snapshot"))?;
+    assert_eq!(repo.staged.len(), 1);
+    let renamed = &repo.staged[0];
+    assert_eq!(renamed.path, "new_name.txt");
+    assert_eq!(renamed.old_path.as_deref(), Some("old_name.txt"));
+    assert_eq!(renamed.kind, GitFileChangeKindWire::Renamed);
+    assert_eq!(renamed.additions, Some(1));
+    assert_eq!(renamed.deletions, Some(1));
+
+    let rename_diff = read_file_diff(
+        &dir.path,
+        "new_name.txt",
+        renamed.old_path.as_deref(),
+        GitFileGroupWire::Staged,
+    )?;
+    assert_eq!(rename_diff.additions, 1);
+    assert_eq!(rename_diff.deletions, 1);
+    assert!(rename_diff.raw_diff.contains("rename from old_name.txt"));
+    assert!(rename_diff.raw_diff.contains("rename to new_name.txt"));
+    Ok(())
+}
+
+#[test]
+fn handles_unmerged_entries_and_combined_conflict_diff() -> Result<(), TestError> {
+    let dir = TempDir::new("beamshift-session-git-conflict")?;
+    init_repo(&dir.path, "main")?;
+    fs::write(dir.path.join("shared.txt"), "top\nmiddle\nbottom\n")?;
+    run_git(&dir.path, &["add", "shared.txt"])?;
+    run_git(&dir.path, &["commit", "-m", "base"])?;
+
+    run_git(&dir.path, &["checkout", "-b", "feature"])?;
+    fs::write(dir.path.join("shared.txt"), "top\nfrom feature\nbottom\n")?;
+    run_git(&dir.path, &["commit", "-am", "feature change"])?;
+
+    run_git(&dir.path, &["checkout", "main"])?;
+    fs::write(dir.path.join("shared.txt"), "top\nfrom main\nbottom\n")?;
+    run_git(&dir.path, &["commit", "-am", "main change"])?;
+
+    run_git_expect_conflict(&dir.path, &["merge", "feature"])?;
+
+    let status = read_status(&dir.path, false, display_of(&dir.path))?;
+    let repo = status
+        .as_repo()
+        .ok_or(TestError::Assertion("expected git repo snapshot"))?;
+    assert_eq!(repo.conflicts.len(), 1);
+    assert_eq!(repo.conflicts[0].path, "shared.txt");
+    assert_eq!(repo.conflicts[0].group, GitFileGroupWire::Conflict);
+    assert_eq!(repo.conflicts[0].kind, GitFileChangeKindWire::Conflict);
+
+    let conflict_diff = read_file_diff(&dir.path, "shared.txt", None, GitFileGroupWire::Conflict)?;
+    assert!(!conflict_diff.hunks.is_empty());
+    assert!(conflict_diff.hunks[0].header.starts_with("@@@ "));
+    assert!(
+        conflict_diff.hunks[0]
+            .lines
+            .iter()
+            .any(|line| line.content.starts_with("<<<<<<<"))
+    );
+    Ok(())
+}
+
+#[test]
+fn handles_literal_pathspecs_and_leading_dash_filenames() -> Result<(), TestError> {
+    let dir = TempDir::new("beamshift-session-git-literal")?;
+    init_repo(&dir.path, "main")?;
+
+    let dash_name = "-notes.md";
+    let glob_name = "glob*[1]?.txt";
+    fs::write(dir.path.join(dash_name), "first\n")?;
+    fs::write(dir.path.join(glob_name), "glob base\n")?;
+    fs::write(dir.path.join("globA1X.txt"), "distractor\n")?;
+    run_git(
+        &dir.path,
+        &["add", "--", dash_name, glob_name, "globA1X.txt"],
+    )?;
+    run_git(&dir.path, &["commit", "-m", "seed special filenames"])?;
+
+    fs::write(dir.path.join(dash_name), "first\nsecond\n")?;
+    fs::write(dir.path.join(glob_name), "glob base\nglob changed\n")?;
+    fs::write(dir.path.join("globA1X.txt"), "distractor\nchanged too\n")?;
+    fs::write(dir.path.join("-untracked.md"), "untracked dash\n")?;
+
+    let dash_diff = read_file_diff(&dir.path, dash_name, None, GitFileGroupWire::Unstaged)?;
+    assert_eq!(dash_diff.additions, 1);
+    assert_eq!(dash_diff.deletions, 0);
+
+    let glob_diff = read_file_diff(&dir.path, glob_name, None, GitFileGroupWire::Unstaged)?;
+    assert_eq!(glob_diff.additions, 1);
+    assert_eq!(glob_diff.deletions, 0);
+    assert!(!glob_diff.raw_diff.contains("globA1X.txt"));
+
+    let untracked_dash = read_file_diff(
+        &dir.path,
+        "-untracked.md",
+        None,
+        GitFileGroupWire::Untracked,
+    )?;
+    assert_eq!(untracked_dash.additions, 1);
+    assert_eq!(untracked_dash.hunks[0].lines[0].content, "untracked dash");
+    Ok(())
+}
+
+#[test]
+fn sets_truncated_flag_on_large_tracked_and_untracked_diffs() -> Result<(), TestError> {
+    let dir = TempDir::new("beamshift-session-git-truncation")?;
+    init_repo(&dir.path, "main")?;
+    fs::write(dir.path.join("tracked.txt"), "start\n")?;
+    run_git(&dir.path, &["add", "tracked.txt"])?;
+    run_git(&dir.path, &["commit", "-m", "seed"])?;
+
+    let mut many_lines = String::new();
+    for idx in 0..4_500 {
+        writeln!(many_lines, "line-{idx}")?;
+    }
+    fs::write(dir.path.join("tracked.txt"), &many_lines)?;
+    fs::write(dir.path.join("untracked-lines.txt"), &many_lines)?;
+    fs::write(dir.path.join("untracked-bytes.txt"), "a".repeat(600 * 1024))?;
+
+    let tracked_diff = read_file_diff(&dir.path, "tracked.txt", None, GitFileGroupWire::Unstaged)?;
+    assert!(tracked_diff.truncated);
+
+    let untracked_lines_diff = read_file_diff(
+        &dir.path,
+        "untracked-lines.txt",
+        None,
+        GitFileGroupWire::Untracked,
+    )?;
+    assert!(untracked_lines_diff.truncated);
+    assert_eq!(untracked_lines_diff.additions, 4_000);
+
+    let untracked_bytes_diff = read_file_diff(
+        &dir.path,
+        "untracked-bytes.txt",
+        None,
+        GitFileGroupWire::Untracked,
+    )?;
+    assert!(untracked_bytes_diff.truncated);
+    Ok(())
+}
+
+#[test]
+fn rejects_dot_git_tracked_and_ignored_files_on_untracked_group() -> Result<(), TestError> {
+    let dir = TempDir::new("beamshift-session-git-untracked-guard")?;
+    init_repo(&dir.path, "main")?;
+    fs::write(dir.path.join(".gitignore"), "ignored.log\n")?;
+    fs::write(dir.path.join("tracked.txt"), "committed\n")?;
+    run_git(&dir.path, &["add", ".gitignore", "tracked.txt"])?;
+    run_git(&dir.path, &["commit", "-m", "seed"])?;
+
+    fs::write(dir.path.join("ignored.log"), "secret log\n")?;
+
+    let dot_git_err = read_file_diff(&dir.path, ".git/config", None, GitFileGroupWire::Untracked);
+    assert!(matches!(dot_git_err, Err(SessionGitError::InvalidPath)));
+
+    let tracked_err = read_file_diff(&dir.path, "tracked.txt", None, GitFileGroupWire::Untracked);
+    assert!(matches!(
+        tracked_err,
+        Err(SessionGitError::NotUntrackedFile)
+    ));
+
+    let ignored_err = read_file_diff(&dir.path, "ignored.log", None, GitFileGroupWire::Untracked);
+    assert!(matches!(
+        ignored_err,
+        Err(SessionGitError::NotUntrackedFile)
+    ));
+    let api_err = map_session_git_error(&SessionGitError::NotUntrackedFile);
+    assert_eq!(api_err.status_code(), StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+struct SyncedClonePair {
+    bare: TempDir,
+    clone_a: TempDir,
+    clone_b: TempDir,
+}
+
+fn setup_synced_clone_pair() -> Result<SyncedClonePair, TestError> {
+    let bare = TempDir::new("beamshift-session-git-bare")?;
+    let clone_a = TempDir::new("beamshift-session-git-a")?;
+    let clone_b = TempDir::new("beamshift-session-git-b")?;
+
+    run_git(&bare.path, &["init", "--bare", "-b", "main"])?;
+    let bare_url = bare.path.to_string_lossy().into_owned();
+
+    init_repo(&clone_a.path, "main")?;
+    run_git(&clone_a.path, &["remote", "add", "origin", &bare_url])?;
+    fs::write(clone_a.path.join("app.txt"), "v1\n")?;
+    run_git(&clone_a.path, &["add", "app.txt"])?;
+    run_git(&clone_a.path, &["commit", "-m", "v1"])?;
+
+    let no_upstream_push = run_sync(
+        &clone_a.path,
+        GitSyncAction::Push,
+        false,
+        display_of(&clone_a.path),
+    );
+    assert!(matches!(
+        no_upstream_push,
+        Err(SessionGitError::NoUpstream {
+            action: GitSyncAction::Push
+        })
+    ));
+
+    run_git(&clone_a.path, &["push", "-u", "origin", "main"])?;
+    run_git(&clone_b.path, &["clone", &bare_url, "."])?;
+    Ok(SyncedClonePair {
+        bare,
+        clone_a,
+        clone_b,
+    })
+}
+
+#[test]
+fn real_bare_remote_fetch_pull_push_and_non_ff_failure() -> Result<(), TestError> {
+    let pair = setup_synced_clone_pair()?;
+    assert!(pair.bare.path.is_dir());
+    let clone_a = &pair.clone_a;
+    let clone_b = &pair.clone_b;
+
+    fs::write(clone_a.path.join("app.txt"), "v2\n")?;
+    run_git(&clone_a.path, &["add", "app.txt"])?;
+    run_git(&clone_a.path, &["commit", "-m", "v2"])?;
+
+    let status_before_push = read_status(&clone_a.path, false, display_of(&clone_a.path))?;
+    let repo_before_push = status_before_push
+        .as_repo()
+        .ok_or(TestError::Assertion("expected git repo snapshot"))?;
+    assert_eq!(repo_before_push.head.ahead(), 1);
+    assert_eq!(repo_before_push.head.behind(), 0);
+
+    let push_res = run_sync(
+        &clone_a.path,
+        GitSyncAction::Push,
+        false,
+        display_of(&clone_a.path),
+    )?;
+    assert_eq!(push_res.action, GitSyncActionWire::Push);
+    assert_eq!(push_res.message, "Pushed 1 commit to origin/main");
+    assert!(push_res.detail.is_some());
+    assert_eq!(
+        push_res
+            .status
+            .as_repo()
+            .ok_or(TestError::Assertion("expected repo"))?
+            .head
+            .ahead(),
+        0
+    );
+
+    let fetch_res = run_sync(
+        &clone_b.path,
+        GitSyncAction::Fetch,
+        false,
+        display_of(&clone_b.path),
+    )?;
+    assert_eq!(fetch_res.action, GitSyncActionWire::Fetch);
+    assert_eq!(fetch_res.message, "Fetched origin/main");
+    let after_fetch_repo = fetch_res
+        .status
+        .as_repo()
+        .ok_or(TestError::Assertion("expected repo"))?;
+    assert_eq!(after_fetch_repo.head.behind(), 1);
+    assert_eq!(after_fetch_repo.head.ahead(), 0);
+
+    let pull_res = run_sync(
+        &clone_b.path,
+        GitSyncAction::Pull,
+        false,
+        display_of(&clone_b.path),
+    )?;
+    assert_eq!(pull_res.action, GitSyncActionWire::Pull);
+    assert_eq!(pull_res.message, "Pulled 1 commit from origin/main");
+    assert_eq!(
+        pull_res
+            .status
+            .as_repo()
+            .ok_or(TestError::Assertion("expected repo"))?
+            .head
+            .behind(),
+        0
+    );
+    assert_eq!(fs::read_to_string(clone_b.path.join("app.txt"))?, "v2\n");
+
+    let noop_pull = run_sync(
+        &clone_b.path,
+        GitSyncAction::Pull,
+        false,
+        display_of(&clone_b.path),
+    )?;
+    assert_eq!(noop_pull.message, "Already up to date");
+    assert_eq!(
+        noop_pull.detail.as_deref(),
+        Some("Already up to date with origin/main.")
+    );
+    Ok(())
+}
+
+#[test]
+fn real_bare_remote_rejects_non_fast_forward_pull() -> Result<(), TestError> {
+    let pair = setup_synced_clone_pair()?;
+    assert!(pair.bare.path.is_dir());
+    let clone_a = &pair.clone_a;
+    let clone_b = &pair.clone_b;
+
+    fs::write(clone_a.path.join("a.txt"), "from a\n")?;
+    run_git(&clone_a.path, &["add", "a.txt"])?;
+    run_git(&clone_a.path, &["commit", "-m", "diverge a"])?;
+    let diverge_push = run_sync(
+        &clone_a.path,
+        GitSyncAction::Push,
+        false,
+        display_of(&clone_a.path),
+    )?;
+    assert_eq!(diverge_push.message, "Pushed 1 commit to origin/main");
+
+    fs::write(clone_b.path.join("b.txt"), "from b\n")?;
+    run_git(&clone_b.path, &["add", "b.txt"])?;
+    run_git(&clone_b.path, &["commit", "-m", "diverge b"])?;
+
+    let non_ff_pull = run_sync(
+        &clone_b.path,
+        GitSyncAction::Pull,
+        false,
+        display_of(&clone_b.path),
+    );
+    assert!(matches!(
+        non_ff_pull,
+        Err(SessionGitError::GitCommandFailed {
+            operation: SessionGitOperation::Pull,
+            ..
+        })
+    ));
+    let after_failed_pull = read_status(&clone_b.path, false, display_of(&clone_b.path))?;
+    let failed_repo = after_failed_pull
+        .as_repo()
+        .ok_or(TestError::Assertion("expected repo"))?;
+    assert!(failed_repo.conflicts.is_empty());
+    assert_eq!(failed_repo.head.ahead(), 1);
+    assert_eq!(failed_repo.head.behind(), 1);
+    Ok(())
+}
+
+#[test]
+fn target_repo_resolution_enforces_project_and_cross_project_worktree_containment()
+-> Result<(), TestError> {
+    let data = TempDir::new("beamshift-session-git-data")?;
+    let local_dir = TempDir::new("beamshift-session-git-local")?;
+    let store = SqliteStore::open(&data.path)?;
+
+    let local_project = store.create_project(&NewProject {
+        id: ProjectId::new("proj-local"),
+        name: String::from("Local"),
+        root_path: local_dir.path.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+
+    let resolved_local = resolve_target_repo_dir(&data.path, &store, &local_project.id, None)?;
+    assert_eq!(resolved_local.repo_dir, local_dir.path);
+    assert!(!resolved_local.is_primary_worktree);
+
+    let rejected_wt =
+        resolve_target_repo_dir(&data.path, &store, &local_project.id, Some("wt-any"));
+    let local_wt_err = rejected_wt
+        .err()
+        .ok_or(TestError::Assertion("expected local worktree rejection"))?;
+    assert_eq!(local_wt_err.status_code(), StatusCode::BAD_REQUEST);
+    assert_eq!(local_wt_err.error_code(), "worktrees_not_supported");
+
+    let alpha_project_id = ProjectId::new("proj-a");
+    let bare_alpha = git_repos::init_bare_repo(&data.path, &alpha_project_id, "main")?;
+    let alpha_project = store.create_project(&NewProject {
+        id: alpha_project_id.clone(),
+        name: String::from("Managed A"),
+        root_path: bare_alpha.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::ManagedGit,
+        remote_url: None,
+    })?;
+    let alpha_wt_id = WorktreeId::new("wt-a-primary");
+    let created_wt_alpha = git_repos::create_worktree(
+        &data.path,
+        &bare_alpha,
+        &alpha_project_id,
+        &alpha_wt_id,
+        "main",
+    )?;
+    let stored_wt_alpha = store.create_worktree(&NewProjectWorktree {
+        id: alpha_wt_id.clone(),
+        project_id: alpha_project_id.clone(),
+        name: String::from("main"),
+        branch: Some(String::from("main")),
+        path: created_wt_alpha.path.to_string_lossy().into_owned(),
+        is_primary: true,
+    })?;
+
+    let beta_project_id = ProjectId::new("proj-b");
+    let bare_beta = git_repos::init_bare_repo(&data.path, &beta_project_id, "main")?;
+    let beta_project = store.create_project(&NewProject {
+        id: beta_project_id.clone(),
+        name: String::from("Managed B"),
+        root_path: bare_beta.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::ManagedGit,
+        remote_url: None,
+    })?;
+    let beta_wt_id = WorktreeId::new("wt-b-primary");
+    let created_wt_beta = git_repos::create_worktree(
+        &data.path,
+        &bare_beta,
+        &beta_project_id,
+        &beta_wt_id,
+        "main",
+    )?;
+    let stored_wt_beta = store.create_worktree(&NewProjectWorktree {
+        id: beta_wt_id.clone(),
+        project_id: beta_project.id.clone(),
+        name: String::from("main"),
+        branch: Some(String::from("main")),
+        path: created_wt_beta.path.to_string_lossy().into_owned(),
+        is_primary: true,
+    })?;
+
+    let resolved_default = resolve_target_repo_dir(&data.path, &store, &alpha_project.id, None)?;
+    assert_eq!(resolved_default.repo_dir, created_wt_alpha.path);
+    assert!(resolved_default.is_primary_worktree);
+
+    let resolved_explicit = resolve_target_repo_dir(
+        &data.path,
+        &store,
+        &alpha_project.id,
+        Some(stored_wt_alpha.id.as_str()),
+    )?;
+    assert_eq!(resolved_explicit.repo_dir, created_wt_alpha.path);
+
+    let cross_project = resolve_target_repo_dir(
+        &data.path,
+        &store,
+        &alpha_project.id,
+        Some(stored_wt_beta.id.as_str()),
+    );
+    let cross_err = cross_project
+        .err()
+        .ok_or(TestError::Assertion("expected cross-project rejection"))?;
+    assert_eq!(cross_err.status_code(), StatusCode::NOT_FOUND);
+    assert_eq!(cross_err.error_code(), "worktree_not_found");
+    Ok(())
+}
+
+#[test]
+fn redacts_embedded_url_credentials_in_git_errors() {
+    assert_eq!(
+        redact_url_credentials(
+            "fatal: Authentication failed for 'https://alice:s3cr3t@git.example.com/org/repo.git/'"
+        ),
+        "fatal: Authentication failed for 'https://***@git.example.com/org/repo.git/'"
+    );
+    assert_eq!(
+        redact_url_credentials(
+            "remote: error accessing https://ghp_token123@github.com/org/repo.git"
+        ),
+        "remote: error accessing https://***@github.com/org/repo.git"
+    );
+    assert_eq!(
+        redact_url_credentials("fatal: could not read from https://git.example.com/org/repo.git"),
+        "fatal: could not read from https://git.example.com/org/repo.git"
+    );
+    assert_eq!(
+        redact_url_credentials("error: https://user@corp.com:p@ss@host.example/repo.git failed"),
+        "error: https://***@host.example/repo.git failed"
+    );
+}
+
+#[test]
+fn sync_lock_rejects_concurrent_sync_and_releases_after_guard_drop() -> Result<(), TestError> {
+    let dir = TempDir::new("beamshift-session-git-lock")?;
+    let locks = Arc::new(SessionGitSyncLocks::default());
+
+    let first_guard = locks.try_acquire(&dir.path)?;
+    let second_attempt = locks.try_acquire(&dir.path);
+    assert!(matches!(
+        second_attempt,
+        Err(SessionGitError::SyncAlreadyInFlight)
+    ));
+    let mapped = map_session_git_error(&SessionGitError::SyncAlreadyInFlight);
+    assert_eq!(mapped.status_code(), StatusCode::CONFLICT);
+    assert_eq!(mapped.error_code(), "git_sync_in_flight");
+
+    first_guard.release();
+    let reacquired = locks.try_acquire(&dir.path)?;
+    reacquired.release();
+    Ok(())
+}

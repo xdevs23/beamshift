@@ -3,6 +3,7 @@
 
 mod attachments;
 mod dashboard;
+mod git;
 mod harness;
 mod harness_consent;
 mod manager;
@@ -23,6 +24,12 @@ pub use dashboard::{
     HostSystemPill, HostVitalsSnapshot, SubsystemStateWire, VitalsHistoryPoint, VitalsSourceWire,
     VmGuestProcess, VmHealthStatusWire, VmObservabilityRecord, VmSubsystemCheck,
     VmSubsystemKindWire, WorkspaceAttentionSummary,
+};
+pub use git::{
+    GitChangedFileDto, GitDiffHunkDto, GitDiffLineDto, GitDiffLineKindWire, GitDiffQuery,
+    GitFileChangeKindWire, GitFileDiffResponse, GitFileGroupWire, GitHeadState, GitRepoSnapshot,
+    GitRepoStatus, GitStatusQuery, GitStatusResponse, GitSyncAction, GitSyncActionWire,
+    GitSyncRequest, GitSyncResponse,
 };
 pub use harness::{HarnessId, InvalidHarnessId, MAX_HARNESS_ID_LEN};
 pub use harness_consent::{

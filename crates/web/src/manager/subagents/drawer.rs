@@ -4,8 +4,8 @@ use leptos::html;
 use leptos::prelude::*;
 
 use crate::dom_events::update_rim_pointer;
+use crate::drawer_shell::setup_modal_drawer_focus_and_keys;
 use crate::icons::IconAlertCircle;
-use crate::manager::activity::setup_modal_drawer_focus_and_keys;
 use crate::manager::spine::SpineUiState;
 use crate::styles::GLASS_SHEET;
 

@@ -12,12 +12,13 @@ use beamshift_contracts::{
     CreateTaskRelationRequest, CreateTaskRequest, CreateTaskSnippetRequest, CreateWorktreeRequest,
     DashboardSnapshot, DecideBoardDraftRequest, DecideHostCommandRequest, FileShareLinkResponse,
     ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
-    HarnessConsentResponse, HarnessId, HeadlessSessionSummary, HealthStatus, HostCommandRecord,
-    HostCommandSnapshotRecord, ManagerCatalogResponse, ManagerConversationResponse,
-    ManagerConversationSettingsDto, ManagerSubagentDetailResponse, MilestoneDependencyRecord,
-    MilestoneRecord, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
-    ProjectWorktreeRecord, RecoverManagerTurnRequest, RecoverManagerTurnResponse,
-    RegenerateManagerTitleResponse, RenameManagerConversationRequest,
+    GitFileDiffResponse, GitFileGroupWire, GitStatusResponse, GitSyncAction, GitSyncRequest,
+    GitSyncResponse, HarnessConsentResponse, HarnessId, HeadlessSessionSummary, HealthStatus,
+    HostCommandRecord, HostCommandSnapshotRecord, ManagerCatalogResponse,
+    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerSubagentDetailResponse,
+    MilestoneDependencyRecord, MilestoneRecord, OpenScratchTabRequest, OpenTabRequest,
+    OpenTabResponse, ProjectRecord, ProjectWorktreeRecord, RecoverManagerTurnRequest,
+    RecoverManagerTurnResponse, RegenerateManagerTitleResponse, RenameManagerConversationRequest,
     RenameManagerConversationResponse, ResolveTaskRequestRequest, ScheduleDto,
     ScheduleListResponse, SendManagerMessageRequest, SendManagerMessageResponse,
     SendSlashCommandRequest, SendSlashCommandResponse, SetHarnessConsentRequest,
@@ -841,6 +842,74 @@ pub async fn update_schedule(
 pub async fn delete_schedule(schedule_id: i64) -> Result<(), ClientApiError> {
     let url = format!("/api/schedules/{schedule_id}");
     send_json::<()>("DELETE", &url, None).await
+}
+
+pub(crate) fn project_git_status_url(project_id: &str, worktree_id: Option<&str>) -> String {
+    let encoded_id = encode_path_segment(project_id);
+    match worktree_id.filter(|value| !value.is_empty()) {
+        Some(wt_id) => {
+            let encoded_wt = encode_path_segment(wt_id);
+            format!("/api/projects/{encoded_id}/git/status?worktree_id={encoded_wt}")
+        }
+        None => format!("/api/projects/{encoded_id}/git/status"),
+    }
+}
+
+pub(crate) fn project_git_diff_url(
+    project_id: &str,
+    worktree_id: Option<&str>,
+    path: &str,
+    old_path: Option<&str>,
+    group: GitFileGroupWire,
+) -> String {
+    let encoded_id = encode_path_segment(project_id);
+    let encoded_path = encode_path_segment(path);
+    let encoded_group = encode_path_segment(group.as_str());
+    let mut query = format!("path={encoded_path}&group={encoded_group}");
+    if let Some(wt_id) = worktree_id.filter(|value| !value.is_empty()) {
+        let encoded_wt = encode_path_segment(wt_id);
+        query.push_str("&worktree_id=");
+        query.push_str(&encoded_wt);
+    }
+    if let Some(old) = old_path.filter(|value| !value.is_empty()) {
+        let encoded_old = encode_path_segment(old);
+        query.push_str("&old_path=");
+        query.push_str(&encoded_old);
+    }
+    format!("/api/projects/{encoded_id}/git/diff?{query}")
+}
+
+pub(crate) fn project_git_sync_url(project_id: &str, action: GitSyncAction) -> String {
+    let encoded_id = encode_path_segment(project_id);
+    format!("/api/projects/{encoded_id}/git/{}", action.as_str())
+}
+
+pub async fn fetch_project_git_status(
+    project_id: &str,
+    worktree_id: Option<&str>,
+) -> Result<GitStatusResponse, ClientApiError> {
+    let url = project_git_status_url(project_id, worktree_id);
+    get_json(&url).await
+}
+
+pub async fn fetch_project_git_diff(
+    project_id: &str,
+    worktree_id: Option<&str>,
+    path: &str,
+    old_path: Option<&str>,
+    group: GitFileGroupWire,
+) -> Result<GitFileDiffResponse, ClientApiError> {
+    let url = project_git_diff_url(project_id, worktree_id, path, old_path, group);
+    get_json(&url).await
+}
+
+pub async fn run_project_git_sync(
+    project_id: &str,
+    action: GitSyncAction,
+    worktree_id: Option<String>,
+) -> Result<GitSyncResponse, ClientApiError> {
+    let url = project_git_sync_url(project_id, action);
+    receive_json("POST", &url, &GitSyncRequest { worktree_id }).await
 }
 
 async fn receive_json<B: Serialize, R: DeserializeOwned>(

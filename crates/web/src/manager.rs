@@ -52,6 +52,7 @@ use crate::client_state::{
     clear_chat_draft, load_chat_draft, load_chat_draft_extras, save_chat_draft,
     update_chat_draft_extras,
 };
+use crate::git_panel::{GitPanelCtx, bind_coding_session_git_context};
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote, IconTerminal,
@@ -111,7 +112,6 @@ use crate::voice_model_status::VoiceModelStatus;
 
 const SCROLL_PIN_THRESHOLD_PX: i32 = 48;
 const QUOTE_FLIP_TOP_THRESHOLD_PX: f64 = 110.0;
-pub(crate) const COPY_FEEDBACK_MS: i32 = 1_600;
 
 #[derive(Debug, Clone, PartialEq)]
 struct QuoteSelection {
@@ -706,6 +706,29 @@ impl ActionCtx {
             && self.role.syncs_url_conversation_id()
         {
             setup_session_url_sync(self, sp.url_state, set_url_state);
+        }
+        if self.role == ChatSurfaceRole::CodingSession
+            && let Some(git_panel) = use_context::<GitPanelCtx>()
+        {
+            let active_wt = self.worktree_id;
+            let pending_wt = self.pending_worktree;
+            let session_props = self.session_props;
+            let resolved_worktree = Memo::new(move |_| {
+                active_wt.get().or_else(|| {
+                    session_props.and_then(|sp| {
+                        let managed = sp.is_managed_git.get();
+                        sp.worktrees.with(|list| {
+                            pending_wt
+                                .with(|choice| choice.to_create_worktree_fields(managed, list).0)
+                        })
+                    })
+                })
+            });
+            bind_coding_session_git_context(
+                git_panel,
+                resolved_worktree,
+                self.thread.active_working,
+            );
         }
         let initial_pid = self.thread.project_id.get_untracked();
         if !initial_pid.is_empty() {

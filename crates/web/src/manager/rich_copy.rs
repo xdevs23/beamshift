@@ -13,7 +13,7 @@ use crate::clipboard::{
 use crate::icons::{IconCheck, IconCopy};
 use crate::markdown_html::markdown_to_sanitized_html;
 
-use super::COPY_FEEDBACK_MS;
+use crate::drawer_shell::COPY_FEEDBACK_MS;
 
 const COPY_BUTTON_ARIA_LABEL: &str = "Copy reply";
 const COPY_ACTION_HINT: &str = "Click: copy Markdown \u{00b7} Ctrl/Cmd+Click: copy formatted text";

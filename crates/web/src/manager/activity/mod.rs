@@ -2,7 +2,6 @@
 
 mod background_drawer;
 mod background_panel;
-mod drawer_shell;
 mod extract;
 mod filter_bar;
 mod model;
@@ -35,10 +34,6 @@ use extract::{extract_background_tasks, partition_subagents};
 use model::{ActivityConcern, ActivityTrayState, active_concerns};
 use strip::ActivityLiveStrip;
 use tray::ActivityTray;
-
-pub(in crate::manager) use drawer_shell::{
-    setup_modal_drawer_focus_and_keys, trigger_copy_with_feedback,
-};
 
 const ELAPSED_TICK_MS: i32 = 1_000;
 

@@ -59,6 +59,8 @@ use crate::mcp_server;
 use crate::opening_tabs::OpeningTabs;
 use crate::schedules_api;
 use crate::scratch_cleanup::ScratchCleanup;
+use crate::session_git::SessionGitSyncLocks;
+use crate::session_git_api;
 use crate::subagent_api;
 use crate::subagent_manager::SubagentManager;
 use crate::term_ws;
@@ -76,6 +78,7 @@ pub struct ServerContext {
     pub daemon: Arc<DaemonClient>,
     pub vm_attach_lock: Arc<Mutex<()>>,
     pub project_lifecycle_lock: Arc<Mutex<()>>,
+    pub git_sync_locks: Arc<SessionGitSyncLocks>,
     pub host_command_conclusions: Arc<Mutex<()>>,
     pub host_command_tasks: TaskTracker,
     pub scratch_cleanup: Arc<ScratchCleanup>,
@@ -146,6 +149,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
             "/api/projects/{id}/worktrees/{worktree_id}/files/{*rel_path}",
             get(files_api::serve_worktree_file),
         )
+        .merge(session_git_api::routes())
         .route("/api/projects/{id}/tabs", post(api::open_tab))
         .route("/api/scratch/tabs", post(api::open_scratch_tab))
         .route(

@@ -57,6 +57,8 @@ mod scheduler;
 mod schedules_api;
 mod scratch;
 mod scratch_cleanup;
+mod session_git;
+mod session_git_api;
 mod staged_attachment_store;
 mod subagent_api;
 mod subagent_manager;
@@ -318,6 +320,7 @@ async fn initialize_runtime(
         daemon: connected.daemon,
         vm_attach_lock: Arc::new(Mutex::new(())),
         project_lifecycle_lock: Arc::new(Mutex::new(())),
+        git_sync_locks: Arc::new(session_git::SessionGitSyncLocks::default()),
         host_command_conclusions: connected.host_command_conclusions,
         host_command_tasks: host_command_tasks.clone(),
         scratch_cleanup: connected.scratch_cleanup,

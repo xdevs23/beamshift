@@ -546,6 +546,7 @@ impl StopVmRouteFixture {
             daemon: Arc::new(daemon),
             vm_attach_lock: Arc::new(Mutex::new(())),
             project_lifecycle_lock: Arc::new(Mutex::new(())),
+            git_sync_locks: Arc::new(crate::session_git::SessionGitSyncLocks::default()),
             host_command_conclusions: Arc::new(Mutex::new(())),
             host_command_tasks: TaskTracker::new(),
             scratch_cleanup: Arc::new(ScratchCleanup::new(Arc::clone(&store))),

@@ -167,9 +167,15 @@
   --bar-track: var(--base-280);
   --divider: color-mix(in oklch, var(--base-994) 9%, transparent);
   --diff-add-bg: color-mix(in oklch, var(--sage-560) 12%, transparent);
+  --diff-add-gutter: color-mix(in oklch, var(--sage-560) 16%, transparent);
   --diff-add-sign: var(--sage-740);
   --diff-del-bg: color-mix(in oklch, var(--coral-560) 13%, transparent);
+  --diff-del-gutter: color-mix(in oklch, var(--coral-560) 17%, transparent);
   --diff-del-sign: var(--coral-700);
+  --diff-hunk-bg: color-mix(in oklch, var(--glacier-720) 8%, transparent);
+  --diff-hunk-text: var(--glacier-720);
+  --diff-conflict-bg: color-mix(in oklch, var(--honey-780) 13%, transparent);
+  --diff-conflict-text: var(--honey-780);
   --req-surface: color-mix(in oklch, var(--warn) 6%, var(--well));
   --dock-top: color-mix(in oklch, var(--base-145) 92%, transparent);
   --dock-fill: color-mix(in oklch, var(--base-118) 88%, transparent);
@@ -278,9 +284,15 @@
     --bar-track: var(--base-840);
     --divider: color-mix(in oklch, var(--base-000) 9%, transparent);
     --diff-add-bg: color-mix(in oklch, var(--sage-560) 11%, transparent);
+    --diff-add-gutter: color-mix(in oklch, var(--sage-560) 16%, transparent);
     --diff-add-sign: var(--sage-450);
     --diff-del-bg: color-mix(in oklch, var(--coral-500) 10%, transparent);
+    --diff-del-gutter: color-mix(in oklch, var(--coral-500) 15%, transparent);
     --diff-del-sign: var(--coral-500);
+    --diff-hunk-bg: color-mix(in oklch, var(--glacier-440) 8%, transparent);
+    --diff-hunk-text: var(--glacier-440);
+    --diff-conflict-bg: color-mix(in oklch, var(--honey-520) 12%, transparent);
+    --diff-conflict-text: var(--honey-520);
     --req-surface: color-mix(in oklch, var(--warn) 7%, var(--surface));
     --type-bug: oklch(50.0% 0.165 28);
     --type-bug-bg: color-mix(in oklch, var(--type-bug) 11%, transparent);
@@ -387,9 +399,15 @@
   --bar-track: var(--base-840);
   --divider: color-mix(in oklch, var(--base-000) 9%, transparent);
   --diff-add-bg: color-mix(in oklch, var(--sage-560) 11%, transparent);
+  --diff-add-gutter: color-mix(in oklch, var(--sage-560) 16%, transparent);
   --diff-add-sign: var(--sage-450);
   --diff-del-bg: color-mix(in oklch, var(--coral-500) 10%, transparent);
+  --diff-del-gutter: color-mix(in oklch, var(--coral-500) 15%, transparent);
   --diff-del-sign: var(--coral-500);
+  --diff-hunk-bg: color-mix(in oklch, var(--glacier-440) 8%, transparent);
+  --diff-hunk-text: var(--glacier-440);
+  --diff-conflict-bg: color-mix(in oklch, var(--honey-520) 12%, transparent);
+  --diff-conflict-text: var(--honey-520);
   --req-surface: color-mix(in oklch, var(--warn) 7%, var(--surface));
   --type-bug: oklch(50.0% 0.165 28);
   --type-bug-bg: color-mix(in oklch, var(--type-bug) 11%, transparent);
@@ -504,9 +522,15 @@
   --color-bar-track: var(--bar-track);
   --color-divider: var(--divider);
   --color-diff-add-bg: var(--diff-add-bg);
+  --color-diff-add-gutter: var(--diff-add-gutter);
   --color-diff-add-sign: var(--diff-add-sign);
   --color-diff-del-bg: var(--diff-del-bg);
+  --color-diff-del-gutter: var(--diff-del-gutter);
   --color-diff-del-sign: var(--diff-del-sign);
+  --color-diff-hunk-bg: var(--diff-hunk-bg);
+  --color-diff-hunk-text: var(--diff-hunk-text);
+  --color-diff-conflict-bg: var(--diff-conflict-bg);
+  --color-diff-conflict-text: var(--diff-conflict-text);
   --color-req-surface: var(--req-surface);
   --color-type-bug: var(--type-bug);
   --color-type-bug-bg: var(--type-bug-bg);
@@ -1478,6 +1502,173 @@ body[data-dragging-project] * {
     }
   }
 
+  .bs-git-drawer {
+    position: fixed;
+    top: 12px;
+    right: 12px;
+    bottom: 64px;
+    width: min(1040px, calc(100vw - 24px));
+    border-radius: 16px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition: width 190ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .bs-git-drawer.is-compact {
+    width: min(450px, calc(100vw - 24px));
+  }
+  .bs-git-drawer.is-compact .bs-git-head {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+  .bs-git-drawer.is-compact .bs-git-head-left {
+    order: 1;
+    flex: 1 1 200px;
+  }
+  .bs-git-drawer.is-compact .bs-git-head-end {
+    order: 2;
+  }
+  .bs-git-drawer.is-compact .bs-git-actions {
+    order: 3;
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .bs-git-drawer.is-compact .bs-git-sync-btn {
+    justify-content: center;
+  }
+  .bs-git-file-rail {
+    width: 304px;
+    flex: none;
+    border-right: 1px solid var(--divider);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .bs-git-drawer.is-compact .bs-git-file-rail {
+    width: 100%;
+    border-right: 0;
+  }
+  .bs-git-diff-back {
+    display: none;
+  }
+  @media (max-width: 820px) {
+    .bs-git-drawer,
+    .bs-git-drawer.is-compact {
+      top: calc(var(--mobile-top-bar-h) + 6px);
+      right: 8px;
+      left: 8px;
+      bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+      width: auto;
+    }
+    .bs-git-file-rail {
+      width: 100%;
+      border-right: 0;
+    }
+    .bs-git-drawer.is-mobile-diff .bs-git-file-rail {
+      display: none;
+    }
+    .bs-git-drawer:not(.is-mobile-diff) .bs-git-diff-pane {
+      display: none;
+    }
+    .bs-git-diff-back {
+      display: inline-flex;
+    }
+    .bs-git-diff-close-desktop {
+      display: none;
+    }
+  }
+
+  .bs-diff-table {
+    width: 100%;
+    min-width: max-content;
+    border-collapse: collapse;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.58;
+    font-variant-numeric: tabular-nums;
+  }
+  .bs-diff-table td {
+    padding: 0;
+    vertical-align: top;
+    white-space: pre;
+  }
+  .bs-diff-num {
+    width: 44px;
+    min-width: 44px;
+    padding: 0 8px !important;
+    text-align: right;
+    color: var(--text-faint);
+    user-select: none;
+    border-right: 1px solid var(--divider);
+  }
+  .bs-diff-sign {
+    width: 22px;
+    min-width: 22px;
+    text-align: center;
+    color: var(--text-faint);
+    user-select: none;
+  }
+  .bs-diff-code {
+    padding: 0 16px 0 4px !important;
+    color: var(--text);
+  }
+  .bs-diff-table tr.is-hunk td {
+    background: var(--diff-hunk-bg);
+    color: var(--diff-hunk-text);
+    padding-top: 4px !important;
+    padding-bottom: 4px !important;
+    font-size: 11.4px;
+  }
+  .bs-diff-table tr.is-add td.bs-diff-num {
+    background: var(--diff-add-gutter);
+    color: var(--diff-add-sign);
+  }
+  .bs-diff-table tr.is-add td.bs-diff-sign,
+  .bs-diff-table tr.is-add td.bs-diff-code {
+    background: var(--diff-add-bg);
+  }
+  .bs-diff-table tr.is-add td.bs-diff-sign {
+    color: var(--diff-add-sign);
+    font-weight: 600;
+  }
+  .bs-diff-table tr.is-add td.bs-diff-code {
+    color: var(--text-strong);
+  }
+  .bs-diff-table tr.is-del td.bs-diff-num {
+    background: var(--diff-del-gutter);
+    color: var(--diff-del-sign);
+  }
+  .bs-diff-table tr.is-del td.bs-diff-sign,
+  .bs-diff-table tr.is-del td.bs-diff-code {
+    background: var(--diff-del-bg);
+  }
+  .bs-diff-table tr.is-del td.bs-diff-sign {
+    color: var(--diff-del-sign);
+    font-weight: 600;
+  }
+  .bs-diff-table tr.is-meta td {
+    color: var(--text-faint);
+    font-style: italic;
+  }
+  .bs-diff-table tr.is-conflict td {
+    background: var(--diff-conflict-bg);
+    color: var(--diff-conflict-text);
+    font-weight: 600;
+  }
+  @media (max-width: 820px) {
+    .bs-diff-num {
+      width: 34px;
+      min-width: 34px;
+      padding: 0 5px !important;
+      font-size: 11px;
+    }
+    .bs-diff-table {
+      font-size: 11.4px;
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .bs-rim-card,
     .bs-rim-card::before,
@@ -1491,7 +1682,8 @@ body[data-dragging-project] * {
     .bs-search-field,
     .bs-scroll-fade,
     .bs-progress-fill,
-    .bs-progress-rail:empty::after {
+    .bs-progress-rail:empty::after,
+    .bs-git-drawer {
       transition: none !important;
     }
     .bs-shimmer-live {

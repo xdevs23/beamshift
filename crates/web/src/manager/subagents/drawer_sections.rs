@@ -11,12 +11,12 @@ use leptos::prelude::*;
 
 use crate::chat_role::ChatSurfaceRole;
 use crate::dom_events::update_rim_pointer;
+use crate::drawer_shell::trigger_copy_with_feedback;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconArrowLeft, IconBot, IconCheck, IconChevronRight, IconCircleCheck,
     IconClose, IconCopy, IconFolder,
 };
-use crate::manager::activity::trigger_copy_with_feedback;
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
 use crate::markdown::{MarkdownFileScope, render_markdown};
 use crate::styles::ICON_BTN;

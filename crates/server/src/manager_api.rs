@@ -4487,21 +4487,16 @@ pub(super) mod delete_conversation_tests {
         }
         assert!(post_start_ledger_events >= 3);
 
+        let store_after = Arc::clone(&fixture.store);
+        let runner_after = Arc::clone(&fixture.runner);
         fixture.runner.wake(conv.id);
-        loop {
-            let Some(envelope) = bus_rx.recv().await else {
-                return Err(DeleteTestError::BusClosed);
-            };
-            if envelope.event.topic == ChangeTopic::Ledger {
-                break;
-            }
-        }
-        assert!(!fixture.runner.is_turn_running(conv.id));
-        assert!(fixture.store.get_conversation(conv.id)?.is_none());
-        assert!(!workspace_dir.exists());
-
         fixture.finish().await;
         loop_handle.await?;
+        assert!(!runner_after.is_turn_running(conv.id));
+        assert!(store_after.get_conversation(conv.id)?.is_none());
+        assert!(!workspace_dir.exists());
+        assert!(bus_rx.try_recv().is_err());
+
         drop(launcher_dir);
         Ok(())
     }

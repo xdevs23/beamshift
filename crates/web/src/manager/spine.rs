@@ -291,7 +291,6 @@ enum TurnItem {
     Assistant {
         key: String,
         segments: Vec<AssistantSegment>,
-        copy_text: String,
     },
     ModelSwitch {
         key: String,
@@ -806,14 +805,9 @@ fn KeyedTurnSlot(
                     />
                 }
                 .into_any(),
-                TurnItem::Assistant {
-                    segments,
-                    copy_text,
-                    ..
-                } => view! {
+                TurnItem::Assistant { segments, .. } => view! {
                     <AssistantTurnItem
                         segments=segments
-                        copy_text=copy_text
                         show_working=show_working_row
                         inline_working=inline_working
                         run_status=run_status
@@ -1794,22 +1788,44 @@ fn SlashCommandItem(name: String, args: String, harness: String) -> impl IntoVie
     }
 }
 
-fn copy_button_segment_index(segments: &[AssistantSegment], copy_text: &str) -> Option<usize> {
-    if copy_text.trim().is_empty() {
+fn segment_copy_text(segment: &AssistantSegment) -> Option<&str> {
+    match segment {
+        AssistantSegment::Prose { content, .. }
+        | AssistantSegment::CommandOutput { content, .. }
+            if !content.trim().is_empty() =>
+        {
+            Some(content.as_str())
+        }
+        AssistantSegment::Spine(_)
+        | AssistantSegment::Prose { .. }
+        | AssistantSegment::CommandOutput { .. } => None,
+    }
+}
+
+fn final_copy_target(segments: &[AssistantSegment]) -> Option<(usize, String)> {
+    let end_idx = segments
+        .iter()
+        .rposition(|segment| segment_copy_text(segment).is_some())?;
+    let mut start_idx = end_idx;
+    while start_idx > 0 {
+        if matches!(segments[start_idx - 1], AssistantSegment::Spine(_)) {
+            break;
+        }
+        start_idx -= 1;
+    }
+    let parts: Vec<&str> = segments[start_idx..=end_idx]
+        .iter()
+        .filter_map(segment_copy_text)
+        .collect();
+    if parts.is_empty() {
         return None;
     }
-    segments.iter().rposition(|segment| {
-        matches!(
-            segment,
-            AssistantSegment::Prose { .. } | AssistantSegment::CommandOutput { .. }
-        )
-    })
+    Some((end_idx, parts.join("\n\n")))
 }
 
 #[component]
 fn AssistantTurnItem(
     segments: Vec<AssistantSegment>,
-    copy_text: String,
     show_working: Memo<bool>,
     inline_working: Memo<Option<InlineWorkingStatus>>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
@@ -1823,7 +1839,9 @@ fn AssistantTurnItem(
     show_toast: Callback<(String, bool)>,
     subagents: Option<SubagentSpineContext>,
 ) -> impl IntoView {
-    let copy_idx = copy_button_segment_index(&segments, &copy_text);
+    let copy_target = final_copy_target(&segments);
+    let copy_idx = copy_target.as_ref().map(|(idx, _)| *idx);
+    let copy_text = copy_target.map(|(_, text)| text);
 
     let segment_count = segments.len();
     let ends_with_spine = matches!(segments.last(), Some(AssistantSegment::Spine(_)));
@@ -1854,7 +1872,8 @@ fn AssistantTurnItem(
                         }
                         .into_any(),
                         AssistantSegment::Prose { content, streaming } => {
-                            let trailing_copy = (copy_idx == Some(idx)).then(|| copy_text.clone());
+                            let trailing_copy =
+                                (copy_idx == Some(idx)).then(|| copy_text.clone()).flatten();
                             view! {
                                 <div class="min-w-0 flex flex-col gap-1.5">
                                     {move || {
@@ -1882,7 +1901,8 @@ fn AssistantTurnItem(
                             .into_any()
                         }
                         AssistantSegment::CommandOutput { content, is_error } => {
-                            let trailing_copy = (copy_idx == Some(idx)).then(|| copy_text.clone());
+                            let trailing_copy =
+                                (copy_idx == Some(idx)).then(|| copy_text.clone()).flatten();
                             let pre_cls = if is_error {
                                 "m-0 min-w-0 rounded-[12px] bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)] px-3.5 py-2.5 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-[1.55] text-danger-text focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                             } else {
@@ -2404,7 +2424,6 @@ struct TurnBuilder {
     turns: Vec<TurnItem>,
     segments: Vec<AssistantSegment>,
     trace: Vec<RawTraceEntry>,
-    copy: Vec<String>,
     active_key: String,
     seen_calls: HashSet<String>,
     stream_id_seq: i64,
@@ -2445,7 +2464,6 @@ impl TurnBuilder {
             self.turns.push(TurnItem::Assistant {
                 key,
                 segments: std::mem::take(&mut self.segments),
-                copy_text: std::mem::take(&mut self.copy).join("\n\n"),
             });
         }
         self.turn_thinking_ordinal = 0;
@@ -2575,7 +2593,6 @@ impl TurnBuilder {
         };
         self.ensure_key(format!("a-{block_id}"));
         self.flush_trace();
-        self.copy.push(effective_content.clone());
         self.segments.push(AssistantSegment::CommandOutput {
             content: effective_content,
             is_error,
@@ -2598,7 +2615,6 @@ impl TurnBuilder {
                 self.ensure_key(format!("a-{}", block.id));
                 self.flush_trace();
                 if !content.is_empty() {
-                    self.copy.push(content.clone());
                     self.segments.push(AssistantSegment::Prose {
                         content: content.clone(),
                         streaming: false,
@@ -2731,7 +2747,6 @@ impl TurnBuilder {
             ManagerStreamKind::Text => {
                 self.flush_trace();
                 if !tail.content.is_empty() {
-                    self.copy.push(tail.content.clone());
                     self.segments.push(AssistantSegment::Prose {
                         content: tail.content.clone(),
                         streaming: true,
@@ -3024,7 +3039,7 @@ mod tests {
     };
 
     use super::{
-        AssistantSegment, SpineNode, TurnItem, build_turns_with_running, copy_button_segment_index,
+        AssistantSegment, SpineNode, TurnItem, build_turns_with_running, final_copy_target,
         format_compaction_reason, format_model_switch_labels, segment_has_active_indicator,
     };
 
@@ -4624,13 +4639,15 @@ mod tests {
         let TurnItem::Assistant {
             key: out_key,
             segments: out_segments,
-            copy_text: out_copy,
         } = &turns[2]
         else {
             return Err("expected assistant turn for command output");
         };
         assert_eq!(out_key, "a-12");
-        assert_eq!(out_copy, "Context usage: 18%");
+        assert_eq!(
+            final_copy_target(out_segments),
+            Some((0, String::from("Context usage: 18%")))
+        );
         assert_eq!(
             out_segments.as_slice(),
             &[AssistantSegment::CommandOutput {
@@ -4650,13 +4667,15 @@ mod tests {
         let TurnItem::Assistant {
             key: err_key,
             segments: err_segments,
-            copy_text: err_copy,
         } = &turns[4]
         else {
             return Err("expected assistant turn for error output and turn error");
         };
         assert_eq!(err_key, "a-14");
-        assert_eq!(err_copy, "fatal: not a git repository");
+        assert_eq!(
+            final_copy_target(err_segments),
+            Some((0, String::from("fatal: not a git repository")))
+        );
         let [
             AssistantSegment::CommandOutput {
                 content,
@@ -5048,13 +5067,15 @@ mod tests {
         let TurnItem::Assistant {
             key: err_key,
             segments: err_segments,
-            copy_text: err_copy,
         } = &turns[3]
         else {
             return Err("expected assistant turn for empty error command output");
         };
         assert_eq!(err_key, "a-24");
-        assert_eq!(err_copy, "Command failed.");
+        assert_eq!(
+            final_copy_target(err_segments),
+            Some((0, String::from("Command failed.")))
+        );
         assert_eq!(
             err_segments.as_slice(),
             &[AssistantSegment::CommandOutput {
@@ -5133,14 +5154,7 @@ mod tests {
         ];
 
         let running_turns = build_turns_with_running(&blocks, &[], true);
-        let [
-            TurnItem::Assistant {
-                segments,
-                copy_text,
-                ..
-            },
-        ] = running_turns.as_slice()
-        else {
+        let [TurnItem::Assistant { segments, .. }] = running_turns.as_slice() else {
             return Err("expected single assistant turn while running");
         };
         assert_eq!(segments.len(), 3);
@@ -5152,7 +5166,10 @@ mod tests {
             segment_has_active_indicator(&segments[2]),
             "latest trailing command must stay live while turn is running"
         );
-        assert_eq!(copy_button_segment_index(segments, copy_text), Some(1));
+        assert_eq!(
+            final_copy_target(segments),
+            Some((1, String::from("Checked both files.")))
+        );
 
         let finished_turns = build_turns_with_running(&blocks, &[], false);
         let [
@@ -5243,5 +5260,48 @@ mod tests {
             "parallel unfinished tool must remain running when sibling finishes or model switches"
         );
         Ok(())
+    }
+
+    #[test]
+    fn final_copy_target_copies_only_the_last_response_not_earlier_progress_updates() {
+        let segments = vec![
+            AssistantSegment::Prose {
+                content: String::from("Inspecting config..."),
+                streaming: false,
+            },
+            AssistantSegment::Spine(Vec::new()),
+            AssistantSegment::Prose {
+                content: String::from("Running tests..."),
+                streaming: false,
+            },
+            AssistantSegment::Spine(Vec::new()),
+            AssistantSegment::Prose {
+                content: String::from("Final summary part 1."),
+                streaming: false,
+            },
+            AssistantSegment::Prose {
+                content: String::from("Final summary part 2."),
+                streaming: false,
+            },
+            AssistantSegment::Spine(Vec::new()),
+        ];
+
+        assert_eq!(
+            final_copy_target(&segments),
+            Some((
+                5,
+                String::from("Final summary part 1.\n\nFinal summary part 2.")
+            ))
+        );
+        assert_eq!(
+            final_copy_target(&[
+                AssistantSegment::Spine(Vec::new()),
+                AssistantSegment::Prose {
+                    content: String::from("   "),
+                    streaming: false,
+                },
+            ]),
+            None
+        );
     }
 }

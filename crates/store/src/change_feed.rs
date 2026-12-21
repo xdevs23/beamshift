@@ -54,6 +54,9 @@ impl TableChange {
                 Some(ChangeTopic::Catalog)
             }
             "schedules" => Some(ChangeTopic::Schedules),
+            "roles" | "access_links" | "role_permission_ledger" | "project_permission_ledger" => {
+                Some(ChangeTopic::Access)
+            }
             table if table.starts_with("block_") => Some(ChangeTopic::Ledger),
             _ => None,
         }

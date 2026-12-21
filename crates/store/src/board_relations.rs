@@ -19,6 +19,7 @@ pub(crate) fn insert_task_relation(
     transaction: &Transaction<'_>,
     input: &NewTaskRelation,
     guard: Option<&TaskWriteGuard>,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<TaskRelation, StoreError> {
     let (from_task, to_task) = resolve_relation_endpoints(transaction, input, guard)?;
@@ -67,13 +68,12 @@ pub(crate) fn insert_task_relation(
     }
 
     let relation_id = TaskRelationId::new(transaction.last_insert_rowid());
-    let actor = guard.map_or_else(BoardEventActor::user, |active| active.actor.clone());
     record_task_relation_event(
         transaction,
         &input.project_id,
         &from_task,
         &to_task,
-        &actor,
+        actor,
         format!(
             "Added relation: {} {} {}",
             from_task_id.display_key(),
@@ -129,6 +129,7 @@ pub(crate) fn remove_task_relation(
     transaction: &Transaction<'_>,
     id: TaskRelationId,
     guard: Option<&TaskWriteGuard>,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<Option<TaskRelation>, StoreError> {
     let existing = transaction
@@ -170,13 +171,12 @@ pub(crate) fn remove_task_relation(
     if deleted == 0 {
         return Ok(None);
     }
-    let actor = guard.map_or_else(BoardEventActor::user, |active| active.actor.clone());
     record_task_relation_event(
         transaction,
         &rel.project_id,
         &from_task,
         &to_task,
-        &actor,
+        actor,
         format!(
             "Removed relation: {} {} {}",
             rel.from_task_id.display_key(),
@@ -191,6 +191,7 @@ pub(crate) fn remove_task_relation(
 pub(crate) fn insert_milestone_dependency(
     transaction: &Transaction<'_>,
     input: &NewMilestoneDependency,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<MilestoneDependency, StoreError> {
     ensure_project_exists(transaction, &input.project_id)?;
@@ -248,14 +249,13 @@ pub(crate) fn insert_milestone_dependency(
     }
 
     let dep_id = MilestoneDependencyId::new(transaction.last_insert_rowid());
-    let actor = BoardEventActor::user();
     record_board_event(
         transaction,
         &NewBoardEvent::for_milestone(
             &input.project_id,
             input.milestone_id,
             BoardEventKind::RelationChanged,
-            &actor,
+            actor,
             format!(
                 "Added milestone dependency: {} depends on {}",
                 input.milestone_id.display_key(),
@@ -278,6 +278,7 @@ pub(crate) fn insert_milestone_dependency(
 pub(crate) fn remove_milestone_dependency(
     transaction: &Transaction<'_>,
     id: MilestoneDependencyId,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<bool, StoreError> {
     let existing = transaction
@@ -305,14 +306,13 @@ pub(crate) fn remove_milestone_dependency(
     if deleted > 0
         && let Some(dep) = existing
     {
-        let actor = BoardEventActor::user();
         record_board_event(
             transaction,
             &NewBoardEvent::for_milestone(
                 &dep.project_id,
                 dep.milestone_id,
                 BoardEventKind::RelationChanged,
-                &actor,
+                actor,
                 format!(
                     "Removed milestone dependency: {} depends on {}",
                     dep.milestone_id.display_key(),

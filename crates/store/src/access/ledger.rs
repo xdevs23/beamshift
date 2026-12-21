@@ -14,6 +14,7 @@ use crate::StoreError;
 use crate::access_error::AccessStoreError;
 
 use super::roles::query_role_by_id;
+use super::{lookup_access_link_label_in_tx, parse_stored_optional_link_id};
 
 pub(super) fn append_permission_event_in_tx(
     tx: &Transaction<'_>,
@@ -32,24 +33,10 @@ pub(super) fn append_permission_event_in_tx(
         }));
     }
 
-    if let Some(actor_link_id) = spec.actor_link_id {
-        let actor_exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM access_links WHERE id = ?1;",
-                params![actor_link_id.as_i64()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|source| StoreError::Query {
-                operation: "verify permission event actor_link_id",
-                source,
-            })?;
-        if actor_exists.is_none() {
-            return Err(StoreError::from(AccessStoreError::AccessLinkNotFound {
-                id: actor_link_id,
-            }));
-        }
-    }
+    let actor_link_label = match spec.actor_link_id {
+        Some(actor_link_id) => lookup_access_link_label_in_tx(tx, actor_link_id)?,
+        None => None,
+    };
 
     let ledger = spec.scope.ledger_kind();
     let inserted_id = match &spec.scope {
@@ -67,6 +54,7 @@ pub(super) fn append_permission_event_in_tx(
         permission: spec.permission,
         event_type: spec.event_type,
         actor_link_id: spec.actor_link_id,
+        actor_link_label,
         created_at: now,
     })
 }
@@ -249,95 +237,121 @@ fn load_ledger_entries_for_kind(
     out: &mut Vec<PermissionLedgerEntry>,
 ) -> Result<(), StoreError> {
     match ledger {
-        PermissionLedgerKind::Role => {
-            let mut stmt = connection
-                .prepare(
-                    "SELECT id, permission_id, event_type, actor_link_id, created_at
-                     FROM role_permission_ledger
-                     WHERE role_id = ?1
-                     ORDER BY id ASC;",
-                )
-                .map_err(|source| StoreError::Query {
-                    operation: "prepare list role_permission_ledger",
-                    source,
-                })?;
-            let rows = stmt
-                .query_map(params![role_id.as_i64()], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                })
-                .map_err(|source| StoreError::Query {
-                    operation: "list role_permission_ledger",
-                    source,
-                })?;
-            for row in rows {
-                let (id, raw_perm_id, raw_event_type, raw_actor_id, created_at) =
-                    row.map_err(|source| StoreError::Query {
-                        operation: "read role_permission_ledger row",
-                        source,
-                    })?;
-                out.push(PermissionLedgerEntry {
-                    ledger,
-                    id,
-                    role_id,
-                    scope: PermissionScope::Global,
-                    permission: parse_stored_permission_id(raw_perm_id)?,
-                    event_type: parse_stored_event_type(&raw_event_type)?,
-                    actor_link_id: parse_stored_optional_link_id(raw_actor_id)?,
-                    created_at,
-                });
-            }
-        }
-        PermissionLedgerKind::Project => {
-            let mut stmt = connection
-                .prepare(
-                    "SELECT id, project_id, permission_id, event_type, actor_link_id, created_at
-                     FROM project_permission_ledger
-                     WHERE role_id = ?1
-                     ORDER BY project_id ASC, id ASC;",
-                )
-                .map_err(|source| StoreError::Query {
-                    operation: "prepare list project_permission_ledger",
-                    source,
-                })?;
-            let rows = stmt
-                .query_map(params![role_id.as_i64()], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, Option<i64>>(4)?,
-                        row.get::<_, i64>(5)?,
-                    ))
-                })
-                .map_err(|source| StoreError::Query {
-                    operation: "list project_permission_ledger",
-                    source,
-                })?;
-            for row in rows {
-                let (id, project_id, raw_perm_id, raw_event_type, raw_actor_id, created_at) =
-                    row.map_err(|source| StoreError::Query {
-                        operation: "read project_permission_ledger row",
-                        source,
-                    })?;
-                out.push(PermissionLedgerEntry {
-                    ledger,
-                    id,
-                    role_id,
-                    scope: PermissionScope::Project(ProjectId::new(project_id)),
-                    permission: parse_stored_permission_id(raw_perm_id)?,
-                    event_type: parse_stored_event_type(&raw_event_type)?,
-                    actor_link_id: parse_stored_optional_link_id(raw_actor_id)?,
-                    created_at,
-                });
-            }
-        }
+        PermissionLedgerKind::Role => load_role_ledger_entries(connection, role_id, out),
+        PermissionLedgerKind::Project => load_project_ledger_entries(connection, role_id, out),
+    }
+}
+
+fn load_role_ledger_entries(
+    connection: &Connection,
+    role_id: RoleId,
+    out: &mut Vec<PermissionLedgerEntry>,
+) -> Result<(), StoreError> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT l.id, l.permission_id, l.event_type, l.actor_link_id, al.label, l.created_at
+             FROM role_permission_ledger AS l
+             LEFT JOIN access_links AS al ON al.id = l.actor_link_id
+             WHERE l.role_id = ?1
+             ORDER BY l.id ASC;",
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "prepare list role_permission_ledger",
+            source,
+        })?;
+    let rows = stmt
+        .query_map(params![role_id.as_i64()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(|source| StoreError::Query {
+            operation: "list role_permission_ledger",
+            source,
+        })?;
+    for row in rows {
+        let (id, raw_perm_id, raw_event_type, raw_actor_id, actor_link_label, created_at) = row
+            .map_err(|source| StoreError::Query {
+                operation: "read role_permission_ledger row",
+                source,
+            })?;
+        out.push(PermissionLedgerEntry {
+            ledger: PermissionLedgerKind::Role,
+            id,
+            role_id,
+            scope: PermissionScope::Global,
+            permission: parse_stored_permission_id(raw_perm_id)?,
+            event_type: parse_stored_event_type(&raw_event_type)?,
+            actor_link_id: parse_stored_optional_link_id(raw_actor_id)?,
+            actor_link_label,
+            created_at,
+        });
+    }
+    Ok(())
+}
+
+fn load_project_ledger_entries(
+    connection: &Connection,
+    role_id: RoleId,
+    out: &mut Vec<PermissionLedgerEntry>,
+) -> Result<(), StoreError> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT l.id, l.project_id, l.permission_id, l.event_type, l.actor_link_id, al.label, l.created_at
+             FROM project_permission_ledger AS l
+             LEFT JOIN access_links AS al ON al.id = l.actor_link_id
+             WHERE l.role_id = ?1
+             ORDER BY l.project_id ASC, l.id ASC;",
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "prepare list project_permission_ledger",
+            source,
+        })?;
+    let rows = stmt
+        .query_map(params![role_id.as_i64()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })
+        .map_err(|source| StoreError::Query {
+            operation: "list project_permission_ledger",
+            source,
+        })?;
+    for row in rows {
+        let (
+            id,
+            project_id,
+            raw_perm_id,
+            raw_event_type,
+            raw_actor_id,
+            actor_link_label,
+            created_at,
+        ) = row.map_err(|source| StoreError::Query {
+            operation: "read project_permission_ledger row",
+            source,
+        })?;
+        out.push(PermissionLedgerEntry {
+            ledger: PermissionLedgerKind::Project,
+            id,
+            role_id,
+            scope: PermissionScope::Project(ProjectId::new(project_id)),
+            permission: parse_stored_permission_id(raw_perm_id)?,
+            event_type: parse_stored_event_type(&raw_event_type)?,
+            actor_link_id: parse_stored_optional_link_id(raw_actor_id)?,
+            actor_link_label,
+            created_at,
+        });
     }
     Ok(())
 }
@@ -353,12 +367,4 @@ fn parse_stored_event_type(raw: &str) -> Result<LedgerEventType, StoreError> {
     LedgerEventType::from_str(raw).map_err(|source| {
         StoreError::from(AccessStoreError::InvalidStoredLedgerEventType { source })
     })
-}
-
-fn parse_stored_optional_link_id(raw: Option<i64>) -> Result<Option<AccessLinkId>, StoreError> {
-    raw.map(|id| {
-        AccessLinkId::new(id)
-            .map_err(|source| StoreError::from(AccessStoreError::InvalidStoredId { source }))
-    })
-    .transpose()
 }

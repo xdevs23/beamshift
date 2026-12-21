@@ -81,13 +81,7 @@ fn parse_raw_access_link(raw: RawAccessLinkRow, now: i64) -> Result<AccessLinkRe
     let role_id =
         RoleId::new(raw.role_id).map_err(|source| AccessStoreError::InvalidStoredId { source })?;
     let single_use = parse_sqlite_bool("access_links.single_use", raw.single_use)?;
-    let created_by_link_id = raw
-        .created_by_link_id
-        .map(|creator_id| {
-            AccessLinkId::new(creator_id)
-                .map_err(|source| StoreError::from(AccessStoreError::InvalidStoredId { source }))
-        })
-        .transpose()?;
+    let created_by_link_id = super::parse_stored_optional_link_id(raw.created_by_link_id)?;
     let active_session_count = u64::try_from(raw.active_session_count).map_err(|_| {
         AccessStoreError::InvalidStoredCount {
             operation: "count active link sessions",

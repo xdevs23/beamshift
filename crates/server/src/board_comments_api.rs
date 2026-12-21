@@ -9,12 +9,13 @@ use beamshift_contracts::{
     AttachmentBlockDto, CommentBlockRecord, CreateTaskCommentRequest, TaskCommentRecord,
     is_safe_inline_image,
 };
-use beamshift_core::access::Permission;
+use beamshift_core::access::{AccessLinkId, Permission};
 use beamshift_core::board::{BoardAuthor, BoardStore, TaskId};
 use beamshift_core::board_comment::{
     CommentBlock, MAX_COMMENT_BODY_CHARS, NewTaskComment, TaskComment, TaskCommentId,
     TaskCommentRejection,
 };
+use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_store::SqliteStore;
 use tokio::task;
@@ -50,10 +51,11 @@ pub async fn create_task_comment(
         },
     )
     .await?;
+    let actor_link_id = Some(session.session.link_id);
     let store = Arc::clone(&context.store);
     let board_attachments = Arc::clone(&context.board_attachments);
     let created = task::spawn_blocking(move || {
-        commit_create_task_comment(&store, &board_attachments, task_id, payload)
+        commit_create_task_comment(&store, &board_attachments, task_id, payload, actor_link_id)
     })
     .await
     .map_err(|err| storage_task_failed(&err))??;
@@ -66,6 +68,7 @@ fn commit_create_task_comment(
     board_attachments: &BoardAttachmentStore,
     task_id: TaskId,
     payload: CreateTaskCommentRequest,
+    actor_link_id: Option<AccessLinkId>,
 ) -> Result<TaskComment, BoardApiError> {
     let body_text = payload
         .body
@@ -103,7 +106,8 @@ fn commit_create_task_comment(
         payload.body,
         materialized.attachments(),
     )
-    .map_err(rejected_comment)?;
+    .map_err(rejected_comment)?
+    .with_actor_link(actor_link_id);
 
     match store.create_task_comment(task_id, &input, None) {
         Ok(created) => {
@@ -131,8 +135,9 @@ pub async fn delete_task_comment(
         || BoardApiError::not_found("comment_not_found", "Comment not found."),
     )
     .await?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let deleted = task::spawn_blocking(move || store.delete_task_comment(comment_id))
+    let deleted = task::spawn_blocking(move || store.delete_task_comment_as(comment_id, &actor))
         .await
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
@@ -194,6 +199,8 @@ pub(crate) fn task_comment_to_record(comment: TaskComment) -> TaskCommentRecord 
         parent_comment_id: comment.parent_comment_id.map(TaskCommentId::as_i64),
         author_kind: author_kind_to_wire(comment.author.kind()),
         author_label: comment.author.label().to_owned(),
+        actor_link_id: comment.actor_link_id.map(AccessLinkId::as_i64),
+        actor_link_label: comment.actor_link_label,
         blocks,
         created_at: comment.created_at,
         updated_at: comment.updated_at,
@@ -382,6 +389,7 @@ mod tests {
                     body: None,
                     attachment_ids: vec![staged.id],
                 },
+                None,
             )
             .map_err(|_| String::from("comment creation failed"))?;
             let att_dir = open_project_attachments_dir_under(&self.temp.path, &self.project_id)
@@ -490,6 +498,7 @@ mod tests {
                 body: Some(" ".repeat(beamshift_core::board_comment::MAX_COMMENT_BODY_CHARS + 10)),
                 attachment_ids: vec![staged.id],
             },
+            None,
         )
         .map_err(|_| String::from("expected whitespace-only body with attachment to succeed"))?;
         assert_eq!(comment.blocks.len(), 1);

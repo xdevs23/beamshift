@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
+use beamshift_core::access::AccessLinkId;
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::board::{AuthorKind, BoardAuthor, TaskId, TaskWriteGuard};
 use beamshift_core::board_comment::{
@@ -13,6 +14,7 @@ use beamshift_core::board_event::{BoardEventActor, BoardEventKind};
 use beamshift_core::project::ProjectId;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
+use crate::access::{lookup_access_link_label_in_tx, parse_stored_optional_link_id};
 use crate::board::ensure_task_writable;
 use crate::board_events::{
     NewBoardEvent, query_task_event_meta, record_board_event, truncate_preview,
@@ -49,17 +51,24 @@ pub(crate) fn insert_task_comment(
     }
 
     let author = input.author();
+    let actor_link_id = input.actor_link_id();
+    let actor_link_label = match actor_link_id {
+        Some(link_id) => lookup_access_link_label_in_tx(transaction, link_id)?,
+        None => None,
+    };
     let inserted = transaction
         .execute(
             "INSERT INTO task_comments (
-                 task_id, parent_comment_id, author_kind, author_label, created_at, updated_at
+                 task_id, parent_comment_id, author_kind, author_label, actor_link_id,
+                 created_at, updated_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
             params![
                 task_id.as_i64(),
                 input.parent_comment_id().map(TaskCommentId::as_i64),
                 author.kind().as_str(),
                 author.label(),
+                actor_link_id.map(AccessLinkId::as_i64),
                 now,
                 now,
             ],
@@ -81,7 +90,7 @@ pub(crate) fn insert_task_comment(
 
     let actor = match guard {
         Some(active_guard) => active_guard.actor.clone(),
-        None => BoardEventActor::from_author(author, None),
+        None => BoardEventActor::from_author(author, None).with_link(actor_link_id),
     };
     let verb = if input.parent_comment_id().is_some() {
         "Replied on"
@@ -99,6 +108,8 @@ pub(crate) fn insert_task_comment(
         task_id,
         parent_comment_id: input.parent_comment_id(),
         author: author.clone(),
+        actor_link_id,
+        actor_link_label,
         blocks: input.blocks().to_vec(),
         created_at: now,
         updated_at: now,
@@ -231,6 +242,7 @@ fn format_comment_event_summary(verb: &str, task_id: TaskId, blocks: &[CommentBl
 pub(crate) fn remove_task_comment(
     transaction: &Transaction<'_>,
     id: TaskCommentId,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<Option<DeletedTaskComment>, StoreError> {
     let target: Option<(i64, String)> = transaction
@@ -265,14 +277,13 @@ pub(crate) fn remove_task_comment(
     }
     let tid = TaskId::new(raw_task_id);
     if let Some(meta) = query_task_event_meta(transaction, tid)? {
-        let actor = BoardEventActor::user();
         record_board_event(
             transaction,
             &NewBoardEvent::for_task_meta(
                 tid,
                 &meta,
                 BoardEventKind::CommentDeleted,
-                &actor,
+                actor,
                 format!("Deleted comment on {}", tid.display_key()),
                 now,
             ),
@@ -406,9 +417,10 @@ pub(crate) fn query_task_comments(
     let mut stmt = transaction
         .prepare(
             "SELECT c.id, c.task_id, c.parent_comment_id, c.author_kind, c.author_label,
-                    c.created_at, c.updated_at
+                    c.actor_link_id, al.label, c.created_at, c.updated_at
              FROM task_comments c
              JOIN tasks t ON t.id = c.task_id
+             LEFT JOIN access_links al ON al.id = c.actor_link_id
              WHERE t.project_id = ?1
              ORDER BY c.task_id ASC, c.id ASC;",
         )
@@ -492,6 +504,8 @@ struct RawCommentRow {
     parent_comment_id: Option<i64>,
     author_kind: String,
     author_label: String,
+    actor_link_id: Option<i64>,
+    actor_link_label: Option<String>,
     created_at: i64,
     updated_at: i64,
 }
@@ -503,8 +517,10 @@ fn read_raw_comment_row(row: &Row<'_>) -> rusqlite::Result<RawCommentRow> {
         parent_comment_id: row.get(2)?,
         author_kind: row.get(3)?,
         author_label: row.get(4)?,
-        created_at: row.get(5)?,
-        updated_at: row.get(6)?,
+        actor_link_id: row.get(5)?,
+        actor_link_label: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
     })
 }
 
@@ -582,11 +598,14 @@ fn parse_raw_comment(
         AuthorKind::from_str(&raw.author_kind).map_err(|_| StoredValueError::AuthorKind {
             raw: raw.author_kind,
         })?;
+    let actor_link_id = parse_stored_optional_link_id(raw.actor_link_id)?;
     Ok(TaskComment {
         id: TaskCommentId::new(raw.id),
         task_id: TaskId::new(raw.task_id),
         parent_comment_id: raw.parent_comment_id.map(TaskCommentId::new),
         author: BoardAuthor::from_stored(author_kind, raw.author_label),
+        actor_link_id,
+        actor_link_label: raw.actor_link_label,
         blocks,
         created_at: raw.created_at,
         updated_at: raw.updated_at,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_core::access::RoleId;
+use beamshift_core::access::{AccessLinkId, RoleId};
 use beamshift_core::board::{MilestoneDependencyId, MilestoneId, TaskId, TaskRelationId};
 use beamshift_core::board_comment::TaskCommentId;
 use beamshift_core::board_draft::DraftId;
@@ -150,23 +150,7 @@ impl SqliteStore {
         self.with_connection(move |connection| {
             let mut role_ids = Vec::new();
             for change in &changes {
-                let role_id = match change.table.as_str() {
-                    "roles" => RoleId::new(change.rowid).ok(),
-                    "role_permission_ledger" => query_optional_role_id(
-                        connection,
-                        "SELECT role_id FROM role_permission_ledger WHERE rowid = ?1;",
-                        "resolve_role_permission_ledger_role_id",
-                        change.rowid,
-                    )?,
-                    "project_permission_ledger" => query_optional_role_id(
-                        connection,
-                        "SELECT role_id FROM project_permission_ledger WHERE rowid = ?1;",
-                        "resolve_project_permission_ledger_role_id",
-                        change.rowid,
-                    )?,
-                    _ => None,
-                };
-                if let Some(id) = role_id
+                if let Some(id) = resolve_role_id_for_table_change(connection, change)?
                     && !role_ids.contains(&id)
                 {
                     role_ids.push(id);
@@ -214,6 +198,28 @@ fn query_optional_project_id(
     Ok(raw.map(ProjectId::new))
 }
 
+fn resolve_role_id_for_table_change(
+    connection: &Connection,
+    change: &TableChange,
+) -> Result<Option<RoleId>, StoreError> {
+    match change.table.as_str() {
+        "roles" => Ok(RoleId::new(change.rowid).ok()),
+        "role_permission_ledger" => query_optional_role_id(
+            connection,
+            "SELECT role_id FROM role_permission_ledger WHERE rowid = ?1;",
+            "resolve_role_permission_ledger_role_id",
+            change.rowid,
+        ),
+        "project_permission_ledger" => query_optional_role_id(
+            connection,
+            "SELECT role_id FROM project_permission_ledger WHERE rowid = ?1;",
+            "resolve_project_permission_ledger_role_id",
+            change.rowid,
+        ),
+        _ => Ok(None),
+    }
+}
+
 fn resolve_single_table_change(
     connection: &Connection,
     change: &TableChange,
@@ -226,11 +232,16 @@ fn resolve_single_table_change(
         "manager_catalog_models" | "manager_catalog_model_efforts" | "harness_consent" => Ok(Some(
             ChangeSignal::scoped(ChangeTopic::Catalog, ChangeScope::Catalog),
         )),
-        "roles" | "access_links" | "role_permission_ledger" | "project_permission_ledger" => {
-            Ok(Some(ChangeSignal::scoped(
-                ChangeTopic::System,
-                ChangeScope::Access,
-            )))
+        "roles" | "role_permission_ledger" | "project_permission_ledger" => {
+            let scope = resolve_role_id_for_table_change(connection, change)?
+                .map_or(ChangeScope::Access, ChangeScope::AccessRole);
+            Ok(Some(ChangeSignal::scoped(ChangeTopic::Access, scope)))
+        }
+        "access_links" => {
+            let scope = AccessLinkId::new(change.rowid)
+                .ok()
+                .map_or(ChangeScope::Access, ChangeScope::AccessLink);
+            Ok(Some(ChangeSignal::scoped(ChangeTopic::Access, scope)))
         }
         table => {
             let Some(topic) = change.topic() else {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::access::{AccessLinkId, RoleId};
 use crate::project::ProjectId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -13,6 +14,7 @@ pub enum ChangeTopic {
     Hostdo,
     Voice,
     Schedules,
+    Access,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -26,6 +28,8 @@ pub enum ChangeScope {
     Catalog,
     Voice,
     Access,
+    AccessRole(RoleId),
+    AccessLink(AccessLinkId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

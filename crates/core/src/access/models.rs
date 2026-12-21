@@ -327,6 +327,7 @@ pub struct PermissionLedgerEntry {
     pub permission: Permission,
     pub event_type: LedgerEventType,
     pub actor_link_id: Option<AccessLinkId>,
+    pub actor_link_label: Option<String>,
     pub created_at: i64,
 }
 

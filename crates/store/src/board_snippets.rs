@@ -15,6 +15,7 @@ pub(crate) fn insert_task_snippet(
     task_id: TaskId,
     input: &NewTaskSnippet,
     guard: Option<&SnippetWriteGuard>,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<TaskSnippet, StoreError> {
     let task = match guard {
@@ -63,13 +64,12 @@ pub(crate) fn insert_task_snippet(
     }
 
     let snippet_id = TaskSnippetId::new(transaction.last_insert_rowid());
-    let actor = guard.map_or_else(BoardEventActor::user, |active| active.write.actor.clone());
     record_board_event(
         transaction,
         &NewBoardEvent::for_task(
             &task,
             BoardEventKind::SnippetChanged,
-            &actor,
+            actor,
             format!("Added snippet to {}", task_id.display_key()),
             now,
         ),
@@ -90,6 +90,7 @@ pub(crate) fn remove_task_snippet(
     transaction: &Transaction<'_>,
     id: TaskSnippetId,
     guard: Option<&SnippetWriteGuard>,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<Option<TaskSnippet>, StoreError> {
     let existing = transaction
@@ -138,13 +139,12 @@ pub(crate) fn remove_task_snippet(
     if deleted == 0 {
         return Ok(None);
     }
-    let actor = guard.map_or_else(BoardEventActor::user, |active| active.write.actor.clone());
     record_board_event(
         transaction,
         &NewBoardEvent::for_task(
             &task,
             BoardEventKind::SnippetChanged,
-            &actor,
+            actor,
             format!("Removed snippet from {}", snippet.task_id.display_key()),
             now,
         ),

@@ -295,7 +295,7 @@ fn migration_20_upgrades_pre_v20_subtasks_and_enforces_constraints() -> Result<(
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(40));
+    assert_eq!(status.schema_version, SchemaVersion::new(41));
     assert!(status.foreign_keys_enabled);
 
     let board = store.load_board(&ProjectId::new("proj-m20"))?;
@@ -1254,6 +1254,7 @@ fn guarded_task_relations_record_actor_and_block_cross_project_delete() -> Resul
         kind: AuthorKind::Agent,
         label: String::from("Manager Agent"),
         subject: Some(String::from("manager:7")),
+        link_id: None,
     };
     let manual_guard = manual_only_relation_guard(&project_a, agent_actor.clone());
 
@@ -1443,7 +1444,7 @@ fn migration_23_migrates_comment_bodies_and_enforces_attachment_constraints()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(40));
+    assert_eq!(status.schema_version, SchemaVersion::new(41));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v22");
@@ -1725,6 +1726,7 @@ fn pm_snippet_actor() -> BoardEventActor {
         kind: AuthorKind::Agent,
         label: String::from("Project Manager"),
         subject: Some(String::from("manager:42")),
+        link_id: None,
     }
 }
 
@@ -1991,7 +1993,7 @@ fn migration_31_defaults_existing_tasks_to_todo_and_enforces_check() -> Result<(
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(40));
+    assert_eq!(status.schema_version, SchemaVersion::new(41));
     assert!(status.foreign_keys_enabled);
 
     let loaded = store

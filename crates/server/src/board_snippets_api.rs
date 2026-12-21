@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use beamshift_contracts::{CreateTaskSnippetRequest, TaskSnippetRecord};
 use beamshift_core::access::Permission;
 use beamshift_core::board::{BoardStore, TaskId};
+use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::task_snippet::{
     NewTaskSnippet, TaskSnippet, TaskSnippetId, TaskSnippetRejection,
@@ -40,11 +41,13 @@ pub async fn create_task_snippet(
     )
     .await?;
     let input = NewTaskSnippet::new(payload.content, &payload.source).map_err(rejected_snippet)?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let created = task::spawn_blocking(move || store.create_task_snippet(task_id, &input, None))
-        .await
-        .map_err(|err| storage_task_failed(&err))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
+    let created =
+        task::spawn_blocking(move || store.create_task_snippet_as(task_id, &input, &actor))
+            .await
+            .map_err(|err| storage_task_failed(&err))?
+            .map_err(|err| BoardApiError::from_store(&err))?;
 
     Ok((StatusCode::CREATED, Json(task_snippet_to_record(created))))
 }
@@ -63,8 +66,9 @@ pub async fn delete_task_snippet(
         || BoardApiError::not_found("snippet_not_found", "Quote not found."),
     )
     .await?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let deleted = task::spawn_blocking(move || store.delete_task_snippet(snippet_id, None))
+    let deleted = task::spawn_blocking(move || store.delete_task_snippet_as(snippet_id, &actor))
         .await
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;

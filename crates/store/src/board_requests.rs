@@ -21,6 +21,7 @@ pub(crate) fn insert_task_request(
     task_id: TaskId,
     input: &NewTaskRequest,
     guard: Option<&TaskWriteGuard>,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<TaskRequest, StoreError> {
     let task = ensure_task_writable(transaction, task_id, guard)?;
@@ -55,17 +56,13 @@ pub(crate) fn insert_task_request(
     }
 
     let request_id = TaskRequestId::new(transaction.last_insert_rowid());
-    let actor = match guard {
-        Some(active_guard) => active_guard.actor.clone(),
-        None => BoardEventActor::from_author(author, None),
-    };
     let preview = truncate_preview(input.question(), 100);
     record_board_event(
         transaction,
         &NewBoardEvent::for_task(
             &task,
             BoardEventKind::RequestCreated,
-            &actor,
+            actor,
             format!("Opened request on {}: \"{preview}\"", task.id.display_key()),
             now,
         ),
@@ -88,6 +85,7 @@ pub(crate) fn update_task_request_resolution(
     transaction: &Transaction<'_>,
     id: TaskRequestId,
     resolution: &TaskRequestResolution,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<TaskRequest, StoreError> {
     let updated = transaction
@@ -143,7 +141,6 @@ pub(crate) fn update_task_request_resolution(
         .ok_or(StoreError::TaskRequestNotFound { id: id.as_i64() })?;
     let resolved = parse_raw_request(raw)?;
     if let Some(meta) = query_task_event_meta(transaction, resolved.task_id)? {
-        let actor = BoardEventActor::user();
         let (kind, summary) = match resolved.status {
             TaskRequestStatus::Answered => {
                 let preview = truncate_preview(&resolved.answer, 100);
@@ -162,7 +159,7 @@ pub(crate) fn update_task_request_resolution(
         };
         record_board_event(
             transaction,
-            &NewBoardEvent::for_task_meta(resolved.task_id, &meta, kind, &actor, summary, now),
+            &NewBoardEvent::for_task_meta(resolved.task_id, &meta, kind, actor, summary, now),
         )?;
     }
     Ok(resolved)
@@ -171,6 +168,7 @@ pub(crate) fn update_task_request_resolution(
 pub(crate) fn remove_task_request(
     transaction: &Transaction<'_>,
     id: TaskRequestId,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<bool, StoreError> {
     let task_id: Option<i64> = transaction
@@ -197,7 +195,6 @@ pub(crate) fn remove_task_request(
         && let Some(raw_task_id) = task_id
         && let Some(meta) = query_task_event_meta(transaction, TaskId::new(raw_task_id))?
     {
-        let actor = BoardEventActor::user();
         let tid = TaskId::new(raw_task_id);
         record_board_event(
             transaction,
@@ -205,7 +202,7 @@ pub(crate) fn remove_task_request(
                 tid,
                 &meta,
                 BoardEventKind::RequestDeleted,
-                &actor,
+                actor,
                 format!("Deleted request on {}", tid.display_key()),
                 now,
             ),

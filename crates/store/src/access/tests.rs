@@ -13,6 +13,10 @@ use beamshift_core::access::{
     SEEDED_OWNER_ROLE_NAME,
 };
 use beamshift_core::auth::{AuthStore, DEFAULT_TOKEN_TTL_SECS, SESSION_TTL_SECS, SecretToken};
+use beamshift_core::board::{BoardAuthor, BoardStore, NewTask};
+use beamshift_core::board_comment::NewTaskComment;
+use beamshift_core::board_event::BoardEventActor;
+use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::namespace::NamespaceStore;
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::store::{Database, SchemaVersion};
@@ -256,7 +260,7 @@ fn migration_v39_upgrades_v38_and_backfills_legacy_sessions_with_not_null()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(40));
+    assert_eq!(status.schema_version, SchemaVersion::new(41));
     assert!(status.foreign_keys_enabled);
     assert!(status.wal_enabled);
     assert_eq!(
@@ -329,7 +333,7 @@ fn migration_v39_upgrades_v38_and_backfills_legacy_sessions_with_not_null()
 
     drop(store);
     let reopened = SqliteStore::open(&dir.path)?;
-    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(40));
+    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(41));
     assert!(reopened.is_valid_session(&fixtures.live_session)?);
     assert!(reopened.is_valid_session(&session_grant.session)?);
     drop(reopened);
@@ -1192,6 +1196,224 @@ fn permission_cache_remains_consistent_under_concurrent_reads_and_writes()
 
     drop(disabled_store);
     drop(caching_store);
+    drop(dir);
+    Ok(())
+}
+
+#[test]
+fn task_comment_rejects_missing_actor_link_id() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("beamshift-store-v41-comment-actor")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_test_project(&store, "proj-comment-actor", "/tmp/proj-comment-actor")?;
+
+    let task = store.create_task(
+        &NewTask {
+            project_id,
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Task"),
+            description: String::new(),
+            status: None,
+            track: None,
+            task_type: None,
+        },
+        None,
+    )?;
+
+    let missing_link_id = AccessLinkId::new(999_999)?;
+    let comment_input = NewTaskComment::new(
+        None,
+        BoardAuthor::user(),
+        String::from("Comment with missing link"),
+    )?
+    .with_actor_link(Some(missing_link_id));
+
+    let err = store.create_task_comment(task.id, &comment_input, None);
+    assert!(matches!(
+        err,
+        Err(StoreError::Access(AccessStoreError::AccessLinkNotFound { id })) if id == missing_link_id
+    ));
+
+    drop(dir);
+    Ok(())
+}
+
+#[test]
+fn migration_v41_enforces_actor_link_fk_set_null_and_partial_indexes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("beamshift-store-v41-fk-idx")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_test_project(&store, "proj-v41", "/tmp/proj-v41")?;
+    let role = store.create_role("v41-contributor")?;
+    let (link, _) = store.create_access_link(&CreateAccessLinkSpec {
+        role_id: role.id,
+        label: Some(String::from("Temp Box")),
+        single_use: false,
+        ttl_secs: None,
+        created_by_link_id: None,
+    })?;
+
+    let actor = BoardEventActor::user_with_link(link.id);
+    let task = store.create_task_as(
+        &NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Attributed v41 task"),
+            description: String::new(),
+            status: None,
+            track: None,
+            task_type: None,
+        },
+        &actor,
+    )?;
+    assert_eq!(task.actor_link_id, Some(link.id));
+
+    let comment_input = NewTaskComment::new(
+        None,
+        BoardAuthor::user(),
+        String::from("Attributed v41 comment"),
+    )?
+    .with_actor_link(Some(link.id));
+    let comment = store.create_task_comment(task.id, &comment_input, None)?;
+    assert_eq!(comment.actor_link_id, Some(link.id));
+    assert_eq!(comment.actor_link_label.as_deref(), Some("Temp Box"));
+
+    let events_before = store.list_board_events_since(&project_id, 0, 50)?;
+    assert_eq!(events_before.len(), 2);
+    assert!(
+        events_before
+            .iter()
+            .all(|ev| ev.actor_link_id == Some(link.id))
+    );
+
+    let indexes = query_v41_actor_link_indexes(&store)?;
+    assert_eq!(indexes.len(), 3);
+    assert!(
+        indexes
+            .iter()
+            .all(|(_, sql)| sql.contains("WHERE actor_link_id IS NOT NULL"))
+    );
+
+    let deleted_links = store.with_connection(move |conn| {
+        conn.execute(
+            "DELETE FROM access_links WHERE id = ?1;",
+            params![link.id.as_i64()],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "delete access_link to verify ON DELETE SET NULL",
+            source,
+        })
+    })?;
+    assert_eq!(deleted_links, 1);
+
+    let reloaded_task = store
+        .get_task(task.id)?
+        .ok_or("task should remain after access link deletion")?;
+    assert_eq!(reloaded_task.actor_link_id, None);
+
+    let board = store.load_board(&project_id)?;
+    assert_eq!(board.comments.len(), 1);
+    assert_eq!(board.comments[0].actor_link_id, None);
+    assert_eq!(board.comments[0].actor_link_label, None);
+
+    let events_after = store.list_board_events_since(&project_id, 0, 50)?;
+    assert_eq!(events_after.len(), 2);
+    assert!(events_after.iter().all(|ev| ev.actor_link_id.is_none()));
+
+    drop(dir);
+    Ok(())
+}
+
+fn query_v41_actor_link_indexes(store: &SqliteStore) -> Result<Vec<(String, String)>, StoreError> {
+    store.with_connection(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, sql
+                 FROM sqlite_master
+                 WHERE type = 'index'
+                   AND name IN (
+                       'idx_tasks_actor_link',
+                       'idx_task_comments_actor_link',
+                       'idx_board_events_actor_link'
+                   )
+                 ORDER BY name ASC;",
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "inspect v41 indexes",
+                source,
+            })?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|source| StoreError::Query {
+                operation: "query v41 indexes",
+                source,
+            })?;
+        rows.map(|row| {
+            row.map_err(|source| StoreError::Query {
+                operation: "read v41 index row",
+                source,
+            })
+        })
+        .collect()
+    })
+}
+
+#[test]
+fn access_table_changes_resolve_tight_role_and_link_scopes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("beamshift-store-access-scopes")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let consumer = store.change_log().consumer();
+
+    let role = store.create_role("Scoped Role")?;
+    let role_changes = consumer.drain();
+    let role_signals = store.resolve_table_change_signals(role_changes)?;
+    assert_eq!(
+        role_signals,
+        vec![ChangeSignal::scoped(
+            ChangeTopic::Access,
+            ChangeScope::AccessRole(role.id)
+        )]
+    );
+
+    let entry = store.append_permission_event(&AppendPermissionEventSpec {
+        role_id: role.id,
+        scope: PermissionScope::Global,
+        permission: Permission::HostDashboardRead,
+        event_type: LedgerEventType::Granted,
+        actor_link_id: None,
+    })?;
+    assert_eq!(entry.role_id, role.id);
+    let ledger_changes = consumer.drain();
+    let ledger_signals = store.resolve_table_change_signals(ledger_changes)?;
+    assert_eq!(
+        ledger_signals,
+        vec![ChangeSignal::scoped(
+            ChangeTopic::Access,
+            ChangeScope::AccessRole(role.id)
+        )]
+    );
+
+    let (link, _) = store.create_access_link(&CreateAccessLinkSpec {
+        role_id: role.id,
+        label: Some(String::from("Scoped Link")),
+        single_use: true,
+        ttl_secs: Some(600),
+        created_by_link_id: None,
+    })?;
+    let link_changes = consumer.drain();
+    let link_signals = store.resolve_table_change_signals(link_changes)?;
+    assert_eq!(
+        link_signals,
+        vec![ChangeSignal::scoped(
+            ChangeTopic::Access,
+            ChangeScope::AccessLink(link.id)
+        )]
+    );
+
     drop(dir);
     Ok(())
 }

@@ -2,11 +2,13 @@
 
 use std::str::FromStr;
 
+use beamshift_core::access::AccessLinkId;
 use beamshift_core::board::{AuthorKind, MilestoneId, Task, TaskId, TaskTrack};
 use beamshift_core::board_event::{BoardEvent, BoardEventActor, BoardEventKind};
 use beamshift_core::project::ProjectId;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
+use crate::access::parse_stored_optional_link_id;
 use crate::{StoreError, StoredValueError};
 
 pub(crate) struct NewBoardEvent<'a> {
@@ -106,9 +108,9 @@ pub(crate) fn record_board_event(
             "INSERT INTO board_events (
                  project_id, task_id, secondary_task_id, parent_task_id, previous_parent_task_id,
                  milestone_id, track, previous_track, kind,
-                 actor_kind, actor_label, actor_subject, summary, created_at
+                 actor_kind, actor_label, actor_subject, actor_link_id, summary, created_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15);",
             params![
                 event.project_id.as_str(),
                 event.task_id.map(TaskId::as_i64),
@@ -122,6 +124,7 @@ pub(crate) fn record_board_event(
                 event.actor.kind.as_str(),
                 event.actor.label.as_str(),
                 event.actor.subject.as_deref(),
+                event.actor.link_id.map(AccessLinkId::as_i64),
                 event.summary.as_str(),
                 event.created_at,
             ],
@@ -177,7 +180,7 @@ pub(crate) fn query_board_events_since(
         .prepare(
             "SELECT seq, project_id, task_id, secondary_task_id, parent_task_id,
                     previous_parent_task_id, milestone_id, track, previous_track, kind,
-                    actor_kind, actor_label, actor_subject, summary, created_at
+                    actor_kind, actor_label, actor_subject, actor_link_id, summary, created_at
              FROM board_events
              WHERE project_id = ?1 AND seq > ?2
              ORDER BY seq ASC
@@ -280,6 +283,7 @@ struct RawBoardEventRow {
     actor_kind: String,
     actor_label: String,
     actor_subject: Option<String>,
+    actor_link_id: Option<i64>,
     summary: String,
     created_at: i64,
 }
@@ -299,8 +303,9 @@ fn read_raw_board_event_row(row: &Row<'_>) -> rusqlite::Result<RawBoardEventRow>
         actor_kind: row.get(10)?,
         actor_label: row.get(11)?,
         actor_subject: row.get(12)?,
-        summary: row.get(13)?,
-        created_at: row.get(14)?,
+        actor_link_id: row.get(13)?,
+        summary: row.get(14)?,
+        created_at: row.get(15)?,
     })
 }
 
@@ -321,6 +326,7 @@ fn parse_raw_board_event(raw: RawBoardEventRow) -> Result<BoardEvent, StoreError
         AuthorKind::from_str(&raw.actor_kind).map_err(|_| StoredValueError::AuthorKind {
             raw: raw.actor_kind,
         })?;
+    let actor_link_id = parse_stored_optional_link_id(raw.actor_link_id)?;
     Ok(BoardEvent {
         seq: raw.seq,
         project_id: ProjectId::new(raw.project_id),
@@ -335,6 +341,7 @@ fn parse_raw_board_event(raw: RawBoardEventRow) -> Result<BoardEvent, StoreError
         actor_kind,
         actor_label: raw.actor_label,
         actor_subject: raw.actor_subject,
+        actor_link_id,
         summary: raw.summary,
         created_at: raw.created_at,
     })

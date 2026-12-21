@@ -10,6 +10,7 @@ use beamshift_contracts::{
 };
 use beamshift_core::access::Permission;
 use beamshift_core::board::{BoardAuthor, BoardStore, TaskId};
+use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::board_request::{
     NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestRejection, TaskRequestResolution,
     TaskRequestStatus,
@@ -46,11 +47,13 @@ pub async fn create_task_request(
     .await?;
     let input =
         NewTaskRequest::new(&payload.question, BoardAuthor::user()).map_err(rejected_request)?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let created = task::spawn_blocking(move || store.create_task_request(task_id, &input, None))
-        .await
-        .map_err(|err| storage_task_failed(&err))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
+    let created =
+        task::spawn_blocking(move || store.create_task_request_as(task_id, &input, &actor))
+            .await
+            .map_err(|err| storage_task_failed(&err))?
+            .map_err(|err| BoardApiError::from_store(&err))?;
 
     Ok((StatusCode::CREATED, Json(task_request_to_record(created))))
 }
@@ -84,12 +87,14 @@ pub async fn resolve_task_request(
             ));
         }
     };
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let resolved =
-        task::spawn_blocking(move || store.resolve_task_request(request_id, &resolution))
-            .await
-            .map_err(|err| storage_task_failed(&err))?
-            .map_err(|err| BoardApiError::from_store(&err))?;
+    let resolved = task::spawn_blocking(move || {
+        store.resolve_task_request_as(request_id, &resolution, &actor)
+    })
+    .await
+    .map_err(|err| storage_task_failed(&err))?
+    .map_err(|err| BoardApiError::from_store(&err))?;
 
     Ok(Json(task_request_to_record(resolved)))
 }
@@ -108,8 +113,9 @@ pub async fn delete_task_request(
         || BoardApiError::not_found("request_not_found", "Request not found."),
     )
     .await?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let deleted = task::spawn_blocking(move || store.delete_task_request(request_id))
+    let deleted = task::spawn_blocking(move || store.delete_task_request_as(request_id, &actor))
         .await
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;

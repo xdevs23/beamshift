@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
+use crate::access::AccessLinkId;
 use crate::board_comment::{
     CommentAttachmentId, CommentAttachmentRecord, DeletedTaskComment, NewTaskComment, TaskComment,
     TaskCommentId,
@@ -567,6 +568,7 @@ pub struct Task {
     pub paused_by_parent: bool,
     pub track: TaskTrack,
     pub task_type: TaskType,
+    pub actor_link_id: Option<AccessLinkId>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -908,6 +910,12 @@ pub trait BoardStore: Send + Sync {
 
     fn delete_milestone(&self, id: MilestoneId) -> Result<bool, Self::Error>;
 
+    fn delete_milestone_as(
+        &self,
+        id: MilestoneId,
+        actor: &BoardEventActor,
+    ) -> Result<bool, Self::Error>;
+
     fn get_task(&self, id: TaskId) -> Result<Option<Task>, Self::Error>;
 
     fn create_task(
@@ -916,6 +924,9 @@ pub trait BoardStore: Send + Sync {
         guard: Option<&TaskWriteGuard>,
     ) -> Result<Task, Self::Error>;
 
+    fn create_task_as(&self, input: &NewTask, actor: &BoardEventActor)
+    -> Result<Task, Self::Error>;
+
     fn update_task(
         &self,
         id: TaskId,
@@ -923,7 +934,20 @@ pub trait BoardStore: Send + Sync {
         guard: Option<&TaskWriteGuard>,
     ) -> Result<Task, Self::Error>;
 
+    fn update_task_as(
+        &self,
+        id: TaskId,
+        patch: &TaskPatch,
+        actor: &BoardEventActor,
+    ) -> Result<Task, Self::Error>;
+
     fn delete_task(&self, id: TaskId) -> Result<Option<DeletedTask>, Self::Error>;
+
+    fn delete_task_as(
+        &self,
+        id: TaskId,
+        actor: &BoardEventActor,
+    ) -> Result<Option<DeletedTask>, Self::Error>;
 
     fn subtask_rank(
         &self,
@@ -937,10 +961,22 @@ pub trait BoardStore: Send + Sync {
         guard: Option<&TaskWriteGuard>,
     ) -> Result<TaskRelation, Self::Error>;
 
+    fn create_task_relation_as(
+        &self,
+        input: &NewTaskRelation,
+        actor: &BoardEventActor,
+    ) -> Result<TaskRelation, Self::Error>;
+
     fn delete_task_relation(
         &self,
         id: TaskRelationId,
         guard: Option<&TaskWriteGuard>,
+    ) -> Result<Option<TaskRelation>, Self::Error>;
+
+    fn delete_task_relation_as(
+        &self,
+        id: TaskRelationId,
+        actor: &BoardEventActor,
     ) -> Result<Option<TaskRelation>, Self::Error>;
 
     fn create_milestone_dependency(
@@ -948,7 +984,19 @@ pub trait BoardStore: Send + Sync {
         input: &NewMilestoneDependency,
     ) -> Result<MilestoneDependency, Self::Error>;
 
+    fn create_milestone_dependency_as(
+        &self,
+        input: &NewMilestoneDependency,
+        actor: &BoardEventActor,
+    ) -> Result<MilestoneDependency, Self::Error>;
+
     fn delete_milestone_dependency(&self, id: MilestoneDependencyId) -> Result<bool, Self::Error>;
+
+    fn delete_milestone_dependency_as(
+        &self,
+        id: MilestoneDependencyId,
+        actor: &BoardEventActor,
+    ) -> Result<bool, Self::Error>;
 
     fn create_task_snippet(
         &self,
@@ -957,10 +1005,23 @@ pub trait BoardStore: Send + Sync {
         guard: Option<&SnippetWriteGuard>,
     ) -> Result<TaskSnippet, Self::Error>;
 
+    fn create_task_snippet_as(
+        &self,
+        task_id: TaskId,
+        input: &NewTaskSnippet,
+        actor: &BoardEventActor,
+    ) -> Result<TaskSnippet, Self::Error>;
+
     fn delete_task_snippet(
         &self,
         id: TaskSnippetId,
         guard: Option<&SnippetWriteGuard>,
+    ) -> Result<Option<TaskSnippet>, Self::Error>;
+
+    fn delete_task_snippet_as(
+        &self,
+        id: TaskSnippetId,
+        actor: &BoardEventActor,
     ) -> Result<Option<TaskSnippet>, Self::Error>;
 
     fn get_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error>;
@@ -985,7 +1046,20 @@ pub trait BoardStore: Send + Sync {
         decision: &DraftDecision,
     ) -> Result<BoardDraft, Self::Error>;
 
+    fn decide_board_draft_as(
+        &self,
+        id: DraftId,
+        decision: &DraftDecision,
+        actor: &BoardEventActor,
+    ) -> Result<BoardDraft, Self::Error>;
+
     fn delete_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error>;
+
+    fn delete_board_draft_as(
+        &self,
+        id: DraftId,
+        actor: &BoardEventActor,
+    ) -> Result<Option<BoardDraft>, Self::Error>;
 
     fn list_pending_draft_rejection_conversations(
         &self,
@@ -1008,6 +1082,12 @@ pub trait BoardStore: Send + Sync {
         id: TaskCommentId,
     ) -> Result<Option<DeletedTaskComment>, Self::Error>;
 
+    fn delete_task_comment_as(
+        &self,
+        id: TaskCommentId,
+        actor: &BoardEventActor,
+    ) -> Result<Option<DeletedTaskComment>, Self::Error>;
+
     fn find_comment_attachment(
         &self,
         project_id: &ProjectId,
@@ -1028,13 +1108,33 @@ pub trait BoardStore: Send + Sync {
         guard: Option<&TaskWriteGuard>,
     ) -> Result<TaskRequest, Self::Error>;
 
+    fn create_task_request_as(
+        &self,
+        task_id: TaskId,
+        input: &NewTaskRequest,
+        actor: &BoardEventActor,
+    ) -> Result<TaskRequest, Self::Error>;
+
     fn resolve_task_request(
         &self,
         id: TaskRequestId,
         resolution: &TaskRequestResolution,
     ) -> Result<TaskRequest, Self::Error>;
 
+    fn resolve_task_request_as(
+        &self,
+        id: TaskRequestId,
+        resolution: &TaskRequestResolution,
+        actor: &BoardEventActor,
+    ) -> Result<TaskRequest, Self::Error>;
+
     fn delete_task_request(&self, id: TaskRequestId) -> Result<bool, Self::Error>;
+
+    fn delete_task_request_as(
+        &self,
+        id: TaskRequestId,
+        actor: &BoardEventActor,
+    ) -> Result<bool, Self::Error>;
 
     fn latest_board_event_cursor(&self, project_id: &ProjectId) -> Result<i64, Self::Error>;
 

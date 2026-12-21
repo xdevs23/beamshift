@@ -164,6 +164,7 @@ pub(crate) fn update_board_draft_decision(
     transaction: &Transaction<'_>,
     id: DraftId,
     decision: &DraftDecision,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<BoardDraft, StoreError> {
     let updated = transaction
@@ -191,7 +192,6 @@ pub(crate) fn update_board_draft_decision(
     }
     let decided =
         query_board_draft(transaction, id)?.ok_or(StoreError::DraftNotFound { id: id.as_i64() })?;
-    let actor = BoardEventActor::user();
     let feedback_suffix = if decided.feedback.trim().is_empty() {
         String::new()
     } else {
@@ -202,7 +202,7 @@ pub(crate) fn update_board_draft_decision(
         &decided.project_id,
         decided.target,
         BoardEventKind::DraftDecided,
-        &actor,
+        actor,
         format!(
             "Marked draft \"{}\" on {} as {}{feedback_suffix}",
             truncate_preview(&decided.title, 80),
@@ -244,6 +244,7 @@ pub(crate) fn update_board_draft_decision(
 pub(crate) fn remove_board_draft(
     transaction: &Transaction<'_>,
     id: DraftId,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<Option<BoardDraft>, StoreError> {
     let Some(existing) = query_board_draft(transaction, id)? else {
@@ -259,13 +260,12 @@ pub(crate) fn remove_board_draft(
             source,
         })?;
     if deleted > 0 {
-        let actor = BoardEventActor::user();
         record_draft_event(
             transaction,
             &existing.project_id,
             existing.target,
             BoardEventKind::DraftDeleted,
-            &actor,
+            actor,
             format!(
                 "Deleted draft \"{}\" on {}",
                 truncate_preview(&existing.title, 80),

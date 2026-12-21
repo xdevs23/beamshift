@@ -739,6 +739,7 @@ impl McpPrincipal {
             kind: AuthorKind::Agent,
             label: self.author_label.clone(),
             subject: Some(self.sub.to_string()),
+            link_id: None,
         }
     }
 

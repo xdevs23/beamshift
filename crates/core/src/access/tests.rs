@@ -433,3 +433,81 @@ fn ids_status_derivation_and_redaction_behave_deterministically() {
     assert_eq!(format!("{hash:?}"), "SessionTokenHash([REDACTED])");
     assert_eq!(hash.as_str(), "sha256:deadbeef");
 }
+
+#[test]
+fn effective_permissions_superset_and_scope_checks_prevent_escalation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let registry = PermissionRegistry::build_builtin()?;
+    let p1 = ProjectId::new("proj-1");
+    let p2 = ProjectId::new("proj-2");
+
+    let empty = fold_role_permissions(&registry, [])?;
+    let links_admin = fold_role_permissions(
+        &registry,
+        [PermissionLedgerEvent {
+            permission: Permission::AccessLinksWrite,
+            scope: PermissionScope::Global,
+            event_type: LedgerEventType::Granted,
+        }],
+    )?;
+    let global_board_writer = fold_role_permissions(
+        &registry,
+        [PermissionLedgerEvent {
+            permission: Permission::ProjectBoardWrite,
+            scope: PermissionScope::Global,
+            event_type: LedgerEventType::Granted,
+        }],
+    )?;
+    let p1_board_writer = fold_role_permissions(
+        &registry,
+        [PermissionLedgerEvent {
+            permission: Permission::ProjectBoardWrite,
+            scope: PermissionScope::Project(p1.clone()),
+            event_type: LedgerEventType::Granted,
+        }],
+    )?;
+    let p1_board_reader = fold_role_permissions(
+        &registry,
+        [PermissionLedgerEvent {
+            permission: Permission::ProjectBoardRead,
+            scope: PermissionScope::Project(p1.clone()),
+            event_type: LedgerEventType::Granted,
+        }],
+    )?;
+    let p2_board_reader = fold_role_permissions(
+        &registry,
+        [PermissionLedgerEvent {
+            permission: Permission::ProjectBoardRead,
+            scope: PermissionScope::Project(p2.clone()),
+            event_type: LedgerEventType::Granted,
+        }],
+    )?;
+
+    assert!(empty.is_superset_of(&empty));
+    assert!(links_admin.is_superset_of(&empty));
+    assert!(!empty.is_superset_of(&links_admin));
+    assert!(global_board_writer.is_superset_of(&p1_board_writer));
+    assert!(global_board_writer.is_superset_of(&p2_board_reader));
+    assert!(!p1_board_writer.is_superset_of(&global_board_writer));
+    assert!(p1_board_writer.is_superset_of(&p1_board_reader));
+    assert!(!p1_board_reader.is_superset_of(&p1_board_writer));
+    assert!(!p1_board_writer.is_superset_of(&p2_board_reader));
+
+    assert!(links_admin.allows_scope(Permission::AccessLinksRead, &PermissionScope::Global));
+    assert!(!links_admin.allows_scope(Permission::AccessRolesRead, &PermissionScope::Global));
+    assert!(
+        global_board_writer.allows_scope(Permission::ProjectBoardRead, &PermissionScope::Global)
+    );
+    assert!(global_board_writer.allows_scope(
+        Permission::ProjectBoardRead,
+        &PermissionScope::Project(p2.clone())
+    ));
+    assert!(!p1_board_writer.allows_scope(Permission::ProjectBoardWrite, &PermissionScope::Global));
+    assert!(
+        p1_board_writer.allows_scope(Permission::ProjectBoardRead, &PermissionScope::Project(p1))
+    );
+    assert!(
+        !p1_board_writer.allows_scope(Permission::ProjectBoardRead, &PermissionScope::Project(p2))
+    );
+    Ok(())
+}

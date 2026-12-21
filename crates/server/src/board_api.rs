@@ -247,12 +247,12 @@ pub async fn create_milestone(
         title,
         description,
     };
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let created =
-        task::spawn_blocking(move || store.create_milestone(&input, &BoardEventActor::user()))
-            .await
-            .map_err(|_| BoardApiError::internal("Storage task failed."))?
-            .map_err(|err| BoardApiError::from_store(&err))?;
+    let created = task::spawn_blocking(move || store.create_milestone(&input, &actor))
+        .await
+        .map_err(|_| BoardApiError::internal("Storage task failed."))?
+        .map_err(|err| BoardApiError::from_store(&err))?;
 
     Ok((StatusCode::CREATED, Json(milestone_to_record(created))))
 }
@@ -283,13 +283,13 @@ pub async fn update_milestone(
         .map(validate_description)
         .transpose()?;
     let patch = MilestonePatch { title, description };
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let updated = task::spawn_blocking(move || {
-        store.update_milestone(milestone_id, None, &patch, &BoardEventActor::user())
-    })
-    .await
-    .map_err(|_| BoardApiError::internal("Storage task failed."))?
-    .map_err(|err| BoardApiError::from_store(&err))?;
+    let updated =
+        task::spawn_blocking(move || store.update_milestone(milestone_id, None, &patch, &actor))
+            .await
+            .map_err(|_| BoardApiError::internal("Storage task failed."))?
+            .map_err(|err| BoardApiError::from_store(&err))?;
 
     Ok(Json(milestone_to_record(updated)))
 }
@@ -308,8 +308,9 @@ pub async fn delete_milestone(
         || BoardApiError::not_found("milestone_not_found", format!("Milestone M{id} not found.")),
     )
     .await?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let deleted = task::spawn_blocking(move || store.delete_milestone(milestone_id))
+    let deleted = task::spawn_blocking(move || store.delete_milestone_as(milestone_id, &actor))
         .await
         .map_err(|_| BoardApiError::internal("Storage task failed."))?
         .map_err(|err| BoardApiError::from_store(&err))?;
@@ -338,9 +339,10 @@ pub async fn create_task(
         .require_project(Permission::ProjectBoardWrite, &pid)
         .map_err(BoardApiError::from)?;
     let input = prepare_new_task(project_id, &payload)?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
     let (created, rank) = task::spawn_blocking(move || {
-        let task = store.create_task(&input, None)?;
+        let task = store.create_task_as(&input, &actor)?;
         let rank = match task.parent_task_id {
             Some(parent_id) => store.subtask_rank(parent_id, task.id)?,
             None => None,
@@ -370,9 +372,10 @@ pub async fn update_task(
     )
     .await?;
     let patch = prepare_task_patch(&payload)?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
     let (updated, rank) = task::spawn_blocking(move || {
-        let task = store.update_task(task_id, &patch, None)?;
+        let task = store.update_task_as(task_id, &patch, &actor)?;
         let rank = match task.parent_task_id {
             Some(parent_id) => store.subtask_rank(parent_id, task.id)?,
             None => None,
@@ -446,8 +449,9 @@ pub async fn delete_task(
         || BoardApiError::not_found("task_not_found", format!("Task #{id} not found.")),
     )
     .await?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let deleted = task::spawn_blocking(move || store.delete_task(task_id))
+    let deleted = task::spawn_blocking(move || store.delete_task_as(task_id, &actor))
         .await
         .map_err(|_| BoardApiError::internal("Storage task failed."))?
         .map_err(|err| BoardApiError::from_store(&err))?;
@@ -901,6 +905,7 @@ mod tests {
                     paused_by_parent: false,
                     track: TaskTrack::Manual,
                     task_type: TaskType::Feature,
+                    actor_link_id: None,
                     created_at: 1,
                     updated_at: 1,
                 },
@@ -916,6 +921,7 @@ mod tests {
                     paused_by_parent: true,
                     track: TaskTrack::Manual,
                     task_type: TaskType::Bug,
+                    actor_link_id: None,
                     created_at: 2,
                     updated_at: 2,
                 },

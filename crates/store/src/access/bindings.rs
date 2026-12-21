@@ -97,12 +97,7 @@ pub(super) fn get_mcp_subject_binding_in_conn(
     })?;
     let role_id =
         RoleId::new(raw_role_id).map_err(|source| AccessStoreError::InvalidStoredId { source })?;
-    let link_id = raw_link_id
-        .map(|id| {
-            AccessLinkId::new(id)
-                .map_err(|source| StoreError::from(AccessStoreError::InvalidStoredId { source }))
-        })
-        .transpose()?;
+    let link_id = super::parse_stored_optional_link_id(raw_link_id)?;
     Ok(Some(McpSubjectBinding {
         subject_kind: parsed_kind,
         subject_id: stored_id,

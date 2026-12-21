@@ -54,6 +54,7 @@ use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 
+pub use access::RoleSummaryRecord;
 pub use access_error::AccessStoreError;
 pub use board_link_error::BoardLinkError;
 pub use board_transition_error::BoardTransitionError;

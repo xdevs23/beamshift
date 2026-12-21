@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+mod access_api;
+#[cfg(test)]
+mod access_api_tests;
 #[cfg(test)]
 mod access_enforcement_tests;
 mod agentd_bridge;

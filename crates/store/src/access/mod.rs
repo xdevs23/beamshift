@@ -16,12 +16,47 @@ use beamshift_core::access::{
     PermissionLedgerEntry, ResolvedAuthSession, RevokeAccessLinkResult, RoleId, RoleRecord,
 };
 use beamshift_core::auth::{AuthSessionGrant, SecretToken};
+use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::access_error::AccessStoreError;
 use crate::{SqliteStore, StoreError, unix_millis_now};
 
 pub(crate) use ledger::{fold_role_permissions_in_conn, list_roles_referencing_project_in_tx};
 pub(crate) use sync::{seed_access_control_v39_in_tx, sync_access_registry};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleSummaryRecord {
+    pub role: RoleRecord,
+    pub effective: EffectiveRolePermissions,
+    pub active_link_count: u64,
+}
+
+pub(crate) fn parse_stored_optional_link_id(
+    raw: Option<i64>,
+) -> Result<Option<AccessLinkId>, StoreError> {
+    raw.map(|id| {
+        AccessLinkId::new(id)
+            .map_err(|source| StoreError::from(AccessStoreError::InvalidStoredId { source }))
+    })
+    .transpose()
+}
+
+pub(crate) fn lookup_access_link_label_in_tx(
+    tx: &Transaction<'_>,
+    link_id: AccessLinkId,
+) -> Result<Option<String>, StoreError> {
+    tx.query_row(
+        "SELECT label FROM access_links WHERE id = ?1;",
+        params![link_id.as_i64()],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map_err(|source| StoreError::Query {
+        operation: "verify actor_link_id",
+        source,
+    })?
+    .ok_or_else(|| StoreError::from(AccessStoreError::AccessLinkNotFound { id: link_id }))
+}
 
 pub(super) fn parse_sqlite_bool(field: &'static str, raw: i64) -> Result<bool, StoreError> {
     match raw {
@@ -31,6 +66,36 @@ pub(super) fn parse_sqlite_bool(field: &'static str, raw: i64) -> Result<bool, S
             field,
             raw: other,
         })),
+    }
+}
+
+impl SqliteStore {
+    pub fn list_role_summaries(&self) -> Result<Vec<RoleSummaryRecord>, StoreError> {
+        let now = unix_millis_now()?;
+        let registry = Arc::clone(&self.permission_registry);
+        self.transact(move |tx| {
+            let roles = roles::query_all_roles(tx)?;
+            let active_counts = roles::query_active_link_counts_by_role(tx, now)?;
+            let mut summaries = Vec::with_capacity(roles.len());
+            for role in roles {
+                let effective = ledger::fold_role_permissions_in_conn(tx, &registry, role.id)?
+                    .ok_or(AccessStoreError::RoleNotFound { id: role.id })?;
+                let active_link_count = active_counts.get(&role.id).copied().unwrap_or(0);
+                summaries.push(RoleSummaryRecord {
+                    role,
+                    effective,
+                    active_link_count,
+                });
+            }
+            Ok(summaries)
+        })
+    }
+
+    pub fn active_link_count_for_role(&self, role_id: RoleId) -> Result<u64, StoreError> {
+        let now = unix_millis_now()?;
+        self.with_connection(move |connection| {
+            roles::query_active_link_count_for_role(connection, role_id, now)
+        })
     }
 }
 

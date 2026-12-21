@@ -14,6 +14,7 @@ use beamshift_core::board::{
     BoardStore, MilestoneDependency, MilestoneDependencyId, MilestoneId, NewMilestoneDependency,
     NewTaskRelation, TaskId, TaskRelation, TaskRelationId, TaskRelationKind, join_key_path,
 };
+use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::project::ProjectId;
 use beamshift_store::BoardLinkError;
@@ -107,8 +108,9 @@ pub async fn create_task_relation(
         to_task_id: TaskId::new(payload.to_task_id),
         kind: wire_to_relation_kind(payload.kind)?,
     };
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let created = task::spawn_blocking(move || store.create_task_relation(&input, None))
+    let created = task::spawn_blocking(move || store.create_task_relation_as(&input, &actor))
         .await
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
@@ -130,8 +132,9 @@ pub async fn delete_task_relation(
         || BoardApiError::not_found("relation_not_found", "Relation not found."),
     )
     .await?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let deleted = task::spawn_blocking(move || store.delete_task_relation(relation_id, None))
+    let deleted = task::spawn_blocking(move || store.delete_task_relation_as(relation_id, &actor))
         .await
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
@@ -164,11 +167,13 @@ pub async fn create_milestone_dependency(
         milestone_id: MilestoneId::new(payload.milestone_id),
         depends_on_milestone_id: MilestoneId::new(payload.depends_on_milestone_id),
     };
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let created = task::spawn_blocking(move || store.create_milestone_dependency(&input))
-        .await
-        .map_err(|err| storage_task_failed(&err))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
+    let created =
+        task::spawn_blocking(move || store.create_milestone_dependency_as(&input, &actor))
+            .await
+            .map_err(|err| storage_task_failed(&err))?
+            .map_err(|err| BoardApiError::from_store(&err))?;
 
     Ok((
         StatusCode::CREATED,
@@ -190,11 +195,13 @@ pub async fn delete_milestone_dependency(
         || BoardApiError::not_found("dependency_not_found", "Milestone dependency not found."),
     )
     .await?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let deleted = task::spawn_blocking(move || store.delete_milestone_dependency(dependency_id))
-        .await
-        .map_err(|err| storage_task_failed(&err))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
+    let deleted =
+        task::spawn_blocking(move || store.delete_milestone_dependency_as(dependency_id, &actor))
+            .await
+            .map_err(|err| storage_task_failed(&err))?
+            .map_err(|err| BoardApiError::from_store(&err))?;
 
     if deleted {
         context

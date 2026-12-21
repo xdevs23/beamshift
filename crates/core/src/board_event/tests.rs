@@ -38,6 +38,7 @@ fn sample_event(
         },
         actor_label: String::from("User"),
         actor_subject: actor_subject.map(str::to_owned),
+        actor_link_id: None,
         summary: String::from("Updated task #10"),
         created_at: 1_700_000_000_000,
     }

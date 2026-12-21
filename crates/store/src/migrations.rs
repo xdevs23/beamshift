@@ -1334,4 +1334,24 @@ pub const MIGRATIONS: &[Migration] = &[
             WHERE link_id IS NOT NULL;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(41),
+        name: "add_board_actor_link_id",
+        sql: "ALTER TABLE tasks
+            ADD COLUMN actor_link_id INTEGER REFERENCES access_links(id) ON DELETE SET NULL;
+        ALTER TABLE task_comments
+            ADD COLUMN actor_link_id INTEGER REFERENCES access_links(id) ON DELETE SET NULL;
+        ALTER TABLE board_events
+            ADD COLUMN actor_link_id INTEGER REFERENCES access_links(id) ON DELETE SET NULL;
+        CREATE INDEX idx_tasks_actor_link
+            ON tasks(actor_link_id)
+            WHERE actor_link_id IS NOT NULL;
+        CREATE INDEX idx_task_comments_actor_link
+            ON task_comments(actor_link_id)
+            WHERE actor_link_id IS NOT NULL;
+        CREATE INDEX idx_board_events_actor_link
+            ON board_events(actor_link_id)
+            WHERE actor_link_id IS NOT NULL;",
+        disables_foreign_keys: false,
+    },
 ];

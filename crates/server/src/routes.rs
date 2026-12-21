@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::error;
 
+use crate::access_api;
 use crate::agentd_bridge::{self, AgentdBroker};
 use crate::api;
 use crate::assets::{self, FontAssetCache};
@@ -166,6 +167,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .merge(session_routes())
         .merge(subagent_api::routes())
         .merge(schedules_api::routes())
+        .merge(access_api::routes())
         .route(
             "/api/harnesses/consent",
             get(harness_consent_api::list_consents),

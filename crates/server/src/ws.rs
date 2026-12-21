@@ -8,7 +8,9 @@ use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
     ChangeTopic as WireTopic, ClientMessage, PROTOCOL_VERSION, ServerMessage,
 };
-use beamshift_core::access::{AccessibleProjects, EffectiveRolePermissions, Permission, RoleId};
+use beamshift_core::access::{
+    AccessLinkId, AccessibleProjects, EffectiveRolePermissions, Permission, RoleId,
+};
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::store::Database;
 use beamshift_ledger::bus::AttachOutcome;
@@ -39,15 +41,24 @@ pub async fn upgrade(
         Ok(guard) => guard,
         Err(rejection) => return rejection.into_response(),
     };
-    let role_id = session.session.role_id;
+    let subject = SocketSubject {
+        role_id: session.session.role_id,
+        link_id: session.session.link_id,
+    };
     let expires_at = session.session.effective_expires_at();
     upgrade
-        .on_upgrade(move |socket| serve_socket(socket, role_id, expires_at, socket_guard, context))
+        .on_upgrade(move |socket| serve_socket(socket, subject, expires_at, socket_guard, context))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SocketSubject {
+    pub role_id: RoleId,
+    pub link_id: AccessLinkId,
 }
 
 async fn serve_socket(
     socket: WebSocket,
-    role_id: RoleId,
+    subject: SocketSubject,
     expires_at: i64,
     socket_guard: SessionSocketGuard,
     context: Arc<ServerContext>,
@@ -121,9 +132,9 @@ async fn serve_socket(
             pushed = changes.recv() => {
                 let topic = if let Some(envelope) = pushed {
                     last_seen_seq = Some(envelope.seq);
-                    match load_live_permissions(&context.store, role_id).await {
+                    match load_live_permissions(&context.store, subject.role_id).await {
                         LivePermissionLookup::Allowed(perms) => {
-                            if !signal_allowed_for_permissions(&envelope.event, &perms) {
+                            if !signal_allowed_for_permissions(&envelope.event, &perms, subject) {
                                 continue;
                             }
                         }
@@ -182,6 +193,7 @@ async fn load_live_permissions(store: &Arc<SqliteStore>, role_id: RoleId) -> Liv
 pub(crate) fn signal_allowed_for_permissions(
     signal: &ChangeSignal,
     perms: &EffectiveRolePermissions,
+    subject: SocketSubject,
 ) -> bool {
     match &signal.scope {
         ChangeScope::Global => match signal.topic {
@@ -211,6 +223,10 @@ pub(crate) fn signal_allowed_for_permissions(
                     == AccessibleProjects::All
             }
             ChangeTopic::Hostdo => perms.allows_untargeted(Permission::HostCommandsRead),
+            ChangeTopic::Access => {
+                perms.allows_untargeted(Permission::AccessRolesRead)
+                    || perms.allows_untargeted(Permission::AccessLinksRead)
+            }
         },
         ChangeScope::Projects => perms.allows_untargeted(Permission::ProjectsRead),
         ChangeScope::Project(project_id) => match signal.topic {
@@ -231,7 +247,10 @@ pub(crate) fn signal_allowed_for_permissions(
                     || perms.allows_project(Permission::ProjectShellLocal, project_id)
             }
             ChangeTopic::System => perms.allows_project(Permission::ProjectRead, project_id),
-            ChangeTopic::Hostdo | ChangeTopic::Catalog | ChangeTopic::Voice => false,
+            ChangeTopic::Hostdo
+            | ChangeTopic::Catalog
+            | ChangeTopic::Voice
+            | ChangeTopic::Access => false,
         },
         ChangeScope::Scratch => perms.allows_untargeted(Permission::HostScratchUse),
         ChangeScope::HostCommands => perms.allows_untargeted(Permission::HostCommandsRead),
@@ -239,6 +258,14 @@ pub(crate) fn signal_allowed_for_permissions(
         ChangeScope::Catalog | ChangeScope::Voice => true,
         ChangeScope::Access => {
             perms.allows_untargeted(Permission::AccessRolesRead)
+                || perms.allows_untargeted(Permission::AccessLinksRead)
+        }
+        ChangeScope::AccessRole(target_role_id) => {
+            subject.role_id == *target_role_id
+                || perms.allows_untargeted(Permission::AccessRolesRead)
+        }
+        ChangeScope::AccessLink(target_link_id) => {
+            subject.link_id == *target_link_id
                 || perms.allows_untargeted(Permission::AccessLinksRead)
         }
     }
@@ -280,5 +307,6 @@ const fn map_topic(topic: ChangeTopic) -> WireTopic {
         ChangeTopic::Hostdo => WireTopic::Hostdo,
         ChangeTopic::Voice => WireTopic::Voice,
         ChangeTopic::Schedules => WireTopic::Schedules,
+        ChangeTopic::Access => WireTopic::Access,
     }
 }

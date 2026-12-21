@@ -241,7 +241,7 @@ fn migration_28_upgrades_v27_db_and_enforces_subagent_constraints() -> Result<()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(40));
+    assert_eq!(status.schema_version, SchemaVersion::new(41));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v27");

@@ -361,6 +361,7 @@ mod tests {
             actor_kind: AuthorKind::User,
             actor_label: String::from("User"),
             actor_subject: None,
+            actor_link_id: None,
             summary: summary.to_owned(),
             created_at: seq * 1_000,
         }

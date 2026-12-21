@@ -164,6 +164,26 @@ impl EffectiveRolePermissions {
     }
 
     #[must_use]
+    pub fn allows_scope(&self, permission: Permission, scope: &PermissionScope) -> bool {
+        match scope {
+            PermissionScope::Global => self.effective_global.contains(&permission),
+            PermissionScope::Project(project_id) => self.allows_project(permission, project_id),
+        }
+    }
+
+    #[must_use]
+    pub fn is_superset_of(&self, other: &Self) -> bool {
+        if !other.effective_global.is_subset(&self.effective_global) {
+            return false;
+        }
+        other.effective_projects.iter().all(|(project_id, perms)| {
+            perms
+                .iter()
+                .all(|&perm| self.allows_project(perm, project_id))
+        })
+    }
+
+    #[must_use]
     pub fn explicit_global_grants(&self) -> &BTreeSet<Permission> {
         &self.explicit_global
     }
@@ -176,6 +196,11 @@ impl EffectiveRolePermissions {
     #[must_use]
     pub fn effective_global_permissions(&self) -> &BTreeSet<Permission> {
         &self.effective_global
+    }
+
+    #[must_use]
+    pub fn effective_project_permissions_map(&self) -> &BTreeMap<ProjectId, BTreeSet<Permission>> {
+        &self.effective_projects
     }
 
     #[must_use]

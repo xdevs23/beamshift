@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashMap;
+
 use beamshift_core::access::{RoleId, RoleRecord};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, params};
 
@@ -234,4 +236,75 @@ pub(super) fn delete_role_in_tx(tx: &Transaction<'_>, id: RoleId) -> Result<(), 
         });
     }
     Ok(())
+}
+
+pub(super) fn query_active_link_counts_by_role(
+    connection: &Connection,
+    now: i64,
+) -> Result<HashMap<RoleId, u64>, StoreError> {
+    query_active_link_counts(connection, None, now)
+}
+
+pub(super) fn query_active_link_count_for_role(
+    connection: &Connection,
+    role_id: RoleId,
+    now: i64,
+) -> Result<u64, StoreError> {
+    let counts = query_active_link_counts(connection, Some(role_id), now)?;
+    Ok(counts.get(&role_id).copied().unwrap_or(0))
+}
+
+fn query_active_link_counts(
+    connection: &Connection,
+    role_filter: Option<RoleId>,
+    now: i64,
+) -> Result<HashMap<RoleId, u64>, StoreError> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT l.role_id, COUNT(*)
+             FROM access_links AS l
+             WHERE (?2 IS NULL OR l.role_id = ?2)
+               AND l.revoked_at IS NULL
+               AND (
+                   (
+                       (l.single_use = 0 OR l.used_at IS NULL)
+                       AND (l.expires_at IS NULL OR l.expires_at > ?1)
+                   )
+                   OR EXISTS (
+                       SELECT 1
+                       FROM auth_sessions AS s
+                       WHERE s.link_id = l.id
+                         AND s.expires_at > ?1
+                         AND (l.single_use = 1 OR l.expires_at IS NULL OR l.expires_at > ?1)
+                   )
+               )
+             GROUP BY l.role_id;",
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "prepare active_link_counts",
+            source,
+        })?;
+    let rows = stmt
+        .query_map(params![now, role_filter.map(RoleId::as_i64)], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|source| StoreError::Query {
+            operation: "active_link_counts",
+            source,
+        })?;
+    let mut counts = HashMap::new();
+    for row in rows {
+        let (raw_role_id, raw_count) = row.map_err(|source| StoreError::Query {
+            operation: "read active_link_counts row",
+            source,
+        })?;
+        let role_id = RoleId::new(raw_role_id)
+            .map_err(|source| AccessStoreError::InvalidStoredId { source })?;
+        let count = u64::try_from(raw_count).map_err(|_| AccessStoreError::InvalidStoredCount {
+            operation: "active_link_counts",
+            raw: raw_count,
+        })?;
+        counts.extend([(role_id, count)]);
+    }
+    Ok(counts)
 }

@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::access::AccessLinkId;
 use crate::attachment::StoredAttachment;
 use crate::board::{BoardAuthor, TaskId};
 use crate::project::ProjectId;
@@ -88,6 +89,8 @@ pub struct TaskComment {
     pub task_id: TaskId,
     pub parent_comment_id: Option<TaskCommentId>,
     pub author: BoardAuthor,
+    pub actor_link_id: Option<AccessLinkId>,
+    pub actor_link_label: Option<String>,
     pub blocks: Vec<CommentBlock>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -107,6 +110,7 @@ impl TaskComment {
 pub struct NewTaskComment {
     parent_comment_id: Option<TaskCommentId>,
     author: BoardAuthor,
+    actor_link_id: Option<AccessLinkId>,
     blocks: Vec<CommentBlock>,
 }
 
@@ -146,8 +150,15 @@ impl NewTaskComment {
         Ok(Self {
             parent_comment_id,
             author,
+            actor_link_id: None,
             blocks,
         })
+    }
+
+    #[must_use]
+    pub const fn with_actor_link(mut self, actor_link_id: Option<AccessLinkId>) -> Self {
+        self.actor_link_id = actor_link_id;
+        self
     }
 
     #[must_use]
@@ -158,6 +169,11 @@ impl NewTaskComment {
     #[must_use]
     pub const fn author(&self) -> &BoardAuthor {
         &self.author
+    }
+
+    #[must_use]
+    pub const fn actor_link_id(&self) -> Option<AccessLinkId> {
+        self.actor_link_id
     }
 
     #[must_use]

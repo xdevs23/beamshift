@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
+use crate::access::AccessLinkId;
 use crate::board::{AuthorKind, BoardAuthor, MilestoneId, TaskId, TaskTrack};
 use crate::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use crate::project::ProjectId;
@@ -145,6 +146,7 @@ pub struct BoardEventActor {
     pub kind: AuthorKind,
     pub label: String,
     pub subject: Option<String>,
+    pub link_id: Option<AccessLinkId>,
 }
 
 impl BoardEventActor {
@@ -154,6 +156,17 @@ impl BoardEventActor {
             kind: AuthorKind::User,
             label: String::from("User"),
             subject: None,
+            link_id: None,
+        }
+    }
+
+    #[must_use]
+    pub fn user_with_link(link_id: AccessLinkId) -> Self {
+        Self {
+            kind: AuthorKind::User,
+            label: String::from("User"),
+            subject: None,
+            link_id: Some(link_id),
         }
     }
 
@@ -163,7 +176,14 @@ impl BoardEventActor {
             kind: author.kind(),
             label: author.label().to_owned(),
             subject,
+            link_id: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_link(mut self, link_id: Option<AccessLinkId>) -> Self {
+        self.link_id = link_id;
+        self
     }
 }
 
@@ -182,6 +202,7 @@ pub struct BoardEvent {
     pub actor_kind: AuthorKind,
     pub actor_label: String,
     pub actor_subject: Option<String>,
+    pub actor_link_id: Option<AccessLinkId>,
     pub summary: String,
     pub created_at: i64,
 }

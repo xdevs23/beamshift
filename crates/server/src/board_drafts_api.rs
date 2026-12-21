@@ -17,7 +17,7 @@ use beamshift_contracts::{
     BoardDraftRecord, CreateBoardDraftRequest, DecideBoardDraftRequest, DraftDecisionActionWire,
     DraftKindWire, DraftStatusWire,
 };
-use beamshift_core::access::Permission;
+use beamshift_core::access::{AccessLinkId, Permission};
 use beamshift_core::board::{BoardStore, MilestoneId, TaskId};
 use beamshift_core::board_draft::{
     BoardDraft, BoardDraftRejection, DraftDecision, DraftDecisionAction, DraftId, DraftKind,
@@ -60,7 +60,13 @@ pub async fn create_task_draft(
         || BoardApiError::not_found("task_not_found", format!("Task #{task_id} not found.")),
     )
     .await?;
-    create_draft(&context, DraftTarget::Task(tid), &payload).await
+    create_draft(
+        &context,
+        DraftTarget::Task(tid),
+        &payload,
+        session.session.link_id,
+    )
+    .await
 }
 
 pub async fn create_milestone_draft(
@@ -83,7 +89,13 @@ pub async fn create_milestone_draft(
         },
     )
     .await?;
-    create_draft(&context, DraftTarget::Milestone(mid), &payload).await
+    create_draft(
+        &context,
+        DraftTarget::Milestone(mid),
+        &payload,
+        session.session.link_id,
+    )
+    .await
 }
 
 pub async fn decide_draft(
@@ -103,11 +115,13 @@ pub async fn decide_draft(
     .await?;
     let decision = DraftDecision::new(wire_to_action(payload.action), &payload.feedback)
         .map_err(rejected_draft)?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let decided = task::spawn_blocking(move || store.decide_board_draft(draft_id, &decision))
-        .await
-        .map_err(|err| storage_task_failed(&err))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
+    let decided =
+        task::spawn_blocking(move || store.decide_board_draft_as(draft_id, &decision, &actor))
+            .await
+            .map_err(|err| storage_task_failed(&err))?
+            .map_err(|err| BoardApiError::from_store(&err))?;
 
     Ok(Json(board_draft_to_record(decided)))
 }
@@ -199,8 +213,9 @@ pub async fn delete_draft(
         || BoardApiError::not_found("draft_not_found", "Draft not found."),
     )
     .await?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let deleted = task::spawn_blocking(move || store.delete_board_draft(draft_id))
+    let deleted = task::spawn_blocking(move || store.delete_board_draft_as(draft_id, &actor))
         .await
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
@@ -410,17 +425,17 @@ async fn create_draft(
     context: &ServerContext,
     target: DraftTarget,
     payload: &CreateBoardDraftRequest,
+    actor_link_id: AccessLinkId,
 ) -> Result<(StatusCode, Json<BoardDraftRecord>), BoardApiError> {
     let kind = wire_to_kind(payload.kind)?;
     let input = NewBoardDraft::new(kind, &payload.title, &payload.file_path, &payload.author)
         .map_err(rejected_draft)?;
+    let actor = BoardEventActor::user_with_link(actor_link_id);
     let store = Arc::clone(&context.store);
-    let created = task::spawn_blocking(move || {
-        store.create_board_draft(target, &input, &BoardEventActor::user())
-    })
-    .await
-    .map_err(|err| storage_task_failed(&err))?
-    .map_err(|err| BoardApiError::from_store(&err))?;
+    let created = task::spawn_blocking(move || store.create_board_draft(target, &input, &actor))
+        .await
+        .map_err(|err| storage_task_failed(&err))?
+        .map_err(|err| BoardApiError::from_store(&err))?;
 
     Ok((StatusCode::CREATED, Json(board_draft_to_record(created))))
 }

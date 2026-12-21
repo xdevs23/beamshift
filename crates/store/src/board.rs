@@ -2,6 +2,7 @@
 
 use std::str::FromStr;
 
+use beamshift_core::access::AccessLinkId;
 use beamshift_core::board::{
     BoardStore, DeletedTask, FieldPatch, Milestone, MilestoneDependency, MilestoneDependencyId,
     MilestoneId, MilestonePatch, NewMilestone, NewMilestoneDependency, NewTask, NewTaskRelation,
@@ -27,6 +28,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
 use tracing::debug;
 
+use crate::access::parse_stored_optional_link_id;
 use crate::board_comments::{
     insert_task_comment, query_comment_attachment, query_task_comments,
     query_task_tree_comment_attachment_files, remove_task_comment,
@@ -195,7 +197,16 @@ impl BoardStore for SqliteStore {
     }
 
     fn delete_milestone(&self, id: MilestoneId) -> Result<bool, Self::Error> {
+        self.delete_milestone_as(id, &BoardEventActor::user())
+    }
+
+    fn delete_milestone_as(
+        &self,
+        id: MilestoneId,
+        actor: &BoardEventActor,
+    ) -> Result<bool, Self::Error> {
         let now = unix_millis_now()?;
+        let actor = actor.clone();
         self.transact(move |transaction| {
             let existing = transaction
                 .query_row(
@@ -222,7 +233,6 @@ impl BoardStore for SqliteStore {
             if deleted > 0
                 && let Some(milestone) = existing
             {
-                let actor = BoardEventActor::user();
                 record_board_event(
                     transaction,
                     &NewBoardEvent::for_milestone(
@@ -255,7 +265,23 @@ impl BoardStore for SqliteStore {
         let now = unix_millis_now()?;
         let input = input.clone();
         let guard = guard.cloned();
-        self.transact(move |transaction| insert_task(transaction, input, guard.as_ref(), now))
+        let actor = guard
+            .as_ref()
+            .map_or_else(BoardEventActor::user, |active| active.actor.clone());
+        self.transact(move |transaction| {
+            insert_task(transaction, input, guard.as_ref(), &actor, now)
+        })
+    }
+
+    fn create_task_as(
+        &self,
+        input: &NewTask,
+        actor: &BoardEventActor,
+    ) -> Result<Task, Self::Error> {
+        let now = unix_millis_now()?;
+        let input = input.clone();
+        let actor = actor.clone();
+        self.transact(move |transaction| insert_task(transaction, input, None, &actor, now))
     }
 
     fn update_task(
@@ -267,13 +293,39 @@ impl BoardStore for SqliteStore {
         let now = unix_millis_now()?;
         let patch = patch.clone();
         let guard = guard.cloned();
+        let actor = guard
+            .as_ref()
+            .map_or_else(BoardEventActor::user, |active| active.actor.clone());
         self.transact(move |transaction| {
-            apply_task_update(transaction, id, patch, guard.as_ref(), now)
+            apply_task_update(transaction, id, patch, guard.as_ref(), &actor, now)
+        })
+    }
+
+    fn update_task_as(
+        &self,
+        id: TaskId,
+        patch: &TaskPatch,
+        actor: &BoardEventActor,
+    ) -> Result<Task, Self::Error> {
+        let now = unix_millis_now()?;
+        let patch = patch.clone();
+        let actor = actor.clone();
+        self.transact(move |transaction| {
+            apply_task_update(transaction, id, patch, None, &actor, now)
         })
     }
 
     fn delete_task(&self, id: TaskId) -> Result<Option<DeletedTask>, Self::Error> {
+        self.delete_task_as(id, &BoardEventActor::user())
+    }
+
+    fn delete_task_as(
+        &self,
+        id: TaskId,
+        actor: &BoardEventActor,
+    ) -> Result<Option<DeletedTask>, Self::Error> {
         let now = unix_millis_now()?;
+        let actor = actor.clone();
         self.transact(move |transaction| {
             let Some(meta) = query_task_event_meta(transaction, id)? else {
                 return Ok(None);
@@ -288,7 +340,6 @@ impl BoardStore for SqliteStore {
                     source,
                 })?;
             if deleted > 0 {
-                let actor = BoardEventActor::user();
                 record_board_event(
                     transaction,
                     &NewBoardEvent::for_task_meta(
@@ -343,8 +394,24 @@ impl BoardStore for SqliteStore {
         let now = unix_millis_now()?;
         let input = input.clone();
         let guard = guard.cloned();
+        let actor = guard
+            .as_ref()
+            .map_or_else(BoardEventActor::user, |active| active.actor.clone());
         self.transact(move |transaction| {
-            insert_task_relation(transaction, &input, guard.as_ref(), now)
+            insert_task_relation(transaction, &input, guard.as_ref(), &actor, now)
+        })
+    }
+
+    fn create_task_relation_as(
+        &self,
+        input: &NewTaskRelation,
+        actor: &BoardEventActor,
+    ) -> Result<TaskRelation, Self::Error> {
+        let now = unix_millis_now()?;
+        let input = input.clone();
+        let actor = actor.clone();
+        self.transact(move |transaction| {
+            insert_task_relation(transaction, &input, None, &actor, now)
         })
     }
 
@@ -355,21 +422,56 @@ impl BoardStore for SqliteStore {
     ) -> Result<Option<TaskRelation>, Self::Error> {
         let now = unix_millis_now()?;
         let guard = guard.cloned();
-        self.transact(move |transaction| remove_task_relation(transaction, id, guard.as_ref(), now))
+        let actor = guard
+            .as_ref()
+            .map_or_else(BoardEventActor::user, |active| active.actor.clone());
+        self.transact(move |transaction| {
+            remove_task_relation(transaction, id, guard.as_ref(), &actor, now)
+        })
+    }
+
+    fn delete_task_relation_as(
+        &self,
+        id: TaskRelationId,
+        actor: &BoardEventActor,
+    ) -> Result<Option<TaskRelation>, Self::Error> {
+        let now = unix_millis_now()?;
+        let actor = actor.clone();
+        self.transact(move |transaction| remove_task_relation(transaction, id, None, &actor, now))
     }
 
     fn create_milestone_dependency(
         &self,
         input: &NewMilestoneDependency,
     ) -> Result<MilestoneDependency, Self::Error> {
+        self.create_milestone_dependency_as(input, &BoardEventActor::user())
+    }
+
+    fn create_milestone_dependency_as(
+        &self,
+        input: &NewMilestoneDependency,
+        actor: &BoardEventActor,
+    ) -> Result<MilestoneDependency, Self::Error> {
         let now = unix_millis_now()?;
         let input = input.clone();
-        self.transact(move |transaction| insert_milestone_dependency(transaction, &input, now))
+        let actor = actor.clone();
+        self.transact(move |transaction| {
+            insert_milestone_dependency(transaction, &input, &actor, now)
+        })
     }
 
     fn delete_milestone_dependency(&self, id: MilestoneDependencyId) -> Result<bool, Self::Error> {
+        self.delete_milestone_dependency_as(id, &BoardEventActor::user())
+    }
+
+    fn delete_milestone_dependency_as(
+        &self,
+        id: MilestoneDependencyId,
+        actor: &BoardEventActor,
+    ) -> Result<bool, Self::Error> {
         let now = unix_millis_now()?;
-        self.transact(move |transaction| remove_milestone_dependency(transaction, id, now))
+        let actor = actor.clone();
+        self.transact(move |transaction| remove_milestone_dependency(transaction, id, &actor, now))
     }
 
     fn create_task_snippet(
@@ -381,8 +483,25 @@ impl BoardStore for SqliteStore {
         let now = unix_millis_now()?;
         let input = input.clone();
         let guard = guard.cloned();
+        let actor = guard
+            .as_ref()
+            .map_or_else(BoardEventActor::user, |active| active.write.actor.clone());
         self.transact(move |transaction| {
-            insert_task_snippet(transaction, task_id, &input, guard.as_ref(), now)
+            insert_task_snippet(transaction, task_id, &input, guard.as_ref(), &actor, now)
+        })
+    }
+
+    fn create_task_snippet_as(
+        &self,
+        task_id: TaskId,
+        input: &NewTaskSnippet,
+        actor: &BoardEventActor,
+    ) -> Result<TaskSnippet, Self::Error> {
+        let now = unix_millis_now()?;
+        let input = input.clone();
+        let actor = actor.clone();
+        self.transact(move |transaction| {
+            insert_task_snippet(transaction, task_id, &input, None, &actor, now)
         })
     }
 
@@ -393,7 +512,22 @@ impl BoardStore for SqliteStore {
     ) -> Result<Option<TaskSnippet>, Self::Error> {
         let now = unix_millis_now()?;
         let guard = guard.cloned();
-        self.transact(move |transaction| remove_task_snippet(transaction, id, guard.as_ref(), now))
+        let actor = guard
+            .as_ref()
+            .map_or_else(BoardEventActor::user, |active| active.write.actor.clone());
+        self.transact(move |transaction| {
+            remove_task_snippet(transaction, id, guard.as_ref(), &actor, now)
+        })
+    }
+
+    fn delete_task_snippet_as(
+        &self,
+        id: TaskSnippetId,
+        actor: &BoardEventActor,
+    ) -> Result<Option<TaskSnippet>, Self::Error> {
+        let now = unix_millis_now()?;
+        let actor = actor.clone();
+        self.transact(move |transaction| remove_task_snippet(transaction, id, None, &actor, now))
     }
 
     fn get_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error> {
@@ -433,16 +567,35 @@ impl BoardStore for SqliteStore {
         id: DraftId,
         decision: &DraftDecision,
     ) -> Result<BoardDraft, Self::Error> {
+        self.decide_board_draft_as(id, decision, &BoardEventActor::user())
+    }
+
+    fn decide_board_draft_as(
+        &self,
+        id: DraftId,
+        decision: &DraftDecision,
+        actor: &BoardEventActor,
+    ) -> Result<BoardDraft, Self::Error> {
         let now = unix_millis_now()?;
         let decision = decision.clone();
+        let actor = actor.clone();
         self.transact(move |transaction| {
-            update_board_draft_decision(transaction, id, &decision, now)
+            update_board_draft_decision(transaction, id, &decision, &actor, now)
         })
     }
 
     fn delete_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error> {
+        self.delete_board_draft_as(id, &BoardEventActor::user())
+    }
+
+    fn delete_board_draft_as(
+        &self,
+        id: DraftId,
+        actor: &BoardEventActor,
+    ) -> Result<Option<BoardDraft>, Self::Error> {
         let now = unix_millis_now()?;
-        self.transact(move |transaction| remove_board_draft(transaction, id, now))
+        let actor = actor.clone();
+        self.transact(move |transaction| remove_board_draft(transaction, id, &actor, now))
     }
 
     fn list_pending_draft_rejection_conversations(
@@ -478,8 +631,17 @@ impl BoardStore for SqliteStore {
         &self,
         id: TaskCommentId,
     ) -> Result<Option<DeletedTaskComment>, Self::Error> {
+        self.delete_task_comment_as(id, &BoardEventActor::user())
+    }
+
+    fn delete_task_comment_as(
+        &self,
+        id: TaskCommentId,
+        actor: &BoardEventActor,
+    ) -> Result<Option<DeletedTaskComment>, Self::Error> {
         let now = unix_millis_now()?;
-        self.transact(move |transaction| remove_task_comment(transaction, id, now))
+        let actor = actor.clone();
+        self.transact(move |transaction| remove_task_comment(transaction, id, &actor, now))
     }
 
     fn find_comment_attachment(
@@ -517,8 +679,26 @@ impl BoardStore for SqliteStore {
         let now = unix_millis_now()?;
         let input = input.clone();
         let guard = guard.cloned();
+        let actor = guard.as_ref().map_or_else(
+            || BoardEventActor::from_author(input.author(), None),
+            |active| active.actor.clone(),
+        );
         self.transact(move |transaction| {
-            insert_task_request(transaction, task_id, &input, guard.as_ref(), now)
+            insert_task_request(transaction, task_id, &input, guard.as_ref(), &actor, now)
+        })
+    }
+
+    fn create_task_request_as(
+        &self,
+        task_id: TaskId,
+        input: &NewTaskRequest,
+        actor: &BoardEventActor,
+    ) -> Result<TaskRequest, Self::Error> {
+        let now = unix_millis_now()?;
+        let input = input.clone();
+        let actor = actor.clone();
+        self.transact(move |transaction| {
+            insert_task_request(transaction, task_id, &input, None, &actor, now)
         })
     }
 
@@ -527,16 +707,35 @@ impl BoardStore for SqliteStore {
         id: TaskRequestId,
         resolution: &TaskRequestResolution,
     ) -> Result<TaskRequest, Self::Error> {
+        self.resolve_task_request_as(id, resolution, &BoardEventActor::user())
+    }
+
+    fn resolve_task_request_as(
+        &self,
+        id: TaskRequestId,
+        resolution: &TaskRequestResolution,
+        actor: &BoardEventActor,
+    ) -> Result<TaskRequest, Self::Error> {
         let now = unix_millis_now()?;
         let resolution = resolution.clone();
+        let actor = actor.clone();
         self.transact(move |transaction| {
-            update_task_request_resolution(transaction, id, &resolution, now)
+            update_task_request_resolution(transaction, id, &resolution, &actor, now)
         })
     }
 
     fn delete_task_request(&self, id: TaskRequestId) -> Result<bool, Self::Error> {
+        self.delete_task_request_as(id, &BoardEventActor::user())
+    }
+
+    fn delete_task_request_as(
+        &self,
+        id: TaskRequestId,
+        actor: &BoardEventActor,
+    ) -> Result<bool, Self::Error> {
         let now = unix_millis_now()?;
-        self.transact(move |transaction| remove_task_request(transaction, id, now))
+        let actor = actor.clone();
+        self.transact(move |transaction| remove_task_request(transaction, id, &actor, now))
     }
 
     fn latest_board_event_cursor(&self, project_id: &ProjectId) -> Result<i64, Self::Error> {
@@ -606,6 +805,7 @@ fn insert_task(
     transaction: &Transaction<'_>,
     input: NewTask,
     guard: Option<&TaskWriteGuard>,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<Task, StoreError> {
     if let Some(guard) = guard
@@ -627,13 +827,14 @@ fn insert_task(
     };
 
     let task_type = input.task_type.unwrap_or(TaskType::Todo);
+    let actor_link_id = actor.link_id;
     let inserted = transaction
         .execute(
             "INSERT INTO tasks (
                  project_id, parent_task_id, milestone_id, title, description, status,
-                 track, task_type, created_at, updated_at
+                 track, task_type, actor_link_id, created_at, updated_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);",
             params![
                 input.project_id.as_str(),
                 input.parent_task_id.map(TaskId::as_i64),
@@ -643,6 +844,7 @@ fn insert_task(
                 resolved.stored_status.map(TaskStatus::as_str),
                 resolved.track.as_str(),
                 task_type.as_str(),
+                actor_link_id.map(AccessLinkId::as_i64),
                 now,
                 now,
             ],
@@ -672,11 +874,11 @@ fn insert_task(
         paused_by_parent: resolved.paused_by_parent,
         track: resolved.track,
         task_type,
+        actor_link_id,
         created_at: now,
         updated_at: now,
     };
-    let actor = guard.map_or_else(BoardEventActor::user, |active| active.actor.clone());
-    record_task_created_event(transaction, &created, &actor, now)?;
+    record_task_created_event(transaction, &created, actor, now)?;
     Ok(created)
 }
 
@@ -757,6 +959,7 @@ fn apply_task_update(
     id: TaskId,
     patch: TaskPatch,
     guard: Option<&TaskWriteGuard>,
+    actor: &BoardEventActor,
     now: i64,
 ) -> Result<Task, StoreError> {
     let existing = fetch_task(transaction, id)?;
@@ -847,8 +1050,7 @@ fn apply_task_update(
             now,
         )?;
     }
-    let actor = guard.map_or_else(BoardEventActor::user, |active| active.actor.clone());
-    record_task_updated_event(transaction, &next_task, &before, &actor, now)?;
+    record_task_updated_event(transaction, &next_task, &before, actor, now)?;
 
     Ok(next_task)
 }
@@ -1461,6 +1663,7 @@ fn build_task_update_query(
         paused_by_parent: resolved.status.paused_by_parent,
         track: resolved.track.track,
         task_type: next_task_type,
+        actor_link_id: existing.actor_link_id,
         created_at: existing.created_at,
         updated_at: resolved.now,
     };
@@ -1687,7 +1890,8 @@ pub(crate) fn query_task_opt(
     let raw = connection
         .query_row(
             "SELECT t.id, t.project_id, t.parent_task_id, t.milestone_id, t.title, t.description,
-                    t.status, p.status, COALESCE(p.track, t.track), t.task_type, t.created_at, t.updated_at
+                    t.status, p.status, COALESCE(p.track, t.track), t.task_type, t.actor_link_id,
+                    t.created_at, t.updated_at
              FROM tasks t
              LEFT JOIN tasks p ON p.id = t.parent_task_id
              WHERE t.id = ?1;",
@@ -1752,7 +1956,8 @@ fn fetch_parent_candidate(
     let raw = transaction
         .query_row(
             "SELECT t.id, t.project_id, t.parent_task_id, t.milestone_id, t.title, t.description,
-                    t.status, p.status, COALESCE(p.track, t.track), t.task_type, t.created_at, t.updated_at
+                    t.status, p.status, COALESCE(p.track, t.track), t.task_type, t.actor_link_id,
+                    t.created_at, t.updated_at
              FROM tasks t
              LEFT JOIN tasks p ON p.id = t.parent_task_id
              WHERE t.id = ?1 AND t.project_id = ?2;",
@@ -1829,7 +2034,8 @@ fn query_tasks(
     let mut stmt = transaction
         .prepare(
             "SELECT t.id, t.project_id, t.parent_task_id, t.milestone_id, t.title, t.description,
-                    t.status, p.status, COALESCE(p.track, t.track), t.task_type, t.created_at, t.updated_at
+                    t.status, p.status, COALESCE(p.track, t.track), t.task_type, t.actor_link_id,
+                    t.created_at, t.updated_at
              FROM tasks t
              LEFT JOIN tasks p ON p.id = t.parent_task_id
              WHERE t.project_id = ?1
@@ -1867,6 +2073,7 @@ struct RawTaskRow {
     parent_status: Option<String>,
     track: String,
     task_type: String,
+    actor_link_id: Option<i64>,
     created_at: i64,
     updated_at: i64,
 }
@@ -1894,8 +2101,9 @@ fn read_raw_task_row(row: &Row<'_>) -> rusqlite::Result<RawTaskRow> {
         parent_status: row.get(7)?,
         track: row.get(8)?,
         task_type: row.get(9)?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
+        actor_link_id: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -1945,6 +2153,7 @@ fn parse_raw_task(raw: RawTaskRow) -> Result<Task, StoreError> {
     };
     let status = derive_effective_status(stored_status, parent_effective);
     let paused_by_parent = is_paused_by_parent(stored_status, parent_effective);
+    let actor_link_id = parse_stored_optional_link_id(raw.actor_link_id)?;
     Ok(Task {
         id: TaskId::new(raw.id),
         project_id: ProjectId::new(raw.project_id),
@@ -1957,6 +2166,7 @@ fn parse_raw_task(raw: RawTaskRow) -> Result<Task, StoreError> {
         paused_by_parent,
         track,
         task_type,
+        actor_link_id,
         created_at: raw.created_at,
         updated_at: raw.updated_at,
     })

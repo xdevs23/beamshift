@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+mod access;
 mod attachments;
 mod dashboard;
 mod git;
@@ -15,6 +16,14 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+pub use access::{
+    AccessLinkDto, AccessLinkStatusWire, AccessNamespaceDto, AccessPermissionDto, AccessSchemaDto,
+    CreateAccessLinkRequest, CreateAccessLinkResponse, CreateRoleRequest, EffectivePermissionsDto,
+    ExplicitGrantsDto, LedgerEventTypeWire, MeResponse, MutateRolePermissionRequest,
+    PermissionImplicationDto, PermissionLedgerEntryDto, PermissionTargetKindWire,
+    RevokeAccessLinkResponse, RoleDetailResponse, RoleSummaryDto, UpdateAccessLinkRequest,
+    UpdateRoleRequest,
+};
 pub use attachments::{
     AttachmentBlockDto, MODEL_INLINE_IMAGE_MEDIA_TYPES, SAFE_INLINE_IMAGE_MEDIA_TYPES,
     SNIFF_HEADER_BYTES, is_model_inline_image, is_safe_inline_image, sniff_attachment_media_type,
@@ -96,6 +105,7 @@ pub enum ChangeTopic {
     Hostdo,
     Voice,
     Schedules,
+    Access,
     #[serde(other)]
     Unknown,
 }
@@ -1082,6 +1092,10 @@ pub struct TaskCommentRecord {
     pub parent_comment_id: Option<i64>,
     pub author_kind: AuthorKindWire,
     pub author_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_link_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_link_label: Option<String>,
     pub blocks: Vec<CommentBlockRecord>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -1387,9 +1401,9 @@ impl fmt::Debug for DecideHostCommandRequest {
 #[cfg(test)]
 mod tests {
     use super::{
-        CreateTaskRequest, SubTaskRecord, TaskRecord, TaskStatusWire, TaskTrackWire, TaskTypeWire,
-        TermClientMessage, TermColor, TermHistoryRow, TermServerMessage, TermSpan,
-        UpdateTaskRequest,
+        ChangeTopic, CreateTaskRequest, SubTaskRecord, TaskCommentRecord, TaskRecord,
+        TaskStatusWire, TaskTrackWire, TaskTypeWire, TermClientMessage, TermColor, TermHistoryRow,
+        TermServerMessage, TermSpan, UpdateTaskRequest,
     };
 
     #[test]
@@ -1550,6 +1564,36 @@ mod tests {
                 unavailable: false,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn access_change_topic_and_comment_link_attribution_roundtrip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let topic_json = serde_json::to_string(&ChangeTopic::Access)?;
+        assert_eq!(topic_json, r#""access""#);
+        assert_eq!(
+            serde_json::from_str::<ChangeTopic>(&topic_json)?,
+            ChangeTopic::Access
+        );
+
+        let legacy_comment: TaskCommentRecord = serde_json::from_str(
+            r#"{"id":1,"task_id":2,"parent_comment_id":null,"author_kind":"user","author_label":"simao","blocks":[],"created_at":10,"updated_at":10}"#,
+        )?;
+        assert_eq!(legacy_comment.actor_link_id, None);
+        assert_eq!(legacy_comment.actor_link_label, None);
+        let legacy_encoded = serde_json::to_string(&legacy_comment)?;
+        assert!(!legacy_encoded.contains("actor_link_id"));
+        assert!(!legacy_encoded.contains("actor_link_label"));
+
+        let attributed = TaskCommentRecord {
+            actor_link_id: Some(7),
+            actor_link_label: Some(String::from("QA Reviewer")),
+            ..legacy_comment
+        };
+        let encoded = serde_json::to_string(&attributed)?;
+        let decoded: TaskCommentRecord = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, attributed);
         Ok(())
     }
 }

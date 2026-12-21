@@ -14,6 +14,7 @@ use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use crate::error::StoredValueError;
 use crate::ledger::{insert_blocks_in_tx, insert_conversation, query_conversation};
+use crate::turn_cursor::normalize_optional_field;
 use crate::{SqliteStore, StoreError, unix_millis_now};
 
 impl ImportedTerminalSessionStore for SqliteStore {
@@ -75,6 +76,52 @@ impl ImportedTerminalSessionStore for SqliteStore {
                     source,
                 })?;
                 out.push(parse_raw_row(&raw)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn list_native_harness_sessions_for_project(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Vec<(HarnessId, HarnessSessionId)>, Self::Error> {
+        let project_id = project_id.clone();
+        self.with_connection(move |connection| {
+            let mut stmt = connection
+                .prepare(
+                    "SELECT DISTINCT ms.harness, ms.harness_session_id
+                     FROM manager_sessions ms
+                     INNER JOIN conversations c ON c.id = ms.conversation_id
+                     LEFT JOIN imported_terminal_sessions its
+                        ON its.conversation_id = ms.conversation_id
+                     WHERE c.project_id = ?1
+                       AND ms.harness_session_id IS NOT NULL
+                       AND its.conversation_id IS NULL
+                     ORDER BY ms.harness ASC, ms.harness_session_id ASC;",
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "prepare list_native_harness_sessions_for_project",
+                    source,
+                })?;
+            let rows = stmt
+                .query_map(params![project_id.as_str()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|source| StoreError::Query {
+                    operation: "list_native_harness_sessions_for_project",
+                    source,
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (raw_harness, raw_session_id) = row.map_err(|source| StoreError::Query {
+                    operation: "read native harness session row",
+                    source,
+                })?;
+                let harness =
+                    HarnessId::from_str(&raw_harness).map_err(StoredValueError::HarnessId)?;
+                if let Some(session_id) = normalize_optional_field(Some(&raw_session_id)) {
+                    out.push((harness, HarnessSessionId::new(session_id)));
+                }
             }
             Ok(out)
         })
@@ -594,7 +641,7 @@ mod tests {
             "/tmp/isolated-fork",
         )?;
 
-        let vm_id = VmId::new("vm-fork-1");
+        let vm_id = VmId::parse("vm-fork-1")?;
         let forked_sid = HarnessSessionId::new("cc-forked-999");
         store.commit_imported_terminal_session_fork(
             forked_a.conversation.id,

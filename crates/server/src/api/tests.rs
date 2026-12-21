@@ -14,7 +14,7 @@ use beamshift_confined_fs::resolve_or_keep;
 use beamshift_contracts::{HarnessId, InvalidHarnessId, RunningVmSummary};
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{ConversationKind, LedgerStore};
-use beamshift_core::manager_session::{ManagerSessionStore, VmId};
+use beamshift_core::manager_session::{ManagerSessionStore, VmId, VmIdError};
 use beamshift_core::mcp_auth::McpTabScope;
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::terminal::TabId;
@@ -75,6 +75,7 @@ pub(crate) enum ApiTestError {
     LocalAttachments(LocalAttachmentError),
     StagedAttachments(ManagerAttachmentOpenError),
     InvalidHarnessId(InvalidHarnessId),
+    VmId(VmIdError),
     Api(ApiError),
     GitCommandFailed { stderr: String },
 }
@@ -93,6 +94,7 @@ impl fmt::Display for ApiTestError {
             Self::LocalAttachments(err) => err.fmt(formatter),
             Self::StagedAttachments(err) => err.fmt(formatter),
             Self::InvalidHarnessId(err) => err.fmt(formatter),
+            Self::VmId(err) => err.fmt(formatter),
             Self::Api(err) => write!(
                 formatter,
                 "{}: {} ({})",
@@ -119,6 +121,7 @@ impl Error for ApiTestError {
             Self::LocalAttachments(err) => Some(err),
             Self::StagedAttachments(err) => Some(err),
             Self::InvalidHarnessId(err) => Some(err),
+            Self::VmId(err) => Some(err),
             Self::Api(_) | Self::GitCommandFailed { .. } => None,
         }
     }
@@ -187,6 +190,12 @@ impl From<ManagerAttachmentOpenError> for ApiTestError {
 impl From<InvalidHarnessId> for ApiTestError {
     fn from(err: InvalidHarnessId) -> Self {
         Self::InvalidHarnessId(err)
+    }
+}
+
+impl From<VmIdError> for ApiTestError {
+    fn from(err: VmIdError) -> Self {
+        Self::VmId(err)
     }
 }
 
@@ -660,7 +669,7 @@ async fn stop_vm_route_evicts_manager_vm_revokes_credentials_and_publishes_topic
     assert_eq!(created.id, project_id);
 
     let conv = fixture.context.store.create_conversation(&project_id)?;
-    let vm_id = VmId::new("vm-route-stop-42");
+    let vm_id = VmId::parse("vm-route-stop-42")?;
     insert_tracked_vm_with_id(&fixture.context.manager_vms, conv.id, vm_id.clone(), false).await;
 
     let tab_id = TabId::new("tab-route-stop-42");
@@ -763,7 +772,7 @@ async fn list_vms_excludes_manager_pool_and_workspace_vms() -> Result<(), ApiTes
     )?;
     let manager_conv = fixture.context.store.create_conversation(&project_id)?;
 
-    let owned_in_mem = VmId::new("vm-headless-in-mem");
+    let owned_in_mem = VmId::parse("vm-headless-in-mem")?;
     insert_tracked_vm_with_id(
         &fixture.context.manager_vms,
         coding_conv.id,
@@ -772,7 +781,7 @@ async fn list_vms_excludes_manager_pool_and_workspace_vms() -> Result<(), ApiTes
     )
     .await;
 
-    let owned_persisted = VmId::new("vm-pm-persisted");
+    let owned_persisted = VmId::parse("vm-pm-persisted")?;
     let harness = HarnessId::parse("codex")?;
     let persisted_session = fixture.context.store.upsert_manager_session(
         manager_conv.id,

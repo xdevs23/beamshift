@@ -721,7 +721,6 @@ mod tests {
             session_id: "stem-authoritative-id",
             source_root: &forked_root,
             coding_project_dir: &project,
-            workspace_dir: &fork_dir,
             env: &env,
         })
         .ok_or("expected CC RwRules")?;

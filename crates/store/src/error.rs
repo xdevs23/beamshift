@@ -9,6 +9,7 @@ use std::time::SystemTimeError;
 
 use beamshift_core::board::{TaskStatus, TaskTrack};
 use beamshift_core::imported_terminal_session::UnknownTerminalSessionImportMode;
+use beamshift_core::manager_session::VmIdError;
 use beamshift_core::namespace::{
     NamespaceId, NamespaceParseError, NamespaceSegment, NamespaceTreeError,
 };
@@ -129,6 +130,7 @@ pub enum StoredValueError {
     TerminalSessionImportMode(UnknownTerminalSessionImportMode),
     ProjectSourceKind(UnknownProjectSourceKind),
     HarnessId(InvalidHarnessId),
+    VmId(VmIdError),
     Namespace(NamespaceParseError),
 }
 
@@ -210,6 +212,9 @@ impl fmt::Display for StoredValueError {
             Self::HarnessId(err) => {
                 write!(formatter, "stored {err}")
             }
+            Self::VmId(err) => {
+                write!(formatter, "stored {err}")
+            }
             Self::Namespace(err) => {
                 write!(formatter, "stored {err}")
             }
@@ -222,6 +227,7 @@ impl Error for StoredValueError {
         match self {
             Self::ProjectSourceKind(source) => Some(source),
             Self::HarnessId(source) => Some(source),
+            Self::VmId(source) => Some(source),
             Self::TerminalSessionImportMode(source) => Some(source),
             Self::Namespace(source) => Some(source),
             Self::TaskStatus { .. }

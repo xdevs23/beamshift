@@ -27,7 +27,7 @@ use beamshift_core::ledger::{
     StreamId, StreamingDelta, StreamingKind,
 };
 use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
-use beamshift_core::manager_session::VmId;
+use beamshift_core::manager_session::{VmId, VmIdError};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::subagent::{NewSubagentRun, SubagentId, SubagentStatus, SubagentStore};
@@ -73,6 +73,7 @@ enum SubagentTestError {
     Ws(Box<tokio_tungstenite::tungstenite::Error>),
     Header(axum::http::header::InvalidHeaderValue),
     InvalidHarness(InvalidHarnessId),
+    VmId(VmIdError),
     Join(tokio::task::JoinError),
     Timeout(tokio::time::error::Elapsed),
     WakeEligibility(WakeEligibilityError),
@@ -92,6 +93,7 @@ impl fmt::Display for SubagentTestError {
             Self::Ws(err) => err.fmt(formatter),
             Self::Header(err) => err.fmt(formatter),
             Self::InvalidHarness(err) => err.fmt(formatter),
+            Self::VmId(err) => err.fmt(formatter),
             Self::Join(err) => err.fmt(formatter),
             Self::Timeout(err) => err.fmt(formatter),
             Self::WakeEligibility(err) => err.fmt(formatter),
@@ -113,6 +115,7 @@ impl Error for SubagentTestError {
             Self::Ws(err) => Some(err),
             Self::Header(err) => Some(err),
             Self::InvalidHarness(err) => Some(err),
+            Self::VmId(err) => Some(err),
             Self::Join(err) => Some(err),
             Self::Timeout(err) => Some(err),
             Self::WakeEligibility(err) => Some(err),
@@ -124,6 +127,12 @@ impl Error for SubagentTestError {
 impl From<std::io::Error> for SubagentTestError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err)
+    }
+}
+
+impl From<VmIdError> for SubagentTestError {
+    fn from(err: VmIdError) -> Self {
+        Self::VmId(err)
     }
 }
 
@@ -2741,7 +2750,7 @@ async fn assert_vm_eviction_preserves_and_delivers_on_resume(
     insert_tracked_vm_with_id(
         &fx.runtime.manager_vms,
         fx.other_conv_id,
-        VmId::new("vm-evict-preserve"),
+        VmId::parse("vm-evict-preserve")?,
         true,
     )
     .await;

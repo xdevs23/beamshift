@@ -1348,21 +1348,21 @@ async fn stop_vm_oracle_parity_and_running_session_delete_permission() -> Result
     insert_tracked_vm_with_id(
         &server.fixture.context.manager_vms,
         p2_conv.id,
-        VmId::new("vm-p2-secret-1"),
+        VmId::parse("vm-p2-secret-1")?,
         false,
     )
     .await;
     insert_tracked_vm_with_id(
         &server.fixture.context.manager_vms,
         p1_mgr_conv.id,
-        VmId::new("vm-p1-mgr-1"),
+        VmId::parse("vm-p1-mgr-1")?,
         false,
     )
     .await;
     insert_tracked_vm_with_id(
         &server.fixture.context.manager_vms,
         coding_conv.id,
-        VmId::new("vm-p1-coding-1"),
+        VmId::parse("vm-p1-coding-1")?,
         false,
     )
     .await;

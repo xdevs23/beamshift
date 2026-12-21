@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -93,9 +93,13 @@ async fn list_terminal_imports_with_env(
             &env,
             harness_filter.as_ref(),
         ));
+        let native_sessions = load_native_harness_session_set(&store, &project_id)?;
         let imported_map = load_resumed_import_map(&store, &project_id)?;
         let mut sessions = Vec::with_capacity(discovered.len());
         for item in discovered {
+            if native_sessions.contains(&(item.harness.clone(), item.session_id.clone())) {
+                continue;
+            }
             let dto = to_summary_dto(&harnesses, &item, &imported_map);
             if let Some(needle) = search_q.as_deref()
                 && !matches_search(&dto, needle)
@@ -151,6 +155,13 @@ async fn preview_terminal_import_with_env(
     task::spawn_blocking(move || {
         let project_scope =
             resolve_project_scan_paths(&store, &project_id, worktree_id.as_deref())?;
+        let native_sessions = load_native_harness_session_set(&store, &project_id)?;
+        if native_sessions.contains(&(harness.clone(), session_id.clone())) {
+            return Err(ApiError::not_found(
+                "terminal_session_not_found",
+                "Terminal session was not found for this project.",
+            ));
+        }
         let Some(found) =
             harnesses.find_terminal_session(&harness, &project_scope.scan_paths, &session_id, &env)
         else {
@@ -281,6 +292,13 @@ fn persist_imported_session_tx(
     }
     let project_scope =
         resolve_project_scan_paths(store, &req.project_id, req.requested_worktree_id.as_deref())?;
+    let native_sessions = load_native_harness_session_set(store, &req.project_id)?;
+    if native_sessions.contains(&(req.harness.clone(), req.session_id.clone())) {
+        return Err(ApiError::not_found(
+            "terminal_session_not_found",
+            "Terminal session was not found for this project.",
+        ));
+    }
     let Some(found) = harnesses.find_terminal_session(
         &req.harness,
         &project_scope.scan_paths,
@@ -673,6 +691,19 @@ fn build_initial_import_blocks(
     blocks
 }
 
+fn load_native_harness_session_set(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+) -> Result<HashSet<(HarnessId, String)>, ApiError> {
+    let records = store
+        .list_native_harness_sessions_for_project(project_id)
+        .map_err(ApiError::from_store)?;
+    Ok(records
+        .into_iter()
+        .map(|(harness, session_id)| (harness, session_id.into_inner()))
+        .collect())
+}
+
 fn load_resumed_import_map(
     store: &SqliteStore,
     project_id: &ProjectId,
@@ -1050,6 +1081,133 @@ mod tests {
             Path::new(&fork_record.source_root)
                 .join("cc-alpha.jsonl")
                 .is_file()
+        );
+
+        fixture.shutdown_context().await;
+        Ok(())
+    }
+
+    fn seed_native_coding_session(
+        fixture: &StopVmRouteFixture,
+        project_id: &ProjectId,
+        harness: &HarnessId,
+        session_id: &str,
+    ) -> Result<(), ApiTestError> {
+        use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore};
+
+        let home = fixture.dir.path.join("fake-home");
+        let alpha_dir = fixture.dir.path.join("project-alpha");
+        write_claude_fixture(
+            &home,
+            &alpha_dir,
+            session_id,
+            "Native Beamshift coding prompt",
+            "Native reply.",
+            "2026-12-21T11:00:00Z",
+        )?;
+        let native_conv = fixture.context.store.create_conversation_for_kind(
+            project_id,
+            beamshift_core::ledger::ConversationKind::Coding,
+            None,
+        )?;
+        let session = fixture.context.store.upsert_manager_session(
+            native_conv.id,
+            harness,
+            Some(&HarnessSessionId::new(session_id)),
+            None,
+        )?;
+        assert_eq!(session.conversation_id, native_conv.id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminal_import_excludes_native_beamshift_coding_sessions() -> Result<(), ApiTestError>
+    {
+        let (fixture, alpha_id, env) = setup_two_project_import_fixture("bs-ti-native").await?;
+        let cc = HarnessId::parse("cc")?;
+        seed_native_coding_session(&fixture, &alpha_id, &cc, "cc-native-coding")?;
+
+        let listed = list_terminal_imports_with_env(
+            &fixture.context,
+            alpha_id.clone(),
+            ListTerminalImportsQuery::default(),
+            env.clone(),
+        )
+        .await?;
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(listed.sessions[0].session_id, "cc-alpha");
+
+        let preview_native = preview_terminal_import_with_env(
+            &fixture.context,
+            alpha_id.clone(),
+            "cc",
+            "cc-native-coding",
+            PreviewTerminalImportQuery::default(),
+            env.clone(),
+        )
+        .await;
+        assert!(preview_native.is_err_and(|err| err.error_code() == "terminal_session_not_found"));
+
+        for mode in [
+            TerminalSessionImportModeWire::Resume,
+            TerminalSessionImportModeWire::Fork,
+        ] {
+            let import_native = import_terminal_session_with_env(
+                &fixture.context,
+                alpha_id.clone(),
+                ImportTerminalSessionRequest {
+                    harness: cc.clone(),
+                    session_id: String::from("cc-native-coding"),
+                    mode,
+                    worktree_id: None,
+                },
+                env.clone(),
+            )
+            .await;
+            assert!(
+                import_native.is_err_and(|err| err.error_code() == "terminal_session_not_found")
+            );
+        }
+
+        let (status, Json(resumed)) = import_terminal_session_with_env(
+            &fixture.context,
+            alpha_id.clone(),
+            ImportTerminalSessionRequest {
+                harness: cc,
+                session_id: String::from("cc-alpha"),
+                mode: TerminalSessionImportModeWire::Resume,
+                worktree_id: None,
+            },
+            env.clone(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let listed_after = list_terminal_imports_with_env(
+            &fixture.context,
+            alpha_id.clone(),
+            ListTerminalImportsQuery::default(),
+            env.clone(),
+        )
+        .await?;
+        assert_eq!(listed_after.sessions.len(), 1);
+        assert_eq!(
+            listed_after.sessions[0].imported_conversation_id,
+            Some(resumed.conversation_id)
+        );
+
+        let preview_imported = preview_terminal_import_with_env(
+            &fixture.context,
+            alpha_id,
+            "cc",
+            "cc-alpha",
+            PreviewTerminalImportQuery::default(),
+            env,
+        )
+        .await?;
+        assert_eq!(
+            preview_imported.session.imported_conversation_id,
+            Some(resumed.conversation_id)
         );
 
         fixture.shutdown_context().await;

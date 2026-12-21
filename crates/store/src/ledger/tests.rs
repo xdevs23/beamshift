@@ -13,7 +13,7 @@ use beamshift_core::ledger::{
     StoredConversationConfig, StreamId, StreamingDelta, StreamingKind, TitleSource,
     TitleWriteGuard, TitleWriteOutcome,
 };
-use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
+use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId, VmIdError};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::subagent::{NewSubagentRun, SubagentStore};
 use beamshift_core::{HarnessId, InvalidHarnessId};
@@ -29,6 +29,7 @@ enum LedgerTestError {
     Random(getrandom::Error),
     Fmt(std::fmt::Error),
     InvalidHarnessId(InvalidHarnessId),
+    VmId(VmIdError),
     MissingConversation(ConversationId),
     UnexpectedTitleWriteOutcome {
         expected: &'static str,
@@ -45,6 +46,7 @@ impl std::fmt::Debug for LedgerTestError {
             Self::Random(err) => write!(formatter, "random error: {err}"),
             Self::Fmt(err) => write!(formatter, "format error: {err}"),
             Self::InvalidHarnessId(err) => write!(formatter, "invalid harness id: {err}"),
+            Self::VmId(err) => write!(formatter, "invalid vm id: {err}"),
             Self::MissingConversation(id) => {
                 write!(formatter, "missing conversation {}", id.as_i64())
             }
@@ -88,6 +90,12 @@ impl From<std::fmt::Error> for LedgerTestError {
 impl From<InvalidHarnessId> for LedgerTestError {
     fn from(err: InvalidHarnessId) -> Self {
         Self::InvalidHarnessId(err)
+    }
+}
+
+impl From<VmIdError> for LedgerTestError {
+    fn from(err: VmIdError) -> Self {
+        Self::VmId(err)
     }
 }
 
@@ -207,7 +215,7 @@ fn delete_conversation_removes_rows_blocks_queue_streams_and_session() -> Result
         conv.id,
         &HarnessId::parse("pi")?,
         Some(&HarnessSessionId::new("sess-1")),
-        Some(&VmId::new("vm-1")),
+        Some(&VmId::parse("vm-1")?),
     )?;
     assert_eq!(session.conversation_id, conv.id);
 
@@ -480,7 +488,7 @@ fn move_conversation_updates_project_detaches_lineage_and_clears_runtime_state()
         middle.id,
         &HarnessId::parse("pi")?,
         Some(&HarnessSessionId::new("sess-move")),
-        Some(&VmId::new("vm-move")),
+        Some(&VmId::parse("vm-move")?),
     )?;
     assert_eq!(session.conversation_id, middle.id);
 
@@ -672,7 +680,7 @@ fn fork_conversation_to_project_shares_blocks_and_preserves_source() -> Result<(
         conv.id,
         &HarnessId::parse("pi")?,
         Some(&HarnessSessionId::new("sess-keep")),
-        Some(&VmId::new("vm-keep")),
+        Some(&VmId::parse("vm-keep")?),
     )?;
     assert_eq!(session.conversation_id, conv.id);
 

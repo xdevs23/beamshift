@@ -437,7 +437,7 @@ async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
         conv.id,
         &pi,
         Some(&HarnessSessionId::new("sess-1")),
-        Some(&VmId::new("vm-1")),
+        Some(&VmId::parse("vm-1")?),
     )?;
     assert_eq!(session.conversation_id, conv.id);
 
@@ -484,7 +484,7 @@ async fn fork_conversation_copies_top_level_regular_attachments_skips_subdirs_an
         conv_id,
         &pi,
         Some(&HarnessSessionId::new("sess-src")),
-        Some(&VmId::new("vm-src")),
+        Some(&VmId::parse("vm-src")?),
     )?;
     assert_eq!(session.conversation_id, conv_id);
 

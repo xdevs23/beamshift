@@ -18,6 +18,7 @@ use beamshift_contracts::{
 use beamshift_core::access::Permission;
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
+use beamshift_core::manager_session::{VmId, VmIdError};
 use beamshift_core::project::{
     NewProject, Project, ProjectId, ProjectSourceKind, ProjectStore, ProjectUpdate,
 };
@@ -1498,19 +1499,20 @@ fn normalize_entrypoint(
 pub(crate) mod tests;
 
 fn validate_vm_id(raw: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim();
-    let valid = !trimmed.is_empty()
-        && trimmed.len() <= 64
-        && trimmed
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
-    if !valid {
-        return Err(ApiError::bad_request(
-            "invalid_vm_id",
-            "VM identifier must contain only letters, digits, dashes, or underscores.",
-        ));
-    }
-    Ok(trimmed.to_owned())
+    VmId::parse(raw.trim()).map(VmId::into_inner).map_err(|err| {
+        let message = match err {
+            VmIdError::Empty => String::from("VM identifier must not be empty."),
+            VmIdError::TooLong => format!(
+                "VM identifier must be at most {} characters.",
+                VmId::MAX_LEN
+            ),
+            VmIdError::LeadingDash => String::from("VM identifier must not start with '-'."),
+            VmIdError::InvalidCharacter => String::from(
+                "VM identifier must contain only ASCII letters, digits, dashes, or underscores.",
+            ),
+        };
+        ApiError::bad_request("invalid_vm_id", message)
+    })
 }
 
 fn short_vm_label(vm_id: &str) -> String {

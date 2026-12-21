@@ -703,14 +703,20 @@ pub(crate) fn codex_imported_session_vm_mount(
     let safe_root = resolve_confined_dir(request.source_root, request.source_root)?;
     let safe_sessions_dir = resolve_confined_dir(&safe_root, &safe_root.join("sessions"))?;
 
+    let vm_codex_state_dir = request
+        .env
+        .effective_xdg_state_home()
+        .and_then(|state_home| {
+            let effective_project = fs::canonicalize(request.coding_project_dir)
+                .unwrap_or_else(|_| request.coding_project_dir.to_path_buf());
+            agentic_vm_project_state_dir(&state_home, "codex", &effective_project)
+        });
+
     let is_host_store = effective_codex_home(request.env)
         .is_some_and(|host_home| paths_match_canonical(&safe_root, &host_home));
 
     if is_host_store {
-        let state_home = request.env.effective_xdg_state_home()?;
-        let effective_workspace = fs::canonicalize(request.workspace_dir)
-            .unwrap_or_else(|_| request.workspace_dir.to_path_buf());
-        let codex_vm_ns = agentic_vm_project_state_dir(&state_home, "codex", &effective_workspace)?;
+        let codex_vm_ns = vm_codex_state_dir?;
         let (rel_rollout, safe_rollout) =
             find_codex_rollout_rel_for_session(&safe_sessions_dir, request.session_id)?;
         return Some(ImportedSessionVmMount::RwRules(vec![
@@ -719,6 +725,13 @@ pub(crate) fn codex_imported_session_vm_mount(
                 host_src: safe_rollout,
             },
         ]));
+    }
+
+    if vm_codex_state_dir
+        .as_deref()
+        .is_some_and(|state_dir| paths_match_canonical(&safe_root, state_dir))
+    {
+        return None;
     }
 
     Some(ImportedSessionVmMount::RwShare {
@@ -861,8 +874,7 @@ mod tests {
         let host_mount = codex_imported_session_vm_mount(&ImportedSessionVmMountRequest {
             session_id: "thread-host-match",
             source_root: &direct.source_root,
-            coding_project_dir: &project,
-            workspace_dir: &vm_workspace,
+            coding_project_dir: &vm_workspace,
             env: &env,
         })
         .ok_or("expected surgical host rule")?;
@@ -880,8 +892,7 @@ mod tests {
         let vm_mount = codex_imported_session_vm_mount(&ImportedSessionVmMountRequest {
             session_id: "thread-vm-1",
             source_root: &sessions[0].source_root,
-            coding_project_dir: &project,
-            workspace_dir: &vm_workspace,
+            coding_project_dir: &vm_workspace,
             env: &env,
         })
         .ok_or("expected project state share")?;
@@ -901,6 +912,74 @@ mod tests {
                 .join("sessions/2026/12/21/rollout-2026-12-21T09-00-00-thread-vm-1.jsonl")
                 .is_file()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn skips_redundant_codex_rw_share_when_source_root_matches_launch_cwd_state_dir()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDir::new("beamshift-codex-dedup-test")?;
+        let (state_home, project, other_workspace, env) = seed_codex_fixture(&root.path)?;
+
+        let sessions = discover_codex_terminal_sessions(std::slice::from_ref(&project), &env);
+        let vm_session = sessions
+            .iter()
+            .find(|session| session.session_id == "thread-vm-1")
+            .ok_or("missing agentic-vm session")?;
+        let host_session = sessions
+            .iter()
+            .find(|session| session.session_id == "thread-host-match")
+            .ok_or("missing host session")?;
+
+        assert_eq!(
+            codex_imported_session_vm_mount(&ImportedSessionVmMountRequest {
+                session_id: "thread-vm-1",
+                source_root: &vm_session.source_root,
+                coding_project_dir: &project,
+                env: &env,
+            }),
+            None
+        );
+
+        let other_ws_mount = codex_imported_session_vm_mount(&ImportedSessionVmMountRequest {
+            session_id: "thread-vm-1",
+            source_root: &vm_session.source_root,
+            coding_project_dir: &other_workspace,
+            env: &env,
+        })
+        .ok_or("expected RwShare when launch cwd differs from source state dir")?;
+        assert!(matches!(
+            other_ws_mount,
+            ImportedSessionVmMount::RwShare { .. }
+        ));
+
+        let host_mount = codex_imported_session_vm_mount(&ImportedSessionVmMountRequest {
+            session_id: "thread-host-match",
+            source_root: &host_session.source_root,
+            coding_project_dir: &project,
+            env: &env,
+        })
+        .ok_or("expected surgical host rule for project launch cwd")?;
+        let ImportedSessionVmMount::RwRules(rules) = host_mount else {
+            return Err("expected RwRules for host store".into());
+        };
+        let expected_ns =
+            agentic_vm_project_state_dir(&state_home, "codex", &fs::canonicalize(&project)?)
+                .ok_or("project codex state dir")?
+                .join("sessions/2026/12/20/rollout-thread-host-match.jsonl");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].namespace_dst, expected_ns);
+
+        let fork_dir = root.path.join("conv-45");
+        let forked_root = prepare_codex_imported_fork(vm_session, &fork_dir)?;
+        let fork_mount = codex_imported_session_vm_mount(&ImportedSessionVmMountRequest {
+            session_id: "thread-vm-1",
+            source_root: &forked_root,
+            coding_project_dir: &project,
+            env: &env,
+        })
+        .ok_or("expected RwShare for forked codex state dir")?;
+        assert!(matches!(fork_mount, ImportedSessionVmMount::RwShare { .. }));
         Ok(())
     }
 }

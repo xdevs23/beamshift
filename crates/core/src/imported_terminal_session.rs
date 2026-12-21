@@ -117,6 +117,11 @@ pub trait ImportedTerminalSessionStore: Send + Sync {
         project_id: &ProjectId,
     ) -> Result<Vec<ImportedTerminalSessionRecord>, Self::Error>;
 
+    fn list_native_harness_sessions_for_project(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Vec<(HarnessId, HarnessSessionId)>, Self::Error>;
+
     fn import_terminal_session_conversation(
         &self,
         input: &ImportTerminalSessionTx,

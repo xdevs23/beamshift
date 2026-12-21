@@ -961,6 +961,7 @@ mod tests {
         InvalidHeader(axum::http::header::InvalidHeaderValue),
         Layer(HarnessLayerError),
         InvalidId(InvalidHarnessId),
+        VmId(beamshift_core::manager_session::VmIdError),
         Protocol(&'static str),
     }
 
@@ -979,6 +980,7 @@ mod tests {
                 Self::InvalidHeader(err) => write!(formatter, "header error: {err}"),
                 Self::Layer(err) => write!(formatter, "layer error: {err}"),
                 Self::InvalidId(err) => write!(formatter, "invalid harness id: {err}"),
+                Self::VmId(err) => write!(formatter, "invalid vm id: {err}"),
                 Self::Protocol(msg) => write!(formatter, "protocol error: {msg}"),
             }
         }
@@ -1053,6 +1055,12 @@ mod tests {
     impl From<InvalidHarnessId> for SessionTestError {
         fn from(err: InvalidHarnessId) -> Self {
             Self::InvalidId(err)
+        }
+    }
+
+    impl From<beamshift_core::manager_session::VmIdError> for SessionTestError {
+        fn from(err: beamshift_core::manager_session::VmIdError) -> Self {
+            Self::VmId(err)
         }
     }
 
@@ -2084,7 +2092,7 @@ mod tests {
         crate::manager_vm::test_support::insert_adopted_vm_with_id(
             &fixture.pool,
             conv.id,
-            VmId::new(String::from("vm-reattach-1")),
+            VmId::parse("vm-reattach-1")?,
             false,
         )
         .await;
@@ -2370,7 +2378,7 @@ mod tests {
 
         let lease = ManagerVmLease {
             peer_id,
-            vm_id: Some(VmId::new("vm-fork-atomic")),
+            vm_id: Some(VmId::parse("vm-fork-atomic")?),
             workspace_dir: project_root.clone(),
             session_dir: fixture.temp_dir.path.join("session-fork-atomic"),
             mounted_git_dir: None,
@@ -2472,7 +2480,7 @@ mod tests {
         };
         let fail_lease = ManagerVmLease {
             peer_id,
-            vm_id: Some(VmId::new("vm-resume-fail")),
+            vm_id: Some(VmId::parse("vm-resume-fail")?),
             workspace_dir: project_root.clone(),
             session_dir: fixture.temp_dir.path.join("session-resume-fail"),
             mounted_git_dir: None,

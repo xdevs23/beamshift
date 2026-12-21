@@ -347,7 +347,7 @@ mod tests {
         insert_tracked_vm_with_id(
             &fixture.context.manager_vms,
             idle_conv.id,
-            VmId::new("vm-headless-idle"),
+            VmId::parse("vm-headless-idle")?,
             false,
         )
         .await;
@@ -432,7 +432,7 @@ mod tests {
         insert_tracked_vm_with_id(
             &fixture.context.manager_vms,
             manager_running.id,
-            VmId::new("vm-pm-running"),
+            VmId::parse("vm-pm-running")?,
             true,
         )
         .await;
@@ -448,7 +448,7 @@ mod tests {
         insert_tracked_vm_with_id(
             &fixture.context.manager_vms,
             manager_idle.id,
-            VmId::new("vm-pm-idle"),
+            VmId::parse("vm-pm-idle")?,
             false,
         )
         .await;
@@ -472,7 +472,7 @@ mod tests {
         insert_evicting_vm(
             &fixture.context.manager_vms,
             evicting_coding.id,
-            VmId::new("vm-coding-evicting"),
+            VmId::parse("vm-coding-evicting")?,
         )
         .await;
         assert!(
@@ -494,7 +494,7 @@ mod tests {
         insert_tracked_vm_with_id(
             &fixture.context.manager_vms,
             active_coding.id,
-            VmId::new("vm-coding-active"),
+            VmId::parse("vm-coding-active")?,
             false,
         )
         .await;

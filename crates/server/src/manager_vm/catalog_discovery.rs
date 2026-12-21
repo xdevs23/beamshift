@@ -25,9 +25,9 @@ use uuid::Uuid;
 use crate::agentd_bridge::{AgentdBridgeError, DISCOVERY_PREFIX, persist_catalog_updates};
 
 use super::{
-    BootPeerTarget, ManagerVmLeaseError, ManagerVmPool, StderrDrainHandle, VmLauncherEnv,
-    VmLauncherMode, abort_stderr_drain, prepare_private_directory, spawn_stderr_drain,
-    terminate_launcher_child,
+    BootPeerTarget, BootVmProbe, ManagerVmLeaseError, ManagerVmPool, StderrDrainHandle,
+    VmLauncherEnv, VmLauncherMode, abort_stderr_drain, prepare_private_directory,
+    spawn_stderr_drain, terminate_launcher_child,
 };
 
 #[derive(Debug, Clone)]
@@ -498,7 +498,7 @@ impl ManagerVmPool {
         let peer_id = match self
             .wait_for_booted_peer(
                 BootPeerTarget::Discovery(discovery_id),
-                &workspace_dir,
+                BootVmProbe::Workdir(&workspace_dir),
                 &mut child,
                 &mut stderr_drain,
                 cancel,
@@ -685,20 +685,27 @@ impl ManagerVmPool {
                 }
             };
 
-        let registry_verified = registry_lookup.is_some();
-        let vm_ids: BTreeSet<VmId> = booted_vm_ids
-            .iter()
-            .cloned()
-            .chain(
-                registry_lookup
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(VmId::new),
-            )
-            .collect();
+        let mut registry_verified = registry_lookup.is_some();
+        let mut vm_ids: BTreeSet<VmId> = booted_vm_ids.iter().cloned().collect();
+        for raw_id in registry_lookup.unwrap_or_default() {
+            match VmId::parse(&raw_id) {
+                Ok(vm_id) => {
+                    vm_ids.extend([vm_id]);
+                }
+                Err(err) => {
+                    warn!(
+                        %discovery_id,
+                        vm_id = %raw_id,
+                        %err,
+                        "ignoring invalid VM id from registry during catalog discovery cleanup"
+                    );
+                    registry_verified = false;
+                }
+            }
+        }
         let mut all_stopped = true;
         for vm_id in vm_ids {
-            if !self.stop_running_vm(None, vm_id.as_str()).await {
+            if !self.stop_running_vm(None, &vm_id).await {
                 all_stopped = false;
             }
         }
@@ -756,7 +763,21 @@ async fn lookup_booted_discovery_vm_ids(discovery_id: Uuid, workspace_dir: &Path
             "multiple running VMs matched catalog discovery workspace"
         );
     }
-    vm_ids.into_iter().map(VmId::new).collect()
+    vm_ids
+        .into_iter()
+        .filter_map(|raw| match VmId::parse(&raw) {
+            Ok(vm_id) => Some(vm_id),
+            Err(err) => {
+                warn!(
+                    %discovery_id,
+                    vm_id = %raw,
+                    %err,
+                    "ignoring invalid VM id from registry while discovering catalog discovery VM"
+                );
+                None
+            }
+        })
+        .collect()
 }
 
 fn broadcast_discovery_outcome(

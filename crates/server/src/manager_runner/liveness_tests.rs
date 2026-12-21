@@ -168,6 +168,7 @@ enum LivenessTestError {
     McpAuth(McpAuthError),
     Layer(HarnessLayerError),
     InvalidHarness(InvalidHarnessId),
+    VmId(beamshift_core::manager_session::VmIdError),
     WakeEligibility(WakeEligibilityError),
     Runner(Box<ManagerRunnerError>),
     Draft(BoardDraftRejection),
@@ -186,6 +187,7 @@ impl fmt::Display for LivenessTestError {
             Self::McpAuth(err) => err.fmt(formatter),
             Self::Layer(err) => err.fmt(formatter),
             Self::InvalidHarness(err) => err.fmt(formatter),
+            Self::VmId(err) => err.fmt(formatter),
             Self::WakeEligibility(err) => err.fmt(formatter),
             Self::Runner(err) => err.fmt(formatter),
             Self::Draft(err) => err.fmt(formatter),
@@ -206,6 +208,7 @@ impl Error for LivenessTestError {
             Self::McpAuth(err) => Some(err),
             Self::Layer(err) => Some(err),
             Self::InvalidHarness(err) => Some(err),
+            Self::VmId(err) => Some(err),
             Self::WakeEligibility(err) => Some(err),
             Self::Runner(err) => Some(err.as_ref()),
             Self::Draft(err) => Some(err),
@@ -250,6 +253,12 @@ impl From<HarnessLayerError> for LivenessTestError {
 impl From<InvalidHarnessId> for LivenessTestError {
     fn from(err: InvalidHarnessId) -> Self {
         Self::InvalidHarness(err)
+    }
+}
+
+impl From<beamshift_core::manager_session::VmIdError> for LivenessTestError {
+    fn from(err: beamshift_core::manager_session::VmIdError) -> Self {
+        Self::VmId(err)
     }
 }
 
@@ -660,7 +669,7 @@ async fn prepare_fork_session_copy_skips_parent_with_background_work()
         parent.id,
         &pi,
         Some(&HarnessSessionId::new("pi-session-1")),
-        Some(&VmId::new("vm-1")),
+        Some(&VmId::parse("vm-1")?),
     )?;
     assert_eq!(session.conversation_id, parent.id);
     let (child, child_ids) = fixture.store.fork_continuation(

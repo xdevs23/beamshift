@@ -1237,7 +1237,6 @@ mod tests {
             session_id: "agy-main-1",
             source_root: &forked_root,
             coding_project_dir: &project,
-            workspace_dir: &fork_dir,
             env: &env,
         })
         .ok_or("expected surgical AGY rules")?;

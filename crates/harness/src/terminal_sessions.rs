@@ -158,7 +158,6 @@ pub struct ImportedSessionVmMountRequest<'a> {
     pub session_id: &'a str,
     pub source_root: &'a Path,
     pub coding_project_dir: &'a Path,
-    pub workspace_dir: &'a Path,
     pub env: &'a TerminalSessionDiscoveryEnv,
 }
 

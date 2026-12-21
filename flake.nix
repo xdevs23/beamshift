@@ -971,7 +971,35 @@ font.save(sys.argv[2])
             name = "beamshift-guest-host-files-launch";
             runtimeInputs = [ pkgs.coreutils pkgs.jq ];
             text = ''
+              VM_DIR="$2"
               DATA_DIR="$3"
+              if [ -n "''${BEAMSHIFT_VM_ID_FILE-}" ]; then
+                _vm_id="$(basename -- "$VM_DIR")"
+                if ( export LC_ALL=C; [[ "$_vm_id" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$ ]] ); then
+                  _vm_id_parent="$(dirname -- "$BEAMSHIFT_VM_ID_FILE")"
+                  if [ ! -L "$BEAMSHIFT_VM_ID_FILE" ] && [ ! -d "$BEAMSHIFT_VM_ID_FILE" ] && [ ! -L "$_vm_id_parent" ] && [ -d "$_vm_id_parent" ]; then
+                    _vm_id_tmp=""
+                    _cleanup_vm_id_tmp() {
+                      if [ -n "$_vm_id_tmp" ]; then
+                        rm -f -- "$_vm_id_tmp"
+                      fi
+                    }
+                    trap _cleanup_vm_id_tmp EXIT
+                    _vm_id_tmp="$(mktemp "$_vm_id_parent/.vm-id.XXXXXX")"
+                    chmod 600 -- "$_vm_id_tmp"
+                    printf '%s\n' "$_vm_id" > "$_vm_id_tmp"
+                    mv -fT -- "$_vm_id_tmp" "$BEAMSHIFT_VM_ID_FILE"
+                    _vm_id_tmp=""
+                    trap - EXIT
+                  else
+                    echo "beamshift-guest-host-files-launch: refusing BEAMSHIFT_VM_ID_FILE with invalid parent, directory, or symlink target" >&2
+                    exit 1
+                  fi
+                else
+                  echo "beamshift-guest-host-files-launch: refusing invalid VM id from VM_DIR" >&2
+                  exit 1
+                fi
+              fi
               emit() {
                 local IFS=$'\t'
                 echo "$*"
@@ -1022,8 +1050,13 @@ font.save(sys.argv[2])
           };
           managerLaunchExt = pkgs.writeShellApplication {
             name = "beamshift-manager-launch";
-            runtimeInputs = [ ];
+            runtimeInputs = [ pkgs.coreutils ];
             text = ''
+              LAUNCH_CWD="''${1-}"
+              LAUNCH_CWD_REAL=""
+              if [ -n "$LAUNCH_CWD" ]; then
+                LAUNCH_CWD_REAL="$(realpath -m -- "$LAUNCH_CWD")"
+              fi
               emit_ro_share() {
                 local path="$1"
                 local mount_point="$2"
@@ -1064,7 +1097,13 @@ font.save(sys.argv[2])
                 emit_ro_share "$BEAMSHIFT_MANAGER_PROJECT_DIR" /project
               fi
               if [ -n "''${BEAMSHIFT_CODING_PROJECT_DIR-}" ] && [ -d "$BEAMSHIFT_CODING_PROJECT_DIR" ]; then
-                emit_rw_share "$BEAMSHIFT_CODING_PROJECT_DIR" "$BEAMSHIFT_CODING_PROJECT_DIR"
+                _coding_project_real="$(realpath -m -- "$BEAMSHIFT_CODING_PROJECT_DIR")"
+                if [ -z "$LAUNCH_CWD_REAL" ] || [ "$_coding_project_real" != "$LAUNCH_CWD_REAL" ]; then
+                  emit_rw_share "$BEAMSHIFT_CODING_PROJECT_DIR" "$BEAMSHIFT_CODING_PROJECT_DIR"
+                fi
+              fi
+              if [ -n "''${BEAMSHIFT_CODING_ATTACHMENTS_DIR-}" ] && [ ! -L "$BEAMSHIFT_CODING_ATTACHMENTS_DIR" ] && [ -d "$BEAMSHIFT_CODING_ATTACHMENTS_DIR" ]; then
+                emit_ro_share "$BEAMSHIFT_CODING_ATTACHMENTS_DIR" "$BEAMSHIFT_CODING_ATTACHMENTS_DIR"
               fi
               if [ -n "''${BEAMSHIFT_MANAGER_SESSION_DIR-}" ] && [ -d "$BEAMSHIFT_MANAGER_SESSION_DIR" ]; then
                 emit_rw_share "$BEAMSHIFT_MANAGER_SESSION_DIR" "$BEAMSHIFT_MANAGER_SESSION_DIR"
@@ -1085,7 +1124,10 @@ font.save(sys.argv[2])
                   echo "beamshift-manager-launch: BEAMSHIFT_IMPORT_SHARE_SRC is missing or not a real directory" >&2
                   exit 1
                 fi
-                emit_rw_share "$BEAMSHIFT_IMPORT_SHARE_SRC" "$BEAMSHIFT_IMPORT_SHARE_DST"
+                _import_share_src_real="$(realpath -m -- "$BEAMSHIFT_IMPORT_SHARE_SRC")"
+                if [ -z "$LAUNCH_CWD_REAL" ] || [ "$_import_share_src_real" != "$LAUNCH_CWD_REAL" ] || [ "$BEAMSHIFT_IMPORT_SHARE_DST" != "$LAUNCH_CWD_REAL" ]; then
+                  emit_rw_share "$BEAMSHIFT_IMPORT_SHARE_SRC" "$BEAMSHIFT_IMPORT_SHARE_DST"
+                fi
               fi
               if [ -n "''${BEAMSHIFT_IMPORT_RULE_COUNT-}" ]; then
                 case "$BEAMSHIFT_IMPORT_RULE_COUNT" in

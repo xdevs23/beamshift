@@ -5,6 +5,7 @@ mod hostdo_deny;
 mod nix_progress;
 mod pressure;
 mod session_copy;
+mod vm_id_file;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
@@ -60,6 +61,7 @@ use crate::dashboard::{HostMemorySample, read_host_memory_sample};
 use crate::fs_browse::path_has_control_chars;
 use crate::git_repos;
 use crate::harness_policy::HarnessPolicy;
+use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
 use crate::manager_runner::{ManagerRunnerError, resolve_vm_launch_mode};
 use crate::mcp_auth::{McpAccessPolicy, McpAuthError, McpTokenBroker};
 use crate::private_files::{PreviousAccess, create_private_dir};
@@ -73,6 +75,10 @@ use nix_progress::NixProgressTracker;
 use pressure::{
     MemoryPressureMonitor, ObservedMemoryTick, evaluate_before_cold_boot, read_vm_rss_bytes,
     select_oldest_candidate_with_rss,
+};
+use vm_id_file::{
+    prepare_vm_ids_dir, read_host_vm_id_file, remove_vm_id_file, scan_host_vm_id_files,
+    vm_id_file_for, vm_ids_root_for,
 };
 
 pub(crate) use beamshift_contracts::MANAGER_PROJECT_MOUNT_PATH;
@@ -214,9 +220,13 @@ pub enum ManagerVmLeaseError {
     LauncherNotConfigured,
     Cancelled,
     InvalidCodingProjectDir { path: PathBuf },
+    InvalidVmIdFile { path: PathBuf },
+    PreviousVmNotStopped { conv_id: ConversationId },
+    LiveVmStillRunning { path: PathBuf, vm_id: VmId },
     Store { source: StoreError },
     ResolveLaunchMode { source: Box<ManagerRunnerError> },
     PrepareDirectory { path: PathBuf, source: io::Error },
+    ClearVmIdFile { path: PathBuf, source: io::Error },
     ProvisionMcp { source: McpAuthError },
     ProvisionAgentd { source: AgentdBridgeError },
     SpawnLauncher { path: PathBuf, source: io::Error },
@@ -241,12 +251,41 @@ impl fmt::Display for ManagerVmLeaseError {
                     path.display()
                 )
             }
+            Self::InvalidVmIdFile { path } => {
+                write!(
+                    formatter,
+                    "host VM id file path {} is invalid",
+                    path.display()
+                )
+            }
+            Self::PreviousVmNotStopped { conv_id } => {
+                write!(
+                    formatter,
+                    "previous VM for conversation {} did not confirm stop before cold boot",
+                    conv_id.as_i64()
+                )
+            }
+            Self::LiveVmStillRunning { path, vm_id } => {
+                write!(
+                    formatter,
+                    "refusing to clear host VM id file {} while VM {} is still running",
+                    path.display(),
+                    vm_id
+                )
+            }
             Self::Store { .. } => formatter.write_str("failed to load manager VM state from store"),
             Self::ResolveLaunchMode { source } => source.fmt(formatter),
             Self::PrepareDirectory { path, .. } => {
                 write!(
                     formatter,
                     "failed to prepare manager directory {}",
+                    path.display()
+                )
+            }
+            Self::ClearVmIdFile { path, .. } => {
+                write!(
+                    formatter,
+                    "failed to clear stale VM id file {}",
                     path.display()
                 )
             }
@@ -301,6 +340,7 @@ impl Error for ManagerVmLeaseError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::PrepareDirectory { source, .. }
+            | Self::ClearVmIdFile { source, .. }
             | Self::SpawnLauncher { source, .. }
             | Self::WaitLauncher { source } => Some(source),
             Self::Store { source } => Some(source),
@@ -311,6 +351,9 @@ impl Error for ManagerVmLeaseError {
             Self::LauncherNotConfigured
             | Self::Cancelled
             | Self::InvalidCodingProjectDir { .. }
+            | Self::InvalidVmIdFile { .. }
+            | Self::PreviousVmNotStopped { .. }
+            | Self::LiveVmStillRunning { .. }
             | Self::LauncherExited { .. }
             | Self::LauncherExitedWithoutPeer { .. } => None,
         }
@@ -387,6 +430,22 @@ pub(super) enum BootPeerTarget {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum BootVmProbe<'a> {
+    Workdir(&'a Path),
+    HostVmIdFile(&'a Path),
+}
+
+impl<'a> BootVmProbe<'a> {
+    const fn for_launch(is_coding: bool, vm_id_file: &'a Path, workspace_dir: &'a Path) -> Self {
+        if is_coding {
+            Self::HostVmIdFile(vm_id_file)
+        } else {
+            Self::Workdir(workspace_dir)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum VmLauncherMode<'a> {
     Manager {
         git_dir: Option<&'a Path>,
@@ -395,6 +454,7 @@ pub(super) enum VmLauncherMode<'a> {
     Coding {
         project_dir: &'a Path,
         git_dir: Option<&'a Path>,
+        vm_id_file: &'a Path,
     },
 }
 
@@ -423,7 +483,7 @@ enum ValidatedLaunchMode {
 }
 
 impl ValidatedLaunchMode {
-    fn as_launcher_mode(&self) -> VmLauncherMode<'_> {
+    fn as_launcher_mode<'a>(&'a self, vm_id_file: &'a Path) -> VmLauncherMode<'a> {
         match self {
             Self::Manager {
                 git_dir,
@@ -439,6 +499,7 @@ impl ValidatedLaunchMode {
             } => VmLauncherMode::Coding {
                 project_dir,
                 git_dir: git_dir.as_deref(),
+                vm_id_file,
             },
         }
     }
@@ -543,6 +604,11 @@ struct AdoptionMetadata {
     launch_mode: VmLaunchMode,
     has_streaming_tails: bool,
     running_subagents: Vec<SubagentRun>,
+}
+
+struct ActiveStartupSession {
+    session: ManagerSessionRecord,
+    kind: Option<ConversationKind>,
 }
 
 pub(super) struct IdleVmCandidate {
@@ -657,6 +723,39 @@ impl ManagerVmPool {
     #[must_use]
     pub fn session_dir(&self, conv_id: ConversationId) -> PathBuf {
         self.sessions_root().join(conversation_dir_name(conv_id))
+    }
+
+    #[must_use]
+    pub(crate) fn vm_ids_root(&self) -> PathBuf {
+        vm_ids_root_for(&self.data_dir)
+    }
+
+    #[must_use]
+    pub(crate) fn vm_id_file(&self, conv_id: ConversationId) -> PathBuf {
+        vm_id_file_for(&self.data_dir, conv_id)
+    }
+
+    async fn read_conversation_vm_id_file(&self, conv_id: ConversationId) -> Option<VmId> {
+        let path = self.vm_id_file(conv_id);
+        match task::spawn_blocking(move || read_host_vm_id_file(&path)).await {
+            Ok(Ok(vm_id)) => vm_id,
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "ignoring unreadable or invalid host VM id file"
+                );
+                None
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "host VM id file read task ended abnormally"
+                );
+                None
+            }
+        }
     }
 
     pub async fn remove_conversation_dirs(
@@ -869,19 +968,14 @@ impl ManagerVmPool {
                         },
                     )?;
                 let imported_mount = conv_id.and_then(|cid| {
-                    let conv_workspace_dir = data_dir
-                        .join("workspaces")
-                        .join(format!("conv-{}", cid.as_i64()));
-                    let conv_session_dir = data_dir
-                        .join("sessions")
-                        .join(format!("conv-{}", cid.as_i64()));
+                    let conv_session_dir =
+                        data_dir.join("sessions").join(conversation_dir_name(cid));
                     let env = TerminalSessionDiscoveryEnv::from_process_env();
                     resolve_imported_session_mount(
                         &store,
                         &harnesses,
                         cid,
                         &validated_project_dir,
-                        &conv_workspace_dir,
                         &conv_session_dir,
                         &env,
                     )
@@ -913,27 +1007,19 @@ impl ManagerVmPool {
         } = request;
         self.reserve_booting_entry(conv_id, launch_mode.clone())
             .await;
-        emit_boot_status(
-            status_sink.as_ref(),
-            ManagerRunStatusDto {
-                stage: ManagerRunStage::Preparing,
-                harness: None,
-                nix: None,
-                progress_bps: ManagerRunStage::Preparing.cold_boot_progress_bps(),
-            },
-        );
+        emit_boot_status(status_sink.as_ref(), preparing_status());
 
+        let is_coding = launch_mode.is_coding();
+        let vm_id_file = self.vm_id_file(conv_id);
         let (mcp_host_file, agentd_host_file) = match self
-            .prepare_cold_boot(
-                conv_id,
-                project_id,
-                launch_mode.is_coding(),
-                &workspace_dir,
-                &session_dir,
-            )
+            .prepare_cold_boot(conv_id, project_id, is_coding, &workspace_dir, &session_dir)
             .await
         {
             Ok(files) => files,
+            Err(err @ ManagerVmLeaseError::LiveVmStillRunning { .. }) => {
+                self.release_booting_reservation(conv_id).await;
+                return Err(err);
+            }
             Err(err) => {
                 self.evict_failed_cold_boot(conv_id, "preparation").await;
                 return Err(err);
@@ -944,7 +1030,7 @@ impl ManagerVmPool {
             VmLauncherEnv {
                 workspace_dir: &workspace_dir,
                 session_dir: Some(&session_dir),
-                mode: launch_mode.as_launcher_mode(),
+                mode: launch_mode.as_launcher_mode(&vm_id_file),
                 imported_mount: launch_mode.imported_mount(),
                 mcp_host_file: Some(&mcp_host_file),
                 agentd_host_file: &agentd_host_file,
@@ -964,11 +1050,12 @@ impl ManagerVmPool {
             status_sink.as_ref(),
         );
 
+        let boot_probe = BootVmProbe::for_launch(is_coding, &vm_id_file, &workspace_dir);
         let mut child = Some(spawned_child);
         let peer_id = match self
             .wait_for_booted_peer(
                 BootPeerTarget::Conversation(conv_id),
-                &workspace_dir,
+                boot_probe,
                 &mut child,
                 &mut stderr_drain,
                 cancel,
@@ -987,7 +1074,9 @@ impl ManagerVmPool {
             drain.switch_to_discard();
         }
 
-        let vm_id = discover_booted_vm_id(conv_id, &workspace_dir).await;
+        let vm_id = self
+            .resolve_booted_vm_id(conv_id, is_coding, &workspace_dir)
+            .await;
         let mounted_git_dir = launch_mode.mounted_git_dir();
         let mounted_project_dir = launch_mode.mounted_project_dir();
 
@@ -1005,6 +1094,19 @@ impl ManagerVmPool {
             mounted_git_dir,
             mounted_project_dir,
         })
+    }
+
+    async fn resolve_booted_vm_id(
+        &self,
+        conv_id: ConversationId,
+        is_coding: bool,
+        workspace_dir: &Path,
+    ) -> Option<VmId> {
+        if is_coding {
+            self.read_conversation_vm_id_file(conv_id).await
+        } else {
+            discover_booted_vm_id(conv_id, workspace_dir).await
+        }
     }
 
     pub async fn active_coding_worktree_ids(&self) -> HashSet<WorktreeId> {
@@ -1093,6 +1195,11 @@ impl ManagerVmPool {
         Some(ManagerOwningVmDto { vm_id, state })
     }
 
+    pub async fn owning_vm_id(&self, conv_id: ConversationId) -> Option<VmId> {
+        let guard = self.vms.lock().await;
+        guard.get(&conv_id)?.vm_id.clone()
+    }
+
     pub async fn live_vm_snapshots(&self) -> HashMap<ConversationId, ManagedVmSnapshot> {
         self.vms
             .lock()
@@ -1113,27 +1220,58 @@ impl ManagerVmPool {
     }
 
     pub async fn owned_vm_ids(&self) -> HashSet<String> {
-        let mut owned: HashSet<String> = self
-            .vms
-            .lock()
-            .await
-            .values()
-            .filter_map(|entry| entry.vm_id.as_ref().map(|id| id.as_str().to_owned()))
-            .collect();
-        let store = Arc::clone(&self.store);
-        match task::spawn_blocking(move || store.list_active_manager_sessions()).await {
-            Ok(Ok(sessions)) => {
-                owned.extend(
-                    sessions
-                        .into_iter()
-                        .filter_map(|session| session.vm_id.map(VmId::into_inner)),
-                );
+        let (mut owned, missing_vm_id_convs) = {
+            let guard = self.vms.lock().await;
+            let mut owned = HashSet::new();
+            let mut missing = Vec::new();
+            for (&conv_id, entry) in guard.iter() {
+                if let Some(vm_id) = entry.vm_id.as_ref() {
+                    owned.extend([vm_id.as_str().to_owned()]);
+                } else if !matches!(entry.launch_mode, Some(ValidatedLaunchMode::Manager { .. })) {
+                    missing.push(conv_id);
+                }
             }
-            Ok(Err(err)) => {
-                warn!(
-                    error = &err as &dyn Error,
-                    "failed to query persisted manager sessions while collecting owned VM ids"
-                );
+            (owned, missing)
+        };
+        let store = Arc::clone(&self.store);
+        let data_dir = self.data_dir.clone();
+        match task::spawn_blocking(move || {
+            let mut file_vm_ids = Vec::new();
+            for conv_id in missing_vm_id_convs {
+                let path = vm_id_file_for(&data_dir, conv_id);
+                match read_host_vm_id_file(&path) {
+                    Ok(Some(vm_id)) => file_vm_ids.push(vm_id.into_inner()),
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(
+                            conversation_id = conv_id.as_i64(),
+                            error = &err as &dyn Error,
+                            "ignoring invalid host VM id file while collecting owned VM ids"
+                        );
+                    }
+                }
+            }
+            (file_vm_ids, store.list_active_manager_sessions())
+        })
+        .await
+        {
+            Ok((file_vm_ids, sessions_result)) => {
+                owned.extend(file_vm_ids);
+                match sessions_result {
+                    Ok(sessions) => {
+                        owned.extend(
+                            sessions
+                                .into_iter()
+                                .filter_map(|session| session.vm_id.map(VmId::into_inner)),
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = &err as &dyn Error,
+                            "failed to query persisted manager sessions while collecting owned VM ids"
+                        );
+                    }
+                }
             }
             Err(err) => {
                 warn!(
@@ -1146,28 +1284,59 @@ impl ManagerVmPool {
     }
 
     pub async fn conversation_for_vm(&self, vm_id: &str) -> Option<ConversationId> {
-        let in_memory = {
+        let (in_memory, mut missing_vm_id_convs) = {
             let guard = self.vms.lock().await;
-            guard
-                .iter()
-                .filter_map(|(&conv_id, entry)| {
-                    (entry.vm_id.as_ref().map(VmId::as_str) == Some(vm_id)).then_some(conv_id)
-                })
-                .min_by_key(|conv_id| conv_id.as_i64())
+            let mut matched: Option<ConversationId> = None;
+            let mut missing = Vec::new();
+            for (&conv_id, entry) in guard.iter() {
+                if entry.vm_id.as_ref().map(VmId::as_str) == Some(vm_id) {
+                    matched = Some(matched.map_or(conv_id, |prev| prev.min(conv_id)));
+                } else if entry.vm_id.is_none()
+                    && !matches!(entry.launch_mode, Some(ValidatedLaunchMode::Manager { .. }))
+                {
+                    missing.push(conv_id);
+                }
+            }
+            (matched, missing)
         };
         if in_memory.is_some() {
             return in_memory;
         }
+        missing_vm_id_convs.sort_by_key(|conv_id| conv_id.as_i64());
         let store = Arc::clone(&self.store);
+        let data_dir = self.data_dir.clone();
         let target_vm_id = vm_id.to_owned();
-        match task::spawn_blocking(move || store.list_active_manager_sessions()).await {
-            Ok(Ok(sessions)) => sessions
-                .into_iter()
-                .filter(|session| {
-                    session.vm_id.as_ref().map(VmId::as_str) == Some(target_vm_id.as_str())
-                })
-                .map(|session| session.conversation_id)
-                .min_by_key(|conv_id| conv_id.as_i64()),
+        match task::spawn_blocking(move || {
+            for conv_id in missing_vm_id_convs {
+                let path = vm_id_file_for(&data_dir, conv_id);
+                match read_host_vm_id_file(&path) {
+                    Ok(Some(file_vm_id)) if file_vm_id.as_str() == target_vm_id.as_str() => {
+                        return Ok(Some(conv_id));
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(
+                            conversation_id = conv_id.as_i64(),
+                            error = &err as &dyn Error,
+                            "ignoring invalid host VM id file while resolving VM owner"
+                        );
+                    }
+                }
+            }
+            let sessions = store.list_active_manager_sessions()?;
+            Ok::<_, StoreError>(
+                sessions
+                    .into_iter()
+                    .filter(|session| {
+                        session.vm_id.as_ref().map(VmId::as_str) == Some(target_vm_id.as_str())
+                    })
+                    .map(|session| session.conversation_id)
+                    .min_by_key(|conv_id| conv_id.as_i64()),
+            )
+        })
+        .await
+        {
+            Ok(Ok(owner)) => owner,
             Ok(Err(err)) => {
                 warn!(
                     %vm_id,
@@ -1190,12 +1359,21 @@ impl ManagerVmPool {
     pub async fn vm_ownership(&self, conv_id: ConversationId, expected_vm_id: &str) -> VmOwnership {
         let in_memory = {
             let guard = self.vms.lock().await;
-            guard.get(&conv_id).map(|entry| entry.vm_id.clone())
+            guard.get(&conv_id).map(|entry| {
+                (
+                    entry.vm_id.clone(),
+                    !matches!(entry.launch_mode, Some(ValidatedLaunchMode::Manager { .. })),
+                )
+            })
         };
         match in_memory {
-            Some(Some(current_vm_id)) if current_vm_id.as_str() == expected_vm_id => {
+            Some((Some(current_vm_id), _)) if current_vm_id.as_str() == expected_vm_id => {
                 VmOwnership::Owned
             }
+            Some((None, true)) => match self.read_conversation_vm_id_file(conv_id).await {
+                Some(file_vm_id) if file_vm_id.as_str() == expected_vm_id => VmOwnership::Owned,
+                _ => VmOwnership::DifferentVm,
+            },
             Some(_) => VmOwnership::DifferentVm,
             None => match self.persisted_vm_id(conv_id).await {
                 Some(persisted) if persisted.as_str() == expected_vm_id => VmOwnership::Owned,
@@ -1523,6 +1701,39 @@ impl ManagerVmPool {
         self.reconcile_startup_with_live_vms(live_entries).await;
     }
 
+    async fn load_active_sessions_with_kind(&self) -> Option<Vec<ActiveStartupSession>> {
+        let store = Arc::clone(&self.store);
+        match task::spawn_blocking(move || -> Result<Vec<ActiveStartupSession>, StoreError> {
+            let records = store.list_active_manager_sessions()?;
+            let mut loaded = Vec::with_capacity(records.len());
+            for session in records {
+                let kind = store
+                    .get_conversation(session.conversation_id)?
+                    .map(|conv| conv.kind);
+                loaded.push(ActiveStartupSession { session, kind });
+            }
+            Ok(loaded)
+        })
+        .await
+        {
+            Ok(Ok(records)) => Some(records),
+            Ok(Err(err)) => {
+                error!(
+                    error = &err as &dyn Error,
+                    "failed to query active manager sessions on startup; skipping orphan VM cleanup"
+                );
+                None
+            }
+            Err(err) => {
+                error!(
+                    %err,
+                    "startup active manager session query task ended abnormally; skipping orphan VM cleanup"
+                );
+                None
+            }
+        }
+    }
+
     pub(crate) async fn reconcile_startup_with_live_vms(
         &self,
         live_entries_result: Result<Vec<LiveVmEntry>, io::Error>,
@@ -1541,35 +1752,33 @@ impl ManagerVmPool {
             }
         };
 
-        let store = Arc::clone(&self.store);
-        let sessions =
-            match task::spawn_blocking(move || store.list_active_manager_sessions()).await {
-                Ok(Ok(records)) => records,
-                Ok(Err(err)) => {
-                    error!(
-                        error = &err as &dyn Error,
-                        "failed to query active manager sessions on startup"
-                    );
-                    Vec::new()
-                }
-                Err(err) => {
-                    error!(%err, "startup active manager session query task ended abnormally");
-                    Vec::new()
-                }
-            };
+        let Some(sessions) = self.load_active_sessions_with_kind().await else {
+            return;
+        };
 
         let mut adopted_conv_ids = HashSet::new();
         let mut adopted_vm_ids = HashSet::new();
         let mut adopted_subagent_ledger_ids = HashSet::new();
         let mut dead_sessions = Vec::new();
 
-        for session in sessions {
+        for ActiveStartupSession { session, kind } in sessions {
             if self.shutdown.is_cancelled() {
                 return;
             }
             let workspace_dir = self.workspace_dir(session.conversation_id);
+            let host_file_vm_id = if kind == Some(ConversationKind::Manager) {
+                None
+            } else {
+                self.read_conversation_vm_id_file(session.conversation_id)
+                    .await
+            };
             let matched_live_vm = live_entries.as_deref().and_then(|entries| {
-                find_live_vm_id_for_session(entries, session.vm_id.as_ref(), &workspace_dir)
+                find_live_vm_id_for_session(
+                    entries,
+                    session.vm_id.as_ref(),
+                    host_file_vm_id.as_ref(),
+                    &workspace_dir,
+                )
             });
             if let Some(live_vm_id) = matched_live_vm
                 && let Some(subagent_ledgers) =
@@ -1861,7 +2070,7 @@ impl ManagerVmPool {
     async fn try_adopt_conversation_vm(
         &self,
         session: &ManagerSessionRecord,
-        live_vm_id: &str,
+        live_vm_id: &VmId,
     ) -> Option<Vec<ConversationId>> {
         let conv_id = session.conversation_id;
         let metadata = self.load_adoption_metadata(conv_id).await?;
@@ -1873,7 +2082,7 @@ impl ManagerVmPool {
             Err(err) => {
                 warn!(
                     conversation_id = conv_id.as_i64(),
-                    vm_id = live_vm_id,
+                    vm_id = %live_vm_id,
                     error = &err as &dyn Error,
                     "failed to validate launch mode while adopting surviving VM; rejecting adoption"
                 );
@@ -1885,7 +2094,7 @@ impl ManagerVmPool {
                 conv_id,
                 &metadata.project_id,
                 metadata.conversation_kind,
-                live_vm_id,
+                live_vm_id.as_str(),
             )
             .await
         {
@@ -1896,7 +2105,6 @@ impl ManagerVmPool {
             .await;
 
         let initially_busy = metadata.has_streaming_tails || !adopted_subagent_ledgers.is_empty();
-        let vm_id_typed = VmId::new(live_vm_id.to_owned());
         let now = Instant::now();
         {
             let mut guard = self.vms.lock().await;
@@ -1904,7 +2112,7 @@ impl ManagerVmPool {
                 .insert(
                     conv_id,
                     ManagedVmEntry {
-                        vm_id: Some(vm_id_typed.clone()),
+                        vm_id: Some(live_vm_id.clone()),
                         child: None,
                         stderr_drain: None,
                         launch_mode: Some(validated_mode),
@@ -1924,8 +2132,8 @@ impl ManagerVmPool {
                 );
             }
         }
-        if session.vm_id.as_ref().map(VmId::as_str) != Some(live_vm_id) {
-            self.persist_vm_id(conv_id, &vm_id_typed).await;
+        if session.vm_id.as_ref() != Some(live_vm_id) {
+            self.persist_vm_id(conv_id, live_vm_id).await;
         }
         Some(adopted_subagent_ledgers)
     }
@@ -2069,21 +2277,103 @@ impl ManagerVmPool {
 
     async fn stop_orphan_manager_vms(
         &self,
-        adopted_vm_ids: &HashSet<String>,
+        adopted_vm_ids: &HashSet<VmId>,
         live_entries: Option<&[LiveVmEntry]>,
     ) -> bool {
         let Some(entries) = live_entries else {
             return false;
         };
+        let live_vm_id_set: HashSet<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
         let workspaces_root = self.workspaces_root();
         let orphan_vm_ids = find_orphan_vm_ids_under_dir(entries, &workspaces_root, adopted_vm_ids);
         let mut all_stopped = true;
-        for vm_id in orphan_vm_ids {
+        let mut stopped_vm_ids = HashSet::new();
+        for raw_vm_id in orphan_vm_ids {
             if self.shutdown.is_cancelled() {
                 return false;
             }
-            if !self.stop_running_vm(None, &vm_id).await {
+            let vm_id = match VmId::parse(&raw_vm_id) {
+                Ok(vm_id) => vm_id,
+                Err(err) => {
+                    warn!(
+                        vm_id = %raw_vm_id,
+                        %err,
+                        "refusing to stop orphan manager VM with invalid VM id from registry"
+                    );
+                    all_stopped = false;
+                    continue;
+                }
+            };
+            if self.stop_known_live_vm(None, &vm_id).await {
+                stopped_vm_ids.extend([vm_id]);
+            } else {
                 all_stopped = false;
+            }
+        }
+
+        let vm_ids_root = self.vm_ids_root();
+        let scanned_files = match task::spawn_blocking(move || scan_host_vm_id_files(&vm_ids_root))
+            .await
+        {
+            Ok(Ok(files)) => files,
+            Ok(Err(err)) => {
+                warn!(
+                    error = &err as &dyn Error,
+                    "failed to scan host VM id directory during startup orphan sweep"
+                );
+                return false;
+            }
+            Err(err) => {
+                warn!(
+                    %err,
+                    "host VM id directory scan task ended abnormally during startup orphan sweep"
+                );
+                return false;
+            }
+        };
+
+        for entry in scanned_files {
+            if self.shutdown.is_cancelled() {
+                return false;
+            }
+            if adopted_vm_ids.contains(&entry.vm_id) {
+                continue;
+            }
+            let can_remove_file = if !live_vm_id_set.contains(entry.vm_id.as_str())
+                || stopped_vm_ids.contains(&entry.vm_id)
+            {
+                true
+            } else if self
+                .stop_known_live_vm(Some(entry.conv_id), &entry.vm_id)
+                .await
+            {
+                stopped_vm_ids.extend([entry.vm_id]);
+                true
+            } else {
+                all_stopped = false;
+                false
+            };
+            if can_remove_file {
+                let remove_path = entry.path.clone();
+                match task::spawn_blocking(move || remove_vm_id_file(&remove_path)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        warn!(
+                            conversation_id = entry.conv_id.as_i64(),
+                            path = %entry.path.display(),
+                            %err,
+                            "failed to remove orphan host VM id file after stopping VM"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            conversation_id = entry.conv_id.as_i64(),
+                            path = %entry.path.display(),
+                            %err,
+                            "host VM id file removal task ended abnormally during startup orphan sweep"
+                        );
+                    }
+                }
             }
         }
         all_stopped
@@ -2399,6 +2689,7 @@ impl ManagerVmPool {
                 conversation_id = conv_id.as_i64(),
                 "stale manager VM did not confirm stop before cold boot"
             );
+            return Err(ManagerVmLeaseError::PreviousVmNotStopped { conv_id });
         }
         Ok(WarmVmAcquireOutcome::ColdBoot { dead_adopted })
     }
@@ -2463,6 +2754,20 @@ impl ManagerVmPool {
                     }
                 }
             }
+        }
+    }
+
+    async fn release_booting_reservation(&self, conv_id: ConversationId) {
+        let mut guard = self.vms.lock().await;
+        if guard
+            .get(&conv_id)
+            .is_some_and(|entry| entry.phase == ManagedVmPhase::Booting && entry.vm_id.is_none())
+            && guard.remove(&conv_id).is_none()
+        {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "booting reservation already cleared"
+            );
         }
     }
 
@@ -2612,7 +2917,7 @@ impl ManagerVmPool {
     pub(super) async fn wait_for_booted_peer(
         &self,
         target: BootPeerTarget,
-        workspace_dir: &Path,
+        probe: BootVmProbe<'_>,
         child: &mut Option<Child>,
         stderr_drain: &mut Option<StderrDrainHandle>,
         cancel: &CancellationToken,
@@ -2647,7 +2952,7 @@ impl ManagerVmPool {
                         Ok(status) if status.success() => {
                             *child = None;
                             handed_off = true;
-                            let presence = check_running_vm_for_workdir(workspace_dir).await;
+                            let presence = check_boot_vm_presence(probe, handed_off).await;
                             if matches!(presence, VmPresence::NotRunning) {
                                 if let Some(peer_id) = self.connected_peer_for(target) {
                                     return Ok(peer_id);
@@ -2681,7 +2986,7 @@ impl ManagerVmPool {
                         liveness_closed = true;
                         continue;
                     }
-                    let presence = check_running_vm_for_workdir(workspace_dir).await;
+                    let presence = check_boot_vm_presence(probe, handed_off).await;
                     if handed_off && matches!(presence, VmPresence::NotRunning) {
                         if let Some(peer_id) = self.connected_peer_for(target) {
                             return Ok(peer_id);
@@ -2891,8 +3196,54 @@ impl ManagerVmPool {
         let workspace_dir = workspace_dir.to_path_buf();
         let session_dir = session_dir.to_path_buf();
         let owned_session_dir = self.session_dir(conv_id);
+        let vm_ids_root = self.vm_ids_root();
+        let vm_id_file = self.vm_id_file(conv_id);
         task::spawn_blocking(move || {
             prepare_private_directory(&workspace_dir)?;
+            if is_coding {
+                let attachments_dir = workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR);
+                let attachments = ConfinedDir::ensure_private(&attachments_dir).map_err(|err| {
+                    ManagerVmLeaseError::PrepareDirectory {
+                        path: attachments_dir,
+                        source: io::Error::other(err),
+                    }
+                })?;
+                drop(attachments);
+                prepare_vm_ids_dir(&vm_ids_root)?;
+                match read_host_vm_id_file(&vm_id_file) {
+                    Ok(Some(existing_vm_id)) => match try_is_vm_running(existing_vm_id.as_str()) {
+                        Ok(true) => {
+                            return Err(ManagerVmLeaseError::LiveVmStillRunning {
+                                path: vm_id_file,
+                                vm_id: existing_vm_id,
+                            });
+                        }
+                        Ok(false) => {
+                            remove_vm_id_file(&vm_id_file).map_err(|source| {
+                                ManagerVmLeaseError::ClearVmIdFile {
+                                    path: vm_id_file,
+                                    source,
+                                }
+                            })?;
+                        }
+                        Err(source) => {
+                            return Err(ManagerVmLeaseError::ClearVmIdFile {
+                                path: vm_id_file,
+                                source,
+                            });
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(_) => {
+                        remove_vm_id_file(&vm_id_file).map_err(|source| {
+                            ManagerVmLeaseError::ClearVmIdFile {
+                                path: vm_id_file,
+                                source,
+                            }
+                        })?;
+                    }
+                }
+            }
             if session_dir == owned_session_dir {
                 prepare_private_directory(&session_dir)?;
             } else {
@@ -2962,7 +3313,6 @@ impl ManagerVmPool {
         let mut command = Command::new(&launcher.program);
         let configured = command
             .args(&launcher.args)
-            .current_dir(env.workspace_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -2973,7 +3323,7 @@ impl ManagerVmPool {
             configured
         };
         let configured =
-            apply_launcher_env(configured, &self.data_dir, &self.deny_socket_path, env);
+            apply_launcher_env(configured, &self.data_dir, &self.deny_socket_path, env)?;
         let child = configured
             .spawn()
             .map_err(|source| ManagerVmLeaseError::SpawnLauncher {
@@ -3039,12 +3389,7 @@ impl ManagerVmPool {
 
         let stopped = registry_verified && remaining_vm_ids.is_empty();
         if !stopped {
-            if let Some(surviving_vm_id) = remaining_vm_ids
-                .into_iter()
-                .next()
-                .map(VmId::new)
-                .or(tracked_vm_id)
-            {
+            if let Some(surviving_vm_id) = remaining_vm_ids.into_iter().next().or(tracked_vm_id) {
                 self.retain_unstopped_vm_entry(conv_id, surviving_vm_id)
                     .await;
             }
@@ -3052,14 +3397,29 @@ impl ManagerVmPool {
         }
 
         let store = Arc::clone(&self.store);
-        match task::spawn_blocking(move || store.clear_manager_session_vm(conv_id)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    error = &err as &dyn Error,
-                    "failed to clear manager session VM binding in SQLite"
-                );
+        let vm_id_file = self.vm_id_file(conv_id);
+        match task::spawn_blocking(move || {
+            let db_result = store.clear_manager_session_vm(conv_id);
+            let file_result = remove_vm_id_file(&vm_id_file);
+            (db_result, file_result)
+        })
+        .await
+        {
+            Ok((db_result, file_result)) => {
+                if let Err(err) = db_result {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to clear manager session VM binding in SQLite"
+                    );
+                }
+                if let Err(err) = file_result {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        %err,
+                        "failed to remove host VM id file after eviction"
+                    );
+                }
             }
             Err(err) => {
                 error!(
@@ -3102,8 +3462,9 @@ impl ManagerVmPool {
         &self,
         conv_id: ConversationId,
         tracked_vm_id: Option<&VmId>,
-    ) -> (bool, BTreeSet<String>) {
+    ) -> (bool, BTreeSet<VmId>) {
         let persisted_vm_id = self.persisted_vm_id(conv_id).await;
+        let host_file_vm_id = self.read_conversation_vm_id_file(conv_id).await;
 
         let workspace_dir = self.workspace_dir(conv_id);
         let discovered_vm_ids = match task::spawn_blocking(move || {
@@ -3129,15 +3490,30 @@ impl ManagerVmPool {
                 None
             }
         };
-        let registry_verified = discovered_vm_ids.is_some();
+        let mut registry_verified = discovered_vm_ids.is_some();
 
-        let vm_ids: BTreeSet<String> = tracked_vm_id
+        let mut vm_ids: BTreeSet<VmId> = tracked_vm_id
             .cloned()
             .into_iter()
             .chain(persisted_vm_id)
-            .map(VmId::into_inner)
-            .chain(discovered_vm_ids.unwrap_or_default())
+            .chain(host_file_vm_id)
             .collect();
+        for raw_id in discovered_vm_ids.unwrap_or_default() {
+            match VmId::parse(&raw_id) {
+                Ok(vm_id) => {
+                    vm_ids.extend([vm_id]);
+                }
+                Err(err) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        vm_id = %raw_id,
+                        %err,
+                        "ignoring invalid VM id from registry during manager VM eviction lookup"
+                    );
+                    registry_verified = false;
+                }
+            }
+        }
         (registry_verified, vm_ids)
     }
 
@@ -3172,9 +3548,9 @@ impl ManagerVmPool {
     pub(super) async fn stop_running_vm(
         &self,
         conv_id: Option<ConversationId>,
-        vm_id: &str,
+        vm_id: &VmId,
     ) -> bool {
-        let vm_id_check = vm_id.to_owned();
+        let vm_id_check = vm_id.as_str().to_owned();
         let is_running = match task::spawn_blocking(move || try_is_vm_running(&vm_id_check)).await {
             Ok(Ok(running)) => running,
             Ok(Err(err)) => {
@@ -3199,6 +3575,10 @@ impl ManagerVmPool {
         if !is_running {
             return true;
         }
+        self.stop_known_live_vm(conv_id, vm_id).await
+    }
+
+    async fn stop_known_live_vm(&self, conv_id: Option<ConversationId>, vm_id: &VmId) -> bool {
         let Some(manager_bin) = self.toolchain.manager_bin.as_ref() else {
             warn!(
                 conversation_id = conv_id.map(ConversationId::as_i64),
@@ -3207,7 +3587,7 @@ impl ManagerVmPool {
             );
             return false;
         };
-        match stop_vm_async(manager_bin, vm_id).await {
+        match stop_vm_async(manager_bin, vm_id.as_str()).await {
             Ok(VmStopOutcome::Stopped) => {
                 info!(
                     conversation_id = conv_id.map(ConversationId::as_i64),
@@ -3263,7 +3643,7 @@ fn apply_launcher_env<'a>(
     data_dir: &Path,
     deny_socket_path: &Path,
     env: VmLauncherEnv<'_>,
-) -> &'a mut Command {
+) -> Result<&'a mut Command, ManagerVmLeaseError> {
     let command = command
         .env("ISOLATED_VM_DETACH", "1")
         .env("BEAMSHIFT_AGENTD_HOST_FILE", env.agentd_host_file)
@@ -3311,20 +3691,36 @@ fn apply_launcher_env<'a>(
             project_dir,
         } => {
             let command = command
+                .current_dir(env.workspace_dir)
                 .env("ULTRA_VM_APPROVAL_SOCKET", deny_socket_path)
                 .env_remove("BEAMSHIFT_GIT_REPO_DIR")
-                .env_remove("BEAMSHIFT_CODING_PROJECT_DIR");
+                .env_remove("BEAMSHIFT_CODING_PROJECT_DIR")
+                .env_remove("BEAMSHIFT_CODING_ATTACHMENTS_DIR")
+                .env_remove("BEAMSHIFT_VM_ID_FILE");
             let command =
                 set_or_remove_guarded_path_env(command, "BEAMSHIFT_MANAGER_GIT_DIR", git_dir);
-            set_or_remove_guarded_path_env(command, "BEAMSHIFT_MANAGER_PROJECT_DIR", project_dir)
+            Ok(set_or_remove_guarded_path_env(
+                command,
+                "BEAMSHIFT_MANAGER_PROJECT_DIR",
+                project_dir,
+            ))
         }
         VmLauncherMode::Coding {
             project_dir,
             git_dir,
+            vm_id_file,
         } => {
+            if !vm_id_file.is_absolute() || path_has_control_chars(vm_id_file) {
+                return Err(ManagerVmLeaseError::InvalidVmIdFile {
+                    path: vm_id_file.to_path_buf(),
+                });
+            }
             let hostdo_socket = RunDirectory::new(data_dir).hostdo_socket_path();
+            let attachments_dir = env.workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR);
             let command = command
+                .current_dir(project_dir)
                 .env("ULTRA_VM_APPROVAL_SOCKET", hostdo_socket)
+                .env("BEAMSHIFT_VM_ID_FILE", vm_id_file)
                 .env_remove("BEAMSHIFT_MANAGER_GIT_DIR")
                 .env_remove("BEAMSHIFT_MANAGER_PROJECT_DIR");
             let command = set_or_remove_guarded_path_env(
@@ -3332,7 +3728,16 @@ fn apply_launcher_env<'a>(
                 "BEAMSHIFT_CODING_PROJECT_DIR",
                 Some(project_dir),
             );
-            set_or_remove_guarded_path_env(command, "BEAMSHIFT_GIT_REPO_DIR", git_dir)
+            let command = set_or_remove_guarded_path_env(
+                command,
+                "BEAMSHIFT_CODING_ATTACHMENTS_DIR",
+                Some(&attachments_dir),
+            );
+            Ok(set_or_remove_guarded_path_env(
+                command,
+                "BEAMSHIFT_GIT_REPO_DIR",
+                git_dir,
+            ))
         }
     }
 }
@@ -3392,7 +3797,6 @@ fn resolve_imported_session_mount(
     harnesses: &HarnessPolicy,
     conv_id: ConversationId,
     coding_project_dir: &Path,
-    workspace_dir: &Path,
     conv_session_dir: &Path,
     env: &TerminalSessionDiscoveryEnv,
 ) -> Option<ImportedSessionVmMount> {
@@ -3437,7 +3841,6 @@ fn resolve_imported_session_mount(
             session_id: record.source_session_id.as_str(),
             source_root,
             coding_project_dir,
-            workspace_dir,
             env,
         },
     )?;
@@ -3596,11 +3999,68 @@ fn validate_git_mount_dir(git_dir: &Path) -> Option<PathBuf> {
     Some(git_root.into_path_buf())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VmPresence {
     Running,
     NotRunning,
     Unknown,
+}
+
+async fn check_boot_vm_presence(probe: BootVmProbe<'_>, handed_off: bool) -> VmPresence {
+    match probe {
+        BootVmProbe::Workdir(workspace_dir) => check_running_vm_for_workdir(workspace_dir).await,
+        BootVmProbe::HostVmIdFile(vm_id_file) => {
+            let path = vm_id_file.to_path_buf();
+            match task::spawn_blocking(move || match read_host_vm_id_file(&path) {
+                Ok(Some(vm_id)) => match try_is_vm_running(vm_id.as_str()) {
+                    Ok(true) => VmPresence::Running,
+                    Ok(false) => VmPresence::NotRunning,
+                    Err(err) => {
+                        warn!(
+                            vm_id = %vm_id,
+                            %err,
+                            "failed to read VM registry during host VM id liveness check"
+                        );
+                        VmPresence::Unknown
+                    }
+                },
+                Ok(None) => {
+                    if handed_off {
+                        warn!(
+                            path = %path.display(),
+                            "host VM id file is missing after launcher handoff"
+                        );
+                        VmPresence::NotRunning
+                    } else {
+                        VmPresence::Unknown
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        error = &err as &dyn Error,
+                        handed_off,
+                        "invalid or unreadable host VM id file during boot liveness check"
+                    );
+                    if handed_off {
+                        VmPresence::NotRunning
+                    } else {
+                        VmPresence::Unknown
+                    }
+                }
+            })
+            .await
+            {
+                Ok(presence) => presence,
+                Err(err) => {
+                    warn!(
+                        %err,
+                        "host VM id boot liveness check task ended abnormally"
+                    );
+                    VmPresence::Unknown
+                }
+            }
+        }
+    }
 }
 
 async fn check_adopted_vm_presence(vm_id: Option<&VmId>, workspace_dir: &Path) -> VmPresence {
@@ -3700,7 +4160,18 @@ async fn discover_booted_vm_id(conv_id: ConversationId, workspace_dir: &Path) ->
             "multiple running manager VMs matched conversation workspace"
         );
     }
-    vm_ids.into_iter().next().map(VmId::new)
+    vm_ids.into_iter().find_map(|raw| match VmId::parse(&raw) {
+        Ok(vm_id) => Some(vm_id),
+        Err(err) => {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                vm_id = %raw,
+                %err,
+                "ignoring invalid VM id from registry while discovering booted manager VM"
+            );
+            None
+        }
+    })
 }
 
 fn start_boot_stderr_drain(
@@ -3728,6 +4199,15 @@ fn start_boot_stderr_drain(
 fn emit_boot_status(sink: Option<&BootStatusSink>, status: ManagerRunStatusDto) {
     if let Some(callback) = sink {
         callback(status);
+    }
+}
+
+fn preparing_status() -> ManagerRunStatusDto {
+    ManagerRunStatusDto {
+        stage: ManagerRunStage::Preparing,
+        harness: None,
+        nix: None,
+        progress_bps: ManagerRunStage::Preparing.cold_boot_progress_bps(),
     }
 }
 
@@ -3948,12 +4428,13 @@ pub(super) async fn terminate_launcher_child(conv_id: Option<ConversationId>, mu
 fn find_live_vm_id_for_session(
     entries: &[LiveVmEntry],
     persisted_vm_id: Option<&VmId>,
+    host_file_vm_id: Option<&VmId>,
     workspace_dir: &Path,
-) -> Option<String> {
-    if let Some(vm_id) = persisted_vm_id
-        && entries.iter().any(|entry| entry.id == vm_id.as_str())
-    {
-        return Some(vm_id.as_str().to_owned());
+) -> Option<VmId> {
+    for candidate in persisted_vm_id.into_iter().chain(host_file_vm_id) {
+        if entries.iter().any(|entry| entry.id == candidate.as_str()) {
+            return Some(candidate.clone());
+        }
     }
     let target = workspace_dir.to_str()?;
     if target.is_empty() {
@@ -3963,12 +4444,13 @@ fn find_live_vm_id_for_session(
     entries
         .iter()
         .filter_map(|entry| {
+            let vm_id = VmId::parse(&entry.id).ok()?;
             let actual = entry.project_path.as_deref()?;
             let matched = actual == target
                 || canonical_target.as_deref().is_some_and(|target_canon| {
                     fs::canonicalize(actual).is_ok_and(|actual_canon| actual_canon == target_canon)
                 });
-            matched.then(|| entry.id.clone())
+            matched.then_some(vm_id)
         })
         .min()
 }
@@ -3976,12 +4458,16 @@ fn find_live_vm_id_for_session(
 fn find_orphan_vm_ids_under_dir(
     entries: &[LiveVmEntry],
     parent_dir: &Path,
-    adopted_vm_ids: &HashSet<String>,
+    adopted_vm_ids: &HashSet<VmId>,
 ) -> Vec<String> {
     let resolved_parent = resolve_existing_path(parent_dir).ok();
     let mut matches: Vec<String> = entries
         .iter()
-        .filter(|entry| !adopted_vm_ids.contains(&entry.id))
+        .filter(|entry| {
+            !adopted_vm_ids
+                .iter()
+                .any(|adopted| adopted.as_str() == entry.id.as_str())
+        })
         .filter_map(|entry| {
             let actual = entry.project_path.as_deref()?;
             vms::is_path_under_dir(actual, parent_dir, resolved_parent.as_deref())
@@ -4355,7 +4841,8 @@ mod launch_mode_tests {
     }
 
     #[test]
-    fn launcher_env_configures_coding_mode_rw_project_git_repo_and_hostdo_socket() {
+    fn launcher_env_configures_coding_mode_rw_project_git_repo_and_hostdo_socket()
+    -> Result<(), Box<dyn std::error::Error>> {
         let data_dir = PathBuf::from("/tmp/beamshift-data");
         let deny_socket = data_dir.join("run/manager-hostdo-deny.sock");
         let workspace_dir = data_dir.join("manager-workspaces/conv-11");
@@ -4364,6 +4851,7 @@ mod launch_mode_tests {
         let git_dir = data_dir.join("repos/proj-1.git");
         let mcp_file = data_dir.join("credentials/mcp/conv-11.json");
         let agentd_file = data_dir.join("credentials/agentd/conv-11.json");
+        let vm_id_file = super::vm_id_file_for(&data_dir, super::ConversationId::new(11));
 
         let mut coding_cmd = Command::new("true");
         let coding_cmd = apply_launcher_env(
@@ -4376,14 +4864,20 @@ mod launch_mode_tests {
                 mode: VmLauncherMode::Coding {
                     project_dir: &worktree_dir,
                     git_dir: Some(&git_dir),
+                    vm_id_file: &vm_id_file,
                 },
                 imported_mount: None,
                 mcp_host_file: Some(&mcp_file),
                 agentd_host_file: &agentd_file,
             },
+        )?;
+        assert_eq!(
+            coding_cmd.as_std().get_current_dir(),
+            Some(worktree_dir.as_path())
         );
         let coding_envs = collect_envs(coding_cmd);
         let expected_hostdo = RunDirectory::new(&data_dir).hostdo_socket_path();
+        let expected_attachments = workspace_dir.join(super::WORKSPACE_ATTACHMENTS_DIR);
         assert_eq!(
             coding_envs.get(OsStr::new("ISOLATED_VM_DETACH")),
             Some(&Some(OsString::from("1")))
@@ -4397,12 +4891,20 @@ mod launch_mode_tests {
             Some(&Some(worktree_dir.into_os_string()))
         );
         assert_eq!(
+            coding_envs.get(OsStr::new("BEAMSHIFT_CODING_ATTACHMENTS_DIR")),
+            Some(&Some(expected_attachments.into_os_string()))
+        );
+        assert_eq!(
+            coding_envs.get(OsStr::new("BEAMSHIFT_VM_ID_FILE")),
+            Some(&Some(vm_id_file.into_os_string()))
+        );
+        assert_eq!(
             coding_envs.get(OsStr::new("BEAMSHIFT_GIT_REPO_DIR")),
-            Some(&Some(git_dir.clone().into_os_string()))
+            Some(&Some(git_dir.into_os_string()))
         );
         assert_eq!(
             coding_envs.get(OsStr::new("BEAMSHIFT_MANAGER_SESSION_DIR")),
-            Some(&Some(session_dir.clone().into_os_string()))
+            Some(&Some(session_dir.into_os_string()))
         );
         assert_eq!(
             coding_envs.get(OsStr::new("BEAMSHIFT_MANAGER_PROJECT_DIR")),
@@ -4412,9 +4914,60 @@ mod launch_mode_tests {
             coding_envs.get(OsStr::new("BEAMSHIFT_MANAGER_GIT_DIR")),
             Some(&None)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn launcher_env_rejects_invalid_coding_vm_id_file_path() {
+        let data_dir = PathBuf::from("/tmp/beamshift-data");
+        let deny_socket = data_dir.join("run/manager-hostdo-deny.sock");
+        let workspace_dir = data_dir.join("manager-workspaces/conv-11");
+        let session_dir = data_dir.join("sessions/conv-11");
+        let worktree_dir = data_dir.join("worktrees/proj-1/wt-1");
+        let agentd_file = data_dir.join("credentials/agentd/conv-11.json");
+
+        for invalid_path in [
+            PathBuf::from("relative/conv-11.vm-id"),
+            PathBuf::from("/tmp/beamshift-data/bad\nname.vm-id"),
+        ] {
+            let mut cmd = Command::new("true");
+            let err = apply_launcher_env(
+                &mut cmd,
+                &data_dir,
+                &deny_socket,
+                VmLauncherEnv {
+                    workspace_dir: &workspace_dir,
+                    session_dir: Some(&session_dir),
+                    mode: VmLauncherMode::Coding {
+                        project_dir: &worktree_dir,
+                        git_dir: None,
+                        vm_id_file: &invalid_path,
+                    },
+                    imported_mount: None,
+                    mcp_host_file: None,
+                    agentd_host_file: &agentd_file,
+                },
+            );
+            assert!(matches!(
+                err,
+                Err(super::ManagerVmLeaseError::InvalidVmIdFile { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn launcher_env_configures_manager_mode_workspace_cwd_and_strips_coding_vars()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let data_dir = PathBuf::from("/tmp/beamshift-data");
+        let deny_socket = data_dir.join("run/manager-hostdo-deny.sock");
+        let workspace_dir = data_dir.join("manager-workspaces/conv-11");
+        let session_dir = data_dir.join("sessions/conv-11");
+        let git_dir = data_dir.join("repos/proj-1.git");
+        let mcp_file = data_dir.join("credentials/mcp/conv-11.json");
+        let agentd_file = data_dir.join("credentials/agentd/conv-11.json");
+        let project_ro = PathBuf::from("/tmp/local-proj");
 
         let mut manager_cmd = Command::new("true");
-        let project_ro = PathBuf::from("/tmp/local-proj");
         let manager_cmd = apply_launcher_env(
             &mut manager_cmd,
             &data_dir,
@@ -4430,6 +4983,10 @@ mod launch_mode_tests {
                 mcp_host_file: Some(&mcp_file),
                 agentd_host_file: &agentd_file,
             },
+        )?;
+        assert_eq!(
+            manager_cmd.as_std().get_current_dir(),
+            Some(workspace_dir.as_path())
         );
         let manager_envs = collect_envs(manager_cmd);
         assert_eq!(
@@ -4453,13 +5010,23 @@ mod launch_mode_tests {
             Some(&None)
         );
         assert_eq!(
+            manager_envs.get(OsStr::new("BEAMSHIFT_CODING_ATTACHMENTS_DIR")),
+            Some(&None)
+        );
+        assert_eq!(
+            manager_envs.get(OsStr::new("BEAMSHIFT_VM_ID_FILE")),
+            Some(&None)
+        );
+        assert_eq!(
             manager_envs.get(OsStr::new("BEAMSHIFT_GIT_REPO_DIR")),
             Some(&None)
         );
+        Ok(())
     }
 
     #[test]
-    fn launcher_env_sets_indexed_import_rules_and_rw_share() {
+    fn launcher_env_sets_indexed_import_rules_and_rw_share()
+    -> Result<(), Box<dyn std::error::Error>> {
         use beamshift_harness::{ImportedSessionVmMount, ImportedSessionVmRule};
 
         let data_dir = PathBuf::from("/tmp/beamshift-data");
@@ -4468,6 +5035,7 @@ mod launch_mode_tests {
         let session_dir = data_dir.join("sessions/conv-11");
         let project_dir = data_dir.join("worktrees/proj-1/wt-1");
         let agentd_file = data_dir.join("credentials/agentd/conv-11.json");
+        let vm_id_file = super::vm_id_file_for(&data_dir, super::ConversationId::new(11));
 
         let rules_mount = ImportedSessionVmMount::RwRules(vec![
             ImportedSessionVmRule {
@@ -4490,12 +5058,13 @@ mod launch_mode_tests {
                 mode: VmLauncherMode::Coding {
                     project_dir: &project_dir,
                     git_dir: None,
+                    vm_id_file: &vm_id_file,
                 },
                 imported_mount: Some(&rules_mount),
                 mcp_host_file: None,
                 agentd_host_file: &agentd_file,
             },
-        );
+        )?;
         let envs = collect_envs(cmd);
         assert_eq!(
             envs.get(OsStr::new("BEAMSHIFT_IMPORT_RULE_COUNT")),
@@ -4515,6 +5084,7 @@ mod launch_mode_tests {
             envs.get(OsStr::new("BEAMSHIFT_IMPORT_SHARE_SRC")),
             Some(&None)
         );
+        Ok(())
     }
 
     #[test]
@@ -4544,11 +5114,9 @@ mod launch_mode_tests {
             std::env::temp_dir().join(format!("beamshift-vm-import-mount-{}", Uuid::new_v4()));
         let store = SqliteStore::open(&base.join("db"))?;
         let project_dir = base.join("workspace/demo");
-        let conv_ws = base.join("workspaces/conv-1");
         let conv_sess = base.join("sessions/conv-1");
         let agy_fork_dir = conv_sess.join("agy-state");
         fs::create_dir_all(&project_dir)?;
-        fs::create_dir_all(&conv_ws)?;
         fs::create_dir_all(agy_fork_dir.join("conversations"))?;
         fs::create_dir_all(agy_fork_dir.join("brain/agy-1"))?;
         fs::write(agy_fork_dir.join("conversations/agy-1.pb"), b"pb")?;
@@ -4589,7 +5157,6 @@ mod launch_mode_tests {
                 &harnesses,
                 conv_id,
                 &project_dir,
-                &conv_ws,
                 &conv_sess,
                 &env,
             )
@@ -4819,8 +5386,8 @@ mod launch_mode_tests {
         let project_root = temp_dir.join("project-repo");
         fs::create_dir_all(&project_root)?;
         let project_id = ProjectId::new("proj-adopt-vm");
-        let live_vm_id = VmId::new(String::from("vm-live-1"));
-        let dead_vm_id = VmId::new(String::from("vm-dead-2"));
+        let live_vm_id = VmId::parse("vm-live-1")?;
+        let dead_vm_id = VmId::parse("vm-dead-2")?;
         let (store, live_conv_id, dead_conv_id) = seed_adopt_vm_store(
             &temp_dir,
             &project_root,
@@ -4900,6 +5467,565 @@ mod launch_mode_tests {
         if let Err(err) = fs::remove_dir_all(&temp_dir) {
             tracing::warn!(path = %temp_dir.display(), %err, "failed to clean adopt VM test dir");
         }
+        Ok(())
+    }
+
+    struct ScopedTempDir(PathBuf);
+
+    impl ScopedTempDir {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            if let Err(err) = std::fs::remove_dir_all(&self.0) {
+                tracing::warn!(path = %self.0.display(), %err, "failed to clean manager_vm test dir");
+            }
+        }
+    }
+
+    struct TestPoolFixture {
+        pool: super::ManagerVmPool,
+        store: std::sync::Arc<beamshift_store::SqliteStore>,
+        agentd: std::sync::Arc<crate::agentd_bridge::AgentdBroker>,
+        credentials: crate::guest_credentials::GuestCredentials,
+        shutdown: tokio_util::sync::CancellationToken,
+        mem_tx: tokio::sync::watch::Sender<Option<crate::dashboard::HostMemorySample>>,
+        tabs_signal: beamshift_ledger::reactivity::DeferSignal,
+    }
+
+    impl TestPoolFixture {
+        async fn open(
+            data_dir: &std::path::Path,
+            manager_bin: Option<PathBuf>,
+        ) -> Result<Self, Box<dyn std::error::Error>> {
+            use std::sync::Arc;
+
+            use beamshift_isolated_vm::VmToolchain;
+            use beamshift_store::SqliteStore;
+            use tokio::sync::watch;
+            use tokio_util::sync::CancellationToken;
+
+            use super::{ManagerVmPool, ManagerVmPoolConfig};
+            use crate::agentd_bridge::AgentdBroker;
+            use crate::bus::ChangeHub;
+            use crate::guest_credentials::GuestCredentials;
+            use crate::harness_policy::test_support::test_harness_policy;
+            use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
+
+            let store = Arc::new(SqliteStore::open(data_dir)?);
+            let credentials = GuestCredentials::start(data_dir.join("guest-credentials")).await?;
+            let mcp = Arc::new(McpTokenBroker::new(
+                String::from("http://127.0.0.1:0/mcp"),
+                load_or_create_signing_key(data_dir)?,
+                credentials.handle(),
+            ));
+            let agentd = Arc::new(AgentdBroker::new(
+                String::from("ws://127.0.0.1:0/agentd"),
+                credentials.handle(),
+            ));
+            let (bus, tabs_signal) = ChangeHub::new();
+            let (mem_tx, mem_rx) = watch::channel(None);
+            let shutdown = CancellationToken::new();
+            let mut toolchain = VmToolchain::with_default_nix();
+            toolchain.manager_bin = manager_bin;
+            let pool = ManagerVmPool::new(ManagerVmPoolConfig {
+                data_dir: data_dir.to_path_buf(),
+                toolchain,
+                store: Arc::clone(&store),
+                harnesses: test_harness_policy()?,
+                bus: Arc::new(bus),
+                agentd: Arc::clone(&agentd),
+                mcp_auth: mcp,
+                memory_samples: mem_rx,
+                shutdown: shutdown.clone(),
+            });
+            Ok(Self {
+                pool,
+                store,
+                agentd,
+                credentials,
+                shutdown,
+                mem_tx,
+                tabs_signal,
+            })
+        }
+
+        async fn close(self) {
+            self.shutdown.cancel();
+            self.pool.detach_for_shutdown().await;
+            self.agentd.shutdown();
+            self.credentials.shutdown().await;
+            drop((self.mem_tx, self.tabs_signal));
+        }
+    }
+
+    fn write_fake_manager_bin(
+        dir: &std::path::Path,
+        name: &str,
+        log_path: &std::path::Path,
+        exit_code: i32,
+    ) -> Result<PathBuf, std::io::Error> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script_path = dir.join(name);
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit {exit_code}\n",
+            log_path.display()
+        );
+        std::fs::write(&script_path, script)?;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))?;
+        Ok(script_path)
+    }
+
+    #[tokio::test]
+    async fn check_boot_vm_presence_distinguishes_pre_and_post_handoff_missing_vm_id_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        use beamshift_core::ledger::ConversationId;
+
+        use super::{BootVmProbe, VmPresence, check_boot_vm_presence, vm_id_file_for};
+
+        let root = ScopedTempDir::new("beamshift-boot-presence")?;
+        let vm_id_path = vm_id_file_for(&root.0, ConversationId::new(15));
+
+        assert_eq!(
+            check_boot_vm_presence(BootVmProbe::HostVmIdFile(&vm_id_path), false).await,
+            VmPresence::Unknown
+        );
+        assert_eq!(
+            check_boot_vm_presence(BootVmProbe::HostVmIdFile(&vm_id_path), true).await,
+            VmPresence::NotRunning
+        );
+
+        super::prepare_vm_ids_dir(&super::vm_ids_root_for(&root.0))?;
+        assert_eq!(
+            check_boot_vm_presence(BootVmProbe::HostVmIdFile(&vm_id_path), false).await,
+            VmPresence::Unknown
+        );
+        assert_eq!(
+            check_boot_vm_presence(BootVmProbe::HostVmIdFile(&vm_id_path), true).await,
+            VmPresence::NotRunning
+        );
+
+        std::fs::write(&vm_id_path, "--all\n")?;
+        assert_eq!(
+            check_boot_vm_presence(BootVmProbe::HostVmIdFile(&vm_id_path), false).await,
+            VmPresence::Unknown
+        );
+        assert_eq!(
+            check_boot_vm_presence(BootVmProbe::HostVmIdFile(&vm_id_path), true).await,
+            VmPresence::NotRunning
+        );
+
+        let target = root.0.join("fake-target");
+        std::fs::write(&target, "vm-from-symlink\n")?;
+        std::fs::remove_file(&vm_id_path)?;
+        symlink(&target, &vm_id_path)?;
+        assert_eq!(
+            check_boot_vm_presence(BootVmProbe::HostVmIdFile(&vm_id_path), false).await,
+            VmPresence::Unknown
+        );
+        assert_eq!(
+            check_boot_vm_presence(BootVmProbe::HostVmIdFile(&vm_id_path), true).await,
+            VmPresence::NotRunning
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_for_booted_peer_fails_promptly_when_coding_launcher_exits_without_vm_id_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::process::Stdio;
+
+        use beamshift_core::ledger::ConversationId;
+        use tokio_util::sync::CancellationToken;
+
+        use super::{BootPeerTarget, BootVmProbe, ManagerVmLeaseError, spawn_stderr_drain};
+
+        let root = ScopedTempDir::new("beamshift-coding-missing-vm-id")?;
+        let fixture = TestPoolFixture::open(&root.0, None).await?;
+        let conv_id = ConversationId::new(88);
+        let vm_id_path = fixture.pool.vm_id_file(conv_id);
+        super::prepare_vm_ids_dir(&fixture.pool.vm_ids_root())?;
+
+        let mut launcher = Command::new("/bin/sh")
+            .args(["-c", "echo 'no vm id written' >&2; exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stderr_drain = launcher.stderr.take().map(spawn_stderr_drain);
+        let mut child = Some(launcher);
+        let cancel = CancellationToken::new();
+
+        let outcome = fixture
+            .pool
+            .wait_for_booted_peer(
+                BootPeerTarget::Conversation(conv_id),
+                BootVmProbe::HostVmIdFile(&vm_id_path),
+                &mut child,
+                &mut stderr_drain,
+                &cancel,
+                None,
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            Err(ManagerVmLeaseError::LauncherExitedWithoutPeer { ref stderr })
+                if stderr.contains("no vm id written")
+        ));
+        fixture.close().await;
+        Ok(())
+    }
+
+    async fn insert_entry_without_vm_id(
+        pool: &super::ManagerVmPool,
+        conv_id: beamshift_core::ledger::ConversationId,
+        phase: super::ManagedVmPhase,
+        launch_mode: super::ValidatedLaunchMode,
+    ) {
+        let now = std::time::Instant::now();
+        let replaced = pool.vms.lock().await.insert(
+            conv_id,
+            super::ManagedVmEntry {
+                vm_id: None,
+                child: None,
+                stderr_drain: None,
+                launch_mode: Some(launch_mode),
+                phase,
+                busy: true,
+                adopted: false,
+                adopted_at: None,
+                started_at: now,
+                last_active_at: now,
+            },
+        );
+        assert!(replaced.is_none());
+    }
+
+    #[tokio::test]
+    async fn owned_vm_ids_and_conversation_for_vm_cover_booting_and_active_coding_entries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_core::ledger::ConversationId;
+
+        use super::{ManagedVmPhase, ValidatedLaunchMode, VmOwnership};
+
+        let root = ScopedTempDir::new("beamshift-owned-coding-vm-ids")?;
+        let fixture = TestPoolFixture::open(&root.0, None).await?;
+        let project_dir = root.0.join("repo");
+        std::fs::create_dir_all(&project_dir)?;
+        super::prepare_vm_ids_dir(&fixture.pool.vm_ids_root())?;
+
+        let booting_conv = ConversationId::new(101);
+        let active_conv = ConversationId::new(102);
+        let manager_conv = ConversationId::new(103);
+
+        std::fs::write(
+            fixture.pool.vm_id_file(booting_conv),
+            "vm-coding-boot-101\n",
+        )?;
+        std::fs::write(
+            fixture.pool.vm_id_file(active_conv),
+            "vm-coding-active-102\n",
+        )?;
+        std::fs::write(
+            fixture.pool.vm_id_file(manager_conv),
+            "vm-manager-ignored\n",
+        )?;
+
+        let coding_mode = ValidatedLaunchMode::Coding {
+            worktree_id: None,
+            project_dir,
+            git_dir: None,
+            imported_mount: None,
+        };
+        insert_entry_without_vm_id(
+            &fixture.pool,
+            booting_conv,
+            ManagedVmPhase::Booting,
+            coding_mode.clone(),
+        )
+        .await;
+        insert_entry_without_vm_id(
+            &fixture.pool,
+            active_conv,
+            ManagedVmPhase::Active,
+            coding_mode,
+        )
+        .await;
+        insert_entry_without_vm_id(
+            &fixture.pool,
+            manager_conv,
+            ManagedVmPhase::Active,
+            ValidatedLaunchMode::Manager {
+                git_dir: None,
+                project_dir: None,
+            },
+        )
+        .await;
+
+        let owned = fixture.pool.owned_vm_ids().await;
+        assert!(owned.contains("vm-coding-boot-101"));
+        assert!(owned.contains("vm-coding-active-102"));
+        assert!(!owned.contains("vm-manager-ignored"));
+        assert_eq!(
+            fixture.pool.conversation_for_vm("vm-coding-boot-101").await,
+            Some(booting_conv)
+        );
+        assert_eq!(
+            fixture
+                .pool
+                .conversation_for_vm("vm-coding-active-102")
+                .await,
+            Some(active_conv)
+        );
+        assert_eq!(
+            fixture.pool.conversation_for_vm("vm-manager-ignored").await,
+            None
+        );
+        assert_eq!(
+            fixture
+                .pool
+                .vm_ownership(booting_conv, "vm-coding-boot-101")
+                .await,
+            VmOwnership::Owned
+        );
+
+        fixture.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconcile_startup_stops_orphan_coding_vms_for_deleted_conversations_and_cleans_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_core::ledger::ConversationId;
+        use beamshift_core::manager_session::VmId;
+
+        let root = ScopedTempDir::new("beamshift-orphan-coding-cleanup")?;
+        let stop_log = root.0.join("stops.log");
+        let manager_bin = write_fake_manager_bin(&root.0, "fake-vm-manager", &stop_log, 0)?;
+        let fixture = TestPoolFixture::open(&root.0, Some(manager_bin)).await?;
+
+        let project_dir = root.0.join("shared-project");
+        std::fs::create_dir_all(&project_dir)?;
+        super::prepare_vm_ids_dir(&fixture.pool.vm_ids_root())?;
+
+        let deleted_conv_live = ConversationId::new(9001);
+        let deleted_conv_stale = ConversationId::new(9002);
+        let live_orphan_vm_id = VmId::parse("vm-orphan-coding-9001")?;
+        let stale_vm_id = VmId::parse("vm-stale-coding-9002")?;
+        let terminal_vm_id = VmId::parse("vm-terminal-user-1")?;
+
+        let live_orphan_file = fixture.pool.vm_id_file(deleted_conv_live);
+        let stale_file = fixture.pool.vm_id_file(deleted_conv_stale);
+        std::fs::write(
+            &live_orphan_file,
+            format!("{}\n", live_orphan_vm_id.as_str()),
+        )?;
+        std::fs::write(&stale_file, format!("{}\n", stale_vm_id.as_str()))?;
+
+        fixture
+            .pool
+            .reconcile_startup_with_live_vms(Ok(vec![
+                fake_live_vm_entry(&root.0, &live_orphan_vm_id, &project_dir),
+                fake_live_vm_entry(&root.0, &terminal_vm_id, &project_dir),
+            ]))
+            .await;
+
+        let logged = std::fs::read_to_string(&stop_log)?;
+        assert_eq!(logged.trim(), "stop vm-orphan-coding-9001");
+        assert!(!live_orphan_file.exists());
+        assert!(!stale_file.exists());
+        fixture.close().await;
+
+        let fail_root = ScopedTempDir::new("beamshift-orphan-coding-fail")?;
+        let fail_log = fail_root.0.join("fail-stops.log");
+        let fail_bin = write_fake_manager_bin(&fail_root.0, "fail-vm-manager", &fail_log, 1)?;
+        let fail_fixture = TestPoolFixture::open(&fail_root.0, Some(fail_bin)).await?;
+        let fail_project = fail_root.0.join("repo");
+        std::fs::create_dir_all(&fail_project)?;
+        super::prepare_vm_ids_dir(&fail_fixture.pool.vm_ids_root())?;
+
+        let stuck_conv = ConversationId::new(9003);
+        let stuck_vm_id = VmId::parse("vm-stuck-coding-9003")?;
+        let stuck_file = fail_fixture.pool.vm_id_file(stuck_conv);
+        std::fs::write(&stuck_file, format!("{}\n", stuck_vm_id.as_str()))?;
+
+        fail_fixture
+            .pool
+            .reconcile_startup_with_live_vms(Ok(vec![fake_live_vm_entry(
+                &fail_root.0,
+                &stuck_vm_id,
+                &fail_project,
+            )]))
+            .await;
+
+        assert_eq!(
+            std::fs::read_to_string(&fail_log)?.trim(),
+            "stop vm-stuck-coding-9003"
+        );
+        assert!(stuck_file.exists());
+        fail_fixture.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconcile_startup_skips_orphan_sweep_on_session_or_conversation_load_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_contracts::HarnessId;
+        use beamshift_core::ledger::LedgerStore;
+        use beamshift_core::manager_session::{ManagerSessionStore, VmId};
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+
+        for drop_sql in [
+            "DROP TABLE manager_sessions;",
+            "ALTER TABLE conversations RENAME COLUMN conversation_kind TO broken_kind;",
+        ] {
+            let root = ScopedTempDir::new("beamshift-startup-load-err")?;
+            let stop_log = root.0.join("stops.log");
+            let manager_bin = write_fake_manager_bin(&root.0, "fake-vm-manager", &stop_log, 0)?;
+            let fixture = TestPoolFixture::open(&root.0, Some(manager_bin)).await?;
+
+            let project_dir = root.0.join("repo");
+            std::fs::create_dir_all(&project_dir)?;
+            let project_id = ProjectId::new("proj-load-err");
+            let created = fixture.store.create_project(&NewProject {
+                id: project_id.clone(),
+                name: String::from("Load Err"),
+                root_path: project_dir.to_string_lossy().into_owned(),
+                source_kind: ProjectSourceKind::Local,
+                remote_url: None,
+            })?;
+            assert_eq!(created.id, project_id);
+
+            let conv = fixture.store.create_conversation(&project_id)?;
+            let live_vm_id = VmId::parse("vm-live-must-survive")?;
+            let session = fixture.store.upsert_manager_session(
+                conv.id,
+                &HarnessId::parse("pi")?,
+                None,
+                Some(&live_vm_id),
+            )?;
+            assert_eq!(session.conversation_id, conv.id);
+
+            super::prepare_vm_ids_dir(&fixture.pool.vm_ids_root())?;
+            let vm_id_file = fixture.pool.vm_id_file(conv.id);
+            std::fs::write(&vm_id_file, format!("{}\n", live_vm_id.as_str()))?;
+            let workspace_dir = fixture.pool.workspace_dir(conv.id);
+            std::fs::create_dir_all(&workspace_dir)?;
+
+            let sql = drop_sql.to_owned();
+            fixture.store.transact(move |tx| {
+                tx.execute_batch(&sql)
+                    .map_err(|source| beamshift_store::StoreError::Query {
+                        operation: "drop_table_for_test",
+                        source,
+                    })
+            })?;
+
+            fixture
+                .pool
+                .reconcile_startup_with_live_vms(Ok(vec![fake_live_vm_entry(
+                    &root.0,
+                    &live_vm_id,
+                    &workspace_dir,
+                )]))
+                .await;
+
+            assert!(!stop_log.exists());
+            assert!(vm_id_file.exists());
+            fixture.close().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepare_cold_boot_clears_stale_vm_id_file_with_dedicated_error_variant()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_core::ledger::ConversationId;
+        use beamshift_core::project::ProjectId;
+
+        use super::ManagerVmLeaseError;
+
+        let root = ScopedTempDir::new("beamshift-prepare-cold-boot")?;
+        let fixture = TestPoolFixture::open(&root.0, None).await?;
+        let conv_id = ConversationId::new(77);
+        let project_id = ProjectId::new("proj-prepare");
+        let workspace_dir = fixture.pool.workspace_dir(conv_id);
+        let session_dir = fixture.pool.session_dir(conv_id);
+
+        super::prepare_vm_ids_dir(&fixture.pool.vm_ids_root())?;
+        let vm_id_file = fixture.pool.vm_id_file(conv_id);
+        std::fs::write(&vm_id_file, "vm-stale-77\n")?;
+
+        let (mcp_file, agentd_file) = fixture
+            .pool
+            .prepare_cold_boot(conv_id, &project_id, true, &workspace_dir, &session_dir)
+            .await?;
+        assert!(mcp_file.exists() && agentd_file.exists());
+        assert!(!vm_id_file.exists());
+        assert!(
+            workspace_dir
+                .join(super::WORKSPACE_ATTACHMENTS_DIR)
+                .is_dir()
+        );
+
+        std::fs::create_dir_all(&vm_id_file)?;
+        let err = fixture
+            .pool
+            .prepare_cold_boot(conv_id, &project_id, true, &workspace_dir, &session_dir)
+            .await;
+        assert!(matches!(
+            err,
+            Err(ManagerVmLeaseError::ClearVmIdFile { .. })
+        ));
+
+        fixture.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconcile_startup_cleans_corrupt_symlink_and_temp_vm_id_files_without_blocking_orphan_cleanup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        use beamshift_core::ledger::ConversationId;
+
+        let root = ScopedTempDir::new("beamshift-corrupt-vm-id-startup")?;
+        let fixture = TestPoolFixture::open(&root.0, None).await?;
+        super::prepare_vm_ids_dir(&fixture.pool.vm_ids_root())?;
+
+        let corrupt_file = fixture.pool.vm_id_file(ConversationId::new(100));
+        let symlink_file = fixture.pool.vm_id_file(ConversationId::new(101));
+        let stale_temp_file = fixture.pool.vm_ids_root().join(".vm-id.killed1");
+        let external_target = root.0.join("external-file");
+        std::fs::write(&corrupt_file, "--all\n")?;
+        std::fs::write(&external_target, "keep-untouched\n")?;
+        symlink(&external_target, &symlink_file)?;
+        std::fs::write(&stale_temp_file, "vm-interrupted\n")?;
+
+        let orphan_workspace = fixture.pool.workspace_dir(ConversationId::new(999));
+        std::fs::create_dir_all(&orphan_workspace)?;
+
+        fixture
+            .pool
+            .reconcile_startup_with_live_vms(Ok(Vec::new()))
+            .await;
+
+        assert!(!corrupt_file.exists());
+        assert!(!symlink_file.exists());
+        assert!(!stale_temp_file.exists());
+        assert!(external_target.is_file());
+        assert!(!orphan_workspace.exists());
+
+        fixture.close().await;
         Ok(())
     }
 }

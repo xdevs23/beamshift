@@ -602,7 +602,8 @@ mod tests {
     }
 
     #[test]
-    fn candidate_selection_skips_missing_vm_id_and_unreadable_rss() {
+    fn candidate_selection_skips_missing_vm_id_and_unreadable_rss()
+    -> Result<(), beamshift_core::manager_session::VmIdError> {
         let candidates = vec![
             IdleVmCandidate {
                 conv_id: ConversationId::new(1),
@@ -610,15 +611,15 @@ mod tests {
             },
             IdleVmCandidate {
                 conv_id: ConversationId::new(2),
-                vm_id: Some(VmId::new("vm-dead")),
+                vm_id: Some(VmId::parse("vm-dead")?),
             },
             IdleVmCandidate {
                 conv_id: ConversationId::new(3),
-                vm_id: Some(VmId::new("vm-live-oldest")),
+                vm_id: Some(VmId::parse("vm-live-oldest")?),
             },
             IdleVmCandidate {
                 conv_id: ConversationId::new(4),
-                vm_id: Some(VmId::new("vm-live-newer")),
+                vm_id: Some(VmId::parse("vm-live-newer")?),
             },
         ];
 
@@ -651,12 +652,13 @@ mod tests {
             },
             IdleVmCandidate {
                 conv_id: ConversationId::new(11),
-                vm_id: Some(VmId::new("vm-dead")),
+                vm_id: Some(VmId::parse("vm-dead")?),
             },
         ];
         assert_eq!(
             select_oldest_candidate_with_rss(&unreadable_only, |_| None),
             None
         );
+        Ok(())
     }
 }

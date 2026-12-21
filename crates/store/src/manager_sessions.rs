@@ -56,7 +56,7 @@ impl ManagerSessionStore for SqliteStore {
         let harness_session_id =
             normalize_optional_field(harness_session_id.map(HarnessSessionId::as_str))
                 .map(HarnessSessionId::new);
-        let vm_id = normalize_optional_field(vm_id.map(VmId::as_str)).map(VmId::new);
+        let vm_id = vm_id.cloned();
         self.transact(move |tx| {
             ensure_conversation_exists(tx, conversation_id)?;
             let affected = tx
@@ -103,9 +103,7 @@ impl ManagerSessionStore for SqliteStore {
         conversation_id: ConversationId,
         vm_id: &VmId,
     ) -> Result<(), Self::Error> {
-        let Some(vm_id) = normalize_optional_field(Some(vm_id.as_str())) else {
-            return Ok(());
-        };
+        let vm_id = vm_id.as_str().to_owned();
         let now = unix_millis_now()?;
         self.transact(move |tx| {
             let updated = tx
@@ -280,12 +278,16 @@ fn read_raw_session_row(row: &Row<'_>) -> rusqlite::Result<RawManagerSessionRow>
 
 fn parse_raw_session(raw: &RawManagerSessionRow) -> Result<ManagerSessionRecord, StoreError> {
     let harness = HarnessId::from_str(&raw.harness).map_err(StoredValueError::HarnessId)?;
+    let vm_id = normalize_optional_field(raw.vm_id.as_deref())
+        .map(|value| VmId::parse(&value))
+        .transpose()
+        .map_err(StoredValueError::VmId)?;
     Ok(ManagerSessionRecord {
         conversation_id: ConversationId::new(raw.conversation_id),
         harness,
         harness_session_id: normalize_optional_field(raw.harness_session_id.as_deref())
             .map(HarnessSessionId::new),
-        vm_id: normalize_optional_field(raw.vm_id.as_deref()).map(VmId::new),
+        vm_id,
         updated_at: raw.updated_at,
     })
 }

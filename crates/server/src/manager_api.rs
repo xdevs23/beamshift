@@ -3865,6 +3865,7 @@ pub(super) mod delete_conversation_tests {
         Api(ManagerApiError),
         Harness(HarnessLayerError),
         InvalidHarness(InvalidHarnessId),
+        VmId(beamshift_core::manager_session::VmIdError),
         Consent(ConsentPolicyError),
         Join(tokio::task::JoinError),
         BusClosed,
@@ -3882,6 +3883,7 @@ pub(super) mod delete_conversation_tests {
                 Self::Api(err) => write!(formatter, "manager api error: {err:?}"),
                 Self::Harness(err) => write!(formatter, "harness error: {err}"),
                 Self::InvalidHarness(err) => write!(formatter, "invalid harness id: {err}"),
+                Self::VmId(err) => write!(formatter, "invalid vm id: {err}"),
                 Self::Consent(err) => write!(formatter, "consent policy error: {err}"),
                 Self::Join(err) => write!(formatter, "join error: {err}"),
                 Self::BusClosed => formatter.write_str("change bus closed unexpectedly"),
@@ -3898,6 +3900,12 @@ pub(super) mod delete_conversation_tests {
     impl From<InvalidHarnessId> for DeleteTestError {
         fn from(err: InvalidHarnessId) -> Self {
             Self::InvalidHarness(err)
+        }
+    }
+
+    impl From<beamshift_core::manager_session::VmIdError> for DeleteTestError {
+        fn from(err: beamshift_core::manager_session::VmIdError) -> Self {
+            Self::VmId(err)
         }
     }
 
@@ -4139,7 +4147,7 @@ pub(super) mod delete_conversation_tests {
             conv.id,
             &pi,
             Some(&HarnessSessionId::new("sess-1")),
-            Some(&VmId::new("vm-1")),
+            Some(&VmId::parse("vm-1")?),
         )?;
         assert_eq!(session.conversation_id, conv.id);
 
@@ -5811,7 +5819,7 @@ mod create_conversation_tests {
         .await?;
         assert_eq!(booting.owning_vm, None);
 
-        let vm_id = VmId::new("vm-mgr-idle-1");
+        let vm_id = VmId::parse("vm-mgr-idle-1")?;
         fixture.store.set_manager_session_vm(conv.id, &vm_id)?;
         insert_tracked_vm_with_id(&fixture.pool, conv.id, vm_id.clone(), false).await;
 
@@ -5910,7 +5918,7 @@ mod create_conversation_tests {
             })],
         )?;
 
-        let vm_id = VmId::new("vm-mgr-busy-7");
+        let vm_id = VmId::parse("vm-mgr-busy-7")?;
         insert_tracked_vm_with_id(&fixture.pool, conv.id, vm_id.clone(), true).await;
         background.set_active(conv.id, true);
         fixture.runner.wake(conv.id);
@@ -6032,7 +6040,7 @@ mod create_conversation_tests {
         assert_eq!(advanced, CursorAdvance::Advanced);
 
         let harness = HarnessId::from_str("opencode")?;
-        let vm_id = VmId::new("vm-mgr-idle-history-1");
+        let vm_id = VmId::parse("vm-mgr-idle-history-1")?;
         let record = fixture
             .store
             .upsert_manager_session(conv.id, &harness, None, Some(&vm_id))?;
@@ -6102,7 +6110,7 @@ mod create_conversation_tests {
             })],
         )?;
 
-        let replacement_vm_id = VmId::new("vm-replacement-y");
+        let replacement_vm_id = VmId::parse("vm-replacement-y")?;
         insert_tracked_vm_with_id(&fixture.pool, conv.id, replacement_vm_id.clone(), true).await;
         background.set_active(conv.id, true);
         fixture.runner.wake(conv.id);
@@ -6146,7 +6154,7 @@ mod create_conversation_tests {
         let conv = fixture.store.create_conversation(&project_id)?;
 
         let harness = HarnessId::from_str("opencode")?;
-        let orphan_vm_id = VmId::new("vm-orphan-persisted-9");
+        let orphan_vm_id = VmId::parse("vm-orphan-persisted-9")?;
         let record =
             fixture
                 .store
@@ -6234,7 +6242,7 @@ mod create_conversation_tests {
         let conv_high = fixture.store.create_conversation(&project_id)?;
         assert!(conv_low.id.as_i64() < conv_high.id.as_i64());
 
-        let shared_vm_id = VmId::new("vm-shared-tiebreak");
+        let shared_vm_id = VmId::parse("vm-shared-tiebreak")?;
         insert_tracked_vm_with_id(&fixture.pool, conv_high.id, shared_vm_id.clone(), false).await;
         insert_tracked_vm_with_id(&fixture.pool, conv_low.id, shared_vm_id.clone(), false).await;
 

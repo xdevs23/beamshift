@@ -35,7 +35,7 @@ use beamshift_core::ledger::{
 };
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::{
-    HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId, TurnReplayCursor, VmId,
+    HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId, TurnReplayCursor,
 };
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::subagent::SubagentStore;
@@ -1438,11 +1438,7 @@ impl ManagerRunner {
             push_conversation_ledger(&self.store, &self.bus, conv_id).await;
         }
         if !primary.session_id.trim().is_empty() {
-            let existing_vm_id = self
-                .manager_vms
-                .owning_vm(conv_id)
-                .await
-                .map(|dto| VmId::new(dto.vm_id));
+            let existing_vm_id = self.manager_vms.owning_vm_id(conv_id).await;
             self.persist_manager_session(
                 conv_id,
                 harness.clone(),
@@ -1565,11 +1561,7 @@ impl ManagerRunner {
             .conversation_vm_paths(conv_id)
             .await
             .map_err(|source| ManagerRunnerError::AcquireVm { source })?;
-        let vm_id = self
-            .manager_vms
-            .owning_vm(conv_id)
-            .await
-            .map(|dto| VmId::new(dto.vm_id));
+        let vm_id = self.manager_vms.owning_vm_id(conv_id).await;
         let lease = ManagerVmLease {
             peer_id,
             vm_id,
@@ -3514,6 +3506,7 @@ mod tests {
         Runner(Box<super::error::ManagerRunnerError>),
         Layer(beamshift_harness::HarnessLayerError),
         InvalidId(InvalidHarnessId),
+        VmId(beamshift_core::manager_session::VmIdError),
         MissingTurnContext,
         MissingTrailingPrompt,
         Join(tokio::task::JoinError),
@@ -3530,6 +3523,7 @@ mod tests {
                 Self::Runner(err) => write!(formatter, "runner error: {err}"),
                 Self::Layer(err) => write!(formatter, "layer error: {err}"),
                 Self::InvalidId(err) => write!(formatter, "invalid harness id: {err}"),
+                Self::VmId(err) => write!(formatter, "invalid vm id: {err}"),
                 Self::MissingTurnContext => formatter.write_str("missing turn context"),
                 Self::MissingTrailingPrompt => formatter.write_str("missing trailing user prompt"),
                 Self::Join(err) => write!(formatter, "join error: {err}"),
@@ -3570,6 +3564,12 @@ mod tests {
     impl From<tokio::task::JoinError> for RunnerTestError {
         fn from(err: tokio::task::JoinError) -> Self {
             Self::Join(err)
+        }
+    }
+
+    impl From<beamshift_core::manager_session::VmIdError> for RunnerTestError {
+        fn from(err: beamshift_core::manager_session::VmIdError) -> Self {
+            Self::VmId(err)
         }
     }
 
@@ -3971,7 +3971,7 @@ mod tests {
             conv.id,
             &pi,
             Some(&HarnessSessionId::new("orig-sess")),
-            Some(&VmId::new("orig-vm")),
+            Some(&VmId::parse("orig-vm")?),
         )?;
         assert_eq!(session.conversation_id, conv.id);
 

@@ -8,6 +8,7 @@ use beamshift_contracts::{
 use beamshift_core::board::{TaskId, TaskRelationKind, TaskStatus, TaskType};
 use beamshift_core::board_draft::DraftKind;
 use beamshift_core::board_request::TaskRequestStatus;
+use beamshift_harness::is_beamshift_mcp_server_name;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -362,10 +363,6 @@ struct PresentationContext<'a> {
     mcp_schema_prefixes: &'a [&'a str],
 }
 
-fn is_beamshift_mcp_server(server: &str) -> bool {
-    matches!(server.trim(), "beamshift" | "beamshift_beamshift")
-}
-
 fn parse_board_tool(name: &str) -> Option<BoardTool> {
     name.parse::<BoardTool>().ok().or(match name {
         "create_board_task" => Some(BoardTool::CreateTask),
@@ -378,7 +375,7 @@ fn parse_board_tool(name: &str) -> Option<BoardTool> {
 fn strip_beamshift_mcp_prefix(name: &str) -> Option<BoardTool> {
     let rest = name.strip_prefix("mcp__")?;
     let (server, tool) = rest.split_once("__")?;
-    if !is_beamshift_mcp_server(server) {
+    if !is_beamshift_mcp_server_name(server.trim()) {
         return None;
     }
     parse_board_tool(tool.trim())
@@ -439,7 +436,7 @@ fn resolve_tool_call(raw_name: &str, input: &str) -> (String, ToolCallInputField
             .server_name
             .as_deref()
             .and_then(non_empty_trimmed)
-            && is_beamshift_mcp_server(server)
+            && is_beamshift_mcp_server_name(server)
             && let Some(inner_name) = outer_fields
                 .tool_name
                 .as_deref()
@@ -2168,5 +2165,51 @@ mod tests {
             &[],
         );
         assert_eq!(create_with_title_and_type.summary, "Fix leak");
+    }
+
+    #[test]
+    fn recognizes_scoped_beamshift_mcp_server_names() {
+        let scoped = "beamshift_scoped_0123456789abcdef";
+        let prefixed = build_tool_presentation(
+            &format!("mcp__{scoped}__board_get_task"),
+            &json!({ "task_id": 42 }).to_string(),
+            None,
+            &[],
+        );
+        let baseline_prefixed = build_tool_presentation(
+            "mcp__beamshift__board_get_task",
+            &json!({ "task_id": 42 }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(prefixed.kind, baseline_prefixed.kind);
+        assert_eq!(prefixed.label, baseline_prefixed.label);
+        assert_eq!(prefixed.summary, baseline_prefixed.summary);
+
+        let wrapped = build_tool_presentation(
+            "call_mcp_tool",
+            &json!({
+                "ServerName": scoped,
+                "ToolName": "board_get_task",
+                "Arguments": { "task_id": 42 }
+            })
+            .to_string(),
+            None,
+            &[],
+        );
+        let baseline_wrapped = build_tool_presentation(
+            "call_mcp_tool",
+            &json!({
+                "ServerName": "beamshift",
+                "ToolName": "board_get_task",
+                "Arguments": { "task_id": 42 }
+            })
+            .to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(wrapped.kind, baseline_wrapped.kind);
+        assert_eq!(wrapped.label, baseline_wrapped.label);
+        assert_eq!(wrapped.summary, baseline_wrapped.summary);
     }
 }

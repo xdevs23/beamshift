@@ -16,6 +16,11 @@ use crate::manifest::HarnessManifest;
 
 pub const BEAMSHIFT_MCP_CONFIG_ENV_VAR: &str = MCP_CONFIG_ENV_VAR;
 const BEAMSHIFT_MCP_SERVER_NAME: &str = "beamshift";
+const BEAMSHIFT_MCP_PLUGIN_SERVER_NAME: &str = "beamshift_beamshift";
+const SCOPED_MCP_SERVER_INFIX: &str = "_scoped_";
+const SCOPED_MCP_HASH_HEX_LEN: usize = 16;
+const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
 const BEAMSHIFT_MCP_BINARY_NAME: &str = "beamshift-mcp-stdio";
 const DEFAULT_PATH: &str = "/usr/bin:/bin";
 
@@ -131,6 +136,48 @@ pub fn is_beamshift_mcp_server_entry(name: &str, command: &str) -> bool {
             == Some(BEAMSHIFT_MCP_BINARY_NAME)
 }
 
+#[must_use]
+pub fn scoped_beamshift_mcp_server_name(base_name: &str, cred_path: &str) -> String {
+    let canonical_base = if base_name == BEAMSHIFT_MCP_PLUGIN_SERVER_NAME {
+        BEAMSHIFT_MCP_PLUGIN_SERVER_NAME
+    } else {
+        BEAMSHIFT_MCP_SERVER_NAME
+    };
+    let hash = cred_path
+        .as_bytes()
+        .iter()
+        .fold(FNV1A_64_OFFSET_BASIS, |acc, byte| {
+            (acc ^ u64::from(*byte)).wrapping_mul(FNV1A_64_PRIME)
+        });
+    format!("{canonical_base}{SCOPED_MCP_SERVER_INFIX}{hash:016x}")
+}
+
+#[must_use]
+pub fn is_scoped_beamshift_mcp_server_name(server: &str) -> bool {
+    [BEAMSHIFT_MCP_SERVER_NAME, BEAMSHIFT_MCP_PLUGIN_SERVER_NAME]
+        .into_iter()
+        .any(|base| is_scoped_variant_of(server, base))
+}
+
+#[must_use]
+pub fn is_beamshift_mcp_server_name(server: &str) -> bool {
+    [BEAMSHIFT_MCP_SERVER_NAME, BEAMSHIFT_MCP_PLUGIN_SERVER_NAME]
+        .into_iter()
+        .any(|base| server == base || is_scoped_variant_of(server, base))
+}
+
+fn is_scoped_variant_of(server: &str, base: &str) -> bool {
+    server
+        .strip_prefix(base)
+        .and_then(|rest| rest.strip_prefix(SCOPED_MCP_SERVER_INFIX))
+        .is_some_and(|hex| {
+            hex.len() == SCOPED_MCP_HASH_HEX_LEN
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -156,7 +203,10 @@ mod tests {
     };
     use crate::manifest::{HarnessManifest, HarnessManifestEntry, HarnessManifestError};
 
-    use super::{is_executable_available, is_executable_available_in, resolve_harness_program};
+    use super::{
+        is_beamshift_mcp_server_name, is_executable_available, is_executable_available_in,
+        resolve_harness_program, scoped_beamshift_mcp_server_name,
+    };
 
     #[derive(Debug)]
     enum ProcessTestError {
@@ -394,5 +444,58 @@ mod tests {
             OsString::from("/custom/demo")
         );
         Ok(())
+    }
+
+    #[test]
+    fn scoped_beamshift_mcp_server_name_is_deterministic_and_unique() {
+        let first = scoped_beamshift_mcp_server_name("beamshift", "/tmp/subagent-1.json");
+        let first_again = scoped_beamshift_mcp_server_name("beamshift", "/tmp/subagent-1.json");
+        let second = scoped_beamshift_mcp_server_name("beamshift", "/tmp/subagent-2.json");
+        let plugin =
+            scoped_beamshift_mcp_server_name("beamshift_beamshift", "/tmp/subagent-1.json");
+
+        assert_eq!(first, first_again);
+        assert_ne!(first, second);
+        assert!(first.starts_with("beamshift_scoped_"));
+        assert_eq!(first.len(), "beamshift_scoped_".len() + 16);
+        assert!(plugin.starts_with("beamshift_beamshift_scoped_"));
+        assert_eq!(plugin.len(), "beamshift_beamshift_scoped_".len() + 16);
+        assert!(is_beamshift_mcp_server_name(&first));
+        assert!(is_beamshift_mcp_server_name(&second));
+        assert!(is_beamshift_mcp_server_name(&plugin));
+    }
+
+    #[test]
+    fn is_beamshift_mcp_server_name_validates_strictly() {
+        assert!(is_beamshift_mcp_server_name("beamshift"));
+        assert!(is_beamshift_mcp_server_name("beamshift_beamshift"));
+        assert!(is_beamshift_mcp_server_name(
+            "beamshift_scoped_0123456789abcdef"
+        ));
+        assert!(is_beamshift_mcp_server_name(
+            "beamshift_beamshift_scoped_fedcba9876543210"
+        ));
+
+        for invalid in [
+            "",
+            "other",
+            "beamshift_other",
+            "beamshift_scoped_",
+            "beamshift_scoped_0123456789abcde",
+            "beamshift_scoped_0123456789abcdef0",
+            "beamshift_scoped_0123456789ABCDEF",
+            "beamshift_scoped_0123456789abcdeg",
+            "beamshift_scoped_../etc/passwd0000",
+            "beamshift_scoped_0123456789abcdef/sub",
+            "beamshift_extra_scoped_0123456789abcdef",
+            "xbeamshift",
+            " beamshift",
+            "beamshift ",
+        ] {
+            assert!(
+                !is_beamshift_mcp_server_name(invalid),
+                "unexpectedly accepted {invalid:?}"
+            );
+        }
     }
 }

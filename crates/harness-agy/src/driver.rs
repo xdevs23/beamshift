@@ -15,10 +15,11 @@ use beamshift_harness::{
     HarnessId, HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle,
     PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
     TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text,
-    format_slash_command_prompt, inject_beamshift_mcp_config_env, normalize_slash_commands,
+    format_slash_command_prompt, inject_beamshift_mcp_config_env, is_beamshift_mcp_server_entry,
+    is_beamshift_mcp_server_name, is_scoped_beamshift_mcp_server_name, normalize_slash_commands,
     parse_effort_token, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
-    resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
-    validate_advertised_command, validate_beamshift_mcp_config_path,
+    resolve_harness_program, resolve_mcp_config_path, scoped_beamshift_mcp_server_name,
+    sort_and_dedup_efforts, validate_advertised_command, validate_beamshift_mcp_config_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -969,12 +970,72 @@ fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<HarnessModel> 
     models
 }
 
+struct LoadedMcpServers {
+    servers: Vec<AcpMcpServer>,
+    scoped_names: Vec<String>,
+}
+
+fn cleanup_scoped_mcp_schema_dirs_in(home: &Path, scoped_names: &[String]) {
+    let Some(prefix) = AGY_DESCRIPTOR.mcp_schema_path_prefix else {
+        return;
+    };
+    let mcp_root = home.join(prefix);
+    let Ok(root_meta) = std::fs::symlink_metadata(&mcp_root) else {
+        return;
+    };
+    if !root_meta.file_type().is_dir() {
+        return;
+    }
+    for name in scoped_names {
+        if !is_scoped_beamshift_mcp_server_name(name) {
+            continue;
+        }
+        let dir = mcp_root.join(name);
+        let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !dir_meta.file_type().is_dir() {
+            continue;
+        }
+        if let Err(err) = std::fs::remove_dir_all(&dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            debug!(
+                path = %dir.display(),
+                error = %err,
+                "failed to remove scoped agy mcp schema dir"
+            );
+        }
+    }
+}
+
+fn cleanup_scoped_mcp_schema_dirs(scoped_names: &[String]) {
+    if scoped_names.is_empty() {
+        return;
+    }
+    let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) else {
+        return;
+    };
+    cleanup_scoped_mcp_schema_dirs_in(Path::new(&home), scoped_names);
+}
+
+fn record_scoped_names(target: &mut Vec<String>, names: Vec<String>) {
+    for name in names {
+        if !target.contains(&name) {
+            target.push(name);
+        }
+    }
+}
+
 fn load_mcp_servers(
     path: Option<&str>,
     beamshift_mcp_config_path: Option<&str>,
-) -> Result<Vec<AcpMcpServer>, DriverError> {
+) -> Result<LoadedMcpServers, DriverError> {
     let Some(path) = resolve_mcp_config_path(path, AGY_DESCRIPTOR.mcp_config_env_var) else {
-        return Ok(Vec::new());
+        return Ok(LoadedMcpServers {
+            servers: Vec::new(),
+            scoped_names: Vec::new(),
+        });
     };
     let content = std::fs::read_to_string(Path::new(&path)).map_err(|source| DriverError::Io {
         context: "read mcp config file",
@@ -983,12 +1044,18 @@ fn load_mcp_servers(
     let parsed: McpConfigFile =
         serde_json::from_str(&content).map_err(|source| DriverError::Deserialize { source })?;
     let cred_override = validate_beamshift_mcp_config_path(beamshift_mcp_config_path)?;
+    let mut scoped_names = Vec::new();
     let servers = parsed
         .mcp_servers
         .into_iter()
-        .map(|(name, mut entry)| {
-            if let Some(cred_path) = cred_override {
+        .map(|(mut name, mut entry)| {
+            if let Some(cred_path) = cred_override
+                && is_beamshift_mcp_server_entry(&name, &entry.command)
+            {
                 inject_beamshift_mcp_config_env(&name, &entry.command, &mut entry.env, cred_path);
+                let scoped_name = scoped_beamshift_mcp_server_name(&name, cred_path);
+                scoped_names.push(scoped_name.clone());
+                name = scoped_name;
             }
             AcpMcpServer {
                 name,
@@ -1002,7 +1069,10 @@ fn load_mcp_servers(
             }
         })
         .collect();
-    Ok(servers)
+    Ok(LoadedMcpServers {
+        servers,
+        scoped_names,
+    })
 }
 
 fn build_session_meta(spec: &SessionStartSpec) -> Option<AcpSessionMeta> {
@@ -1046,9 +1116,12 @@ const fn agy_effort_value(level: ReasoningEffortLevel) -> Option<&'static str> {
     }
 }
 
-fn mcp_servers_for_spec(spec: &SessionStartSpec) -> Result<Vec<AcpMcpServer>, DriverError> {
+fn mcp_servers_for_spec(spec: &SessionStartSpec) -> Result<LoadedMcpServers, DriverError> {
     if spec.disable_tools {
-        Ok(Vec::new())
+        Ok(LoadedMcpServers {
+            servers: Vec::new(),
+            scoped_names: Vec::new(),
+        })
     } else {
         load_mcp_servers(
             spec.mcp_config_path.as_deref(),
@@ -1062,12 +1135,15 @@ async fn open_or_resume_agy_session(
     spec: &SessionStartSpec,
     next_rpc_id: &mut u64,
     captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
+    scoped_mcp_server_names: &mut Vec<String>,
 ) -> Result<Value, DriverError> {
     if let Some(resume_id) = &spec.resume_session_id {
+        let loaded = mcp_servers_for_spec(spec)?;
+        record_scoped_names(scoped_mcp_server_names, loaded.scoped_names);
         let load_params = SessionResumeParams {
             session_id: resume_id.clone(),
             cwd: spec.cwd.clone(),
-            mcp_servers: mcp_servers_for_spec(spec)?,
+            mcp_servers: loaded.servers,
             meta: build_session_meta(spec),
         };
         let load_id = *next_rpc_id;
@@ -1090,10 +1166,12 @@ async fn open_or_resume_agy_session(
                 );
             }
         }
+        let loaded = mcp_servers_for_spec(spec)?;
+        record_scoped_names(scoped_mcp_server_names, loaded.scoped_names);
         let resume_params = SessionResumeParams {
             session_id: resume_id.clone(),
             cwd: spec.cwd.clone(),
-            mcp_servers: mcp_servers_for_spec(spec)?,
+            mcp_servers: loaded.servers,
             meta: build_session_meta(spec),
         };
         let resume_rpc_id = *next_rpc_id;
@@ -1108,9 +1186,11 @@ async fn open_or_resume_agy_session(
         .await;
     }
 
+    let loaded = mcp_servers_for_spec(spec)?;
+    record_scoped_names(scoped_mcp_server_names, loaded.scoped_names);
     let new_params = SessionNewParams {
         cwd: spec.cwd.clone(),
-        mcp_servers: mcp_servers_for_spec(spec)?,
+        mcp_servers: loaded.servers,
         meta: build_session_meta(spec),
     };
     let new_id = *next_rpc_id;
@@ -1211,6 +1291,7 @@ async fn setup_agy_session_handshake(
     child: &mut ChildProcess,
     spec: &SessionStartSpec,
     image_support: ImagePromptSupport,
+    scoped_mcp_server_names: &mut Vec<String>,
 ) -> Result<AgyHandshakeResult, DriverError> {
     let mut next_rpc_id: u64 = 1;
     let mut captured_commands = None;
@@ -1223,8 +1304,14 @@ async fn setup_agy_session_handshake(
     )
     .await?;
 
-    let session_value =
-        open_or_resume_agy_session(child, spec, &mut next_rpc_id, &mut captured_commands).await?;
+    let session_value = open_or_resume_agy_session(
+        child,
+        spec,
+        &mut next_rpc_id,
+        &mut captured_commands,
+        scoped_mcp_server_names,
+    )
+    .await?;
 
     let parsed: SessionNewResult = serde_json::from_value(session_value)
         .map_err(|source| DriverError::Deserialize { source })?;
@@ -1294,10 +1381,19 @@ async fn start_agy_session(
 ) -> Result<StartedSession, DriverError> {
     let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
     let mut child = spawn_agy(&program, Some(&spec.cwd), true, beamshift_mcp)?;
-    let handshake = match setup_agy_session_handshake(&mut child, &spec, image_support).await {
+    let mut scoped_mcp_server_names = Vec::new();
+    let handshake = match setup_agy_session_handshake(
+        &mut child,
+        &spec,
+        image_support,
+        &mut scoped_mcp_server_names,
+    )
+    .await
+    {
         Ok(res) => res,
         Err(err) => {
             child.terminate().await;
+            cleanup_scoped_mcp_schema_dirs(&scoped_mcp_server_names);
             return Err(err);
         }
     };
@@ -1315,6 +1411,7 @@ async fn start_agy_session(
         current_effort: handshake.current_effort,
         next_rpc_id: handshake.next_rpc_id,
         active_turn: None,
+        scoped_mcp_server_names,
     };
     let task = tokio::spawn(actor.run(cmd_rx));
     Ok(StartedSession {
@@ -1603,6 +1700,13 @@ struct AgySessionActor {
     current_effort: Option<ReasoningEffortLevel>,
     next_rpc_id: u64,
     active_turn: Option<ActiveAgyTurn>,
+    scoped_mcp_server_names: Vec<String>,
+}
+
+impl Drop for AgySessionActor {
+    fn drop(&mut self) {
+        cleanup_scoped_mcp_schema_dirs(&self.scoped_mcp_server_names);
+    }
 }
 
 impl AgySessionActor {
@@ -2127,10 +2231,6 @@ fn non_empty_trimmed(raw: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-fn is_beamshift_mcp_server(server: &str) -> bool {
-    matches!(server.trim(), "beamshift" | "beamshift_beamshift")
-}
-
 fn serialize_input_with_fallback(raw_input: Option<&Value>, key: &str, fallback: &str) -> String {
     let mut map = match raw_input {
         Some(Value::Object(existing)) => existing.clone(),
@@ -2158,7 +2258,7 @@ fn normalize_mcp_wrapper_call(
         .server_name
         .as_deref()
         .and_then(non_empty_trimmed)
-        && is_beamshift_mcp_server(server)
+        && is_beamshift_mcp_server_name(server)
         && let Some(tool_name) = parsed_input
             .tool_name
             .as_deref()
@@ -3016,7 +3116,135 @@ done
         assert!(wire.contains("subagent_*"));
         assert!(!wire.contains("complete all work directly"));
         assert!(wire.contains("BEAMSHIFT_MCP_CONFIG"));
-        assert!(wire.contains(&subagent_creds.to_string_lossy().into_owned()));
+        let subagent_creds_str = subagent_creds.to_string_lossy().into_owned();
+        let expected_scoped =
+            beamshift_harness::scoped_beamshift_mcp_server_name("beamshift", &subagent_creds_str);
+        assert!(wire.contains(&expected_scoped));
+        assert!(wire.contains(&subagent_creds_str));
+        Ok(())
+    }
+
+    #[test]
+    fn load_mcp_servers_scopes_only_attenuated_beamshift_entries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("beamshift-agy-mcp-scope-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let config_path = dir.join("cc-mcp.json");
+        fs::write(
+            &config_path,
+            r#"{"mcpServers":{"beamshift":{"command":"beamshift-mcp-stdio"},"other":{"command":"other-mcp"}}}"#,
+        )?;
+        let config_str = config_path.to_string_lossy().into_owned();
+
+        let parent = super::load_mcp_servers(Some(&config_str), None)?;
+        let parent_names: Vec<&str> = parent
+            .servers
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect();
+        assert_eq!(parent_names, vec!["beamshift", "other"]);
+        assert!(parent.scoped_names.is_empty());
+
+        let cred_a = "/tmp/subagent-a.json";
+        let cred_b = "/tmp/subagent-b.json";
+        let expected_a = beamshift_harness::scoped_beamshift_mcp_server_name("beamshift", cred_a);
+        let expected_b = beamshift_harness::scoped_beamshift_mcp_server_name("beamshift", cred_b);
+        assert_ne!(expected_a, expected_b);
+
+        let sub_a = super::load_mcp_servers(Some(&config_str), Some(cred_a))?;
+        let sub_b = super::load_mcp_servers(Some(&config_str), Some(cred_b))?;
+        let names_a: Vec<&str> = sub_a
+            .servers
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect();
+        let names_b: Vec<&str> = sub_b
+            .servers
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect();
+        assert_eq!(names_a, vec![expected_a.as_str(), "other"]);
+        assert_eq!(names_b, vec![expected_b.as_str(), "other"]);
+        assert_eq!(sub_a.scoped_names, vec![expected_a.clone()]);
+        assert_eq!(sub_b.scoped_names, vec![expected_b]);
+
+        let beamshift_a = sub_a
+            .servers
+            .iter()
+            .find(|server| server.name == expected_a);
+        assert!(beamshift_a.is_some_and(|server| {
+            server.env.iter().any(|var| {
+                var.name == beamshift_harness::BEAMSHIFT_MCP_CONFIG_ENV_VAR && var.value == cred_a
+            })
+        }));
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn normalizes_scoped_beamshift_mcp_wrapper_calls_for_board_and_subagent_tools() {
+        let scoped = "beamshift_scoped_0123456789abcdef";
+        let board_input = json!({
+            "ServerName": scoped,
+            "ToolName": "board_get_task",
+            "Arguments": {"task_id": 7}
+        });
+        let (board_name, board_args) =
+            normalize_acp_tool_call(Some("call_mcp_tool"), Some("other"), Some(&board_input));
+        assert_eq!(board_name, "board_get_task");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&board_args).ok(),
+            Some(json!({"task_id": 7}))
+        );
+
+        let subagent_input = json!({
+            "ServerName": scoped,
+            "ToolName": "subagent_submit_result",
+            "Arguments": {"summary": "done"}
+        });
+        let (subagent_name, subagent_args) =
+            normalize_acp_tool_call(Some("call_mcp_tool"), Some("other"), Some(&subagent_input));
+        assert_eq!(
+            subagent_name,
+            format!("mcp__{scoped}__subagent_submit_result")
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&subagent_args).ok(),
+            Some(json!({"summary": "done"}))
+        );
+    }
+
+    #[test]
+    fn cleanup_scoped_mcp_schema_dirs_removes_only_exact_scoped_dirs() -> Result<(), std::io::Error>
+    {
+        let home = std::env::temp_dir().join(format!("beamshift-agy-cleanup-{}", Uuid::new_v4()));
+        let mcp_root = home.join(".gemini/antigravity-cli/mcp");
+        let parent_dir = mcp_root.join("beamshift");
+        let scoped_name = String::from("beamshift_scoped_0123456789abcdef");
+        let scoped_dir = mcp_root.join(&scoped_name);
+        let other_scoped = mcp_root.join("beamshift_scoped_fedcba9876543210");
+        fs::create_dir_all(&parent_dir)?;
+        fs::create_dir_all(&scoped_dir)?;
+        fs::create_dir_all(&other_scoped)?;
+        fs::write(parent_dir.join("subagent_spawn.json"), "{}")?;
+        fs::write(scoped_dir.join("subagent_submit_result.json"), "{}")?;
+
+        super::cleanup_scoped_mcp_schema_dirs_in(
+            &home,
+            &[
+                scoped_name,
+                String::from("beamshift"),
+                String::from("beamshift_scoped_../beamshift"),
+                String::from("beamshift_scoped_0000000000000000"),
+            ],
+        );
+
+        assert!(!scoped_dir.exists());
+        assert!(parent_dir.join("subagent_spawn.json").exists());
+        assert!(other_scoped.exists());
+
+        fs::remove_dir_all(&home)?;
         Ok(())
     }
 

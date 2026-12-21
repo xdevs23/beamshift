@@ -41,8 +41,9 @@ pub use manifest::{
 };
 pub use process::{
     BEAMSHIFT_MCP_CONFIG_ENV_VAR, apply_beamshift_mcp_config_env, inject_beamshift_mcp_config_env,
-    is_beamshift_mcp_server_entry, is_descriptor_available, is_executable_available,
-    resolve_harness_program, resolve_mcp_config_path, validate_beamshift_mcp_config_path,
+    is_beamshift_mcp_server_entry, is_beamshift_mcp_server_name, is_descriptor_available,
+    is_executable_available, is_scoped_beamshift_mcp_server_name, resolve_harness_program,
+    resolve_mcp_config_path, scoped_beamshift_mcp_server_name, validate_beamshift_mcp_config_path,
 };
 #[cfg(feature = "terminal-session-import")]
 pub use terminal_sessions::{

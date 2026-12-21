@@ -128,6 +128,9 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
         Memo::new(move |_| props.transferring_conversation_id.get() == Some(conv_id));
     let is_unread = Memo::new(move |_| current_entry.with(|entry| entry.is_unread));
     let is_running = Memo::new(move |_| current_entry.with(|entry| entry.conversation.is_running));
+    let is_imported = Memo::new(move |_| {
+        current_entry.with(|entry| entry.conversation.imported_origin.is_some())
+    });
     let worktree_branch = Memo::new(move |_| {
         current_entry.with(|entry| {
             entry
@@ -316,6 +319,15 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                             })
                                         }}
                                     </span>
+                                    {move || {
+                                        is_imported.get().then(|| {
+                                            view! {
+                                                <span class="text-[10.8px] font-medium text-text-faint flex-none">
+                                                    "Imported"
+                                                </span>
+                                            }
+                                        })
+                                    }}
                                     {move || {
                                         worktree_branch.get().map(|branch| {
                                             view! {

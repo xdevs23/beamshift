@@ -26,6 +26,9 @@ use beamshift_contracts::{
     SlashCommandDescriptor,
 };
 use beamshift_core::change::ChangeTopic;
+use beamshift_core::imported_terminal_session::{
+    ImportedTerminalSessionRecord, ImportedTerminalSessionStore,
+};
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, CompactionCause, Conversation, ConversationId, ConversationKind,
     LedgerStore, NewBlock, StreamId, StreamableBlockKind, StreamingDelta,
@@ -142,6 +145,7 @@ struct TurnContext {
     blocks: Vec<Block>,
     vm_launch_mode: VmLaunchMode,
     existing_session: Option<ManagerSessionRecord>,
+    imported_session: Option<ImportedTerminalSessionRecord>,
     parent_session: Option<ManagerSessionRecord>,
     parent_last_block_id: Option<BlockId>,
     allowed_harnesses: Vec<HarnessId>,
@@ -2547,6 +2551,9 @@ impl ManagerRunner {
             let existing_session = store
                 .get_manager_session(conv_id)
                 .map_err(|source| ManagerRunnerError::LoadSession { source })?;
+            let imported_session = store
+                .get_imported_terminal_session(conv_id)
+                .map_err(|source| ManagerRunnerError::LoadSession { source })?;
             let (parent_session, parent_last_block_id) = match conversation.parent_id {
                 Some(parent_id) => {
                     let session = store
@@ -2572,6 +2579,7 @@ impl ManagerRunner {
                 blocks,
                 vm_launch_mode,
                 existing_session,
+                imported_session,
                 parent_session,
                 parent_last_block_id,
                 allowed_harnesses,

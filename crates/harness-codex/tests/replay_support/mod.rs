@@ -197,6 +197,7 @@ impl ReplaySandbox {
             cwd: self.project_cwd(),
             session_dir: self.root.to_string_lossy().into_owned(),
             resume_session_id: None,
+            fork_on_resume: false,
             model: "gpt-6.1-sol".to_owned(),
             reasoning_effort: ReasoningEffortLevel::High,
             system_prompt_append: None,

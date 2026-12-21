@@ -2,6 +2,8 @@
 
 use std::error::Error;
 use std::fmt;
+#[cfg(feature = "terminal-session-import")]
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use beamshift_contracts::{HarnessId, InvalidHarnessId, SlashCommandDescriptor};
@@ -11,6 +13,11 @@ use futures_util::future::join_all;
 use crate::descriptor::HarnessDescriptor;
 use crate::driver::{HarnessDriver, HarnessModel};
 use crate::manifest::HarnessManifest;
+#[cfg(feature = "terminal-session-import")]
+use crate::terminal_sessions::{
+    DiscoveredTerminalSession, ImportedSessionVmMount, ImportedSessionVmMountRequest,
+    TerminalSessionDiscoveryEnv, TerminalSessionError, TerminalSessionTranscript,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessLayerError {
@@ -139,6 +146,108 @@ impl HarnessLayer {
             .values()
             .map(|driver| driver.descriptor())
             .collect()
+    }
+
+    #[cfg(feature = "terminal-session-import")]
+    #[must_use]
+    pub fn discover_terminal_sessions(
+        &self,
+        project_paths: &[PathBuf],
+        env: &TerminalSessionDiscoveryEnv,
+        harness_filter: Option<&HarnessId>,
+    ) -> Vec<DiscoveredTerminalSession> {
+        let mut sessions = Vec::new();
+        for driver in self.all() {
+            if let Some(filter) = harness_filter
+                && driver.descriptor().id != filter.as_str()
+            {
+                continue;
+            }
+            if let Some(store) = driver.terminal_session_store() {
+                sessions.extend(store.discover_sessions(project_paths, env));
+            }
+        }
+        sessions
+    }
+
+    #[cfg(feature = "terminal-session-import")]
+    #[must_use]
+    pub fn find_terminal_session(
+        &self,
+        harness: &HarnessId,
+        project_paths: &[PathBuf],
+        session_id: &str,
+        env: &TerminalSessionDiscoveryEnv,
+    ) -> Option<DiscoveredTerminalSession> {
+        self.get(harness)?
+            .terminal_session_store()?
+            .find_session(project_paths, session_id, env)
+    }
+
+    #[cfg(feature = "terminal-session-import")]
+    pub fn read_terminal_session_transcript(
+        &self,
+        session: &DiscoveredTerminalSession,
+    ) -> Result<TerminalSessionTranscript, TerminalSessionError> {
+        let Some(driver) = self.get(&session.harness) else {
+            return Err(TerminalSessionError::Unsupported {
+                harness: session.harness.clone(),
+            });
+        };
+        let Some(store) = driver.terminal_session_store() else {
+            return Err(TerminalSessionError::Unsupported {
+                harness: session.harness.clone(),
+            });
+        };
+        store.read_transcript(session)
+    }
+
+    #[cfg(feature = "terminal-session-import")]
+    pub fn prepare_imported_session_fork(
+        &self,
+        session: &DiscoveredTerminalSession,
+        conversation_session_dir: &Path,
+    ) -> Result<PathBuf, TerminalSessionError> {
+        let Some(driver) = self.get(&session.harness) else {
+            return Err(TerminalSessionError::Unsupported {
+                harness: session.harness.clone(),
+            });
+        };
+        let Some(store) = driver.terminal_session_store() else {
+            return Err(TerminalSessionError::Unsupported {
+                harness: session.harness.clone(),
+            });
+        };
+        store.prepare_imported_fork(session, conversation_session_dir)
+    }
+
+    #[cfg(feature = "terminal-session-import")]
+    #[must_use]
+    pub fn imported_session_vm_mount(
+        &self,
+        harness: &HarnessId,
+        request: &ImportedSessionVmMountRequest<'_>,
+    ) -> Option<ImportedSessionVmMount> {
+        self.get(harness)?
+            .terminal_session_store()?
+            .imported_vm_mount(request)
+    }
+
+    #[cfg(feature = "terminal-session-import")]
+    #[must_use]
+    pub fn allowed_terminal_session_source_roots(
+        &self,
+        harness: &HarnessId,
+        project_paths: &[PathBuf],
+        env: &TerminalSessionDiscoveryEnv,
+    ) -> Vec<PathBuf> {
+        self.get(harness)
+            .and_then(|driver| {
+                driver
+                    .terminal_session_store()
+                    .map(|store| store.allowed_source_roots(project_paths, env))
+            })
+            .unwrap_or_default()
     }
 
     pub async fn discover(
@@ -615,6 +724,7 @@ mod tests {
                         cwd: String::from("/tmp"),
                         session_dir: String::from("/tmp"),
                         resume_session_id: None,
+                        fork_on_resume: false,
                         model: String::from("alpha-model"),
                         reasoning_effort: ReasoningEffortLevel::Medium,
                         system_prompt_append: None,

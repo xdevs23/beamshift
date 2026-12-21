@@ -14,6 +14,7 @@ pub mod harness_consent;
 pub mod host_command;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host_shell;
+pub mod imported_terminal_session;
 pub mod ledger;
 pub mod manager_catalog;
 pub mod manager_session;

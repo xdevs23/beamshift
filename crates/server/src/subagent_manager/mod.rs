@@ -2246,6 +2246,7 @@ fn build_subagent_start_spec(
         cwd: prepared.cwd,
         session_dir: prepared.session_dir,
         resume_session_id: None,
+        fork_on_resume: false,
         model: config.model.clone(),
         reasoning_effort: effort_to_wire(config.reasoning_effort),
         system_prompt_append: Some(build_subagent_system_prompt(

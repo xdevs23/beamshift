@@ -29,11 +29,12 @@ use crate::manager::railbar::mobile_drawer::{MobileChatDrawer, MobileDrawerProps
 use crate::manager::railbar::slim_rail::{SlimRailProps, SlimRailView};
 pub(super) use crate::manager::railbar::stage_bar::StageUtilityBar;
 pub(super) use crate::manager::railbar::state::RailbarState;
-pub(in crate::manager) use crate::manager::railbar::state::focus_composer_input;
+pub(crate) use crate::manager::railbar::state::focus_composer_input;
 use crate::manager::railbar::state::hidden_ids_for_project;
 use crate::manager::railbar::tree::{FilterMode, build_grouped_tree};
 use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::session_controls::CodingSessionControlsCtx;
+use crate::session_import::SessionImportCtx;
 
 pub(in crate::manager) fn focus_html_element<E>(
     node_ref: &NodeRef<E>,
@@ -303,6 +304,17 @@ fn derive_railbar_view(ctx: RailbarCtx, state: RailbarState) -> RailbarDerivedVi
 pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl IntoView {
     let search_input_ref = NodeRef::<Input>::new();
     let derived = derive_railbar_view(ctx, state);
+    let session_import = use_context::<SessionImportCtx>();
+    let on_import_session = (ctx.role == ChatSurfaceRole::CodingSession)
+        .then_some(session_import)
+        .flatten()
+        .map(|import_ctx| {
+            Callback::new(move |()| {
+                ctx.actions().on_dismiss_stage_popovers.run(());
+                state.close_mobile_drawer(false);
+                import_ctx.open_sheet();
+            })
+        });
 
     let dock_cls = move || {
         let width_overflow = if state.collapsed.get() {
@@ -354,6 +366,7 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
                                 search_query: state.search_query,
                                 search_input_ref,
                                 on_new_chat: derived.on_new_chat,
+                                on_import_session,
                                 on_collapse: Callback::new(move |()| state.set_collapsed(true)),
                             }
                             list=derived.desktop_list
@@ -369,6 +382,7 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
                         calendar_bounds: state.calendar_bounds.read_only(),
                         on_select: derived.on_select,
                         on_new_chat: derived.on_new_chat,
+                        on_import_session,
                         on_expand: Callback::new(move |()| state.set_collapsed(false)),
                     }
                 />
@@ -383,6 +397,7 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
                 edit_mode: state.mobile_edit_mode,
                 trigger_ref: state.mobile_trigger_ref,
                 on_new_chat: derived.on_new_chat,
+                on_import_session,
                 on_close: Callback::new(move |()| state.close_mobile_drawer(true)),
             }
             list=derived.mobile_list

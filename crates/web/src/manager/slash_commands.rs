@@ -437,6 +437,7 @@ mod tests {
             is_running: false,
             worktree_id: None,
             worktree_branch: None,
+            imported_origin: None,
         };
         ManagerConversationResponse {
             conversations: vec![conv.clone()],

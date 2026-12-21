@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use beamshift_agent_protocol::HarnessTurnEvent;
 use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
+#[cfg(feature = "terminal-session-import")]
+use beamshift_harness::TerminalSessionStore;
 use beamshift_harness::{
     BoxFuture, ChildProcess, CompactSupport, DriverError, DriverTurnEvent, ForkSupport,
     HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
@@ -24,6 +26,9 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
+
+#[cfg(feature = "terminal-session-import")]
+use crate::terminal_sessions::AGY_TERMINAL_SESSION_STORE;
 
 const AGY_ENTRYPOINTS: &[HarnessEntrypoint] = &[HarnessEntrypoint {
     id: "agy",
@@ -90,6 +95,11 @@ impl HarnessDriver for AgyDriver {
         let program = resolve_harness_program(self.descriptor(), manifest);
         let image_support = self.descriptor().capabilities.image_prompt_support;
         Box::pin(start_agy_session(spec, program, events, image_support))
+    }
+
+    #[cfg(feature = "terminal-session-import")]
+    fn terminal_session_store(&self) -> Option<&dyn TerminalSessionStore> {
+        Some(&AGY_TERMINAL_SESSION_STORE)
     }
 }
 
@@ -1189,46 +1199,32 @@ async fn initialize_agy_connection(
     })
 }
 
-async fn start_agy_session(
-    spec: SessionStartSpec,
-    program: OsString,
-    events: Arc<dyn TurnEventSink>,
+struct AgyHandshakeResult {
+    session_id: String,
+    supports_image_prompt: bool,
+    current_effort: Option<ReasoningEffortLevel>,
+    commands: Vec<SlashCommandDescriptor>,
+    next_rpc_id: u64,
+}
+
+async fn setup_agy_session_handshake(
+    child: &mut ChildProcess,
+    spec: &SessionStartSpec,
     image_support: ImagePromptSupport,
-) -> Result<StartedSession, DriverError> {
-    let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
-    let mut child = spawn_agy(&program, Some(&spec.cwd), true, beamshift_mcp)?;
+) -> Result<AgyHandshakeResult, DriverError> {
     let mut next_rpc_id: u64 = 1;
     let mut captured_commands = None;
 
-    let supports_image_prompt = match initialize_agy_connection(
-        &mut child,
+    let supports_image_prompt = initialize_agy_connection(
+        child,
         image_support,
         &mut next_rpc_id,
         &mut captured_commands,
     )
-    .await
-    {
-        Ok(supported) => supported,
-        Err(err) => {
-            child.terminate().await;
-            return Err(err);
-        }
-    };
+    .await?;
 
-    let session_value = match open_or_resume_agy_session(
-        &mut child,
-        &spec,
-        &mut next_rpc_id,
-        &mut captured_commands,
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(err) => {
-            child.terminate().await;
-            return Err(err);
-        }
-    };
+    let session_value =
+        open_or_resume_agy_session(child, spec, &mut next_rpc_id, &mut captured_commands).await?;
 
     let parsed: SessionNewResult = serde_json::from_value(session_value)
         .map_err(|source| DriverError::Deserialize { source })?;
@@ -1238,37 +1234,73 @@ async fn start_agy_session(
         .find(|option| option.id == "thought_level")
         .and_then(|option| option.current_value.as_deref())
         .and_then(parse_effort_token);
-    let session_id = if !parsed.session_id.is_empty() {
+    let mut session_id = if !parsed.session_id.is_empty() {
         parsed.session_id
     } else if let Some(resume_id) = spec.resume_session_id.clone() {
         resume_id
     } else {
-        child.terminate().await;
         return Err(DriverError::Protocol {
             message: "agy session response did not contain sessionId".to_owned(),
         });
     };
 
-    let current_effort = match configure_agy_session(
-        &mut child,
+    if spec.fork_on_resume && spec.resume_session_id.is_some() {
+        let fork_rpc_id = next_rpc_id;
+        next_rpc_id += 1;
+        let forked_id = fork_agy_session_rpc(
+            child,
+            fork_rpc_id,
+            &session_id,
+            &spec.cwd,
+            &mut captured_commands,
+        )
+        .await?;
+        if forked_id == session_id {
+            return Err(DriverError::Protocol {
+                message: "agy session/fork did not return a new sessionId".to_owned(),
+            });
+        }
+        session_id = forked_id;
+    }
+
+    let current_effort = configure_agy_session(
+        child,
         &session_id,
-        &spec,
+        spec,
         initial_effort,
         &mut next_rpc_id,
         &mut captured_commands,
     )
-    .await
-    {
-        Ok(effort) => effort,
+    .await?;
+
+    let commands = captured_commands.unwrap_or_else(|| {
+        normalize_slash_commands(Vec::new(), AGY_DESCRIPTOR.capabilities.compact)
+    });
+
+    Ok(AgyHandshakeResult {
+        session_id,
+        supports_image_prompt,
+        current_effort,
+        commands,
+        next_rpc_id,
+    })
+}
+
+async fn start_agy_session(
+    spec: SessionStartSpec,
+    program: OsString,
+    events: Arc<dyn TurnEventSink>,
+    image_support: ImagePromptSupport,
+) -> Result<StartedSession, DriverError> {
+    let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
+    let mut child = spawn_agy(&program, Some(&spec.cwd), true, beamshift_mcp)?;
+    let handshake = match setup_agy_session_handshake(&mut child, &spec, image_support).await {
+        Ok(res) => res,
         Err(err) => {
             child.terminate().await;
             return Err(err);
         }
     };
-
-    let commands = captured_commands.unwrap_or_else(|| {
-        normalize_slash_commands(Vec::new(), AGY_DESCRIPTOR.capabilities.compact)
-    });
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let actor = AgySessionActor {
@@ -1276,20 +1308,49 @@ async fn start_agy_session(
         events,
         harness: spec.harness,
         cwd: spec.cwd,
-        session_id: session_id.clone(),
-        known_commands: commands.clone(),
-        supports_image_prompt,
+        session_id: handshake.session_id.clone(),
+        known_commands: handshake.commands.clone(),
+        supports_image_prompt: handshake.supports_image_prompt,
         current_model: spec.model,
-        current_effort,
-        next_rpc_id,
+        current_effort: handshake.current_effort,
+        next_rpc_id: handshake.next_rpc_id,
         active_turn: None,
     };
     let task = tokio::spawn(actor.run(cmd_rx));
     Ok(StartedSession {
-        session_id,
-        commands,
+        session_id: handshake.session_id,
+        commands: handshake.commands,
         handle: LiveSessionHandle::new(cmd_tx, task),
     })
+}
+
+async fn fork_agy_session_rpc(
+    child: &mut ChildProcess,
+    rpc_id: u64,
+    session_id: &str,
+    cwd: &str,
+    captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
+) -> Result<String, DriverError> {
+    let fork_params = SessionForkParams {
+        session_id: session_id.to_owned(),
+        cwd: cwd.to_owned(),
+    };
+    let fork_value = rpc_call(
+        child,
+        rpc_id,
+        "session/fork",
+        fork_params,
+        captured_commands,
+    )
+    .await?;
+    let forked: SessionForkResult =
+        serde_json::from_value(fork_value).map_err(|source| DriverError::Deserialize { source })?;
+    if forked.session_id.is_empty() {
+        return Err(DriverError::Protocol {
+            message: "agy session/fork returned empty sessionId".to_owned(),
+        });
+    }
+    Ok(forked.session_id)
 }
 
 fn emit_turn_event(events: &dyn TurnEventSink, turn_id: &str, event: HarnessTurnEvent) {
@@ -1650,26 +1711,20 @@ impl AgySessionActor {
             source_session_id
         };
         let rpc_id = self.alloc_rpc_id();
-        let params = SessionForkParams {
-            session_id: target_id,
-            cwd: self.cwd.clone(),
-        };
         let mut captured_commands = None;
-        let value = rpc_call(
+        let forked_id = fork_agy_session_rpc(
             &mut self.child,
             rpc_id,
-            "session/fork",
-            params,
+            &target_id,
+            &self.cwd,
             &mut captured_commands,
         )
         .await?;
         if let Some(commands) = captured_commands {
             self.update_known_commands(commands);
         }
-        let parsed: SessionForkResult =
-            serde_json::from_value(value).map_err(|source| DriverError::Deserialize { source })?;
-        self.session_id.clone_from(&parsed.session_id);
-        Ok(parsed.session_id)
+        self.session_id.clone_from(&forked_id);
+        Ok(forked_id)
     }
 
     async fn fork_compact_session(&mut self) -> String {
@@ -2841,6 +2896,7 @@ done
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
             resume_session_id: None,
+            fork_on_resume: false,
             model: String::from("gemini-test"),
             reasoning_effort: ReasoningEffortLevel::Medium,
             system_prompt_append: None,
@@ -2870,6 +2926,101 @@ done
         assert!(!wire.contains("complete all work directly"));
         assert!(wire.contains("BEAMSHIFT_MCP_CONFIG"));
         assert!(wire.contains(&subagent_creds.to_string_lossy().into_owned()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_agy_session_forks_resumed_session_when_fork_on_resume_is_set()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
+        use beamshift_harness::{
+            DriverTurnEvent, ImagePromptSupport, SessionStartSpec, TurnEventSink,
+        };
+        use tokio::sync::mpsc;
+
+        struct AgyForkTestSink(mpsc::UnboundedSender<DriverTurnEvent>);
+
+        impl TurnEventSink for AgyForkTestSink {
+            fn emit(&self, event: DriverTurnEvent) {
+                if self.0.send(event).is_err() {
+                    tracing::debug!("agy test sink receiver closed");
+                }
+            }
+
+            fn update_commands(&self, commands: Vec<SlashCommandDescriptor>) {
+                tracing::debug!(count = commands.len(), "agy test sink updated commands");
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("beamshift-agy-fork-resume-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let wire_log = dir.join("wire.log");
+        let script = dir.join("fake-agy");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"agentCapabilities":{{"promptCapabilities":{{"image":false}}}}}}}}'
+      ;;
+    *'"method":"session/resume"'*|*'"method":"session/load"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-orig-1","configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/fork"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-forked-2"}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                wire_log.display()
+            ),
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(AgyForkTestSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("agy")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: Some(String::from("agy-orig-1")),
+            fork_on_resume: true,
+            model: String::from("gemini-test"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            disable_subagents: false,
+            disable_tools: false,
+        };
+        let started = super::start_agy_session(
+            spec,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+        )
+        .await?;
+        assert_eq!(started.session_id, "agy-forked-2");
+        started.handle.close().await?;
+        assert!(rx.try_recv().is_err());
+
+        let wire = fs::read_to_string(&wire_log)?;
+        fs::remove_dir_all(&dir)?;
+        assert!(wire.contains(r#""method":"session/fork""#));
+        assert!(wire.contains("agy-orig-1"));
         Ok(())
     }
 }

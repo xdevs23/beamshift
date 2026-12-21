@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+terminal-session-import = ["beamshift-harness/terminal-session-import"]
+
 [dependencies]
 beamshift-agent-protocol.workspace = true
 beamshift-contracts.workspace = true

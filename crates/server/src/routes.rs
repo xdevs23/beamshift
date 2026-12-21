@@ -64,6 +64,7 @@ use crate::session_git_api;
 use crate::subagent_api;
 use crate::subagent_manager::SubagentManager;
 use crate::term_ws;
+use crate::terminal_import_api;
 use crate::title_generator::TitleGenerator;
 use crate::vm_files::{self, VmFileBroker};
 use crate::voice_api;
@@ -511,6 +512,15 @@ fn session_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/projects/{id}/sessions/conversations/{conv_id}/attachments/{name}",
             get(manager_attachments_api::serve_session_conversation_attachment),
+        )
+        .route(
+            "/api/projects/{id}/sessions/terminal-imports",
+            get(terminal_import_api::list_terminal_imports)
+                .post(terminal_import_api::import_terminal_session),
+        )
+        .route(
+            "/api/projects/{id}/sessions/terminal-imports/{harness}/{session_id}",
+            get(terminal_import_api::preview_terminal_import),
         )
 }
 

@@ -48,7 +48,8 @@ impl TableChange {
             | "blocks"
             | "conversation_blocks"
             | "standing_grants"
-            | "subagents" => Some(ChangeTopic::Ledger),
+            | "subagents"
+            | "imported_terminal_sessions" => Some(ChangeTopic::Ledger),
             "manager_catalog_models" | "manager_catalog_model_efforts" | "harness_consent" => {
                 Some(ChangeTopic::Catalog)
             }

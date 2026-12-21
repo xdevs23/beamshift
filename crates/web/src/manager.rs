@@ -57,6 +57,7 @@ use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote, IconTerminal,
 };
+pub(crate) use crate::manager::activity::scroll_fade;
 use crate::manager::activity::{ActivityViewer, ActivityViewerCtx};
 use crate::manager::attachments::new_chat_attachments;
 use crate::manager::composer::{
@@ -77,9 +78,10 @@ use crate::manager::new_chat::{
     plan_unmounted_send_persistence, should_materialize_on_blur,
 };
 use crate::manager::owning_vm::OwningVmControlCtx;
+pub(crate) use crate::manager::railbar::focus_composer_input;
 use crate::manager::railbar::{
     RailbarActions, RailbarCtx, RailbarDockAndDrawer, RailbarState, RailbarTitleCtx,
-    StageUtilityBar, focus_composer_input,
+    StageUtilityBar,
 };
 use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::session_controls::CodingSessionControlsCtx;
@@ -103,6 +105,7 @@ use crate::manager::transfer_modal::{
     focus_manager_post_transfer,
 };
 use crate::project_display::worktree_branch_label;
+use crate::session_import::format_imported_origin_banner;
 use crate::sidepane::SidepaneCtx;
 use crate::staged_attachments::{
     StagedAttachmentController, StagedSendAttachments, send_block_reason,
@@ -5305,7 +5308,12 @@ fn ScrollableThreadPane(
                 on:keyup=move |_| update_quote_selection.run(())
             >
                 <Show
-                    when=move || thread.has_messages.get()
+                    when=move || {
+                        thread.has_messages.get()
+                            || thread.active_conversation.with(|conv| {
+                                conv.as_ref().is_some_and(|c| c.imported_origin.is_some())
+                            })
+                    }
                     fallback=move || {
                         view! {
                             <ChatEmptyState
@@ -5317,6 +5325,28 @@ fn ScrollableThreadPane(
                     }
                 >
                     <div node_ref=thread_ref class="min-w-0">
+                        {move || {
+                            thread
+                                .active_conversation
+                                .with(|conv| conv.as_ref().and_then(|c| c.imported_origin.clone()))
+                                .map(|origin| {
+                                    let label = format_imported_origin_banner(&origin);
+                                    view! {
+                                        <div class="w-[min(780px,calc(100%-48px))] max-md:w-[calc(100%-24px)] mx-auto pt-4 pb-1">
+                                            <div
+                                                class="bs-rim-left imported-banner"
+                                                data-tone="info"
+                                                on:pointermove=move |event| {
+                                                    crate::dom_events::update_rim_pointer(&event);
+                                                }
+                                            >
+                                                <IconTerminal class="!w-[13px] !h-[13px] text-info flex-none" />
+                                                <span>{label}</span>
+                                            </div>
+                                        </div>
+                                    }
+                                })
+                        }}
                         <ManagerThreadView
                             role=role
                             blocks=thread.blocks
@@ -5652,6 +5682,7 @@ mod tests {
             is_running: false,
             worktree_id: None,
             worktree_branch: None,
+            imported_origin: None,
         }
     }
 

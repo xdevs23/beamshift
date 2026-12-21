@@ -220,6 +220,7 @@ pub(super) fn build_isolated_title_session_spec(
         cwd: format!("{scratch_root}/work"),
         session_dir: format!("{scratch_root}/session"),
         resume_session_id: None,
+        fork_on_resume: false,
         model: request.model.clone(),
         reasoning_effort: request.reasoning_effort,
         system_prompt_append: Some(String::from(TITLE_DERIVE_INSTRUCTION)),

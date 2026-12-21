@@ -6,8 +6,8 @@ mod tool_presentation;
 use std::collections::HashMap;
 
 use beamshift_contracts::{
-    AttachmentBlockDto, HarnessId, ManagerApprovalDecisionKind, ManagerBlockDto,
-    ManagerBlockPayloadDto, ManagerCompactionReason, ManagerConversationDto,
+    AttachmentBlockDto, HarnessId, ImportedSessionOriginDto, ManagerApprovalDecisionKind,
+    ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason, ManagerConversationDto,
     ManagerConversationSettingsDto, ManagerQueuedMessageDto, ManagerRole, ManagerStatusKind,
     ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentStatus, is_safe_inline_image,
 };
@@ -109,6 +109,17 @@ pub fn conversation_to_dto_with_details(
     is_running: bool,
     worktree_branch: Option<String>,
 ) -> ManagerConversationDto {
+    conversation_to_dto_full(conversation, summary, is_running, worktree_branch, None)
+}
+
+#[must_use]
+pub fn conversation_to_dto_full(
+    conversation: Conversation,
+    summary: Option<&ConversationSummary>,
+    is_running: bool,
+    worktree_branch: Option<String>,
+    imported_origin: Option<ImportedSessionOriginDto>,
+) -> ManagerConversationDto {
     let last_activity_at =
         Some(summary.map_or(conversation.created_at, |item| item.last_activity_at));
     ManagerConversationDto {
@@ -125,6 +136,7 @@ pub fn conversation_to_dto_with_details(
         is_running,
         worktree_id: conversation.worktree_id.map(WorktreeId::into_inner),
         worktree_branch,
+        imported_origin,
     }
 }
 

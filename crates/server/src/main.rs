@@ -65,6 +65,7 @@ mod subagent_manager;
 mod tab_launch;
 mod tcp_listener;
 mod term_ws;
+mod terminal_import_api;
 mod title_generator;
 mod tls;
 mod vm_bridge;

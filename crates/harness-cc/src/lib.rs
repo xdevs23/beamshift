@@ -3,5 +3,7 @@
 
 mod driver;
 pub mod register;
+#[cfg(feature = "terminal-session-import")]
+mod terminal_sessions;
 
 pub use driver::{CC_DESCRIPTOR, CcDriver};

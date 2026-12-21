@@ -12,6 +12,8 @@ mod protocol;
 pub mod register;
 mod session;
 mod streams;
+#[cfg(feature = "terminal-session-import")]
+mod terminal_sessions;
 mod tools;
 mod wire_items;
 

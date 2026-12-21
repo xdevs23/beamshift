@@ -19,6 +19,8 @@ use tracing::warn;
 use crate::descriptor::HarnessDescriptor;
 use crate::manifest::HarnessManifest;
 use crate::process::{is_descriptor_available, validate_beamshift_mcp_config_path};
+#[cfg(feature = "terminal-session-import")]
+use crate::terminal_sessions::TerminalSessionStore;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -193,6 +195,7 @@ pub struct SessionStartSpec {
     pub cwd: String,
     pub session_dir: String,
     pub resume_session_id: Option<String>,
+    pub fork_on_resume: bool,
     pub model: String,
     pub reasoning_effort: ReasoningEffortLevel,
     pub system_prompt_append: Option<String>,
@@ -410,6 +413,11 @@ pub trait HarnessDriver: Send + Sync {
         manifest: &HarnessManifest,
         events: Arc<dyn TurnEventSink>,
     ) -> BoxFuture<'_, Result<StartedSession, DriverError>>;
+
+    #[cfg(feature = "terminal-session-import")]
+    fn terminal_session_store(&self) -> Option<&dyn TerminalSessionStore> {
+        None
+    }
 }
 
 pub fn reply_oneshot<T>(reply: oneshot::Sender<T>, value: T) {

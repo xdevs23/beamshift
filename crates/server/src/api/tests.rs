@@ -500,9 +500,16 @@ impl StopVmRouteFixture {
     pub(crate) async fn new(
         prefix: &str,
     ) -> Result<(Self, beamshift_ledger::reactivity::DeferSignal), ApiTestError> {
+        let harnesses = test_harness_policy()?;
+        Self::new_with_harnesses(prefix, harnesses).await
+    }
+
+    pub(crate) async fn new_with_harnesses(
+        prefix: &str,
+        harnesses: Arc<crate::harness_policy::HarnessPolicy>,
+    ) -> Result<(Self, beamshift_ledger::reactivity::DeferSignal), ApiTestError> {
         let dir = TempDir::new(prefix)?;
         let store = Arc::new(SqliteStore::open(&dir.path)?);
-        let harnesses = test_harness_policy()?;
         let (daemon, daemon_task) = connect_ping_only_daemon(&dir.path).await?;
         let (bus, defer_signal) = ChangeHub::new();
         let bus = Arc::new(bus);

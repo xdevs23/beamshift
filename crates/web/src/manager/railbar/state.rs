@@ -25,7 +25,7 @@ const WIDE_DESKTOP_MEDIA_QUERY: &str = "(min-width: 64rem)";
 const CLOCK_REFRESH_INTERVAL_MS: i32 = 60_000;
 const COMPOSER_INPUT_SELECTOR: &str = "[data-manager-composer-input='true']";
 
-pub(in crate::manager) fn focus_composer_input() {
+pub(crate) fn focus_composer_input() {
     let Some(doc) = web_sys::window().and_then(|win| win.document()) else {
         return;
     };

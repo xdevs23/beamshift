@@ -3,7 +3,7 @@
 use leptos::html::Button;
 use leptos::prelude::*;
 
-use crate::icons::{IconClose, IconPlus};
+use crate::icons::{IconArrowDown, IconClose, IconPlus};
 use crate::manager::railbar::chat_list::{ChatListProps, ChatListView};
 use crate::manager::railbar::dock::UndoToastBar;
 use crate::manager::railbar::focus_html_element;
@@ -16,6 +16,7 @@ pub(super) struct MobileDrawerProps {
     pub(super) edit_mode: RwSignal<bool>,
     pub(super) trigger_ref: NodeRef<Button>,
     pub(super) on_new_chat: Callback<()>,
+    pub(super) on_import_session: Option<Callback<()>>,
     pub(super) on_close: Callback<()>,
 }
 
@@ -85,15 +86,27 @@ pub(super) fn MobileChatDrawer(props: MobileDrawerProps, list: ChatListProps) ->
             on:click=move |event| event.stop_propagation()
         >
             <MobileDrawerHeader props=props list=list close_btn_ref=close_btn_ref />
-            <div class="px-[10px] pb-2 flex flex-col gap-2 flex-none">
+            <div class="px-[10px] pb-2 flex items-center gap-1.5 flex-none">
                 <button
                     type="button"
-                    class="w-full h-10 px-[11px] rounded-[9px] bg-dock-key hover:bg-dock-key-hover active:translate-y-[0.5px] shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong),0_2px_6px_-3px_var(--shade)] flex items-center gap-2 text-[12.8px] font-[560] text-text-strong transition-[background-color,transform] duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                    class="flex-1 min-w-0 h-10 px-[11px] rounded-[9px] bg-dock-key hover:bg-dock-key-hover active:translate-y-[0.5px] shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong),0_2px_6px_-3px_var(--shade)] flex items-center gap-2 text-[12.8px] font-[560] text-text-strong transition-[background-color,transform] duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
                     on:click=move |_| props.on_new_chat.run(())
                 >
-                    <IconPlus class="!w-[14px] !h-[14px]" />
-                    <span>"New chat"</span>
+                    <IconPlus class="!w-[14px] !h-[14px] flex-none" />
+                    <span class="truncate">"New chat"</span>
                 </button>
+                {props.on_import_session.map(|on_import| {
+                    view! {
+                        <button
+                            type="button"
+                            class="h-10 px-3 rounded-[9px] bg-transparent hover:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] inline-flex items-center justify-center gap-1.5 text-[12.5px] font-[540] text-text hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                            on:click=move |_| on_import.run(())
+                        >
+                            <IconArrowDown class="!w-3.5 !h-3.5" />
+                            <span>"Import"</span>
+                        </button>
+                    }
+                })}
             </div>
             <div class="relative flex-1 min-h-0 flex flex-col">
                 <ChatListView props=list />

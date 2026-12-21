@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "terminal-session-import")]
+use beamshift_harness::TerminalSessionStore;
 use beamshift_harness::{
     BoxFuture, CompactSupport, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor,
     HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessManifest, ImagePromptSupport,
@@ -10,6 +12,8 @@ use beamshift_harness::{
 
 use crate::discovery::discover_codex;
 use crate::session::start_codex_session;
+#[cfg(feature = "terminal-session-import")]
+use crate::terminal_sessions::CODEX_TERMINAL_SESSION_STORE;
 
 const CODEX_ENTRYPOINTS: &[HarnessEntrypoint] = &[HarnessEntrypoint {
     id: "codex",
@@ -74,5 +78,10 @@ impl HarnessDriver for CodexDriver {
     ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
         let program = resolve_harness_program(self.descriptor(), manifest);
         Box::pin(start_codex_session(spec, program, events))
+    }
+
+    #[cfg(feature = "terminal-session-import")]
+    fn terminal_session_store(&self) -> Option<&dyn TerminalSessionStore> {
+        Some(&CODEX_TERMINAL_SESSION_STORE)
     }
 }

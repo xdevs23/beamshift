@@ -24,8 +24,8 @@ beamshift-contracts.workspace = true
 beamshift-core.workspace = true
 beamshift-daemon-protocol.workspace = true
 beamshift-guest-wire.workspace = true
-beamshift-harness.workspace = true
-beamshift-harnesses.workspace = true
+beamshift-harness = { workspace = true, features = ["terminal-session-import"] }
+beamshift-harnesses = { workspace = true, features = ["terminal-session-import"] }
 beamshift-host-memory.workspace = true
 beamshift-http-range.workspace = true
 beamshift-isolated-vm.workspace = true

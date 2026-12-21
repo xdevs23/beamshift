@@ -8,6 +8,7 @@ mod harness;
 mod harness_consent;
 mod manager;
 mod schedules;
+mod terminal_import;
 
 use std::fmt;
 use std::str::FromStr;
@@ -64,6 +65,12 @@ pub use schedules::{
     ScheduleActionWire, ScheduleDto, ScheduleListResponse, ScheduleOutcomeDto,
     ScheduleOutcomeKindWire, ScheduleOwnerWire, ScheduleStatusChangeWire, ScheduleStatusWire,
     ScheduleTriggerWire, UpdateScheduleRequest,
+};
+pub use terminal_import::{
+    ImportTerminalSessionRequest, ImportTerminalSessionResponse, ImportedSessionOriginDto,
+    TerminalSessionImportModeWire, TerminalSessionListResponse, TerminalSessionOriginWire,
+    TerminalSessionPreviewResponse, TerminalSessionPreviewRoleWire, TerminalSessionPreviewTurnDto,
+    TerminalSessionSummaryDto,
 };
 
 // Product contract: bumped whenever wire messages change incompatibly between server and web client.

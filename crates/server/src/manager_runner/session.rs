@@ -5,6 +5,9 @@ use std::error::Error;
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{SessionKey, StartSessionSpec};
 use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
+use beamshift_core::imported_terminal_session::{
+    ImportedTerminalSessionStore, TerminalSessionImportMode,
+};
 use beamshift_core::ledger::{CompactionCause, ConversationId, ConversationKind};
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
 use beamshift_harness::ForkSupport;
@@ -52,6 +55,7 @@ pub(super) enum PeerSessionPlan<'a> {
     Forked {
         fork_source: Option<&'a HarnessSessionId>,
     },
+    ImportFork(&'a HarnessSessionId),
     Fresh {
         seed: SessionSeed,
     },
@@ -101,6 +105,13 @@ pub(super) fn plan_peer_session_start<'a>(
     }
 
     if let Some(prev_sid) = ctx.existing_harness_session_id() {
+        if ctx
+            .imported_session
+            .as_ref()
+            .is_some_and(|imported| imported.pending_fork && imported.harness == config.harness)
+        {
+            return PeerSessionPlan::ImportFork(prev_sid);
+        }
         return PeerSessionPlan::Resume(prev_sid);
     }
 
@@ -220,6 +231,10 @@ impl ManagerRunner {
             cancel: turn_cancel,
         };
 
+        let is_imported_same_harness = ctx
+            .imported_session
+            .as_ref()
+            .is_some_and(|imported| imported.harness == config.harness);
         let fork_support = self.harnesses.fork_support(&config.harness);
         match plan_peer_session_start(
             ctx,
@@ -229,50 +244,178 @@ impl ManagerRunner {
             options.force_fresh_retry,
         ) {
             PeerSessionPlan::SwitchHarness(source) => {
-                let from_harness = source.harness.clone();
-                let seed = self
-                    .compact_prior_harness_session(ctx, &launch, source)
-                    .await?;
-                self.forget_peer_session(launch.peer_id);
-                let prepared = self.start_fresh_peer_session(&launch, config, seed).await?;
-                if matches!(prepared.seed, SessionSeed::HandoffSummary(_)) {
-                    match self
-                        .record_context_compacted(
-                            launch.conv_id,
-                            CompactionCause::Handoff { from_harness },
-                        )
-                        .await
-                    {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            warn!(
-                                conversation_id = launch.conv_id.as_i64(),
-                                "appending handoff context compaction block returned no block ids"
-                            );
-                        }
-                        Err(err) => {
-                            warn!(
-                                conversation_id = launch.conv_id.as_i64(),
-                                error = &err as &dyn Error,
-                                "failed to append handoff context compaction block"
-                            );
-                        }
-                    }
-                }
-                Ok(prepared)
+                self.switch_harness_peer_session(ctx, &launch, config, source)
+                    .await
             }
             PeerSessionPlan::Forked { fork_source } => {
                 self.start_forked_peer_session(&launch, config, fork_source)
+                    .await
+            }
+            PeerSessionPlan::ImportFork(prev_sid) => {
+                self.start_import_fork_peer_session(&launch, config, lease, prev_sid)
                     .await
             }
             PeerSessionPlan::Fresh { seed } => {
                 self.start_fresh_peer_session(&launch, config, seed).await
             }
             PeerSessionPlan::Resume(prev_sid) => {
-                self.resume_or_restart_peer_session(&launch, config, prev_sid)
-                    .await
+                self.resume_or_restart_peer_session(
+                    &launch,
+                    config,
+                    prev_sid,
+                    is_imported_same_harness,
+                )
+                .await
             }
         }
+    }
+
+    async fn switch_harness_peer_session(
+        &self,
+        ctx: &TurnContext,
+        launch: &SessionLaunch<'_>,
+        config: &ResolvedTurnConfig,
+        source: HandoffSource<'_>,
+    ) -> Result<PreparedPeerSession, ManagerRunnerError> {
+        let from_harness = source.harness.clone();
+        let seed = if is_untouched_imported_resume(ctx, &source) {
+            debug!(
+                conversation_id = launch.conv_id.as_i64(),
+                from_harness = %from_harness,
+                "skipping cross-harness compaction on untouched imported resume session"
+            );
+            SessionSeed::PriorTranscript
+        } else {
+            self.compact_prior_harness_session(ctx, launch, source)
+                .await?
+        };
+        self.forget_peer_session(launch.peer_id);
+        let prepared = self.start_fresh_peer_session(launch, config, seed).await?;
+        if matches!(prepared.seed, SessionSeed::HandoffSummary(_)) {
+            match self
+                .record_context_compacted(launch.conv_id, CompactionCause::Handoff { from_harness })
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    warn!(
+                        conversation_id = launch.conv_id.as_i64(),
+                        "appending handoff context compaction block returned no block ids"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        conversation_id = launch.conv_id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to append handoff context compaction block"
+                    );
+                }
+            }
+        }
+        Ok(prepared)
+    }
+
+    async fn start_import_fork_peer_session(
+        &self,
+        launch: &SessionLaunch<'_>,
+        config: &ResolvedTurnConfig,
+        lease: &ManagerVmLease,
+        source_sid: &HarnessSessionId,
+    ) -> Result<PreparedPeerSession, ManagerRunnerError> {
+        self.set_run_status(
+            launch.conv_id,
+            launch.turn_id,
+            resuming_harness_status(config.harness.clone()),
+        );
+        let fork_spec = build_start_session_spec(config, launch.paths, Some(source_sid), true);
+        let start_rev = self.begin_live_session_commands(launch.conv_id, config.harness.clone());
+        let started = match self
+            .agentd
+            .start_session(
+                launch.peer_id,
+                &SessionKey::primary(),
+                fork_spec,
+                launch.cancel,
+            )
+            .await
+        {
+            Ok(started) => started,
+            Err(AgentdBridgeError::Cancelled) => {
+                self.abort_cancelled_peer_session(launch.peer_id);
+                self.clear_live_session_commands(launch.conv_id);
+                return Err(ManagerRunnerError::Cancelled);
+            }
+            Err(source) => {
+                self.clear_live_session_commands(launch.conv_id);
+                return Err(ManagerRunnerError::Agentd {
+                    operation: "fork imported terminal session",
+                    source,
+                });
+            }
+        };
+
+        let conv_id = launch.conv_id;
+        let harness = config.harness.clone();
+        let forked_session_id = started.session_id.clone();
+        let vm_id = lease.vm_id.clone();
+        let store = std::sync::Arc::clone(&self.store);
+        let commit_res = tokio::task::spawn_blocking(move || {
+            store.commit_imported_terminal_session_fork(
+                conv_id,
+                &harness,
+                &forked_session_id,
+                vm_id.as_ref(),
+            )
+        })
+        .await;
+        match commit_res {
+            Ok(Ok(())) => {}
+            Ok(Err(source)) => {
+                self.abort_cancelled_peer_session(launch.peer_id);
+                self.clear_live_session_commands(conv_id);
+                return Err(ManagerRunnerError::LoadSession { source });
+            }
+            Err(err) => {
+                self.abort_cancelled_peer_session(launch.peer_id);
+                self.clear_live_session_commands(conv_id);
+                return Err(ManagerRunnerError::BlockingTask {
+                    operation: "commit imported terminal session fork",
+                    source: err,
+                });
+            }
+        }
+
+        {
+            let mut guard = lock_unpoison(&self.peer_sessions);
+            guard.retain(|_, existing| existing.conv_id != conv_id);
+            if guard
+                .insert(
+                    lease.peer_id,
+                    StartedPeerSession {
+                        conv_id,
+                        harness: config.harness.clone(),
+                    },
+                )
+                .is_some()
+            {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    peer_id = %lease.peer_id,
+                    "updated tracked peer session after atomic import fork commit"
+                );
+            }
+        }
+        self.apply_session_ready_commands(
+            conv_id,
+            config.harness.clone(),
+            started.commands,
+            start_rev,
+        );
+        Ok(PreparedPeerSession {
+            seed: SessionSeed::ContinueNative,
+            commit_session_id: None,
+            discovered_commands: None,
+        })
     }
 
     async fn resume_or_restart_peer_session(
@@ -280,13 +423,14 @@ impl ManagerRunner {
         launch: &SessionLaunch<'_>,
         config: &ResolvedTurnConfig,
         prev_sid: &HarnessSessionId,
+        is_imported_session: bool,
     ) -> Result<PreparedPeerSession, ManagerRunnerError> {
         self.set_run_status(
             launch.conv_id,
             launch.turn_id,
             resuming_harness_status(config.harness.clone()),
         );
-        let resume_spec = build_start_session_spec(config, launch.paths, Some(prev_sid));
+        let resume_spec = build_start_session_spec(config, launch.paths, Some(prev_sid), false);
         let start_rev = self.begin_live_session_commands(launch.conv_id, config.harness.clone());
         match self
             .agentd
@@ -310,6 +454,12 @@ impl ManagerRunner {
             }
             Err(err) => {
                 self.clear_live_session_commands(launch.conv_id);
+                if is_imported_session {
+                    return Err(ManagerRunnerError::Agentd {
+                        operation: "resume imported terminal session",
+                        source: err,
+                    });
+                }
                 debug!(
                     conversation_id = launch.conv_id.as_i64(),
                     error = &err as &dyn Error,
@@ -332,7 +482,7 @@ impl ManagerRunner {
             launch.turn_id,
             starting_harness_status(config.harness.clone()),
         );
-        let fresh_spec = build_start_session_spec(config, launch.paths, None);
+        let fresh_spec = build_start_session_spec(config, launch.paths, None, false);
         let start_rev = self.begin_live_session_commands(launch.conv_id, config.harness.clone());
         let started = match self
             .start_agentd_session(launch.peer_id, fresh_spec, launch.cancel)
@@ -382,7 +532,7 @@ impl ManagerRunner {
             resuming_harness_status(source.harness.clone()),
         );
         let resume_spec =
-            build_start_session_spec(&old_config, launch.paths, Some(source.session_id));
+            build_start_session_spec(&old_config, launch.paths, Some(source.session_id), false);
         match self
             .agentd
             .start_session(
@@ -510,7 +660,8 @@ impl ManagerRunner {
                 launch.turn_id,
                 resuming_harness_status(config.harness.clone()),
             );
-            let resume_spec = build_start_session_spec(config, launch.paths, Some(parent_sid));
+            let resume_spec =
+                build_start_session_spec(config, launch.paths, Some(parent_sid), false);
             let start_rev =
                 self.begin_live_session_commands(launch.conv_id, config.harness.clone());
             let native_fork = match self
@@ -675,6 +826,18 @@ impl ManagerRunner {
     }
 }
 
+pub(super) fn is_untouched_imported_resume(ctx: &TurnContext, source: &HandoffSource<'_>) -> bool {
+    ctx.imported_session.as_ref().is_some_and(|imported| {
+        imported.import_mode == TerminalSessionImportMode::Resume
+            && imported.harness == *source.harness
+            && imported.source_session_id == *source.session_id
+            && ctx
+                .existing_session
+                .as_ref()
+                .is_some_and(|existing| existing.vm_id.is_none())
+    })
+}
+
 pub(super) fn last_substantive_block_id(
     blocks: &[beamshift_core::ledger::Block],
 ) -> Option<beamshift_core::ledger::BlockId> {
@@ -721,12 +884,14 @@ fn build_start_session_spec(
     config: &ResolvedTurnConfig,
     paths: &SessionPaths<'_>,
     resume_session_id: Option<&HarnessSessionId>,
+    fork_on_resume: bool,
 ) -> StartSessionSpec {
     StartSessionSpec {
         harness: config.harness.clone(),
         cwd: paths.cwd.to_owned(),
         session_dir: paths.session_dir.to_owned(),
         resume_session_id: resume_session_id.map(|id| id.as_str().to_owned()),
+        fork_on_resume,
         model: config.model.clone(),
         reasoning_effort: config.effort,
         system_prompt_append: Some(paths.system_prompt.clone()),
@@ -1125,6 +1290,7 @@ mod tests {
                 vm_id: None,
                 updated_at: 1,
             }),
+            imported_session: None,
             parent_session: None,
             parent_last_block_id: None,
             allowed_harnesses: vec![cc, pi],
@@ -1466,6 +1632,7 @@ mod tests {
                 project_dir: None,
             },
             existing_session: None,
+            imported_session: None,
             parent_session: Some(ManagerSessionRecord {
                 conversation_id: ConversationId::new(1),
                 harness: harness.clone(),
@@ -1770,7 +1937,7 @@ mod tests {
             session_dir: &session_dir,
             system_prompt: system_prompt.clone(),
         };
-        let spec = super::build_start_session_spec(&config, &paths, None);
+        let spec = super::build_start_session_spec(&config, &paths, None, false);
         assert_eq!(spec.harness, harness);
         assert_eq!(spec.cwd, "/work/wt-1");
         assert_eq!(spec.session_dir, "/data/sessions/conv-7");
@@ -2077,6 +2244,259 @@ mod tests {
                 .iter()
                 .any(|block| matches!(block.payload, BlockPayload::Status { .. }))
         );
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    fn seed_imported_session_for_runner(
+        fixture: &SessionCompactionFixture,
+        project_slug: &str,
+        harness: &HarnessId,
+        source_session_id: &str,
+        mode: beamshift_core::imported_terminal_session::TerminalSessionImportMode,
+    ) -> Result<(ConversationId, PathBuf), SessionTestError> {
+        use beamshift_core::imported_terminal_session::{
+            ImportTerminalSessionTx, ImportedTerminalSessionStore,
+        };
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+
+        let project_root = fixture.temp_dir.path.join(project_slug);
+        fs::create_dir_all(&project_root)?;
+        let project_id = ProjectId::new(project_slug);
+        let created = fixture.store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: project_slug.to_owned(),
+            root_path: project_root.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(created.id, project_id);
+
+        let outcome =
+            fixture
+                .store
+                .import_terminal_session_conversation(&ImportTerminalSessionTx {
+                    project_id,
+                    worktree_id: None,
+                    harness: harness.clone(),
+                    source_session_id: HarnessSessionId::new(source_session_id),
+                    import_mode: mode,
+                    source_root: project_root.to_string_lossy().into_owned(),
+                    history_truncated: false,
+                    imported_turn_count: 2,
+                    initial_blocks: Vec::new(),
+                })?;
+        Ok((outcome.conversation.id, project_root))
+    }
+
+    fn spawn_fork_ready_peer(
+        mut ws_stream: SessionWsStream,
+        reply_harness: HarnessId,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Some(frame) = ws_stream.next().await {
+                let Ok(ClientMessage::Text(text)) = frame else {
+                    continue;
+                };
+                if let Ok(HostToAgentd::StartSession {
+                    request_id,
+                    session_key,
+                    spec,
+                }) = serde_json::from_str::<HostToAgentd>(text.as_str())
+                {
+                    assert!(spec.fork_on_resume);
+                    assert_eq!(spec.resume_session_id.as_deref(), Some("cc-source-fork"));
+                    if let Ok(payload) = serde_json::to_string(&AgentdToHost::SessionReady {
+                        request_id,
+                        session_key,
+                        session_id: String::from("cc-forked-new-id"),
+                        harness: reply_harness,
+                        commands: Vec::new(),
+                    }) {
+                        let send_res = ws_stream.send(ClientMessage::Text(payload.into())).await;
+                        assert!(send_res.is_ok());
+                    }
+                    break;
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn import_fork_commits_atomically_immediately_on_session_ready()
+    -> Result<(), SessionTestError> {
+        use beamshift_core::imported_terminal_session::{
+            ImportedTerminalSessionStore, TerminalSessionImportMode,
+        };
+        use beamshift_core::manager_session::{ManagerSessionStore, VmId};
+
+        let fixture = SessionCompactionFixture::new("beamshift-import-fork-runner").await?;
+        let cc = HarnessId::parse("cc")?;
+        let (fork_conv_id, project_root) = seed_imported_session_for_runner(
+            &fixture,
+            "proj-import-fork-runner",
+            &cc,
+            "cc-source-fork",
+            TerminalSessionImportMode::Fork,
+        )?;
+
+        let (peer_id, ws_stream) =
+            connect_session_test_peer(&fixture, fork_conv_id, Vec::new()).await?;
+        let peer_task = spawn_fork_ready_peer(ws_stream, cc.clone());
+
+        let fork_ctx = fixture
+            .runner
+            .load_turn_context(fork_conv_id)
+            .await?
+            .ok_or(SessionTestError::Protocol("missing fork turn context"))?;
+        let config = ResolvedTurnConfig {
+            harness: cc,
+            model: String::from("alpha-model"),
+            effort: ReasoningEffortLevel::Medium,
+        };
+        assert!(matches!(
+            super::plan_peer_session_start(
+                &fork_ctx,
+                &config,
+                ForkSupport::Session {
+                    session_dir_copy: false
+                },
+                false,
+                false,
+            ),
+            super::PeerSessionPlan::ImportFork(sid) if sid.as_str() == "cc-source-fork"
+        ));
+
+        let lease = ManagerVmLease {
+            peer_id,
+            vm_id: Some(VmId::new("vm-fork-atomic")),
+            workspace_dir: project_root.clone(),
+            session_dir: fixture.temp_dir.path.join("session-fork-atomic"),
+            mounted_git_dir: None,
+            mounted_project_dir: Some(project_root),
+        };
+        let prepared = fixture
+            .runner
+            .ensure_peer_session(
+                &fork_ctx,
+                &TurnId::new(String::from("turn-fork-1")),
+                &config,
+                &lease,
+                super::PeerSessionOptions::default(),
+                &CancellationToken::new(),
+            )
+            .await?;
+        peer_task.await?;
+        assert!(prepared.commit_session_id.is_none());
+
+        let reloaded_import = fixture
+            .store
+            .get_imported_terminal_session(fork_conv_id)?
+            .ok_or(SessionTestError::Protocol("missing imported record"))?;
+        assert!(!reloaded_import.pending_fork);
+        let reloaded_ms = fixture
+            .store
+            .get_manager_session(fork_conv_id)?
+            .ok_or(SessionTestError::Protocol("missing manager session"))?;
+        assert_eq!(
+            reloaded_ms
+                .harness_session_id
+                .as_ref()
+                .map(HarnessSessionId::as_str),
+            Some("cc-forked-new-id")
+        );
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_imported_resume_propagates_error_without_starting_fresh()
+    -> Result<(), SessionTestError> {
+        use beamshift_agent_protocol::AgentErrorCode;
+        use beamshift_core::imported_terminal_session::TerminalSessionImportMode;
+        use beamshift_core::manager_session::VmId;
+
+        let fixture = SessionCompactionFixture::new("beamshift-import-resume-fail").await?;
+        let cc = HarnessId::parse("cc")?;
+        let (resume_conv_id, project_root) = seed_imported_session_for_runner(
+            &fixture,
+            "proj-import-resume-fail",
+            &cc,
+            "cc-source-resume-fail",
+            TerminalSessionImportMode::Resume,
+        )?;
+        let resume_ctx = fixture
+            .runner
+            .load_turn_context(resume_conv_id)
+            .await?
+            .ok_or(SessionTestError::Protocol("missing resume turn context"))?;
+        let sid = HarnessSessionId::new("cc-source-resume-fail");
+        let handoff = super::HandoffSource {
+            harness: &cc,
+            session_id: &sid,
+        };
+        assert!(super::is_untouched_imported_resume(&resume_ctx, &handoff));
+
+        let (peer_id, mut ws_fail) =
+            connect_session_test_peer(&fixture, resume_conv_id, Vec::new()).await?;
+        let fail_task = tokio::spawn(async move {
+            let mut starts = 0_usize;
+            while let Some(frame) = ws_fail.next().await {
+                let Ok(ClientMessage::Text(text)) = frame else {
+                    continue;
+                };
+                if let Ok(HostToAgentd::StartSession { request_id, .. }) =
+                    serde_json::from_str::<HostToAgentd>(text.as_str())
+                {
+                    starts += 1;
+                    if let Ok(payload) = serde_json::to_string(&AgentdToHost::CommandError {
+                        request_id,
+                        code: AgentErrorCode::Internal,
+                        message: String::from("resume failed"),
+                    }) {
+                        let send_res = ws_fail.send(ClientMessage::Text(payload.into())).await;
+                        assert!(send_res.is_ok());
+                    }
+                    break;
+                }
+            }
+            starts
+        });
+
+        let config = ResolvedTurnConfig {
+            harness: cc,
+            model: String::from("alpha-model"),
+            effort: ReasoningEffortLevel::Medium,
+        };
+        let fail_lease = ManagerVmLease {
+            peer_id,
+            vm_id: Some(VmId::new("vm-resume-fail")),
+            workspace_dir: project_root.clone(),
+            session_dir: fixture.temp_dir.path.join("session-resume-fail"),
+            mounted_git_dir: None,
+            mounted_project_dir: Some(project_root),
+        };
+        let resume_err = fixture
+            .runner
+            .ensure_peer_session(
+                &resume_ctx,
+                &TurnId::new(String::from("turn-resume-fail")),
+                &config,
+                &fail_lease,
+                super::PeerSessionOptions::default(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(
+            resume_err,
+            Err(ManagerRunnerError::Agentd {
+                operation: "resume imported terminal session",
+                ..
+            })
+        ));
+        assert_eq!(fail_task.await?, 1);
 
         fixture.finish().await;
         Ok(())

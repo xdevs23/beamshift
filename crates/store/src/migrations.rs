@@ -1196,4 +1196,26 @@ pub const MIGRATIONS: &[Migration] = &[
         ALTER TABLE subagents ADD COLUMN last_turn_completed INTEGER NOT NULL DEFAULT 0 CHECK (last_turn_completed IN (0, 1));",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(37),
+        name: "create_imported_terminal_sessions",
+        sql: "CREATE TABLE imported_terminal_sessions (
+            conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+            source_session_id TEXT NOT NULL CHECK (length(trim(source_session_id)) > 0),
+            import_mode TEXT NOT NULL CHECK (import_mode IN ('resume', 'fork')),
+            source_root TEXT NOT NULL CHECK (length(trim(source_root)) > 0),
+            pending_fork INTEGER NOT NULL DEFAULT 0 CHECK (pending_fork IN (0, 1)),
+            history_truncated INTEGER NOT NULL DEFAULT 0 CHECK (history_truncated IN (0, 1)),
+            imported_turn_count INTEGER NOT NULL DEFAULT 0 CHECK (imported_turn_count >= 0),
+            created_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_imported_terminal_sessions_lookup
+            ON imported_terminal_sessions(project_id, harness, source_session_id, import_mode);
+        CREATE UNIQUE INDEX idx_imported_terminal_sessions_resume_unique
+            ON imported_terminal_sessions(project_id, harness, source_session_id)
+            WHERE import_mode = 'resume';",
+        disables_foreign_keys: false,
+    },
 ];

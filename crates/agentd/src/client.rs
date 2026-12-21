@@ -918,6 +918,7 @@ mod tests {
             cwd: String::from("/workspace"),
             session_dir: String::from("/sessions"),
             resume_session_id: Some(String::from("sess-1")),
+            fork_on_resume: true,
             model: String::from("model-a"),
             reasoning_effort: ReasoningEffortLevel::High,
             system_prompt_append: Some(String::from("extra")),
@@ -931,6 +932,7 @@ mod tests {
         assert_eq!(mapped.cwd, "/workspace");
         assert_eq!(mapped.session_dir, "/sessions");
         assert_eq!(mapped.resume_session_id.as_deref(), Some("sess-1"));
+        assert!(mapped.fork_on_resume);
         assert_eq!(mapped.model, "model-a");
         assert_eq!(mapped.reasoning_effort, ReasoningEffortLevel::High);
         assert_eq!(mapped.system_prompt_append.as_deref(), Some("extra"));
@@ -967,6 +969,7 @@ mod tests {
                 cwd: String::from("/workspace"),
                 session_dir: String::from("/sessions"),
                 resume_session_id: None,
+                fork_on_resume: false,
                 model: String::from("model-a"),
                 reasoning_effort: ReasoningEffortLevel::High,
                 system_prompt_append: append.map(str::to_owned),

@@ -22,6 +22,7 @@ mod error;
 mod harness_consent;
 mod host_command_error;
 mod host_commands;
+mod imported_terminal_sessions;
 mod ledger;
 mod manager_catalog;
 mod manager_sessions;

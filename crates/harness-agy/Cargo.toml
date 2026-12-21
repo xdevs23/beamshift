@@ -5,11 +5,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+terminal-session-import = [
+    "beamshift-harness/terminal-session-import",
+    "dep:beamshift-confined-fs",
+    "dep:percent-encoding",
+    "dep:rusqlite",
+]
+
 [dependencies]
 beamshift-agent-protocol.workspace = true
+beamshift-confined-fs = { workspace = true, optional = true }
 beamshift-contracts.workspace = true
 beamshift-harness.workspace = true
 beamshift-registry.workspace = true
+percent-encoding = { workspace = true, optional = true }
+rusqlite = { workspace = true, features = ["bundled", "hooks"], optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "process", "rt", "sync"] }

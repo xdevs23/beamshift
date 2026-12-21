@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
 use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
+#[cfg(feature = "terminal-session-import")]
+use beamshift_harness::TerminalSessionStore;
 use beamshift_harness::{
     BoxFuture, ChildProcess, CompactSupport, DriverError, DriverTurnEvent, ForkSupport,
     HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
@@ -23,6 +25,9 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tracing::warn;
 use uuid::Uuid;
+
+#[cfg(feature = "terminal-session-import")]
+use crate::terminal_sessions::CLAUDE_TERMINAL_SESSION_STORE;
 
 const CC_ENTRYPOINTS: &[HarnessEntrypoint] = &[
     HarnessEntrypoint {
@@ -104,6 +109,11 @@ impl HarnessDriver for CcDriver {
             events,
             allow_inline_images,
         ))
+    }
+
+    #[cfg(feature = "terminal-session-import")]
+    fn terminal_session_store(&self) -> Option<&dyn TerminalSessionStore> {
+        Some(&CLAUDE_TERMINAL_SESSION_STORE)
     }
 }
 
@@ -575,7 +585,12 @@ async fn start_claude_session(
         .resume_session_id
         .is_none()
         .then(|| Uuid::new_v4().to_string());
-    let mut child = spawn_claude_live(&program, &spec, generated_session_id.as_deref(), false)?;
+    let mut child = spawn_claude_live(
+        &program,
+        &spec,
+        generated_session_id.as_deref(),
+        spec.fork_on_resume,
+    )?;
     let init_id = "init-1".to_owned();
     let request = ControlRequestOut {
         kind: "control_request",
@@ -2045,6 +2060,7 @@ done
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
             resume_session_id: None,
+            fork_on_resume: false,
             model: String::from("claude-sonnet"),
             reasoning_effort: ReasoningEffortLevel::High,
             system_prompt_append: None,

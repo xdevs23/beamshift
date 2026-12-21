@@ -665,6 +665,7 @@ fn test_spec(
         cwd: cwd.to_owned(),
         session_dir: format!("{cwd}/sessions"),
         resume_session_id: None,
+        fork_on_resume: false,
         model: String::from("mock-model"),
         reasoning_effort: ReasoningEffortLevel::High,
         system_prompt_append: None,

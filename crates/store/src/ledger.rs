@@ -1087,7 +1087,7 @@ fn ensure_worktree_in_project(
     }
 }
 
-fn insert_conversation(
+pub(crate) fn insert_conversation(
     tx: &Transaction<'_>,
     project_id: ProjectId,
     kind: ConversationKind,
@@ -1471,7 +1471,7 @@ fn verify_single_row(operation: &'static str, affected: usize) -> Result<(), Sto
     }
 }
 
-fn query_conversation(
+pub(crate) fn query_conversation(
     connection: &Connection,
     id: ConversationId,
 ) -> Result<Option<Conversation>, StoreError> {

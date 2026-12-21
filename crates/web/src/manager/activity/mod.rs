@@ -5,7 +5,7 @@ mod background_panel;
 mod extract;
 mod filter_bar;
 mod model;
-mod scroll_fade;
+pub(crate) mod scroll_fade;
 mod strip;
 mod subagent_panel;
 #[cfg(test)]

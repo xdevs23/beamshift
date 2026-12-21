@@ -5,7 +5,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::Element;
 
-use crate::icons::{IconGitFork, IconPanelLeftOpen, IconPlus};
+use crate::icons::{IconArrowDown, IconGitFork, IconPanelLeftOpen, IconPlus};
 use crate::manager::railbar::tree::{
     GroupedTree, LocalCalendarBounds, TreeEntry, conversation_preview, conversation_timestamp_ms,
     conversation_title, format_chat_age,
@@ -28,6 +28,7 @@ pub(super) struct SlimRailProps {
     pub(super) calendar_bounds: ReadSignal<Option<LocalCalendarBounds>>,
     pub(super) on_select: Callback<i64>,
     pub(super) on_new_chat: Callback<()>,
+    pub(super) on_import_session: Option<Callback<()>>,
     pub(super) on_expand: Callback<()>,
 }
 
@@ -67,31 +68,12 @@ pub(super) fn SlimRailView(props: SlimRailProps) -> impl IntoView {
 
     view! {
         <div class="flex flex-col items-center h-full pt-2 pb-2.5 gap-1.5">
-            <button
-                type="button"
-                class="w-[30px] h-[30px] rounded-[8px] grid place-items-center text-text-muted hover:bg-dock-hover hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-                aria-label="Expand chat dock"
-                title="Expand chat dock"
-                on:click=move |_| {
-                    preview_target.set(None);
-                    props.on_expand.run(());
-                }
-            >
-                <IconPanelLeftOpen class="!w-[14px] !h-[14px]" />
-            </button>
-
-            <button
-                type="button"
-                class="w-[38px] h-[34px] rounded-[9px] bg-dock-key hover:bg-dock-key-hover shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong)] grid place-items-center text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-                aria-label="New chat"
-                title="New chat (N)"
-                on:click=move |_| {
-                    preview_target.set(None);
-                    props.on_new_chat.run(());
-                }
-            >
-                <IconPlus class="!w-[14px] !h-[14px]" />
-            </button>
+            <SlimRailTopButtons
+                preview_target=preview_target
+                on_expand=props.on_expand
+                on_new_chat=props.on_new_chat
+                on_import_session=props.on_import_session
+            />
 
             <div
                 class="pm-rail-list flex-1 min-h-0 w-full overflow-y-auto overflow-x-visible flex flex-col items-center pt-1 pb-4"
@@ -139,6 +121,59 @@ pub(super) fn SlimRailView(props: SlimRailProps) -> impl IntoView {
                 calendar_bounds=props.calendar_bounds
             />
         </div>
+    }
+}
+
+#[component]
+fn SlimRailTopButtons(
+    preview_target: RwSignal<Option<RailPreviewTarget>>,
+    on_expand: Callback<()>,
+    on_new_chat: Callback<()>,
+    on_import_session: Option<Callback<()>>,
+) -> impl IntoView {
+    view! {
+        <button
+            type="button"
+            class="w-[30px] h-[30px] rounded-[8px] grid place-items-center text-text-muted hover:bg-dock-hover hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+            aria-label="Expand chat dock"
+            title="Expand chat dock"
+            on:click=move |_| {
+                preview_target.set(None);
+                on_expand.run(());
+            }
+        >
+            <IconPanelLeftOpen class="!w-[14px] !h-[14px]" />
+        </button>
+
+        <button
+            type="button"
+            class="w-[38px] h-[34px] rounded-[9px] bg-dock-key hover:bg-dock-key-hover shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong)] grid place-items-center text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+            aria-label="New chat"
+            title="New chat (N)"
+            on:click=move |_| {
+                preview_target.set(None);
+                on_new_chat.run(());
+            }
+        >
+            <IconPlus class="!w-[14px] !h-[14px]" />
+        </button>
+
+        {on_import_session.map(|on_import| {
+            view! {
+                <button
+                    type="button"
+                    class="w-[38px] h-[34px] rounded-[9px] bg-transparent hover:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] grid place-items-center text-text-muted hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                    aria-label="Import terminal session"
+                    title="Import CLI session"
+                    on:click=move |_| {
+                        preview_target.set(None);
+                        on_import.run(());
+                    }
+                >
+                    <IconArrowDown class="!w-[14px] !h-[14px]" />
+                </button>
+            }
+        })}
     }
 }
 

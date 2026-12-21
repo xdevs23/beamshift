@@ -544,20 +544,38 @@ pub(crate) async fn open_initial_thread(
         .as_deref()
         .and_then(non_empty_trimmed)
     {
-        child.send_json(&JsonRpcRequestOut {
-            id: request_id,
-            method: "thread/resume",
-            params: ThreadResumeParams {
-                thread_id,
-                exclude_turns: true,
-                cwd: spec.cwd.clone(),
-                model,
-                approval_policy: APPROVAL_POLICY_NEVER,
-                sandbox,
-                developer_instructions,
-                config,
-            },
-        })?;
+        if spec.fork_on_resume {
+            child.send_json(&JsonRpcRequestOut {
+                id: request_id,
+                method: "thread/fork",
+                params: ThreadForkParams {
+                    thread_id,
+                    last_turn_id: None,
+                    exclude_turns: true,
+                    cwd: spec.cwd.clone(),
+                    model,
+                    approval_policy: APPROVAL_POLICY_NEVER,
+                    sandbox,
+                    developer_instructions,
+                    config,
+                },
+            })?;
+        } else {
+            child.send_json(&JsonRpcRequestOut {
+                id: request_id,
+                method: "thread/resume",
+                params: ThreadResumeParams {
+                    thread_id,
+                    exclude_turns: true,
+                    cwd: spec.cwd.clone(),
+                    model,
+                    approval_policy: APPROVAL_POLICY_NEVER,
+                    sandbox,
+                    developer_instructions,
+                    config,
+                },
+            })?;
+        }
     } else {
         child.send_json(&JsonRpcRequestOut {
             id: request_id,

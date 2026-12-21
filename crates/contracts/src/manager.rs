@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::DraftKindWire;
 use crate::attachments::AttachmentBlockDto;
 use crate::harness::HarnessId;
+use crate::terminal_import::ImportedSessionOriginDto;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -605,6 +606,8 @@ pub struct ManagerConversationDto {
     pub worktree_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_origin: Option<ImportedSessionOriginDto>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1364,6 +1367,7 @@ mod tests {
                 is_running: false,
                 worktree_id: None,
                 worktree_branch: None,
+                imported_origin: None,
             },
             command_block_id: 12,
         };

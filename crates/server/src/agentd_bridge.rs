@@ -2332,6 +2332,7 @@ mod tests {
             cwd: cwd.to_owned(),
             session_dir: format!("{cwd}/sessions"),
             resume_session_id: None,
+            fork_on_resume: false,
             model: String::from("test-model"),
             reasoning_effort: ReasoningEffortLevel::High,
             system_prompt_append: None,

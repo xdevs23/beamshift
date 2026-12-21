@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use beamshift_contracts::{
@@ -11,7 +12,9 @@ use beamshift_contracts::{
 use beamshift_core::harness_consent::{HarnessConsentStore, StoredHarnessConsent};
 use beamshift_core::manager_catalog::CatalogCommand;
 use beamshift_harness::{
-    CompactSupport, ForkSupport, HarnessDescriptor, HarnessLayer, normalize_slash_commands,
+    CompactSupport, DiscoveredTerminalSession, ForkSupport, HarnessDescriptor, HarnessLayer,
+    ImportedSessionVmMount, ImportedSessionVmMountRequest, TerminalSessionDiscoveryEnv,
+    TerminalSessionError, TerminalSessionTranscript, normalize_slash_commands,
 };
 use beamshift_store::{SqliteStore, StoreError};
 
@@ -95,6 +98,71 @@ impl HarnessPolicy {
     pub fn display_name<'a>(&self, id: &'a HarnessId) -> &'a str {
         self.descriptor(id)
             .map_or_else(|| id.as_str(), |desc| desc.display_name)
+    }
+
+    #[must_use]
+    pub fn short_label<'a>(&self, id: &'a HarnessId) -> &'a str {
+        self.descriptor(id)
+            .map_or_else(|| id.as_str(), |desc| desc.short_label)
+    }
+
+    #[must_use]
+    pub fn discover_terminal_sessions(
+        &self,
+        project_paths: &[PathBuf],
+        env: &TerminalSessionDiscoveryEnv,
+        harness_filter: Option<&HarnessId>,
+    ) -> Vec<DiscoveredTerminalSession> {
+        self.layer
+            .discover_terminal_sessions(project_paths, env, harness_filter)
+    }
+
+    #[must_use]
+    pub fn find_terminal_session(
+        &self,
+        harness: &HarnessId,
+        project_paths: &[PathBuf],
+        session_id: &str,
+        env: &TerminalSessionDiscoveryEnv,
+    ) -> Option<DiscoveredTerminalSession> {
+        self.layer
+            .find_terminal_session(harness, project_paths, session_id, env)
+    }
+
+    pub fn read_terminal_session_transcript(
+        &self,
+        session: &DiscoveredTerminalSession,
+    ) -> Result<TerminalSessionTranscript, TerminalSessionError> {
+        self.layer.read_terminal_session_transcript(session)
+    }
+
+    pub fn prepare_imported_session_fork(
+        &self,
+        session: &DiscoveredTerminalSession,
+        conversation_session_dir: &Path,
+    ) -> Result<PathBuf, TerminalSessionError> {
+        self.layer
+            .prepare_imported_session_fork(session, conversation_session_dir)
+    }
+
+    #[must_use]
+    pub fn imported_session_vm_mount(
+        &self,
+        harness: &HarnessId,
+        request: &ImportedSessionVmMountRequest<'_>,
+    ) -> Option<ImportedSessionVmMount> {
+        self.layer.imported_session_vm_mount(harness, request)
+    }
+
+    #[must_use]
+    pub fn allowed_terminal_session_source_roots(
+        &self,
+        harness: &HarnessId,
+        project_paths: &[PathBuf],
+        env: &TerminalSessionDiscoveryEnv,
+    ) -> Vec<PathBuf> {
+        self.layer
+            .allowed_terminal_session_source_roots(harness, project_paths, env)
     }
 
     #[must_use]

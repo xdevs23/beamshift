@@ -16,14 +16,18 @@ use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
     ApiErrorResponse, CreateManagerConversationRequest, CreateManagerConversationResponse,
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
-    HarnessId, ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse,
-    ManagerConversationSettingsDto, SendManagerMessageRequest, SendManagerMessageResponse,
-    SendSlashCommandRequest, SendSlashCommandResponse, SetManagerBoardNotificationsRequest,
-    SlashCommandDescriptor, StopManagerConversationResponse, UpdateManagerSettingsRequest,
-    UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse, normalize_slash_command_name,
+    HarnessId, ImportedSessionOriginDto, ManagerCatalogResponse, ManagerConversationDto,
+    ManagerConversationResponse, ManagerConversationSettingsDto, SendManagerMessageRequest,
+    SendManagerMessageResponse, SendSlashCommandRequest, SendSlashCommandResponse,
+    SetManagerBoardNotificationsRequest, SlashCommandDescriptor, StopManagerConversationResponse,
+    TerminalSessionImportModeWire, UpdateManagerSettingsRequest, UpdateSessionWorktreeRequest,
+    UpdateSessionWorktreeResponse, normalize_slash_command_name,
 };
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::change::ChangeTopic;
+use beamshift_core::imported_terminal_session::{
+    ImportedTerminalSessionStore, TerminalSessionImportMode,
+};
 use beamshift_core::ledger::{
     Awaiting, Block, BlockId, BlockPayload, BlockRef, CasOutcome, Conversation, ConversationId,
     ConversationKind, DemotedQueuedMessage, ForkContinuation, LedgerStore, NewBlock, ObservedState,
@@ -65,8 +69,8 @@ use crate::manager_conversation::{
 };
 use crate::manager_records::{
     active_conversation_config, blocks_to_dtos, config_to_dto, conversation_to_dto,
-    conversation_to_dto_with_details, conversation_to_dto_with_worktree, queued_record_to_dto,
-    stored_config_to_conversation_config, streaming_tail_to_dto,
+    conversation_to_dto_full, conversation_to_dto_with_details, conversation_to_dto_with_worktree,
+    queued_record_to_dto, stored_config_to_conversation_config, streaming_tail_to_dto,
 };
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::{CatalogRefreshError, ConversationDirScope, ManagerVmPool};
@@ -750,6 +754,7 @@ fn load_conversation_response_sync(
         )?,
         None => Vec::new(),
     };
+    let imported_origins = load_imported_origins_map(store, harnesses, project_id, kind)?;
     let to_dto = |conv: Conversation| {
         let summary = summaries.get(&conv.id);
         let has_streaming_tails = summary.is_some_and(|item| item.has_streaming_tails);
@@ -765,7 +770,14 @@ fn load_conversation_response_sync(
             .and_then(|wt_id| worktree_branches.get(wt_id))
             .cloned()
             .flatten();
-        conversation_to_dto_with_details(conv, summary, conv_running, worktree_branch)
+        let imported_origin = imported_origins.get(&conv.id).cloned();
+        conversation_to_dto_full(
+            conv,
+            summary,
+            conv_running,
+            worktree_branch,
+            imported_origin,
+        )
     };
     Ok(ManagerConversationResponse {
         conversations: conversations.into_iter().map(&to_dto).collect(),
@@ -784,6 +796,40 @@ fn load_conversation_response_sync(
         recovery: payload.recovery,
         owning_vm: None,
     })
+}
+
+fn load_imported_origins_map(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    project_id: &ProjectId,
+    kind: ConversationKind,
+) -> Result<HashMap<ConversationId, ImportedSessionOriginDto>, ManagerApiError> {
+    if kind != ConversationKind::Coding {
+        return Ok(HashMap::new());
+    }
+    store
+        .list_imported_terminal_sessions_for_project(project_id)
+        .map_err(|err| ManagerApiError::from_store(&err))?
+        .into_iter()
+        .map(|record| {
+            let harness_label = harnesses.display_name(&record.harness).to_owned();
+            let mode = match record.import_mode {
+                TerminalSessionImportMode::Resume => TerminalSessionImportModeWire::Resume,
+                TerminalSessionImportMode::Fork => TerminalSessionImportModeWire::Fork,
+            };
+            Ok((
+                record.conversation_id,
+                ImportedSessionOriginDto {
+                    harness: record.harness,
+                    harness_label,
+                    source_session_id: record.source_session_id.into_inner(),
+                    mode,
+                    history_truncated: record.history_truncated,
+                    imported_turn_count: record.imported_turn_count,
+                },
+            ))
+        })
+        .collect()
 }
 
 pub async fn create_conversation(

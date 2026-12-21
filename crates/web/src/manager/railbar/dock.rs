@@ -5,7 +5,9 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlInputElement;
 
-use crate::icons::{IconClose, IconPanelLeftClose, IconPlus, IconRotateCcw, IconSearch};
+use crate::icons::{
+    IconArrowDown, IconClose, IconPanelLeftClose, IconPlus, IconRotateCcw, IconSearch,
+};
 use crate::manager::railbar::chat_list::{ChatListProps, ChatListView};
 use crate::manager::railbar::delete_flow::RailbarDeleteController;
 use crate::manager::railbar::focus_html_element;
@@ -20,6 +22,7 @@ pub(super) struct DockExpandedProps {
     pub(super) search_query: RwSignal<String>,
     pub(super) search_input_ref: NodeRef<Input>,
     pub(super) on_new_chat: Callback<()>,
+    pub(super) on_import_session: Option<Callback<()>>,
     pub(super) on_collapse: Callback<()>,
 }
 
@@ -125,21 +128,38 @@ fn DockHeader(props: DockExpandedProps) -> impl IntoView {
 fn DockControls(props: DockExpandedProps) -> impl IntoView {
     view! {
         <div class="px-[10px] pb-2 flex flex-col gap-2 flex-none">
-            <button
-                type="button"
-                data-thread-switcher-trigger="true"
-                class="w-full h-[35px] px-[11px] rounded-[9px] bg-dock-key hover:bg-dock-key-hover active:translate-y-[0.5px] shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong),0_2px_6px_-3px_var(--shade)] flex items-center gap-2 text-[12.8px] font-[560] text-text-strong transition-[background-color,transform] duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-                on:click=move |_| props.on_new_chat.run(())
-            >
-                <IconPlus class="!w-[14px] !h-[14px]" />
-                <span>"New chat"</span>
-                <span
-                    class="ml-auto min-w-[19px] h-[19px] px-[5px] rounded-[5px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--dock-border)] font-mono text-[10.5px] font-medium text-text-muted grid place-items-center"
-                    aria-hidden="true"
+            <div class="flex items-center gap-1.5">
+                <button
+                    type="button"
+                    data-thread-switcher-trigger="true"
+                    class="flex-1 min-w-0 h-[35px] px-[11px] rounded-[9px] bg-dock-key hover:bg-dock-key-hover active:translate-y-[0.5px] shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong),0_2px_6px_-3px_var(--shade)] flex items-center gap-2 text-[12.8px] font-[560] text-text-strong transition-[background-color,transform] duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                    on:click=move |_| props.on_new_chat.run(())
                 >
-                    "N"
-                </span>
-            </button>
+                    <IconPlus class="!w-[14px] !h-[14px] flex-none" />
+                    <span class="truncate">"New chat"</span>
+                    <Show when=move || props.on_import_session.is_none()>
+                        <span
+                            class="ml-auto min-w-[19px] h-[19px] px-[5px] rounded-[5px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--dock-border)] font-mono text-[10.5px] font-medium text-text-muted grid place-items-center"
+                            aria-hidden="true"
+                        >
+                            "N"
+                        </span>
+                    </Show>
+                </button>
+                {props.on_import_session.map(|on_import| {
+                    view! {
+                        <button
+                            type="button"
+                            title="Import a CLI session into headless chat"
+                            class="h-[35px] px-2.5 rounded-[9px] bg-transparent hover:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] inline-flex items-center justify-center gap-[5px] text-[12.4px] font-[540] text-text hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                            on:click=move |_| on_import.run(())
+                        >
+                            <IconArrowDown class="!w-[13.5px] !h-[13.5px]" />
+                            <span>"Import"</span>
+                        </button>
+                    }
+                })}
+            </div>
 
             <Show when=move || props.active_count.get() != 0>
                 <div

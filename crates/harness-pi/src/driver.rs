@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescriptor};
+#[cfg(feature = "terminal-session-import")]
+use beamshift_harness::TerminalSessionStore;
 use beamshift_harness::{
     BoxFuture, ChildProcess, CompactSupport, DriverError, DriverTurnEvent, ForkSupport,
     HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
@@ -21,6 +23,9 @@ use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
+
+#[cfg(feature = "terminal-session-import")]
+use crate::terminal_sessions::PI_TERMINAL_SESSION_STORE;
 
 const PI_ENTRYPOINTS: &[HarnessEntrypoint] = &[HarnessEntrypoint {
     id: "pi",
@@ -99,6 +104,11 @@ impl HarnessDriver for PiDriver {
             ImagePromptSupport::Always
         );
         Box::pin(start_pi_session(spec, program, events, allow_inline_images))
+    }
+
+    #[cfg(feature = "terminal-session-import")]
+    fn terminal_session_store(&self) -> Option<&dyn TerminalSessionStore> {
+        Some(&PI_TERMINAL_SESSION_STORE)
     }
 }
 
@@ -679,7 +689,8 @@ async fn start_pi_session(
             session_id: String::new(),
         },
     };
-    let session_id = if !parsed_state.session_id.is_empty() {
+    let should_fork = spec.fork_on_resume && spec.resume_session_id.is_some();
+    let mut session_id = if !parsed_state.session_id.is_empty() {
         parsed_state.session_id
     } else if let Some(resume_id) = spec.resume_session_id {
         resume_id
@@ -689,6 +700,23 @@ async fn start_pi_session(
             message: "pi get_state response did not contain sessionId".to_owned(),
         });
     };
+
+    if should_fork {
+        match fork_or_clone_pi_session(&mut child, &mut rpc_ids, None).await {
+            Ok(Some(cloned_id)) if cloned_id != session_id => session_id = cloned_id,
+            Ok(_) => {
+                child.terminate().await;
+                return Err(DriverError::Protocol {
+                    message: "pi clone did not produce a new session id for fork_on_resume"
+                        .to_owned(),
+                });
+            }
+            Err(err) => {
+                child.terminate().await;
+                return Err(err);
+            }
+        }
+    }
 
     let commands = if spec.disable_tools {
         normalize_slash_commands(Vec::new(), PI_DESCRIPTOR.capabilities.compact)
@@ -725,6 +753,52 @@ async fn start_pi_session(
         commands,
         handle: LiveSessionHandle::new(cmd_tx, task),
     })
+}
+
+async fn fork_or_clone_pi_session(
+    child: &mut ChildProcess,
+    rpc_ids: &mut PiRpcIdAllocator,
+    target_entry_id: Option<String>,
+) -> Result<Option<String>, DriverError> {
+    let req_id = rpc_ids.next("fork");
+    if let Some(entry_id) = target_entry_id {
+        let cmd = ForkCommand {
+            id: req_id.clone(),
+            kind: "fork",
+            entry_id,
+        };
+        child.send_json(&cmd)?;
+    } else {
+        let cmd = SimpleRpcCommand {
+            id: req_id.clone(),
+            kind: "clone",
+        };
+        child.send_json(&cmd)?;
+    }
+    let data = wait_pi_response(child, &req_id).await?;
+    let cloned_sid = data
+        .and_then(|val| serde_json::from_value::<PiForkOrCloneData>(val).ok())
+        .and_then(|res| res.session_id)
+        .filter(|sid| !sid.is_empty());
+    if cloned_sid.is_some() {
+        return Ok(cloned_sid);
+    }
+    let post_state_id = rpc_ids.next("state");
+    let post_state_req = SimpleRpcCommand {
+        id: post_state_id.clone(),
+        kind: "get_state",
+    };
+    child.send_json(&post_state_req)?;
+    let post_state_data = wait_pi_response(child, &post_state_id).await?;
+    let state: PiStateData = match post_state_data {
+        Some(val) => {
+            serde_json::from_value(val).map_err(|source| DriverError::Deserialize { source })?
+        }
+        None => PiStateData {
+            session_id: String::new(),
+        },
+    };
+    Ok((!state.session_id.is_empty()).then_some(state.session_id))
 }
 
 fn emit_turn_event(events: &dyn TurnEventSink, turn_id: &str, event: HarnessTurnEvent) {
@@ -954,50 +1028,10 @@ impl PiSessionActor {
         if self.active_turn.is_some() {
             return Err(DriverError::TurnAlreadyRunning);
         }
-        let req_id = self.alloc_rpc_id("fork");
-        if let Some(entry_id) = target_entry_id {
-            let cmd = ForkCommand {
-                id: req_id.clone(),
-                kind: "fork",
-                entry_id,
-            };
-            self.child.send_json(&cmd)?;
-        } else {
-            let cmd = SimpleRpcCommand {
-                id: req_id.clone(),
-                kind: "clone",
-            };
-            self.child.send_json(&cmd)?;
-        }
-        let data = wait_pi_response(&mut self.child, &req_id).await?;
-        let parsed_sid = data
-            .and_then(|val| serde_json::from_value::<PiForkOrCloneData>(val).ok())
-            .and_then(|res| res.session_id)
-            .filter(|sid| !sid.is_empty());
-
-        let new_session_id = if let Some(sid) = parsed_sid {
-            sid
-        } else {
-            let state_id = self.alloc_rpc_id("state");
-            let state_cmd = SimpleRpcCommand {
-                id: state_id.clone(),
-                kind: "get_state",
-            };
-            self.child.send_json(&state_cmd)?;
-            let state_data = wait_pi_response(&mut self.child, &state_id).await?;
-            let state: PiStateData = match state_data {
-                Some(val) => serde_json::from_value(val)
-                    .map_err(|source| DriverError::Deserialize { source })?,
-                None => PiStateData {
-                    session_id: String::new(),
-                },
-            };
-            if state.session_id.is_empty() {
-                self.session_id.clone()
-            } else {
-                state.session_id
-            }
-        };
+        let new_session_id =
+            fork_or_clone_pi_session(&mut self.child, &mut self.rpc_ids, target_entry_id)
+                .await?
+                .unwrap_or_else(|| self.session_id.clone());
         self.session_id.clone_from(&new_session_id);
         Ok(new_session_id)
     }
@@ -1892,6 +1926,7 @@ done
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
             resume_session_id: None,
+            fork_on_resume: false,
             model: String::from("demo/m1"),
             reasoning_effort: ReasoningEffortLevel::None,
             system_prompt_append: None,
@@ -1988,6 +2023,7 @@ done
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
             resume_session_id: None,
+            fork_on_resume: false,
             model: String::from("demo/m1"),
             reasoning_effort: ReasoningEffortLevel::High,
             system_prompt_append: None,
@@ -2009,6 +2045,89 @@ done
         assert!(recorded_args.contains("run_workflow"));
         assert!(recorded_args.contains("subagent_*"));
         assert!(!recorded_args.contains("complete all work directly"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_pi_session_clones_on_fork_on_resume_and_fails_if_no_new_session_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::SessionStartSpec;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-pi-fork-resume-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+
+        let ok_script = dir.join("fake-pi-clone-ok");
+        fs::write(
+            &ok_script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{"type":"response","id":"state-1","success":true,"data":{"sessionId":"pi-orig-1"}}'
+      ;;
+    *'"type":"clone"'*)
+      printf '%s\n' '{"type":"response","id":"fork-2","success":true,"data":{"sessionId":"pi-cloned-2"}}'
+      ;;
+    *'"type":"get_commands"'*)
+      printf '%s\n' '{"type":"response","id":"commands-3","success":true,"data":{"commands":[]}}'
+      ;;
+  esac
+done
+"#,
+        )?;
+        fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755))?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("pi")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: Some(String::from("pi-orig-1")),
+            fork_on_resume: true,
+            model: String::from("demo/m1"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            disable_subagents: false,
+            disable_tools: false,
+        };
+        let started =
+            super::start_pi_session(spec.clone(), ok_script.into_os_string(), sink, false).await?;
+        assert_eq!(started.session_id, "pi-cloned-2");
+        started.handle.close().await?;
+        assert!(rx.try_recv().is_err());
+
+        let stale_script = dir.join("fake-pi-clone-stale");
+        fs::write(
+            &stale_script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"response","id":"%s","success":true,"data":{"sessionId":"pi-orig-1"}}\n' "$id"
+      ;;
+    *'"type":"clone"'*)
+      printf '%s\n' '{"type":"response","id":"fork-2","success":true,"data":{}}'
+      ;;
+  esac
+done
+"#,
+        )?;
+        fs::set_permissions(&stale_script, fs::Permissions::from_mode(0o755))?;
+
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let sink2: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx2));
+        let err = super::start_pi_session(spec, stale_script.into_os_string(), sink2, false).await;
+        assert!(rx2.try_recv().is_err());
+        fs::remove_dir_all(&dir)?;
+        assert!(matches!(err, Err(DriverError::Protocol { .. })));
         Ok(())
     }
 }

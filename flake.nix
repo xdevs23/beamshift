@@ -1026,10 +1026,10 @@ font.save(sys.argv[2])
               emit_ro_share() {
                 local path="$1"
                 local mount_point="$2"
-                case "$path" in
+                case "$path$mount_point" in
                   *$'\t'*|*$'\n'*|*$'\r'*)
                     echo "beamshift-manager-launch: refusing mount path with control characters for $mount_point" >&2
-                    return 0
+                    return 1
                     ;;
                 esac
                 printf 'share\t%s\t%s\tro\n' "$path" "$mount_point"
@@ -1037,13 +1037,24 @@ font.save(sys.argv[2])
               emit_rw_share() {
                 local path="$1"
                 local mount_point="$2"
-                case "$path" in
+                case "$path$mount_point" in
                   *$'\t'*|*$'\n'*|*$'\r'*)
                     echo "beamshift-manager-launch: refusing mount path with control characters for $mount_point" >&2
-                    return 0
+                    return 1
                     ;;
                 esac
                 printf 'share\t%s\t%s\trw\n' "$path" "$mount_point"
+              }
+              emit_rw_rule() {
+                local dst="$1"
+                local src="$2"
+                case "$dst$src" in
+                  *$'\t'*|*$'\n'*|*$'\r'*)
+                    echo "beamshift-manager-launch: refusing rule path with control characters" >&2
+                    return 1
+                    ;;
+                esac
+                printf 'rule\trw\t%s\t%s\n' "$dst" "$src"
               }
               if [ -n "''${BEAMSHIFT_MANAGER_GIT_DIR-}" ] && [ -d "$BEAMSHIFT_MANAGER_GIT_DIR" ]; then
                 emit_ro_share "$BEAMSHIFT_MANAGER_GIT_DIR" /repo.git
@@ -1056,6 +1067,56 @@ font.save(sys.argv[2])
               fi
               if [ -n "''${BEAMSHIFT_MANAGER_SESSION_DIR-}" ] && [ -d "$BEAMSHIFT_MANAGER_SESSION_DIR" ]; then
                 emit_rw_share "$BEAMSHIFT_MANAGER_SESSION_DIR" "$BEAMSHIFT_MANAGER_SESSION_DIR"
+              fi
+              if [ -n "''${BEAMSHIFT_IMPORT_SHARE_SRC-}" ] || [ -n "''${BEAMSHIFT_IMPORT_SHARE_DST-}" ]; then
+                if [ -z "''${BEAMSHIFT_IMPORT_SHARE_SRC-}" ] || [ -z "''${BEAMSHIFT_IMPORT_SHARE_DST-}" ]; then
+                  echo "beamshift-manager-launch: incomplete BEAMSHIFT_IMPORT_SHARE env" >&2
+                  exit 1
+                fi
+                case "$BEAMSHIFT_IMPORT_SHARE_DST" in
+                  /*) ;;
+                  *)
+                    echo "beamshift-manager-launch: BEAMSHIFT_IMPORT_SHARE_DST must be absolute" >&2
+                    exit 1
+                    ;;
+                esac
+                if [ -L "$BEAMSHIFT_IMPORT_SHARE_SRC" ] || [ ! -d "$BEAMSHIFT_IMPORT_SHARE_SRC" ]; then
+                  echo "beamshift-manager-launch: BEAMSHIFT_IMPORT_SHARE_SRC is missing or not a real directory" >&2
+                  exit 1
+                fi
+                emit_rw_share "$BEAMSHIFT_IMPORT_SHARE_SRC" "$BEAMSHIFT_IMPORT_SHARE_DST"
+              fi
+              if [ -n "''${BEAMSHIFT_IMPORT_RULE_COUNT-}" ]; then
+                case "$BEAMSHIFT_IMPORT_RULE_COUNT" in
+                  ""|0|*[!0-9]*)
+                    echo "beamshift-manager-launch: invalid BEAMSHIFT_IMPORT_RULE_COUNT" >&2
+                    exit 1
+                    ;;
+                esac
+                i=0
+                while [ "$i" -lt "$BEAMSHIFT_IMPORT_RULE_COUNT" ]; do
+                  dst_var="BEAMSHIFT_IMPORT_RULE_DST_$i"
+                  src_var="BEAMSHIFT_IMPORT_RULE_SRC_$i"
+                  dst="''${!dst_var-}"
+                  src="''${!src_var-}"
+                  if [ -z "$dst" ] || [ -z "$src" ]; then
+                    echo "beamshift-manager-launch: missing BEAMSHIFT_IMPORT_RULE entry $i" >&2
+                    exit 1
+                  fi
+                  case "$dst" in
+                    /*) ;;
+                    *)
+                      echo "beamshift-manager-launch: BEAMSHIFT_IMPORT_RULE_DST_$i must be absolute" >&2
+                      exit 1
+                      ;;
+                  esac
+                  if [ -L "$src" ] || { [ ! -f "$src" ] && [ ! -d "$src" ]; }; then
+                    echo "beamshift-manager-launch: BEAMSHIFT_IMPORT_RULE_SRC_$i is missing or invalid" >&2
+                    exit 1
+                  fi
+                  emit_rw_rule "$dst" "$src"
+                  i=$((i + 1))
+                done
               fi
             '';
           };

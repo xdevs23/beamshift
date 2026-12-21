@@ -1967,7 +1967,10 @@ body[data-dragging-project] * {
     .pane-tab-close,
     .pane-icon-btn,
     .cross-project-jump,
-    .sidepane-dock-pill {
+    .sidepane-dock-pill,
+    .bs-import-icon-btn,
+    .bs-import-copy-id-btn,
+    .bs-import-btn-primary {
       transition: none !important;
     }
     .bs-shimmer-live {
@@ -2026,6 +2029,266 @@ body[data-dragging-project] * {
   @media (prefers-reduced-motion: no-preference) {
     .css-spinner {
       animation: spinner-cutout-sweep var(--spinner-duration, 0.85s) linear infinite;
+    }
+  }
+
+  .imported-banner {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text);
+  }
+
+  .bs-import-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 75;
+    background: color-mix(in oklch, var(--canvas) 54%, transparent);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 76px 24px 28px;
+  }
+
+  .bs-import-sheet {
+    width: min(860px, 100%);
+    height: min(600px, 100%);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .bs-import-sheet-head {
+    padding: 12px 14px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--divider);
+    flex: none;
+  }
+
+  .bs-import-head-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .bs-import-icon-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 7.5px;
+    display: grid;
+    place-items: center;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: background-color 130ms ease, color 130ms ease;
+  }
+  .bs-import-icon-btn:hover {
+    background: var(--dock-hover);
+    color: var(--text-strong);
+  }
+  .bs-import-icon-btn:disabled {
+    cursor: default;
+    opacity: 0.45;
+  }
+
+  .bs-import-split {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 356px minmax(0, 1fr);
+    overflow: hidden;
+  }
+
+  .bs-import-list-pane {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-right: 1px solid var(--divider);
+  }
+
+  .bs-import-list-body {
+    padding: 8px 10px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .bs-import-group-label {
+    padding: 2px 8px 4px;
+    font-size: 11.5px;
+    font-weight: 580;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .bs-import-row {
+    width: 100%;
+    padding: 8px 10px;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    cursor: pointer;
+  }
+  .bs-import-row.is-selected {
+    background: var(--dock-active);
+    box-shadow:
+      inset 0 1px 0 0 var(--specular),
+      inset 0 0 0 1px var(--dock-active-ring);
+  }
+
+  .bs-import-detail-pane {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .bs-import-mobile-back {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--divider);
+    flex: none;
+  }
+
+  .bs-import-copy-id-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: var(--dock-seg-well);
+    box-shadow: inset 0 0 0 1px var(--border);
+    font-family: var(--font-mono);
+    font-size: 11.2px;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: color 130ms ease, background-color 130ms ease;
+  }
+  .bs-import-copy-id-btn:hover {
+    color: var(--text-strong);
+    background: var(--dock-hover);
+  }
+
+  .bs-import-tx-turn {
+    padding: 9px 11px;
+    border-radius: 9px;
+    background: var(--dock-seg-well);
+    box-shadow: inset 0 0 0 1px var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .bs-import-detail-footer {
+    padding: 11px 18px;
+    border-top: 1px solid var(--divider);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    flex: none;
+    background: color-mix(in oklch, var(--dock-fill-solid) 65%, transparent);
+  }
+
+  .bs-import-btn-quiet {
+    height: 32px;
+    padding: 0 11px;
+    border-radius: 8.5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 540;
+    color: var(--text);
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+    cursor: pointer;
+  }
+  .bs-import-btn-quiet:hover {
+    background: var(--surface-hi);
+  }
+  .bs-import-btn-quiet:disabled {
+    cursor: default;
+    opacity: 0.45;
+  }
+
+  .bs-import-btn-primary {
+    height: 32px;
+    padding: 0 13px;
+    border-radius: 8.5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.6px;
+    font-weight: 600;
+    background: var(--brand);
+    color: var(--on-brand);
+    cursor: pointer;
+    transition: opacity 140ms ease;
+  }
+  .bs-import-btn-primary:hover {
+    opacity: 0.9;
+  }
+  .bs-import-btn-primary:disabled {
+    cursor: default;
+    opacity: 0.45;
+  }
+
+  @media (max-width: 767px) {
+    .bs-import-scrim {
+      padding: 0;
+      align-items: stretch;
+    }
+    .bs-import-sheet {
+      width: 100%;
+      height: 100%;
+      border-radius: 0;
+    }
+    .bs-import-sheet-head {
+      padding: max(10px, env(safe-area-inset-top, 0px)) 12px 10px;
+      gap: 8px;
+    }
+    .bs-import-head-controls {
+      width: 100%;
+    }
+    .bs-import-head-controls .bs-search-field {
+      flex: 1;
+      min-width: 120px;
+    }
+    .bs-import-head-controls .bs-search-field input {
+      width: 100%;
+    }
+    .bs-import-split {
+      grid-template-columns: 1fr;
+    }
+    .bs-import-list-pane {
+      border-right: 0;
+    }
+    .bs-import-sheet.is-mobile-detail .bs-import-list-pane {
+      display: none;
+    }
+    .bs-import-sheet:not(.is-mobile-detail) .bs-import-detail-pane {
+      display: none;
+    }
+    .bs-import-mobile-back {
+      display: flex;
+    }
+    .bs-import-detail-footer {
+      padding-bottom: max(11px, env(safe-area-inset-bottom, 0px));
     }
   }
 }

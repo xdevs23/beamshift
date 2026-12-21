@@ -371,6 +371,8 @@ pub struct StartSessionSpec {
     pub session_dir: String,
     #[serde(default)]
     pub resume_session_id: Option<String>,
+    #[serde(default)]
+    pub fork_on_resume: bool,
     pub model: String,
     pub reasoning_effort: ReasoningEffortLevel,
     #[serde(default)]
@@ -719,6 +721,7 @@ mod tests {
             cwd: String::from("/workspace/sub"),
             session_dir: String::from("/sessions/sub"),
             resume_session_id: Some(String::from("sess-prev")),
+            fork_on_resume: false,
             model: String::from("model-x"),
             reasoning_effort: ReasoningEffortLevel::High,
             system_prompt_append: Some(String::from("subagent instructions")),

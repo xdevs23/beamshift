@@ -192,6 +192,7 @@ fn default_session_spec(
         cwd: ws.root.to_string_lossy().into_owned(),
         session_dir: ws.root.to_string_lossy().into_owned(),
         resume_session_id,
+        fork_on_resume: false,
         model: "gpt-6.1-sol".to_owned(),
         reasoning_effort: ReasoningEffortLevel::High,
         system_prompt_append: Some("Be concise.".to_owned()),
@@ -1558,5 +1559,52 @@ done
     assert!(wire.contains(r#""features.multi_agent":false"#));
     assert!(wire.contains(r#""features.multi_agent_v2":false"#));
     assert!(wire.contains(&sub_creds.to_string_lossy().into_owned()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn start_codex_session_uses_thread_fork_when_fork_on_resume_is_set() -> Result<(), TestError>
+{
+    let ws = TempWorkspace::new("beamshift-codex-fork-resume")?;
+    let wire_log = ws.root.join("wire.log");
+    let script = ws.write_script(
+        "fake-codex",
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"id":1,"result":{{"userAgent":"fake-codex"}}}}'
+      ;;
+    *'"method":"thread/fork"'*)
+      printf '%s\n' '{{"id":2,"result":{{"thread":{{"id":"th-forked-9"}}}}}}'
+      ;;
+    *'"method":"skills/list"'*)
+      printf '%s\n' '{{"id":3,"result":{{"data":[]}}}}'
+      ;;
+  esac
+done
+"#,
+            wire_log.display()
+        ),
+    )?;
+
+    let manifest = manifest_for_binary(&script)?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+    let mut spec = default_session_spec(&ws, Some(String::from("th-orig-1")))?;
+    spec.fork_on_resume = true;
+
+    let started = CodexDriver::new()
+        .start_session(spec, &manifest, sink)
+        .await?;
+    assert_eq!(started.session_id, "th-forked-9");
+    started.handle.close().await?;
+    assert!(rx.try_recv().is_err());
+
+    let wire = fs::read_to_string(&wire_log)?;
+    assert!(wire.contains(r#""method":"thread/fork""#));
+    assert!(!wire.contains(r#""method":"thread/resume""#));
     Ok(())
 }

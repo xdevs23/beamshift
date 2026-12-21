@@ -14,7 +14,7 @@ use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::host_commands::{HostCommandRail, HostCommandsCtx};
 use crate::hotbar::{HotbarCtx, ProjectHotbar};
 use crate::icons::{
-    IconChevronDown, IconChevronRight, IconClose, IconColumns, IconHome, IconLock,
+    IconArrowDown, IconChevronDown, IconChevronRight, IconClose, IconColumns, IconHome, IconLock,
     IconMessageSquare, IconMonitor, IconMoon, IconPanelLeftClose, IconPanelLeftOpen, IconPlus,
     IconRadar, IconShield, IconSquareDashed, IconStop, IconSun, IconTerminal,
 };
@@ -24,6 +24,7 @@ use crate::project_display::{
     host_shell_label, is_non_shell_entrypoint, worktree_branch_label,
 };
 use crate::session_actions::open_project_sessions_in_saved_mode;
+use crate::session_import::SessionImportCtx;
 use crate::sessions::Workspace;
 use crate::sidepane::SidepaneCtx;
 use crate::socket::{ConnectionState, SocketHandle, SocketInitError};
@@ -284,6 +285,43 @@ fn ProjectIsland(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
 }
 
 #[component]
+fn SessionImportTrigger(ctx: TopIslandsCtx, compact: bool) -> impl IntoView {
+    let session_import = use_context::<SessionImportCtx>();
+    let visible = Memo::new(move |_| {
+        session_import.is_some()
+            && matches!(ctx.workspace.get(), Workspace::Project(_))
+            && ctx.url_state.with(|state| state.stage() == Stage::Sessions)
+    });
+    let btn_cls = if compact {
+        "h-10 px-2 rounded-[10px] inline-flex items-center justify-center gap-1 text-[12px] font-medium text-text-muted hover:bg-hover hover:text-text-strong flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+    } else {
+        "h-9 px-2.5 rounded-[9px] inline-flex items-center justify-center gap-1.5 text-[12.8px] font-[520] text-text-muted hover:bg-hover hover:text-text-strong whitespace-nowrap flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+    };
+
+    view! {
+        <Show when=move || visible.get()>
+            <button
+                type="button"
+                aria-label="Import terminal session"
+                title="Import a CLI session"
+                class=btn_cls
+                on:click=move |event| {
+                    event.stop_propagation();
+                    if let Some(import_ctx) = session_import {
+                        import_ctx.open_sheet();
+                    }
+                }
+            >
+                <IconArrowDown class="!w-3.5 !h-3.5" />
+                <Show when=move || !compact>
+                    <span>"Import"</span>
+                </Show>
+            </button>
+        </Show>
+    }
+}
+
+#[component]
 fn SystemIsland(
     ctx: TopIslandsCtx,
     sidepane: SidepaneCtx,
@@ -292,6 +330,8 @@ fn SystemIsland(
     view! {
         <div class="relative pointer-events-auto flex-none">
             <div class=format!("flex items-center gap-1 p-[5px] {ISLAND}")>
+                <SessionImportTrigger ctx=ctx compact=false />
+
                 <Show when=move || active_vm_id.get().is_some()>
                     <StopVmTrigger
                         open_popover=ctx.open_popover
@@ -406,6 +446,8 @@ fn MobileTopIsland(
                         <StageNavButtons ctx=ctx />
                     </nav>
                 </Show>
+
+                <SessionImportTrigger ctx=ctx compact=true />
 
                 <Show when=move || active_vm_id.get().is_some()>
                     <StopVmTrigger

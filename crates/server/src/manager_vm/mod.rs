@@ -27,12 +27,17 @@ use beamshift_contracts::{
     ManagerRunStatusDto,
 };
 use beamshift_core::change::ChangeTopic;
+use beamshift_core::imported_terminal_session::ImportedTerminalSessionStore;
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionRecord, ManagerSessionStore, VmId};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::subagent::{SubagentRun, SubagentStatus, SubagentStore};
 use beamshift_core::worktree::WorktreeId;
 use beamshift_daemon_protocol::run_dir::RunDirectory;
+use beamshift_harness::{
+    ImportedSessionVmMount, ImportedSessionVmMountRequest, TerminalSessionDiscoveryEnv,
+    resolve_confined_dir,
+};
 use beamshift_isolated_vm::{
     LiveVmEntry, VmStopOutcome, VmToolchain, find_running_vms_for_workdir, scan_live_vm_entries,
     stop_vm_async, try_is_vm_running,
@@ -396,6 +401,7 @@ pub(super) struct VmLauncherEnv<'a> {
     pub(super) workspace_dir: &'a Path,
     pub(super) session_dir: Option<&'a Path>,
     pub(super) mode: VmLauncherMode<'a>,
+    pub(super) imported_mount: Option<&'a ImportedSessionVmMount>,
     pub(super) mcp_host_file: Option<&'a Path>,
     pub(super) agentd_host_file: &'a Path,
 }
@@ -410,6 +416,7 @@ enum ValidatedLaunchMode {
         worktree_id: Option<WorktreeId>,
         project_dir: PathBuf,
         git_dir: Option<PathBuf>,
+        imported_mount: Option<ImportedSessionVmMount>,
     },
 }
 
@@ -464,6 +471,20 @@ impl ValidatedLaunchMode {
 
     const fn is_coding(&self) -> bool {
         matches!(self, Self::Coding { .. })
+    }
+
+    const fn imported_mount(&self) -> Option<&ImportedSessionVmMount> {
+        match self {
+            Self::Coding { imported_mount, .. } => imported_mount.as_ref(),
+            Self::Manager { .. } => None,
+        }
+    }
+
+    fn effective_session_dir(&self, default_session_dir: PathBuf) -> PathBuf {
+        match self.imported_mount() {
+            Some(ImportedSessionVmMount::ReplaceSessionDir { host_dir }) => host_dir.clone(),
+            _ => default_session_dir,
+        }
     }
 }
 
@@ -733,7 +754,10 @@ impl ManagerVmPool {
             return Err(ManagerVmLeaseError::Cancelled);
         }
 
-        let validated_mode = self.validate_launch_mode(project_id, launch_mode).await?;
+        let validated_mode = self
+            .validate_launch_mode(Some(conv_id), project_id, launch_mode)
+            .await?;
+        let session_dir = validated_mode.effective_session_dir(session_dir);
         if cancel.is_cancelled() || self.shutdown.is_cancelled() {
             return Err(ManagerVmLeaseError::Cancelled);
         }
@@ -812,12 +836,15 @@ impl ManagerVmPool {
 
     async fn validate_launch_mode(
         &self,
+        conv_id: Option<ConversationId>,
         project_id: &ProjectId,
         launch_mode: &VmLaunchMode,
     ) -> Result<ValidatedLaunchMode, ManagerVmLeaseError> {
         let project_id = project_id.clone();
         let launch_mode = launch_mode.clone();
         let data_dir = self.data_dir.clone();
+        let store = Arc::clone(&self.store);
+        let harnesses = Arc::clone(&self.harnesses);
         task::spawn_blocking(move || match launch_mode {
             VmLaunchMode::Manager {
                 git_dir,
@@ -839,10 +866,29 @@ impl ManagerVmPool {
                             path: project_dir.path().to_path_buf(),
                         },
                     )?;
+                let imported_mount = conv_id.and_then(|cid| {
+                    let conv_workspace_dir = data_dir
+                        .join("workspaces")
+                        .join(format!("conv-{}", cid.as_i64()));
+                    let conv_session_dir = data_dir
+                        .join("sessions")
+                        .join(format!("conv-{}", cid.as_i64()));
+                    let env = TerminalSessionDiscoveryEnv::from_process_env();
+                    resolve_imported_session_mount(
+                        &store,
+                        &harnesses,
+                        cid,
+                        &validated_project_dir,
+                        &conv_workspace_dir,
+                        &conv_session_dir,
+                        &env,
+                    )
+                });
                 Ok(ValidatedLaunchMode::Coding {
                     worktree_id,
                     project_dir: validated_project_dir,
                     git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
+                    imported_mount,
                 })
             }
         })
@@ -897,6 +943,7 @@ impl ManagerVmPool {
                 workspace_dir: &workspace_dir,
                 session_dir: Some(&session_dir),
                 mode: launch_mode.as_launcher_mode(),
+                imported_mount: launch_mode.imported_mount(),
                 mcp_host_file: Some(&mcp_host_file),
                 agentd_host_file: &agentd_host_file,
             },
@@ -1160,30 +1207,37 @@ impl ManagerVmPool {
         &self,
         conv_id: ConversationId,
     ) -> Result<ActiveConversationVmPaths, ManagerVmLeaseError> {
+        let default_session_dir = self.session_dir(conv_id);
         let from_live_vm = {
             let guard = self.vms.lock().await;
             guard.get(&conv_id).and_then(|entry| {
-                entry
-                    .launch_mode
-                    .as_ref()
-                    .map(ValidatedLaunchMode::workspace_kind)
+                entry.launch_mode.as_ref().map(|mode| {
+                    (
+                        mode.workspace_kind(),
+                        mode.effective_session_dir(default_session_dir.clone()),
+                    )
+                })
             })
         };
-        let kind = match from_live_vm {
-            Some(kind) => kind,
-            None => self.resolve_workspace_kind_from_store(conv_id).await?,
+        let (kind, session_dir) = match from_live_vm {
+            Some(resolved) => resolved,
+            None => {
+                self.resolve_workspace_and_session_from_store(conv_id)
+                    .await?
+            }
         };
         Ok(ActiveConversationVmPaths {
             workspace_dir: self.workspace_dir(conv_id),
-            session_dir: self.session_dir(conv_id),
+            session_dir,
             kind,
         })
     }
 
-    async fn resolve_workspace_kind_from_store(
+    async fn resolve_workspace_and_session_from_store(
         &self,
         conv_id: ConversationId,
-    ) -> Result<ConversationWorkspaceKind, ManagerVmLeaseError> {
+    ) -> Result<(ConversationWorkspaceKind, PathBuf), ManagerVmLeaseError> {
+        let default_session_dir = self.session_dir(conv_id);
         let store = Arc::clone(&self.store);
         let loaded = task::spawn_blocking(
             move || -> Result<Option<(ProjectId, VmLaunchMode)>, ManagerVmLeaseError> {
@@ -1219,15 +1273,19 @@ impl ManagerVmPool {
         .map_err(|source| ManagerVmLeaseError::BlockingTask { source })??;
 
         let Some((project_id, launch_mode)) = loaded else {
-            return Ok(ConversationWorkspaceKind::Manager {
-                has_git_mount: false,
-                has_project_mount: false,
-            });
+            return Ok((
+                ConversationWorkspaceKind::Manager {
+                    has_git_mount: false,
+                    has_project_mount: false,
+                },
+                default_session_dir,
+            ));
         };
-        Ok(self
-            .validate_launch_mode(&project_id, &launch_mode)
-            .await?
-            .workspace_kind())
+        let validated = self
+            .validate_launch_mode(Some(conv_id), &project_id, &launch_mode)
+            .await?;
+        let session_dir = validated.effective_session_dir(default_session_dir);
+        Ok((validated.workspace_kind(), session_dir))
     }
 
     pub async fn copy_session_dir(
@@ -1282,8 +1340,19 @@ impl ManagerVmPool {
             if let Some(reason) = busy_conflict {
                 Err(io::Error::new(io::ErrorKind::ResourceBusy, reason))
             } else {
+                let parent_session_dir = match self.conversation_vm_paths(parent_id).await {
+                    Ok(paths) => paths.session_dir,
+                    Err(err) => {
+                        warn!(
+                            parent_id = parent_id.as_i64(),
+                            error = &err as &dyn Error,
+                            "falling back to default session_dir while copying parent session"
+                        );
+                        self.session_dir(parent_id)
+                    }
+                };
                 session_copy::copy_session_dir(
-                    self.session_dir(parent_id),
+                    parent_session_dir,
                     self.session_dir(child_id),
                     cancel.clone(),
                 )
@@ -1789,7 +1858,7 @@ impl ManagerVmPool {
         let conv_id = session.conversation_id;
         let metadata = self.load_adoption_metadata(conv_id).await?;
         let validated_mode = match self
-            .validate_launch_mode(&metadata.project_id, &metadata.launch_mode)
+            .validate_launch_mode(Some(conv_id), &metadata.project_id, &metadata.launch_mode)
             .await
         {
             Ok(validated) => validated,
@@ -2631,9 +2700,28 @@ impl ManagerVmPool {
     ) -> Result<(PathBuf, PathBuf), ManagerVmLeaseError> {
         let workspace_dir = workspace_dir.to_path_buf();
         let session_dir = session_dir.to_path_buf();
+        let owned_session_dir = self.session_dir(conv_id);
         task::spawn_blocking(move || {
             prepare_private_directory(&workspace_dir)?;
-            prepare_private_directory(&session_dir)?;
+            if session_dir == owned_session_dir {
+                prepare_private_directory(&session_dir)?;
+            } else {
+                let meta = fs::symlink_metadata(&session_dir).map_err(|source| {
+                    ManagerVmLeaseError::PrepareDirectory {
+                        path: session_dir.clone(),
+                        source,
+                    }
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(ManagerVmLeaseError::PrepareDirectory {
+                        path: session_dir,
+                        source: io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "imported session directory is not a regular directory",
+                        ),
+                    });
+                }
+            }
             Ok::<_, ManagerVmLeaseError>(())
         })
         .await
@@ -2997,6 +3085,35 @@ fn apply_launcher_env<'a>(
         Some(path) => command.env("BEAMSHIFT_MCP_HOST_FILE", path),
         None => command.env_remove("BEAMSHIFT_MCP_HOST_FILE"),
     };
+    let command = clear_import_launcher_env(command);
+    let command = match env.imported_mount {
+        Some(ImportedSessionVmMount::RwShare {
+            host_src,
+            guest_dst,
+        }) => {
+            let command = set_or_remove_guarded_path_env(
+                command,
+                "BEAMSHIFT_IMPORT_SHARE_SRC",
+                Some(host_src),
+            );
+            set_or_remove_guarded_path_env(command, "BEAMSHIFT_IMPORT_SHARE_DST", Some(guest_dst))
+        }
+        Some(ImportedSessionVmMount::RwRules(rules)) if !rules.is_empty() => {
+            let mut command = command.env("BEAMSHIFT_IMPORT_RULE_COUNT", rules.len().to_string());
+            for (index, rule) in rules.iter().enumerate() {
+                let dst_key = format!("BEAMSHIFT_IMPORT_RULE_DST_{index}");
+                let src_key = format!("BEAMSHIFT_IMPORT_RULE_SRC_{index}");
+                command =
+                    set_or_remove_guarded_path_env(command, &dst_key, Some(&rule.namespace_dst));
+                command = set_or_remove_guarded_path_env(command, &src_key, Some(&rule.host_src));
+            }
+            command
+        }
+        Some(
+            ImportedSessionVmMount::ReplaceSessionDir { .. } | ImportedSessionVmMount::RwRules(_),
+        )
+        | None => command,
+    };
     match env.mode {
         VmLauncherMode::Manager {
             git_dir,
@@ -3026,6 +3143,131 @@ fn apply_launcher_env<'a>(
             );
             set_or_remove_guarded_path_env(command, "BEAMSHIFT_GIT_REPO_DIR", git_dir)
         }
+    }
+}
+
+fn clear_import_launcher_env(mut command: &mut Command) -> &mut Command {
+    command = command
+        .env_remove("BEAMSHIFT_IMPORT_SHARE_SRC")
+        .env_remove("BEAMSHIFT_IMPORT_SHARE_DST")
+        .env_remove("BEAMSHIFT_IMPORT_RULE_COUNT")
+        .env_remove("BEAMSHIFT_IMPORT_RULE_DST")
+        .env_remove("BEAMSHIFT_IMPORT_RULE_SRC");
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|name| name.starts_with("BEAMSHIFT_IMPORT_"))
+        {
+            command = command.env_remove(key);
+        }
+    }
+    command
+}
+
+fn is_real_non_symlink_dir(path: &Path) -> bool {
+    path.is_absolute()
+        && !path_has_control_chars(path)
+        && fs::symlink_metadata(path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
+fn is_real_non_symlink_entry(path: &Path) -> bool {
+    path.is_absolute()
+        && !path_has_control_chars(path)
+        && fs::symlink_metadata(path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && (meta.is_file() || meta.is_dir()))
+}
+
+fn is_allowed_imported_source_root(
+    harnesses: &HarnessPolicy,
+    harness: &beamshift_contracts::HarnessId,
+    source_root: &Path,
+    coding_project_dir: &Path,
+    conv_session_dir: &Path,
+    env: &TerminalSessionDiscoveryEnv,
+) -> bool {
+    if resolve_confined_dir(conv_session_dir, source_root).is_some() {
+        return true;
+    }
+    let project_paths = [coding_project_dir.to_path_buf()];
+    harnesses
+        .allowed_terminal_session_source_roots(harness, &project_paths, env)
+        .into_iter()
+        .any(|allowed_root| resolve_confined_dir(&allowed_root, source_root).is_some())
+}
+
+fn resolve_imported_session_mount(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    conv_id: ConversationId,
+    coding_project_dir: &Path,
+    workspace_dir: &Path,
+    conv_session_dir: &Path,
+    env: &TerminalSessionDiscoveryEnv,
+) -> Option<ImportedSessionVmMount> {
+    let record = match store.get_imported_terminal_session(conv_id) {
+        Ok(record) => record?,
+        Err(err) => {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                error = &err as &dyn Error,
+                "failed to query imported terminal session record for VM mount"
+            );
+            return None;
+        }
+    };
+    let source_root = Path::new(&record.source_root);
+    if !is_real_non_symlink_dir(source_root) {
+        warn!(
+            conversation_id = conv_id.as_i64(),
+            source_root = %source_root.display(),
+            "ignoring invalid, symlinked, or missing imported session source_root"
+        );
+        return None;
+    }
+    if !is_allowed_imported_source_root(
+        harnesses,
+        &record.harness,
+        source_root,
+        coding_project_dir,
+        conv_session_dir,
+        env,
+    ) {
+        warn!(
+            conversation_id = conv_id.as_i64(),
+            source_root = %source_root.display(),
+            "refusing imported session source_root outside allowed harness and conversation roots"
+        );
+        return None;
+    }
+    let mount = harnesses.imported_session_vm_mount(
+        &record.harness,
+        &ImportedSessionVmMountRequest {
+            session_id: record.source_session_id.as_str(),
+            source_root,
+            coding_project_dir,
+            workspace_dir,
+            env,
+        },
+    )?;
+    match &mount {
+        ImportedSessionVmMount::ReplaceSessionDir { host_dir } => {
+            is_real_non_symlink_dir(host_dir).then_some(mount)
+        }
+        ImportedSessionVmMount::RwShare {
+            host_src,
+            guest_dst,
+        } => (is_real_non_symlink_dir(host_src)
+            && guest_dst.is_absolute()
+            && !path_has_control_chars(guest_dst))
+        .then_some(mount),
+        ImportedSessionVmMount::RwRules(rules) => (!rules.is_empty()
+            && rules.iter().all(|rule| {
+                rule.namespace_dst.is_absolute()
+                    && !path_has_control_chars(&rule.namespace_dst)
+                    && is_real_non_symlink_entry(&rule.host_src)
+            }))
+        .then_some(mount),
     }
 }
 
@@ -3944,6 +4186,7 @@ mod launch_mode_tests {
                     project_dir: &worktree_dir,
                     git_dir: Some(&git_dir),
                 },
+                imported_mount: None,
                 mcp_host_file: Some(&mcp_file),
                 agentd_host_file: &agentd_file,
             },
@@ -3992,6 +4235,7 @@ mod launch_mode_tests {
                     git_dir: Some(&git_dir),
                     project_dir: Some(&project_ro),
                 },
+                imported_mount: None,
                 mcp_host_file: Some(&mcp_file),
                 agentd_host_file: &agentd_file,
             },
@@ -4021,6 +4265,165 @@ mod launch_mode_tests {
             manager_envs.get(OsStr::new("BEAMSHIFT_GIT_REPO_DIR")),
             Some(&None)
         );
+    }
+
+    #[test]
+    fn launcher_env_sets_indexed_import_rules_and_rw_share() {
+        use beamshift_harness::{ImportedSessionVmMount, ImportedSessionVmRule};
+
+        let data_dir = PathBuf::from("/tmp/beamshift-data");
+        let deny_socket = data_dir.join("run/manager-hostdo-deny.sock");
+        let workspace_dir = data_dir.join("workspaces/conv-11");
+        let session_dir = data_dir.join("sessions/conv-11");
+        let project_dir = data_dir.join("worktrees/proj-1/wt-1");
+        let agentd_file = data_dir.join("credentials/agentd/conv-11.json");
+
+        let rules_mount = ImportedSessionVmMount::RwRules(vec![
+            ImportedSessionVmRule {
+                namespace_dst: PathBuf::from("/home/u/.gemini/antigravity-cli/conversations/s1.pb"),
+                host_src: PathBuf::from("/tmp/state/conversations/s1.pb"),
+            },
+            ImportedSessionVmRule {
+                namespace_dst: PathBuf::from("/home/u/.gemini/antigravity-cli/brain/s1"),
+                host_src: PathBuf::from("/tmp/state/brain/s1"),
+            },
+        ]);
+        let mut cmd = Command::new("true");
+        let cmd = apply_launcher_env(
+            &mut cmd,
+            &data_dir,
+            &deny_socket,
+            VmLauncherEnv {
+                workspace_dir: &workspace_dir,
+                session_dir: Some(&session_dir),
+                mode: VmLauncherMode::Coding {
+                    project_dir: &project_dir,
+                    git_dir: None,
+                },
+                imported_mount: Some(&rules_mount),
+                mcp_host_file: None,
+                agentd_host_file: &agentd_file,
+            },
+        );
+        let envs = collect_envs(cmd);
+        assert_eq!(
+            envs.get(OsStr::new("BEAMSHIFT_IMPORT_RULE_COUNT")),
+            Some(&Some(OsString::from("2")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("BEAMSHIFT_IMPORT_RULE_DST_0")),
+            Some(&Some(OsString::from(
+                "/home/u/.gemini/antigravity-cli/conversations/s1.pb"
+            )))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("BEAMSHIFT_IMPORT_RULE_SRC_1")),
+            Some(&Some(OsString::from("/tmp/state/brain/s1")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("BEAMSHIFT_IMPORT_SHARE_SRC")),
+            Some(&None)
+        );
+    }
+
+    #[test]
+    fn resolve_imported_session_mount_enforces_confinement_and_rejects_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+
+        use beamshift_contracts::HarnessId;
+        use beamshift_core::imported_terminal_session::{
+            ImportTerminalSessionTx, ImportedTerminalSessionStore, TerminalSessionImportMode,
+        };
+        use beamshift_core::manager_session::HarnessSessionId;
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+        use beamshift_harness::{
+            HarnessManifest, ImportedSessionVmMount, TerminalSessionDiscoveryEnv,
+        };
+        use beamshift_store::SqliteStore;
+        use uuid::Uuid;
+
+        use super::resolve_imported_session_mount;
+        use crate::harness_policy::HarnessPolicy;
+
+        let base =
+            std::env::temp_dir().join(format!("beamshift-vm-import-mount-{}", Uuid::new_v4()));
+        let store = SqliteStore::open(&base.join("db"))?;
+        let project_dir = base.join("workspace/demo");
+        let conv_ws = base.join("workspaces/conv-1");
+        let conv_sess = base.join("sessions/conv-1");
+        let agy_fork_dir = conv_sess.join("agy-state");
+        fs::create_dir_all(&project_dir)?;
+        fs::create_dir_all(&conv_ws)?;
+        fs::create_dir_all(agy_fork_dir.join("conversations"))?;
+        fs::create_dir_all(agy_fork_dir.join("brain/agy-1"))?;
+        fs::write(agy_fork_dir.join("conversations/agy-1.pb"), b"pb")?;
+
+        let project_id = ProjectId::new("proj-vm-mount");
+        let created = store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("VM Mount"),
+            root_path: project_dir.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(created.id, project_id);
+
+        let manifest = HarnessManifest::from_nonfree_flags(BTreeMap::new(), BTreeMap::new());
+        let harnesses =
+            HarnessPolicy::new(Arc::new(beamshift_harnesses::load_harness_layer(manifest)?));
+        let agy_outcome = store.import_terminal_session_conversation(&ImportTerminalSessionTx {
+            project_id,
+            worktree_id: None,
+            harness: HarnessId::parse("agy")?,
+            source_session_id: HarnessSessionId::new("agy-1"),
+            import_mode: TerminalSessionImportMode::Fork,
+            source_root: agy_fork_dir.to_string_lossy().into_owned(),
+            history_truncated: false,
+            imported_turn_count: 1,
+            initial_blocks: Vec::new(),
+        })?;
+        let conv_id = agy_outcome.conversation.id;
+        let env = TerminalSessionDiscoveryEnv::isolated(
+            Some(base.join("home")),
+            Some(base.join("state")),
+            BTreeMap::new(),
+        );
+        let resolve = || {
+            resolve_imported_session_mount(
+                &store,
+                &harnesses,
+                conv_id,
+                &project_dir,
+                &conv_ws,
+                &conv_sess,
+                &env,
+            )
+        };
+        let Some(ImportedSessionVmMount::RwRules(rules)) = resolve() else {
+            return Err("expected surgical AGY RwRules mount".into());
+        };
+        assert_eq!(rules.len(), 2);
+
+        let evil_dir = base.join("outside/secret");
+        fs::create_dir_all(evil_dir.join("conversations"))?;
+        fs::write(evil_dir.join("conversations/agy-1.pb"), b"secret")?;
+        let symlink_root = conv_sess.join("agy-symlink");
+        symlink(&evil_dir, &symlink_root)?;
+        store.update_imported_terminal_session_source_root(
+            conv_id,
+            &symlink_root.to_string_lossy(),
+        )?;
+        assert!(resolve().is_none());
+
+        store.update_imported_terminal_session_source_root(conv_id, &evil_dir.to_string_lossy())?;
+        assert!(resolve().is_none());
+
+        fs::remove_dir_all(&base)?;
+        Ok(())
     }
 
     struct ProvisionedTestCreds {

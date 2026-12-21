@@ -10,6 +10,8 @@ mod effort;
 mod layer;
 mod manifest;
 mod process;
+#[cfg(feature = "terminal-session-import")]
+mod terminal_sessions;
 
 pub use attachments::{
     EncodedImageAttachment, LocalImageAttachment, MAX_INLINE_IMAGE_BYTES,
@@ -41,4 +43,18 @@ pub use process::{
     BEAMSHIFT_MCP_CONFIG_ENV_VAR, apply_beamshift_mcp_config_env, inject_beamshift_mcp_config_env,
     is_beamshift_mcp_server_entry, is_descriptor_available, is_executable_available,
     resolve_harness_program, resolve_mcp_config_path, validate_beamshift_mcp_config_path,
+};
+#[cfg(feature = "terminal-session-import")]
+pub use terminal_sessions::{
+    DiscoveredTerminalSession, ImportedSessionVmMount, ImportedSessionVmMountRequest,
+    ImportedSessionVmRule, MAX_DISCOVERY_SCAN_BYTES, MAX_PREVIEW_TURN_CHARS,
+    MAX_TRANSCRIPT_PREVIEW_TURNS, MAX_TRANSCRIPT_TAIL_BYTES, TerminalSessionDiscoveryEnv,
+    TerminalSessionError, TerminalSessionOrigin, TerminalSessionPreviewRole,
+    TerminalSessionPreviewTurn, TerminalSessionStore, TerminalSessionTranscript,
+    agentic_vm_project_state_dir, canonical_project_targets, copy_confined_file,
+    deduplicate_and_sort_sessions, derive_title_from_prompt, file_modified_ms,
+    finite_positive_f64_to_i64, is_valid_session_id, keep_recent_turns, parse_json_timestamp_ms,
+    parse_rfc3339_millis, path_matches_targets, read_bounded_bytes,
+    read_bounded_head_and_tail_lines, resolve_confined_dir, resolve_confined_regular_file,
+    sanitize_preview_text,
 };

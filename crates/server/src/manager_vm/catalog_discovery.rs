@@ -469,6 +469,7 @@ impl ManagerVmPool {
                 git_dir: None,
                 project_dir: None,
             },
+            imported_mount: None,
             mcp_host_file: None,
             agentd_host_file: &agentd_host_file,
         }) {

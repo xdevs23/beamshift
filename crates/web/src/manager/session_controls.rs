@@ -570,6 +570,7 @@ mod tests {
             is_running: false,
             worktree_id: Some(String::from("wt-1")),
             worktree_branch: Some(String::from("main")),
+            imported_origin: None,
         };
         let active_badge = resolve_worktree_badge(
             Some(&conv),

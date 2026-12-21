@@ -51,6 +51,7 @@ fn chat(
         is_running,
         worktree_id: None,
         worktree_branch: None,
+        imported_origin: None,
     }
 }
 

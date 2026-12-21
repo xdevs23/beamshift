@@ -56,6 +56,7 @@ mod project_create_fields;
 mod project_display;
 mod server_identity;
 mod session_actions;
+mod session_import;
 mod sessions;
 mod shell;
 mod sidepane;
@@ -108,6 +109,7 @@ use session_actions::{
     open_project_sessions_in_mode, reconcile_url_with_tabs, setup_vanished_vm_tracking,
     setup_vm_reattach,
 };
+use session_import::{SessionImportCtx, SessionImportModal};
 use sessions::{
     SessionEntry, SessionRequest, Workspace, collect_sessions, current_unix_secs, is_vm_detached,
 };
@@ -651,6 +653,15 @@ fn App() -> impl IntoView {
     });
     provide_context(git_panel);
 
+    let session_import = SessionImportCtx::new(
+        active_project_id,
+        set_url_state,
+        set_ledger_rev,
+        show_toast,
+        on_close_overlays,
+    );
+    provide_context(session_import);
+
     let on_select_sessions_mode = Callback::new(move |mode: SessionsMode| {
         set_open_popover.set(PopoverKind::None);
         let Some(pid) = active_project_id.get_untracked() else {
@@ -800,6 +811,8 @@ fn App() -> impl IntoView {
         <SwitcherDialogs ctx=switcher />
 
         <GitDrawer ctx=git_panel />
+
+        <SessionImportModal ctx=session_import />
 
         <HarnessUnlockDialog ctx=harness_consent />
 

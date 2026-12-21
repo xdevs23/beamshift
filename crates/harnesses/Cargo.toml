@@ -5,6 +5,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+terminal-session-import = [
+    "beamshift-harness/terminal-session-import",
+    "beamshift-harness-agy/terminal-session-import",
+    "beamshift-harness-cc/terminal-session-import",
+    "beamshift-harness-codex/terminal-session-import",
+    "beamshift-harness-pi/terminal-session-import",
+]
+
 [build-dependencies]
 beamshift-registry-build.workspace = true
 

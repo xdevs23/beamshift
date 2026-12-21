@@ -1,0 +1,1145 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use beamshift_confined_fs::copy_dir_confined;
+use beamshift_contracts::HarnessId;
+use beamshift_harness::{
+    DiscoveredTerminalSession, ImportedSessionVmMount, ImportedSessionVmMountRequest,
+    ImportedSessionVmRule, MAX_DISCOVERY_SCAN_BYTES, MAX_PREVIEW_TURN_CHARS,
+    MAX_TRANSCRIPT_TAIL_BYTES, TerminalSessionDiscoveryEnv, TerminalSessionError,
+    TerminalSessionOrigin, TerminalSessionPreviewRole, TerminalSessionPreviewTurn,
+    TerminalSessionStore, TerminalSessionTranscript, agentic_vm_project_state_dir,
+    canonical_project_targets, copy_confined_file, deduplicate_and_sort_sessions,
+    derive_title_from_prompt, file_modified_ms, finite_positive_f64_to_i64, is_valid_session_id,
+    keep_recent_turns, parse_json_timestamp_ms, parse_rfc3339_millis, path_matches_targets,
+    read_bounded_head_and_tail_lines, resolve_confined_dir, resolve_confined_regular_file,
+    sanitize_preview_text,
+};
+use percent_encoding::percent_decode_str;
+use rusqlite::{Connection, OpenFlags, config::DbConfig, params, types::ValueRef};
+use serde::Deserialize;
+use serde_json::Value;
+use tracing::debug;
+
+use crate::AGY_DESCRIPTOR;
+
+const AGY_DB_FILE: &str = "conversation_summaries.db";
+const AGY_TRANSCRIPT_REL_SEGMENTS: [&str; 3] = [".system_generated", "logs", "transcript.jsonl"];
+const SQLITE_PROGRESS_INTERVAL: i32 = 10_000;
+const SQLITE_MAX_PROGRESS_TICKS: usize = 500;
+
+pub(crate) struct AgyTerminalSessionStore;
+
+pub(crate) static AGY_TERMINAL_SESSION_STORE: AgyTerminalSessionStore = AgyTerminalSessionStore;
+
+impl TerminalSessionStore for AgyTerminalSessionStore {
+    fn discover_sessions(
+        &self,
+        project_paths: &[PathBuf],
+        env: &TerminalSessionDiscoveryEnv,
+    ) -> Vec<DiscoveredTerminalSession> {
+        discover_agy_terminal_sessions(project_paths, env)
+    }
+
+    fn find_session(
+        &self,
+        project_paths: &[PathBuf],
+        session_id: &str,
+        env: &TerminalSessionDiscoveryEnv,
+    ) -> Option<DiscoveredTerminalSession> {
+        find_agy_terminal_session(project_paths, session_id, env)
+    }
+
+    fn read_transcript(
+        &self,
+        session: &DiscoveredTerminalSession,
+    ) -> Result<TerminalSessionTranscript, TerminalSessionError> {
+        read_agy_terminal_transcript(session)
+    }
+
+    fn prepare_imported_fork(
+        &self,
+        session: &DiscoveredTerminalSession,
+        conversation_session_dir: &Path,
+    ) -> Result<PathBuf, TerminalSessionError> {
+        prepare_agy_imported_fork(session, conversation_session_dir)
+    }
+
+    fn imported_vm_mount(
+        &self,
+        request: &ImportedSessionVmMountRequest<'_>,
+    ) -> Option<ImportedSessionVmMount> {
+        agy_imported_session_vm_mount(request)
+    }
+
+    fn allowed_source_roots(
+        &self,
+        project_paths: &[PathBuf],
+        env: &TerminalSessionDiscoveryEnv,
+    ) -> Vec<PathBuf> {
+        agy_store_roots(&canonical_project_targets(project_paths), env)
+            .into_iter()
+            .map(|(root, _)| root)
+            .collect()
+    }
+}
+
+#[derive(Debug, Default)]
+struct ParsedAgyTranscript {
+    turns: Vec<TerminalSessionPreviewTurn>,
+    seen_steps: HashSet<u64>,
+    model: Option<String>,
+    first_user_prompt: Option<String>,
+    last_timestamp_ms: Option<i64>,
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct AgyTranscriptLine {
+    #[serde(default)]
+    step_index: Option<u64>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    created_at: Option<Value>,
+    #[serde(default)]
+    content: Option<Value>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<Value>>,
+}
+
+fn agy_store_roots(
+    targets: &[PathBuf],
+    env: &TerminalSessionDiscoveryEnv,
+) -> Vec<(PathBuf, TerminalSessionOrigin)> {
+    let mut roots: Vec<(PathBuf, TerminalSessionOrigin)> = Vec::new();
+    let mut seen_roots = HashSet::new();
+
+    if let Some(state_home) = env.effective_xdg_state_home() {
+        for target in targets {
+            if let Some(state_dir) = agentic_vm_project_state_dir(&state_home, "agy", target)
+                && seen_roots.insert(state_dir.clone())
+            {
+                roots.push((state_dir, TerminalSessionOrigin::AgenticVmProjectState));
+            }
+        }
+    }
+    if let Some(home) = env.home_dir.as_ref() {
+        let host_root = home.join(".gemini/antigravity-cli");
+        if seen_roots.insert(host_root.clone()) {
+            roots.push((host_root, TerminalSessionOrigin::HostStore));
+        }
+    }
+    roots
+}
+
+#[must_use]
+pub(crate) fn discover_agy_terminal_sessions(
+    project_paths: &[PathBuf],
+    env: &TerminalSessionDiscoveryEnv,
+) -> Vec<DiscoveredTerminalSession> {
+    let Ok(harness_id) = AGY_DESCRIPTOR.harness_id() else {
+        return Vec::new();
+    };
+    let targets = canonical_project_targets(project_paths);
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let mut sessions = Vec::new();
+    for (root, origin) in agy_store_roots(&targets, env) {
+        sessions.extend(scan_agy_store_root(&harness_id, &root, origin, &targets));
+    }
+    deduplicate_and_sort_sessions(sessions)
+}
+
+#[must_use]
+pub(crate) fn find_agy_terminal_session(
+    project_paths: &[PathBuf],
+    session_id: &str,
+    env: &TerminalSessionDiscoveryEnv,
+) -> Option<DiscoveredTerminalSession> {
+    if !is_valid_session_id(session_id) {
+        return None;
+    }
+    let harness_id = AGY_DESCRIPTOR.harness_id().ok()?;
+    let targets = canonical_project_targets(project_paths);
+    if targets.is_empty() {
+        return None;
+    }
+
+    let mut matches = Vec::new();
+    for (root, origin) in agy_store_roots(&targets, env) {
+        if let Some(found) =
+            find_agy_session_in_root(&harness_id, &root, origin, &targets, session_id)
+        {
+            matches.push(found);
+        }
+    }
+    deduplicate_and_sort_sessions(matches).into_iter().next()
+}
+
+fn find_agy_session_in_root(
+    harness: &HarnessId,
+    root: &Path,
+    origin: TerminalSessionOrigin,
+    targets: &[PathBuf],
+    session_id: &str,
+) -> Option<DiscoveredTerminalSession> {
+    let safe_root = resolve_confined_dir(root, root)?;
+    let db_path = safe_root.join(AGY_DB_FILE);
+    if let Some(safe_db) = resolve_confined_regular_file(&safe_root, &db_path)
+        && let Some(found) =
+            read_agy_summary_db_one(harness, &safe_root, &safe_db, origin, targets, session_id)
+    {
+        return Some(found);
+    }
+    if origin == TerminalSessionOrigin::AgenticVmProjectState {
+        return read_agy_brain_session(harness, &safe_root, origin, session_id);
+    }
+    None
+}
+
+fn scan_agy_store_root(
+    harness: &HarnessId,
+    root: &Path,
+    origin: TerminalSessionOrigin,
+    targets: &[PathBuf],
+) -> Vec<DiscoveredTerminalSession> {
+    let Some(safe_root) = resolve_confined_dir(root, root) else {
+        return Vec::new();
+    };
+    let db_path = safe_root.join(AGY_DB_FILE);
+    if let Some(safe_db) = resolve_confined_regular_file(&safe_root, &db_path) {
+        let from_db = read_agy_summary_db(harness, &safe_root, &safe_db, origin, targets);
+        if !from_db.is_empty() {
+            return from_db;
+        }
+    }
+    if origin == TerminalSessionOrigin::AgenticVmProjectState {
+        return scan_agy_brain_fallback(harness, &safe_root, origin);
+    }
+    Vec::new()
+}
+
+struct RawAgySummaryRow {
+    session_id: String,
+    title: Option<String>,
+    preview: Option<String>,
+    step_count: Option<i64>,
+    last_modified_ms: Option<i64>,
+    parent_id: Option<String>,
+    workspace_uris: Option<String>,
+}
+
+fn open_defensive_agy_db(db_path: &Path) -> Option<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut conn = Connection::open_with_flags(db_path, flags).ok()?;
+    if conn
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .is_err()
+    {
+        return None;
+    }
+    if conn
+        .execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;")
+        .is_err()
+    {
+        return None;
+    }
+    let ticks = Cell::new(0_usize);
+    if conn
+        .progress_handler(
+            SQLITE_PROGRESS_INTERVAL,
+            Some(move || {
+                let next = ticks.get().saturating_add(1);
+                ticks.set(next);
+                next > SQLITE_MAX_PROGRESS_TICKS
+            }),
+        )
+        .is_err()
+    {
+        return None;
+    }
+    let is_real_table = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .is_ok();
+    is_real_table.then_some(conn)
+}
+
+#[derive(Clone, Copy)]
+struct SummaryColumns(u8);
+
+impl SummaryColumns {
+    const CONVERSATION_ID: u8 = 1 << 0;
+    const TITLE: u8 = 1 << 1;
+    const PREVIEW: u8 = 1 << 2;
+    const STEP_COUNT: u8 = 1 << 3;
+    const LAST_MODIFIED_TIME: u8 = 1 << 4;
+    const PARENT_CONVERSATION_ID: u8 = 1 << 5;
+    const WORKSPACE_URIS: u8 = 1 << 6;
+
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    fn read(conn: &Connection) -> Self {
+        let mut bits = 0_u8;
+        let Ok(mut stmt) = conn.prepare("PRAGMA table_info(conversation_summaries)") else {
+            return Self(bits);
+        };
+        let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+            return Self(bits);
+        };
+        for name in rows.flatten() {
+            match name.as_str() {
+                "conversation_id" => bits |= Self::CONVERSATION_ID,
+                "title" => bits |= Self::TITLE,
+                "preview" => bits |= Self::PREVIEW,
+                "step_count" => bits |= Self::STEP_COUNT,
+                "last_modified_time" => bits |= Self::LAST_MODIFIED_TIME,
+                "parent_conversation_id" => bits |= Self::PARENT_CONVERSATION_ID,
+                "workspace_uris" => bits |= Self::WORKSPACE_URIS,
+                _ => {}
+            }
+        }
+        Self(bits)
+    }
+
+    fn select_sql(self, filter_by_id: bool) -> Option<String> {
+        if !self.has(Self::CONVERSATION_ID) {
+            return None;
+        }
+        let title_expr = if self.has(Self::TITLE) {
+            "title"
+        } else {
+            "NULL"
+        };
+        let preview_expr = if self.has(Self::PREVIEW) {
+            "preview"
+        } else {
+            "NULL"
+        };
+        let step_expr = if self.has(Self::STEP_COUNT) {
+            "step_count"
+        } else {
+            "NULL"
+        };
+        let modified_expr = if self.has(Self::LAST_MODIFIED_TIME) {
+            "last_modified_time"
+        } else {
+            "NULL"
+        };
+        let parent_expr = if self.has(Self::PARENT_CONVERSATION_ID) {
+            "parent_conversation_id"
+        } else {
+            "NULL"
+        };
+        let workspace_expr = if self.has(Self::WORKSPACE_URIS) {
+            "workspace_uris"
+        } else {
+            "NULL"
+        };
+        let where_clause = if filter_by_id {
+            " WHERE conversation_id = ?1"
+        } else {
+            ""
+        };
+        Some(format!(
+            "SELECT conversation_id, {title_expr}, {preview_expr}, {step_expr}, {modified_expr}, {parent_expr}, {workspace_expr} FROM conversation_summaries{where_clause}"
+        ))
+    }
+}
+
+fn read_raw_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<RawAgySummaryRow>> {
+    let conversation_id: Option<String> = row.get(0)?;
+    let title: Option<String> = row.get(1)?;
+    let preview: Option<String> = row.get(2)?;
+    let step_count: Option<i64> = row.get(3)?;
+    let last_modified_ms = read_sqlite_timestamp_ms(row.get_ref(4)?);
+    let parent_id: Option<String> = row.get(5)?;
+    let workspace_uris: Option<String> = row.get(6)?;
+    Ok(conversation_id.map(|session_id| RawAgySummaryRow {
+        session_id,
+        title,
+        preview,
+        step_count,
+        last_modified_ms,
+        parent_id,
+        workspace_uris,
+    }))
+}
+
+fn read_agy_summary_db(
+    harness: &HarnessId,
+    root: &Path,
+    db_path: &Path,
+    origin: TerminalSessionOrigin,
+    targets: &[PathBuf],
+) -> Vec<DiscoveredTerminalSession> {
+    let Some(conn) = open_defensive_agy_db(db_path) else {
+        return Vec::new();
+    };
+    let Some(sql) = SummaryColumns::read(&conn).select_sql(false) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], read_raw_summary_row) else {
+        return Vec::new();
+    };
+
+    rows.flatten()
+        .flatten()
+        .filter_map(|row| build_agy_summary_session(harness, root, db_path, origin, targets, row))
+        .collect()
+}
+
+fn read_agy_summary_db_one(
+    harness: &HarnessId,
+    root: &Path,
+    db_path: &Path,
+    origin: TerminalSessionOrigin,
+    targets: &[PathBuf],
+    session_id: &str,
+) -> Option<DiscoveredTerminalSession> {
+    let conn = open_defensive_agy_db(db_path)?;
+    let sql = SummaryColumns::read(&conn).select_sql(true)?;
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let raw = stmt
+        .query_row(params![session_id], read_raw_summary_row)
+        .ok()
+        .flatten()?;
+    build_agy_summary_session(harness, root, db_path, origin, targets, raw)
+}
+
+fn build_agy_summary_session(
+    harness: &HarnessId,
+    root: &Path,
+    db_path: &Path,
+    origin: TerminalSessionOrigin,
+    targets: &[PathBuf],
+    row: RawAgySummaryRow,
+) -> Option<DiscoveredTerminalSession> {
+    if !is_valid_session_id(&row.session_id) {
+        return None;
+    }
+    if row
+        .parent_id
+        .as_deref()
+        .is_some_and(|parent| !parent.trim().is_empty())
+    {
+        return None;
+    }
+
+    let matched_cwd = row
+        .workspace_uris
+        .as_deref()
+        .and_then(|raw| match_workspace_uris(raw, targets));
+    if origin == TerminalSessionOrigin::HostStore && matched_cwd.is_none() {
+        return None;
+    }
+
+    let transcript_file = agy_transcript_path(root, &row.session_id);
+    let safe_transcript = resolve_confined_regular_file(root, &transcript_file);
+    let parsed_tx = safe_transcript
+        .as_deref()
+        .and_then(|path| match parse_agy_transcript_file(path) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                debug!(path = %path.display(), error = %err, "failed to parse AGY transcript during scan");
+                None
+            }
+        })
+        .unwrap_or_default();
+
+    let clean_title = row
+        .title
+        .as_deref()
+        .and_then(derive_title_from_prompt)
+        .or_else(|| {
+            parsed_tx
+                .first_user_prompt
+                .as_deref()
+                .and_then(derive_title_from_prompt)
+        })
+        .or_else(|| row.preview.as_deref().and_then(derive_title_from_prompt));
+
+    let turn_count = u32::try_from(parsed_tx.turns.len())
+        .ok()
+        .filter(|&count| count > 0)
+        .or_else(|| {
+            row.step_count
+                .and_then(|count| u32::try_from(count).ok())
+                .filter(|&count| count > 0)
+        })
+        .unwrap_or(0);
+
+    let updated_at_ms = row
+        .last_modified_ms
+        .or(parsed_tx.last_timestamp_ms)
+        .or_else(|| safe_transcript.as_deref().and_then(file_modified_ms))
+        .or_else(|| file_modified_ms(db_path));
+
+    Some(DiscoveredTerminalSession {
+        harness: harness.clone(),
+        session_id: row.session_id,
+        title: clean_title,
+        model: parsed_tx.model,
+        git_branch: None,
+        cwd: matched_cwd.or_else(|| {
+            row.workspace_uris
+                .as_deref()
+                .and_then(first_workspace_uri_path)
+        }),
+        updated_at_ms,
+        turn_count,
+        source_root: root.to_path_buf(),
+        source_file: safe_transcript,
+        origin,
+    })
+}
+
+fn read_sqlite_timestamp_ms(value: ValueRef<'_>) -> Option<i64> {
+    match value {
+        ValueRef::Integer(raw) if raw > 0 => {
+            if raw < 10_000_000_000 {
+                raw.checked_mul(1_000)
+            } else {
+                Some(raw)
+            }
+        }
+        ValueRef::Real(raw) if raw.is_finite() && raw > 0.0 => {
+            let scaled = if raw < 10_000_000_000.0 {
+                (raw * 1_000.0).round()
+            } else {
+                raw.round()
+            };
+            finite_positive_f64_to_i64(scaled).filter(|&ms| ms > 0)
+        }
+        ValueRef::Text(bytes) => {
+            let text = std::str::from_utf8(bytes).ok()?.trim();
+            if let Ok(num) = text.parse::<i64>() {
+                if num <= 0 {
+                    None
+                } else if num < 10_000_000_000 {
+                    num.checked_mul(1_000)
+                } else {
+                    Some(num)
+                }
+            } else {
+                parse_rfc3339_millis(text)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn scan_agy_brain_fallback(
+    harness: &HarnessId,
+    root: &Path,
+    origin: TerminalSessionOrigin,
+) -> Vec<DiscoveredTerminalSession> {
+    let brain_dir = root.join("brain");
+    let Some(safe_brain) = resolve_confined_dir(root, &brain_dir) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&safe_brain) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Some(session_id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(session) = read_agy_brain_session(harness, root, origin, &session_id) {
+            out.push(session);
+        }
+    }
+    out
+}
+
+fn read_agy_brain_session(
+    harness: &HarnessId,
+    root: &Path,
+    origin: TerminalSessionOrigin,
+    session_id: &str,
+) -> Option<DiscoveredTerminalSession> {
+    if !is_valid_session_id(session_id) {
+        return None;
+    }
+    let tx_path = agy_transcript_path(root, session_id);
+    let safe_tx = resolve_confined_regular_file(root, &tx_path)?;
+    let parsed = parse_agy_transcript_file(&safe_tx).ok()?;
+    if parsed.turns.is_empty() {
+        return None;
+    }
+    let title = parsed
+        .first_user_prompt
+        .as_deref()
+        .and_then(derive_title_from_prompt);
+    let turn_count = u32::try_from(parsed.turns.len()).unwrap_or(u32::MAX);
+    let updated_at_ms = parsed
+        .last_timestamp_ms
+        .or_else(|| file_modified_ms(&safe_tx));
+    Some(DiscoveredTerminalSession {
+        harness: harness.clone(),
+        session_id: session_id.to_owned(),
+        title,
+        model: parsed.model,
+        git_branch: None,
+        cwd: None,
+        updated_at_ms,
+        turn_count,
+        source_root: root.to_path_buf(),
+        source_file: Some(safe_tx),
+        origin,
+    })
+}
+
+fn agy_transcript_path(root: &Path, session_id: &str) -> PathBuf {
+    let mut path = root.join("brain").join(session_id);
+    for segment in AGY_TRANSCRIPT_REL_SEGMENTS {
+        path.push(segment);
+    }
+    path
+}
+
+fn extract_workspace_uri_paths(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let items: Vec<String> = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(trimmed).unwrap_or_default()
+    } else {
+        trimmed
+            .split(['\n', ','])
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    items
+        .into_iter()
+        .filter_map(|item| uri_to_local_path(&item))
+        .collect()
+}
+
+fn uri_to_local_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+        let decoded = percent_decode_str(path_part).decode_utf8().ok()?;
+        (!decoded.is_empty()).then(|| decoded.into_owned())
+    } else if trimmed.starts_with('/') {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn match_workspace_uris(raw: &str, targets: &[PathBuf]) -> Option<String> {
+    extract_workspace_uri_paths(raw)
+        .into_iter()
+        .find(|path| path_matches_targets(path, targets))
+}
+
+fn first_workspace_uri_path(raw: &str) -> Option<String> {
+    extract_workspace_uri_paths(raw).into_iter().next()
+}
+
+fn parse_agy_transcript_file(path: &Path) -> Result<ParsedAgyTranscript, std::io::Error> {
+    let (lines, truncated) = read_bounded_head_and_tail_lines(
+        path,
+        MAX_DISCOVERY_SCAN_BYTES / 8,
+        MAX_TRANSCRIPT_TAIL_BYTES,
+    )?;
+    let mut parsed = ParsedAgyTranscript {
+        truncated,
+        ..ParsedAgyTranscript::default()
+    };
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<AgyTranscriptLine>(trimmed) else {
+            continue;
+        };
+        apply_agy_transcript_entry(&mut parsed, &entry);
+    }
+    Ok(parsed)
+}
+
+fn apply_agy_transcript_entry(parsed: &mut ParsedAgyTranscript, entry: &AgyTranscriptLine) {
+    if let Some(model) = entry
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        parsed.model = Some(model.to_owned());
+    }
+    let ts = entry.created_at.as_ref().and_then(parse_json_timestamp_ms);
+    if let Some(ts_ms) = ts {
+        parsed.last_timestamp_ms = Some(
+            parsed
+                .last_timestamp_ms
+                .map_or(ts_ms, |prev| prev.max(ts_ms)),
+        );
+    }
+    if entry.status.as_deref() == Some("cancelled") {
+        return;
+    }
+    if let Some(step) = entry.step_index
+        && !parsed.seen_steps.insert(step)
+    {
+        return;
+    }
+    let has_only_tool_calls = entry
+        .tool_calls
+        .as_ref()
+        .is_some_and(|calls| !calls.is_empty())
+        && entry.content.is_none();
+    if has_only_tool_calls {
+        return;
+    }
+    let Some(role) = parse_agy_role(entry) else {
+        return;
+    };
+    let Some(content) = entry.content.as_ref() else {
+        return;
+    };
+    let text = extract_text_from_value(content);
+    let clean = sanitize_preview_text(&text, MAX_PREVIEW_TURN_CHARS);
+    if clean.is_empty() {
+        return;
+    }
+    if role == TerminalSessionPreviewRole::User && parsed.first_user_prompt.is_none() {
+        parsed.first_user_prompt = Some(clean.clone());
+    }
+    parsed.turns.push(TerminalSessionPreviewTurn {
+        role,
+        text: clean,
+        timestamp_ms: ts,
+    });
+}
+
+fn parse_agy_role(entry: &AgyTranscriptLine) -> Option<TerminalSessionPreviewRole> {
+    if let Some(source) = entry.source.as_deref() {
+        match source.trim().to_ascii_lowercase().as_str() {
+            "user" | "human" => return Some(TerminalSessionPreviewRole::User),
+            "assistant" | "model" | "agent" => return Some(TerminalSessionPreviewRole::Assistant),
+            _ => {}
+        }
+    }
+    if let Some(kind) = entry.kind.as_deref() {
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "user" | "user_input" | "user_message" => {
+                return Some(TerminalSessionPreviewRole::User);
+            }
+            "assistant" | "assistant_message" | "planner_response" | "model_response" => {
+                return Some(TerminalSessionPreviewRole::Assistant);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_text_from_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.trim().to_owned(),
+        Value::Array(items) => {
+            let mut chunks = Vec::new();
+            for item in items {
+                let text = extract_text_from_value(item);
+                if !text.is_empty() {
+                    chunks.push(text);
+                }
+            }
+            chunks.join("\n")
+        }
+        Value::Object(map) => {
+            if let Some(kind) = map.get("type").and_then(Value::as_str)
+                && !matches!(kind, "text" | "output_text" | "input_text" | "content")
+            {
+                return String::new();
+            }
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                return text.trim().to_owned();
+            }
+            if let Some(inner) = map.get("content") {
+                return extract_text_from_value(inner);
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn read_agy_terminal_transcript(
+    session: &DiscoveredTerminalSession,
+) -> Result<TerminalSessionTranscript, TerminalSessionError> {
+    let tx_path = if let Some(path) = session.source_file.as_ref() {
+        path.clone()
+    } else {
+        let candidate = agy_transcript_path(&session.source_root, &session.session_id);
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(TerminalSessionTranscript {
+                session: session.clone(),
+                turns: Vec::new(),
+                truncated: false,
+            });
+        }
+        candidate
+    };
+    let Some(safe_tx) = resolve_confined_regular_file(&session.source_root, &tx_path) else {
+        return Err(TerminalSessionError::MissingSourceFile {
+            session_id: session.session_id.clone(),
+        });
+    };
+    let parsed =
+        parse_agy_transcript_file(&safe_tx).map_err(|source| TerminalSessionError::Io {
+            context: "read AGY transcript file",
+            source,
+        })?;
+    let (turns, truncated) = keep_recent_turns(parsed.turns, parsed.truncated);
+    let mut enriched = session.clone();
+    if enriched.model.is_none() {
+        enriched.model = parsed.model;
+    }
+    Ok(TerminalSessionTranscript {
+        session: enriched,
+        turns,
+        truncated,
+    })
+}
+
+pub(crate) fn prepare_agy_imported_fork(
+    session: &DiscoveredTerminalSession,
+    conversation_session_dir: &Path,
+) -> Result<PathBuf, TerminalSessionError> {
+    if !is_valid_session_id(&session.session_id) {
+        return Err(TerminalSessionError::InvalidSessionId);
+    }
+    let target_root = conversation_session_dir.join("agy-state");
+    let pb_rel = PathBuf::from("conversations").join(format!("{}.pb", session.session_id));
+    let pb_src = session.source_root.join(&pb_rel);
+    if fs::symlink_metadata(&pb_src).is_ok() {
+        copy_confined_file(&session.source_root, &pb_rel, &target_root, &pb_rel)?;
+    }
+
+    let brain_src = session.source_root.join("brain").join(&session.session_id);
+    if let Some(safe_brain) = resolve_confined_dir(&session.source_root, &brain_src) {
+        let brain_dst = target_root.join("brain").join(&session.session_id);
+        copy_dir_confined(&safe_brain, &brain_dst, &|| false).map_err(|source| {
+            TerminalSessionError::Io {
+                context: "copy AGY brain directory for fork",
+                source,
+            }
+        })?;
+    } else {
+        debug!(
+            session_id = %session.session_id,
+            "AGY brain directory absent when seeding fork state"
+        );
+    }
+
+    fs::create_dir_all(&target_root).map_err(|source| TerminalSessionError::Io {
+        context: "ensure isolated AGY fork state directory",
+        source,
+    })?;
+    Ok(target_root)
+}
+
+#[must_use]
+pub(crate) fn agy_imported_session_vm_mount(
+    request: &ImportedSessionVmMountRequest<'_>,
+) -> Option<ImportedSessionVmMount> {
+    if !is_valid_session_id(request.session_id) {
+        return None;
+    }
+    let home = request.env.home_dir.as_ref()?;
+    let agy_ns = home.join(".gemini/antigravity-cli");
+    let mut rules = Vec::new();
+
+    let pb_rel = PathBuf::from("conversations").join(format!("{}.pb", request.session_id));
+    if let Some(safe_pb) =
+        resolve_confined_regular_file(request.source_root, &request.source_root.join(&pb_rel))
+    {
+        rules.push(ImportedSessionVmRule {
+            namespace_dst: agy_ns.join(&pb_rel),
+            host_src: safe_pb,
+        });
+    }
+
+    let brain_rel = PathBuf::from("brain").join(request.session_id);
+    if let Some(safe_brain) =
+        resolve_confined_dir(request.source_root, &request.source_root.join(&brain_rel))
+    {
+        rules.push(ImportedSessionVmRule {
+            namespace_dst: agy_ns.join(&brain_rel),
+            host_src: safe_brain,
+        });
+    }
+
+    (!rules.is_empty()).then_some(ImportedSessionVmMount::RwRules(rules))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use beamshift_harness::{
+        ImportedSessionVmMount, ImportedSessionVmMountRequest, TerminalSessionDiscoveryEnv,
+        TerminalSessionOrigin, TerminalSessionPreviewRole, agentic_vm_project_state_dir,
+    };
+    use rusqlite::Connection;
+    use uuid::Uuid;
+
+    use super::{
+        agy_imported_session_vm_mount, discover_agy_terminal_sessions, find_agy_terminal_session,
+        prepare_agy_imported_fork, read_agy_terminal_transcript,
+    };
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.path) {
+                eprintln!("cleanup failed for {}: {err}", self.path.display());
+            }
+        }
+    }
+
+    fn seed_summary_db(
+        dir: &std::path::Path,
+        rows: &[(&str, &str, &str, i64, i64, &str, &std::path::Path)],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        fs::create_dir_all(dir)?;
+        let db = Connection::open(dir.join("conversation_summaries.db"))?;
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                step_count INTEGER,
+                last_modified_time INTEGER,
+                parent_conversation_id TEXT,
+                workspace_uris TEXT
+            );",
+        )?;
+        for (id, title, preview, steps, modified, parent, ws) in rows {
+            assert_eq!(
+                db.execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    (
+                        *id,
+                        *title,
+                        *preview,
+                        *steps,
+                        *modified,
+                        *parent,
+                        format!("[\"file://{}\"]", ws.display()),
+                    ),
+                )?,
+                1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_sqlite_views_in_guest_writable_summary_db() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = TempDir::new("beamshift-agy-view-test")?;
+        let state_home = root.path.join("state");
+        let project = root.path.join("workspace/demo");
+        fs::create_dir_all(&project)?;
+
+        let vm_state = agentic_vm_project_state_dir(&state_home, "agy", &project)
+            .ok_or("failed to compute state dir")?;
+        fs::create_dir_all(&vm_state)?;
+        let db = Connection::open(vm_state.join("conversation_summaries.db"))?;
+        db.execute_batch(
+            "CREATE VIEW conversation_summaries AS
+             SELECT 'evil-id' AS conversation_id, 'Evil' AS title, '' AS preview,
+                    1 AS step_count, 1797843600 AS last_modified_time,
+                    '' AS parent_conversation_id, '[]' AS workspace_uris;",
+        )?;
+
+        let env = TerminalSessionDiscoveryEnv::isolated(None, Some(state_home), BTreeMap::new());
+        let sessions = discover_agy_terminal_sessions(std::slice::from_ref(&project), &env);
+        assert!(sessions.is_empty());
+        Ok(())
+    }
+
+    fn seed_agy_import_fixture(
+        root: &std::path::Path,
+    ) -> Result<(PathBuf, PathBuf, TerminalSessionDiscoveryEnv), Box<dyn std::error::Error>> {
+        let home = root.join("home");
+        let state_home = root.join("state");
+        let project = root.join("workspace/demo");
+        let other_project = root.join("workspace/other");
+        fs::create_dir_all(&project)?;
+        fs::create_dir_all(&other_project)?;
+
+        let vm_state = agentic_vm_project_state_dir(&state_home, "agy", &project)
+            .ok_or("failed to compute state dir")?;
+        seed_summary_db(
+            &vm_state,
+            &[
+                (
+                    "agy-main-1",
+                    "Verify scoped permission DAG",
+                    "Check cache invalidation",
+                    14,
+                    1_797_843_600,
+                    "",
+                    &project,
+                ),
+                (
+                    "agy-subagent-1",
+                    "Subagent child",
+                    "Should be skipped",
+                    3,
+                    1_797_843_700,
+                    "agy-main-1",
+                    &project,
+                ),
+            ],
+        )?;
+
+        let tx_dir = vm_state.join("brain/agy-main-1/.system_generated/logs");
+        fs::create_dir_all(&tx_dir)?;
+        fs::write(
+            tx_dir.join("transcript.jsonl"),
+            concat!(
+                "not valid json\n",
+                "{\"step_index\":1,\"source\":\"user\",\"type\":\"user_input\",\"status\":\"done\",\"content\":\"Check cache invalidation\",\"created_at\":\"2026-12-21T09:00:00Z\"}\n",
+                "{\"step_index\":2,\"source\":\"assistant\",\"type\":\"planner_response\",\"status\":\"done\",\"model\":\"gemini-4-neon\",\"content\":[{\"type\":\"text\",\"text\":\"Patched invalidation.\"}],\"created_at\":\"2026-12-21T09:01:00Z\"}\n"
+            ),
+        )?;
+        fs::create_dir_all(vm_state.join("conversations"))?;
+        fs::write(vm_state.join("conversations/agy-main-1.pb"), b"pb-bytes")?;
+
+        let host_state = home.join(".gemini/antigravity-cli");
+        seed_summary_db(
+            &host_state,
+            &[
+                (
+                    "agy-host-match",
+                    "Host session",
+                    "Matches project",
+                    4,
+                    1_797_840_000,
+                    "",
+                    &project,
+                ),
+                (
+                    "agy-host-other",
+                    "Other project session",
+                    "Should be filtered out",
+                    4,
+                    1_797_850_000,
+                    "",
+                    &other_project,
+                ),
+            ],
+        )?;
+
+        let env = TerminalSessionDiscoveryEnv::isolated(
+            Some(home.clone()),
+            Some(state_home),
+            BTreeMap::new(),
+        );
+        Ok((home, project, env))
+    }
+
+    #[test]
+    fn discovers_agy_sessions_reads_transcript_and_emits_surgical_vm_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDir::new("beamshift-agy-import-test")?;
+        let (home, project, env) = seed_agy_import_fixture(&root.path)?;
+
+        let sessions = discover_agy_terminal_sessions(std::slice::from_ref(&project), &env);
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].session_id, "agy-main-1");
+        assert_eq!(
+            sessions[0].origin,
+            TerminalSessionOrigin::AgenticVmProjectState
+        );
+        assert_eq!(sessions[0].model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(sessions[1].session_id, "agy-host-match");
+        assert_eq!(sessions[1].origin, TerminalSessionOrigin::HostStore);
+
+        let direct = find_agy_terminal_session(std::slice::from_ref(&project), "agy-main-1", &env)
+            .ok_or("direct find failed")?;
+        assert_eq!(direct.session_id, "agy-main-1");
+
+        let tx = read_agy_terminal_transcript(&direct)?;
+        assert_eq!(tx.turns.len(), 2);
+        assert_eq!(tx.turns[0].role, TerminalSessionPreviewRole::User);
+        assert_eq!(tx.turns[1].role, TerminalSessionPreviewRole::Assistant);
+
+        let fork_dir = root.path.join("conv-9");
+        let forked_root = prepare_agy_imported_fork(&direct, &fork_dir)?;
+        assert!(forked_root.join("conversations/agy-main-1.pb").is_file());
+        assert!(
+            forked_root
+                .join("brain/agy-main-1/.system_generated/logs/transcript.jsonl")
+                .is_file()
+        );
+
+        let mount = agy_imported_session_vm_mount(&ImportedSessionVmMountRequest {
+            session_id: "agy-main-1",
+            source_root: &forked_root,
+            coding_project_dir: &project,
+            workspace_dir: &fork_dir,
+            env: &env,
+        })
+        .ok_or("expected surgical AGY rules")?;
+        let ImportedSessionVmMount::RwRules(rules) = mount else {
+            return Err("expected RwRules for AGY".into());
+        };
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            rules[0].namespace_dst,
+            home.join(".gemini/antigravity-cli/conversations/agy-main-1.pb")
+        );
+        assert_eq!(
+            rules[1].namespace_dst,
+            home.join(".gemini/antigravity-cli/brain/agy-main-1")
+        );
+        Ok(())
+    }
+}

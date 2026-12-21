@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTimeError;
 
 use beamshift_core::board::{TaskStatus, TaskTrack};
+use beamshift_core::imported_terminal_session::UnknownTerminalSessionImportMode;
 use beamshift_core::project::UnknownProjectSourceKind;
 use beamshift_core::{HarnessId, InvalidHarnessId};
 
@@ -118,6 +119,10 @@ pub enum StoredValueError {
     CommentBlockPayload { id: i64 },
     CommentAttachmentSize { raw: i64 },
     TurnCompletedFlag { raw: i64 },
+    PendingForkFlag { raw: i64 },
+    HistoryTruncatedFlag { raw: i64 },
+    ImportedTurnCount { raw: i64 },
+    TerminalSessionImportMode(UnknownTerminalSessionImportMode),
     ProjectSourceKind(UnknownProjectSourceKind),
     HarnessId(InvalidHarnessId),
 }
@@ -182,6 +187,18 @@ impl fmt::Display for StoredValueError {
             Self::TurnCompletedFlag { raw } => {
                 write!(formatter, "stored turn completed flag is invalid: {raw}")
             }
+            Self::PendingForkFlag { raw } => {
+                write!(formatter, "stored pending fork flag is invalid: {raw}")
+            }
+            Self::HistoryTruncatedFlag { raw } => {
+                write!(formatter, "stored history truncated flag is invalid: {raw}")
+            }
+            Self::ImportedTurnCount { raw } => {
+                write!(formatter, "stored imported turn count is invalid: {raw}")
+            }
+            Self::TerminalSessionImportMode(err) => {
+                write!(formatter, "stored {err}")
+            }
             Self::ProjectSourceKind(err) => {
                 write!(formatter, "stored {err}")
             }
@@ -197,6 +214,7 @@ impl Error for StoredValueError {
         match self {
             Self::ProjectSourceKind(source) => Some(source),
             Self::HarnessId(source) => Some(source),
+            Self::TerminalSessionImportMode(source) => Some(source),
             Self::TaskStatus { .. }
             | Self::SubtaskStatus { .. }
             | Self::TaskTrack { .. }
@@ -212,7 +230,10 @@ impl Error for StoredValueError {
             | Self::CommentBlockKind { .. }
             | Self::CommentBlockPayload { .. }
             | Self::CommentAttachmentSize { .. }
-            | Self::TurnCompletedFlag { .. } => None,
+            | Self::TurnCompletedFlag { .. }
+            | Self::PendingForkFlag { .. }
+            | Self::HistoryTruncatedFlag { .. }
+            | Self::ImportedTurnCount { .. } => None,
         }
     }
 }

@@ -572,7 +572,7 @@ impl GuestCredentialsActor {
             kept_filenames,
             all_removals,
             legacy_sweep,
-            SweepScope::All,
+            SweepScope::TabsAndVms,
         )
         .await;
     }

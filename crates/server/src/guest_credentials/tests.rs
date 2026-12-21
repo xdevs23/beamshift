@@ -211,7 +211,7 @@ async fn reconcile_and_sweep_remove_stale_files_and_preserve_active_and_adopted(
     assert!(conv_path.exists());
     assert!(unrelated.exists());
     assert!(!stale_path.exists());
-    assert!(!orphan_conv.exists());
+    assert!(orphan_conv.exists());
 
     runner.stop().await?;
 
@@ -222,10 +222,11 @@ async fn reconcile_and_sweep_remove_stale_files_and_preserve_active_and_adopted(
     assert_eq!(adopted.map(|loaded| loaded.bytes), Some(b"keep".to_vec()));
 
     restarted
-        .sweep_stale(GuestService::Mcp, SweepScope::All)
+        .sweep_stale(GuestService::Mcp, SweepScope::ManagerOnly)
         .await;
     assert!(keep_path.exists());
     assert!(!conv_path.exists());
+    assert!(!orphan_conv.exists());
     assert!(unrelated.exists());
 
     restarted_runner.stop().await?;
@@ -290,12 +291,18 @@ async fn legacy_adoption_and_cleanup_preserves_surviving_tabs_and_removes_empty_
     handle
         .reconcile_tabs(GuestService::Mcp, HashSet::new, HashSet::new())
         .await;
-    assert!(!legacy_stale_mcp_mgr.exists());
+    assert!(legacy_stale_mcp_mgr.exists());
     assert!(!legacy_stale_mcp_tab.exists());
+    assert!(legacy_mcp_dir.exists());
+
+    handle
+        .sweep_stale(GuestService::Mcp, SweepScope::ManagerOnly)
+        .await;
+    assert!(!legacy_stale_mcp_mgr.exists());
     assert!(!legacy_mcp_dir.exists());
 
     handle
-        .sweep_stale(GuestService::Agentd, SweepScope::All)
+        .sweep_stale(GuestService::Agentd, SweepScope::ManagerOnly)
         .await;
     assert!(!legacy_stale_agentd.exists());
     assert!(!legacy_agentd_dir.exists());
@@ -346,24 +353,133 @@ async fn reconcile_tabs_then_manager_sweep_preserves_kept_tab_files() -> Result<
             HashSet::new(),
         )
         .await;
-
-    let extra_stale_conv = stale_conv_path.clone();
-    fs::write(&extra_stale_conv, b"recreated-stale-conv")?;
-    fs::write(&stale_new_manager, b"recreated-stale-manager")?;
+    assert!(tab_path.exists());
+    assert!(stale_conv_path.exists());
+    assert!(stale_new_manager.exists());
+    assert!(stale_legacy_manager.exists());
 
     restarted
         .sweep_stale(GuestService::Mcp, SweepScope::ManagerOnly)
         .await;
     assert!(tab_path.exists());
-    assert!(!extra_stale_conv.exists());
+    assert!(!stale_conv_path.exists());
     assert!(!stale_new_manager.exists());
     assert!(!stale_legacy_manager.exists());
     assert!(!legacy_mcp_dir.exists());
 
     restarted
-        .sweep_stale(GuestService::Mcp, SweepScope::All)
+        .sweep_stale(GuestService::Mcp, SweepScope::TabsAndVms)
         .await;
     assert!(tab_path.exists());
+
+    restarted_runner.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconcile_tabs_before_adopt_preserves_surviving_conversation_credentials()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("beamshift-guest-creds-restart-adopt")?;
+    let root = temp.path.join("guest-credentials");
+    let (handle, runner) = GuestCredentialsHandle::spawn(root.clone()).await?;
+
+    let surviving_conv = ConversationId::new(40);
+    let dead_conv = ConversationId::new(99);
+    let discovery_id = Uuid::new_v4();
+    let keep_tab = TabId::new("tab-surviving");
+
+    let agentd_surviving = handle
+        .provision_host_file(
+            GuestService::Agentd,
+            CredentialOwner::ManagerConversation(surviving_conv),
+            b"{\"token\":\"surviving-agentd\"}".to_vec(),
+        )
+        .await?
+        .path;
+    let mcp_surviving = handle
+        .provision_host_file(
+            GuestService::Mcp,
+            CredentialOwner::ManagerConversation(surviving_conv),
+            b"{\"token\":\"surviving-mcp\"}".to_vec(),
+        )
+        .await?
+        .path;
+    let agentd_dead = handle
+        .provision_host_file(
+            GuestService::Agentd,
+            CredentialOwner::ManagerConversation(dead_conv),
+            b"{\"token\":\"dead-agentd\"}".to_vec(),
+        )
+        .await?
+        .path;
+    let agentd_discovery = handle
+        .provision_host_file(
+            GuestService::Agentd,
+            CredentialOwner::Discovery(discovery_id),
+            b"{\"token\":\"stale-discovery\"}".to_vec(),
+        )
+        .await?
+        .path;
+    let agentd_tab = handle
+        .provision_host_file(
+            GuestService::Agentd,
+            CredentialOwner::Tab(keep_tab.clone()),
+            b"{\"token\":\"surviving-tab\"}".to_vec(),
+        )
+        .await?
+        .path;
+    runner.stop().await?;
+
+    let (restarted, restarted_runner) = GuestCredentialsHandle::spawn(root).await?;
+    let tab_for_reconcile = keep_tab.clone();
+    restarted
+        .reconcile_tabs(
+            GuestService::Agentd,
+            move || HashSet::from([tab_for_reconcile]),
+            HashSet::new(),
+        )
+        .await;
+    restarted
+        .reconcile_tabs(GuestService::Mcp, HashSet::new, HashSet::new())
+        .await;
+
+    assert!(agentd_surviving.exists());
+    assert!(mcp_surviving.exists());
+    assert!(agentd_tab.exists());
+
+    let loaded_agentd = restarted
+        .read_host_file(
+            GuestService::Agentd,
+            CredentialOwner::ManagerConversation(surviving_conv),
+        )
+        .await?;
+    let loaded_mcp = restarted
+        .read_host_file(
+            GuestService::Mcp,
+            CredentialOwner::ManagerConversation(surviving_conv),
+        )
+        .await?;
+    assert_eq!(
+        loaded_agentd.map(|loaded| loaded.bytes),
+        Some(b"{\"token\":\"surviving-agentd\"}".to_vec())
+    );
+    assert_eq!(
+        loaded_mcp.map(|loaded| loaded.bytes),
+        Some(b"{\"token\":\"surviving-mcp\"}".to_vec())
+    );
+
+    restarted
+        .sweep_stale(GuestService::Agentd, SweepScope::ManagerOnly)
+        .await;
+    restarted
+        .sweep_stale(GuestService::Mcp, SweepScope::ManagerOnly)
+        .await;
+
+    assert!(agentd_surviving.exists());
+    assert!(mcp_surviving.exists());
+    assert!(agentd_tab.exists());
+    assert!(!agentd_dead.exists());
+    assert!(!agentd_discovery.exists());
 
     restarted_runner.stop().await?;
     Ok(())

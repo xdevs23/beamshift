@@ -74,7 +74,7 @@ impl GuestService {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SweepScope {
-    All,
+    TabsAndVms,
     ManagerOnly,
 }
 

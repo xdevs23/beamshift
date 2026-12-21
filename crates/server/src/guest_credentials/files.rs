@@ -87,15 +87,13 @@ pub(super) fn matches_sweep_scope(file_name: &OsStr, scope: SweepScope) -> bool 
         return false;
     };
     let rest = match scope {
-        SweepScope::All => stem
+        SweepScope::TabsAndVms => stem
             .strip_prefix(TAB_PREFIX)
-            .or_else(|| stem.strip_prefix(VM_PREFIX))
-            .or_else(|| stem.strip_prefix(CONVERSATION_PREFIX))
-            .or_else(|| stem.strip_prefix(LEGACY_MANAGER_PREFIX))
-            .or_else(|| stem.strip_prefix(DISCOVERY_PREFIX)),
+            .or_else(|| stem.strip_prefix(VM_PREFIX)),
         SweepScope::ManagerOnly => stem
             .strip_prefix(CONVERSATION_PREFIX)
-            .or_else(|| stem.strip_prefix(LEGACY_MANAGER_PREFIX)),
+            .or_else(|| stem.strip_prefix(LEGACY_MANAGER_PREFIX))
+            .or_else(|| stem.strip_prefix(DISCOVERY_PREFIX)),
     };
     rest.is_some_and(|suffix| !suffix.is_empty())
 }

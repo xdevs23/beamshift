@@ -630,7 +630,7 @@ impl AgentdBroker {
 
     pub async fn sweep_stale_runtime_files(&self) {
         self.credentials
-            .sweep_stale(GuestService::Agentd, SweepScope::All)
+            .sweep_stale(GuestService::Agentd, SweepScope::ManagerOnly)
             .await;
     }
 

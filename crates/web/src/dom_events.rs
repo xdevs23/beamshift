@@ -7,11 +7,40 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{AddEventListenerOptions, Event, EventTarget, HtmlElement};
+use web_sys::{AddEventListenerOptions, Event, EventTarget, HtmlElement, PointerEvent};
 
 use crate::float_convert::float_to_u32;
 
 pub const DARK_SCHEME_QUERY: &str = "(prefers-color-scheme: dark)";
+
+fn prefers_reduced_motion() -> bool {
+    web_sys::window()
+        .and_then(|window| window.match_media("(prefers-reduced-motion: reduce)").ok())
+        .flatten()
+        .is_some_and(|list| list.matches())
+}
+
+pub fn update_rim_pointer(event: &PointerEvent) {
+    if prefers_reduced_motion() {
+        return;
+    }
+    let Some(card) = event
+        .current_target()
+        .and_then(|target| target.dyn_into::<HtmlElement>().ok())
+    else {
+        return;
+    };
+    let rect = card.get_bounding_client_rect();
+    let x = f64::from(event.client_x()) - rect.left();
+    let y = f64::from(event.client_y()) - rect.top();
+    let style = card.style();
+    if let Err(err) = style.set_property("--mx", &format!("{x:.1}px")) {
+        web_sys::console::warn_2(&"set --mx failed".into(), &err);
+    }
+    if let Err(err) = style.set_property("--my", &format!("{y:.1}px")) {
+        web_sys::console::warn_2(&"set --my failed".into(), &err);
+    }
+}
 
 pub struct AttachedEventListener {
     target: EventTarget,

@@ -16,6 +16,7 @@ use crate::chat_role::ChatSurfaceRole;
 
 use crate::attachment_drop::DragDropState;
 use crate::client_state::ManagerModelPrefs;
+use crate::dom_events::update_rim_pointer;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconChevronDown, IconClose, IconMic, IconPaperclip, IconQuote,
@@ -1044,7 +1045,11 @@ fn ComposerTopStrip(
                                 .enumerate()
                                 .map(|(idx, quote)| {
                                     view! {
-                                        <div class="flex items-start gap-2 pl-2.5 pr-1.5 py-1.5 rounded-[8px] bg-hover border-l-2 border-border-strong text-[12.5px] leading-[1.45] text-text-muted">
+                                        <div
+                                            class="bs-rim-left flex items-start gap-2 pl-[11px] pr-[9px] py-[7px] rounded-[9px] text-[12.5px] leading-[1.45] text-text-muted"
+                                            data-tone="neutral"
+                                            on:pointermove=move |event| update_rim_pointer(&event)
+                                        >
                                             <IconQuote class="!w-[13px] !h-[13px] mt-0.5 text-text-muted flex-none" />
                                             <span class="flex-1 min-w-0 line-clamp-2 [overflow-wrap:anywhere]">
                                                 {quote}

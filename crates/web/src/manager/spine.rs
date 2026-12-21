@@ -15,6 +15,7 @@ use web_sys::KeyboardEvent;
 use super::rich_copy::RichCopyButton;
 use crate::attachment_blocks::{AttachmentBlockItem, AttachmentBlockList};
 use crate::chat_role::ChatSurfaceRole;
+use crate::dom_events::update_rim_pointer;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconArrowRight, IconBell, IconCheck, IconChevronRight, IconClock, IconGitFork,
@@ -964,7 +965,11 @@ fn ScheduledWakeDivider(
                 <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
             </div>
             {has_prompt.then(|| view! {
-                <div class="w-full max-w-[640px] px-3.5 py-2.5 rounded-[12px] bg-well/65 border-l-2 border-info shadow-[inset_0_0_0_1px_var(--border)] text-[13px] leading-[1.55] text-text whitespace-pre-wrap break-words">
+                <div
+                    class="bs-rim-left w-full max-w-[640px] px-3.5 py-2.5 text-[13px] leading-[1.55] text-text whitespace-pre-wrap break-words"
+                    data-tone="info"
+                    on:pointermove=move |event| update_rim_pointer(&event)
+                >
                     {prompt}
                 </div>
             })}
@@ -1027,7 +1032,11 @@ fn BoardNotificationDivider(
                 <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
             </div>
             {has_body.then(|| view! {
-                <div class="w-full max-w-[640px] px-3.5 py-2.5 rounded-[12px] bg-well/65 border-l-2 border-info shadow-[inset_0_0_0_1px_var(--border)]">
+                <div
+                    class="bs-rim-left w-full max-w-[640px] px-3.5 py-2.5"
+                    data-tone="info"
+                    on:pointermove=move |event| update_rim_pointer(&event)
+                >
                     {body.with_value(|raw| {
                         render_markdown(
                             raw,
@@ -1042,7 +1051,16 @@ fn BoardNotificationDivider(
 }
 
 const SUBAGENT_NOTIFICATION_PILL_CLASS: &str = "inline-flex items-center gap-1.5 max-w-full min-w-0 px-2.5 py-1 rounded-full bg-well/80 shadow-[inset_0_0_0_1px_var(--border)] text-[11.5px] leading-[1.3] text-text-muted";
-const SUBAGENT_NOTIFICATION_SUMMARY_CLASS: &str = "w-full max-w-[640px] px-3.5 py-2.5 rounded-[12px] bg-well/65 border-l-2 border-border-strong shadow-[inset_0_0_0_1px_var(--border)] text-[13px] leading-[1.55] text-text whitespace-pre-wrap break-words";
+const SUBAGENT_NOTIFICATION_SUMMARY_CLASS: &str = "bs-rim-left w-full max-w-[640px] px-3.5 py-2.5 text-[13px] leading-[1.55] text-text whitespace-pre-wrap break-words";
+
+const fn subagent_notification_tone(status: ManagerSubagentStatus) -> &'static str {
+    match status {
+        ManagerSubagentStatus::Completed => "done",
+        ManagerSubagentStatus::Failed => "failed",
+        ManagerSubagentStatus::Stopped => "warn",
+        ManagerSubagentStatus::Running | ManagerSubagentStatus::Unknown => "neutral",
+    }
+}
 
 fn render_subagent_notification_icon(status: ManagerSubagentStatus) -> AnyView {
     match status {
@@ -1095,14 +1113,18 @@ fn render_subagent_notification_pill_content(
 }
 
 fn render_subagent_notification_summary(
+    status: ManagerSubagentStatus,
     summary: String,
     inspect_target: Option<(i64, Callback<i64>)>,
 ) -> AnyView {
+    let tone = subagent_notification_tone(status);
     match inspect_target {
         Some((sid, inspect_cb)) => view! {
             <button
                 type="button"
-                class=format!("{SUBAGENT_NOTIFICATION_SUMMARY_CLASS} hover:bg-hover text-left cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2")
+                class=format!("{SUBAGENT_NOTIFICATION_SUMMARY_CLASS} text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2")
+                data-tone=tone
+                on:pointermove=move |event| update_rim_pointer(&event)
                 on:click=move |_| inspect_cb.run(sid)
             >
                 {summary}
@@ -1110,7 +1132,11 @@ fn render_subagent_notification_summary(
         }
         .into_any(),
         None => view! {
-            <div class=SUBAGENT_NOTIFICATION_SUMMARY_CLASS>
+            <div
+                class=SUBAGENT_NOTIFICATION_SUMMARY_CLASS
+                data-tone=tone
+                on:pointermove=move |event| update_rim_pointer(&event)
+            >
                 {summary}
             </div>
         }
@@ -1186,7 +1212,7 @@ fn SubagentNotificationDivider(
                 }}
                 <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
             </div>
-            {has_summary.then(|| render_subagent_notification_summary(summary, inspect_target))}
+            {has_summary.then(|| render_subagent_notification_summary(status, summary, inspect_target))}
         </div>
     }
 }

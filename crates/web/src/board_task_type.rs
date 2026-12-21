@@ -2,11 +2,11 @@
 
 use beamshift_contracts::TaskTypeWire;
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
-use web_sys::{HtmlElement, PointerEvent};
+use web_sys::PointerEvent;
 
 use crate::board_fields::{SaveError, SaveIndicator, SaveState};
 use crate::board_state::BoardLayout;
+use crate::dom_events::update_rim_pointer;
 use crate::horizontal_pill_strip::HorizontalPillStrip;
 use crate::icons::{IconBug, IconFlaskConical, IconListTodo, IconSparkles, IconWrench};
 
@@ -131,36 +131,11 @@ pub fn TaskCardWatermark(task_type: TaskTypeWire) -> impl IntoView {
     .into_any()
 }
 
-fn prefers_reduced_motion() -> bool {
-    web_sys::window()
-        .and_then(|window| window.match_media("(prefers-reduced-motion: reduce)").ok())
-        .flatten()
-        .is_some_and(|list| list.matches())
-}
-
 pub fn update_card_specular_pointer(event: &PointerEvent, task_type: TaskTypeWire, is_done: bool) {
-    if is_done
-        || matches!(task_type, TaskTypeWire::Todo | TaskTypeWire::Unknown)
-        || prefers_reduced_motion()
-    {
+    if is_done || matches!(task_type, TaskTypeWire::Todo | TaskTypeWire::Unknown) {
         return;
     }
-    let Some(card) = event
-        .current_target()
-        .and_then(|target| target.dyn_into::<HtmlElement>().ok())
-    else {
-        return;
-    };
-    let rect = card.get_bounding_client_rect();
-    let x = f64::from(event.client_x()) - rect.left();
-    let y = f64::from(event.client_y()) - rect.top();
-    let style = card.style();
-    if let Err(err) = style.set_property("--mx", &format!("{x:.1}px")) {
-        web_sys::console::warn_2(&"set --mx failed".into(), &err);
-    }
-    if let Err(err) = style.set_property("--my", &format!("{y:.1}px")) {
-        web_sys::console::warn_2(&"set --my failed".into(), &err);
-    }
+    update_rim_pointer(event);
 }
 
 #[component]

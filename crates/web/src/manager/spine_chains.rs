@@ -326,13 +326,12 @@ struct ThinkingHeaderPresentation {
     title: String,
     live_preview: Option<ThinkingTrailingPreview>,
     duration_label: Option<String>,
-    streaming: bool,
     active: bool,
 }
 
 impl ThinkingHeaderPresentation {
     const fn has_trailing_meta(&self) -> bool {
-        self.streaming || self.duration_label.is_some()
+        self.duration_label.is_some()
     }
 }
 
@@ -372,7 +371,6 @@ fn resolve_thinking_step_header(
         title,
         live_preview,
         duration_label,
-        streaming,
         active,
     }
 }
@@ -408,7 +406,6 @@ fn resolve_thinking_chain_header(
         title,
         live_preview: preview,
         duration_label: None,
-        streaming: any_streaming,
         active,
     }
 }
@@ -437,7 +434,6 @@ fn render_thinking_header_inner(
 ) -> impl IntoView {
     let title_cls = thinking_header_title_class(presentation.active, chain_size);
     let title_tooltip = presentation.title.clone();
-    let has_duration = presentation.duration_label.is_some();
     view! {
         <span class=title_cls title=title_tooltip>{presentation.title}</span>
         {presentation.live_preview.map(|preview| {
@@ -463,16 +459,6 @@ fn render_thinking_header_inner(
                 <span class="ml-auto text-[12px] text-text-muted tabular-nums whitespace-nowrap flex-none">
                     {dur}
                 </span>
-            }
-        })}
-        {presentation.streaming.then(|| {
-            let live_cls = if has_duration {
-                "text-[12px] text-text-muted whitespace-nowrap flex-none"
-            } else {
-                "ml-auto text-[12px] text-text-muted whitespace-nowrap flex-none"
-            };
-            view! {
-                <span class=live_cls>"Live"</span>
             }
         })}
     }
@@ -1291,7 +1277,6 @@ mod tests {
                     "Inspecting spine rows",
                 ))),
                 duration_label: None,
-                streaming: false,
                 active: true,
             }
         );
@@ -1309,7 +1294,6 @@ mod tests {
                     "Inspecting spine rows",
                 ))),
                 duration_label: None,
-                streaming: false,
                 active: true,
             }
         );
@@ -1322,7 +1306,6 @@ mod tests {
                     "summarizing session",
                 ))),
                 duration_label: None,
-                streaming: false,
                 active: true,
             }
         );
@@ -1333,7 +1316,6 @@ mod tests {
                 title: String::from("Thought \u{00b7} Working\u{2026}"),
                 live_preview: None,
                 duration_label: None,
-                streaming: false,
                 active: true,
             }
         );
@@ -1351,7 +1333,6 @@ mod tests {
                     "Inspecting spine rows",
                 ))),
                 duration_label: None,
-                streaming: true,
                 active: true,
             }
         );
@@ -1362,7 +1343,6 @@ mod tests {
                 title: String::from("Inspecting spine rows"),
                 live_preview: None,
                 duration_label: Some(String::from("4s")),
-                streaming: false,
                 active: false,
             }
         );
@@ -1382,7 +1362,6 @@ mod tests {
                     "summarizing session",
                 ))),
                 duration_label: None,
-                streaming: false,
                 active: true,
             }
         );
@@ -1400,7 +1379,6 @@ mod tests {
                     "Comparing shimmer bands",
                 ))),
                 duration_label: None,
-                streaming: true,
                 active: true,
             }
         );
@@ -1411,7 +1389,6 @@ mod tests {
                 title: String::from("Thought \u{00b7} 3 steps"),
                 live_preview: None,
                 duration_label: None,
-                streaming: false,
                 active: false,
             }
         );

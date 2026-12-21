@@ -42,7 +42,9 @@ use crate::manager::tool_view::{
     ExpandKey, InlineWorkingStatus, MilestoneToolRow, ShimmerPace, ThinkingStableId, ToolExecution,
     ToolRunStatus, spine_item_class, working_spine_dot_node,
 };
-use crate::markdown::{MarkdownFileScope, render_markdown, render_markdown_prose};
+use crate::markdown::{
+    MarkdownFileScope, render_markdown, render_markdown_preserving_breaks, render_markdown_prose,
+};
 use crate::spinner::Spinner;
 use crate::styles::{BTN, BTN_PRIMARY, POP_SHEET};
 
@@ -1491,7 +1493,7 @@ fn UserBubbleDisplay(
                     let root = project_root.get();
                     let wt_id = worktree_id.get();
                     original.with_value(|raw| {
-                        render_markdown(
+                        render_markdown_preserving_breaks(
                             raw,
                             MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
                             "text-[14px] leading-[1.6] text-text-strong gap-2 [&_p]:leading-[1.7]",

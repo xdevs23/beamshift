@@ -101,7 +101,10 @@ pub fn TaskQuoteSection(ctx: BoardCtx, task: Memo<Option<TaskRecord>>) -> impl I
                         <button
                             type="button"
                             class="self-start inline-flex items-center gap-2 min-h-9 max-md:min-h-11 px-1.5 rounded-lg text-[13px] text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
-                            on:click=move |_| adding.set(true)
+                            on:click=move |_| {
+                                ctx.mark_edited();
+                                adding.set(true);
+                            }
                         >
                             <IconPlus class="!w-3.5 !h-3.5" />
                             "Add quote"
@@ -340,6 +343,7 @@ fn QuoteTargetPicker(
                                 class=MENU_OPTION
                                 aria-selected=if selected { "true" } else { "false" }
                                 on:click=move |_| {
+                                    ctx.mark_edited();
                                     picked.set(Some(task_id));
                                     ctx.close_menu();
                                 }

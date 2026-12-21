@@ -139,7 +139,10 @@ fn DraftSection(
                         <button
                             type="button"
                             class="self-start inline-flex items-center gap-2 min-h-9 max-md:min-h-11 px-1.5 rounded-lg text-[13px] text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
-                            on:click=move |_| attaching.set(true)
+                            on:click=move |_| {
+                                ctx.mark_edited();
+                                attaching.set(true);
+                            }
                         >
                             <IconPlus class="!w-3.5 !h-3.5" />
                             "Attach draft"
@@ -299,7 +302,10 @@ fn AttachDraftForm(
                         role="radio"
                         class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5")
                         aria-checked=move || if kind.get() == option { "true" } else { "false" }
-                        on:click=move |_| kind.set(option)
+                        on:click=move |_| {
+                            ctx.mark_edited();
+                            kind.set(option);
+                        }
                     >
                         <DraftKindIcon kind=option class="!w-3.5 !h-3.5" />
                         {kind_label(option)}

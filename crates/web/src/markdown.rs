@@ -140,6 +140,12 @@ enum OpenFrame {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SoftBreakBehavior {
+    Space,
+    LineBreak,
+}
+
 pub fn render_markdown_prose(
     content: &str,
     scope: MarkdownFileScope<'_>,
@@ -166,7 +172,24 @@ pub fn render_markdown(
     scope: MarkdownFileScope<'_>,
     class: &'static str,
 ) -> impl IntoView + use<> {
-    let nodes = parse_markdown(content, scope);
+    render_markdown_with_soft_breaks(content, scope, class, SoftBreakBehavior::Space)
+}
+
+pub fn render_markdown_preserving_breaks(
+    content: &str,
+    scope: MarkdownFileScope<'_>,
+    class: &'static str,
+) -> impl IntoView + use<> {
+    render_markdown_with_soft_breaks(content, scope, class, SoftBreakBehavior::LineBreak)
+}
+
+fn render_markdown_with_soft_breaks(
+    content: &str,
+    scope: MarkdownFileScope<'_>,
+    class: &'static str,
+    soft_breaks: SoftBreakBehavior,
+) -> impl IntoView + use<> {
+    let nodes = parse_markdown_with_soft_breaks(content, scope, soft_breaks);
     view! {
         <div class=format!("[overflow-wrap:anywhere] min-w-0 flex flex-col {class}")>
             {nodes
@@ -225,17 +248,40 @@ fn resolve_project_file_path(
 }
 
 fn parse_markdown(input: &str, scope: MarkdownFileScope<'_>) -> Vec<MdNode> {
-    let nodes = parse_markdown_nodes(input, |link_type, raw| {
-        if link_type == LinkType::Email {
-            None
-        } else {
-            resolve_safe_href(raw, scope)
-        }
-    });
+    parse_markdown_with_soft_breaks(input, scope, SoftBreakBehavior::Space)
+}
+
+pub(crate) fn parse_markdown_with_soft_breaks(
+    input: &str,
+    scope: MarkdownFileScope<'_>,
+    soft_breaks: SoftBreakBehavior,
+) -> Vec<MdNode> {
+    let nodes = parse_markdown_nodes_with_soft_breaks(
+        input,
+        |link_type, raw| {
+            if link_type == LinkType::Email {
+                None
+            } else {
+                resolve_safe_href(raw, scope)
+            }
+        },
+        soft_breaks,
+    );
     autolink::autolink_nodes(nodes, scope)
 }
 
 pub(crate) fn parse_markdown_nodes<F>(input: &str, resolve_href: F) -> Vec<MdNode>
+where
+    F: Fn(LinkType, &str) -> Option<String>,
+{
+    parse_markdown_nodes_with_soft_breaks(input, resolve_href, SoftBreakBehavior::Space)
+}
+
+fn parse_markdown_nodes_with_soft_breaks<F>(
+    input: &str,
+    resolve_href: F,
+    soft_breaks: SoftBreakBehavior,
+) -> Vec<MdNode>
 where
     F: Fn(LinkType, &str) -> Option<String>,
 {
@@ -244,7 +290,7 @@ where
     let mut stack = vec![OpenFrame::Root(Vec::new())];
 
     for event in parser {
-        apply_event(&mut stack, event, &resolve_href);
+        apply_event(&mut stack, event, &resolve_href, soft_breaks);
     }
 
     while stack.len() > 1 {
@@ -258,8 +304,12 @@ where
     }
 }
 
-fn apply_event<F>(stack: &mut Vec<OpenFrame>, event: Event<'_>, resolve_href: &F)
-where
+fn apply_event<F>(
+    stack: &mut Vec<OpenFrame>,
+    event: Event<'_>,
+    resolve_href: &F,
+    soft_breaks: SoftBreakBehavior,
+) where
     F: Fn(LinkType, &str) -> Option<String>,
 {
     if let Some(OpenFrame::Image { alt, depth }) = stack.last_mut() {
@@ -300,7 +350,13 @@ where
         Event::Code(code) => push_node(stack, MdNode::Code(code.into_string())),
         Event::InlineMath(latex) => push_node(stack, MdNode::InlineMath(latex.into_string())),
         Event::DisplayMath(latex) => push_node(stack, MdNode::DisplayMath(latex.into_string())),
-        Event::SoftBreak => push_node(stack, MdNode::SoftBreak),
+        Event::SoftBreak => push_node(
+            stack,
+            match soft_breaks {
+                SoftBreakBehavior::Space => MdNode::SoftBreak,
+                SoftBreakBehavior::LineBreak => MdNode::HardBreak,
+            },
+        ),
         Event::HardBreak => push_node(stack, MdNode::HardBreak),
         Event::Rule => push_node(stack, MdNode::Rule),
         Event::Html(raw) | Event::InlineHtml(raw) => {

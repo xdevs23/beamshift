@@ -758,6 +758,89 @@ fn handles_partial_and_malformed_streaming_latex_without_panicking() {
 }
 
 #[test]
+fn parses_single_line_breaks_as_soft_breaks_and_preserves_them_in_user_markdown() {
+    let scope = MarkdownFileScope::none();
+    let sample = concat!(
+        "first line\nsecond line\n\n",
+        "> quote line 1\n> quote line 2\n\n",
+        "- item line 1\n  item line 2\n\n",
+        "**bold 1\nbold 2** *em 1\nem 2* [link 1\nlink 2](https://example.com)",
+    );
+
+    let default_nodes =
+        super::parse_markdown_with_soft_breaks(sample, scope, super::SoftBreakBehavior::Space);
+    assert_eq!(
+        default_nodes,
+        vec![
+            MdNode::Paragraph(vec![
+                text("first line"),
+                MdNode::SoftBreak,
+                text("second line"),
+            ]),
+            MdNode::BlockQuote(vec![MdNode::Paragraph(vec![
+                text("quote line 1"),
+                MdNode::SoftBreak,
+                text("quote line 2"),
+            ])]),
+            MdNode::List {
+                start: None,
+                items: vec![vec![
+                    text("item line 1"),
+                    MdNode::SoftBreak,
+                    text("item line 2"),
+                ]],
+            },
+            MdNode::Paragraph(vec![
+                MdNode::Strong(vec![text("bold 1"), MdNode::SoftBreak, text("bold 2"),]),
+                text(" "),
+                MdNode::Emphasis(vec![text("em 1"), MdNode::SoftBreak, text("em 2"),]),
+                text(" "),
+                MdNode::Link {
+                    href: Some(String::from("https://example.com")),
+                    children: vec![text("link 1"), MdNode::SoftBreak, text("link 2")],
+                },
+            ]),
+        ]
+    );
+
+    let preserved_nodes =
+        super::parse_markdown_with_soft_breaks(sample, scope, super::SoftBreakBehavior::LineBreak);
+    assert_eq!(
+        preserved_nodes,
+        vec![
+            MdNode::Paragraph(vec![
+                text("first line"),
+                MdNode::HardBreak,
+                text("second line"),
+            ]),
+            MdNode::BlockQuote(vec![MdNode::Paragraph(vec![
+                text("quote line 1"),
+                MdNode::HardBreak,
+                text("quote line 2"),
+            ])]),
+            MdNode::List {
+                start: None,
+                items: vec![vec![
+                    text("item line 1"),
+                    MdNode::HardBreak,
+                    text("item line 2"),
+                ]],
+            },
+            MdNode::Paragraph(vec![
+                MdNode::Strong(vec![text("bold 1"), MdNode::HardBreak, text("bold 2"),]),
+                text(" "),
+                MdNode::Emphasis(vec![text("em 1"), MdNode::HardBreak, text("em 2"),]),
+                text(" "),
+                MdNode::Link {
+                    href: Some(String::from("https://example.com")),
+                    children: vec![text("link 1"), MdNode::HardBreak, text("link 2")],
+                },
+            ]),
+        ]
+    );
+}
+
+#[test]
 fn blocks_xss_and_unsafe_links_inside_latex_math() {
     let link_payloads = [
         r"\href{javascript:alert(1)}{click}",

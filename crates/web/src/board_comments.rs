@@ -374,13 +374,18 @@ fn CommentCardHeader(
                     type="button"
                     class="inline-flex items-center gap-1 h-[22px] px-1.5 rounded-md text-[11.5px] font-medium text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
                     on:click=move |_| {
+                        let mut opened = false;
                         replying_to.update(|current| {
-                            *current = if *current == Some(comment_id) {
-                                None
+                            if *current == Some(comment_id) {
+                                *current = None;
                             } else {
-                                Some(comment_id)
-                            };
+                                *current = Some(comment_id);
+                                opened = true;
+                            }
                         });
+                        if opened {
+                            ctx.mark_edited();
+                        }
                     }
                 >
                     <IconReply class="!w-3 !h-3" />

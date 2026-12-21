@@ -397,16 +397,16 @@ impl SidepaneCtx {
         self.state.update(|state| state.promote_tab(tab));
     }
 
-    pub fn dismiss_preview_on_navigation(self) {
+    pub fn dismiss_preview_on_navigation(self, keep: Option<&SidepaneTab>) {
         if !self
             .state
-            .with_untracked(|state| state.preview_tab.is_some())
+            .with_untracked(|state| state.should_dismiss_preview_on_navigation(keep))
         {
             return;
         }
         if let Some(dismissed) = self
             .state
-            .try_update(SidepaneTabsState::dismiss_preview_on_navigation)
+            .try_update(|state| state.dismiss_preview_on_navigation(keep))
             .flatten()
         {
             self.clear_tab_runtime_state(&dismissed);
@@ -641,6 +641,46 @@ struct BoardUrlSnapshot {
     item: Option<BoardItem>,
 }
 
+impl BoardUrlSnapshot {
+    fn board_tab(&self) -> Option<SidepaneTab> {
+        if self.stage != Stage::Board {
+            return None;
+        }
+        let project_id = self.project_id.as_deref()?;
+        let item = self.item?;
+        Some(SidepaneTab::from_board_item(project_id, item))
+    }
+
+    fn navigated_from(&self, previous: &Self) -> bool {
+        previous.stage != self.stage
+            || previous.project_id != self.project_id
+            || previous.in_scratch != self.in_scratch
+    }
+}
+
+fn sync_sidepane_with_url(
+    sidepane: SidepaneCtx,
+    previous: Option<&BoardUrlSnapshot>,
+    current: &BoardUrlSnapshot,
+) {
+    let target = current.board_tab();
+    if previous.is_some_and(|prev| current.navigated_from(prev)) {
+        sidepane.dismiss_preview_on_navigation(target.as_ref());
+    }
+    if let Some(target_tab) = target {
+        let prev_target = previous.and_then(BoardUrlSnapshot::board_tab);
+        if prev_target.as_ref() != Some(&target_tab) {
+            sidepane.open_tab_from_url(target_tab);
+        }
+    } else if current.stage == Stage::Board
+        && current.project_id.is_some()
+        && previous
+            .is_some_and(|prev| prev.stage != Stage::Board || prev.project_id != current.project_id)
+    {
+        sidepane.sync_url_board_item_if_on_board();
+    }
+}
+
 pub fn setup_sidepane_url_sync(sidepane: SidepaneCtx) {
     let url_sync = Effect::new(move |previous: Option<BoardUrlSnapshot>| {
         let current = sidepane.url_state.with(|state| BoardUrlSnapshot {
@@ -649,43 +689,211 @@ pub fn setup_sidepane_url_sync(sidepane: SidepaneCtx) {
             in_scratch: state.scratch_tab().is_some(),
             item: state.board_item(),
         });
-        let navigated = previous.as_ref().is_some_and(|prev| {
-            prev.stage != current.stage
-                || prev.project_id != current.project_id
-                || prev.in_scratch != current.in_scratch
-        });
-        if navigated {
-            sidepane.dismiss_preview_on_navigation();
-        }
-        if current.stage == Stage::Board
-            && let Some(pid) = current.project_id.as_deref()
-        {
-            if let Some(item) = current.item {
-                let target = SidepaneTab::from_board_item(pid, item);
-                let prev_target = previous.as_ref().and_then(|prev| {
-                    (prev.stage == Stage::Board)
-                        .then(|| {
-                            prev.project_id.as_deref().zip(prev.item).map(
-                                |(prev_pid, prev_item)| {
-                                    SidepaneTab::from_board_item(prev_pid, prev_item)
-                                },
-                            )
-                        })
-                        .flatten()
-                });
-                if prev_target.as_ref() != Some(&target) {
-                    sidepane.open_tab_from_url(target);
-                }
-            } else {
-                let entered_board_or_project = previous.as_ref().is_some_and(|prev| {
-                    prev.stage != Stage::Board || prev.project_id != current.project_id
-                });
-                if entered_board_or_project {
-                    sidepane.sync_url_board_item_if_on_board();
-                }
-            }
-        }
+        sync_sidepane_with_url(sidepane, previous.as_ref(), &current);
         current
     });
     on_cleanup(move || url_sync.stop());
+}
+
+#[cfg(test)]
+mod tests {
+    use leptos::prelude::*;
+
+    use crate::board_cache::BoardCache;
+    use crate::url_state::{BoardItem, Stage, UrlState};
+
+    use super::{BoardUrlSnapshot, SidepaneCtx, SidepaneTab, TabSyncHooks, sync_sidepane_with_url};
+
+    fn task_tab(project: &str, id: i64) -> SidepaneTab {
+        SidepaneTab::Task {
+            project_id: project.to_owned(),
+            task_id: id,
+        }
+    }
+
+    fn make_sidepane() -> SidepaneCtx {
+        let board_cache = BoardCache::new();
+        let projects = Memo::new(|_| Vec::new());
+        let active_project_id = Memo::new(|_| Some(String::from("p1")));
+        let (url_state, set_url_state) = signal(UrlState::parse_path("/"));
+        let show_toast = Callback::new(|_: (String, bool)| {});
+        SidepaneCtx::new(
+            board_cache,
+            projects,
+            active_project_id,
+            url_state,
+            set_url_state,
+            show_toast,
+        )
+    }
+
+    #[derive(Clone, Copy)]
+    struct HookCounts {
+        flushes: RwSignal<usize>,
+        cancels: RwSignal<usize>,
+        resumes: RwSignal<usize>,
+    }
+
+    impl HookCounts {
+        fn new() -> Self {
+            Self {
+                flushes: RwSignal::new(0),
+                cancels: RwSignal::new(0),
+                resumes: RwSignal::new(0),
+            }
+        }
+
+        fn hooks(self) -> TabSyncHooks {
+            TabSyncHooks {
+                flush: Callback::new(move |()| self.flushes.update(|n| *n += 1)),
+                cancel_pending: Callback::new(move |()| self.cancels.update(|n| *n += 1)),
+                resume_pending: Callback::new(move |()| self.resumes.update(|n| *n += 1)),
+            }
+        }
+    }
+
+    #[test]
+    fn url_sync_preserves_preview_hooks_and_position_when_target_matches_preview() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let sidepane = make_sidepane();
+            let t1 = task_tab("p1", 1);
+            let t2 = task_tab("p1", 2);
+            let preview = task_tab("p2", 42);
+
+            sidepane.open_explicit_tab(t1.clone());
+            sidepane.open_preview_tab(preview.clone());
+            sidepane.open_explicit_tab(t2.clone());
+
+            let counts = HookCounts::new();
+            sidepane.register_tab_hooks(preview.clone(), counts.hooks());
+            sidepane.set_live_title(&preview, Some(String::from("Draft title")));
+            sidepane.set_tab_saving(&preview, true);
+
+            let prev_url = BoardUrlSnapshot {
+                stage: Stage::Board,
+                project_id: Some(String::from("p1")),
+                in_scratch: false,
+                item: None,
+            };
+            let next_url = BoardUrlSnapshot {
+                stage: Stage::Board,
+                project_id: Some(String::from("p2")),
+                in_scratch: false,
+                item: Some(BoardItem::Task(42)),
+            };
+            sync_sidepane_with_url(sidepane, Some(&prev_url), &next_url);
+
+            assert_eq!(
+                sidepane.state.with_untracked(|s| s.tabs.clone()),
+                vec![t2, preview.clone(), t1]
+            );
+            assert_eq!(sidepane.active_tab(), Some(preview.clone()));
+            assert!(sidepane.is_preview(&preview));
+            assert!(sidepane.is_open());
+            assert_eq!(
+                sidepane.live_title(&preview).as_deref(),
+                Some("Draft title")
+            );
+            assert!(sidepane.is_active_busy());
+
+            sidepane.cancel_tab_pending(&preview);
+            sidepane.resume_tab_pending(&preview);
+            assert_eq!(counts.cancels.get_untracked(), 1);
+            assert_eq!(counts.resumes.get_untracked(), 1);
+
+            sidepane.promote_tab(&preview);
+            sidepane.collapse();
+            assert_eq!(counts.flushes.get_untracked(), 1);
+        });
+    }
+
+    #[test]
+    fn url_sync_dismisses_preview_and_clears_hooks_when_navigating_elsewhere() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let sidepane = make_sidepane();
+            let preview = task_tab("p1", 10);
+            sidepane.open_preview_tab(preview.clone());
+
+            let counts = HookCounts::new();
+            sidepane.register_tab_hooks(preview.clone(), counts.hooks());
+            sidepane.set_live_title(&preview, Some(String::from("Unsaved")));
+            sidepane.set_tab_saving(&preview, true);
+
+            let prev_url = BoardUrlSnapshot {
+                stage: Stage::Board,
+                project_id: Some(String::from("p1")),
+                in_scratch: false,
+                item: Some(BoardItem::Task(10)),
+            };
+            let next_url = BoardUrlSnapshot {
+                stage: Stage::Manager,
+                project_id: Some(String::from("p1")),
+                in_scratch: false,
+                item: None,
+            };
+            sync_sidepane_with_url(sidepane, Some(&prev_url), &next_url);
+
+            assert!(sidepane.state.with_untracked(|s| s.tabs.is_empty()));
+            assert!(!sidepane.is_open());
+            assert_eq!(counts.flushes.get_untracked(), 0);
+            assert_eq!(sidepane.live_title(&preview), None);
+            sidepane.cancel_tab_pending(&preview);
+            sidepane.resume_tab_pending(&preview);
+            assert_eq!(counts.cancels.get_untracked(), 0);
+            assert_eq!(counts.resumes.get_untracked(), 0);
+        });
+    }
+
+    #[test]
+    fn preview_tab_skips_flush_and_cleans_up_hooks_while_explicit_tab_flushes() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let sidepane = make_sidepane();
+            let explicit = task_tab("p1", 1);
+            let preview_a = task_tab("p1", 2);
+            let preview_b = task_tab("p1", 3);
+
+            let exp_counts = HookCounts::new();
+            sidepane.open_explicit_tab(explicit.clone());
+            sidepane.register_tab_hooks(explicit.clone(), exp_counts.hooks());
+
+            sidepane.open_preview_tab(preview_a.clone());
+            assert_eq!(exp_counts.flushes.get_untracked(), 1);
+
+            let a_counts = HookCounts::new();
+            sidepane.register_tab_hooks(preview_a.clone(), a_counts.hooks());
+            sidepane.set_live_title(&preview_a, Some(String::from("Preview A")));
+
+            sidepane.collapse();
+            assert_eq!(a_counts.flushes.get_untracked(), 0);
+
+            sidepane.select_tab(&explicit);
+            assert_eq!(a_counts.flushes.get_untracked(), 0);
+
+            sidepane.select_tab(&preview_a);
+            assert_eq!(exp_counts.flushes.get_untracked(), 2);
+
+            sidepane.open_preview_tab(preview_b.clone());
+            assert_eq!(a_counts.flushes.get_untracked(), 0);
+            assert_eq!(sidepane.live_title(&preview_a), None);
+            sidepane.cancel_tab_pending(&preview_a);
+            assert_eq!(a_counts.cancels.get_untracked(), 0);
+
+            let b_counts = HookCounts::new();
+            sidepane.register_tab_hooks(preview_b.clone(), b_counts.hooks());
+            sidepane.set_live_title(&preview_b, Some(String::from("Preview B")));
+            sidepane.close_tab(&preview_b);
+            assert_eq!(b_counts.flushes.get_untracked(), 0);
+            assert_eq!(sidepane.live_title(&preview_b), None);
+            sidepane.resume_tab_pending(&preview_b);
+            assert_eq!(b_counts.resumes.get_untracked(), 0);
+
+            sidepane.close_tab(&explicit);
+            assert_eq!(exp_counts.flushes.get_untracked(), 3);
+            sidepane.cancel_tab_pending(&explicit);
+            assert_eq!(exp_counts.cancels.get_untracked(), 0);
+        });
+    }
 }

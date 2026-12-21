@@ -42,7 +42,7 @@ use leptos::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{Element, Event, EventTarget, Node, ResizeObserver};
+use web_sys::{Element, Event, EventTarget, Node};
 
 use crate::api::{self, ClientApiError};
 use crate::attachment_blocks::QueuedAttachmentBadges;
@@ -116,6 +116,10 @@ use crate::voice_model_status::VoiceModelStatus;
 
 const SCROLL_PIN_THRESHOLD_PX: i32 = 48;
 const QUOTE_FLIP_TOP_THRESHOLD_PX: f64 = 110.0;
+
+const fn is_scroll_pinned_to_bottom(scroll_top: i32) -> bool {
+    scroll_top.saturating_abs() <= SCROLL_PIN_THRESHOLD_PX
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct QuoteSelection {
@@ -1207,6 +1211,7 @@ fn ChatSessionView(
                 role=role
                 active_project=active_project
                 thread=ctx.thread
+                thread_epoch=ctx.thread_epoch
                 project_root=ctx.project_root
                 worktree_id=ctx.worktree_id
                 pinned_to_bottom=ctx.pinned_to_bottom
@@ -5147,64 +5152,12 @@ fn attach_selection_listener(on_change: Callback<()>) {
     });
 }
 
-fn install_scroll_resize_observer(
-    scroll_ref: NodeRef<Div>,
-    pinned_to_bottom: RwSignal<bool>,
-    last_client_height: StoredValue<i32>,
-) {
-    let observer_slot =
-        StoredValue::new_local(Option::<(ResizeObserver, Closure<dyn FnMut()>)>::None);
-    let attach = Effect::new(move |_| {
-        let Some(scroll_el) = scroll_ref.get() else {
-            return;
-        };
-        if observer_slot.with_value(Option::is_some) {
-            return;
-        }
-        last_client_height.set_value(scroll_el.client_height());
-        let container = scroll_el.clone();
-        let callback = Closure::<dyn FnMut()>::new(move || {
-            if pinned_to_bottom.is_disposed() {
-                return;
-            }
-            let next_height = container.client_height();
-            if last_client_height
-                .try_update_value(|height| *height = next_height)
-                .is_none()
-            {
-                return;
-            }
-            if pinned_to_bottom.get_untracked() {
-                container.set_scroll_top(container.scroll_height());
-            }
-        });
-        match ResizeObserver::new(callback.as_ref().unchecked_ref()) {
-            Ok(observer) => {
-                let element: &Element = scroll_el.as_ref();
-                observer.observe(element);
-                observer_slot.set_value(Some((observer, callback)));
-            }
-            Err(err) => {
-                web_sys::console::warn_2(&"thread scroll resize observer failed".into(), &err);
-            }
-        }
-    });
-    on_cleanup(move || {
-        attach.stop();
-        observer_slot.update_value(|slot| {
-            if let Some((observer, callback)) = slot.take() {
-                observer.disconnect();
-                drop(callback);
-            }
-        });
-    });
-}
-
 #[component]
 fn ScrollableThreadPane(
     role: ChatSurfaceRole,
     active_project: Memo<Option<ProjectRecord>>,
     thread: ThreadSignals,
+    thread_epoch: RwSignal<u64>,
     project_root: Memo<String>,
     worktree_id: Memo<Option<String>>,
     pinned_to_bottom: RwSignal<bool>,
@@ -5218,40 +5171,46 @@ fn ScrollableThreadPane(
 ) -> impl IntoView {
     let scroll_ref = NodeRef::<Div>::new();
     let thread_ref = NodeRef::<Div>::new();
-    let scroll_frame = StoredValue::new_local(Option::<AnimationFrameRequestHandle>::None);
-    let last_client_height = StoredValue::new(0_i32);
-
-    install_scroll_resize_observer(scroll_ref, pinned_to_bottom, last_client_height);
 
     let scroll_to_bottom = move || {
         if let Some(el) = scroll_ref.get_untracked() {
-            last_client_height.set_value(el.client_height());
-            el.set_scroll_top(el.scroll_height());
+            el.set_scroll_top(0);
             pinned_to_bottom.set(true);
         }
     };
 
-    let auto_follow = Effect::new(move |_| {
-        thread.blocks.track();
-        thread.streaming_tails.track();
-        thread.subagents.track();
-        thread.active_working.track();
-        thread.run_status.track();
-        thread.background_work_label.track();
-        if pinned_to_bottom.get_untracked() {
-            schedule_animation_frame(scroll_frame, "manager thread scroll", move || {
-                if pinned_to_bottom.try_get_untracked() == Some(true)
-                    && let Some(el) = scroll_ref.try_get_untracked().flatten()
-                {
-                    last_client_height.set_value(el.client_height());
-                    el.set_scroll_top(el.scroll_height());
-                }
-            });
+    let reset_on_thread_switch = Effect::new(move |prev: Option<(u64, Option<i64>)>| {
+        let current = (
+            thread_epoch.get(),
+            thread
+                .active_conversation
+                .with(|conv| conv.as_ref().map(|item| item.id)),
+        );
+        if prev.is_some_and(|previous| previous != current) {
+            if let Some(el) = scroll_ref.get_untracked()
+                && el.scroll_top() != 0
+            {
+                el.set_scroll_top(0);
+            }
+            if !pinned_to_bottom.get_untracked() {
+                pinned_to_bottom.set(true);
+            }
+        }
+        current
+    });
+
+    let snap_when_pinned = Effect::new(move |_| {
+        if pinned_to_bottom.get()
+            && let Some(el) = scroll_ref.get_untracked()
+            && el.scroll_top() != 0
+        {
+            el.set_scroll_top(0);
         }
     });
+
     on_cleanup(move || {
-        auto_follow.stop();
-        cancel_animation_frame(scroll_frame);
+        reset_on_thread_switch.stop();
+        snap_when_pinned.stop();
     });
 
     let update_quote_selection = Callback::new(move |()| {
@@ -5289,87 +5248,84 @@ fn ScrollableThreadPane(
         <div class="relative flex-1 min-h-0">
             <div
                 node_ref=scroll_ref
-                class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain"
+                class="absolute inset-0 flex flex-col-reverse overflow-y-auto overflow-x-hidden overscroll-contain"
                 on:scroll=move |_| {
                     quote_popover.set(None);
                     if let Some(el) = scroll_ref.get_untracked() {
-                        let current_height = el.client_height();
-                        let prev_height = last_client_height.get_value();
-                        last_client_height.set_value(current_height);
-                        if current_height < prev_height && pinned_to_bottom.get_untracked() {
-                            el.set_scroll_top(el.scroll_height());
-                            return;
+                        let is_pinned = is_scroll_pinned_to_bottom(el.scroll_top());
+                        if pinned_to_bottom.get_untracked() != is_pinned {
+                            pinned_to_bottom.set(is_pinned);
                         }
-                        let distance = el.scroll_height() - el.scroll_top() - current_height;
-                        pinned_to_bottom.set(distance <= SCROLL_PIN_THRESHOLD_PX);
                     }
                 }
                 on:mouseup=move |_| update_quote_selection.run(())
                 on:keyup=move |_| update_quote_selection.run(())
             >
-                <Show
-                    when=move || {
-                        thread.has_messages.get()
-                            || thread.active_conversation.with(|conv| {
-                                conv.as_ref().is_some_and(|c| c.imported_origin.is_some())
-                            })
-                    }
-                    fallback=move || {
-                        view! {
-                            <ChatEmptyState
-                                role=role
-                                active_project=active_project
-                                on_edit_project=on_edit_project
-                            />
-                        }
-                    }
-                >
-                    <div node_ref=thread_ref class="min-w-0">
-                        {move || {
-                            thread
-                                .active_conversation
-                                .with(|conv| conv.as_ref().and_then(|c| c.imported_origin.clone()))
-                                .map(|origin| {
-                                    let label = format_imported_origin_banner(&origin);
-                                    view! {
-                                        <div class="w-[min(780px,calc(100%-48px))] max-md:w-[calc(100%-24px)] mx-auto pt-4 pb-1">
-                                            <div
-                                                class="bs-rim-left imported-banner"
-                                                data-tone="info"
-                                                on:pointermove=move |event| {
-                                                    crate::dom_events::update_rim_pointer(&event);
-                                                }
-                                            >
-                                                <IconTerminal class="!w-[13px] !h-[13px] text-info flex-none" />
-                                                <span>{label}</span>
-                                            </div>
-                                        </div>
-                                    }
+                <div class="min-w-0 w-full min-h-full flex-none flex flex-col">
+                    <Show
+                        when=move || {
+                            thread.has_messages.get()
+                                || thread.active_conversation.with(|conv| {
+                                    conv.as_ref().is_some_and(|c| c.imported_origin.is_some())
                                 })
-                        }}
-                        <ManagerThreadView
-                            role=role
-                            blocks=thread.blocks
-                            streaming_tails=thread.streaming_tails
-                            active_working=thread.active_working
-                            run_status=thread.run_status
-                            background_work_label=thread.background_work_label
-                            project_id=thread.project_id
-                            project_root=project_root
-                            worktree_id=worktree_id
-                            conversation_id=Memo::new(move |_| {
+                        }
+                        fallback=move || {
+                            view! {
+                                <ChatEmptyState
+                                    role=role
+                                    active_project=active_project
+                                    on_edit_project=on_edit_project
+                                />
+                            }
+                        }
+                    >
+                        <div node_ref=thread_ref class="min-w-0">
+                            {move || {
                                 thread
                                     .active_conversation
-                                    .with(|conv| conv.as_ref().map(|item| item.id))
-                            })
-                            ui=spine_ui
-                            callbacks=spine_callbacks
-                            recovery=thread.recovery
-                            recovering_mode=recovering_mode
-                            subagents=subagent_spine_ctx
-                        />
-                    </div>
-                </Show>
+                                    .with(|conv| conv.as_ref().and_then(|c| c.imported_origin.clone()))
+                                    .map(|origin| {
+                                        let label = format_imported_origin_banner(&origin);
+                                        view! {
+                                            <div class="w-[min(780px,calc(100%-48px))] max-md:w-[calc(100%-24px)] mx-auto pt-4 pb-1">
+                                                <div
+                                                    class="bs-rim-left imported-banner"
+                                                    data-tone="info"
+                                                    on:pointermove=move |event| {
+                                                        crate::dom_events::update_rim_pointer(&event);
+                                                    }
+                                                >
+                                                    <IconTerminal class="!w-[13px] !h-[13px] text-info flex-none" />
+                                                    <span>{label}</span>
+                                                </div>
+                                            </div>
+                                        }
+                                    })
+                            }}
+                            <ManagerThreadView
+                                role=role
+                                blocks=thread.blocks
+                                streaming_tails=thread.streaming_tails
+                                active_working=thread.active_working
+                                run_status=thread.run_status
+                                background_work_label=thread.background_work_label
+                                project_id=thread.project_id
+                                project_root=project_root
+                                worktree_id=worktree_id
+                                conversation_id=Memo::new(move |_| {
+                                    thread
+                                        .active_conversation
+                                        .with(|conv| conv.as_ref().map(|item| item.id))
+                                })
+                                ui=spine_ui
+                                callbacks=spine_callbacks
+                                recovery=thread.recovery
+                                recovering_mode=recovering_mode
+                                subagents=subagent_spine_ctx
+                            />
+                        </div>
+                    </Show>
+                </div>
             </div>
 
             <Show when=move || thread.has_messages.get() && !pinned_to_bottom.get()>
@@ -5435,7 +5391,7 @@ fn ChatEmptyState(
     on_edit_project: Option<Callback<ProjectRecord>>,
 ) -> impl IntoView {
     view! {
-        <div class="min-h-full w-[min(680px,calc(100%-48px))] max-sm:w-[calc(100%-24px)] mx-auto flex flex-col items-center justify-center text-center gap-3 py-10">
+        <div class="flex-1 w-[min(680px,calc(100%-48px))] max-sm:w-[calc(100%-24px)] mx-auto flex flex-col items-center justify-center text-center gap-3 py-10">
             <div
                 class="w-11 h-11 rounded-xl bg-surface shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] grid place-items-center text-brand-text"
                 aria-hidden="true"
@@ -5658,10 +5614,11 @@ mod tests {
     use leptos::prelude::*;
 
     use super::{
-        DeleteFailureRecovery, ThreadTarget, WorktreeChoice, apply_stop_vm_snapshot_outcome,
-        close_stage_popovers, dismiss_all_stage_popovers, merge_moved_draft,
-        plan_delete_failure_recovery, prune_conversation_from_list,
-        resolve_inbound_url_thread_target, resolve_owning_vm, worktree_reconciliation_request,
+        DeleteFailureRecovery, SCROLL_PIN_THRESHOLD_PX, ThreadTarget, WorktreeChoice,
+        apply_stop_vm_snapshot_outcome, close_stage_popovers, dismiss_all_stage_popovers,
+        is_scroll_pinned_to_bottom, merge_moved_draft, plan_delete_failure_recovery,
+        prune_conversation_from_list, resolve_inbound_url_thread_target, resolve_owning_vm,
+        worktree_reconciliation_request,
     };
     use crate::client_state::PersistedManagerTarget;
     use crate::manager::composer::{ComposerPopover, toggle_composer_popover};
@@ -6059,5 +6016,15 @@ mod tests {
             pid.set(String::from("proj-2"));
             assert_eq!(draft_key.get_untracked(), None);
         });
+    }
+
+    #[test]
+    fn column_reverse_scroll_pin_threshold_handles_negative_offsets() {
+        assert!(is_scroll_pinned_to_bottom(0));
+        assert!(is_scroll_pinned_to_bottom(-SCROLL_PIN_THRESHOLD_PX));
+        assert!(is_scroll_pinned_to_bottom(SCROLL_PIN_THRESHOLD_PX));
+        assert!(!is_scroll_pinned_to_bottom(-(SCROLL_PIN_THRESHOLD_PX + 1)));
+        assert!(!is_scroll_pinned_to_bottom(SCROLL_PIN_THRESHOLD_PX + 1));
+        assert!(!is_scroll_pinned_to_bottom(i32::MIN));
     }
 }

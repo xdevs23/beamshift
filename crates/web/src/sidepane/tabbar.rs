@@ -136,7 +136,7 @@ fn SidepaneTabChip(sidepane: SidepaneCtx, tab: SidepaneTab) -> impl IntoView {
                     let (title, _) = item.chip_title();
                     if preview {
                         format!(
-                            "{} — {} ({}) · Preview tab — edit or double-click to keep open",
+                            "{} — {} ({}) · Preview tab — edit, double-click, or press Enter again to keep open",
                             item.key, title, item.project_name
                         )
                     } else {
@@ -147,12 +147,28 @@ fn SidepaneTabChip(sidepane: SidepaneCtx, tab: SidepaneTab) -> impl IntoView {
             on:click=move |_| sidepane.select_tab(&tab_for_select)
             on:dblclick=move |_| sidepane.promote_tab(&tab_for_promote)
             on:keydown=move |event| {
-                if event.key() == "Enter" || event.key() == " " {
+                let key = event.key();
+                if key == "Enter" || key == " " {
                     event.prevent_default();
-                    sidepane.select_tab(&tab);
+                    if event.repeat() {
+                        return;
+                    }
+                    if key == "Enter"
+                        && sidepane.is_tab_visible_untracked(&tab)
+                        && is_preview.get_untracked()
+                    {
+                        sidepane.promote_tab(&tab);
+                    } else {
+                        sidepane.select_tab(&tab);
+                    }
                 }
             }
         >
+            <Show when=move || is_preview.get()>
+                <span class="sr-only">
+                    "Preview tab, edit or press Enter again to keep open "
+                </span>
+            </Show>
             {move || {
                 let item = display.get();
                 if item.cross_project {

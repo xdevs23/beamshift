@@ -154,7 +154,10 @@ fn RelationAdder(ctx: BoardCtx, task_id: i64, save: RwSignal<SaveState>) -> impl
                         role="radio"
                         class=format!("{SEGMENT_OPTION} flex-1 justify-center md:px-2.5")
                         aria-checked=move || if kind.get() == option { "true" } else { "false" }
-                        on:click=move |_| kind.set(option)
+                        on:click=move |_| {
+                            ctx.mark_edited();
+                            kind.set(option);
+                        }
                     >
                         {outgoing_label(option)}
                     </button>
@@ -229,6 +232,7 @@ fn RelationTargetMenu(
                             class=MENU_OPTION
                             aria-selected=if selected { "true" } else { "false" }
                             on:click=move |_| {
+                                ctx.mark_edited();
                                 target.set(Some(id));
                                 ctx.close_menu();
                             }

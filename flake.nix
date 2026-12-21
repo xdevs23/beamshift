@@ -213,6 +213,7 @@
         mkdir -p "$out/crates/${name}/src"
         cp ${./crates + "/${name}/Cargo.toml"} "$out/crates/${name}/Cargo.toml"
         ${if name == "server" then ''
+          : > "$out/crates/${name}/src/lib.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
           mkdir -p "$out/crates/${name}/src/bin"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_authorize.rs"

@@ -1800,6 +1800,22 @@ body[data-dragging-project] * {
   .bottom-dock-desktop.has-sidepane {
     right: calc(var(--sidepane-w) + var(--sidepane-gap) * 2);
   }
+  .host-tls-banner {
+    left: 16px;
+    right: 16px;
+    transition: right 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  @container (width < 64rem) {
+    .host-tls-banner {
+      left: 12px;
+      right: 12px;
+    }
+  }
+  @media (min-width: 768px) {
+    .host-tls-banner.has-sidepane {
+      right: calc(var(--sidepane-w) + var(--sidepane-gap) * 2);
+    }
+  }
   .global-sidepane.is-open {
     transform: translateX(0);
     opacity: 1;
@@ -2059,6 +2075,7 @@ body[data-dragging-project] * {
     .global-sidepane,
     .sidepane-stage-spacer,
     .bottom-dock-desktop,
+    .host-tls-banner,
     .pane-tab,
     .pane-tab-close,
     .pane-icon-btn,

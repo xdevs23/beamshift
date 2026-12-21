@@ -48,6 +48,7 @@ use crate::guest_credentials::GuestCredentials;
 use crate::harness_consent_api;
 use crate::harness_policy::HarnessPolicy;
 use crate::headless_sessions_api;
+use crate::host_tls_api;
 use crate::hostdo_api;
 use crate::local_attachments::LocalAttachmentStore;
 use crate::manager_api;
@@ -68,6 +69,7 @@ use crate::subagent_manager::SubagentManager;
 use crate::term_ws;
 use crate::terminal_import_api;
 use crate::title_generator::TitleGenerator;
+use crate::tls::TailscaleTlsState;
 use crate::vm_files::{self, VmFileBroker};
 use crate::voice_api;
 use crate::voice_ws;
@@ -106,6 +108,7 @@ pub struct ServerContext {
     pub voice: Arc<VoiceRuntime>,
     pub session_sockets: Arc<ActiveSessionSockets>,
     pub fonts: FontAssetCache,
+    pub host_tls: Arc<TailscaleTlsState>,
     pub tls_enabled: bool,
     pub boot_id: String,
     pub shutdown: CancellationToken,
@@ -198,6 +201,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/api/fs/browse", get(api::browse_fs))
         .route("/api/fs/mkdir", post(api::create_fs_directory))
         .route("/api/dashboard", get(dashboard::get_dashboard))
+        .route("/api/host/tls", get(host_tls_api::get_host_tls))
         .route("/api/vms", get(api::list_vms))
         .route("/api/vms/{vm_id}/stop", post(api::stop_vm))
         .route("/api/host-commands", get(hostdo_api::list_host_commands))

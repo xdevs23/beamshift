@@ -13,15 +13,19 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustls::ServerConfig;
+use rustls::server::Acceptor;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinError;
 use tokio::time::{sleep, timeout};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::LazyConfigAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
-// Product choice: a client that has not finished the handshake by then is dropped so it cannot
-// hold a connection slot open.
+use super::tailscale::{ResolveOutcome, TailscaleTlsResolver, normalize_tailscale_domain};
+
+// Product choice: cap reading ClientHello and completing the TLS handshake after config
+// selection so an idle client cannot hold a connection open; first-time Tailscale certificate
+// provisioning runs under its own timeout during config selection.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 // Product choice: when `accept` fails for a reason no open connection of this server can clear
 // (such as another process exhausting file descriptors), retry after this pause instead of
@@ -30,11 +34,11 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 pub async fn serve(
     listener: TcpListener,
-    config: Arc<ServerConfig>,
+    fallback_config: Arc<ServerConfig>,
+    tailscale: TailscaleTlsResolver,
     router: Router,
     shutdown: CancellationToken,
 ) {
-    let acceptor = TlsAcceptor::from(config);
     let mut connections = FuturesUnordered::new();
     loop {
         tokio::select! {
@@ -42,7 +46,8 @@ pub async fn serve(
             Some(finished) = connections.next() => report_connection_task_end(finished),
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => connections.push(tokio::spawn(serve_connection(
-                    acceptor.clone(),
+                    Arc::clone(&fallback_config),
+                    tailscale.clone(),
                     stream,
                     peer,
                     router.clone(),
@@ -66,18 +71,49 @@ pub async fn serve(
     while let Some(finished) = connections.next().await {
         report_connection_task_end(finished);
     }
+    tailscale.shutdown().await;
 }
 
 async fn serve_connection(
-    acceptor: TlsAcceptor,
+    fallback_config: Arc<ServerConfig>,
+    tailscale: TailscaleTlsResolver,
     stream: TcpStream,
     peer: SocketAddr,
     router: Router,
     shutdown: CancellationToken,
 ) {
+    let lazy = LazyConfigAcceptor::new(Acceptor::default(), stream);
+    let client_hello = tokio::select! {
+        () = shutdown.cancelled() => return,
+        accepted = timeout(TLS_HANDSHAKE_TIMEOUT, lazy) => accepted,
+    };
+    let start_handshake = match client_hello {
+        Ok(Ok(start_handshake)) => start_handshake,
+        Ok(Err(err)) => {
+            debug!(%peer, %err, "TLS ClientHello failed");
+            return;
+        }
+        Err(elapsed) => {
+            debug!(%peer, %elapsed, "TLS ClientHello timed out");
+            return;
+        }
+    };
+
+    let Some(selected_config) = select_server_config(
+        start_handshake.client_hello().server_name(),
+        &fallback_config,
+        &tailscale,
+        peer,
+        &shutdown,
+    )
+    .await
+    else {
+        return;
+    };
+
     let handshake = tokio::select! {
         () = shutdown.cancelled() => return,
-        handshake = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => handshake,
+        completed = timeout(TLS_HANDSHAKE_TIMEOUT, start_handshake.into_stream(selected_config)) => completed,
     };
     let tls_stream = match handshake {
         Ok(Ok(tls_stream)) => tls_stream,
@@ -106,6 +142,55 @@ async fn serve_connection(
     };
     if let Err(err) = served {
         debug!(%peer, %err, "HTTPS connection ended with an error");
+    }
+}
+
+async fn select_server_config(
+    sni: Option<&str>,
+    fallback_config: &Arc<ServerConfig>,
+    tailscale: &TailscaleTlsResolver,
+    peer: SocketAddr,
+    shutdown: &CancellationToken,
+) -> Option<Arc<ServerConfig>> {
+    let Some(domain) = sni.and_then(normalize_tailscale_domain) else {
+        return Some(Arc::clone(fallback_config));
+    };
+
+    let resolved = tokio::select! {
+        () = shutdown.cancelled() => return None,
+        outcome = tailscale.resolve_for_domain(&domain) => outcome,
+    };
+    match resolved {
+        ResolveOutcome::Cert(config) => Some(config),
+        ResolveOutcome::FallbackSilent => {
+            debug!(
+                %peer,
+                %domain,
+                "falling back to self-signed TLS certificate for Tailscale SNI"
+            );
+            Some(Arc::clone(fallback_config))
+        }
+        ResolveOutcome::FallbackWithIssue {
+            issue,
+            issue_changed,
+        } => {
+            if issue_changed {
+                warn!(
+                    %peer,
+                    %domain,
+                    kind = ?issue.kind(),
+                    "falling back to self-signed TLS certificate for Tailscale domain"
+                );
+            } else {
+                debug!(
+                    %peer,
+                    %domain,
+                    kind = ?issue.kind(),
+                    "falling back to self-signed TLS certificate for Tailscale domain"
+                );
+            }
+            Some(Arc::clone(fallback_config))
+        }
     }
 }
 

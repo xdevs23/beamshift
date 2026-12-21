@@ -6683,6 +6683,9 @@ mod session_routes_tests {
         let runtime = build_manager_runtime_parts(
             data_dir, &store, &harnesses, &bus, &agentd, &mcp_auth, &shutdown,
         );
+        let host_tls = Arc::new(crate::tls::TailscaleTlsState::new(
+            Arc::clone(&bus) as Arc<dyn beamshift_core::change::ChangeBus>
+        ));
         let context = Arc::new(ServerContext {
             data_dir: data_dir.to_path_buf(),
             store: Arc::clone(&store),
@@ -6715,6 +6718,7 @@ mod session_routes_tests {
             voice: Arc::new(VoiceRuntime::new(data_dir)),
             session_sockets: Arc::new(crate::session_sockets::ActiveSessionSockets::new()),
             fonts: FontAssetCache::new(None),
+            host_tls,
             tls_enabled: false,
             boot_id: Uuid::new_v4().to_string(),
             shutdown,

@@ -223,6 +223,7 @@ pub(crate) fn signal_allowed_for_permissions(
                     == AccessibleProjects::All
             }
             ChangeTopic::Hostdo => perms.allows_untargeted(Permission::HostCommandsRead),
+            ChangeTopic::HostTls => perms.allows_untargeted(Permission::HostNetworkRead),
             ChangeTopic::Access => {
                 perms.allows_untargeted(Permission::AccessRolesRead)
                     || perms.allows_untargeted(Permission::AccessLinksRead)
@@ -248,6 +249,7 @@ pub(crate) fn signal_allowed_for_permissions(
             }
             ChangeTopic::System => perms.allows_project(Permission::ProjectRead, project_id),
             ChangeTopic::Hostdo
+            | ChangeTopic::HostTls
             | ChangeTopic::Catalog
             | ChangeTopic::Voice
             | ChangeTopic::Access => false,
@@ -255,6 +257,7 @@ pub(crate) fn signal_allowed_for_permissions(
         ChangeScope::Scratch => perms.allows_untargeted(Permission::HostScratchUse),
         ChangeScope::HostCommands => perms.allows_untargeted(Permission::HostCommandsRead),
         ChangeScope::HostDashboard => perms.allows_untargeted(Permission::HostDashboardRead),
+        ChangeScope::HostNetwork => perms.allows_untargeted(Permission::HostNetworkRead),
         ChangeScope::Catalog | ChangeScope::Voice => true,
         ChangeScope::Access => {
             perms.allows_untargeted(Permission::AccessRolesRead)
@@ -308,5 +311,6 @@ const fn map_topic(topic: ChangeTopic) -> WireTopic {
         ChangeTopic::Voice => WireTopic::Voice,
         ChangeTopic::Schedules => WireTopic::Schedules,
         ChangeTopic::Access => WireTopic::Access,
+        ChangeTopic::HostTls => WireTopic::HostTls,
     }
 }

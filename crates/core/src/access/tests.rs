@@ -17,10 +17,19 @@ use super::{
 fn builtin_permission_registry_is_complete_unique_and_consistent()
 -> Result<(), Box<dyn std::error::Error>> {
     let registry = PermissionRegistry::build_builtin()?;
-    assert_eq!(registry.namespaces().len(), 17);
-    assert_eq!(registry.specs().len(), 29);
-    assert_eq!(Permission::ALL.len(), 29);
+    assert_eq!(registry.namespaces().len(), 18);
+    assert_eq!(registry.specs().len(), 30);
+    assert_eq!(Permission::ALL.len(), 30);
     assert_eq!(registry.implications().len(), 20);
+    assert_eq!(
+        registry.canonical_name(Permission::HostNetworkRead),
+        Some("host.network.read")
+    );
+    assert!(
+        registry
+            .root_permissions()
+            .contains(&Permission::HostNetworkRead)
+    );
     assert_eq!(
         ALL_PERMISSION_LEDGERS,
         &[PermissionLedgerKind::Role, PermissionLedgerKind::Project]

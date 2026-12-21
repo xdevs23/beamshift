@@ -563,6 +563,9 @@ impl StopVmRouteFixture {
             )),
             shutdown: shutdown.clone(),
         });
+        let host_tls = Arc::new(crate::tls::TailscaleTlsState::new(
+            Arc::clone(&bus) as Arc<dyn beamshift_core::change::ChangeBus>
+        ));
         let context = Arc::new(ServerContext {
             data_dir: dir.path.clone(),
             store: Arc::clone(&store),
@@ -595,6 +598,7 @@ impl StopVmRouteFixture {
             voice: Arc::new(VoiceRuntime::new(&dir.path)),
             session_sockets: Arc::new(crate::session_sockets::ActiveSessionSockets::new()),
             fonts: crate::assets::FontAssetCache::new(None),
+            host_tls,
             tls_enabled: false,
             boot_id: Uuid::new_v4().to_string(),
             shutdown,

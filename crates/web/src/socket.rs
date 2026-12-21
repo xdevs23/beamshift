@@ -75,6 +75,7 @@ pub struct RevSignals {
     pub voice: WriteSignal<u64>,
     pub schedules: WriteSignal<u64>,
     pub access: WriteSignal<u64>,
+    pub host_tls: WriteSignal<u64>,
     pub terminal_sync: WriteSignal<u64>,
 }
 
@@ -651,6 +652,7 @@ impl RevSignals {
         bump_rev(self.voice);
         bump_rev(self.schedules);
         bump_rev(self.access);
+        bump_rev(self.host_tls);
     }
 
     fn bump_topic(self, topic: ChangeTopic) {
@@ -665,6 +667,7 @@ impl RevSignals {
             ChangeTopic::Voice => bump_rev(self.voice),
             ChangeTopic::Schedules => bump_rev(self.schedules),
             ChangeTopic::Access => bump_rev(self.access),
+            ChangeTopic::HostTls => bump_rev(self.host_tls),
             ChangeTopic::Unknown => {}
         }
     }

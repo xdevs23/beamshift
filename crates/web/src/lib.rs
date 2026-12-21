@@ -46,6 +46,7 @@ mod harness_consent;
 mod horizontal_pill_strip;
 mod host_command_card;
 mod host_commands;
+mod host_tls;
 mod hotbar;
 mod icons;
 mod links;
@@ -104,6 +105,7 @@ use dashboard::{DashboardDeps, DashboardStage};
 use git_panel::{GitDrawer, GitPanelDeps, setup_git_panel};
 use harness_consent::{HarnessConsentCtx, HarnessUnlockDialog, setup_harness_consent_loader};
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
+use host_tls::{HostTlsBanner, HostTlsCtx, setup_host_tls_loader};
 use hotbar::{HotbarDeps, HotbarDragGhost, setup_hotbar};
 use manager::{CodingSessionViewProps, HeadlessChatLaunchCtx, ManagerMaterializerCtx};
 use session_actions::{
@@ -172,6 +174,7 @@ fn App() -> impl IntoView {
     let (voice_rev, set_voice_rev) = signal(1_u64);
     let (schedules_rev, set_schedules_rev) = signal(1_u64);
     let (access_rev, set_access_rev) = signal(1_u64);
+    let (host_tls_rev, set_host_tls_rev) = signal(1_u64);
     let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
     let (projects, set_projects) = signal(Vec::<ProjectRecord>::new());
     let (projects_loaded, set_projects_loaded) = signal(false);
@@ -205,6 +208,7 @@ fn App() -> impl IntoView {
             voice: set_voice_rev,
             schedules: set_schedules_rev,
             access: set_access_rev,
+            host_tls: set_host_tls_rev,
             terminal_sync: set_terminal_sync_rev,
         },
     ));
@@ -219,6 +223,8 @@ fn App() -> impl IntoView {
     setup_harness_consent_loader(catalog_rev, harness_consent);
     let host_commands = HostCommandsCtx::new(show_toast);
     setup_host_commands_loader(hostdo_rev, host_commands, access);
+    let host_tls = HostTlsCtx::new();
+    setup_host_tls_loader(host_tls_rev, host_tls, access);
 
     let _url_sync = Effect::new(move |_| url_state.get().write_replace());
     let _theme_sync = Effect::new(move |_| theme.get().persist_and_apply());
@@ -835,6 +841,7 @@ fn App() -> impl IntoView {
             />
             <GlobalSidepane sidepane=sidepane />
             <SidepaneDockPill sidepane=sidepane />
+            <HostTlsBanner ctx=host_tls sidepane=sidepane />
         </WorkspaceSplit>
 
         <GlobalDraftReviewModal sidepane=sidepane />

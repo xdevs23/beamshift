@@ -168,7 +168,8 @@ impl ChangeBus for ServerEventRelay {
             | ChangeTopic::Hostdo
             | ChangeTopic::Voice
             | ChangeTopic::Schedules
-            | ChangeTopic::Access => {}
+            | ChangeTopic::Access
+            | ChangeTopic::HostTls => {}
         }
     }
 }

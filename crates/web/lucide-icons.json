@@ -36,6 +36,7 @@
     {"component": "IconArrowRight", "lucide_name": "arrow-right"},
     {"component": "IconLock", "lucide_name": "lock"},
     {"component": "IconShield", "lucide_name": "shield-check"},
+    {"component": "IconGlobe", "lucide_name": "globe"},
     {"component": "IconLink", "lucide_name": "link"},
     {"component": "IconQuote", "lucide_name": "quote"},
     {"component": "IconLayout", "lucide_name": "panels-top-left"},

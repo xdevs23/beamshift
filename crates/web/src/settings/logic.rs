@@ -290,6 +290,7 @@ pub fn namespace_display_label(path: &[String]) -> String {
         ["host", "dashboard"] => String::from("Dashboard"),
         ["host", "scratch"] => String::from("Scratch"),
         ["host", "harnesses"] => String::from("Harnesses"),
+        ["host", "network"] => String::from("Network"),
         ["access"] => String::from("Access"),
         ["access", "roles"] => String::from("Roles"),
         ["access", "links"] => String::from("Links"),
@@ -339,6 +340,7 @@ fn host_and_access_permission_labels(
         (["host", "harnesses"], "manage") => {
             ("Configure harnesses and consent", "Harnesses manage")
         }
+        (["host", "network"], "read") => ("View host TLS and network diagnostics", "Network read"),
         (["access", "roles"], "read") => ("View roles and permissions", "Roles read"),
         (["access", "roles"], "write") => ("Create, edit, and delete roles", "Roles write"),
         (["access", "links"], "read") => ("View links and session counts", "Links read"),

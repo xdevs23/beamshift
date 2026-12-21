@@ -24,10 +24,24 @@ pub enum SubjectName {
 pub struct HostName(String);
 
 impl HostName {
-    fn parse(name: &str) -> Option<Self> {
-        DnsName::try_from(name)
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        let trimmed = name.strip_suffix('.').unwrap_or(name);
+        if trimmed.is_empty()
+            || trimmed.ends_with('.')
+            || !trimmed
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+        {
+            return None;
+        }
+        DnsName::try_from(trimmed)
             .ok()
             .map(|valid| Self(valid.as_ref().to_ascii_lowercase()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -86,6 +100,21 @@ impl std::error::Error for SubjectNameLookupError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalHostAddresses {
+    pub hostname: Option<String>,
+    pub private_ips: Vec<IpAddr>,
+}
+
+pub fn discover_local_host_addresses() -> Result<LocalHostAddresses, SubjectNameLookupError> {
+    let hostname = local_hostname_dns()?.map(|name| name.as_str().to_owned());
+    let private_ips = private_interface_addresses()?;
+    Ok(LocalHostAddresses {
+        hostname,
+        private_ips,
+    })
+}
+
 pub fn collect_local_subject_names(
     bind_ip: IpAddr,
 ) -> Result<BTreeSet<SubjectName>, SubjectNameLookupError> {
@@ -94,7 +123,7 @@ pub fn collect_local_subject_names(
         Some(SubjectName::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST))),
         Some(SubjectName::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST))),
     ];
-    let hostname = local_hostname()?;
+    let hostname = local_hostname_dns()?.map(SubjectName::Dns);
     let addresses = if bind_ip.is_unspecified() {
         private_interface_addresses()?
     } else {
@@ -108,9 +137,9 @@ pub fn collect_local_subject_names(
         .collect())
 }
 
-fn local_hostname() -> Result<Option<SubjectName>, SubjectNameLookupError> {
+fn local_hostname_dns() -> Result<Option<HostName>, SubjectNameLookupError> {
     let hostname = gethostname().map_err(SubjectNameLookupError::ReadHostname)?;
-    Ok(hostname.to_str().and_then(SubjectName::dns))
+    Ok(hostname.to_str().and_then(HostName::parse))
 }
 
 fn private_interface_addresses() -> Result<Vec<IpAddr>, SubjectNameLookupError> {

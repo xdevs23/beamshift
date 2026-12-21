@@ -444,6 +444,11 @@ impl ResolvedAccess {
     }
 
     #[must_use]
+    pub fn can_host_network_read(&self) -> bool {
+        self.can_untargeted(&["host", "network"], "read")
+    }
+
+    #[must_use]
     pub fn can_access_roles_read(&self) -> bool {
         self.can_untargeted(&["access", "roles"], "read")
     }
@@ -809,6 +814,12 @@ impl AccessCtx {
     }
 
     #[must_use]
+    pub fn can_host_network_read(self) -> bool {
+        self.with_resolved(ResolvedAccess::can_host_network_read)
+            .unwrap_or(false)
+    }
+
+    #[must_use]
     pub fn can_access_roles_read(self) -> bool {
         self.with_resolved(ResolvedAccess::can_access_roles_read)
             .unwrap_or(false)
@@ -1063,6 +1074,7 @@ mod tests {
                 ns(12, Some(9), "dashboard"),
                 ns(13, Some(9), "scratch"),
                 ns(14, Some(9), "harnesses"),
+                ns(18, Some(9), "network"),
                 ns(15, None, "access"),
                 ns(16, Some(15), "roles"),
                 ns(17, Some(15), "links"),
@@ -1097,6 +1109,7 @@ mod tests {
                 perm(27, 16, "write", false),
                 perm(28, 17, "read", false),
                 perm(29, 17, "write", false),
+                perm(30, 18, "read", false),
             ],
             implications: vec![
                 imp(1, 3),
@@ -1203,6 +1216,7 @@ mod tests {
         assert!(!access.can_access_roles_read());
         assert!(!access.can_access_links_read());
         assert!(!access.can_host_harnesses_manage());
+        assert!(!access.can_host_network_read());
 
         assert!(access.can_project(&["project"], "read", "beamshift"));
         assert!(access.can_project_board_read("beamshift"));
@@ -1276,6 +1290,35 @@ mod tests {
             make(vec![14]).first_permitted_stage("p1"),
             Some(Stage::Sessions)
         );
+    }
+
+    #[test]
+    fn host_network_read_is_granted_only_when_effective_globally() {
+        let with_perm = ResolvedAccess::from_me(MeResponse {
+            link_id: 1,
+            label: None,
+            role_id: 1,
+            role_name: String::from("Owner"),
+            effective: EffectivePermissionsDto {
+                global_permission_ids: vec![30],
+                project_permission_ids: BTreeMap::new(),
+            },
+            schema: builtin_schema(),
+        });
+        assert!(with_perm.can_host_network_read());
+
+        let without_perm = ResolvedAccess::from_me(MeResponse {
+            link_id: 2,
+            label: None,
+            role_id: 2,
+            role_name: String::from("Dashboard"),
+            effective: EffectivePermissionsDto {
+                global_permission_ids: vec![23],
+                project_permission_ids: BTreeMap::new(),
+            },
+            schema: builtin_schema(),
+        });
+        assert!(!without_perm.can_host_network_read());
     }
 
     #[test]

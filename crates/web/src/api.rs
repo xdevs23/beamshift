@@ -15,7 +15,7 @@ use beamshift_contracts::{
     ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
     GitFileDiffResponse, GitFileGroupWire, GitStatusResponse, GitSyncAction, GitSyncRequest,
     GitSyncResponse, HarnessConsentResponse, HarnessId, HeadlessSessionSummary, HealthStatus,
-    HostCommandRecord, HostCommandSnapshotRecord, ImportTerminalSessionRequest,
+    HostCommandRecord, HostCommandSnapshotRecord, HostTlsStatusDto, ImportTerminalSessionRequest,
     ImportTerminalSessionResponse, ManagerCatalogResponse, ManagerConversationResponse,
     ManagerConversationSettingsDto, ManagerSubagentDetailResponse, MeResponse,
     MilestoneDependencyRecord, MilestoneRecord, MutateRolePermissionRequest, OpenScratchTabRequest,
@@ -185,6 +185,10 @@ pub async fn create_fs_directory(
 
 pub async fn fetch_dashboard() -> Result<DashboardSnapshot, ClientApiError> {
     get_json("/api/dashboard").await
+}
+
+pub async fn fetch_host_tls() -> Result<HostTlsStatusDto, ClientApiError> {
+    get_json("/api/host/tls").await
 }
 
 pub async fn fetch_vms(project_id: Option<&str>) -> Result<VmCatalogResponse, ClientApiError> {

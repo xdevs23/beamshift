@@ -2,6 +2,7 @@
 
 mod server;
 mod subject_names;
+mod tailscale;
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -32,7 +33,14 @@ use crate::private_files::{
 };
 
 pub use server::serve;
-use subject_names::{SubjectName, SubjectNameLookupError, collect_local_subject_names};
+pub use subject_names::{
+    LocalHostAddresses, SubjectNameLookupError, discover_local_host_addresses,
+};
+use subject_names::{SubjectName, collect_local_subject_names};
+pub use tailscale::{
+    TailscaleLocalApiError, TailscaleSocketConfig, TailscaleTlsResolver, TailscaleTlsState,
+    query_tailscale_cert_domains, resolve_tailscale_socket,
+};
 
 const TLS_DIR_NAME: &str = "tls";
 const CERTIFICATE_FILE_NAME: &str = "cert.pem";
@@ -283,10 +291,17 @@ fn build_server_config(
     certificate: CertificateDer<'static>,
     private_key: PrivateKeyDer<'static>,
 ) -> Result<ServerConfig, rustls::Error> {
+    build_server_config_with_chain(vec![certificate], private_key)
+}
+
+fn build_server_config_with_chain(
+    certificates: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+) -> Result<ServerConfig, rustls::Error> {
     let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
-        .with_single_cert(vec![certificate], private_key)?;
+        .with_single_cert(certificates, private_key)?;
     config.alpn_protocols = vec![HTTP_1_1_ALPN_ID.to_vec()];
     Ok(config)
 }

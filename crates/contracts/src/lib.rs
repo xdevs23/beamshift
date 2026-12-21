@@ -7,6 +7,7 @@ mod dashboard;
 mod git;
 mod harness;
 mod harness_consent;
+mod host_tls;
 mod manager;
 mod schedules;
 mod terminal_import;
@@ -44,6 +45,9 @@ pub use git::{
 pub use harness::{HarnessId, InvalidHarnessId, MAX_HARNESS_ID_LEN};
 pub use harness_consent::{
     HarnessConsentEntryDto, HarnessConsentResponse, SetHarnessConsentRequest,
+};
+pub use host_tls::{
+    HostTlsStatusDto, TailscaleTlsIssueDto, TailscaleTlsIssueKindWire, TailscaleTlsServingModeWire,
 };
 pub use manager::{
     CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, CreateManagerConversationRequest,
@@ -106,6 +110,7 @@ pub enum ChangeTopic {
     Voice,
     Schedules,
     Access,
+    HostTls,
     #[serde(other)]
     Unknown,
 }

@@ -15,6 +15,7 @@ pub enum ChangeTopic {
     Voice,
     Schedules,
     Access,
+    HostTls,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -25,6 +26,7 @@ pub enum ChangeScope {
     Scratch,
     HostCommands,
     HostDashboard,
+    HostNetwork,
     Catalog,
     Voice,
     Access,

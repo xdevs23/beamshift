@@ -1875,3 +1875,263 @@ async fn main_router_vm_bridge_routes_reject_unauthenticated_and_browser_cookie_
 
     server.finish().await
 }
+
+async fn connect_ws_and_expect_hello(
+    addr: SocketAddr,
+    cookie: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    Box<dyn Error>,
+> {
+    let mut req = format!("ws://{addr}/ws").into_client_request()?;
+    let prev = req
+        .headers_mut()
+        .insert("Cookie", HeaderValue::from_str(cookie)?);
+    assert!(prev.is_none());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await?;
+    assert!(matches!(
+        recv_server_message(&mut ws).await?,
+        ServerMessage::Hello { .. }
+    ));
+    Ok(ws)
+}
+
+#[tokio::test]
+async fn host_tls_endpoint_and_ws_signal_require_host_network_read() -> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-host-tls-auth").await?;
+
+    let unauth = http_request(server.addr, "GET", "/api/host/tls", None, None).await?;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+
+    let restricted_role = server.store().create_role("no-host-network")?;
+    let (_, restricted_cookie) = server.redeem_role_cookie(restricted_role.id).await?;
+    let forbidden = http_request(
+        server.addr,
+        "GET",
+        "/api/host/tls",
+        Some(&restricted_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+
+    let owner = server
+        .store()
+        .get_role_by_name(SEEDED_OWNER_ROLE_NAME)?
+        .ok_or("missing seeded owner role")?;
+    let (_, owner_cookie) = server.redeem_role_cookie(owner.id).await?;
+    let initial = fetch_host_tls_status(server.addr, &owner_cookie).await?;
+    assert!(!initial.tls_enabled);
+    assert_eq!(initial.tailscale_issue, None);
+
+    let net_role = server.store().create_role("host-network-reader")?;
+    server.grant(
+        net_role.id,
+        Permission::HostNetworkRead,
+        PermissionScope::Global,
+    )?;
+    let (_, net_cookie) = server.redeem_role_cookie(net_role.id).await?;
+    let net_initial = fetch_host_tls_status(server.addr, &net_cookie).await?;
+    assert_eq!(net_initial.tailscale_issue, None);
+
+    let mut restricted_ws = connect_ws_and_expect_hello(server.addr, &restricted_cookie).await?;
+    let mut allowed_ws = connect_ws_and_expect_hello(server.addr, &net_cookie).await?;
+
+    let mock_dir = std::env::temp_dir().join(format!("beamshift-host-tls-sock-{}", Uuid::new_v4()));
+    fs::create_dir_all(&mock_dir)?;
+    let socket_path = mock_dir.join("tailscaled.sock");
+    let cert_response = Arc::new(tokio::sync::Mutex::new((
+        StatusCode::FORBIDDEN,
+        String::from("access denied"),
+    )));
+    let mock_shutdown = CancellationToken::new();
+    let mock_task =
+        spawn_mock_tailscale_localapi(&socket_path, Arc::clone(&cert_response), &mock_shutdown)?;
+
+    let fallback_config = crate::tls::prepare_server_config(&mock_dir, [127, 0, 0, 1].into())?;
+    let failed_probe = probe_tailscale_tls_handshake(
+        &socket_path,
+        Arc::clone(&fallback_config),
+        Arc::clone(&server.fixture.context.host_tls),
+        "box.tailnet.ts.net",
+        None,
+    )
+    .await?;
+    assert!(!failed_probe);
+
+    assert_eq!(
+        recv_server_message(&mut allowed_ws).await?,
+        ServerMessage::Changed {
+            topic: WireTopic::HostTls
+        }
+    );
+
+    let ping_text = serde_json::to_string(&ClientMessage::Ping { seq: 42 })?;
+    restricted_ws
+        .send(WsMessage::Text(ping_text.into()))
+        .await?;
+    assert_eq!(
+        recv_server_message(&mut restricted_ws).await?,
+        ServerMessage::Pong { seq: 42 }
+    );
+
+    let parsed = fetch_host_tls_status(server.addr, &net_cookie).await?;
+    assert_eq!(
+        parsed.tailscale_issue.as_ref().map(|issue| issue.kind),
+        Some(beamshift_contracts::TailscaleTlsIssueKindWire::CertPermissionDenied)
+    );
+
+    let (ca_der, cert_bundle_pem) = make_tailscale_test_cert("box.tailnet.ts.net")?;
+    *cert_response.lock().await = (StatusCode::OK, cert_bundle_pem);
+
+    let succeeded_probe = probe_tailscale_tls_handshake(
+        &socket_path,
+        fallback_config,
+        Arc::clone(&server.fixture.context.host_tls),
+        "box.tailnet.ts.net",
+        Some(ca_der),
+    )
+    .await?;
+    assert!(succeeded_probe);
+
+    assert_eq!(
+        recv_server_message(&mut allowed_ws).await?,
+        ServerMessage::Changed {
+            topic: WireTopic::HostTls
+        }
+    );
+    let cleared = fetch_host_tls_status(server.addr, &net_cookie).await?;
+    assert_eq!(cleared.tailscale_issue, None);
+
+    mock_shutdown.cancel();
+    mock_task.await?;
+    fs::remove_dir_all(&mock_dir)?;
+
+    server.finish().await
+}
+
+async fn fetch_host_tls_status(
+    addr: SocketAddr,
+    cookie: &str,
+) -> Result<beamshift_contracts::HostTlsStatusDto, Box<dyn Error>> {
+    let response = http_request(addr, "GET", "/api/host/tls", Some(cookie), None).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+    Ok(serde_json::from_str(&response.body)?)
+}
+
+async fn probe_tailscale_tls_handshake(
+    socket_path: &std::path::Path,
+    fallback_config: Arc<rustls::ServerConfig>,
+    host_tls: Arc<crate::tls::TailscaleTlsState>,
+    domain: &str,
+    trusted_ca: Option<rustls::pki_types::CertificateDer<'static>>,
+) -> Result<bool, Box<dyn Error>> {
+    let tls_shutdown = CancellationToken::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let tls_addr = listener.local_addr()?;
+    let resolver = crate::tls::TailscaleTlsResolver::new(
+        crate::tls::TailscaleSocketConfig {
+            path: socket_path.to_path_buf(),
+            explicit: true,
+        },
+        host_tls,
+        tls_shutdown.clone(),
+    );
+    let tls_task = tokio::spawn(crate::tls::serve(
+        listener,
+        fallback_config,
+        resolver,
+        axum::Router::new(),
+        tls_shutdown.clone(),
+    ));
+
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(ca_der) = trusted_ca {
+        roots.add(ca_der)?;
+    }
+    let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    let handshake = connector
+        .connect(
+            rustls::pki_types::ServerName::try_from(domain.to_owned())?,
+            TcpStream::connect(tls_addr).await?,
+        )
+        .await;
+    let succeeded = handshake.is_ok();
+    drop(handshake);
+
+    tls_shutdown.cancel();
+    tls_task.await?;
+    Ok(succeeded)
+}
+
+fn spawn_mock_tailscale_localapi(
+    socket_path: &std::path::Path,
+    cert_response: Arc<tokio::sync::Mutex<(StatusCode, String)>>,
+    shutdown: &CancellationToken,
+) -> Result<JoinHandle<()>, Box<dyn Error>> {
+    use axum::routing::get;
+    use hyper::server::conn::http1;
+    use hyper_util::rt::TokioIo;
+    use hyper_util::service::TowerToHyperService;
+
+    let listener = tokio::net::UnixListener::bind(socket_path)?;
+    let router = axum::Router::new()
+        .route(
+            "/localapi/v0/status",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    r#"{"BackendState":"Running","CertDomains":["box.tailnet.ts.net"]}"#,
+                )
+            }),
+        )
+        .route(
+            "/localapi/v0/cert/{domain}",
+            get(move || {
+                let cert_response = Arc::clone(&cert_response);
+                async move { cert_response.lock().await.clone() }
+            }),
+        );
+    let task_shutdown = shutdown.clone();
+    Ok(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = task_shutdown.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    let app = router.clone();
+                    if let Err(err) = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
+                        .await
+                    {
+                        eprintln!("mock LocalAPI connection ended: {err}");
+                    }
+                }
+            }
+        }
+    }))
+}
+
+fn make_tailscale_test_cert(
+    domain: &str,
+) -> Result<(rustls::pki_types::CertificateDer<'static>, String), Box<dyn Error>> {
+    let now = time::OffsetDateTime::now_utc();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let mut params = rcgen::CertificateParams::new(vec![domain.to_owned()])?;
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    params.not_before = now - time::Duration::hours(1);
+    params.not_after = now + time::Duration::days(60);
+    let cert = params.self_signed(&key)?;
+    let bundle_pem = format!("{}\n{}", cert.pem(), key.serialize_pem());
+    Ok((cert.der().clone(), bundle_pem))
+}

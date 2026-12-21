@@ -42,6 +42,7 @@ mod guest_credentials;
 mod harness_consent_api;
 mod harness_policy;
 mod headless_sessions_api;
+mod host_tls_api;
 mod hostdo_api;
 mod hostdo_reconcile;
 mod http_ranges;
@@ -58,7 +59,6 @@ mod mcp_auth;
 mod mcp_server;
 mod mcp_tools;
 mod opening_tabs;
-mod private_files;
 mod routes;
 mod scheduler;
 mod schedules_api;
@@ -75,7 +75,6 @@ mod tcp_listener;
 mod term_ws;
 mod terminal_import_api;
 mod title_generator;
-mod tls;
 mod vm_bridge;
 mod vm_files;
 mod vms;
@@ -93,6 +92,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
+use beamshift_core::change::ChangeBus;
 use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::store::{Database, StoreStatus};
 use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError, resolve_daemon_bin};
@@ -102,6 +102,7 @@ use beamshift_guest_wire::{CLIPBOARD_API_PREFIX, MCP_API_PATH};
 use beamshift_harness::HarnessManifest;
 use beamshift_isolated_vm::VmToolchain;
 use beamshift_ledger::reactivity::DeferSignal;
+use beamshift_server::{private_files, tls};
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
 use clap::Parser;
@@ -144,10 +145,14 @@ use title_generator::{AgentdTitleDeriver, TitleGenerator, TitleGeneratorConfig};
 use vm_bridge::VmBridgeListener;
 use vm_files::VmFileBroker;
 
+fn default_bind_addr() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], beamshift_server::DEFAULT_SERVER_PORT))
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "beamshift-server", version)]
 struct Args {
-    #[arg(long, default_value = "127.0.0.1:8787")]
+    #[arg(long, default_value_t = default_bind_addr())]
     bind: SocketAddr,
     #[arg(long)]
     data_dir: Option<PathBuf>,
@@ -169,6 +174,8 @@ struct Args {
     daemon_bin: Option<PathBuf>,
     #[arg(long)]
     tls: bool,
+    #[arg(long, requires = "tls")]
+    tailscale_socket: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -206,6 +213,7 @@ fn resolve_runtime_paths(args: &Args) -> RuntimePaths {
 
 async fn run(args: Args) -> Result<(), ServerError> {
     let paths = resolve_runtime_paths(&args);
+    let tailscale_socket = tls::resolve_tailscale_socket(args.tailscale_socket.as_deref());
     let (listener, local_addr) = bind_tcp_listener(args.bind).await?;
     let tls_config = args
         .tls
@@ -254,7 +262,16 @@ async fn run(args: Args) -> Result<(), ServerError> {
     else {
         return Ok(());
     };
-    serve_and_shutdown(listener, local_addr, tls_config, &context, status, tasks).await
+    serve_and_shutdown(
+        listener,
+        local_addr,
+        tls_config,
+        tailscale_socket,
+        &context,
+        status,
+        tasks,
+    )
+    .await
 }
 
 struct StartupRuntimeInputs {
@@ -286,7 +303,11 @@ async fn initialize_runtime(
         shutdown_watcher,
     } = inputs;
     let boot_id = Uuid::new_v4().to_string();
-    let connected = connect_runtime_daemon(
+    let ConnectedRuntimeDaemon {
+        state: connected,
+        daemon_event_relay,
+        shutdown_watcher,
+    } = connect_runtime_daemon(
         &paths,
         &boot_id,
         &store,
@@ -315,56 +336,38 @@ async fn initialize_runtime(
             shutdown: &shutdown,
             shutdown_runner: &shutdown_runner,
         },
-        connected.daemon_event_relay,
-        connected.shutdown_watcher,
+        daemon_event_relay,
+        shutdown_watcher,
     )
     .await?
     else {
         return Ok(None);
     };
-    let context = Arc::new(ServerContext {
-        voice: Arc::new(VoiceRuntime::new(&paths.data_dir)),
-        data_dir: paths.data_dir,
-        store,
-        harnesses,
-        daemon: connected.daemon,
-        vm_attach_lock: Arc::new(Mutex::new(())),
-        project_lifecycle_lock: Arc::new(Mutex::new(())),
-        git_sync_locks: Arc::new(session_git::SessionGitSyncLocks::default()),
-        host_command_conclusions: connected.host_command_conclusions,
-        host_command_tasks: host_command_tasks.clone(),
-        scratch_cleanup: connected.scratch_cleanup,
-        bus,
-        schedule_notify,
-        board_notify,
-        guest_credentials: brokers.guest_credentials,
-        clipboard: brokers.clipboard,
-        mcp_auth: brokers.mcp_auth,
-        agentd: brokers.agentd,
-        manager_vms: manager_runtime.pool,
-        manager_runner: manager_runtime.runner,
-        subagents: manager_runtime.subagents,
-        title_generator: manager_runtime.title_generator,
-        vm_files: Arc::new(VmFileBroker::new()),
-        file_shares: Arc::new(FileShareBroker::new()),
-        dashboard,
-        local_attachments: connected.local_attachments,
-        manager_attachments: connected.manager_attachments,
-        board_attachments: connected.board_attachments,
-        opening_tabs: connected.opening_tabs,
-        session_sockets: Arc::new(ActiveSessionSockets::new()),
-        fonts: FontAssetCache::new(paths.fonts_dir),
-        tls_enabled,
-        boot_id,
-        shutdown,
-    });
+    let (context, manager_tasks, vm_bridge_listener) =
+        build_server_context(ServerContextBuildInputs {
+            data_dir: paths.data_dir,
+            fonts_dir: paths.fonts_dir,
+            store,
+            harnesses,
+            connected,
+            host_command_tasks: host_command_tasks.clone(),
+            bus,
+            schedule_notify,
+            board_notify,
+            brokers,
+            manager_runtime,
+            dashboard,
+            tls_enabled,
+            boot_id,
+            shutdown,
+        });
     let tasks = start_background_tasks(
         &context,
         BackgroundTaskInputs {
             daemon_event_relay,
             tabs_changed,
-            manager_tasks: manager_runtime.tasks,
-            vm_bridge_listener: brokers.listener,
+            manager_tasks,
+            vm_bridge_listener,
             shutdown_watcher,
             host_command_tasks,
         },
@@ -372,16 +375,90 @@ async fn initialize_runtime(
     Ok(Some((context, tasks)))
 }
 
-struct ConnectedRuntimeDaemon {
+struct ServerContextBuildInputs {
+    data_dir: PathBuf,
+    fonts_dir: Option<PathBuf>,
+    store: Arc<SqliteStore>,
+    harnesses: Arc<HarnessPolicy>,
+    connected: ConnectedDaemonState,
+    host_command_tasks: TaskTracker,
+    bus: Arc<ChangeHub>,
+    schedule_notify: Arc<Notify>,
+    board_notify: Arc<Notify>,
+    brokers: VmBrokers,
+    manager_runtime: ManagerRuntime,
+    dashboard: Arc<DashboardHub>,
+    tls_enabled: bool,
+    boot_id: String,
+    shutdown: CancellationToken,
+}
+
+fn build_server_context(
+    inputs: ServerContextBuildInputs,
+) -> (
+    Arc<ServerContext>,
+    ManagerBackgroundTasks,
+    Option<VmBridgeListener>,
+) {
+    let host_tls = Arc::new(tls::TailscaleTlsState::new(
+        Arc::clone(&inputs.bus) as Arc<dyn ChangeBus>
+    ));
+    let manager_tasks = inputs.manager_runtime.tasks;
+    let vm_bridge_listener = inputs.brokers.listener;
+    let context = Arc::new(ServerContext {
+        voice: Arc::new(VoiceRuntime::new(&inputs.data_dir)),
+        data_dir: inputs.data_dir,
+        store: inputs.store,
+        harnesses: inputs.harnesses,
+        daemon: inputs.connected.daemon,
+        vm_attach_lock: Arc::new(Mutex::new(())),
+        project_lifecycle_lock: Arc::new(Mutex::new(())),
+        git_sync_locks: Arc::new(session_git::SessionGitSyncLocks::default()),
+        host_command_conclusions: inputs.connected.host_command_conclusions,
+        host_command_tasks: inputs.host_command_tasks,
+        scratch_cleanup: inputs.connected.scratch_cleanup,
+        host_tls,
+        bus: inputs.bus,
+        schedule_notify: inputs.schedule_notify,
+        board_notify: inputs.board_notify,
+        guest_credentials: inputs.brokers.guest_credentials,
+        clipboard: inputs.brokers.clipboard,
+        mcp_auth: inputs.brokers.mcp_auth,
+        agentd: inputs.brokers.agentd,
+        manager_vms: inputs.manager_runtime.pool,
+        manager_runner: inputs.manager_runtime.runner,
+        subagents: inputs.manager_runtime.subagents,
+        title_generator: inputs.manager_runtime.title_generator,
+        vm_files: Arc::new(VmFileBroker::new()),
+        file_shares: Arc::new(FileShareBroker::new()),
+        dashboard: inputs.dashboard,
+        local_attachments: inputs.connected.local_attachments,
+        manager_attachments: inputs.connected.manager_attachments,
+        board_attachments: inputs.connected.board_attachments,
+        opening_tabs: inputs.connected.opening_tabs,
+        session_sockets: Arc::new(ActiveSessionSockets::new()),
+        fonts: FontAssetCache::new(inputs.fonts_dir),
+        tls_enabled: inputs.tls_enabled,
+        boot_id: inputs.boot_id,
+        shutdown: inputs.shutdown,
+    });
+    (context, manager_tasks, vm_bridge_listener)
+}
+
+struct ConnectedDaemonState {
     daemon: Arc<DaemonClient>,
-    daemon_event_relay: task::JoinHandle<()>,
-    shutdown_watcher: task::JoinHandle<()>,
     scratch_cleanup: Arc<ScratchCleanup>,
     local_attachments: Arc<LocalAttachmentStore>,
     manager_attachments: Arc<ManagerAttachmentStore>,
     board_attachments: Arc<BoardAttachmentStore>,
     opening_tabs: Arc<OpeningTabs>,
     host_command_conclusions: Arc<Mutex<()>>,
+}
+
+struct ConnectedRuntimeDaemon {
+    state: ConnectedDaemonState,
+    daemon_event_relay: task::JoinHandle<()>,
+    shutdown_watcher: task::JoinHandle<()>,
 }
 
 async fn connect_runtime_daemon(
@@ -429,15 +506,17 @@ async fn connect_runtime_daemon(
     )
     .await?;
     Ok(ConnectedRuntimeDaemon {
-        daemon,
+        state: ConnectedDaemonState {
+            daemon,
+            scratch_cleanup,
+            local_attachments,
+            manager_attachments,
+            board_attachments,
+            opening_tabs,
+            host_command_conclusions,
+        },
         daemon_event_relay,
         shutdown_watcher,
-        scratch_cleanup,
-        local_attachments,
-        manager_attachments,
-        board_attachments,
-        opening_tabs,
-        host_command_conclusions,
     })
 }
 
@@ -772,13 +851,22 @@ async fn serve_and_shutdown(
     listener: TcpListener,
     local_addr: SocketAddr,
     tls_config: Option<Arc<ServerConfig>>,
+    tailscale_socket: tls::TailscaleSocketConfig,
     context: &Arc<ServerContext>,
     status: StoreStatus,
     tasks: BackgroundTasks,
 ) -> Result<(), ServerError> {
     let router = build_router(Arc::clone(context));
     log_server_listening(local_addr, tls_config.is_some(), &context.store, status);
-    let serve_result = serve_router(listener, tls_config, router, context.shutdown.clone()).await;
+    let serve_result = serve_router(
+        listener,
+        tls_config,
+        tailscale_socket,
+        Arc::clone(&context.host_tls),
+        router,
+        context.shutdown.clone(),
+    )
+    .await;
     context.manager_runner.begin_detach_for_shutdown();
     context.shutdown.cancel();
     shutdown_background_tasks(context, tasks).await;
@@ -950,12 +1038,16 @@ fn spawn_change_bridge(
 async fn serve_router(
     listener: TcpListener,
     tls_config: Option<Arc<ServerConfig>>,
+    tailscale_socket: tls::TailscaleSocketConfig,
+    host_tls: Arc<tls::TailscaleTlsState>,
     router: Router,
     shutdown: CancellationToken,
 ) -> Result<(), ServerError> {
     match tls_config {
         Some(config) => {
-            tls::serve(listener, config, router, shutdown).await;
+            let tailscale =
+                tls::TailscaleTlsResolver::new(tailscale_socket, host_tls, shutdown.clone());
+            tls::serve(listener, config, tailscale, router, shutdown).await;
             Ok(())
         }
         None => axum::serve(listener, router)

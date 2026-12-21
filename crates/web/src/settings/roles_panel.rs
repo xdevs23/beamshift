@@ -15,8 +15,8 @@ use crate::api;
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{
     IconArrowLeft, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconColumns,
-    IconCornerUpLeft, IconFileText, IconFolder, IconGitFork, IconHome, IconLayers, IconLink,
-    IconLock, IconMessageSquare, IconMonitor, IconPlus, IconServer, IconShield,
+    IconCornerUpLeft, IconFileText, IconFolder, IconGitFork, IconGlobe, IconHome, IconLayers,
+    IconLink, IconLock, IconMessageSquare, IconMonitor, IconPlus, IconServer, IconShield,
     IconSlidersHorizontal, IconSquareDashed, IconTerminal, IconTrash,
 };
 use crate::settings::logic::{
@@ -1340,6 +1340,7 @@ fn render_namespace_icon(path: &[String], class: &'static str) -> AnyView {
         ["host", "dashboard"] => view! { <IconHome class=class /> }.into_any(),
         ["host", "scratch"] => view! { <IconSquareDashed class=class /> }.into_any(),
         ["host", "harnesses"] => view! { <IconSlidersHorizontal class=class /> }.into_any(),
+        ["host", "network"] => view! { <IconGlobe class=class /> }.into_any(),
         ["access"] => view! { <IconShield class=class /> }.into_any(),
         ["access", "roles"] => view! { <IconLock class=class /> }.into_any(),
         ["access", "links"] => view! { <IconLink class=class /> }.into_any(),

@@ -110,12 +110,14 @@ pub(in crate::manager) fn StageUtilityBar(
                     view! {
                         <>
                             <SessionWorktreeSelector ctx=session_controls />
-                            <GitStatusTrigger />
-                            <SessionsModeSwitcher
-                                active_mode=session_controls.sessions_mode
-                                terminal_count=session_controls.terminal_count
-                                on_select_mode=session_controls.on_select_sessions_mode
-                            />
+                            <div class="inline-flex md:hidden items-center gap-1.5 flex-none">
+                                <GitStatusTrigger mobile=true />
+                                <SessionsModeSwitcher
+                                    active_mode=session_controls.sessions_mode
+                                    terminal_count=session_controls.terminal_count
+                                    on_select_mode=session_controls.on_select_sessions_mode
+                                />
+                            </div>
                         </>
                     }
                 })}

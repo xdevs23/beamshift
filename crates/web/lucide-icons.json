@@ -11,7 +11,6 @@
     {"component": "IconServer", "lucide_name": "server"},
     {"component": "IconFolder", "lucide_name": "folder"},
     {"component": "IconFolderPlus", "lucide_name": "folder-plus"},
-    {"component": "IconFolderX", "lucide_name": "folder-x"},
     {"component": "IconFile", "lucide_name": "file"},
     {"component": "IconGitBranch", "lucide_name": "git-branch"},
     {"component": "IconGitCommitHorizontal", "lucide_name": "git-commit-horizontal"},

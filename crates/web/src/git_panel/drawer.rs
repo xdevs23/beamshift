@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    GitChangedFileDto, GitFileGroupWire, GitHeadState, GitRepoStatus, GitStatusResponse,
-    GitSyncAction,
+    GitChangedFileDto, GitFileGroupWire, GitHeadState, GitStatusResponse, GitSyncAction,
 };
 use leptos::html;
 use leptos::prelude::*;
@@ -11,7 +10,7 @@ use crate::dom_events::update_rim_pointer;
 use crate::drawer_shell::setup_modal_drawer_focus_and_keys_with_escape;
 use crate::icons::{
     IconAlertCircle, IconArrowDown, IconArrowUp, IconChevronDown, IconCircleCheck, IconClose,
-    IconFolderX, IconGitBranch, IconGitCommitHorizontal, IconRefreshCw, IconSearch,
+    IconGitBranch, IconGitCommitHorizontal, IconRefreshCw, IconSearch,
 };
 
 use super::GitPanelCtx;
@@ -19,8 +18,8 @@ use super::diff_view::GitDiffPane;
 use super::model::{
     GitBanner, GitBannerTone, GitFileKey, GitTriggerTone, SyncActionAvailability,
     branch_display_label, change_kind_code, change_kind_color_class, compute_sync_controls,
-    drawer_heading_label, filter_files, format_changed_files_summary, group_label, group_row_tone,
-    last_sync_label, should_show_file_filter, split_dir_and_name, sync_action_label, trigger_tone,
+    filter_files, format_changed_files_summary, group_label, group_row_tone, last_sync_label,
+    should_show_file_filter, split_dir_and_name, sync_action_label, trigger_tone,
 };
 
 const MOBILE_DRAWER_BREAKPOINT_PX: f64 = 820.0;
@@ -36,7 +35,12 @@ fn is_mobile_viewport() -> bool {
 pub fn GitDrawer(ctx: GitPanelCtx) -> impl IntoView {
     let dialog_ref = NodeRef::<html::Aside>::new();
     let close_btn_ref = NodeRef::<html::Button>::new();
-    let is_open = Memo::new(move |_| ctx.drawer_open.get());
+    let is_open = Memo::new(move |_| {
+        ctx.drawer_open.get()
+            && ctx
+                .status
+                .with(|status| status.as_ref().is_none_or(GitStatusResponse::is_git_repo))
+    });
 
     let on_escape = Callback::new(move |()| {
         if ctx.mobile_showing_diff.get_untracked() && is_mobile_viewport() {
@@ -95,21 +99,16 @@ pub fn GitDrawer(ctx: GitPanelCtx) -> impl IntoView {
 }
 
 fn render_header_icon(status: Option<&GitStatusResponse>, icon_cls: &'static str) -> AnyView {
-    let Some(st) = status else {
+    let Some(repo) = status.and_then(GitStatusResponse::as_repo) else {
         return view! { <IconGitBranch class=icon_cls /> }.into_any();
     };
-    match &st.repo {
-        GitRepoStatus::NotGitRepo | GitRepoStatus::Unknown => {
-            view! { <IconFolderX class=icon_cls /> }.into_any()
+    match &repo.head {
+        GitHeadState::Detached { .. } => {
+            view! { <IconGitCommitHorizontal class=icon_cls /> }.into_any()
         }
-        GitRepoStatus::Repo(repo) => match &repo.head {
-            GitHeadState::Detached { .. } => {
-                view! { <IconGitCommitHorizontal class=icon_cls /> }.into_any()
-            }
-            GitHeadState::Branch { .. } | GitHeadState::Unborn { .. } | GitHeadState::Unknown => {
-                view! { <IconGitBranch class=icon_cls /> }.into_any()
-            }
-        },
+        GitHeadState::Branch { .. } | GitHeadState::Unborn { .. } | GitHeadState::Unknown => {
+            view! { <IconGitBranch class=icon_cls /> }.into_any()
+        }
     }
 }
 
@@ -201,19 +200,19 @@ fn GitDrawerHeaderIdentity(ctx: GitPanelCtx) -> impl IntoView {
                     .last_sync
                     .get()
                     .map(|entry| last_sync_label(entry.0));
-                let icon_cls = match status.as_ref() {
-                    Some(s) => match trigger_tone(s, in_flight) {
+                let icon_cls = match status.as_ref().and_then(GitStatusResponse::as_repo) {
+                    Some(repo) => match trigger_tone(repo, in_flight) {
                         GitTriggerTone::Info => "!w-4 !h-4 flex-none text-info",
                         GitTriggerTone::Done => "!w-4 !h-4 flex-none text-done",
                         GitTriggerTone::Warn => "!w-4 !h-4 flex-none text-warn",
                         GitTriggerTone::Failed => "!w-4 !h-4 flex-none text-danger-text",
-                        GitTriggerTone::Neutral => "!w-4 !h-4 flex-none text-text-muted",
                     },
                     None => "!w-4 !h-4 flex-none text-text-muted",
                 };
                 let heading = status
                     .as_ref()
-                    .map_or_else(|| String::from("Git"), drawer_heading_label);
+                    .and_then(GitStatusResponse::as_repo)
+                    .map_or_else(|| String::from("Git"), |repo| branch_display_label(repo, false));
                 let is_primary = status.as_ref().is_some_and(|s| s.is_primary_worktree);
                 let icon_view = render_header_icon(status.as_ref(), icon_cls);
                 let sub_view = render_header_sub_row(status.as_ref(), last_sync_text);
@@ -243,15 +242,8 @@ fn render_header_sub_row(
     status: Option<&GitStatusResponse>,
     last_sync_text: Option<&'static str>,
 ) -> AnyView {
-    let Some(st) = status else {
+    let Some(repo) = status.and_then(GitStatusResponse::as_repo) else {
         return ().into_any();
-    };
-    let Some(repo) = st.as_repo() else {
-        let folder = st.repo_path_display.clone();
-        return view! {
-            <span class="font-mono text-[11.2px] text-text-muted truncate">{folder}</span>
-        }
-        .into_any();
     };
     let upstream = repo.head.upstream().map(str::to_owned);
     let ahead = repo.head.ahead();
@@ -498,10 +490,6 @@ fn GitDrawerBody(ctx: GitPanelCtx) -> impl IntoView {
                 </div>
             </Show>
 
-            <Show when=move || has_status.get() && !is_git_repo.get()>
-                <NonGitEmptyState ctx=ctx />
-            </Show>
-
             <Show when=move || has_status.get() && is_git_repo.get() && total_files.get() == 0>
                 <CleanRepoEmptyState ctx=ctx />
             </Show>
@@ -512,36 +500,6 @@ fn GitDrawerBody(ctx: GitPanelCtx) -> impl IntoView {
                     <GitDiffPane ctx=ctx />
                 </Show>
             </Show>
-        </div>
-    }
-}
-
-#[component]
-fn NonGitEmptyState(ctx: GitPanelCtx) -> impl IntoView {
-    view! {
-        <div class="flex-1 py-12 px-6 flex flex-col items-center justify-center text-center gap-2.5">
-            <div class="w-11 h-11 rounded-[12px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] grid place-items-center text-text-muted">
-                <IconFolderX class="!w-5 !h-5" />
-            </div>
-            <p class="font-display text-[14.5px] font-semibold text-text-strong">
-                "No Git repository found"
-            </p>
-            {move || {
-                ctx.status
-                    .with(|s| s.as_ref().map(|st| st.repo_path_display.clone()))
-                    .filter(|path| !path.is_empty())
-                    .map(|path| {
-                        let path_title = path.clone();
-                        view! {
-                            <p class="font-mono text-[11.5px] text-text-muted px-2.5 py-1 rounded-[7px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] max-w-full truncate" title=path_title>
-                                {path}
-                            </p>
-                        }
-                    })
-            }}
-            <p class="text-[12.4px] text-text-muted max-w-[36ch] leading-[1.5]">
-                "Branch status, unified diffs, and Fetch / Pull / Push controls appear automatically when a session runs inside a Git worktree."
-            </p>
         </div>
     }
 }
@@ -560,7 +518,8 @@ fn CleanRepoEmptyState(ctx: GitPanelCtx) -> impl IntoView {
                 {move || {
                     let branch = ctx.status.with(|s| {
                         s.as_ref()
-                            .map_or_else(|| String::from("this checkout"), |st| branch_display_label(st, false))
+                            .and_then(GitStatusResponse::as_repo)
+                            .map_or_else(|| String::from("this checkout"), |repo| branch_display_label(repo, false))
                     });
                     format!("No staged, unstaged, or untracked changes on {branch}.")
                 }}

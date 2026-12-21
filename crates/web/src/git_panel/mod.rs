@@ -209,9 +209,14 @@ pub fn setup_git_panel(deps: GitPanelDeps) -> GitPanelCtx {
 
     let actions = StoredValue::new(GitPanelActions {
         toggle_drawer: Callback::new(move |()| {
+            let can_open = signals
+                .status
+                .with_untracked(|s| s.as_ref().is_some_and(GitStatusResponse::is_git_repo));
             signals.drawer_open.update(|open| {
-                *open = !*open;
                 if *open {
+                    *open = false;
+                } else if can_open {
+                    *open = true;
                     signals.mobile_showing_diff.set(false);
                 }
             });
@@ -366,6 +371,10 @@ fn build_load_status_callback(
             signals.status_loading.set(false);
             match result {
                 Ok(fresh) => {
+                    if !fresh.is_git_repo() {
+                        signals.drawer_open.set(false);
+                        signals.mobile_showing_diff.set(false);
+                    }
                     reconcile_selected_file(signals, &fresh, refresh_open_diff, load_diff);
                     signals.status.set(Some(fresh));
                     signals.status_error.set(None);
@@ -454,6 +463,10 @@ fn build_sync_callback(
                         .set_value(signals.status_req_seq.get_value().wrapping_add(1));
                     signals.status_loading.set(false);
                     signals.last_sync.set(Some((action, js_sys::Date::now())));
+                    if !response.status.is_git_repo() {
+                        signals.drawer_open.set(false);
+                        signals.mobile_showing_diff.set(false);
+                    }
                     reconcile_selected_file(signals, &response.status, true, load_diff);
                     signals.status.set(Some(response.status));
                     signals.status_error.set(None);
@@ -500,10 +513,13 @@ fn wire_panel_effects(
                 in_sessions_stage.get(),
             );
             let (pid, wt, in_sessions) = &current;
+            let project_changed = prev
+                .as_ref()
+                .is_some_and(|(prev_pid, _, _)| prev_pid != pid);
             let target_changed = prev
                 .as_ref()
                 .is_none_or(|(prev_pid, prev_wt, _)| prev_pid != pid || prev_wt != wt);
-            if !in_sessions || pid.is_none() {
+            if !in_sessions || pid.is_none() || project_changed {
                 signals.drawer_open.set(false);
                 signals.mobile_showing_diff.set(false);
             }

@@ -1123,6 +1123,80 @@ body[data-dragging-project] * {
       0 22px 54px -18px var(--shade);
   }
 
+  .bs-top-aux-slot {
+    position: relative;
+    min-width: 0;
+    align-self: stretch;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    container-type: inline-size;
+    container-name: top-aux;
+    pointer-events: none;
+  }
+
+  .bs-aux-capsule {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    max-width: 100%;
+    padding: 4px;
+    border-radius: 11.5px;
+    background: color-mix(in oklch, var(--dock-fill) 74%, var(--canvas-deep) 14%);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    box-shadow:
+      inset 0 1px 0 0 color-mix(in oklch, var(--dock-specular) 70%, transparent),
+      inset 0 0 0 1px var(--border),
+      0 10px 26px -18px var(--shade);
+  }
+
+  @container top-aux (min-width: 125px) and (max-width: 244px) {
+    .bs-aux-capsule .bs-git-trigger-dirty,
+    .bs-aux-capsule .bs-git-trigger-sep,
+    .bs-aux-capsule .bs-git-trigger-caret {
+      display: none;
+    }
+  }
+
+  @container top-aux (min-width: 125px) and (max-width: 159px) {
+    .bs-aux-capsule .bs-git-trigger {
+      padding-inline: 7px;
+    }
+    .bs-aux-capsule .bs-git-trigger-branch,
+    .bs-aux-capsule .bs-git-trigger-sync {
+      display: none;
+    }
+  }
+
+  @container top-aux (max-width: 124px) {
+    .bs-aux-capsule:has(.bs-git-trigger) {
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      width: max-content;
+      max-width: calc(100vw - 32px);
+    }
+    .bs-top-aux-slot.has-sidepane .bs-aux-capsule:has(.bs-git-trigger) {
+      right: calc(var(--sidepane-w) + var(--sidepane-gap));
+    }
+  }
+
+  @container top-aux (max-width: 88px) {
+    .bs-aux-capsule:not(:has(.bs-git-trigger)) {
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      width: max-content;
+      max-width: calc(100vw - 32px);
+    }
+    .bs-top-aux-slot.has-sidepane .bs-aux-capsule:not(:has(.bs-git-trigger)) {
+      right: calc(var(--sidepane-w) + var(--sidepane-gap));
+    }
+  }
+
   .bs-rim-card {
     @apply relative isolate overflow-hidden rounded-[10px] bg-card-bg;
     --card-tint: transparent;

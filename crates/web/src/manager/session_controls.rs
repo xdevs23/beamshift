@@ -138,26 +138,29 @@ pub fn SessionsModeSwitcher(
     terminal_count: Memo<usize>,
     on_select_mode: Callback<SessionsMode>,
     #[prop(default = false)] compact: bool,
+    #[prop(default = false)] attached: bool,
 ) -> impl IntoView {
-    let wrap_cls = if compact {
-        "inline-flex items-center gap-0.5 p-0.5 rounded-[9px] bg-well shadow-[inset_0_0_0_1px_var(--border)] flex-none"
+    let wrap_cls = if attached {
+        "inline-flex items-center gap-0.5 p-0.5 rounded-[8.5px] bg-dock-seg-well flex-none"
+    } else if compact {
+        "inline-flex items-center gap-0.5 p-0.5 rounded-[8.5px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] flex-none"
     } else {
         "inline-flex items-center gap-0.5 p-0.5 rounded-[9px] bg-surface/85 shadow-[inset_0_0_0_1px_var(--border)] flex-none"
     };
 
     let option_cls = move |selected: bool| {
         let size = if compact {
-            "h-7 px-2 text-[11.5px]"
+            "h-7 min-w-7 px-1.5 text-[11.5px]"
         } else {
-            "h-7 max-md:h-[34px] px-2.5 max-md:px-2 text-[12px]"
+            "h-[34px] min-w-[34px] px-2 text-[12px]"
         };
         if selected {
             format!(
-                "{size} rounded-[7px] inline-flex items-center gap-1.5 font-semibold text-text-strong bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors cursor-default whitespace-nowrap"
+                "{size} rounded-[7px] inline-flex items-center justify-center gap-1 font-semibold text-text-strong bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors cursor-default whitespace-nowrap focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
             )
         } else {
             format!(
-                "{size} rounded-[7px] inline-flex items-center gap-1.5 font-medium text-text-muted hover:text-text-strong hover:bg-hover transition-colors cursor-pointer whitespace-nowrap"
+                "{size} rounded-[7px] inline-flex items-center justify-center gap-1 font-medium text-text-muted hover:text-text-strong hover:bg-hover transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
             )
         }
     };
@@ -171,6 +174,7 @@ pub fn SessionsModeSwitcher(
         >
             <button
                 type="button"
+                aria-label="Headless chat"
                 aria-pressed=move || if active_mode.get() == SessionsMode::Chat { "true" } else { "false" }
                 title="Headless chat"
                 class=move || option_cls(active_mode.get() == SessionsMode::Chat)
@@ -181,10 +185,10 @@ pub fn SessionsModeSwitcher(
                 }
             >
                 <IconMessageSquare class="!w-3.5 !h-3.5 flex-none" />
-                <span class="max-sm:hidden">"Headless chat"</span>
             </button>
             <button
                 type="button"
+                aria-label="Terminal"
                 aria-pressed=move || if active_mode.get() == SessionsMode::Terminal { "true" } else { "false" }
                 title="Terminal"
                 class=move || option_cls(active_mode.get() == SessionsMode::Terminal)
@@ -195,7 +199,6 @@ pub fn SessionsModeSwitcher(
                 }
             >
                 <IconTerminal class="!w-3.5 !h-3.5 flex-none" />
-                <span class="max-sm:hidden">"Terminal"</span>
                 <Show when=move || terminal_count.get() != 0>
                     <span class="min-w-[16px] h-[16px] px-1 rounded-[5px] bg-hover text-text text-[10.5px] font-semibold font-mono grid place-items-center tabular-nums">
                         {move || terminal_count.get()}

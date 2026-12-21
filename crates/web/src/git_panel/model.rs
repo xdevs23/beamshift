@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    GitChangedFileDto, GitFileChangeKindWire, GitFileGroupWire, GitHeadState, GitRepoStatus,
+    GitChangedFileDto, GitFileChangeKindWire, GitFileGroupWire, GitHeadState, GitRepoSnapshot,
     GitStatusResponse, GitSyncAction,
 };
 
@@ -56,7 +56,6 @@ pub enum GitTriggerTone {
     Done,
     Warn,
     Failed,
-    Neutral,
 }
 
 impl GitTriggerTone {
@@ -67,7 +66,6 @@ impl GitTriggerTone {
             Self::Done => "done",
             Self::Warn => "warn",
             Self::Failed => "failed",
-            Self::Neutral => "neutral",
         }
     }
 }
@@ -115,78 +113,57 @@ impl SyncControlsState {
 }
 
 #[must_use]
-pub fn branch_display_label(status: &GitStatusResponse, mobile: bool) -> String {
-    match &status.repo {
-        GitRepoStatus::NotGitRepo | GitRepoStatus::Unknown => {
-            if mobile {
-                String::from("No Git")
+pub fn branch_display_label(repo: &GitRepoSnapshot, mobile: bool) -> String {
+    match &repo.head {
+        GitHeadState::Branch { name, .. } => {
+            if name.is_empty() {
+                String::from("HEAD")
             } else {
-                String::from("Not a Git repo")
+                name.clone()
             }
         }
-        GitRepoStatus::Repo(repo) => match &repo.head {
-            GitHeadState::Branch { name, .. } => {
-                if name.is_empty() {
-                    String::from("HEAD")
-                } else {
-                    name.clone()
-                }
+        GitHeadState::Detached { short_sha } => {
+            if short_sha.is_empty() {
+                String::from("detached")
+            } else if mobile {
+                short_sha.clone()
+            } else {
+                format!("detached @ {short_sha}")
             }
-            GitHeadState::Detached { short_sha } => {
-                if short_sha.is_empty() {
-                    String::from("detached")
-                } else if mobile {
-                    short_sha.clone()
-                } else {
-                    format!("detached @ {short_sha}")
-                }
-            }
-            GitHeadState::Unborn { branch } => branch
-                .as_deref()
-                .filter(|value| !value.is_empty())
-                .map_or_else(|| String::from("unborn"), str::to_owned),
-            GitHeadState::Unknown => String::from("HEAD"),
-        },
+        }
+        GitHeadState::Unborn { branch } => branch
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| String::from("unborn"), str::to_owned),
+        GitHeadState::Unknown => String::from("HEAD"),
     }
 }
 
 #[must_use]
-pub fn drawer_heading_label(status: &GitStatusResponse) -> String {
-    match &status.repo {
-        GitRepoStatus::NotGitRepo | GitRepoStatus::Unknown => String::from("Not a Git repository"),
-        GitRepoStatus::Repo(_) => branch_display_label(status, false),
-    }
-}
-
-#[must_use]
-pub fn dirty_summary_label(status: &GitStatusResponse) -> Option<String> {
-    let repo = status.as_repo()?;
+pub fn dirty_summary_label(repo: &GitRepoSnapshot) -> String {
     if !repo.conflicts.is_empty() {
         let count = repo.conflicts.len();
-        return Some(if count == 1 {
+        return if count == 1 {
             String::from("1 conflict")
         } else {
             format!("{count} conflicts")
-        });
+        };
     }
     let total = repo.total_changed_files();
     if total == 0 {
-        return Some(String::from("Clean"));
+        return String::from("Clean");
     }
     if matches!(repo.head, GitHeadState::Unborn { .. }) {
-        return Some(format!("{total} untracked"));
+        return format!("{total} untracked");
     }
-    Some(format!("{total} changed"))
+    format!("{total} changed")
 }
 
 #[must_use]
 pub fn trigger_tone(
-    status: &GitStatusResponse,
+    repo: &GitRepoSnapshot,
     sync_in_flight: Option<GitSyncAction>,
 ) -> GitTriggerTone {
-    let Some(repo) = status.as_repo() else {
-        return GitTriggerTone::Neutral;
-    };
     if sync_in_flight.is_some() {
         return GitTriggerTone::Info;
     }

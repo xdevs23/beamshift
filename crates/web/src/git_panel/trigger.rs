@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{GitHeadState, GitRepoStatus, GitStatusResponse, GitSyncAction};
+use beamshift_contracts::{GitHeadState, GitRepoSnapshot, GitStatusResponse, GitSyncAction};
 use leptos::prelude::*;
 
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{
-    IconArrowDown, IconArrowUp, IconChevronDown, IconFolderX, IconGitBranch,
-    IconGitCommitHorizontal,
+    IconArrowDown, IconArrowUp, IconChevronDown, IconGitBranch, IconGitCommitHorizontal,
 };
 
 use super::GitPanelCtx;
@@ -23,18 +22,25 @@ pub fn GitStatusTrigger(
         return ().into_any();
     };
 
+    let visible = Memo::new(move |_| {
+        ctx.status
+            .with(|status| status.as_ref().is_some_and(GitStatusResponse::is_git_repo))
+    });
+
     view! {
-        <Show when=move || ctx.status.with(Option::is_some)>
+        <Show when=move || visible.get()>
             {move || {
-                ctx.status.get().map(|status| {
-                    render_trigger_button(
-                        ctx,
-                        &status,
-                        ctx.sync_in_flight.get(),
-                        ctx.drawer_open.get(),
-                        compact,
-                        mobile,
-                    )
+                ctx.status.with(|status| {
+                    status.as_ref().and_then(GitStatusResponse::as_repo).map(|repo| {
+                        render_trigger_button(
+                            ctx,
+                            repo,
+                            ctx.sync_in_flight.get(),
+                            ctx.drawer_open.get(),
+                            compact,
+                            mobile,
+                        )
+                    })
                 })
             }}
         </Show>
@@ -42,19 +48,14 @@ pub fn GitStatusTrigger(
     .into_any()
 }
 
-fn render_trigger_icon(status: &GitStatusResponse, icon_cls: &'static str) -> AnyView {
-    match &status.repo {
-        GitRepoStatus::NotGitRepo | GitRepoStatus::Unknown => {
-            view! { <IconFolderX class=icon_cls /> }.into_any()
+fn render_trigger_icon(head: &GitHeadState, icon_cls: &'static str) -> AnyView {
+    match head {
+        GitHeadState::Detached { .. } => {
+            view! { <IconGitCommitHorizontal class=icon_cls /> }.into_any()
         }
-        GitRepoStatus::Repo(repo) => match &repo.head {
-            GitHeadState::Detached { .. } => {
-                view! { <IconGitCommitHorizontal class=icon_cls /> }.into_any()
-            }
-            GitHeadState::Branch { .. } | GitHeadState::Unborn { .. } | GitHeadState::Unknown => {
-                view! { <IconGitBranch class=icon_cls /> }.into_any()
-            }
-        },
+        GitHeadState::Branch { .. } | GitHeadState::Unborn { .. } | GitHeadState::Unknown => {
+            view! { <IconGitBranch class=icon_cls /> }.into_any()
+        }
     }
 }
 
@@ -64,23 +65,21 @@ const fn trigger_icon_class(tone: GitTriggerTone) -> &'static str {
         GitTriggerTone::Done => "!w-3.5 !h-3.5 flex-none text-done",
         GitTriggerTone::Warn => "!w-3.5 !h-3.5 flex-none text-warn",
         GitTriggerTone::Failed => "!w-3.5 !h-3.5 flex-none text-danger-text",
-        GitTriggerTone::Neutral => "!w-3.5 !h-3.5 flex-none text-text-muted",
     }
 }
 
 const fn trigger_size_class(compact: bool, mobile: bool) -> &'static str {
-    if mobile {
-        "h-[34px] px-2 max-w-[235px]"
-    } else if compact {
-        "h-7 px-2 max-w-[280px]"
-    } else {
-        "h-7 max-md:h-[38px] px-2.5 max-md:px-2 max-w-[340px] max-sm:max-w-[245px]"
+    match (compact, mobile) {
+        (true, true) => "h-8 px-2 max-w-[180px]",
+        (true, false) => "h-8 px-2.5 max-w-[260px]",
+        (false, true) => "h-[38px] px-2 max-w-[180px]",
+        (false, false) => "h-7 px-2.5 max-w-[340px]",
     }
 }
 
 fn render_sync_counts(ahead: u32, behind: u32) -> impl IntoView {
     view! {
-        <span class="inline-flex items-center gap-1 font-mono text-[11.2px] font-semibold tabular-nums flex-none">
+        <span class="bs-git-trigger-sync inline-flex items-center gap-1 font-mono text-[11.2px] font-semibold tabular-nums flex-none">
             {(ahead > 0).then(|| view! {
                 <span class="inline-flex items-center text-done">
                     <IconArrowUp class="!w-3 !h-3" />
@@ -99,25 +98,22 @@ fn render_sync_counts(ahead: u32, behind: u32) -> impl IntoView {
 
 fn render_trigger_button(
     ctx: GitPanelCtx,
-    status: &GitStatusResponse,
+    repo: &GitRepoSnapshot,
     in_flight: Option<GitSyncAction>,
     open: bool,
     compact: bool,
     mobile: bool,
 ) -> impl IntoView + use<> {
-    let tone = trigger_tone(status, in_flight);
-    let branch = branch_display_label(status, mobile);
-    let dirty = dirty_summary_label(status);
-    let repo = status.as_repo();
-    let ahead = repo.map_or(0, |r| r.head.ahead());
-    let behind = repo.map_or(0, |r| r.head.behind());
-    let has_sync_counts =
-        repo.is_some_and(|r| r.head.upstream().is_some()) && (ahead > 0 || behind > 0);
-    let need_sep = has_sync_counts || in_flight.is_some() || dirty.is_some();
+    let tone = trigger_tone(repo, in_flight);
+    let branch = branch_display_label(repo, mobile);
+    let dirty = dirty_summary_label(repo);
+    let ahead = repo.head.ahead();
+    let behind = repo.head.behind();
+    let has_sync_counts = repo.head.upstream().is_some() && (ahead > 0 || behind > 0);
 
-    let dirty_cls = if repo.is_some_and(|r| !r.conflicts.is_empty()) {
+    let dirty_cls = if !repo.conflicts.is_empty() {
         "text-danger-text font-medium tabular-nums flex-none"
-    } else if repo.is_some_and(|r| r.total_changed_files() == 0) {
+    } else if repo.total_changed_files() == 0 {
         "text-done font-medium tabular-nums flex-none"
     } else {
         "text-info font-medium tabular-nums flex-none"
@@ -129,20 +125,13 @@ fn render_trigger_button(
         "text-text hover:text-text-strong"
     };
     let caret_cls = if open {
-        "!w-3 !h-3 text-text-muted flex-none rotate-180 transition-transform"
+        "bs-git-trigger-caret !w-3 !h-3 text-text-muted flex-none rotate-180 transition-transform"
     } else {
-        "!w-3 !h-3 text-text-faint flex-none transition-transform"
+        "bs-git-trigger-caret !w-3 !h-3 text-text-faint flex-none transition-transform"
     };
-    let aria_label = if status.is_git_repo() {
-        format!("Open Git panel for {branch}")
-    } else {
-        String::from("Git status: Not a Git repository")
-    };
-    let title_text = match &dirty {
-        Some(summary) => format!("{branch} · {summary}"),
-        None => branch.clone(),
-    };
-    let icon_view = render_trigger_icon(status, trigger_icon_class(tone));
+    let aria_label = format!("Open Git panel for {branch}");
+    let title_text = format!("{branch} · {dirty}");
+    let icon_view = render_trigger_icon(&repo.head, trigger_icon_class(tone));
 
     view! {
         <button
@@ -153,7 +142,7 @@ fn render_trigger_button(
             title=title_text
             data-tone=tone.data_tone()
             class=format!(
-                "bs-rim-card {size_cls} !rounded-[8.5px] inline-flex items-center gap-1.5 text-[11.8px] whitespace-nowrap min-w-0 flex-none cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 {active_cls}"
+                "bs-rim-card bs-git-trigger {size_cls} !rounded-[8.5px] inline-flex items-center gap-1.5 text-[11.8px] whitespace-nowrap min-w-0 flex-initial cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 {active_cls}"
             )
             on:pointermove=move |event| update_rim_pointer(&event)
             on:click=move |event| {
@@ -162,25 +151,23 @@ fn render_trigger_button(
             }
         >
             {icon_view}
-            <span class="font-mono text-[11.6px] font-medium text-text-strong truncate min-w-0">
+            <span class="bs-git-trigger-branch font-mono text-[11.6px] font-medium text-text-strong truncate min-w-0">
                 {branch}
             </span>
-            {need_sep.then(|| view! {
-                <span class="w-px h-3 bg-border-strong flex-none" aria-hidden="true"></span>
-            })}
+            <span class="bs-git-trigger-sep w-px h-3 bg-border-strong flex-none" aria-hidden="true"></span>
             {has_sync_counts.then(|| render_sync_counts(ahead, behind))}
             {match in_flight {
                 Some(action) => view! {
-                    <span class="bs-shimmer-live text-[11.4px] font-medium flex-none">
+                    <span class="bs-git-trigger-dirty bs-shimmer-live text-[11.4px] font-medium flex-none">
                         {sync_action_label(action, true)}
                     </span>
                 }
                 .into_any(),
-                None => dirty.map(|summary| view! {
-                    <span class=format!("text-[11.4px] {dirty_cls}")>
-                        {summary}
+                None => view! {
+                    <span class=format!("bs-git-trigger-dirty text-[11.4px] {dirty_cls}")>
+                        {dirty}
                     </span>
-                })
+                }
                 .into_any(),
             }}
             <IconChevronDown class=caret_cls />

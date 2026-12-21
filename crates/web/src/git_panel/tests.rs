@@ -7,9 +7,9 @@ use beamshift_contracts::{
 
 use super::model::{
     GitFileKey, GitTriggerTone, branch_display_label, change_kind_code, compute_sync_controls,
-    dirty_summary_label, drawer_heading_label, filter_files, format_changed_files_summary,
-    group_label, last_sync_label, should_highlight_conflict_marker, should_show_file_filter,
-    split_dir_and_name, status_find_file, sync_action_label, trigger_tone,
+    dirty_summary_label, filter_files, format_changed_files_summary, group_label, last_sync_label,
+    should_highlight_conflict_marker, should_show_file_filter, split_dir_and_name,
+    status_find_file, sync_action_label, trigger_tone,
 };
 use crate::api::{project_git_diff_url, project_git_sync_url};
 
@@ -29,116 +29,105 @@ fn sample_file(
     }
 }
 
+fn clean_repo_snapshot() -> GitRepoSnapshot {
+    GitRepoSnapshot {
+        head: GitHeadState::Branch {
+            name: String::from("main"),
+            upstream: Some(String::from("origin/main")),
+            ahead: 0,
+            behind: 0,
+        },
+        has_remote: true,
+        conflicts: Vec::new(),
+        staged: Vec::new(),
+        unstaged: Vec::new(),
+        untracked: Vec::new(),
+        total_additions: 0,
+        total_deletions: 0,
+    }
+}
+
 fn clean_git_status() -> GitStatusResponse {
     GitStatusResponse {
         repo_path_display: String::from("/home/user/repo"),
         is_primary_worktree: true,
-        repo: GitRepoStatus::Repo(GitRepoSnapshot {
-            head: GitHeadState::Branch {
-                name: String::from("main"),
-                upstream: Some(String::from("origin/main")),
-                ahead: 0,
-                behind: 0,
-            },
-            has_remote: true,
-            conflicts: Vec::new(),
-            staged: Vec::new(),
-            unstaged: Vec::new(),
-            untracked: Vec::new(),
-            total_additions: 0,
-            total_deletions: 0,
-        }),
+        repo: GitRepoStatus::Repo(clean_repo_snapshot()),
     }
 }
 
 #[test]
 fn formats_branch_and_dirty_summaries_for_normal_detached_unborn_and_non_git() {
-    let mut status = clean_git_status();
-    assert_eq!(branch_display_label(&status, false), "main");
-    assert_eq!(dirty_summary_label(&status).as_deref(), Some("Clean"));
-    assert_eq!(trigger_tone(&status, None), GitTriggerTone::Done);
+    let mut repo = clean_repo_snapshot();
+    assert_eq!(branch_display_label(&repo, false), "main");
+    assert_eq!(dirty_summary_label(&repo), "Clean");
+    assert_eq!(trigger_tone(&repo, None), GitTriggerTone::Done);
 
-    if let GitRepoStatus::Repo(repo) = &mut status.repo {
-        repo.staged.push(sample_file(
-            "crates/server/src/session_git.rs",
-            GitFileGroupWire::Staged,
-            GitFileChangeKindWire::Added,
-        ));
-        repo.unstaged.push(sample_file(
-            "crates/web/src/lib.rs",
-            GitFileGroupWire::Unstaged,
-            GitFileChangeKindWire::Modified,
-        ));
-    }
-    assert_eq!(dirty_summary_label(&status).as_deref(), Some("2 changed"));
-    assert_eq!(trigger_tone(&status, None), GitTriggerTone::Info);
+    repo.staged.push(sample_file(
+        "crates/server/src/session_git.rs",
+        GitFileGroupWire::Staged,
+        GitFileChangeKindWire::Added,
+    ));
+    repo.unstaged.push(sample_file(
+        "crates/web/src/lib.rs",
+        GitFileGroupWire::Unstaged,
+        GitFileChangeKindWire::Modified,
+    ));
+    assert_eq!(dirty_summary_label(&repo), "2 changed");
+    assert_eq!(trigger_tone(&repo, None), GitTriggerTone::Info);
 
-    if let GitRepoStatus::Repo(repo) = &mut status.repo {
-        repo.conflicts.push(sample_file(
-            "Cargo.toml",
-            GitFileGroupWire::Conflict,
-            GitFileChangeKindWire::Conflict,
-        ));
-    }
-    assert_eq!(dirty_summary_label(&status).as_deref(), Some("1 conflict"));
-    assert_eq!(trigger_tone(&status, None), GitTriggerTone::Failed);
+    repo.conflicts.push(sample_file(
+        "Cargo.toml",
+        GitFileGroupWire::Conflict,
+        GitFileChangeKindWire::Conflict,
+    ));
+    assert_eq!(dirty_summary_label(&repo), "1 conflict");
+    assert_eq!(trigger_tone(&repo, None), GitTriggerTone::Failed);
 
-    let detached = GitStatusResponse {
-        repo_path_display: String::from("/home/user/repo"),
-        is_primary_worktree: false,
-        repo: GitRepoStatus::Repo(GitRepoSnapshot {
-            head: GitHeadState::Detached {
-                short_sha: String::from("7a9c12e"),
-            },
-            has_remote: true,
-            conflicts: Vec::new(),
-            staged: Vec::new(),
-            unstaged: Vec::new(),
-            untracked: Vec::new(),
-            total_additions: 0,
-            total_deletions: 0,
-        }),
+    let detached = GitRepoSnapshot {
+        head: GitHeadState::Detached {
+            short_sha: String::from("7a9c12e"),
+        },
+        has_remote: true,
+        conflicts: Vec::new(),
+        staged: Vec::new(),
+        unstaged: Vec::new(),
+        untracked: Vec::new(),
+        total_additions: 0,
+        total_deletions: 0,
     };
     assert_eq!(branch_display_label(&detached, false), "detached @ 7a9c12e");
     assert_eq!(branch_display_label(&detached, true), "7a9c12e");
     assert_eq!(trigger_tone(&detached, None), GitTriggerTone::Warn);
 
-    let unborn = GitStatusResponse {
-        repo_path_display: String::from("/home/user/new-repo"),
-        is_primary_worktree: false,
-        repo: GitRepoStatus::Repo(GitRepoSnapshot {
-            head: GitHeadState::Unborn {
-                branch: Some(String::from("main")),
-            },
-            has_remote: false,
-            conflicts: Vec::new(),
-            staged: Vec::new(),
-            unstaged: Vec::new(),
-            untracked: vec![
-                sample_file(
-                    "README.md",
-                    GitFileGroupWire::Untracked,
-                    GitFileChangeKindWire::Untracked,
-                ),
-                sample_file(
-                    "src/main.rs",
-                    GitFileGroupWire::Untracked,
-                    GitFileChangeKindWire::Untracked,
-                ),
-            ],
-            total_additions: 0,
-            total_deletions: 0,
-        }),
+    let unborn = GitRepoSnapshot {
+        head: GitHeadState::Unborn {
+            branch: Some(String::from("main")),
+        },
+        has_remote: false,
+        conflicts: Vec::new(),
+        staged: Vec::new(),
+        unstaged: Vec::new(),
+        untracked: vec![
+            sample_file(
+                "README.md",
+                GitFileGroupWire::Untracked,
+                GitFileChangeKindWire::Untracked,
+            ),
+            sample_file(
+                "src/main.rs",
+                GitFileGroupWire::Untracked,
+                GitFileChangeKindWire::Untracked,
+            ),
+        ],
+        total_additions: 0,
+        total_deletions: 0,
     };
     assert_eq!(branch_display_label(&unborn, false), "main");
-    assert_eq!(dirty_summary_label(&unborn).as_deref(), Some("2 untracked"));
+    assert_eq!(dirty_summary_label(&unborn), "2 untracked");
 
     let non_git = GitStatusResponse::not_a_git_repo(String::from("/tmp/plain"), false);
-    assert_eq!(branch_display_label(&non_git, false), "Not a Git repo");
-    assert_eq!(branch_display_label(&non_git, true), "No Git");
-    assert_eq!(drawer_heading_label(&non_git), "Not a Git repository");
-    assert_eq!(dirty_summary_label(&non_git), None);
-    assert_eq!(trigger_tone(&non_git, None), GitTriggerTone::Neutral);
+    assert!(!non_git.is_git_repo());
+    assert!(non_git.as_repo().is_none());
 
     assert_eq!(group_label(GitFileGroupWire::Conflict), "Merge conflicts");
     assert_eq!(format_changed_files_summary(1), "1 changed file");

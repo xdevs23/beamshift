@@ -614,6 +614,19 @@ fn App() -> impl IntoView {
         }
     });
 
+    let on_select_sessions_mode = Callback::new(move |mode: SessionsMode| {
+        set_open_popover.set(PopoverKind::None);
+        let Some(pid) = active_project_id.get_untracked() else {
+            return;
+        };
+        tabs.with_untracked(|list| {
+            set_url_state.update(|current| {
+                current.close_sheet();
+                open_project_sessions_in_mode(current, pid, mode, list);
+            });
+        });
+    });
+
     let top_ctx = TopIslandsCtx {
         workspace,
         active_scratch,
@@ -621,6 +634,7 @@ fn App() -> impl IntoView {
         active_tab,
         terminal_count,
         open_task_count,
+        sessions_mode,
         url_state,
         set_url_state,
         open_popover,
@@ -632,6 +646,7 @@ fn App() -> impl IntoView {
         host_commands,
         stopping_vm,
         stop_vm: on_stop_vm,
+        on_select_sessions_mode,
     };
 
     let on_worktrees_changed = Callback::new(move |()| {
@@ -661,19 +676,6 @@ fn App() -> impl IntoView {
         on_close_overlays,
     );
     provide_context(session_import);
-
-    let on_select_sessions_mode = Callback::new(move |mode: SessionsMode| {
-        set_open_popover.set(PopoverKind::None);
-        let Some(pid) = active_project_id.get_untracked() else {
-            return;
-        };
-        tabs.with_untracked(|list| {
-            set_url_state.update(|current| {
-                current.close_sheet();
-                open_project_sessions_in_mode(current, pid, mode, list);
-            });
-        });
-    });
 
     let on_switch_to_headless_chat = Callback::new(move |()| {
         on_select_sessions_mode.run(SessionsMode::Chat);

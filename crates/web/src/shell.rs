@@ -89,6 +89,7 @@ pub struct TopIslandsCtx {
     pub active_tab: Memo<Option<TabSummary>>,
     pub terminal_count: Memo<usize>,
     pub open_task_count: Memo<usize>,
+    pub sessions_mode: Memo<SessionsMode>,
     pub url_state: ReadSignal<UrlState>,
     pub set_url_state: WriteSignal<UrlState>,
     pub open_popover: ReadSignal<PopoverKind>,
@@ -100,6 +101,7 @@ pub struct TopIslandsCtx {
     pub host_commands: HostCommandsCtx,
     pub stopping_vm: ReadSignal<bool>,
     pub stop_vm: Callback<String>,
+    pub on_select_sessions_mode: Callback<SessionsMode>,
 }
 
 #[derive(Clone, Copy)]
@@ -181,23 +183,65 @@ pub fn TopIslands(
             .then(|| ctx.active_tab.get().and_then(|tab| tab.vm_id))
             .flatten()
     });
+    let show_sessions_attachment = Memo::new(move |_| {
+        matches!(ctx.workspace.get(), Workspace::Project(_))
+            && ctx.url_state.with(|state| state.stage() == Stage::Sessions)
+    });
 
     view! {
         <div class=move || {
             let layer = ctx.open_popover.get().top_bar_layer();
-            format!("hidden @top-islands:flex fixed inset-x-4 top-3.5 {layer} pointer-events-none items-center justify-center gap-2.5")
+            format!(
+                "hidden @top-islands:grid grid-cols-[minmax(0,1fr)_minmax(0,auto)_minmax(0,1fr)] items-center gap-x-2.5 fixed inset-x-4 top-3.5 {layer} pointer-events-none"
+            )
         }>
-            <ProjectIsland ctx=ctx switcher=switcher />
-            <nav
-                aria-label="Workspace views"
-                class=format!("pointer-events-auto flex items-center gap-0.5 p-[5px] flex-none {ISLAND}")
-            >
-                <StageNavButtons ctx=ctx />
-            </nav>
-            <SystemIsland ctx=ctx sidepane=sidepane active_vm_id=active_vm_id />
+            <div aria-hidden="true"></div>
+            <div class="relative z-10 flex items-center justify-center gap-2.5 min-w-0">
+                <ProjectIsland ctx=ctx switcher=switcher />
+                <nav
+                    aria-label="Workspace views"
+                    class=format!("pointer-events-auto flex items-center gap-0.5 p-[5px] flex-none {ISLAND}")
+                >
+                    <StageNavButtons ctx=ctx />
+                </nav>
+                <SystemIsland ctx=ctx sidepane=sidepane active_vm_id=active_vm_id />
+            </div>
+            <div class=move || {
+                if sidepane.is_open() {
+                    "bs-top-aux-slot has-sidepane"
+                } else {
+                    "bs-top-aux-slot"
+                }
+            }>
+                <Show when=move || show_sessions_attachment.get()>
+                    <SessionsTopAttachment ctx=ctx />
+                </Show>
+            </div>
         </div>
 
-        <MobileTopIsland ctx=ctx switcher=switcher sidepane=sidepane active_vm_id=active_vm_id />
+        <MobileTopIsland
+            ctx=ctx
+            switcher=switcher
+            sidepane=sidepane
+            active_vm_id=active_vm_id
+            show_sessions_attachment=show_sessions_attachment
+        />
+    }
+}
+
+#[component]
+fn SessionsTopAttachment(ctx: TopIslandsCtx) -> impl IntoView {
+    view! {
+        <div class="bs-aux-capsule" aria-label="Sessions controls">
+            <SessionsModeSwitcher
+                active_mode=ctx.sessions_mode
+                terminal_count=ctx.terminal_count
+                on_select_mode=ctx.on_select_sessions_mode
+                compact=true
+                attached=true
+            />
+            <GitStatusTrigger compact=true />
+        </div>
     }
 }
 
@@ -383,6 +427,7 @@ fn MobileTopIsland(
     switcher: SwitcherCtx,
     sidepane: SidepaneCtx,
     active_vm_id: Memo<Option<String>>,
+    show_sessions_attachment: Memo<bool>,
 ) -> impl IntoView {
     let on_overview = Memo::new(move |_| {
         ctx.url_state
@@ -445,6 +490,18 @@ fn MobileTopIsland(
                     >
                         <StageNavButtons ctx=ctx />
                     </nav>
+                </Show>
+
+                <Show when=move || show_sessions_attachment.get()>
+                    <div class="hidden md:inline-flex items-center gap-1 flex-none min-w-0 max-w-[220px] lg:max-w-[260px] mr-0.5">
+                        <SessionsModeSwitcher
+                            active_mode=ctx.sessions_mode
+                            terminal_count=ctx.terminal_count
+                            on_select_mode=ctx.on_select_sessions_mode
+                            compact=true
+                        />
+                        <GitStatusTrigger compact=true mobile=true />
+                    </div>
                 </Show>
 
                 <SessionImportTrigger ctx=ctx compact=true />
@@ -685,8 +742,6 @@ fn DesktopTerminalDock(
     attachments: AttachmentController,
     voice: VoiceController,
 ) -> impl IntoView {
-    let has_project = Memo::new(move |_| term_bar.url_state.with(|s| s.project_id().is_some()));
-
     view! {
         <div
             data-switcher-floor=""
@@ -709,16 +764,6 @@ fn DesktopTerminalDock(
                     aria-label="Terminal tabs"
                     class=format!("flex items-center gap-1 p-[5px] max-w-full {ISLAND}")
                 >
-                    <Show when=move || has_project.get()>
-                        <SessionsModeSwitcher
-                            active_mode=term_bar.sessions_mode
-                            terminal_count=term_bar.terminal_count
-                            on_select_mode=term_bar.on_select_sessions_mode
-                            compact=true
-                        />
-                        <GitStatusTrigger compact=true />
-                        <span class="w-px h-4 bg-border-strong mx-0.5 flex-none" aria-hidden="true"></span>
-                    </Show>
                     <div
                         class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
                         role="tablist"
@@ -793,13 +838,15 @@ pub fn MobileTerminalBarIsland(
             </Show>
 
             <Show when=move || has_project.get()>
-                <SessionsModeSwitcher
-                    active_mode=ctx.sessions_mode
-                    terminal_count=ctx.terminal_count
-                    on_select_mode=ctx.on_select_sessions_mode
-                    compact=true
-                />
-                <GitStatusTrigger compact=true mobile=true />
+                <div class="inline-flex md:hidden items-center gap-1 flex-none min-w-0">
+                    <SessionsModeSwitcher
+                        active_mode=ctx.sessions_mode
+                        terminal_count=ctx.terminal_count
+                        on_select_mode=ctx.on_select_sessions_mode
+                        compact=true
+                    />
+                    <GitStatusTrigger compact=true mobile=true />
+                </div>
             </Show>
 
             <div

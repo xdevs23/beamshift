@@ -102,6 +102,7 @@ struct TaskPayload {
     stored_status: Option<String>,
     paused_by_parent: bool,
     track: String,
+    parent_task_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -782,6 +783,345 @@ async fn project_manager_cannot_reparent_in_review_or_done_into_recorded_parent(
         Err(ToolCallError::Store(StoreError::TaskWriteRefused(
             TaskWriteRefusal::StatusNotAllowed {
                 status: TaskStatus::Done,
+                ..
+            }
+        )))
+    ));
+
+    Ok(())
+}
+
+async fn mcp_reparent(
+    store: &Arc<SqliteStore>,
+    actor: &McpPrincipal,
+    task_id: TaskId,
+    parent_task_id: Option<TaskId>,
+) -> Result<CallToolResult, ToolCallError> {
+    handle_update_task(
+        store,
+        actor,
+        Some(json!({
+            "task_id": task_id.as_i64(),
+            "parent_task_id": parent_task_id.map(TaskId::as_i64)
+        })),
+    )
+    .await
+}
+
+async fn mcp_reparent_ok(
+    store: &Arc<SqliteStore>,
+    actor: &McpPrincipal,
+    task_id: TaskId,
+    parent_task_id: Option<TaskId>,
+) -> Result<TaskPayload, Box<dyn Error>> {
+    let result = mcp_reparent(store, actor, task_id, parent_task_id).await?;
+    decode_ok_json(result)
+}
+
+#[tokio::test]
+async fn project_manager_can_reparent_unstarted_recorded_tasks_without_status_change()
+-> Result<(), Box<dyn Error>> {
+    let (dir, store, project_id) = setup_store("beamshift-mcp-pm-reparent-recorded-ok")?;
+    assert!(dir.path.is_dir());
+    let pm = principal(&project_id, McpRole::ProjectManager);
+    let manual = principal(&project_id, McpRole::ManualSession);
+
+    let parent_a = create_top_task(
+        &store,
+        &project_id,
+        "Recorded Parent A",
+        TaskStatus::Recorded,
+        TaskTrack::Manual,
+    )?;
+    let parent_b = create_top_task(
+        &store,
+        &project_id,
+        "Recorded Parent B",
+        TaskStatus::Recorded,
+        TaskTrack::Manual,
+    )?;
+    let task = create_top_task(
+        &store,
+        &project_id,
+        "Recorded Child Candidate",
+        TaskStatus::Recorded,
+        TaskTrack::Manual,
+    )?;
+
+    for (actor, next_parent) in [
+        (&pm, Some(parent_a)),
+        (&pm, Some(parent_b)),
+        (&pm, None),
+        (&manual, Some(parent_a)),
+    ] {
+        let updated = mcp_reparent_ok(&store, actor, task, next_parent).await?;
+        assert_eq!(updated.parent_task_id, next_parent.map(TaskId::as_i64));
+        assert_eq!(updated.status, "recorded");
+        assert_eq!(updated.stored_status, None);
+        assert!(!updated.paused_by_parent);
+    }
+
+    let ready_top = create_top_task(
+        &store,
+        &project_id,
+        "Ready Top",
+        TaskStatus::Ready,
+        TaskTrack::Manual,
+    )?;
+    assert!(matches!(
+        mcp_reparent(&store, &manual, ready_top, Some(parent_a)).await,
+        Err(ToolCallError::Store(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::StatusTransitionNotAllowed {
+                from: TaskStatus::Ready,
+                to: TaskStatus::Recorded,
+                ..
+            }
+        )))
+    ));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_manager_recorded_reparent_blocks_promotion_and_explicit_status()
+-> Result<(), Box<dyn Error>> {
+    let (dir, store, project_id) = setup_store("beamshift-mcp-pm-reparent-recorded-deny")?;
+    assert!(dir.path.is_dir());
+    let pm = principal(&project_id, McpRole::ProjectManager);
+
+    let parent_a = create_top_task(
+        &store,
+        &project_id,
+        "Rec A",
+        TaskStatus::Recorded,
+        TaskTrack::Manual,
+    )?;
+    let parent_b = create_top_task(
+        &store,
+        &project_id,
+        "Rec B",
+        TaskStatus::Recorded,
+        TaskTrack::Manual,
+    )?;
+    let ready_parent = create_top_task(
+        &store,
+        &project_id,
+        "Ready",
+        TaskStatus::Ready,
+        TaskTrack::Manual,
+    )?;
+    let active_parent = create_top_task(
+        &store,
+        &project_id,
+        "Active",
+        TaskStatus::InProgress,
+        TaskTrack::Manual,
+    )?;
+    let review_parent = create_top_task(
+        &store,
+        &project_id,
+        "Review",
+        TaskStatus::InReview,
+        TaskTrack::Manual,
+    )?;
+    let done_parent = create_top_task(
+        &store,
+        &project_id,
+        "Done",
+        TaskStatus::Done,
+        TaskTrack::Manual,
+    )?;
+    let recorded_top = create_top_task(
+        &store,
+        &project_id,
+        "Rec Top",
+        TaskStatus::Recorded,
+        TaskTrack::Manual,
+    )?;
+    let recorded_sub = create_subtask_row(&store, &project_id, parent_a, "Rec Sub")?;
+
+    for task_id in [recorded_top, recorded_sub] {
+        for target in [ready_parent, active_parent] {
+            assert!(matches!(
+                mcp_reparent(&store, &pm, task_id, Some(target)).await,
+                Err(ToolCallError::Store(StoreError::TaskWriteRefused(
+                    TaskWriteRefusal::StatusTransitionNotAllowed {
+                        from: TaskStatus::Recorded,
+                        to: TaskStatus::Ready,
+                        ..
+                    }
+                )))
+            ));
+        }
+        for target in [review_parent, done_parent] {
+            assert!(matches!(
+                mcp_reparent(&store, &pm, task_id, Some(target)).await,
+                Err(ToolCallError::Store(StoreError::BoardTransition(
+                    BoardTransitionError::CannotNestIntoParentStatus { .. }
+                )))
+            ));
+        }
+    }
+
+    for args in [
+        json!({ "task_id": recorded_sub.as_i64(), "status": "recorded" }),
+        json!({ "task_id": recorded_sub.as_i64(), "parent_task_id": parent_b.as_i64(), "status": "recorded" }),
+        json!({ "task_id": recorded_top.as_i64(), "parent_task_id": parent_a.as_i64(), "status": "recorded" }),
+    ] {
+        assert!(matches!(
+            handle_update_task(&store, &pm, Some(args)).await,
+            Err(ToolCallError::Store(StoreError::TaskWriteRefused(
+                TaskWriteRefusal::StatusTransitionNotAllowed {
+                    from: TaskStatus::Recorded,
+                    to: TaskStatus::Recorded,
+                    ..
+                }
+            )))
+        ));
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn recorded_reparent_blocks_paused_subtasks() -> Result<(), Box<dyn Error>> {
+    let (dir, store, project_id) = setup_store("beamshift-mcp-pm-reparent-paused-deny")?;
+    assert!(dir.path.is_dir());
+    let pm = principal(&project_id, McpRole::ProjectManager);
+
+    let recorded_parent = create_top_task(
+        &store,
+        &project_id,
+        "Rec Parent",
+        TaskStatus::Recorded,
+        TaskTrack::Manual,
+    )?;
+    let active_parent = create_top_task(
+        &store,
+        &project_id,
+        "Active",
+        TaskStatus::InProgress,
+        TaskTrack::Manual,
+    )?;
+
+    let paused_in_progress =
+        create_subtask_row(&store, &project_id, active_parent, "Paused Active")?;
+    assert_eq!(
+        mcp_move(&store, &pm, paused_in_progress.as_i64(), "in_progress")
+            .await?
+            .status,
+        "in_progress"
+    );
+    let paused_done = create_subtask_row(&store, &project_id, active_parent, "Paused Done")?;
+    assert_eq!(
+        mcp_move(&store, &pm, paused_done.as_i64(), "done")
+            .await?
+            .status,
+        "done"
+    );
+    assert_eq!(
+        mcp_move(&store, &pm, active_parent.as_i64(), "recorded")
+            .await?
+            .status,
+        "recorded"
+    );
+
+    for paused_sub in [paused_in_progress, paused_done] {
+        for next_parent in [None, Some(recorded_parent)] {
+            assert!(matches!(
+                mcp_reparent(&store, &pm, paused_sub, next_parent).await,
+                Err(ToolCallError::Store(StoreError::TaskWriteRefused(
+                    TaskWriteRefusal::StatusNotAllowed {
+                        status: TaskStatus::Recorded,
+                        ..
+                    }
+                )))
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn recorded_reparent_blocks_attenuated_subagent_bypasses() -> Result<(), Box<dyn Error>> {
+    use beamshift_core::subagent::{SubagentAttenuation, SubagentId};
+
+    let (dir, store, project_id) = setup_store("beamshift-mcp-pm-reparent-subagent-deny")?;
+    assert!(dir.path.is_dir());
+    let pm = principal(&project_id, McpRole::ProjectManager);
+
+    let recorded_parent = create_top_task(
+        &store,
+        &project_id,
+        "Rec Parent",
+        TaskStatus::Recorded,
+        TaskTrack::Manual,
+    )?;
+    let recorded_orch_parent = create_top_task(
+        &store,
+        &project_id,
+        "Rec Orch",
+        TaskStatus::Recorded,
+        TaskTrack::Orchestrated,
+    )?;
+    let recorded_top = create_top_task(
+        &store,
+        &project_id,
+        "Rec Top",
+        TaskStatus::Recorded,
+        TaskTrack::Manual,
+    )?;
+
+    let track_only_subagent = pm.attenuate_for_subagent(
+        String::from("jti-track-only"),
+        SubagentId::new(201),
+        "Track Only",
+        &SubagentAttenuation {
+            allowed_permissions: Some(BTreeSet::from([
+                McpPermission::BoardTasksRead,
+                McpPermission::BoardTasksSetTrack,
+            ])),
+            ..SubagentAttenuation::default()
+        },
+    )?;
+    assert!(matches!(
+        mcp_reparent(
+            &store,
+            &track_only_subagent,
+            recorded_top,
+            Some(recorded_parent)
+        )
+        .await,
+        Err(ToolCallError::MissingPermission(
+            McpPermission::BoardTasksEditFields
+        ))
+    ));
+
+    let no_track_subagent = pm.attenuate_for_subagent(
+        String::from("jti-no-track"),
+        SubagentId::new(202),
+        "No Track Change",
+        &SubagentAttenuation {
+            allowed_permissions: Some(BTreeSet::from([
+                McpPermission::BoardTasksRead,
+                McpPermission::BoardTasksEditFields,
+            ])),
+            ..SubagentAttenuation::default()
+        },
+    )?;
+    assert!(matches!(
+        mcp_reparent(
+            &store,
+            &no_track_subagent,
+            recorded_top,
+            Some(recorded_orch_parent)
+        )
+        .await,
+        Err(ToolCallError::Store(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::TrackChangeNotAllowed {
+                from: TaskTrack::Manual,
+                to: TaskTrack::Orchestrated,
                 ..
             }
         )))

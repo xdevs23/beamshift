@@ -762,8 +762,14 @@ fn apply_task_update(
     let existing = fetch_task(transaction, id)?;
     let changes_status_or_parent =
         patch.status.is_some() || !matches!(patch.parent_task_id, FieldPatch::Unchanged);
+    let recorded_reparent =
+        guard.is_some_and(|active| is_unstarted_recorded_reparent(&existing, &patch, active));
     if let Some(guard) = guard {
-        enforce_task_write_guard_access(&existing, guard, patch.status)?;
+        if recorded_reparent {
+            enforce_task_write_guard_scope(&existing, guard)?;
+        } else {
+            enforce_task_write_guard_access(&existing, guard, patch.status)?;
+        }
     }
     let before = TaskUpdateBefore {
         milestone: existing.milestone_id,
@@ -799,6 +805,9 @@ fn apply_task_update(
     )?;
     if let Some(guard) = guard
         && changes_status_or_parent
+        && !(recorded_reparent
+            && status_resolution.effective == TaskStatus::Recorded
+            && !status_resolution.paused_by_parent)
     {
         enforce_task_write_guard_target(
             &existing,
@@ -1472,11 +1481,19 @@ pub(crate) fn fetch_guarded_task(
     Ok(task)
 }
 
-pub(crate) fn enforce_task_write_guard_access(
-    task: &Task,
+fn is_unstarted_recorded_reparent(
+    existing: &Task,
+    patch: &TaskPatch,
     guard: &TaskWriteGuard,
-    target_status: Option<TaskStatus>,
-) -> Result<(), StoreError> {
+) -> bool {
+    patch.status.is_none()
+        && !matches!(patch.parent_task_id, FieldPatch::Unchanged)
+        && existing.status == TaskStatus::Recorded
+        && !existing.paused_by_parent
+        && guard.status_guard.allows_recorded_reparent()
+}
+
+fn enforce_task_write_guard_scope(task: &Task, guard: &TaskWriteGuard) -> Result<(), StoreError> {
     if task.project_id != guard.project_id {
         return Err(StoreError::TaskNotFound {
             id: task.id.as_i64(),
@@ -1489,6 +1506,15 @@ pub(crate) fn enforce_task_write_guard_access(
         }
         .into());
     }
+    Ok(())
+}
+
+pub(crate) fn enforce_task_write_guard_access(
+    task: &Task,
+    guard: &TaskWriteGuard,
+    target_status: Option<TaskStatus>,
+) -> Result<(), StoreError> {
+    enforce_task_write_guard_scope(task, guard)?;
     if !guard
         .status_guard
         .allows_access(task.is_subtask(), task.status)

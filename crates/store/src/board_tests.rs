@@ -2307,3 +2307,278 @@ fn task_write_guard_rejects_disallowed_shelving_and_recorded_reparenting()
     ));
     Ok(())
 }
+
+#[test]
+fn recorded_reparent_guard_allows_status_preserving_moves() -> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-recorded-reparent-ok")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-recorded-reparent-ok")?;
+    let pm_guard = role_transition_guard(&project_id, McpRole::ProjectManager, "jti-pm");
+    let manual_guard = role_transition_guard(&project_id, McpRole::ManualSession, "jti-manual");
+
+    let recorded_parent_a = store.create_task(
+        &new_top_task(&project_id, "Recorded Parent A", Some(TaskStatus::Recorded)),
+        None,
+    )?;
+    let recorded_parent_b = store.create_task(
+        &new_top_task(&project_id, "Recorded Parent B", Some(TaskStatus::Recorded)),
+        None,
+    )?;
+    let recorded_top = store.create_task(
+        &new_top_task(&project_id, "Recorded Top", Some(TaskStatus::Recorded)),
+        None,
+    )?;
+
+    let nested = store.update_task(
+        recorded_top.id,
+        &TaskPatch {
+            parent_task_id: FieldPatch::Set(recorded_parent_a.id),
+            ..TaskPatch::default()
+        },
+        Some(&pm_guard),
+    )?;
+    assert_eq!(nested.parent_task_id, Some(recorded_parent_a.id));
+    assert_eq!(nested.status, TaskStatus::Recorded);
+    assert_eq!(nested.stored_status, None);
+    assert!(!nested.paused_by_parent);
+
+    let moved = store.update_task(
+        recorded_top.id,
+        &TaskPatch {
+            parent_task_id: FieldPatch::Set(recorded_parent_b.id),
+            ..TaskPatch::default()
+        },
+        Some(&pm_guard),
+    )?;
+    assert_eq!(moved.parent_task_id, Some(recorded_parent_b.id));
+    assert_eq!(moved.status, TaskStatus::Recorded);
+    assert_eq!(moved.stored_status, None);
+    assert!(!moved.paused_by_parent);
+
+    let promoted = store.update_task(
+        recorded_top.id,
+        &TaskPatch {
+            parent_task_id: FieldPatch::Clear,
+            ..TaskPatch::default()
+        },
+        Some(&pm_guard),
+    )?;
+    assert_eq!(promoted.parent_task_id, None);
+    assert_eq!(promoted.status, TaskStatus::Recorded);
+    assert_eq!(promoted.stored_status, None);
+    assert!(!promoted.paused_by_parent);
+
+    let manual_nested = store.update_task(
+        recorded_top.id,
+        &TaskPatch {
+            parent_task_id: FieldPatch::Set(recorded_parent_a.id),
+            ..TaskPatch::default()
+        },
+        Some(&manual_guard),
+    )?;
+    assert_eq!(manual_nested.parent_task_id, Some(recorded_parent_a.id));
+    assert_eq!(manual_nested.status, TaskStatus::Recorded);
+    assert_eq!(manual_nested.stored_status, None);
+    assert!(!manual_nested.paused_by_parent);
+    Ok(())
+}
+
+fn reparent_patch(parent_task_id: FieldPatch<TaskId>) -> TaskPatch {
+    TaskPatch {
+        parent_task_id,
+        ..TaskPatch::default()
+    }
+}
+
+#[test]
+fn recorded_reparent_guard_blocks_promotion_and_explicit_status_bypasses()
+-> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-recorded-reparent-deny")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-recorded-reparent-deny")?;
+    let pm_guard = role_transition_guard(&project_id, McpRole::ProjectManager, "jti-pm");
+
+    let recorded_parent = store.create_task(
+        &new_top_task(&project_id, "Recorded Parent", Some(TaskStatus::Recorded)),
+        None,
+    )?;
+    let ready_parent = store.create_task(
+        &new_top_task(&project_id, "Ready Parent", Some(TaskStatus::Ready)),
+        None,
+    )?;
+    let in_progress_parent = store.create_task(
+        &new_top_task(
+            &project_id,
+            "In Progress Parent",
+            Some(TaskStatus::InProgress),
+        ),
+        None,
+    )?;
+    let recorded_top = store.create_task(
+        &new_top_task(&project_id, "Recorded Top", Some(TaskStatus::Recorded)),
+        None,
+    )?;
+
+    for active_parent in [ready_parent.id, in_progress_parent.id] {
+        assert!(matches!(
+            store.update_task(
+                recorded_top.id,
+                &reparent_patch(FieldPatch::Set(active_parent)),
+                Some(&pm_guard),
+            ),
+            Err(StoreError::TaskWriteRefused(
+                TaskWriteRefusal::StatusTransitionNotAllowed {
+                    from: TaskStatus::Recorded,
+                    to: TaskStatus::Ready,
+                    ..
+                }
+            ))
+        ));
+    }
+
+    assert!(matches!(
+        store.update_task(
+            recorded_top.id,
+            &TaskPatch {
+                parent_task_id: FieldPatch::Set(recorded_parent.id),
+                status: Some(TaskStatus::Recorded),
+                ..TaskPatch::default()
+            },
+            Some(&pm_guard),
+        ),
+        Err(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::StatusTransitionNotAllowed {
+                from: TaskStatus::Recorded,
+                to: TaskStatus::Recorded,
+                ..
+            }
+        ))
+    ));
+    Ok(())
+}
+
+#[test]
+fn recorded_reparent_guard_blocks_unauthorized_role_and_disallowed_track_change()
+-> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-recorded-reparent-scope")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-recorded-reparent-scope")?;
+    let mut no_track_change_guard =
+        role_transition_guard(&project_id, McpRole::ProjectManager, "jti-pm");
+    no_track_change_guard.allow_track_change = false;
+    let orch_guard = role_transition_guard(&project_id, McpRole::OrchestratedAgent, "jti-orch");
+
+    let recorded_orch_parent = store.create_task(
+        &NewTask {
+            track: Some(TaskTrack::Orchestrated),
+            ..new_top_task(
+                &project_id,
+                "Recorded Orch Parent",
+                Some(TaskStatus::Recorded),
+            )
+        },
+        None,
+    )?;
+    let recorded_top = store.create_task(
+        &new_top_task(&project_id, "Recorded Top", Some(TaskStatus::Recorded)),
+        None,
+    )?;
+    let recorded_orch_top = store.create_task(
+        &NewTask {
+            track: Some(TaskTrack::Orchestrated),
+            ..new_top_task(&project_id, "Recorded Orch Top", Some(TaskStatus::Recorded))
+        },
+        None,
+    )?;
+
+    assert!(matches!(
+        store.update_task(
+            recorded_orch_top.id,
+            &reparent_patch(FieldPatch::Set(recorded_orch_parent.id)),
+            Some(&orch_guard),
+        ),
+        Err(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::StatusNotAllowed {
+                status: TaskStatus::Recorded,
+                ..
+            }
+        ))
+    ));
+    assert!(matches!(
+        store.update_task(
+            recorded_top.id,
+            &reparent_patch(FieldPatch::Set(recorded_orch_parent.id)),
+            Some(&no_track_change_guard),
+        ),
+        Err(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::TrackChangeNotAllowed {
+                from: TaskTrack::Manual,
+                to: TaskTrack::Orchestrated,
+                ..
+            }
+        ))
+    ));
+    Ok(())
+}
+
+#[test]
+fn recorded_reparent_guard_blocks_moving_or_promoting_paused_subtasks() -> Result<(), TrackTestError>
+{
+    let dir = TempDirGuard::new("beamshift-recorded-reparent-paused")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-recorded-reparent-paused")?;
+    let pm_guard = role_transition_guard(&project_id, McpRole::ProjectManager, "jti-pm");
+
+    let recorded_parent = store.create_task(
+        &new_top_task(&project_id, "Recorded Parent", Some(TaskStatus::Recorded)),
+        None,
+    )?;
+    let active_parent = store.create_task(
+        &new_top_task(&project_id, "Active Parent", Some(TaskStatus::InProgress)),
+        None,
+    )?;
+    let paused_sub = store.create_task(
+        &new_subtask(&project_id, active_parent.id, "Paused Sub"),
+        None,
+    )?;
+    let started_sub = store.update_task(
+        paused_sub.id,
+        &TaskPatch {
+            status: Some(TaskStatus::InProgress),
+            ..TaskPatch::default()
+        },
+        None,
+    )?;
+    assert_eq!(started_sub.status, TaskStatus::InProgress);
+    let shelved_parent = store.update_task(
+        active_parent.id,
+        &TaskPatch {
+            status: Some(TaskStatus::Recorded),
+            ..TaskPatch::default()
+        },
+        None,
+    )?;
+    assert_eq!(shelved_parent.status, TaskStatus::Recorded);
+
+    for patch in [
+        TaskPatch {
+            parent_task_id: FieldPatch::Clear,
+            ..TaskPatch::default()
+        },
+        TaskPatch {
+            parent_task_id: FieldPatch::Set(recorded_parent.id),
+            ..TaskPatch::default()
+        },
+    ] {
+        assert!(matches!(
+            store.update_task(paused_sub.id, &patch, Some(&pm_guard)),
+            Err(StoreError::TaskWriteRefused(
+                TaskWriteRefusal::StatusNotAllowed {
+                    status: TaskStatus::Recorded,
+                    ..
+                }
+            ))
+        ));
+    }
+    Ok(())
+}

@@ -593,6 +593,7 @@ pub enum TaskStatusGuard {
     Transitions {
         top_level: BTreeSet<TaskStatusTransition>,
         subtask: BTreeSet<TaskStatusTransition>,
+        allow_recorded_reparent: bool,
     },
 }
 
@@ -602,7 +603,9 @@ impl TaskStatusGuard {
         match self {
             Self::Unrestricted => true,
             Self::AccessOnly(allowed) => allowed.contains(&status),
-            Self::Transitions { top_level, subtask } => {
+            Self::Transitions {
+                top_level, subtask, ..
+            } => {
                 let transitions = if is_subtask { subtask } else { top_level };
                 transitions
                     .iter()
@@ -620,10 +623,24 @@ impl TaskStatusGuard {
     ) -> bool {
         match self {
             Self::Unrestricted | Self::AccessOnly(_) => true,
-            Self::Transitions { top_level, subtask } => {
+            Self::Transitions {
+                top_level, subtask, ..
+            } => {
                 let transitions = if next_is_subtask { subtask } else { top_level };
                 transitions.contains(&TaskStatusTransition::new(from, to))
             }
+        }
+    }
+
+    #[must_use]
+    pub const fn allows_recorded_reparent(&self) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::AccessOnly(_) => false,
+            Self::Transitions {
+                allow_recorded_reparent,
+                ..
+            } => *allow_recorded_reparent,
         }
     }
 }

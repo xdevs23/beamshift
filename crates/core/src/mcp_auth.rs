@@ -774,6 +774,7 @@ impl McpPrincipal {
                     .copied()
                     .filter(|transition| self.allows_subtask_target_status(transition.to))
                     .collect(),
+                allow_recorded_reparent: self.has_permission(McpPermission::BoardTasksEditFields),
             }
         } else {
             TaskStatusGuard::Unrestricted
@@ -954,6 +955,78 @@ mod tests {
         assert!(
             !shelve_only_subagent
                 .allows_status_transition(TaskStatus::Ready, TaskStatus::InProgress)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn task_write_guard_allows_recorded_reparent_only_with_edit_fields_permission()
+    -> Result<(), crate::subagent::SubagentAttenuationError> {
+        use std::collections::BTreeSet;
+
+        use crate::subagent::SubagentAttenuation;
+
+        let pm = principal_for(McpRole::ProjectManager);
+        let manual = principal_for(McpRole::ManualSession);
+        let orch = principal_for(McpRole::OrchestratedAgent);
+
+        assert!(
+            pm.task_write_guard(true)
+                .status_guard
+                .allows_recorded_reparent()
+        );
+        assert!(
+            manual
+                .task_write_guard(true)
+                .status_guard
+                .allows_recorded_reparent()
+        );
+        assert!(
+            !orch
+                .task_write_guard(true)
+                .status_guard
+                .allows_recorded_reparent()
+        );
+        assert!(
+            !pm.draft_write_guard()
+                .status_guard
+                .allows_recorded_reparent()
+        );
+
+        let status_only_subagent = attenuate(
+            &pm,
+            102,
+            &SubagentAttenuation {
+                allowed_permissions: Some(BTreeSet::from([
+                    McpPermission::BoardTasksRead,
+                    McpPermission::BoardTasksMoveStatus,
+                ])),
+                ..SubagentAttenuation::default()
+            },
+        )?;
+        assert!(
+            !status_only_subagent
+                .task_write_guard(true)
+                .status_guard
+                .allows_recorded_reparent()
+        );
+
+        let editor_subagent = attenuate(
+            &pm,
+            103,
+            &SubagentAttenuation {
+                allowed_permissions: Some(BTreeSet::from([
+                    McpPermission::BoardTasksRead,
+                    McpPermission::BoardTasksEditFields,
+                ])),
+                ..SubagentAttenuation::default()
+            },
+        )?;
+        assert!(
+            editor_subagent
+                .task_write_guard(true)
+                .status_guard
+                .allows_recorded_reparent()
         );
         Ok(())
     }

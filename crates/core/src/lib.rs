@@ -19,6 +19,7 @@ pub mod ledger;
 pub mod manager_catalog;
 pub mod manager_session;
 pub mod mcp_auth;
+pub mod namespace;
 pub mod project;
 pub mod schedule;
 pub mod store;

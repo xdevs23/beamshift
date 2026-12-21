@@ -1218,4 +1218,18 @@ pub const MIGRATIONS: &[Migration] = &[
             WHERE import_mode = 'resume';",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(38),
+        name: "create_namespaces_table",
+        sql: "CREATE TABLE namespaces (
+            id INTEGER PRIMARY KEY CHECK (id > 0),
+            parent_id INTEGER REFERENCES namespaces(id),
+            name TEXT NOT NULL CHECK (name <> '' AND name NOT GLOB '*[^a-z0-9_-]*'),
+            UNIQUE(parent_id, name),
+            CHECK (parent_id IS NULL OR parent_id <> id)
+        ) STRICT;
+        CREATE UNIQUE INDEX idx_namespaces_root_name
+            ON namespaces(name) WHERE parent_id IS NULL;",
+        disables_foreign_keys: false,
+    },
 ];

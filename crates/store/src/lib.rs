@@ -27,6 +27,7 @@ mod ledger;
 mod manager_catalog;
 mod manager_sessions;
 mod migrations;
+mod namespaces;
 mod schedule;
 mod subagent;
 mod turn_cursor;
@@ -43,15 +44,17 @@ use beamshift_core::project::{
 };
 use beamshift_core::store::{Database, Migration, SchemaVersion, StoreStatus};
 use beamshift_ledger::reactivity::ChangeLog;
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 
 pub use board_link_error::BoardLinkError;
 pub use board_transition_error::BoardTransitionError;
 pub use change_feed::{RowAction, TableChange};
 pub use dashboard::DashboardStoreData;
 pub use error::{
-    CatalogStoreError, ForeignKeyViolation, ManagedGitStoreError, StoreError, StoredValueError,
-    TaskWriteRefusal,
+    CatalogStoreError, ForeignKeyViolation, ManagedGitStoreError, NamespaceConflictError,
+    StoreError, StoredValueError, TaskWriteRefusal,
 };
 pub use host_command_error::HostCommandStoreError;
 pub use ledger::LedgerError;
@@ -115,6 +118,16 @@ impl SqliteStore {
             .run_blocking(move |connection| run_transaction(connection, work))
     }
 
+    pub(crate) fn transact_immediate<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.writer.run_blocking(move |connection| {
+            run_transaction_with_behavior(connection, TransactionBehavior::Immediate, work)
+        })
+    }
+
     pub async fn transact_async<T, F>(&self, work: F) -> Result<T, StoreError>
     where
         F: FnOnce(&Transaction<'_>) -> Result<T, StoreError> + Send + 'static,
@@ -138,8 +151,16 @@ fn run_transaction<T>(
     connection: &mut Connection,
     work: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
+    run_transaction_with_behavior(connection, TransactionBehavior::Deferred, work)
+}
+
+fn run_transaction_with_behavior<T>(
+    connection: &mut Connection,
+    behavior: TransactionBehavior,
+    work: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
     let transaction = connection
-        .transaction()
+        .transaction_with_behavior(behavior)
         .map_err(|source| StoreError::BeginTransaction { source })?;
     let output = work(&transaction)?;
     transaction

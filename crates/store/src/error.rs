@@ -9,6 +9,9 @@ use std::time::SystemTimeError;
 
 use beamshift_core::board::{TaskStatus, TaskTrack};
 use beamshift_core::imported_terminal_session::UnknownTerminalSessionImportMode;
+use beamshift_core::namespace::{
+    NamespaceId, NamespaceParseError, NamespaceSegment, NamespaceTreeError,
+};
 use beamshift_core::project::UnknownProjectSourceKind;
 use beamshift_core::{HarnessId, InvalidHarnessId};
 
@@ -125,6 +128,7 @@ pub enum StoredValueError {
     TerminalSessionImportMode(UnknownTerminalSessionImportMode),
     ProjectSourceKind(UnknownProjectSourceKind),
     HarnessId(InvalidHarnessId),
+    Namespace(NamespaceParseError),
 }
 
 impl fmt::Display for StoredValueError {
@@ -205,6 +209,9 @@ impl fmt::Display for StoredValueError {
             Self::HarnessId(err) => {
                 write!(formatter, "stored {err}")
             }
+            Self::Namespace(err) => {
+                write!(formatter, "stored {err}")
+            }
         }
     }
 }
@@ -215,6 +222,7 @@ impl Error for StoredValueError {
             Self::ProjectSourceKind(source) => Some(source),
             Self::HarnessId(source) => Some(source),
             Self::TerminalSessionImportMode(source) => Some(source),
+            Self::Namespace(source) => Some(source),
             Self::TaskStatus { .. }
             | Self::SubtaskStatus { .. }
             | Self::TaskTrack { .. }
@@ -328,6 +336,42 @@ impl fmt::Display for CatalogStoreError {
 }
 
 impl Error for CatalogStoreError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceConflictError {
+    pub id: NamespaceId,
+    pub existing_parent_id: Option<NamespaceId>,
+    pub existing_name: NamespaceSegment,
+    pub declared_parent_id: Option<NamespaceId>,
+    pub declared_name: NamespaceSegment,
+}
+
+struct ParentIdDisplay(Option<NamespaceId>);
+
+impl fmt::Display for ParentIdDisplay {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(id) => write!(formatter, "parent {id}"),
+            None => formatter.write_str("root"),
+        }
+    }
+}
+
+impl fmt::Display for NamespaceConflictError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "namespace {} conflicts with stored definition ({}, '{}'): declared ({}, '{}')",
+            self.id,
+            ParentIdDisplay(self.existing_parent_id),
+            self.existing_name,
+            ParentIdDisplay(self.declared_parent_id),
+            self.declared_name,
+        )
+    }
+}
+
+impl Error for NamespaceConflictError {}
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -447,6 +491,9 @@ pub enum StoreError {
     Catalog(CatalogStoreError),
     Schedule(ScheduleStoreError),
     Subagent(SubagentStoreError),
+    Namespace(NamespaceTreeError),
+    NamespaceConflict(NamespaceConflictError),
+    CorruptNamespaceTree(NamespaceTreeError),
 }
 
 impl fmt::Display for StoreError {
@@ -545,6 +592,11 @@ impl fmt::Display for StoreError {
             Self::Catalog(err) => err.fmt(f),
             Self::Schedule(err) => err.fmt(f),
             Self::Subagent(err) => err.fmt(f),
+            Self::Namespace(err) => err.fmt(f),
+            Self::NamespaceConflict(err) => err.fmt(f),
+            Self::CorruptNamespaceTree(err) => {
+                write!(f, "stored namespace tree is corrupt: {err}")
+            }
         }
     }
 }
@@ -619,6 +671,8 @@ impl Error for StoreError {
             Self::Catalog(source) => Some(source),
             Self::Schedule(source) => Some(source),
             Self::Subagent(source) => Some(source),
+            Self::Namespace(source) | Self::CorruptNamespaceTree(source) => Some(source),
+            Self::NamespaceConflict(source) => Some(source),
             Self::ForeignKeyViolation(source) => Some(source),
             Self::TaskWriteRefused(source) => Some(source),
             Self::InvalidStoredValue(source) => Some(source),
@@ -713,5 +767,11 @@ impl From<ScheduleStoreError> for StoreError {
 impl From<SubagentStoreError> for StoreError {
     fn from(error: SubagentStoreError) -> Self {
         Self::Subagent(error)
+    }
+}
+
+impl From<NamespaceConflictError> for StoreError {
+    fn from(error: NamespaceConflictError) -> Self {
+        Self::NamespaceConflict(error)
     }
 }

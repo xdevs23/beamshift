@@ -10,6 +10,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
+use crate::access::{AccessCtx, can_project_memo};
 use crate::api::{self, encode_path_segment};
 use crate::attachment_blocks::{AttachmentBlockItem, AttachmentBlockList};
 use crate::attachment_drop::DragDropState;
@@ -154,6 +155,7 @@ pub fn TaskCommentSection(
     track: Signal<TaskTrackWire>,
     now_secs: ReadSignal<u64>,
 ) -> impl IntoView {
+    let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
     let replying_to = RwSignal::new(Option::<i64>::None);
     let removal = RwSignal::new(SaveState::Idle);
     let comments = ctx.task_items(
@@ -196,12 +198,15 @@ pub fn TaskCommentSection(
                                 replying_to=replying_to
                                 removal=removal
                                 now_secs=now_secs
+                                can_write=can_write
                             />
                         }
                     />
                 </div>
             </Show>
-            <TaskCommentComposer ctx=ctx task_id=task_id track=Some(track) />
+            <Show when=move || can_write.get()>
+                <TaskCommentComposer ctx=ctx task_id=task_id track=Some(track) />
+            </Show>
         </section>
     }
 }
@@ -216,6 +221,7 @@ fn CommentThreadView(
     replying_to: RwSignal<Option<i64>>,
     removal: RwSignal<SaveState>,
     now_secs: ReadSignal<u64>,
+    can_write: Memo<bool>,
 ) -> impl IntoView {
     let root = Memo::new(move |_| {
         threads.with(|list| {
@@ -250,8 +256,9 @@ fn CommentThreadView(
                 replying_to=replying_to
                 removal=removal
                 now_secs=now_secs
+                can_write=can_write
             />
-            <Show when=move || reply_ids.with(|ids| !ids.is_empty()) || active_reply_target.get().is_some()>
+            <Show when=move || reply_ids.with(|ids| !ids.is_empty()) || (can_write.get() && active_reply_target.get().is_some())>
                 <div class="ml-2.5 pl-3 border-l-[1.5px] border-divider flex flex-col gap-[9px]">
                     <For
                         each=move || reply_ids.get()
@@ -271,18 +278,19 @@ fn CommentThreadView(
                                     replying_to=replying_to
                                     removal=removal
                                     now_secs=now_secs
+                                    can_write=can_write
                                 />
                             }
                         }
                     />
-                    {move || active_reply_target.get().map(|parent_id| view! {
+                    {move || can_write.get().then(|| active_reply_target.get().map(|parent_id| view! {
                         <TaskCommentComposer
                             ctx=ctx
                             task_id=task_id
                             parent_comment_id=Some(parent_id)
                             on_cancel=Some(close_reply)
                         />
-                    })}
+                    }))}
                 </div>
             </Show>
         </div>
@@ -298,6 +306,7 @@ fn CommentCard(
     replying_to: RwSignal<Option<i64>>,
     removal: RwSignal<SaveState>,
     now_secs: ReadSignal<u64>,
+    can_write: Memo<bool>,
 ) -> impl IntoView {
     let project_id = StoredValue::new(ctx.project_id.get_untracked().unwrap_or_default());
     let project_root = StoredValue::new(ctx.project_root.get_untracked().unwrap_or_default());
@@ -317,6 +326,7 @@ fn CommentCard(
                 replying_to=replying_to
                 removal=removal
                 now_secs=now_secs
+                can_write=can_write
             />
             <CommentCardBlocks
                 comment=comment
@@ -336,36 +346,45 @@ fn CommentCardHeader(
     replying_to: RwSignal<Option<i64>>,
     removal: RwSignal<SaveState>,
     now_secs: ReadSignal<u64>,
+    can_write: Memo<bool>,
 ) -> impl IntoView {
     let can_delete = Memo::new(move |_| {
-        comment.with(|current| {
-            current
-                .as_ref()
-                .is_some_and(|record| record.author_kind == AuthorKindWire::User)
-        })
+        can_write.get()
+            && comment.with(|current| {
+                current
+                    .as_ref()
+                    .is_some_and(|record| record.author_kind == AuthorKindWire::User)
+            })
     });
 
     view! {
         <div class="flex items-center gap-[7px] min-h-[22px]">
             {move || comment.get().map(|record| view! {
-                <AuthorBadge kind=record.author_kind label=record.author_label />
+                <AuthorBadge
+                    kind=record.author_kind
+                    label=record.author_label
+                    actor_link_id=record.actor_link_id
+                    actor_link_label=record.actor_link_label
+                />
             })}
-            <button
-                type="button"
-                class="inline-flex items-center gap-1 h-[22px] px-1.5 rounded-md text-[11.5px] font-medium text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
-                on:click=move |_| {
-                    replying_to.update(|current| {
-                        *current = if *current == Some(comment_id) {
-                            None
-                        } else {
-                            Some(comment_id)
-                        };
-                    });
-                }
-            >
-                <IconReply class="!w-3 !h-3" />
-                <span>"Reply"</span>
-            </button>
+            <Show when=move || can_write.get()>
+                <button
+                    type="button"
+                    class="inline-flex items-center gap-1 h-[22px] px-1.5 rounded-md text-[11.5px] font-medium text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                    on:click=move |_| {
+                        replying_to.update(|current| {
+                            *current = if *current == Some(comment_id) {
+                                None
+                            } else {
+                                Some(comment_id)
+                            };
+                        });
+                    }
+                >
+                    <IconReply class="!w-3 !h-3" />
+                    <span>"Reply"</span>
+                </button>
+            </Show>
             <span class="ml-auto text-[11.5px] text-text-muted tabular-nums whitespace-nowrap">
                 {move || comment.with(|current| {
                     current

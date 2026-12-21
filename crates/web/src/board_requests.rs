@@ -5,6 +5,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
+use crate::access::{AccessCtx, can_project_memo};
 use crate::api;
 use crate::board_fields::{SaveError, SaveFailure, SaveIndicator, SaveState, run_save};
 use crate::board_form::{AuthorBadge, blur_event_target};
@@ -132,6 +133,7 @@ fn OpenRequestCard(
     let is_blank = Memo::new(move |_| answer.with(|text| text.trim().is_empty()));
     let project_id = ctx.project_id.get_untracked().unwrap_or_default();
     let project_root = ctx.project_root.get_untracked().unwrap_or_default();
+    let can_decide = can_project_memo(ctx.project_id, AccessCtx::can_project_board_decide);
 
     let submit = move |status: TaskRequestStatusWire| {
         if save.with_untracked(SaveState::is_saving) {
@@ -176,49 +178,51 @@ fn OpenRequestCard(
                 MarkdownFileScope::project(&project_id, &project_root),
                 "text-[13px] leading-[1.5] text-text-strong gap-1.5",
             )}
-            <textarea
-                class=format!("block w-full min-h-[62px] px-[11px] py-[7px] rounded-[9px] resize-y disabled:opacity-60 {FIELD}")
-                placeholder="Write an answer (Markdown)"
-                aria-label="Answer request"
-                prop:disabled=move || save.with(SaveState::is_saving)
-                prop:value=move || answer.get()
-                on:input=move |event| {
-                    if save.with_untracked(|state| matches!(state, SaveState::Failed(_))) {
-                        save.set(SaveState::Idle);
+            <Show when=move || can_decide.get()>
+                <textarea
+                    class=format!("block w-full min-h-[62px] px-[11px] py-[7px] rounded-[9px] resize-y disabled:opacity-60 {FIELD}")
+                    placeholder="Write an answer (Markdown)"
+                    aria-label="Answer request"
+                    prop:disabled=move || save.with(SaveState::is_saving)
+                    prop:value=move || answer.get()
+                    on:input=move |event| {
+                        if save.with_untracked(|state| matches!(state, SaveState::Failed(_))) {
+                            save.set(SaveState::Idle);
+                        }
+                        answer.set(event_target_value(&event));
                     }
-                    answer.set(event_target_value(&event));
-                }
-                on:keydown=move |event: KeyboardEvent| match event.key().as_str() {
-                    "Enter" if event.ctrl_key() || event.meta_key() => {
-                        event.prevent_default();
-                        submit(TaskRequestStatusWire::Answered);
+                    on:keydown=move |event: KeyboardEvent| match event.key().as_str() {
+                        "Enter" if event.ctrl_key() || event.meta_key() => {
+                            event.prevent_default();
+                            submit(TaskRequestStatusWire::Answered);
+                        }
+                        "Escape" => {
+                            event.stop_propagation();
+                            blur_event_target(&event);
+                        }
+                        _ => {}
                     }
-                    "Escape" => {
-                        event.stop_propagation();
-                        blur_event_target(&event);
-                    }
-                    _ => {}
-                }
-            ></textarea>
-            <SaveError state=save />
-            <div class="flex items-center justify-end gap-[7px]">
-                <button
-                    type="button"
-                    class=format!("{BTN} !min-h-[30px] max-md:!min-h-10 !px-2.5 !text-[12.5px] !rounded-lg")
-                    disabled=move || save.with(SaveState::is_saving)
-                    on:click=move |_| submit(TaskRequestStatusWire::Dismissed)
-                >
-                    "Dismiss"
-                </button>
-                <button
-                    type="button"
-                    class=format!("{BTN_PRIMARY} !min-h-[30px] max-md:!min-h-10 !px-[11px] !text-[12.5px] !rounded-lg")
-                    disabled=move || is_blank.get() || save.with(SaveState::is_saving)
-                    on:click=move |_| submit(TaskRequestStatusWire::Answered)
-                >
-                    {move || if save.with(SaveState::is_saving) { "Sending…" } else { "Answer" }}
-                </button>
-            </div>
+                ></textarea>
+                <SaveError state=save />
+                <div class="flex items-center justify-end gap-[7px]">
+                    <button
+                        type="button"
+                        class=format!("{BTN} !min-h-[30px] max-md:!min-h-10 !px-2.5 !text-[12.5px] !rounded-lg")
+                        disabled=move || save.with(SaveState::is_saving)
+                        on:click=move |_| submit(TaskRequestStatusWire::Dismissed)
+                    >
+                        "Dismiss"
+                    </button>
+                    <button
+                        type="button"
+                        class=format!("{BTN_PRIMARY} !min-h-[30px] max-md:!min-h-10 !px-[11px] !text-[12.5px] !rounded-lg")
+                        disabled=move || is_blank.get() || save.with(SaveState::is_saving)
+                        on:click=move |_| submit(TaskRequestStatusWire::Answered)
+                    >
+                        {move || if save.with(SaveState::is_saving) { "Sending…" } else { "Answer" }}
+                    </button>
+                </div>
+            </Show>
         </div>
     }
 }
@@ -240,6 +244,7 @@ fn ResolvedRequestRow(
         "Answered"
     };
     let is_dismissed = request.status == TaskRequestStatusWire::Dismissed;
+    let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
 
     view! {
         <div class="group rounded-[9px] px-[11px] py-[9px] bg-well shadow-[inset_0_0_0_1px_var(--border)] flex flex-col gap-[5px]">
@@ -249,15 +254,17 @@ fn ResolvedRequestRow(
                 <span class="ml-auto text-[11.5px] text-text-muted tabular-nums whitespace-nowrap">
                     {move || format_relative_age(resolved_at, now_secs.get())}
                 </span>
-                <button
-                    type="button"
-                    class=ROW_ACTION
-                    aria-label="Delete request"
-                    title="Delete request"
-                    on:click=move |_| run_save(removal, api::delete_task_request(request_id))
-                >
-                    <IconTrash class="!w-3.5 !h-3.5" />
-                </button>
+                <Show when=move || can_write.get()>
+                    <button
+                        type="button"
+                        class=ROW_ACTION
+                        aria-label="Delete request"
+                        title="Delete request"
+                        on:click=move |_| run_save(removal, api::delete_task_request(request_id))
+                    >
+                        <IconTrash class="!w-3.5 !h-3.5" />
+                    </button>
+                </Show>
             </div>
             {render_markdown(
                 &request.question,

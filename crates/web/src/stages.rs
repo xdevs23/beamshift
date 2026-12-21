@@ -3,6 +3,7 @@
 use beamshift_contracts::ProjectRecord;
 use leptos::prelude::*;
 
+use crate::access::AccessCtx;
 use crate::icons::{
     IconChevronRight, IconFolder, IconMessageSquare, IconPlus, IconRadar, IconSearch, IconTerminal,
 };
@@ -128,6 +129,8 @@ pub fn ManagerStage(
 
 #[component]
 fn NoProjectsCard(on_add_project: Callback<()>) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
+    let can_create = Memo::new(move |_| access.is_some_and(AccessCtx::can_projects_create));
     view! {
         <div class="flex-1 grid place-items-center w-full">
             <div class=STAGE_CARD>
@@ -136,19 +139,21 @@ fn NoProjectsCard(on_add_project: Callback<()>) -> impl IntoView {
                 </div>
                 <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No projects yet"</h1>
                 <p class="text-[13.5px] text-text-muted max-w-[36ch] leading-relaxed">"Create a Git repository, clone a URL, or browse a local folder to add your first project."</p>
-                <div class="mt-2">
-                    <button
-                        type="button"
-                        class=BTN_PRIMARY
-                        on:click=move |event| {
-                            event.stop_propagation();
-                            on_add_project.run(());
-                        }
-                    >
-                        <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
-                        <span>"Add project"</span>
-                    </button>
-                </div>
+                <Show when=move || can_create.get()>
+                    <div class="mt-2">
+                        <button
+                            type="button"
+                            class=BTN_PRIMARY
+                            on:click=move |event| {
+                                event.stop_propagation();
+                                on_add_project.run(());
+                            }
+                        >
+                            <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
+                            <span>"Add project"</span>
+                        </button>
+                    </div>
+                </Show>
             </div>
         </div>
     }
@@ -161,6 +166,8 @@ fn ChooseProjectCard(
     on_open_switcher: Callback<()>,
     on_add_project: Callback<()>,
 ) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
+    let can_create = Memo::new(move |_| access.is_some_and(AccessCtx::can_projects_create));
     let recent = move || {
         projects.with(|list| {
             list.iter()
@@ -195,17 +202,19 @@ fn ChooseProjectCard(
                         <IconSearch class="!w-3.5 !h-3.5" />
                         <span>"Open switcher"</span>
                     </button>
-                    <button
-                        type="button"
-                        class=BTN
-                        on:click=move |event| {
-                            event.stop_propagation();
-                            on_add_project.run(());
-                        }
-                    >
-                        <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
-                        <span>"Add project"</span>
-                    </button>
+                    <Show when=move || can_create.get()>
+                        <button
+                            type="button"
+                            class=BTN
+                            on:click=move |event| {
+                                event.stop_propagation();
+                                on_add_project.run(());
+                            }
+                        >
+                            <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
+                            <span>"Add project"</span>
+                        </button>
+                    </Show>
                 </div>
             </div>
         </div>

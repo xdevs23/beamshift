@@ -28,6 +28,7 @@ pub(super) struct SlimRailProps {
     pub(super) calendar_bounds: ReadSignal<Option<LocalCalendarBounds>>,
     pub(super) on_select: Callback<i64>,
     pub(super) on_new_chat: Callback<()>,
+    pub(super) can_import_session: Memo<bool>,
     pub(super) on_import_session: Option<Callback<()>>,
     pub(super) on_expand: Callback<()>,
 }
@@ -72,6 +73,7 @@ pub(super) fn SlimRailView(props: SlimRailProps) -> impl IntoView {
                 preview_target=preview_target
                 on_expand=props.on_expand
                 on_new_chat=props.on_new_chat
+                can_import_session=props.can_import_session
                 on_import_session=props.on_import_session
             />
 
@@ -129,6 +131,7 @@ fn SlimRailTopButtons(
     preview_target: RwSignal<Option<RailPreviewTarget>>,
     on_expand: Callback<()>,
     on_new_chat: Callback<()>,
+    can_import_session: Memo<bool>,
     on_import_session: Option<Callback<()>>,
 ) -> impl IntoView {
     view! {
@@ -158,22 +161,24 @@ fn SlimRailTopButtons(
             <IconPlus class="!w-[14px] !h-[14px]" />
         </button>
 
-        {on_import_session.map(|on_import| {
-            view! {
-                <button
-                    type="button"
-                    class="w-[38px] h-[34px] rounded-[9px] bg-transparent hover:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] grid place-items-center text-text-muted hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-                    aria-label="Import terminal session"
-                    title="Import CLI session"
-                    on:click=move |_| {
-                        preview_target.set(None);
-                        on_import.run(());
-                    }
-                >
-                    <IconArrowDown class="!w-[14px] !h-[14px]" />
-                </button>
-            }
-        })}
+        <Show when=move || can_import_session.get()>
+            {on_import_session.map(|on_import| {
+                view! {
+                    <button
+                        type="button"
+                        class="w-[38px] h-[34px] rounded-[9px] bg-transparent hover:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] grid place-items-center text-text-muted hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                        aria-label="Import terminal session"
+                        title="Import CLI session"
+                        on:click=move |_| {
+                            preview_target.set(None);
+                            on_import.run(());
+                        }
+                    >
+                        <IconArrowDown class="!w-[14px] !h-[14px]" />
+                    </button>
+                }
+            })}
+        </Show>
     }
 }
 

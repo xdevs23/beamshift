@@ -18,6 +18,7 @@ use self::a11y::{attach_transfer_dialog_keydown, capture_active_html_element, fo
 use self::new_project::NewProjectSection;
 use self::selectors::{DestinationSelector, ExistingProjectList, ModeSelector};
 use self::submit::submit_transfer;
+use crate::access::AccessCtx;
 use crate::icons::IconClose;
 use crate::project_create_fields::ProjectCreateDraft;
 use crate::spinner::Spinner;
@@ -83,7 +84,12 @@ impl TransferFormState {
         }
     }
 
-    fn reset_for_open(self, projects: &[ProjectRecord], source_project_id: &str) {
+    fn reset_for_open(
+        self,
+        projects: &[ProjectRecord],
+        source_project_id: &str,
+        can_create_project: bool,
+    ) {
         self.mode.set(TransferMode::Move);
         let first_other = filter_target_projects(projects, source_project_id)
             .into_iter()
@@ -92,8 +98,11 @@ impl TransferFormState {
         if let Some(id) = first_other {
             self.destination.set(DestinationKind::Existing);
             self.selected_project_id.set(Some(id));
-        } else {
+        } else if can_create_project {
             self.destination.set(DestinationKind::NewProject);
+            self.selected_project_id.set(None);
+        } else {
+            self.destination.set(DestinationKind::Existing);
             self.selected_project_id.set(None);
         }
         self.new_project.set(ProjectCreateDraft::default());
@@ -103,7 +112,7 @@ impl TransferFormState {
             .update(|seq| *seq = seq.wrapping_add(1));
     }
 
-    fn can_submit(self, selectable_projects: &[ProjectRecord]) -> bool {
+    fn can_submit(self, selectable_projects: &[ProjectRecord], can_create_project: bool) -> bool {
         if self.submitting.get() {
             return false;
         }
@@ -113,7 +122,9 @@ impl TransferFormState {
                     .as_deref()
                     .is_some_and(|id| selectable_projects.iter().any(|project| project.id == id))
             }),
-            DestinationKind::NewProject => self.new_project.with(ProjectCreateDraft::is_valid),
+            DestinationKind::NewProject => {
+                can_create_project && self.new_project.with(ProjectCreateDraft::is_valid)
+            }
         }
     }
 }
@@ -139,15 +150,29 @@ pub(super) struct TransferModalCtx {
     pub on_transferred: Callback<TransferCompleted>,
 }
 
-fn wire_transfer_modal_effects(
+#[derive(Clone, Copy)]
+struct TransferEffectsDeps {
     ctx: TransferModalCtx,
     st: TransferFormState,
     selectable_projects: Memo<Vec<ProjectRecord>>,
+    can_create_project: Memo<bool>,
     dialog_ref: NodeRef<Div>,
     move_btn_ref: NodeRef<Button>,
     return_focus: StoredValue<Option<HtmlElement>, LocalStorage>,
     close_dialog: Callback<()>,
-) {
+}
+
+fn wire_transfer_modal_effects(deps: TransferEffectsDeps) {
+    let TransferEffectsDeps {
+        ctx,
+        st,
+        selectable_projects,
+        can_create_project,
+        dialog_ref,
+        move_btn_ref,
+        return_focus,
+        close_dialog,
+    } = deps;
     let keydown_holder = StoredValue::new_local(attach_transfer_dialog_keydown(
         ctx.modal_conv_id,
         dialog_ref,
@@ -159,8 +184,9 @@ fn wire_transfer_modal_effects(
         if current.is_some() && prev.flatten() != current {
             return_focus.set_value(capture_active_html_element());
             let pid = ctx.source_project_id.get_untracked();
+            let allow_create = can_create_project.get_untracked();
             ctx.projects
-                .with_untracked(|list| st.reset_for_open(list, &pid));
+                .with_untracked(|list| st.reset_for_open(list, &pid, allow_create));
             request_animation_frame(move || {
                 if let Some(button) = move_btn_ref.try_get_untracked().flatten() {
                     let html_el: &HtmlElement = button.as_ref();
@@ -179,10 +205,14 @@ fn wire_transfer_modal_effects(
         if ctx.modal_conv_id.get().is_none() {
             return;
         }
+        let allow_create = can_create_project.get();
         let available = selectable_projects.get();
+        if !allow_create && st.destination.get_untracked() == DestinationKind::NewProject {
+            st.destination.set(DestinationKind::Existing);
+        }
         if available.is_empty() {
             st.selected_project_id.set(None);
-            if st.destination.get_untracked() == DestinationKind::Existing {
+            if allow_create && st.destination.get_untracked() == DestinationKind::Existing {
                 st.destination.set(DestinationKind::NewProject);
             }
             return;
@@ -207,6 +237,8 @@ fn wire_transfer_modal_effects(
 
 #[component]
 pub(super) fn ConversationTransferModal(ctx: TransferModalCtx) -> impl IntoView {
+    let access = expect_context::<AccessCtx>();
+    let can_create_project = Memo::new(move |_| access.can_projects_create());
     let st = TransferFormState::new();
     let dialog_ref = NodeRef::<Div>::new();
     let move_btn_ref = NodeRef::<Button>::new();
@@ -232,15 +264,16 @@ pub(super) fn ConversationTransferModal(ctx: TransferModalCtx) -> impl IntoView 
         }
     });
 
-    wire_transfer_modal_effects(
+    wire_transfer_modal_effects(TransferEffectsDeps {
         ctx,
         st,
         selectable_projects,
+        can_create_project,
         dialog_ref,
         move_btn_ref,
         return_focus,
         close_dialog,
-    );
+    });
 
     view! {
         <Show when=move || ctx.modal_conv_id.with(Option::is_some)>
@@ -252,6 +285,7 @@ pub(super) fn ConversationTransferModal(ctx: TransferModalCtx) -> impl IntoView 
                         st=st
                         conv_id=conv_id
                         selectable_projects=selectable_projects
+                        can_create_project=can_create_project
                         dialog_ref=dialog_ref
                         move_btn_ref=move_btn_ref
                         return_focus=return_focus
@@ -269,6 +303,7 @@ fn TransferModalDialog(
     st: TransferFormState,
     conv_id: i64,
     selectable_projects: Memo<Vec<ProjectRecord>>,
+    can_create_project: Memo<bool>,
     dialog_ref: NodeRef<Div>,
     move_btn_ref: NodeRef<Button>,
     return_focus: StoredValue<Option<HtmlElement>, LocalStorage>,
@@ -346,6 +381,7 @@ fn TransferModalDialog(
                     <TransferModalFooter
                         st=st
                         selectable_projects=selectable_projects
+                        can_create_project=can_create_project
                         on_close=close_dialog
                     />
                 </form>
@@ -358,6 +394,7 @@ fn TransferModalDialog(
 fn TransferModalFooter(
     st: TransferFormState,
     selectable_projects: Memo<Vec<ProjectRecord>>,
+    can_create_project: Memo<bool>,
     on_close: Callback<()>,
 ) -> impl IntoView {
     let submit_label = move || match (st.submitting.get(), st.destination.get(), st.mode.get()) {
@@ -385,7 +422,8 @@ fn TransferModalFooter(
                 type="submit"
                 class=format!("{BTN_PRIMARY} max-sm:min-h-11 max-sm:w-full font-semibold")
                 disabled=move || {
-                    selectable_projects.with(|available| !st.can_submit(available))
+                    let allow_create = can_create_project.get();
+                    selectable_projects.with(|available| !st.can_submit(available, allow_create))
                 }
             >
                 <Show when=move || st.submitting.get()>

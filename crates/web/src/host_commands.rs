@@ -6,6 +6,7 @@ use beamshift_contracts::{HostCommandRecord, HostCommandSnapshotRecord};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::access::AccessCtx;
 use crate::api;
 use crate::host_command_card::{OpenRequestCard, RecentRequestCard};
 use crate::icons::{IconClose, IconShield};
@@ -127,13 +128,29 @@ impl HostCommandsCtx {
     }
 }
 
-pub fn setup_host_commands_loader(hostdo_rev: ReadSignal<u64>, ctx: HostCommandsCtx) {
+pub fn setup_host_commands_loader(
+    hostdo_rev: ReadSignal<u64>,
+    ctx: HostCommandsCtx,
+    access: AccessCtx,
+) {
     let seen_open = StoredValue::new_local(HashSet::new());
     let _loader = Effect::new(move |_| {
+        let can_read = access.can_host_commands_read();
         let requested_rev = hostdo_rev.get();
+        if !can_read {
+            ctx.snapshot.set(HostCommandSnapshotRecord::default());
+            ctx.close_rail();
+            return;
+        }
         spawn_local(async move {
             let fetched = api::list_host_commands().await;
             if hostdo_rev.try_get_untracked() != Some(requested_rev) {
+                return;
+            }
+            if !access
+                .with_resolved_untracked(crate::access::ResolvedAccess::can_host_commands_read)
+                .unwrap_or(false)
+            {
                 return;
             }
             match fetched {
@@ -163,11 +180,12 @@ fn remember_open_requests(seen: &mut HashSet<String>, open: &[HostCommandRecord]
 
 #[component]
 pub fn HostCommandRail(ctx: HostCommandsCtx) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
     let tab = Memo::new(move |_| ctx.rail.with(|rail| rail.tab));
     let recent_count = Memo::new(move |_| ctx.snapshot.with(|snapshot| snapshot.recent.len()));
 
     view! {
-        <Show when=move || ctx.is_rail_open()>
+        <Show when=move || access.is_some_and(AccessCtx::can_host_commands_read) && ctx.is_rail_open()>
             <aside
                 aria-label="Host command requests"
                 class="fixed inset-0 z-[72] flex flex-col min-h-0 bg-surface md:static md:z-auto md:flex-none md:w-[380px] md:max-xl:w-[340px] md:border-l md:border-border"

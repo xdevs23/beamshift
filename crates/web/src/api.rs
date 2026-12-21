@@ -4,31 +4,33 @@ use std::error::Error;
 use std::fmt;
 
 use beamshift_contracts::{
-    ApiErrorResponse, BoardDraftRecord, BoardSnapshot, CheckPathsRequest, CheckPathsResponse,
-    CreateBoardDraftRequest, CreateDirectoryRequest, CreateDirectoryResponse,
-    CreateFileShareLinkRequest, CreateManagerConversationRequest,
-    CreateManagerConversationResponse, CreateMilestoneDependencyRequest, CreateMilestoneRequest,
-    CreateProjectRequest, CreateScheduleRequest, CreateTaskCommentRequest,
-    CreateTaskRelationRequest, CreateTaskRequest, CreateTaskSnippetRequest, CreateWorktreeRequest,
-    DashboardSnapshot, DecideBoardDraftRequest, DecideHostCommandRequest, FileShareLinkResponse,
+    AccessLinkDto, ApiErrorResponse, BoardDraftRecord, BoardSnapshot, CheckPathsRequest,
+    CheckPathsResponse, CreateAccessLinkRequest, CreateAccessLinkResponse, CreateBoardDraftRequest,
+    CreateDirectoryRequest, CreateDirectoryResponse, CreateFileShareLinkRequest,
+    CreateManagerConversationRequest, CreateManagerConversationResponse,
+    CreateMilestoneDependencyRequest, CreateMilestoneRequest, CreateProjectRequest,
+    CreateRoleRequest, CreateScheduleRequest, CreateTaskCommentRequest, CreateTaskRelationRequest,
+    CreateTaskRequest, CreateTaskSnippetRequest, CreateWorktreeRequest, DashboardSnapshot,
+    DecideBoardDraftRequest, DecideHostCommandRequest, FileShareLinkResponse,
     ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
     GitFileDiffResponse, GitFileGroupWire, GitStatusResponse, GitSyncAction, GitSyncRequest,
     GitSyncResponse, HarnessConsentResponse, HarnessId, HeadlessSessionSummary, HealthStatus,
     HostCommandRecord, HostCommandSnapshotRecord, ImportTerminalSessionRequest,
     ImportTerminalSessionResponse, ManagerCatalogResponse, ManagerConversationResponse,
-    ManagerConversationSettingsDto, ManagerSubagentDetailResponse, MilestoneDependencyRecord,
-    MilestoneRecord, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
-    ProjectWorktreeRecord, RecoverManagerTurnRequest, RecoverManagerTurnResponse,
-    RegenerateManagerTitleResponse, RenameManagerConversationRequest,
-    RenameManagerConversationResponse, ResolveTaskRequestRequest, ScheduleDto,
-    ScheduleListResponse, SendManagerMessageRequest, SendManagerMessageResponse,
-    SendSlashCommandRequest, SendSlashCommandResponse, SetHarnessConsentRequest,
-    SetManagerBoardNotificationsRequest, StopManagerConversationResponse,
-    StopManagerSubagentResponse, StopVmResponse, TabSummary, TaskCommentRecord, TaskRecord,
-    TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, TerminalSessionListResponse,
-    TerminalSessionPreviewResponse, TransferManagerConversationRequest,
-    TransferManagerConversationResponse, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
-    UpdateProjectRequest, UpdateScheduleRequest, UpdateSessionWorktreeRequest,
+    ManagerConversationSettingsDto, ManagerSubagentDetailResponse, MeResponse,
+    MilestoneDependencyRecord, MilestoneRecord, MutateRolePermissionRequest, OpenScratchTabRequest,
+    OpenTabRequest, OpenTabResponse, ProjectRecord, ProjectWorktreeRecord,
+    RecoverManagerTurnRequest, RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
+    RenameManagerConversationRequest, RenameManagerConversationResponse, ResolveTaskRequestRequest,
+    RevokeAccessLinkResponse, RoleSummaryDto, ScheduleDto, ScheduleListResponse,
+    SendManagerMessageRequest, SendManagerMessageResponse, SendSlashCommandRequest,
+    SendSlashCommandResponse, SetHarnessConsentRequest, SetManagerBoardNotificationsRequest,
+    StopManagerConversationResponse, StopManagerSubagentResponse, StopVmResponse, TabSummary,
+    TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
+    TerminalSessionListResponse, TerminalSessionPreviewResponse,
+    TransferManagerConversationRequest, TransferManagerConversationResponse,
+    UpdateAccessLinkRequest, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
+    UpdateProjectRequest, UpdateRoleRequest, UpdateScheduleRequest, UpdateSessionWorktreeRequest,
     UpdateSessionWorktreeResponse, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
 };
 use http::StatusCode;
@@ -448,6 +450,62 @@ pub async fn set_harness_consent(
     let encoded = encode_path_segment(harness.as_str());
     let url = format!("/api/harnesses/{encoded}/consent");
     receive_json("PUT", &url, &SetHarnessConsentRequest { allowed }).await
+}
+
+pub async fn fetch_me() -> Result<MeResponse, ClientApiError> {
+    get_json("/api/me").await
+}
+
+pub async fn list_roles() -> Result<Vec<RoleSummaryDto>, ClientApiError> {
+    get_json("/api/access/roles").await
+}
+
+pub async fn create_role(payload: &CreateRoleRequest) -> Result<RoleSummaryDto, ClientApiError> {
+    receive_json("POST", "/api/access/roles", payload).await
+}
+
+pub async fn update_role(
+    id: i64,
+    payload: &UpdateRoleRequest,
+) -> Result<RoleSummaryDto, ClientApiError> {
+    let url = format!("/api/access/roles/{id}");
+    receive_json("PATCH", &url, payload).await
+}
+
+pub async fn delete_role(id: i64) -> Result<(), ClientApiError> {
+    let url = format!("/api/access/roles/{id}");
+    send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn mutate_role_permission(
+    id: i64,
+    payload: &MutateRolePermissionRequest,
+) -> Result<RoleSummaryDto, ClientApiError> {
+    let url = format!("/api/access/roles/{id}/permissions");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn list_access_links() -> Result<Vec<AccessLinkDto>, ClientApiError> {
+    get_json("/api/access/links").await
+}
+
+pub async fn create_access_link(
+    payload: &CreateAccessLinkRequest,
+) -> Result<CreateAccessLinkResponse, ClientApiError> {
+    receive_json("POST", "/api/access/links", payload).await
+}
+
+pub async fn update_access_link(
+    id: i64,
+    payload: &UpdateAccessLinkRequest,
+) -> Result<AccessLinkDto, ClientApiError> {
+    let url = format!("/api/access/links/{id}");
+    receive_json("PATCH", &url, payload).await
+}
+
+pub async fn revoke_access_link(id: i64) -> Result<RevokeAccessLinkResponse, ClientApiError> {
+    let url = format!("/api/access/links/{id}/revoke");
+    request_json("POST", &url).await
 }
 
 pub(crate) fn chat_snapshot_url(

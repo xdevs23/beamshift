@@ -401,14 +401,6 @@ impl SidepaneCtx {
         self.sync_url_board_item_if_on_board();
     }
 
-    pub fn toggle_open(self) {
-        if self.state.with_untracked(|state| state.open) {
-            self.collapse();
-        } else {
-            self.expand();
-        }
-    }
-
     pub fn collapse(self) {
         self.menu.set(BoardMenu::None);
         self.flush_active_tab();

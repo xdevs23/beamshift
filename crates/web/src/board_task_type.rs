@@ -196,6 +196,7 @@ pub fn TaskTypePicker(
     on_pick: Callback<TaskTypeWire>,
     save: RwSignal<SaveState>,
     #[prop(default = String::from("board-inspector-type"))] label_id: String,
+    #[prop(default = Signal::stored(false))] read_only: Signal<bool>,
 ) -> impl IntoView {
     view! {
         <div class="flex flex-col gap-1.5">
@@ -213,10 +214,15 @@ pub fn TaskTypePicker(
                         <button
                             type="button"
                             role="radio"
-                            class="board-type-chip"
+                            disabled=move || read_only.get()
+                            class="board-type-chip disabled:cursor-default disabled:opacity-80"
                             data-type=task_type.as_str()
                             aria-checked=move || if current.get() == task_type { "true" } else { "false" }
-                            on:click=move |_| on_pick.run(task_type)
+                            on:click=move |_| {
+                                if !read_only.get_untracked() {
+                                    on_pick.run(task_type);
+                                }
+                            }
                         >
                             <TaskTypeIcon task_type=task_type class="!w-[13px] !h-[13px] board-type-chip-ico" />
                             <span>{label}</span>

@@ -7,6 +7,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
+use crate::access::{AccessCtx, can_project_memo};
 use crate::api;
 use crate::board_fields::{SaveError, SaveFailure, SaveIndicator, SaveState, run_save};
 use crate::board_state::{BoardCtx, BoardMenu, TaskItemIndex};
@@ -63,6 +64,7 @@ fn quote_rows(snapshot: &BoardSnapshot, task: &TaskRecord) -> Vec<QuoteRow> {
 
 #[component]
 pub fn TaskQuoteSection(ctx: BoardCtx, task: Memo<Option<TaskRecord>>) -> impl IntoView {
+    let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
     let removal = RwSignal::new(SaveState::Idle);
     let adding = RwSignal::new(false);
     let rows = Memo::new(move |_| {
@@ -87,32 +89,34 @@ pub fn TaskQuoteSection(ctx: BoardCtx, task: Memo<Option<TaskRecord>>) -> impl I
                     <For
                         each=move || rows.get()
                         key=|row| row.snippet_id
-                        children=move |row| view! { <QuoteCard row=row removal=removal /> }
+                        children=move |row| view! { <QuoteCard row=row removal=removal can_write=can_write /> }
                     />
                 </ul>
             </Show>
             <SaveError state=removal />
-            <Show
-                when=move || adding.get()
-                fallback=move || view! {
-                    <button
-                        type="button"
-                        class="self-start inline-flex items-center gap-2 min-h-9 max-md:min-h-11 px-1.5 rounded-lg text-[13px] text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
-                        on:click=move |_| adding.set(true)
-                    >
-                        <IconPlus class="!w-3.5 !h-3.5" />
-                        "Add quote"
-                    </button>
-                }
-            >
-                <QuoteForm ctx=ctx targets=targets adding=adding />
+            <Show when=move || can_write.get()>
+                <Show
+                    when=move || adding.get()
+                    fallback=move || view! {
+                        <button
+                            type="button"
+                            class="self-start inline-flex items-center gap-2 min-h-9 max-md:min-h-11 px-1.5 rounded-lg text-[13px] text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                            on:click=move |_| adding.set(true)
+                        >
+                            <IconPlus class="!w-3.5 !h-3.5" />
+                            "Add quote"
+                        </button>
+                    }
+                >
+                    <QuoteForm ctx=ctx targets=targets adding=adding />
+                </Show>
             </Show>
         </section>
     }
 }
 
 #[component]
-fn QuoteCard(row: QuoteRow, removal: RwSignal<SaveState>) -> impl IntoView {
+fn QuoteCard(row: QuoteRow, removal: RwSignal<SaveState>, can_write: Memo<bool>) -> impl IntoView {
     let QuoteRow {
         snippet_id,
         content,
@@ -136,15 +140,17 @@ fn QuoteCard(row: QuoteRow, removal: RwSignal<SaveState>) -> impl IntoView {
                     </p>
                 })}
             </div>
-            <button
-                type="button"
-                class=ROW_ACTION
-                aria-label=remove_label.clone()
-                title=remove_label
-                on:click=move |_| run_save(removal, api::delete_task_snippet(snippet_id))
-            >
-                <IconTrash class="!w-3.5 !h-3.5" />
-            </button>
+            <Show when=move || can_write.get()>
+                <button
+                    type="button"
+                    class=ROW_ACTION
+                    aria-label=remove_label.clone()
+                    title=remove_label.clone()
+                    on:click=move |_| run_save(removal, api::delete_task_snippet(snippet_id))
+                >
+                    <IconTrash class="!w-3.5 !h-3.5" />
+                </button>
+            </Show>
         </li>
     }
 }

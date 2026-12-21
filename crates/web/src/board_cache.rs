@@ -8,6 +8,7 @@ use beamshift_contracts::{
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::access::AccessCtx;
 use crate::api;
 
 #[derive(Clone, Copy)]
@@ -78,6 +79,7 @@ impl BoardCache {
 
 pub fn setup_board_cache_loader(
     cache: BoardCache,
+    access: AccessCtx,
     board_rev: ReadSignal<u64>,
     active_project_id: Memo<Option<String>>,
     open_tab_projects: Memo<Vec<String>>,
@@ -90,14 +92,28 @@ pub fn setup_board_cache_loader(
         let current_rev = board_rev.get();
         let active = active_project_id.get();
         let tab_projects = open_tab_projects.get();
+        if !access.is_loaded() {
+            return;
+        }
 
         let mut targets = BTreeSet::<String>::new();
-        if let Some(pid) = active.as_ref() {
+        if let Some(pid) = active.as_ref()
+            && access.can_project_board_read(pid)
+        {
             targets.extend(std::iter::once(pid.clone()));
         }
         for pid in tab_projects {
-            targets.extend(std::iter::once(pid));
+            if access.can_project_board_read(&pid) {
+                targets.extend(std::iter::once(pid));
+            }
         }
+
+        cache.boards.update(|map| {
+            map.retain(|pid, _| access.can_project_board_read(pid));
+        });
+        last_fetched.update_value(|map| {
+            map.retain(|pid, _| access.can_project_board_read(pid));
+        });
 
         for pid in targets {
             let already_fetched = last_fetched

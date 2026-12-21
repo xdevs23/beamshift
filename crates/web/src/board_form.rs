@@ -11,7 +11,7 @@ use crate::board_state::{
     BOARD_COLUMNS, BoardCtx, BoardMenu, TASK_TRACKS, TrackIcon, status_label, status_short_label,
     track_label,
 };
-use crate::icons::{IconBot, IconCheck, IconChevronDown, IconUser};
+use crate::icons::{IconBot, IconCheck, IconChevronDown, IconLink, IconUser};
 use crate::styles::{FIELD, MENU_OPTION, PICKER, POP_SHEET, SEGMENT_GROUP, SEGMENT_OPTION};
 
 pub fn blur_event_target(event: &KeyboardEvent) {
@@ -157,11 +157,13 @@ pub fn TitleField(
     #[prop(optional)] on_input_change: Option<Callback<String>>,
     #[prop(optional)] on_revert: Option<Callback<()>>,
     #[prop(optional)] auto_focus: Option<Callback<(), bool>>,
+    #[prop(default = Signal::stored(false))] read_only: Signal<bool>,
 ) -> impl IntoView {
     let textarea_ref = NodeRef::<html::Textarea>::new();
     if let Some(should_focus) = auto_focus {
         let focus_effect = Effect::new(move |_| {
-            if let Some(element) = textarea_ref.get()
+            if !read_only.get()
+                && let Some(element) = textarea_ref.get()
                 && should_focus.run(())
             {
                 request_animation_frame(move || {
@@ -178,14 +180,22 @@ pub fn TitleField(
         <div class="flex flex-col gap-1.5">
             <textarea
                 node_ref=textarea_ref
-                class="block w-[calc(100%+12px)] -mx-1.5 -mt-1 px-1.5 py-1.5 rounded-lg resize-none field-sizing-content overflow-hidden bg-transparent font-display text-[18px] leading-[1.3] font-[640] tracking-[-0.014em] text-text-strong placeholder:text-text-faint placeholder:font-medium hover:bg-hover focus:outline-none focus:bg-field focus:shadow-[inset_0_0_0_1px_var(--focus)] aria-[invalid=true]:shadow-[inset_0_0_0_1px_var(--danger-text)]"
+                class="block w-[calc(100%+12px)] -mx-1.5 -mt-1 px-1.5 py-1.5 rounded-lg resize-none field-sizing-content overflow-hidden bg-transparent font-display text-[18px] leading-[1.3] font-[640] tracking-[-0.014em] text-text-strong placeholder:text-text-faint placeholder:font-medium hover:bg-hover focus:outline-none focus:bg-field focus:shadow-[inset_0_0_0_1px_var(--focus)] aria-[invalid=true]:shadow-[inset_0_0_0_1px_var(--danger-text)] read-only:hover:bg-transparent read-only:cursor-default"
                 rows="1"
                 aria-label="Title"
                 placeholder=placeholder
+                readonly=move || read_only.get()
                 aria-invalid=move || if source.is_rejected() || save.with(|state| state.failure_message().is_some()) { "true" } else { "false" }
                 prop:value=move || source.shown()
-                on:focus=move |_| source.focus()
+                on:focus=move |_| {
+                    if !read_only.get_untracked() {
+                        source.focus();
+                    }
+                }
                 on:input=move |event| {
+                    if read_only.get_untracked() {
+                        return;
+                    }
                     if save.with_untracked(|state| matches!(state, SaveState::Failed(_))) {
                         save.set(SaveState::Idle);
                     }
@@ -195,23 +205,32 @@ pub fn TitleField(
                     }
                     source.input(next);
                 }
-                on:blur=move |_| source.commit()
-                on:keydown=move |event: KeyboardEvent| match event.key().as_str() {
-                    "Enter" => {
-                        event.prevent_default();
+                on:blur=move |_| {
+                    if !read_only.get_untracked() {
                         source.commit();
-                        if let Some(callback) = on_enter {
-                            callback.run(());
-                        }
                     }
-                    "Escape" if source.is_synced() => {
-                        event.stop_propagation();
-                        source.revert();
-                        if let Some(cb) = on_revert {
-                            cb.run(());
-                        }
+                }
+                on:keydown=move |event: KeyboardEvent| {
+                    if read_only.get_untracked() {
+                        return;
                     }
-                    _ => {}
+                    match event.key().as_str() {
+                        "Enter" => {
+                            event.prevent_default();
+                            source.commit();
+                            if let Some(callback) = on_enter {
+                                callback.run(());
+                            }
+                        }
+                        "Escape" if source.is_synced() => {
+                            event.stop_propagation();
+                            source.revert();
+                            if let Some(cb) = on_revert {
+                                cb.run(());
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             ></textarea>
             <SaveError state=save />
@@ -225,6 +244,7 @@ pub fn DescriptionField(
     save: RwSignal<SaveState>,
     placeholder: &'static str,
     #[prop(default = String::from("board-inspector-description"))] input_id: String,
+    #[prop(default = Signal::stored(false))] read_only: Signal<bool>,
 ) -> impl IntoView {
     let is_synced = source.is_synced();
     view! {
@@ -233,20 +253,33 @@ pub fn DescriptionField(
                 <h3 class="text-[13px] font-semibold text-text-strong">
                     <label for=input_id.clone()>"Description"</label>
                 </h3>
-                {is_synced.then(|| view! {
+                {move || (is_synced && !read_only.get()).then(|| view! {
                     <span class="text-[11.2px] text-text-faint">"Auto-saves on pause & blur"</span>
                 })}
             </div>
             <textarea
                 id=input_id
-                class=format!("block w-full min-h-[96px] px-[11px] py-2 rounded-[9px] resize-none field-sizing-content {FIELD}")
+                class=format!("block w-full min-h-[96px] px-[11px] py-2 rounded-[9px] resize-none field-sizing-content {FIELD} read-only:cursor-default")
                 placeholder=placeholder
+                readonly=move || read_only.get()
                 prop:value=move || source.shown()
-                on:focus=move |_| source.focus()
-                on:input=move |event| source.input(event_target_value(&event))
-                on:blur=move |_| source.commit()
+                on:focus=move |_| {
+                    if !read_only.get_untracked() {
+                        source.focus();
+                    }
+                }
+                on:input=move |event| {
+                    if !read_only.get_untracked() {
+                        source.input(event_target_value(&event));
+                    }
+                }
+                on:blur=move |_| {
+                    if !read_only.get_untracked() {
+                        source.commit();
+                    }
+                }
                 on:keydown=move |event: KeyboardEvent| {
-                    if event.key() == "Escape" && source.is_synced() {
+                    if !read_only.get_untracked() && event.key() == "Escape" && source.is_synced() {
                         event.stop_propagation();
                         source.revert();
                     }
@@ -267,6 +300,7 @@ pub fn StatusPicker(
     on_pick: Callback<TaskStatusWire>,
     save: RwSignal<SaveState>,
     #[prop(default = String::from("board-inspector-status"))] label_id: String,
+    #[prop(default = Signal::stored(false))] read_only: Signal<bool>,
 ) -> impl IntoView {
     view! {
         <div class="flex flex-col gap-1.5">
@@ -282,18 +316,23 @@ pub fn StatusPicker(
                     let full = status_label(status);
                     let short = status_short_label(status);
                     let class = if status == TaskStatusWire::InReview {
-                        format!("{STATUS_OPTION} aria-checked:!bg-review-bg aria-checked:!text-review aria-checked:!shadow-[inset_0_0_0_1px_var(--review-ring)]")
+                        format!("{STATUS_OPTION} aria-checked:!bg-review-bg aria-checked:!text-review aria-checked:!shadow-[inset_0_0_0_1px_var(--review-ring)] disabled:cursor-default disabled:opacity-80")
                     } else {
-                        String::from(STATUS_OPTION)
+                        format!("{STATUS_OPTION} disabled:cursor-default disabled:opacity-80")
                     };
                     view! {
                         <button
                             type="button"
                             role="radio"
+                            disabled=move || read_only.get()
                             aria-checked=move || if current.get() == status { "true" } else { "false" }
                             aria-label=full
                             class=class
-                            on:click=move |_| on_pick.run(status)
+                            on:click=move |_| {
+                                if !read_only.get_untracked() {
+                                    on_pick.run(status);
+                                }
+                            }
                         >
                             <span class="max-md:hidden">{full}</span>
                             <span class="md:hidden">{short}</span>
@@ -312,6 +351,7 @@ pub fn TrackPicker(
     on_pick: Callback<TaskTrackWire>,
     save: RwSignal<SaveState>,
     #[prop(default = String::from("board-inspector-track"))] label_id: String,
+    #[prop(default = Signal::stored(false))] read_only: Signal<bool>,
 ) -> impl IntoView {
     view! {
         <div class="flex flex-col gap-1.5">
@@ -325,17 +365,22 @@ pub fn TrackPicker(
             >
                 {TASK_TRACKS.into_iter().map(|track| {
                     let tone = if track == TaskTrackWire::Orchestrated {
-                        "inline-flex items-center justify-center gap-1.5 aria-checked:!bg-info-bg aria-checked:!text-info aria-checked:!shadow-[inset_0_0_0_1px_var(--info-ring)]"
+                        "inline-flex items-center justify-center gap-1.5 aria-checked:!bg-info-bg aria-checked:!text-info aria-checked:!shadow-[inset_0_0_0_1px_var(--info-ring)] disabled:cursor-default disabled:opacity-80"
                     } else {
-                        "inline-flex items-center justify-center gap-1.5"
+                        "inline-flex items-center justify-center gap-1.5 disabled:cursor-default disabled:opacity-80"
                     };
                     view! {
                         <button
                             type="button"
                             role="radio"
+                            disabled=move || read_only.get()
                             aria-checked=move || if current.get() == track { "true" } else { "false" }
                             class=format!("{SEGMENT_OPTION} {tone}")
-                            on:click=move |_| on_pick.run(track)
+                            on:click=move |_| {
+                                if !read_only.get_untracked() {
+                                    on_pick.run(track);
+                                }
+                            }
                         >
                             <TrackIcon track=track class="!w-3 !h-3" />
                             <span>{track_label(track)}</span>
@@ -349,12 +394,29 @@ pub fn TrackPicker(
 }
 
 #[component]
-pub fn AuthorBadge(kind: AuthorKindWire, label: String) -> impl IntoView {
+pub fn AuthorBadge(
+    kind: AuthorKindWire,
+    label: String,
+    #[prop(default = None)] actor_link_id: Option<i64>,
+    #[prop(default = None)] actor_link_label: Option<String>,
+) -> impl IntoView {
     let trimmed = if label.trim().len() == label.len() {
         label
     } else {
         label.trim().to_owned()
     };
+    let link_chip = actor_link_label
+        .and_then(|text| {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() == text.len() {
+                Some(text)
+            } else {
+                Some(trimmed.to_owned())
+            }
+        })
+        .or_else(|| actor_link_id.map(|id| format!("Link #{id}")));
     let (tone, name, icon) = match kind {
         AuthorKindWire::Agent => (
             "bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)]",
@@ -373,11 +435,28 @@ pub fn AuthorBadge(kind: AuthorKindWire, label: String) -> impl IntoView {
         ),
     };
     view! {
-        <span class=format!("inline-flex items-center gap-[4.5px] h-5 px-[7px] rounded-md text-[11.5px] font-[560] whitespace-nowrap flex-none max-w-[200px] overflow-hidden {tone}")>
-            {icon}
-            <span class="flex-none">{name}</span>
-            {(!trimmed.is_empty()).then(|| view! {
-                <span class="font-mono text-[11px] opacity-85 overflow-hidden text-ellipsis">{trimmed}</span>
+        <span class="inline-flex items-center gap-1.5 min-w-0">
+            <span class=format!("inline-flex items-center gap-[4.5px] h-5 px-[7px] rounded-md text-[11.5px] font-[560] whitespace-nowrap flex-none max-w-[200px] overflow-hidden {tone}")>
+                {icon}
+                <span class="flex-none">{name}</span>
+                {(!trimmed.is_empty()).then(|| view! {
+                    <span class="font-mono text-[11px] opacity-85 overflow-hidden text-ellipsis">{trimmed}</span>
+                })}
+            </span>
+            {link_chip.map(|chip| {
+                let title = actor_link_id.map_or_else(
+                    || format!("Access link: {chip}"),
+                    |id| format!("Access link #{id}: {chip}"),
+                );
+                view! {
+                    <span
+                        class="inline-flex items-center gap-1 h-5 px-[7px] rounded-md bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)] text-[11px] font-medium whitespace-nowrap flex-none max-w-[160px] overflow-hidden"
+                        title=title
+                    >
+                        <IconLink class="!w-2.5 !h-2.5 flex-none" />
+                        <span class="truncate">{chip}</span>
+                    </span>
+                }
             })}
         </span>
     }
@@ -390,6 +469,7 @@ pub fn MilestonePicker(
     on_pick: Callback<Option<i64>>,
     save: RwSignal<SaveState>,
     #[prop(default = String::from("board-inspector-milestone"))] label_id: String,
+    #[prop(default = Signal::stored(false))] read_only: Signal<bool>,
 ) -> impl IntoView {
     let options = Memo::new(move |_| {
         ctx.snapshot.with(|snapshot| {
@@ -417,10 +497,13 @@ pub fn MilestonePicker(
             })
         })
     });
-    let is_open = Memo::new(move |_| ctx.menu.get() == BoardMenu::InspectorMilestone);
+    let is_open =
+        Memo::new(move |_| !read_only.get() && ctx.menu.get() == BoardMenu::InspectorMilestone);
     let pick = move |value: Option<i64>| {
         ctx.close_menu();
-        on_pick.run(value);
+        if !read_only.get_untracked() {
+            on_pick.run(value);
+        }
     };
 
     view! {
@@ -431,13 +514,16 @@ pub fn MilestonePicker(
             <div class="relative min-w-0">
                 <button
                     type="button"
-                    class=format!("{PICKER} w-full")
+                    disabled=move || read_only.get()
+                    class=format!("{PICKER} w-full disabled:cursor-default disabled:opacity-80")
                     aria-haspopup="listbox"
                     aria-labelledby=label_id.clone()
                     aria-expanded=move || if is_open.get() { "true" } else { "false" }
                     on:click=move |event| {
                         event.stop_propagation();
-                        ctx.toggle_menu(BoardMenu::InspectorMilestone);
+                        if !read_only.get_untracked() {
+                            ctx.toggle_menu(BoardMenu::InspectorMilestone);
+                        }
                     }
                 >
                     {move || match chosen.get() {

@@ -10,6 +10,7 @@ use super::rows::{
     project_matches,
 };
 use super::{LaunchTarget, PaneEntry, SwitcherCtx, SwitcherPane};
+use crate::access::AccessCtx;
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::icons::{
     IconArrowLeft, IconChevronDown, IconChevronRight, IconGitBranch, IconLock, IconMessageSquare,
@@ -115,23 +116,34 @@ pub fn ChooseProjectPane(ctx: SwitcherCtx) -> impl IntoView {
                 .into_any()
             }}
         </div>
-        <div class=HAIRLINE></div>
-        <button
-            type="button"
-            data-nav=""
-            class="flex-none w-full min-h-[46px] max-md:min-h-[52px] pl-2 pr-2.5 py-1.5 rounded-[9px] flex items-center gap-2.5 text-left hover:bg-hover focus-visible:bg-hover focus-visible:outline-none transition-colors cursor-pointer"
-            title="Start in a temporary folder"
-            on:click=move |_| ctx.go(SwitcherPane::ChooseHarness(LaunchTarget::Scratch), PaneEntry::Forward)
-        >
-            <ScratchTile size=TileSize::Regular />
-            <span class="flex-1 min-w-0 flex flex-col">
-                <span class="flex items-center gap-[7px] min-w-0">
-                    <span class="text-[13.5px] font-semibold text-text-strong whitespace-nowrap">"No project"</span>
-                    <ScratchPill />
+        <ScratchLaunchButton ctx=ctx />
+    }
+}
+
+#[component]
+fn ScratchLaunchButton(ctx: SwitcherCtx) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
+    let can_scratch = Memo::new(move |_| access.is_some_and(AccessCtx::can_host_scratch_use));
+    view! {
+        <Show when=move || can_scratch.get()>
+            <div class=HAIRLINE></div>
+            <button
+                type="button"
+                data-nav=""
+                class="flex-none w-full min-h-[46px] max-md:min-h-[52px] pl-2 pr-2.5 py-1.5 rounded-[9px] flex items-center gap-2.5 text-left hover:bg-hover focus-visible:bg-hover focus-visible:outline-none transition-colors cursor-pointer"
+                title="Start in a temporary folder"
+                on:click=move |_| ctx.go(SwitcherPane::ChooseHarness(LaunchTarget::Scratch), PaneEntry::Forward)
+            >
+                <ScratchTile size=TileSize::Regular />
+                <span class="flex-1 min-w-0 flex flex-col">
+                    <span class="flex items-center gap-[7px] min-w-0">
+                        <span class="text-[13.5px] font-semibold text-text-strong whitespace-nowrap">"No project"</span>
+                        <ScratchPill />
+                    </span>
+                    <span class="text-[11.5px] text-text-muted truncate">{SCRATCH_FOLDER_NOTE}</span>
                 </span>
-                <span class="text-[11.5px] text-text-muted truncate">{SCRATCH_FOLDER_NOTE}</span>
-            </span>
-        </button>
+            </button>
+        </Show>
     }
 }
 
@@ -184,12 +196,46 @@ fn CompactProjectRow(ctx: SwitcherCtx, project: ProjectRecord) -> impl IntoView 
     }
 }
 
-#[component]
-pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoView {
-    let create_worktree = RwSignal::new(false);
-    let is_managed = matches!(&target, LaunchTarget::Project(project) if is_managed_git(project));
+struct HarnessAccessGates {
+    vm_use: Memo<bool>,
+    shell_local: Memo<bool>,
+    create_worktree: Memo<bool>,
+}
 
-    let chip = match &target {
+fn derive_harness_access_gates(target: &LaunchTarget) -> HarnessAccessGates {
+    let access = use_context::<AccessCtx>();
+    let target_project_id = match target {
+        LaunchTarget::Project(project) => Some(project.id.clone()),
+        LaunchTarget::Scratch => None,
+    };
+    let vm_use = {
+        let pid = target_project_id.clone();
+        Memo::new(move |_| match (&pid, access) {
+            (Some(project_id), Some(a)) => a.can_project_vm_use(project_id),
+            (None, Some(a)) => a.can_host_scratch_use(),
+            (_, None) => false,
+        })
+    };
+    let shell_local = {
+        let pid = target_project_id.clone();
+        Memo::new(move |_| match (&pid, access) {
+            (Some(project_id), Some(a)) => a.can_project_shell_local(project_id),
+            _ => false,
+        })
+    };
+    let create_worktree = Memo::new(move |_| match (&target_project_id, access) {
+        (Some(project_id), Some(a)) => a.can_project_worktrees_write(project_id),
+        _ => false,
+    });
+    HarnessAccessGates {
+        vm_use,
+        shell_local,
+        create_worktree,
+    }
+}
+
+fn launch_target_chip(target: &LaunchTarget) -> AnyView {
+    match target {
         LaunchTarget::Project(project) => view! {
             {project_tile(&project.id, &project.name, TileSize::Small)}
             <span class="truncate">{project.name.clone()}</span>
@@ -203,7 +249,15 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoVie
             </span>
         }
         .into_any(),
-    };
+    }
+}
+
+#[component]
+pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoView {
+    let create_worktree = RwSignal::new(false);
+    let is_managed = matches!(&target, LaunchTarget::Project(project) if is_managed_git(project));
+    let gates = derive_harness_access_gates(&target);
+    let chip = launch_target_chip(&target);
 
     let target_for_note = target.clone();
     let folder = move || match &target_for_note {
@@ -238,19 +292,26 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoVie
         <div class="flex-none px-2.5 pt-1 pb-1.5 flex flex-col gap-0.5 min-w-0">
             <div class="flex items-center justify-between gap-2 min-w-0">
                 <h3 class="font-display text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong">"Choose harness"</h3>
-                {is_managed.then(|| view! { <NewWorktreeSwitch create_worktree=create_worktree /> })}
+                <Show when=move || is_managed && gates.create_worktree.get()>
+                    <NewWorktreeSwitch create_worktree=create_worktree />
+                </Show>
             </div>
             <span class="font-mono text-[11px] text-text-faint truncate">{folder}</span>
         </div>
         <div class=PANE_SCROLL>
             {match &target {
-                LaunchTarget::Project(project) => Some(view! {
-                    <HeadlessChatLaunchRow
-                        project_id=project.id.clone()
-                        is_managed=is_managed
-                        create_worktree=create_worktree
-                    />
-                }),
+                LaunchTarget::Project(project) => {
+                    let pid = project.id.clone();
+                    Some(view! {
+                        <Show when=move || gates.vm_use.get()>
+                            <HeadlessChatLaunchRow
+                                project_id=pid.clone()
+                                is_managed=is_managed
+                                create_worktree=create_worktree
+                            />
+                        </Show>
+                    })
+                }
                 LaunchTarget::Scratch => None,
             }}
             {move || {
@@ -262,8 +323,21 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoVie
                     };
                     return view! { <EmptyNote text=String::from(note) /> }.into_any();
                 };
-                let isolated = create_worktree.get();
-                harness_options(&catalog, &target, isolated)
+                let isolated = create_worktree.get() && gates.create_worktree.get();
+                let options = harness_options(
+                    &catalog,
+                    &target,
+                    isolated,
+                    gates.vm_use.get(),
+                    gates.shell_local.get(),
+                );
+                if options.is_empty() {
+                    return view! {
+                        <EmptyNote text=String::from("No permitted launch options.") />
+                    }
+                    .into_any();
+                }
+                options
                     .into_iter()
                     .enumerate()
                     .map(|(index, option)| view! { <HarnessRow ctx=ctx option=option position=index /> })
@@ -372,24 +446,28 @@ fn harness_options(
     catalog: &VmCatalogResponse,
     target: &LaunchTarget,
     create_worktree: bool,
+    allow_vm: bool,
+    allow_local_shell: bool,
 ) -> Vec<HarnessOption> {
     let isolated = matches!(target, LaunchTarget::Project(project) if is_managed_git(project))
         && create_worktree;
-    let vm_options = catalog.entrypoints.iter().map(|entrypoint| HarnessOption {
-        label: entrypoint.label.clone(),
-        flag: entrypoint.flag.clone(),
-        request: SessionRequest::LaunchVm {
-            owner: target.owner(),
-            entrypoint: Some(entrypoint.id.clone()),
-            harness: entrypoint.harness.clone(),
+    let vm_options = allow_vm.then(|| {
+        catalog.entrypoints.iter().map(|entrypoint| HarnessOption {
             label: entrypoint.label.clone(),
-            worktree_id: None,
-            branch: None,
-            create_worktree: isolated,
-        },
+            flag: entrypoint.flag.clone(),
+            request: SessionRequest::LaunchVm {
+                owner: target.owner(),
+                entrypoint: Some(entrypoint.id.clone()),
+                harness: entrypoint.harness.clone(),
+                label: entrypoint.label.clone(),
+                worktree_id: None,
+                branch: None,
+                create_worktree: isolated,
+            },
+        })
     });
     let host_option = match target {
-        LaunchTarget::Project(project) => {
+        LaunchTarget::Project(project) if allow_local_shell => {
             let shell = host_shell_label(Some(catalog));
             Some(HarnessOption {
                 label: String::from("Host shell"),
@@ -403,9 +481,13 @@ fn harness_options(
                 },
             })
         }
-        LaunchTarget::Scratch => None,
+        LaunchTarget::Project(_) | LaunchTarget::Scratch => None,
     };
-    vm_options.chain(host_option).collect()
+    vm_options
+        .into_iter()
+        .flatten()
+        .chain(host_option)
+        .collect()
 }
 
 #[component]
@@ -611,7 +693,7 @@ mod tests {
         let managed = LaunchTarget::Project(sample_project(ProjectSourceKindWire::ManagedGit));
         let local = LaunchTarget::Project(sample_project(ProjectSourceKindWire::Local));
 
-        let managed_default = harness_options(&catalog, &managed, false);
+        let managed_default = harness_options(&catalog, &managed, false, true, true);
         assert_eq!(managed_default.len(), 2);
         assert!(matches!(
             managed_default[0].request,
@@ -628,7 +710,7 @@ mod tests {
             }
         ));
 
-        let managed_isolated = harness_options(&catalog, &managed, true);
+        let managed_isolated = harness_options(&catalog, &managed, true, true, true);
         assert!(matches!(
             managed_isolated[0].request,
             SessionRequest::LaunchVm {
@@ -644,7 +726,7 @@ mod tests {
             }
         ));
 
-        let local_options = harness_options(&catalog, &local, true);
+        let local_options = harness_options(&catalog, &local, true, true, true);
         assert!(matches!(
             local_options[0].request,
             SessionRequest::LaunchVm {
@@ -658,6 +740,13 @@ mod tests {
                 create_worktree: false,
                 ..
             }
+        ));
+
+        let no_host_shell = harness_options(&catalog, &local, false, true, false);
+        assert_eq!(no_host_shell.len(), 1);
+        assert!(matches!(
+            no_host_shell[0].request,
+            SessionRequest::LaunchVm { .. }
         ));
     }
 }

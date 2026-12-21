@@ -6,6 +6,7 @@ use beamshift_contracts::{
 };
 use leptos::prelude::*;
 
+use crate::access::AccessCtx;
 use crate::attachments::AttachmentController;
 use crate::attachments_ui::AttachFilesDesktop;
 use crate::client_state::SessionsMode;
@@ -14,9 +15,9 @@ use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::host_commands::{HostCommandRail, HostCommandsCtx};
 use crate::hotbar::{HotbarCtx, ProjectHotbar};
 use crate::icons::{
-    IconArrowDown, IconChevronDown, IconChevronRight, IconClose, IconColumns, IconHome, IconLock,
-    IconMessageSquare, IconMonitor, IconMoon, IconPanelLeftClose, IconPanelLeftOpen, IconPlus,
-    IconRadar, IconShield, IconSquareDashed, IconStop, IconSun, IconTerminal,
+    IconChevronDown, IconChevronRight, IconClose, IconColumns, IconHome, IconLock,
+    IconMessageSquare, IconMonitor, IconMoon, IconPlus, IconRadar, IconShield, IconSquareDashed,
+    IconStop, IconSun, IconTerminal,
 };
 use crate::manager::SessionsModeSwitcher;
 use crate::project_display::{
@@ -24,7 +25,6 @@ use crate::project_display::{
     host_shell_label, is_non_shell_entrypoint, worktree_branch_label,
 };
 use crate::session_actions::open_project_sessions_in_saved_mode;
-use crate::session_import::SessionImportCtx;
 use crate::sessions::Workspace;
 use crate::sidepane::SidepaneCtx;
 use crate::socket::{ConnectionState, SocketHandle, SocketInitError};
@@ -151,7 +151,7 @@ pub fn WorkspaceSplit(
     }
 }
 
-const MOBILE_TOP_BAR_SURFACE: &str = "w-full flex items-center gap-0.5 pt-[max(0.25rem,env(safe-area-inset-top,0px))] pb-1 pl-[max(0.25rem,env(safe-area-inset-left,0px))] pr-[max(0.25rem,env(safe-area-inset-right,0px))] bg-glass-fill backdrop-blur-2xl border-b border-border";
+const MOBILE_TOP_BAR_SURFACE: &str = "w-full flex items-center gap-0.5 pt-[max(0.25rem,env(safe-area-inset-top,0px))] pb-1 pl-[max(0.25rem,env(safe-area-inset-left,0px))] pr-[calc(3.25rem+env(safe-area-inset-right,0px))] bg-glass-fill backdrop-blur-2xl border-b border-border";
 
 const STAGE_COUNT_BADGE: &str = "min-w-[18px] h-[18px] px-1 @max-top-islands:min-w-4 @max-top-islands:h-4 @max-top-islands:px-0.5 @max-compact-bar:min-w-[14px] @max-compact-bar:h-[14px] @max-compact-bar:px-1 rounded-md bg-active text-text text-[11px] @max-top-islands:text-[10px] @max-compact-bar:text-[9.5px] font-semibold font-mono grid place-items-center";
 
@@ -192,7 +192,7 @@ pub fn TopIslands(
         <div class=move || {
             let layer = ctx.open_popover.get().top_bar_layer();
             format!(
-                "hidden @top-islands:grid grid-cols-[minmax(0,1fr)_minmax(0,auto)_minmax(0,1fr)] items-center gap-x-2.5 fixed inset-x-4 top-3.5 {layer} pointer-events-none"
+                "hidden @top-islands:grid grid-cols-[minmax(0,1fr)_minmax(0,auto)_minmax(54px,1fr)] items-center gap-x-2.5 fixed inset-x-4 top-3.5 {layer} pointer-events-none"
             )
         }>
             <div aria-hidden="true"></div>
@@ -204,7 +204,7 @@ pub fn TopIslands(
                 >
                     <StageNavButtons ctx=ctx />
                 </nav>
-                <SystemIsland ctx=ctx sidepane=sidepane active_vm_id=active_vm_id />
+                <SystemIsland ctx=ctx active_vm_id=active_vm_id />
             </div>
             <div class=move || {
                 if sidepane.is_open() {
@@ -222,7 +222,6 @@ pub fn TopIslands(
         <MobileTopIsland
             ctx=ctx
             switcher=switcher
-            sidepane=sidepane
             active_vm_id=active_vm_id
             show_sessions_attachment=show_sessions_attachment
         />
@@ -255,6 +254,8 @@ fn navigate_to_overview(ctx: TopIslandsCtx) {
 
 #[component]
 fn ProjectIsland(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
+    let can_overview = Memo::new(move |_| access.is_some_and(AccessCtx::can_host_dashboard_read));
     let on_overview = Memo::new(move |_| {
         ctx.url_state
             .with(|state| matches!(state.target, WorkspaceTarget::None))
@@ -263,24 +264,26 @@ fn ProjectIsland(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
     view! {
         <div class="relative pointer-events-auto min-w-0">
             <div class=format!("flex items-center gap-1 p-[5px] min-w-0 {ISLAND}")>
-                <button
-                    type="button"
-                    aria-label="Overview"
-                    title="Overview"
-                    aria-current=move || on_overview.get().then_some("page")
-                    class=move || {
-                        if on_overview.get() {
-                            "h-9 w-9 @[76rem]:w-auto @[76rem]:px-2.5 rounded-[9px] inline-flex items-center justify-center gap-1.5 text-[13px] whitespace-nowrap transition-colors cursor-pointer flex-none bg-active text-text-strong font-semibold shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-                        } else {
-                            "h-9 w-9 @[76rem]:w-auto @[76rem]:px-2.5 rounded-[9px] inline-flex items-center justify-center gap-1.5 text-[13px] whitespace-nowrap transition-colors cursor-pointer flex-none text-text-muted hover:bg-hover hover:text-text-strong font-medium focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                <Show when=move || can_overview.get()>
+                    <button
+                        type="button"
+                        aria-label="Overview"
+                        title="Overview"
+                        aria-current=move || on_overview.get().then_some("page")
+                        class=move || {
+                            if on_overview.get() {
+                                "h-9 w-9 @[76rem]:w-auto @[76rem]:px-2.5 rounded-[9px] inline-flex items-center justify-center gap-1.5 text-[13px] whitespace-nowrap transition-colors cursor-pointer flex-none bg-active text-text-strong font-semibold shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                            } else {
+                                "h-9 w-9 @[76rem]:w-auto @[76rem]:px-2.5 rounded-[9px] inline-flex items-center justify-center gap-1.5 text-[13px] whitespace-nowrap transition-colors cursor-pointer flex-none text-text-muted hover:bg-hover hover:text-text-strong font-medium focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                            }
                         }
-                    }
-                    on:click=move |_| navigate_to_overview(ctx)
-                >
-                    <IconHome class="!w-3.5 !h-3.5" />
-                    <span class="hidden @[76rem]:inline">"Overview"</span>
-                </button>
-                <span class="w-px h-4 bg-border-strong mx-0.5 flex-none" aria-hidden="true"></span>
+                        on:click=move |_| navigate_to_overview(ctx)
+                    >
+                        <IconHome class="!w-3.5 !h-3.5" />
+                        <span class="hidden @[76rem]:inline">"Overview"</span>
+                    </button>
+                    <span class="w-px h-4 bg-border-strong mx-0.5 flex-none" aria-hidden="true"></span>
+                </Show>
                 <button
                     type="button"
                     aria-label="Switch project or session"
@@ -328,55 +331,29 @@ fn ProjectIsland(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
     }
 }
 
-#[component]
-fn SessionImportTrigger(ctx: TopIslandsCtx, compact: bool) -> impl IntoView {
-    let session_import = use_context::<SessionImportCtx>();
-    let visible = Memo::new(move |_| {
-        session_import.is_some()
-            && matches!(ctx.workspace.get(), Workspace::Project(_))
-            && ctx.url_state.with(|state| state.stage() == Stage::Sessions)
-    });
-    let btn_cls = if compact {
-        "h-10 px-2 rounded-[10px] inline-flex items-center justify-center gap-1 text-[12px] font-medium text-text-muted hover:bg-hover hover:text-text-strong flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
-    } else {
-        "h-9 px-2.5 rounded-[9px] inline-flex items-center justify-center gap-1.5 text-[12.8px] font-[520] text-text-muted hover:bg-hover hover:text-text-strong whitespace-nowrap flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-    };
-
-    view! {
-        <Show when=move || visible.get()>
-            <button
-                type="button"
-                aria-label="Import terminal session"
-                title="Import a CLI session"
-                class=btn_cls
-                on:click=move |event| {
-                    event.stop_propagation();
-                    if let Some(import_ctx) = session_import {
-                        import_ctx.open_sheet();
-                    }
-                }
-            >
-                <IconArrowDown class="!w-3.5 !h-3.5" />
-                <Show when=move || !compact>
-                    <span>"Import"</span>
-                </Show>
-            </button>
-        </Show>
+fn can_stop_workspace_vm(access: AccessCtx, url_state: &UrlState) -> bool {
+    match &url_state.target {
+        WorkspaceTarget::Project { id, .. } => access.can_project_vm_stop(id),
+        WorkspaceTarget::Scratch { .. } => access.can_host_scratch_use(),
+        WorkspaceTarget::None => false,
     }
 }
 
 #[component]
-fn SystemIsland(
-    ctx: TopIslandsCtx,
-    sidepane: SidepaneCtx,
-    active_vm_id: Memo<Option<String>>,
-) -> impl IntoView {
+fn SystemIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> impl IntoView {
+    let access = expect_context::<AccessCtx>();
+    let can_stop_vm = Memo::new(move |_| {
+        active_vm_id.get().is_some()
+            && ctx
+                .url_state
+                .with(|state| can_stop_workspace_vm(access, state))
+    });
+    let can_host_commands = Memo::new(move |_| access.can_host_commands_read());
+
     view! {
         <div class="relative pointer-events-auto flex-none">
             <div class=format!("flex items-center gap-1 p-[5px] {ISLAND}")>
-                <SessionImportTrigger ctx=ctx compact=false />
-
-                <Show when=move || active_vm_id.get().is_some()>
+                <Show when=move || can_stop_vm.get()>
                     <StopVmTrigger
                         open_popover=ctx.open_popover
                         set_open_popover=ctx.set_open_popover
@@ -385,9 +362,9 @@ fn SystemIsland(
                     />
                 </Show>
 
-                <SidepaneToggleTrigger sidepane=sidepane compact=false />
-
-                <HostCommandsTrigger host_commands=ctx.host_commands compact=false />
+                <Show when=move || can_host_commands.get()>
+                    <HostCommandsTrigger host_commands=ctx.host_commands compact=false />
+                </Show>
 
                 <ConnectionTrigger
                     connection=ctx.connection
@@ -407,7 +384,7 @@ fn SystemIsland(
                 />
             </Show>
 
-            <Show when=move || ctx.open_popover.get() == PopoverKind::StopVm>
+            <Show when=move || ctx.open_popover.get() == PopoverKind::StopVm && can_stop_vm.get()>
                 <StopVmPopover
                     active_vm_id=active_vm_id
                     active_scratch=ctx.active_scratch
@@ -425,10 +402,18 @@ fn SystemIsland(
 fn MobileTopIsland(
     ctx: TopIslandsCtx,
     switcher: SwitcherCtx,
-    sidepane: SidepaneCtx,
     active_vm_id: Memo<Option<String>>,
     show_sessions_attachment: Memo<bool>,
 ) -> impl IntoView {
+    let access = expect_context::<AccessCtx>();
+    let can_overview = Memo::new(move |_| access.can_host_dashboard_read());
+    let can_stop_vm = Memo::new(move |_| {
+        active_vm_id.get().is_some()
+            && ctx
+                .url_state
+                .with(|state| can_stop_workspace_vm(access, state))
+    });
+    let can_host_commands = Memo::new(move |_| access.can_host_commands_read());
     let on_overview = Memo::new(move |_| {
         ctx.url_state
             .with(|state| matches!(state.target, WorkspaceTarget::None))
@@ -440,22 +425,24 @@ fn MobileTopIsland(
             format!("flex @top-islands:hidden fixed inset-x-0 top-0 {layer}")
         }>
             <div class=MOBILE_TOP_BAR_SURFACE>
-                <button
-                    type="button"
-                    aria-label="Overview"
-                    title="Overview"
-                    aria-current=move || on_overview.get().then_some("page")
-                    class=move || {
-                        if on_overview.get() {
-                            "w-8 @max-compact-bar:w-7 h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors"
-                        } else {
-                            "w-8 @max-compact-bar:w-7 h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer text-text-muted hover:bg-hover hover:text-text-strong transition-colors"
+                <Show when=move || can_overview.get()>
+                    <button
+                        type="button"
+                        aria-label="Overview"
+                        title="Overview"
+                        aria-current=move || on_overview.get().then_some("page")
+                        class=move || {
+                            if on_overview.get() {
+                                "w-8 @max-compact-bar:w-7 h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors"
+                            } else {
+                                "w-8 @max-compact-bar:w-7 h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer text-text-muted hover:bg-hover hover:text-text-strong transition-colors"
+                            }
                         }
-                    }
-                    on:click=move |_| navigate_to_overview(ctx)
-                >
-                    <IconHome />
-                </button>
+                        on:click=move |_| navigate_to_overview(ctx)
+                    >
+                        <IconHome />
+                    </button>
+                </Show>
 
                 <button
                     type="button"
@@ -504,9 +491,7 @@ fn MobileTopIsland(
                     </div>
                 </Show>
 
-                <SessionImportTrigger ctx=ctx compact=true />
-
-                <Show when=move || active_vm_id.get().is_some()>
+                <Show when=move || can_stop_vm.get()>
                     <StopVmTrigger
                         open_popover=ctx.open_popover
                         set_open_popover=ctx.set_open_popover
@@ -515,9 +500,9 @@ fn MobileTopIsland(
                     />
                 </Show>
 
-                <SidepaneToggleTrigger sidepane=sidepane compact=true />
-
-                <HostCommandsTrigger host_commands=ctx.host_commands compact=true />
+                <Show when=move || can_host_commands.get()>
+                    <HostCommandsTrigger host_commands=ctx.host_commands compact=true />
+                </Show>
 
                 <ConnectionTrigger
                     connection=ctx.connection
@@ -544,7 +529,7 @@ fn MobileTopIsland(
                 />
             </Show>
 
-            <Show when=move || ctx.open_popover.get() == PopoverKind::StopVm>
+            <Show when=move || ctx.open_popover.get() == PopoverKind::StopVm && can_stop_vm.get()>
                 <StopVmPopover
                     active_vm_id=active_vm_id
                     active_scratch=ctx.active_scratch
@@ -560,8 +545,62 @@ fn MobileTopIsland(
 
 #[component]
 fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
     let has_project = Memo::new(move |_| matches!(ctx.workspace.get(), Workspace::Project(_)));
     let in_scratch = Memo::new(move |_| ctx.workspace.get() == Workspace::Scratch);
+
+    let show_manager = Memo::new(move |_| {
+        let Some(access) = access else {
+            return false;
+        };
+        ctx.workspace.with(|ws| match ws {
+            Workspace::Project(project) => access.can_project_manager_read(&project.id),
+            Workspace::Scratch => false,
+            Workspace::Empty => access.can_any_project(&["project", "manager"], "read"),
+        })
+    });
+    let show_board = Memo::new(move |_| {
+        let Some(access) = access else {
+            return false;
+        };
+        ctx.workspace.with(|ws| match ws {
+            Workspace::Project(project) => access.can_project_board_read(&project.id),
+            Workspace::Scratch => false,
+            Workspace::Empty => access.can_any_project(&["project", "board"], "read"),
+        })
+    });
+    let show_sessions = Memo::new(move |_| {
+        let Some(access) = access else {
+            return false;
+        };
+        ctx.workspace.with(|ws| match ws {
+            Workspace::Project(project) => access.can_project_sessions_stage(&project.id),
+            Workspace::Scratch => access.can_host_scratch_use(),
+            Workspace::Empty => {
+                access.can_any_project(&["project", "vm"], "read")
+                    || access.can_any_project(&["project", "shell"], "local")
+                    || access.can_host_scratch_use()
+            }
+        })
+    });
+    let show_supervision = Memo::new(move |_| {
+        let Some(access) = access else {
+            return false;
+        };
+        ctx.workspace.with(|ws| match ws {
+            Workspace::Project(project) => {
+                access.can_project_stage(&project.id, Stage::Supervision)
+            }
+            Workspace::Scratch => false,
+            Workspace::Empty => {
+                access.can_any_project(&["project", "manager"], "read")
+                    || access.can_any_project(&["project", "vm"], "read")
+            }
+        })
+    });
+    let show_supervision_sep = Memo::new(move |_| {
+        show_supervision.get() && (show_manager.get() || show_board.get() || show_sessions.get())
+    });
 
     let pick_stage = move |target: Stage| {
         ctx.set_open_popover.set(PopoverKind::None);
@@ -618,61 +657,71 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
     let current_attr = move |target: Stage| stage_active(target).then_some("page");
 
     view! {
-        <button
-            type="button"
-            disabled=move || !has_project.get()
-            class=move || pill_cls(Stage::Manager)
-            aria-current=move || current_attr(Stage::Manager)
-            on:click=move |_| pick_stage(Stage::Manager)
-        >
-            <IconMessageSquare class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
-            <span>"Manager"</span>
-        </button>
+        <Show when=move || show_manager.get()>
+            <button
+                type="button"
+                disabled=move || !has_project.get()
+                class=move || pill_cls(Stage::Manager)
+                aria-current=move || current_attr(Stage::Manager)
+                on:click=move |_| pick_stage(Stage::Manager)
+            >
+                <IconMessageSquare class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
+                <span>"Manager"</span>
+            </button>
+        </Show>
 
-        <button
-            type="button"
-            disabled=move || !has_project.get()
-            class=move || pill_cls(Stage::Board)
-            aria-current=move || current_attr(Stage::Board)
-            on:click=move |_| pick_stage(Stage::Board)
-        >
-            <IconColumns class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
-            <span>"Board"</span>
-            <Show when=move || ctx.open_task_count.get() != 0>
-                <span class=STAGE_COUNT_BADGE>
-                    {move || ctx.open_task_count.get()}
-                </span>
-            </Show>
-        </button>
+        <Show when=move || show_board.get()>
+            <button
+                type="button"
+                disabled=move || !has_project.get()
+                class=move || pill_cls(Stage::Board)
+                aria-current=move || current_attr(Stage::Board)
+                on:click=move |_| pick_stage(Stage::Board)
+            >
+                <IconColumns class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
+                <span>"Board"</span>
+                <Show when=move || ctx.open_task_count.get() != 0>
+                    <span class=STAGE_COUNT_BADGE>
+                        {move || ctx.open_task_count.get()}
+                    </span>
+                </Show>
+            </button>
+        </Show>
 
-        <button
-            type="button"
-            disabled=move || !has_project.get() && !in_scratch.get()
-            class=move || pill_cls(Stage::Sessions)
-            aria-current=move || current_attr(Stage::Sessions)
-            on:click=move |_| pick_stage(Stage::Sessions)
-        >
-            <IconTerminal class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
-            <span>{Stage::Sessions.label()}</span>
-            <Show when=move || ctx.terminal_count.get() != 0>
-                <span class=STAGE_COUNT_BADGE>
-                    {move || ctx.terminal_count.get()}
-                </span>
-            </Show>
-        </button>
+        <Show when=move || show_sessions.get()>
+            <button
+                type="button"
+                disabled=move || !has_project.get() && !in_scratch.get()
+                class=move || pill_cls(Stage::Sessions)
+                aria-current=move || current_attr(Stage::Sessions)
+                on:click=move |_| pick_stage(Stage::Sessions)
+            >
+                <IconTerminal class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
+                <span>{Stage::Sessions.label()}</span>
+                <Show when=move || ctx.terminal_count.get() != 0>
+                    <span class=STAGE_COUNT_BADGE>
+                        {move || ctx.terminal_count.get()}
+                    </span>
+                </Show>
+            </button>
+        </Show>
 
-        <span class="w-px h-4 bg-border-strong mx-1 flex-none" aria-hidden="true"></span>
+        <Show when=move || show_supervision_sep.get()>
+            <span class="w-px h-4 bg-border-strong mx-1 flex-none" aria-hidden="true"></span>
+        </Show>
 
-        <button
-            type="button"
-            disabled=move || !has_project.get()
-            class=move || pill_cls(Stage::Supervision)
-            aria-current=move || current_attr(Stage::Supervision)
-            on:click=move |_| pick_stage(Stage::Supervision)
-        >
-            <IconRadar class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
-            <span>"Supervision"</span>
-        </button>
+        <Show when=move || show_supervision.get()>
+            <button
+                type="button"
+                disabled=move || !has_project.get()
+                class=move || pill_cls(Stage::Supervision)
+                aria-current=move || current_attr(Stage::Supervision)
+                on:click=move |_| pick_stage(Stage::Supervision)
+            >
+                <IconRadar class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
+                <span>"Supervision"</span>
+            </button>
+        </Show>
     }
 }
 
@@ -821,7 +870,14 @@ pub fn MobileTerminalBarIsland(
     worktree_launcher: WorktreeLauncherCtx,
     #[prop(optional, into)] shared_row: Signal<bool>,
 ) -> impl IntoView {
+    let access = expect_context::<AccessCtx>();
     let has_project = Memo::new(move |_| ctx.url_state.with(|s| s.project_id().is_some()));
+    let can_stop_vm = Memo::new(move |_| {
+        ctx.active_vm_id.get().is_some()
+            && ctx
+                .url_state
+                .with(|state| can_stop_workspace_vm(access, state))
+    });
 
     view! {
         <div class=move || mobile_terminal_bar_surface_class(shared_row.get())>
@@ -866,7 +922,7 @@ pub fn MobileTerminalBarIsland(
                 />
             </div>
 
-            <Show when=move || ctx.active_vm_id.get().is_some()>
+            <Show when=move || can_stop_vm.get()>
                 <StopVmTrigger
                     open_popover=ctx.open_popover
                     set_open_popover=ctx.set_open_popover
@@ -1280,52 +1336,6 @@ fn HostCommandsTrigger(host_commands: HostCommandsCtx, compact: bool) -> impl In
 }
 
 #[component]
-fn SidepaneToggleTrigger(sidepane: SidepaneCtx, compact: bool) -> impl IntoView {
-    let is_open = Memo::new(move |_| sidepane.is_open());
-    let count = Memo::new(move |_| sidepane.tab_count());
-    let cls = move || {
-        let base = if compact {
-            "h-10 px-1.5 rounded-[9px] inline-flex items-center justify-center gap-1 flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-        } else {
-            "h-9 px-2 rounded-[9px] inline-flex items-center justify-center gap-1.5 flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-        };
-        let state = if is_open.get() {
-            "bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)]"
-        } else {
-            "text-text-muted hover:bg-hover hover:text-text-strong"
-        };
-        format!("{base} {state}")
-    };
-
-    view! {
-        <button
-            type="button"
-            class=cls
-            aria-label=move || {
-                let n = count.get();
-                if is_open.get() {
-                    format!("Minimize sidepane ({n} open)")
-                } else {
-                    format!("Open sidepane ({n} open)")
-                }
-            }
-            aria-expanded=move || if is_open.get() { "true" } else { "false" }
-            title="Toggle global sidepane"
-            on:click=move |_| sidepane.toggle_open()
-        >
-            {move || if is_open.get() {
-                view! { <IconPanelLeftClose class="!w-3.5 !h-3.5" /> }.into_any()
-            } else {
-                view! { <IconPanelLeftOpen class="!w-3.5 !h-3.5" /> }.into_any()
-            }}
-            <Show when=move || count.get() != 0>
-                <span class="bs-gauge-pill is-info">{move || count.get()}</span>
-            </Show>
-        </button>
-    }
-}
-
-#[component]
 fn ThemeToggleButton(
     theme: ReadSignal<ThemeMode>,
     set_theme: WriteSignal<ThemeMode>,
@@ -1509,39 +1519,55 @@ fn VmPickerPopover(
     on_open_tab: Callback<OpenTabAction>,
     placement: &'static str,
 ) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
+    let can_local_shell = Memo::new(move |_| {
+        project_id
+            .get()
+            .is_some_and(|pid| access.is_some_and(|a| a.can_project_shell_local(&pid)))
+    });
+    let can_vm_use = Memo::new(move |_| {
+        project_id
+            .get()
+            .is_some_and(|pid| access.is_some_and(|a| a.can_project_vm_use(&pid)))
+    });
     let shell_label = move || vm_catalog.with(|catalog| host_shell_label(catalog.as_ref()));
 
     view! {
         <section class=format!("{POP_SHEET} {placement} p-2 flex flex-col gap-0.5") aria-label="Open terminal tab">
-            <div class="px-2.5 pt-1.5 pb-1 text-xs font-semibold text-text-faint">"Local"</div>
-            <button
-                type="button"
-                class="w-full px-2.5 py-2 rounded-[9px] flex items-center justify-between gap-2.5 text-left hover:bg-hover cursor-pointer"
-                on:click=move |_| {
-                    let Some(pid) = project_id.get_untracked() else {
-                        return;
-                    };
-                    on_open_tab.run(OpenTabAction::Local {
-                        project_id: pid,
-                        label: shell_label(),
-                        worktree_id: None,
-                        branch: None,
-                        create_worktree: false,
-                    });
-                }
-            >
-                <span class="min-w-0 flex flex-col">
-                    <span class="text-[13.5px] font-medium text-text-strong">"Terminal"</span>
-                    <span class="text-xs text-text-muted">"Login shell in project root"</span>
-                </span>
-                <span class="font-mono text-xs text-text-muted">{shell_label}</span>
-            </button>
-            <VmCatalogGroups
-                project_id=project_id
-                vm_catalog=vm_catalog
-                vm_loading=vm_loading
-                on_open_tab=on_open_tab
-            />
+            <Show when=move || can_local_shell.get()>
+                <div class="px-2.5 pt-1.5 pb-1 text-xs font-semibold text-text-faint">"Local"</div>
+                <button
+                    type="button"
+                    class="w-full px-2.5 py-2 rounded-[9px] flex items-center justify-between gap-2.5 text-left hover:bg-hover cursor-pointer"
+                    on:click=move |_| {
+                        let Some(pid) = project_id.get_untracked() else {
+                            return;
+                        };
+                        on_open_tab.run(OpenTabAction::Local {
+                            project_id: pid,
+                            label: shell_label(),
+                            worktree_id: None,
+                            branch: None,
+                            create_worktree: false,
+                        });
+                    }
+                >
+                    <span class="min-w-0 flex flex-col">
+                        <span class="text-[13.5px] font-medium text-text-strong">"Terminal"</span>
+                        <span class="text-xs text-text-muted">"Login shell in project root"</span>
+                    </span>
+                    <span class="font-mono text-xs text-text-muted">{shell_label}</span>
+                </button>
+            </Show>
+            <Show when=move || can_vm_use.get()>
+                <VmCatalogGroups
+                    project_id=project_id
+                    vm_catalog=vm_catalog
+                    vm_loading=vm_loading
+                    on_open_tab=on_open_tab
+                    show_divider=can_local_shell
+                />
+            </Show>
         </section>
     }
 }
@@ -1552,6 +1578,7 @@ fn VmCatalogGroups(
     vm_catalog: ReadSignal<Option<VmCatalogResponse>>,
     vm_loading: ReadSignal<bool>,
     on_open_tab: Callback<OpenTabAction>,
+    show_divider: Memo<bool>,
 ) -> impl IntoView {
     let consent = use_context::<HarnessConsentCtx>();
     move || {
@@ -1569,7 +1596,9 @@ fn VmCatalogGroups(
         };
         view! {
             <>
-                <div class="h-px bg-border my-1 mx-1.5"></div>
+                {show_divider.get().then(|| view! {
+                    <div class="h-px bg-border my-1 mx-1.5"></div>
+                })}
                 <div class="px-2.5 pt-1 pb-1 text-xs font-semibold text-text-faint">
                     "Launch "
                     <span class="font-mono text-text-muted">"agentic-vm#multi"</span>

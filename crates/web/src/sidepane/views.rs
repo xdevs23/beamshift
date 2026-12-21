@@ -4,6 +4,7 @@ use beamshift_contracts::MilestoneRecord;
 use leptos::prelude::*;
 use web_sys::KeyboardEvent;
 
+use crate::access::AccessCtx;
 use crate::board_create::CreateMilestoneForm;
 use crate::board_draft_modal::DraftReviewModal;
 use crate::board_inspector::{EditMilestonePane, EditTaskPane};
@@ -128,7 +129,16 @@ fn SidepaneTabPanel(sidepane: SidepaneCtx, tab: SidepaneTab) -> impl IntoView {
 
 #[component]
 pub fn SidepaneDockPill(sidepane: SidepaneCtx) -> impl IntoView {
-    let visible = Memo::new(move |_| !sidepane.is_open() && sidepane.tab_count() > 0);
+    let access = expect_context::<AccessCtx>();
+    let has_board_access = Memo::new(move |_| {
+        sidepane.active_project_id.with(|pid| match pid.as_deref() {
+            Some(id) => access.can_project_board_read(id),
+            None => access.can_any_project(&["project", "board"], "read"),
+        })
+    });
+    let count = Memo::new(move |_| sidepane.tab_count());
+    let visible =
+        Memo::new(move |_| !sidepane.is_open() && (count.get() > 0 || has_board_access.get()));
     let label = Memo::new(move |_| {
         let Some(active) = sidepane.active_tab() else {
             return String::from("Sidepane");
@@ -140,13 +150,37 @@ pub fn SidepaneDockPill(sidepane: SidepaneCtx) -> impl IntoView {
         <Show when=move || visible.get()>
             <button
                 type="button"
-                class="bs-glass-chassis sidepane-dock-pill"
-                aria-label="Open sidepane"
+                class=move || {
+                    if count.get() > 0 {
+                        "bs-glass-chassis sidepane-dock-pill"
+                    } else {
+                        "bs-glass-chassis sidepane-dock-pill !w-[38px] !px-0 justify-center"
+                    }
+                }
+                title="Open sidepane"
+                aria-label=move || {
+                    let n = count.get();
+                    if n > 0 {
+                        format!("Open sidepane ({n} open)")
+                    } else {
+                        String::from("Open sidepane")
+                    }
+                }
                 on:click=move |_| sidepane.expand()
             >
-                <IconPanelLeftOpen class="!w-3.5 !h-3.5 text-info" />
-                <span class="truncate max-w-[220px]">{move || label.get()}</span>
-                <span class="bs-gauge-pill is-info">{move || sidepane.tab_count()}</span>
+                <span class=move || {
+                    if count.get() > 0 {
+                        "inline-flex text-info"
+                    } else {
+                        "inline-flex text-text-muted"
+                    }
+                }>
+                    <IconPanelLeftOpen class="!w-3.5 !h-3.5" />
+                </span>
+                <Show when=move || count.get() != 0>
+                    <span class="truncate max-w-[220px]">{move || label.get()}</span>
+                    <span class="bs-gauge-pill is-info">{move || count.get()}</span>
+                </Show>
             </button>
         </Show>
     }

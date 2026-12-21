@@ -14,6 +14,7 @@ use super::format::{
 };
 use super::thresholds::{STORE_WARN_PERCENT, subsystem_label};
 use super::vm_drawer::VmDetailDrawer;
+use crate::access::AccessCtx;
 use crate::api::ClientApiError;
 use crate::icons::{
     IconAlertCircle, IconCheck, IconChevronRight, IconCircleX, IconClose, IconGitBranch,
@@ -808,6 +809,7 @@ fn VmActionsColumn(
     on_jump: Callback<VmJumpAction>,
     on_stop: Callback<(String, Option<String>)>,
 ) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
     let armed_id = vm_id.clone();
     let is_armed =
         Memo::new(move |_| armed_stop.with(|armed| armed.as_deref() == Some(armed_id.as_str())));
@@ -821,6 +823,15 @@ fn VmActionsColumn(
                 let Some(vm) = record.get() else {
                     return ().into_any();
                 };
+                let can_stop = access.is_some_and(|a| {
+                    if let Some(pid) = vm.project_id.as_deref() {
+                        a.can_project_vm_stop(pid)
+                    } else if vm.scratch_name.is_some() {
+                        a.can_host_scratch_use()
+                    } else {
+                        false
+                    }
+                });
                 let is_unresponsive = vm.health == VmHealthStatusWire::Unresponsive;
                 let stop_vm_id = vm_id.clone();
                 let arm_vm_id = vm_id.clone();
@@ -883,17 +894,19 @@ fn VmActionsColumn(
                                 </button>
                             }
                         })}
-                        <button
-                            type="button"
-                            class=stop_cls
-                            on:click=move |event| {
-                                event.stop_propagation();
-                                armed_stop.set(Some(arm_vm_id.clone()));
-                            }
-                        >
-                            {is_unresponsive.then(|| view! { <IconStop class="!w-3 !h-3" /> })}
-                            <span>"Stop"</span>
-                        </button>
+                        {can_stop.then(|| view! {
+                            <button
+                                type="button"
+                                class=stop_cls
+                                on:click=move |event| {
+                                    event.stop_propagation();
+                                    armed_stop.set(Some(arm_vm_id.clone()));
+                                }
+                            >
+                                {is_unresponsive.then(|| view! { <IconStop class="!w-3 !h-3" /> })}
+                                <span>"Stop"</span>
+                            </button>
+                        })}
                     </>
                 }
                 .into_any()

@@ -8,6 +8,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
+use crate::access::{AccessCtx, can_project_memo};
 use crate::api;
 use crate::board_draft_index::status_tone;
 use crate::board_draft_modal::focus_element;
@@ -113,6 +114,7 @@ pub fn DraftDecisionFooter(ctx: BoardCtx, draft: Memo<Option<BoardDraftRecord>>)
         feedback: RwSignal::new(initial_feedback),
         state: RwSignal::new(SaveState::Idle),
     };
+    let can_decide = can_project_memo(ctx.project_id, AccessCtx::can_project_board_decide);
     let status = Memo::new(move |_| {
         draft.with(|current| {
             current
@@ -123,13 +125,30 @@ pub fn DraftDecisionFooter(ctx: BoardCtx, draft: Memo<Option<BoardDraftRecord>>)
 
     view! {
         <footer class="flex-none sticky bottom-0 flex flex-col gap-2 p-4 bg-surface shadow-[inset_0_1px_0_0_var(--border)]">
-            {move || match (flow.step.get(), status.get()) {
-                (FooterStep::Rejecting, _) => view! { <RejectionForm flow=flow /> }.into_any(),
-                (FooterStep::Choosing, current) => view! { <DecisionChoices flow=flow current=current /> }.into_any(),
-                (FooterStep::FollowStatus, DraftStatusWire::Waiting) => {
-                    view! { <DecisionChoices flow=flow current=DraftStatusWire::Waiting /> }.into_any()
+            {move || {
+                let allowed = can_decide.get();
+                match (flow.step.get(), status.get(), allowed) {
+                    (FooterStep::Rejecting, _, true) => view! { <RejectionForm flow=flow /> }.into_any(),
+                    (FooterStep::Choosing, current, true) => {
+                        view! { <DecisionChoices flow=flow current=current /> }.into_any()
+                    }
+                    (FooterStep::FollowStatus, DraftStatusWire::Waiting, true) => {
+                        view! { <DecisionChoices flow=flow current=DraftStatusWire::Waiting /> }.into_any()
+                    }
+                    (_, DraftStatusWire::Waiting, false) => view! {
+                        <button
+                            type="button"
+                            class=format!("{BTN} w-full max-md:min-h-11")
+                            on:click=move |_| flow.ctx.close_draft()
+                        >
+                            "Close"
+                        </button>
+                    }
+                    .into_any(),
+                    (_, decided, can_change) => {
+                        view! { <DecidedSummary flow=flow status=decided can_change=can_change /> }.into_any()
+                    }
                 }
-                (FooterStep::FollowStatus, decided) => view! { <DecidedSummary flow=flow status=decided /> }.into_any(),
             }}
             <SaveError state=flow.state />
         </footer>
@@ -235,7 +254,7 @@ fn RejectionForm(flow: DecisionFlow) -> impl IntoView {
 }
 
 #[component]
-fn DecidedSummary(flow: DecisionFlow, status: DraftStatusWire) -> impl IntoView {
+fn DecidedSummary(flow: DecisionFlow, status: DraftStatusWire, can_change: bool) -> impl IntoView {
     let tone = status_tone(status);
     let icon = match status {
         DraftStatusWire::Approved => {
@@ -253,21 +272,37 @@ fn DecidedSummary(flow: DecisionFlow, status: DraftStatusWire) -> impl IntoView 
             {icon}
             <span>{decided_heading(status)}</span>
         </div>
-        <div class="grid grid-cols-2 gap-2">
-            <button
-                type="button"
-                class=format!("{BTN} max-md:min-h-11")
-                on:click=move |_| flow.go_to(FooterStep::Choosing)
-            >
-                "Change decision"
-            </button>
-            <button
-                type="button"
-                class=format!("{BTN} max-md:min-h-11")
-                on:click=move |_| flow.ctx.close_draft()
-            >
-                "Close"
-            </button>
-        </div>
+        {if can_change {
+            view! {
+                <div class="grid grid-cols-2 gap-2">
+                    <button
+                        type="button"
+                        class=format!("{BTN} max-md:min-h-11")
+                        on:click=move |_| flow.go_to(FooterStep::Choosing)
+                    >
+                        "Change decision"
+                    </button>
+                    <button
+                        type="button"
+                        class=format!("{BTN} max-md:min-h-11")
+                        on:click=move |_| flow.ctx.close_draft()
+                    >
+                        "Close"
+                    </button>
+                </div>
+            }
+            .into_any()
+        } else {
+            view! {
+                <button
+                    type="button"
+                    class=format!("{BTN} w-full max-md:min-h-11")
+                    on:click=move |_| flow.ctx.close_draft()
+                >
+                    "Close"
+                </button>
+            }
+            .into_any()
+        }}
     }
 }

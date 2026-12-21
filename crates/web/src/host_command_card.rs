@@ -8,6 +8,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
+use crate::access::AccessCtx;
 use crate::api;
 use crate::board_fields::{SaveError, SaveFailure, SaveState};
 use crate::host_commands::HostCommandsCtx;
@@ -65,22 +66,14 @@ impl DecisionFlow {
 
 #[component]
 pub fn OpenRequestCard(ctx: HostCommandsCtx, request: HostCommandRecord) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
+    let can_decide = Memo::new(move |_| access.is_some_and(AccessCtx::can_host_commands_decide));
     let flow = DecisionFlow {
         ctx,
         request_id: StoredValue::new(request.id.clone()),
         state: RwSignal::new(SaveState::Idle),
     };
-    let actions = match request.prompt_kind {
-        None => view! { <CommandActions flow=flow /> }.into_any(),
-        Some(HostPromptKindWire::Input) => view! { <InputPromptActions flow=flow /> }.into_any(),
-        Some(HostPromptKindWire::Notification) => {
-            view! { <NotificationActions flow=flow /> }.into_any()
-        }
-        Some(HostPromptKindWire::Unknown) => view! {
-            <p class="text-[12.5px] text-text-muted">"Unsupported prompt type."</p>
-        }
-        .into_any(),
-    };
+    let prompt_kind = request.prompt_kind;
     let prompt_text = request.prompt_text.clone();
     let has_prompt = request.prompt_kind.is_some() && !prompt_text.trim().is_empty();
 
@@ -90,7 +83,19 @@ pub fn OpenRequestCard(ctx: HostCommandsCtx, request: HostCommandRecord) -> impl
             {has_prompt.then(|| view! {
                 <p class="text-[13px] text-text-strong whitespace-pre-wrap break-words">{prompt_text}</p>
             })}
-            {actions}
+            <Show when=move || can_decide.get()>
+                {match prompt_kind {
+                    None => view! { <CommandActions flow=flow /> }.into_any(),
+                    Some(HostPromptKindWire::Input) => view! { <InputPromptActions flow=flow /> }.into_any(),
+                    Some(HostPromptKindWire::Notification) => {
+                        view! { <NotificationActions flow=flow /> }.into_any()
+                    }
+                    Some(HostPromptKindWire::Unknown) => view! {
+                        <p class="text-[12.5px] text-text-muted">"Unsupported prompt type."</p>
+                    }
+                    .into_any(),
+                }}
+            </Show>
             <SaveError state=flow.state />
         </article>
     }

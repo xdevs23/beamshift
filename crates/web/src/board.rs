@@ -6,6 +6,7 @@ use beamshift_contracts::{BoardSnapshot, ProjectRecord, TaskStatusWire};
 use leptos::prelude::*;
 use web_sys::KeyboardEvent;
 
+use crate::access::{AccessCtx, can_project_memo};
 use crate::board_blocked_filter::{BlockedMenuOption, BlockedToggle, blocked_filter};
 use crate::board_lane::{DragState, LaneSection};
 use crate::board_review_filter::{ReviewMenuOption, ReviewToggle, review_filter};
@@ -274,6 +275,7 @@ fn BoardToolbar(
                 ),
         })
     });
+    let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
     let new_task = move || {
         let milestone_id = match active_filter.get_untracked() {
             MilestoneFilter::Lane(lane) => lane.milestone_id(),
@@ -323,25 +325,27 @@ fn BoardToolbar(
 
             <span class="flex-1 max-md:hidden"></span>
 
-            <button
-                type="button"
-                class=format!("{BTN} max-md:hidden")
-                aria-label="New milestone"
-                title="New milestone"
-                on:click=move |_| on_create_milestone.run(())
-            >
-                <IconFlag class="!w-3.5 !h-3.5" />
-                <span class="max-lg:hidden">"New milestone"</span>
-            </button>
-            <button
-                type="button"
-                class=format!("{BTN_PRIMARY} max-md:hidden")
-                disabled=move || creating_task.get()
-                on:click=move |_| new_task()
-            >
-                <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
-                <span>"New task"</span>
-            </button>
+            <Show when=move || can_write.get()>
+                <button
+                    type="button"
+                    class=format!("{BTN} max-md:hidden")
+                    aria-label="New milestone"
+                    title="New milestone"
+                    on:click=move |_| on_create_milestone.run(())
+                >
+                    <IconFlag class="!w-3.5 !h-3.5" />
+                    <span class="max-lg:hidden">"New milestone"</span>
+                </button>
+                <button
+                    type="button"
+                    class=format!("{BTN_PRIMARY} max-md:hidden")
+                    disabled=move || creating_task.get()
+                    on:click=move |_| new_task()
+                >
+                    <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
+                    <span>"New task"</span>
+                </button>
+            </Show>
 
             <div class="relative md:hidden flex-none">
                 <button
@@ -371,37 +375,39 @@ fn BoardToolbar(
                     />
                 </Show>
             </div>
-            <div class="relative md:hidden flex-none">
-                <button
-                    type="button"
-                    class="w-11 h-11 grid place-items-center rounded-[9px] bg-brand text-on-brand hover:opacity-90 cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-                    aria-label="Create"
-                    aria-haspopup="menu"
-                    aria-expanded=move || if ctx.menu.get() == BoardMenu::PhoneCreate { "true" } else { "false" }
-                    on:click=move |event| {
-                        event.stop_propagation();
-                        ctx.toggle_menu(BoardMenu::PhoneCreate);
-                    }
-                >
-                    <IconPlus class="[stroke-width:2]" />
-                </button>
-                <Show when=move || ctx.menu.get() == BoardMenu::PhoneCreate>
-                    <div
-                        class=format!("{POP_SHEET} absolute right-0 top-[calc(100%+8px)] w-[220px] z-50 p-1.5 flex flex-col")
-                        role="menu"
-                        on:click=move |event| event.stop_propagation()
+            <Show when=move || can_write.get()>
+                <div class="relative md:hidden flex-none">
+                    <button
+                        type="button"
+                        class="w-11 h-11 grid place-items-center rounded-[9px] bg-brand text-on-brand hover:opacity-90 cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                        aria-label="Create"
+                        aria-haspopup="menu"
+                        aria-expanded=move || if ctx.menu.get() == BoardMenu::PhoneCreate { "true" } else { "false" }
+                        on:click=move |event| {
+                            event.stop_propagation();
+                            ctx.toggle_menu(BoardMenu::PhoneCreate);
+                        }
                     >
-                        <button type="button" role="menuitem" class=MENU_OPTION disabled=move || creating_task.get() on:click=move |_| new_task()>
-                            <IconPlus class="!w-3.5 !h-3.5 text-text-muted" />
-                            <span>"New task"</span>
-                        </button>
-                        <button type="button" role="menuitem" class=MENU_OPTION on:click=move |_| on_create_milestone.run(())>
-                            <IconFlag class="!w-3.5 !h-3.5 text-text-muted" />
-                            <span>"New milestone"</span>
-                        </button>
-                    </div>
-                </Show>
-            </div>
+                        <IconPlus class="[stroke-width:2]" />
+                    </button>
+                    <Show when=move || ctx.menu.get() == BoardMenu::PhoneCreate>
+                        <div
+                            class=format!("{POP_SHEET} absolute right-0 top-[calc(100%+8px)] w-[220px] z-50 p-1.5 flex flex-col")
+                            role="menu"
+                            on:click=move |event| event.stop_propagation()
+                        >
+                            <button type="button" role="menuitem" class=MENU_OPTION disabled=move || creating_task.get() on:click=move |_| new_task()>
+                                <IconPlus class="!w-3.5 !h-3.5 text-text-muted" />
+                                <span>"New task"</span>
+                            </button>
+                            <button type="button" role="menuitem" class=MENU_OPTION on:click=move |_| on_create_milestone.run(())>
+                                <IconFlag class="!w-3.5 !h-3.5 text-text-muted" />
+                                <span>"New milestone"</span>
+                            </button>
+                        </div>
+                    </Show>
+                </div>
+            </Show>
         </div>
     }
 }
@@ -560,6 +566,7 @@ fn BoardBody(
                 if is_empty.get() {
                     return view! {
                         <EmptyBoard
+                            ctx=ctx
                             creating_task=creating_task
                             on_create_task=on_create_task
                             on_create_milestone=on_create_milestone
@@ -638,10 +645,12 @@ fn BoardBody(
 
 #[component]
 fn EmptyBoard(
+    ctx: BoardCtx,
     creating_task: RwSignal<bool>,
     on_create_task: Callback<Option<i64>>,
     on_create_milestone: Callback<()>,
 ) -> impl IntoView {
+    let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
     view! {
         <div class="h-full min-h-[280px] grid place-items-center pb-10">
             <div class=STAGE_CARD>
@@ -649,25 +658,27 @@ fn EmptyBoard(
                     <IconColumns />
                 </div>
                 <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No milestones or tasks yet"</h1>
-                <div class="mt-2 flex items-center justify-center gap-2 flex-wrap">
-                    <button
-                        type="button"
-                        class=BTN
-                        on:click=move |_| on_create_milestone.run(())
-                    >
-                        <IconFlag class="!w-3.5 !h-3.5" />
-                        <span>"New milestone"</span>
-                    </button>
-                    <button
-                        type="button"
-                        class=BTN_PRIMARY
-                        disabled=move || creating_task.get()
-                        on:click=move |_| on_create_task.run(None)
-                    >
-                        <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
-                        <span>"New task"</span>
-                    </button>
-                </div>
+                <Show when=move || can_write.get()>
+                    <div class="mt-2 flex items-center justify-center gap-2 flex-wrap">
+                        <button
+                            type="button"
+                            class=BTN
+                            on:click=move |_| on_create_milestone.run(())
+                        >
+                            <IconFlag class="!w-3.5 !h-3.5" />
+                            <span>"New milestone"</span>
+                        </button>
+                        <button
+                            type="button"
+                            class=BTN_PRIMARY
+                            disabled=move || creating_task.get()
+                            on:click=move |_| on_create_task.run(None)
+                        >
+                            <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
+                            <span>"New task"</span>
+                        </button>
+                    </div>
+                </Show>
             </div>
         </div>
     }

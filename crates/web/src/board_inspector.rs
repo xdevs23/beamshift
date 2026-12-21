@@ -6,6 +6,7 @@ use beamshift_contracts::{
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::access::{AccessCtx, can_static_project_memo};
 use crate::api::{self, ClientApiError};
 use crate::board_comments::TaskCommentSection;
 use crate::board_dependencies::MilestoneDependencySection;
@@ -302,6 +303,8 @@ fn EditTaskFields(
     let delete = DeleteFlow::new();
     let suffix = tab.dom_id_suffix();
     let project_id = tab.project_id().to_owned();
+    let can_write = can_static_project_memo(project_id.clone(), AccessCtx::can_project_board_write);
+    let read_only = Signal::derive(move || !can_write.get());
 
     let patch = {
         let project_id = project_id.clone();
@@ -437,15 +440,19 @@ fn EditTaskFields(
                 <span class="overflow-hidden text-ellipsis">{move || lane_label.get()}</span>
             </span>
             <HeaderSaveStatus saves=saves />
-            <DeleteButton flow=delete label=Signal::derive(move || format!("Delete task {}", key.get())) />
+            <Show when=move || can_write.get()>
+                <DeleteButton flow=delete label=Signal::derive(move || format!("Delete task {}", key.get())) />
+            </Show>
         </header>
-        <DeleteConfirmBar
-            flow=delete
-            message=delete_message
-            confirm_label="Delete"
-            keep_label="Keep"
-            on_confirm=on_confirm_delete
-        />
+        <Show when=move || can_write.get()>
+            <DeleteConfirmBar
+                flow=delete
+                message=delete_message
+                confirm_label="Delete"
+                keep_label="Keep"
+                on_confirm=on_confirm_delete
+            />
+        </Show>
         <div class=BODY>
             <TitleField
                 source=TextSource::Synced(title)
@@ -454,6 +461,7 @@ fn EditTaskFields(
                 on_input_change=on_title_input
                 on_revert=on_title_revert
                 auto_focus=auto_focus
+                read_only=read_only
             />
             <div class="flex flex-col gap-3">
                 <TaskTypePicker
@@ -465,6 +473,7 @@ fn EditTaskFields(
                     })
                     save=saves.task_type
                     label_id=format!("board-inspector-type-{suffix}")
+                    read_only=read_only
                 />
                 <StatusPicker
                     current=status
@@ -475,6 +484,7 @@ fn EditTaskFields(
                     })
                     save=saves.status
                     label_id=format!("board-inspector-status-{suffix}")
+                    read_only=read_only
                 />
                 <TrackPicker
                     current=track
@@ -485,6 +495,7 @@ fn EditTaskFields(
                     })
                     save=saves.track
                     label_id=format!("board-inspector-track-{suffix}")
+                    read_only=read_only
                 />
                 <MilestonePicker
                     ctx=ctx
@@ -497,6 +508,7 @@ fn EditTaskFields(
                     })
                     save=saves.milestone
                     label_id=format!("board-inspector-milestone-{suffix}")
+                    read_only=read_only
                 />
             </div>
             <div class="flex flex-col gap-[20px]">
@@ -507,6 +519,7 @@ fn EditTaskFields(
                         save=saves.description
                         placeholder="Add task notes (Markdown)…"
                         input_id=format!("board-inspector-description-{suffix}")
+                        read_only=read_only
                     />
                 </div>
             </div>
@@ -570,6 +583,8 @@ fn EditMilestoneFields(
     let delete = DeleteFlow::new();
     let suffix = tab.dom_id_suffix();
     let project_id = tab.project_id().to_owned();
+    let can_write = can_static_project_memo(project_id.clone(), AccessCtx::can_project_board_write);
+    let read_only = Signal::derive(move || !can_write.get());
 
     let key = read_milestone(milestone, |milestone| milestone.key.clone());
     let title = {
@@ -661,15 +676,19 @@ fn EditMilestoneFields(
                 <span>"Milestone"</span>
             </span>
             <HeaderSaveStatus saves=saves />
-            <DeleteButton flow=delete label=Signal::derive(move || format!("Delete milestone {}", key.get())) />
+            <Show when=move || can_write.get()>
+                <DeleteButton flow=delete label=Signal::derive(move || format!("Delete milestone {}", key.get())) />
+            </Show>
         </header>
-        <DeleteConfirmBar
-            flow=delete
-            message=delete_message
-            confirm_label="Delete"
-            keep_label="Keep"
-            on_confirm=on_confirm_delete
-        />
+        <Show when=move || can_write.get()>
+            <DeleteConfirmBar
+                flow=delete
+                message=delete_message
+                confirm_label="Delete"
+                keep_label="Keep"
+                on_confirm=on_confirm_delete
+            />
+        </Show>
         <div class=BODY>
             <TitleField
                 source=TextSource::Synced(title)
@@ -677,12 +696,14 @@ fn EditMilestoneFields(
                 placeholder=UNTITLED_MILESTONE_LABEL
                 on_input_change=on_title_input
                 on_revert=on_title_revert
+                read_only=read_only
             />
             <DescriptionField
                 source=TextSource::Synced(description)
                 save=saves.description
                 placeholder="Add milestone notes (Markdown)…"
                 input_id=format!("board-inspector-description-{suffix}")
+                read_only=read_only
             />
             <MilestoneDraftSection ctx=ctx milestone_id=id />
             <MilestoneDependencySection ctx=ctx milestone_id=id />

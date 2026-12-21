@@ -10,6 +10,7 @@ use super::rows::{
     no_projects_match_message, project_matches,
 };
 use super::{SwitcherCtx, SwitcherDialog};
+use crate::access::AccessCtx;
 use crate::board_draft_modal::focus_element;
 use crate::icons::IconClose;
 use crate::sessions::SessionEntry;
@@ -152,6 +153,8 @@ fn AllProjectsDialog(ctx: SwitcherCtx) -> impl IntoView {
 
 #[component]
 fn AllSessionsDialog(ctx: SwitcherCtx) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
+    let can_scratch = Memo::new(move |_| access.is_some_and(AccessCtx::can_host_scratch_use));
     let query = RwSignal::new(String::new());
     let filter = RwSignal::new(SessionFilter::All);
     let count = Signal::derive(move || ctx.sessions.with(Vec::len));
@@ -167,16 +170,18 @@ fn AllSessionsDialog(ctx: SwitcherCtx) -> impl IntoView {
                             })
                         };
                         view! {
-                            <button
-                                type="button"
-                                role="radio"
-                                aria-checked=move || if filter.get() == option { "true" } else { "false" }
-                                class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5")
-                                on:click=move |_| filter.set(option)
-                            >
-                                <span>{option.label()}</span>
-                                <span class="font-mono text-[11px] text-text-faint">{matching}</span>
-                            </button>
+                            <Show when=move || option != SessionFilter::Scratch || can_scratch.get()>
+                                <button
+                                    type="button"
+                                    role="radio"
+                                    aria-checked=move || if filter.get() == option { "true" } else { "false" }
+                                    class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5")
+                                    on:click=move |_| filter.set(option)
+                                >
+                                    <span>{option.label()}</span>
+                                    <span class="font-mono text-[11px] text-text-faint">{matching}</span>
+                                </button>
+                            </Show>
                         }
                     })
                     .collect_view()}

@@ -16,6 +16,7 @@ use beamshift_contracts::{
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::access::AccessCtx;
 use crate::api;
 use crate::project_display::{default_project_worktree, find_tab_worktree};
 use crate::url_state::{Stage, UrlState};
@@ -26,6 +27,7 @@ pub use trigger::GitStatusTrigger;
 
 #[derive(Clone, Copy)]
 pub struct GitPanelDeps {
+    pub access: AccessCtx,
     pub url_state: ReadSignal<UrlState>,
     pub current_stage: Memo<Stage>,
     pub active_project_id: Memo<Option<String>>,
@@ -182,13 +184,24 @@ pub fn bind_coding_session_git_context(
 pub fn setup_git_panel(deps: GitPanelDeps) -> GitPanelCtx {
     let signals = PanelSignals::new();
     let in_sessions_stage = Memo::new(move |_| {
-        deps.current_stage.get() == Stage::Sessions && deps.active_project_id.with(Option::is_some)
+        deps.access.is_loaded()
+            && deps.current_stage.get() == Stage::Sessions
+            && deps.active_project_id.with(|pid| {
+                pid.as_deref()
+                    .is_some_and(|id| deps.access.can_project_files_read(id))
+            })
     });
     let worktree_id = derive_active_worktree_id(deps, signals.chat_worktree_id);
 
-    let load_diff = build_load_diff_callback(deps.active_project_id, worktree_id, signals);
-    let load_status =
-        build_load_status_callback(deps.active_project_id, worktree_id, signals, load_diff);
+    let load_diff =
+        build_load_diff_callback(deps.access, deps.active_project_id, worktree_id, signals);
+    let load_status = build_load_status_callback(
+        deps.access,
+        deps.active_project_id,
+        worktree_id,
+        signals,
+        load_diff,
+    );
     let on_sync = build_sync_callback(deps, worktree_id, signals, load_status, load_diff);
 
     wire_panel_effects(deps, in_sessions_stage, worktree_id, signals, load_status);
@@ -287,6 +300,7 @@ fn derive_active_worktree_id(
 }
 
 fn build_load_diff_callback(
+    access: AccessCtx,
     active_project_id: Memo<Option<String>>,
     worktree_id: Memo<Option<String>>,
     signals: PanelSignals,
@@ -306,6 +320,15 @@ fn build_load_diff_callback(
             signals.diff_loading.set(false);
             return;
         };
+        if !access
+            .with_resolved_untracked(|resolved| resolved.can_project_files_read(&pid))
+            .unwrap_or(false)
+        {
+            signals.diff.set(None);
+            signals.diff_error.set(None);
+            signals.diff_loading.set(false);
+            return;
+        }
         let wt_id = worktree_id.get_untracked();
         let silent = request.silent;
         if !silent {
@@ -350,6 +373,7 @@ fn build_load_diff_callback(
 }
 
 fn build_load_status_callback(
+    access: AccessCtx,
     active_project_id: Memo<Option<String>>,
     worktree_id: Memo<Option<String>>,
     signals: PanelSignals,
@@ -359,6 +383,12 @@ fn build_load_status_callback(
         let Some(pid) = active_project_id.get_untracked() else {
             return;
         };
+        if !access
+            .with_resolved_untracked(|resolved| resolved.can_project_files_read(&pid))
+            .unwrap_or(false)
+        {
+            return;
+        }
         let wt_id = worktree_id.get_untracked();
         let req = signals.status_req_seq.get_value().wrapping_add(1);
         signals.status_req_seq.set_value(req);
@@ -522,6 +552,9 @@ fn wire_panel_effects(
             if !in_sessions || pid.is_none() || project_changed {
                 signals.drawer_open.set(false);
                 signals.mobile_showing_diff.set(false);
+                if !in_sessions {
+                    signals.reset_for_target();
+                }
             }
             if target_changed {
                 signals.reset_for_target();

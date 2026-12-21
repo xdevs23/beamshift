@@ -5,6 +5,7 @@ use leptos::prelude::*;
 use web_sys::PointerEvent;
 
 use super::SwitcherCtx;
+use crate::access::AccessCtx;
 use crate::hotbar::HotbarCtx;
 use crate::icons::{IconCheck, IconChevronRight, IconPencil, IconSearch};
 use crate::project_display::{
@@ -67,7 +68,10 @@ pub fn MoreRow(label: String, fit: RowFit, on_open: Callback<()>) -> impl IntoVi
 
 #[component]
 pub fn ProjectRow(ctx: SwitcherCtx, project: ProjectRecord, fit: RowFit) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
     let hotbar = use_context::<HotbarCtx>();
+    let can_edit_id = project.id.clone();
+    let can_edit = Memo::new(move |_| access.is_some_and(|a| a.can_project_update(&can_edit_id)));
     let select_id = project.id.clone();
     let edit_target = project.clone();
     let active_id = project.id.clone();
@@ -128,15 +132,23 @@ pub fn ProjectRow(ctx: SwitcherCtx, project: ProjectRecord, fit: RowFit) -> impl
                     <IconCheck class="text-brand-text" />
                 </Show>
             </button>
-            <button
-                type="button"
-                class="w-8 h-8 max-md:w-10 max-md:h-10 flex-none grid place-items-center rounded-lg text-text-faint hover:bg-hover hover:text-text-strong transition-colors cursor-pointer"
-                title="Edit project"
-                aria-label=edit_label
-                on:click=move |_| ctx.edit_project_closing_dialog(edit_target.clone())
-            >
-                <IconPencil class="!w-3.5 !h-3.5" />
-            </button>
+            {
+                let edit_label = StoredValue::new(edit_label);
+                let edit_target = StoredValue::new(edit_target);
+                view! {
+                    <Show when=move || can_edit.get()>
+                        <button
+                            type="button"
+                            class="w-8 h-8 max-md:w-10 max-md:h-10 flex-none grid place-items-center rounded-lg text-text-faint hover:bg-hover hover:text-text-strong transition-colors cursor-pointer"
+                            title="Edit project"
+                            aria-label=edit_label.get_value()
+                            on:click=move |_| ctx.edit_project_closing_dialog(edit_target.get_value())
+                        >
+                            <IconPencil class="!w-3.5 !h-3.5" />
+                        </button>
+                    </Show>
+                }
+            }
         </div>
     }
 }

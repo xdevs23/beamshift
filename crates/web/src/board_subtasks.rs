@@ -8,6 +8,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
+use crate::access::{AccessCtx, can_project_memo};
 use crate::api;
 use crate::board_fields::{
     SaveError, SaveFailure, SaveIndicator, SaveState, SyncedText, TextRule, run_save,
@@ -60,6 +61,7 @@ pub fn SubtaskSection(
     parent_id: i64,
     task: Memo<Option<TaskRecord>>,
 ) -> impl IntoView {
+    let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
     let save = RwSignal::new(SaveState::Idle);
     let parent_status = Memo::new(move |_| task.with(|current| current.as_ref().map(|t| t.status)));
     let subtask_ids = Memo::new(move |_| {
@@ -106,11 +108,13 @@ pub fn SubtaskSection(
                     each=move || subtask_ids.get()
                     key=|id| *id
                     children=move |id| view! {
-                        <SubtaskRow ctx=ctx id=id task=task parent_status=parent_status save=save />
+                        <SubtaskRow ctx=ctx id=id task=task parent_status=parent_status save=save can_write=can_write />
                     }
                 />
             </ul>
-            <SubtaskAdder ctx=ctx parent_id=parent_id parent_status=parent_status />
+            <Show when=move || can_write.get()>
+                <SubtaskAdder ctx=ctx parent_id=parent_id parent_status=parent_status />
+            </Show>
             <SaveError state=save />
         </section>
     }
@@ -210,6 +214,7 @@ fn SubtaskRow(
     task: Memo<Option<TaskRecord>>,
     parent_status: Memo<Option<TaskStatusWire>>,
     save: RwSignal<SaveState>,
+    can_write: Memo<bool>,
 ) -> impl IntoView {
     let subtask = Memo::new(move |_| {
         task.with(|current| {
@@ -248,13 +253,15 @@ fn SubtaskRow(
         })
     });
     let is_done = Memo::new(move |_| status.get() == Some(TaskStatusWire::Done));
-    let can_change_status =
-        Memo::new(move |_| parent_status.get() == Some(TaskStatusWire::InProgress));
+    let can_change_status = Memo::new(move |_| {
+        can_write.get() && parent_status.get() == Some(TaskStatusWire::InProgress)
+    });
     let is_menu_open = Memo::new(move |_| {
         can_change_status.get() && ctx.menu.get() == BoardMenu::InspectorSubtaskStatus(id)
     });
-    let is_type_menu_open =
-        Memo::new(move |_| ctx.menu.get() == BoardMenu::InspectorSubtaskType(id));
+    let is_type_menu_open = Memo::new(move |_| {
+        can_write.get() && ctx.menu.get() == BoardMenu::InspectorSubtaskType(id)
+    });
     let status_tooltip = Memo::new(move |_| {
         let Some(parent) = parent_status.get() else {
             return String::new();
@@ -354,7 +361,7 @@ fn SubtaskRow(
             <span class="font-mono text-[12px] text-text-muted flex-none min-w-[34px]">{key}</span>
             <SubtaskFieldMenu
                 is_open=is_type_menu_open
-                disabled=Signal::stored(false)
+                disabled=Signal::derive(move || !can_write.get())
                 button_aria_label=Signal::derive(move || format!("Type for {}: {}", key(), task_type.get().display_label()))
                 button_title=Signal::derive(move || format!("{} — click to change type", task_type.get().display_label()))
                 listbox_aria_label=Signal::derive(move || format!("Type for {}", key()))
@@ -388,40 +395,60 @@ fn SubtaskRow(
                     format!("{INLINE_INPUT} {tone}")
                 }
                 aria-label=move || format!("Sub-task {}", key())
+                readonly=move || !can_write.get()
                 prop:value=move || title.shown()
-                on:focus=move |_| title.focus()
-                on:input=move |event| title.input(event_target_value(&event))
-                on:blur=move |_| commit_title()
-                on:keydown=move |event: KeyboardEvent| match event.key().as_str() {
-                    "Enter" => {
-                        event.prevent_default();
+                on:focus=move |_| {
+                    if can_write.get_untracked() {
+                        title.focus();
+                    }
+                }
+                on:input=move |event| {
+                    if can_write.get_untracked() {
+                        title.input(event_target_value(&event));
+                    }
+                }
+                on:blur=move |_| {
+                    if can_write.get_untracked() {
                         commit_title();
                     }
-                    "Escape" => {
-                        event.stop_propagation();
-                        title.revert();
+                }
+                on:keydown=move |event: KeyboardEvent| {
+                    if !can_write.get_untracked() {
+                        return;
                     }
-                    _ => {}
+                    match event.key().as_str() {
+                        "Enter" => {
+                            event.prevent_default();
+                            commit_title();
+                        }
+                        "Escape" => {
+                            event.stop_propagation();
+                            title.revert();
+                        }
+                        _ => {}
+                    }
                 }
             />
-            <button
-                type="button"
-                class=ROW_ACTION
-                aria-label=move || format!("Promote {} to task", key())
-                title="Promote to task"
-                on:click=promote
-            >
-                <IconCornerUpLeft class="!w-3.5 !h-3.5" />
-            </button>
-            <button
-                type="button"
-                class=ROW_ACTION
-                aria-label=move || format!("Delete {}", key())
-                title="Delete sub-task"
-                on:click=remove
-            >
-                <IconClose class="!w-3.5 !h-3.5" />
-            </button>
+            <Show when=move || can_write.get()>
+                <button
+                    type="button"
+                    class=ROW_ACTION
+                    aria-label=move || format!("Promote {} to task", key())
+                    title="Promote to task"
+                    on:click=promote
+                >
+                    <IconCornerUpLeft class="!w-3.5 !h-3.5" />
+                </button>
+                <button
+                    type="button"
+                    class=ROW_ACTION
+                    aria-label=move || format!("Delete {}", key())
+                    title="Delete sub-task"
+                    on:click=remove
+                >
+                    <IconClose class="!w-3.5 !h-3.5" />
+                </button>
+            </Show>
         </li>
     }
 }

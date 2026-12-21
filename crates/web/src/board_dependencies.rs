@@ -3,6 +3,7 @@
 use beamshift_contracts::CreateMilestoneDependencyRequest;
 use leptos::prelude::*;
 
+use crate::access::{AccessCtx, can_project_memo};
 use crate::api;
 use crate::board_fields::{SaveError, SaveIndicator, SaveState, run_save};
 use crate::board_links::{LinkedMilestone, downstream_milestones, upstream_milestones};
@@ -28,6 +29,7 @@ impl DependencySide {
 
 #[component]
 pub fn MilestoneDependencySection(ctx: BoardCtx, milestone_id: i64) -> impl IntoView {
+    let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
     let save = RwSignal::new(SaveState::Idle);
     let upstream = Memo::new(move |_| {
         ctx.snapshot.with(|current| {
@@ -52,11 +54,13 @@ pub fn MilestoneDependencySection(ctx: BoardCtx, milestone_id: i64) -> impl Into
             </div>
             <Show when=move || upstream.with(|list| !list.is_empty()) || downstream.with(|list| !list.is_empty())>
                 <dl class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3.5 gap-y-2 items-start">
-                    <DependencyChips ctx=ctx side=DependencySide::WaitsOn milestones=upstream save=save />
-                    <DependencyChips ctx=ctx side=DependencySide::Blocks milestones=downstream save=save />
+                    <DependencyChips ctx=ctx side=DependencySide::WaitsOn milestones=upstream save=save can_write=can_write />
+                    <DependencyChips ctx=ctx side=DependencySide::Blocks milestones=downstream save=save can_write=can_write />
                 </dl>
             </Show>
-            <DependencyAdder ctx=ctx milestone_id=milestone_id upstream=upstream save=save />
+            <Show when=move || can_write.get()>
+                <DependencyAdder ctx=ctx milestone_id=milestone_id upstream=upstream save=save />
+            </Show>
             <SaveError state=save />
         </section>
     }
@@ -68,13 +72,14 @@ fn DependencyChips(
     side: DependencySide,
     milestones: Memo<Vec<LinkedMilestone>>,
     save: RwSignal<SaveState>,
+    can_write: Memo<bool>,
 ) -> impl IntoView {
     view! {
         <Show when=move || milestones.with(|list| !list.is_empty())>
             <dt class="min-h-[30px] max-md:min-h-11 flex items-center text-[12.5px] text-text-muted">{side.label()}</dt>
             <dd class="flex flex-wrap gap-1.5 min-w-0">
                 {move || milestones.get().into_iter().map(|milestone| view! {
-                    <DependencyChip ctx=ctx side=side milestone=milestone save=save />
+                    <DependencyChip ctx=ctx side=side milestone=milestone save=save can_write=can_write />
                 }).collect_view()}
             </dd>
         </Show>
@@ -87,6 +92,7 @@ fn DependencyChip(
     side: DependencySide,
     milestone: LinkedMilestone,
     save: RwSignal<SaveState>,
+    can_write: Memo<bool>,
 ) -> impl IntoView {
     let LinkedMilestone {
         dependency_id,
@@ -122,15 +128,17 @@ fn DependencyChip(
                 {key}
             </button>
             <span class="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{title}</span>
-            <button
-                type="button"
-                class="w-6 h-6 max-md:w-11 max-md:h-11 grid place-items-center rounded-md flex-none text-text-muted hover:bg-active hover:text-text-strong cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
-                aria-label=remove_label.clone()
-                title=remove_label
-                on:click=move |_| run_save(save, api::delete_milestone_dependency(dependency_id))
-            >
-                <IconClose class="!w-3 !h-3" />
-            </button>
+            <Show when=move || can_write.get()>
+                <button
+                    type="button"
+                    class="w-6 h-6 max-md:w-11 max-md:h-11 grid place-items-center rounded-md flex-none text-text-muted hover:bg-active hover:text-text-strong cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                    aria-label=remove_label.clone()
+                    title=remove_label.clone()
+                    on:click=move |_| run_save(save, api::delete_milestone_dependency(dependency_id))
+                >
+                    <IconClose class="!w-3 !h-3" />
+                </button>
+            </Show>
         </span>
     }
 }

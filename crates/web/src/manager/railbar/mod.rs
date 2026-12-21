@@ -20,6 +20,7 @@ use leptos::html::Input;
 use leptos::prelude::*;
 use web_sys::{HtmlElement, HtmlInputElement};
 
+use crate::access::AccessCtx;
 use crate::chat_role::ChatSurfaceRole;
 use crate::manager::composer::ComposerPopover;
 use crate::manager::railbar::chat_list::ChatListProps;
@@ -300,21 +301,38 @@ fn derive_railbar_view(ctx: RailbarCtx, state: RailbarState) -> RailbarDerivedVi
     }
 }
 
-#[component]
-pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl IntoView {
-    let search_input_ref = NodeRef::<Input>::new();
-    let derived = derive_railbar_view(ctx, state);
+fn derive_session_import_action(
+    ctx: RailbarCtx,
+    state: RailbarState,
+) -> (Memo<bool>, Option<Callback<()>>) {
+    let access = use_context::<AccessCtx>();
     let session_import = use_context::<SessionImportCtx>();
-    let on_import_session = (ctx.role == ChatSurfaceRole::CodingSession)
+    let can_import = Memo::new(move |_| {
+        ctx.role == ChatSurfaceRole::CodingSession
+            && session_import.is_some()
+            && access.is_some_and(|a| a.can_project_vm_use(&ctx.project_id.get()))
+    });
+    let on_import = (ctx.role == ChatSurfaceRole::CodingSession)
         .then_some(session_import)
         .flatten()
         .map(|import_ctx| {
             Callback::new(move |()| {
+                if !can_import.get_untracked() {
+                    return;
+                }
                 ctx.actions().on_dismiss_stage_popovers.run(());
                 state.close_mobile_drawer(false);
                 import_ctx.open_sheet();
             })
         });
+    (can_import, on_import)
+}
+
+#[component]
+pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl IntoView {
+    let search_input_ref = NodeRef::<Input>::new();
+    let derived = derive_railbar_view(ctx, state);
+    let (can_import_session, on_import_session) = derive_session_import_action(ctx, state);
 
     let dock_cls = move || {
         let width_overflow = if state.collapsed.get() {
@@ -366,6 +384,7 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
                                 search_query: state.search_query,
                                 search_input_ref,
                                 on_new_chat: derived.on_new_chat,
+                                can_import_session,
                                 on_import_session,
                                 on_collapse: Callback::new(move |()| state.set_collapsed(true)),
                             }
@@ -382,6 +401,7 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
                         calendar_bounds: state.calendar_bounds.read_only(),
                         on_select: derived.on_select,
                         on_new_chat: derived.on_new_chat,
+                        can_import_session,
                         on_import_session,
                         on_expand: Callback::new(move |()| state.set_collapsed(false)),
                     }
@@ -397,6 +417,7 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
                 edit_mode: state.mobile_edit_mode,
                 trigger_ref: state.mobile_trigger_ref,
                 on_new_chat: derived.on_new_chat,
+                can_import_session,
                 on_import_session,
                 on_close: Callback::new(move |()| state.close_mobile_drawer(true)),
             }

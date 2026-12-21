@@ -7,6 +7,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlInputElement, KeyboardEvent, MouseEvent};
 
+use crate::access::AccessCtx;
 use crate::git_panel::GitStatusTrigger;
 use crate::icons::{
     IconBell, IconBellOff, IconCheck, IconChevronDown, IconClose, IconGitFork, IconMessageSquare,
@@ -54,6 +55,10 @@ pub(in crate::manager) fn StageUtilityBar(
 
     let has_unread = Memo::new(move |_| !state.unread_ids.with(HashSet::is_empty));
 
+    let access = use_context::<AccessCtx>();
+    let can_stop_vm =
+        Memo::new(move |_| access.is_some_and(|a| a.can_project_vm_stop(&ctx.project_id.get())));
+
     let close_siblings_for_vm_control = Callback::new(move |()| {
         state.close_mobile_drawer(false);
         if let Some(session_controls) = ctx.session_controls() {
@@ -85,10 +90,12 @@ pub(in crate::manager) fn StageUtilityBar(
             />
 
             <div class="inline-flex items-center gap-1.5 flex-none">
-                <OwningVmControl
-                    ctx=owning_vm
-                    on_before_action=close_siblings_for_vm_control
-                />
+                <Show when=move || can_stop_vm.get()>
+                    <OwningVmControl
+                        ctx=owning_vm
+                        on_before_action=close_siblings_for_vm_control
+                    />
+                </Show>
                 <RegenerateTitleButton
                     ctx=ctx
                     state=state

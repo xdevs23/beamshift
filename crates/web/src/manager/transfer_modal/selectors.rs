@@ -8,6 +8,7 @@ use super::a11y::{
     focus_radio_in_group, handle_radiogroup_keydown, radio_tabindex, step_radio_index,
 };
 use super::{DestinationKind, TransferFormState, TransferMode};
+use crate::access::AccessCtx;
 use crate::icons::{IconArrowRight, IconCheck, IconFolder, IconFolderPlus, IconGitFork};
 use crate::project_display::{ProjectSubtitleRow, project_hover_title, project_subtitle};
 use crate::styles::{ROW_BTN, SEGMENT_GROUP, SEGMENT_OPTION};
@@ -98,6 +99,8 @@ pub(super) fn DestinationSelector(
     st: TransferFormState,
     selectable_projects: Memo<Vec<ProjectRecord>>,
 ) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
+    let can_create_project = Memo::new(move |_| access.is_some_and(AccessCtx::can_projects_create));
     let has_existing = Memo::new(move |_| !selectable_projects.with(Vec::is_empty));
 
     view! {
@@ -124,11 +127,12 @@ pub(super) fn DestinationSelector(
                     on:keydown=move |event| {
                         let submitting = st.submitting.get_untracked();
                         let existing_ok = has_existing.get_untracked();
+                        let create_ok = can_create_project.get_untracked();
                         handle_radiogroup_keydown(
                             &event,
                             &DESTINATIONS,
                             0,
-                            |idx| !submitting && (idx != 0 || existing_ok),
+                            |idx| !submitting && (idx != 0 || existing_ok) && (idx != 1 || create_ok),
                             |next| {
                                 st.form_error.set(None);
                                 st.destination.set(next);
@@ -139,43 +143,45 @@ pub(super) fn DestinationSelector(
                     <IconFolder class="!w-3.5 !h-3.5" />
                     <span>"Existing project"</span>
                 </button>
-                <button
-                    type="button"
-                    role="radio"
-                    tabindex=move || {
-                        radio_tabindex(st.destination.get() == DestinationKind::NewProject)
-                    }
-                    aria-checked=move || {
-                        if st.destination.get() == DestinationKind::NewProject {
-                            "true"
-                        } else {
-                            "false"
+                <Show when=move || can_create_project.get()>
+                    <button
+                        type="button"
+                        role="radio"
+                        tabindex=move || {
+                            radio_tabindex(st.destination.get() == DestinationKind::NewProject)
                         }
-                    }
-                    disabled=move || st.submitting.get()
-                    class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5 px-2")
-                    on:click=move |_| {
-                        st.form_error.set(None);
-                        st.destination.set(DestinationKind::NewProject);
-                    }
-                    on:keydown=move |event| {
-                        let submitting = st.submitting.get_untracked();
-                        let existing_ok = has_existing.get_untracked();
-                        handle_radiogroup_keydown(
-                            &event,
-                            &DESTINATIONS,
-                            1,
-                            |idx| !submitting && (idx != 0 || existing_ok),
-                            |next| {
-                                st.form_error.set(None);
-                                st.destination.set(next);
-                            },
-                        );
-                    }
-                >
-                    <IconFolderPlus class="!w-3.5 !h-3.5" />
-                    <span>"New project"</span>
-                </button>
+                        aria-checked=move || {
+                            if st.destination.get() == DestinationKind::NewProject {
+                                "true"
+                            } else {
+                                "false"
+                            }
+                        }
+                        disabled=move || st.submitting.get()
+                        class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5 px-2")
+                        on:click=move |_| {
+                            st.form_error.set(None);
+                            st.destination.set(DestinationKind::NewProject);
+                        }
+                        on:keydown=move |event| {
+                            let submitting = st.submitting.get_untracked();
+                            let existing_ok = has_existing.get_untracked();
+                            handle_radiogroup_keydown(
+                                &event,
+                                &DESTINATIONS,
+                                1,
+                                |idx| !submitting && (idx != 0 || existing_ok),
+                                |next| {
+                                    st.form_error.set(None);
+                                    st.destination.set(next);
+                                },
+                            );
+                        }
+                    >
+                        <IconFolderPlus class="!w-3.5 !h-3.5" />
+                        <span>"New project"</span>
+                    </button>
+                </Show>
             </div>
         </div>
     }
@@ -192,6 +198,11 @@ pub(super) fn ExistingProjectList(
             role="radiogroup"
             aria-label="Target project"
         >
+            <Show when=move || selectable_projects.with(Vec::is_empty)>
+                <p class="px-2.5 py-3 text-[12.5px] text-text-muted text-center">
+                    "No other projects available."
+                </p>
+            </Show>
             <For each=move || selectable_projects.get() key=|project| project.id.clone() let:project>
                 {
                     let pid = project.id.clone();

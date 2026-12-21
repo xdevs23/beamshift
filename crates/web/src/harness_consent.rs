@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{HarnessConsentEntryDto, HarnessId};
+use beamshift_contracts::{HarnessConsentEntryDto, HarnessConsentResponse, HarnessId};
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -8,6 +8,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{EventTarget, KeyboardEvent};
 
+use crate::access::{AccessCtx, ResolvedAccess};
 use crate::api::{self, ClientApiError};
 use crate::board_draft_modal::focus_element;
 use crate::icons::IconLock;
@@ -21,6 +22,7 @@ pub struct PendingUnlock {
 
 #[derive(Clone, Copy)]
 struct HarnessConsentInner {
+    access: AccessCtx,
     entries: RwSignal<Vec<HarnessConsentEntryDto>>,
     loaded: RwSignal<bool>,
     pending_unlock: RwSignal<Option<PendingUnlock>>,
@@ -35,8 +37,13 @@ pub struct HarnessConsentCtx(StoredValue<HarnessConsentInner, LocalStorage>);
 
 impl HarnessConsentCtx {
     #[must_use]
-    pub fn new(set_catalog_rev: WriteSignal<u64>, show_toast: Callback<(String, bool)>) -> Self {
+    pub fn new(
+        access: AccessCtx,
+        set_catalog_rev: WriteSignal<u64>,
+        show_toast: Callback<(String, bool)>,
+    ) -> Self {
         Self(StoredValue::new_local(HarnessConsentInner {
+            access,
             entries: RwSignal::new(Vec::new()),
             loaded: RwSignal::new(false),
             pending_unlock: RwSignal::new(None),
@@ -175,7 +182,20 @@ impl HarnessConsentCtx {
                     callback.run(());
                 }
             }
-            UnlockDecision::OpenDialog => self.open_unlock_dialog(harness, on_allowed),
+            UnlockDecision::OpenDialog => {
+                let can_manage = inner
+                    .access
+                    .with_resolved_untracked(ResolvedAccess::can_host_harnesses_manage)
+                    .unwrap_or(false);
+                if can_manage {
+                    self.open_unlock_dialog(harness, on_allowed);
+                } else {
+                    inner.show_toast.run((
+                        String::from("You do not have permission to allow proprietary harnesses."),
+                        true,
+                    ));
+                }
+            }
             UnlockDecision::Ignore => {}
         }
     }
@@ -215,6 +235,23 @@ impl HarnessConsentCtx {
         false
     }
 
+    fn store_entries(&self, response: HarnessConsentResponse, bump_catalog: bool) {
+        let inner = self.inner();
+        if inner.entries.try_set(response.harnesses).is_some() {
+            return;
+        }
+        if !inner.loaded.is_disposed() {
+            inner.loaded.set(true);
+        }
+        if bump_catalog {
+            self.bump_catalog_rev();
+        }
+    }
+
+    pub fn apply_response(&self, response: HarnessConsentResponse) {
+        self.store_entries(response, true);
+    }
+
     fn bump_catalog_rev(&self) {
         let set_catalog_rev = self.inner().set_catalog_rev;
         if !set_catalog_rev.is_disposed() {
@@ -251,9 +288,7 @@ impl HarnessConsentCtx {
             }
             match outcome {
                 Ok(response) => {
-                    inner.entries.set(response.harnesses);
-                    inner.loaded.set(true);
-                    ctx.bump_catalog_rev();
+                    ctx.apply_response(response);
                     inner.pending_unlock.set(None);
                     ctx.clear_return_focus();
                     if let Some(callback) = on_allowed {
@@ -305,6 +340,9 @@ pub fn setup_harness_consent_loader(catalog_rev: ReadSignal<u64>, ctx: HarnessCo
     let req_seq = RwSignal::new(0_u64);
     let loader = Effect::new(move |_| {
         catalog_rev.track();
+        if !ctx.inner().access.is_loaded() {
+            return;
+        }
         let request = req_seq.get_untracked().wrapping_add(1);
         req_seq.set(request);
         spawn_local(async move {
@@ -313,15 +351,7 @@ pub fn setup_harness_consent_loader(catalog_rev: ReadSignal<u64>, ctx: HarnessCo
                 return;
             }
             match fetched {
-                Ok(response) => {
-                    let inner = ctx.inner();
-                    if inner.entries.try_set(response.harnesses).is_some() {
-                        return;
-                    }
-                    if !inner.loaded.is_disposed() {
-                        inner.loaded.set(true);
-                    }
-                }
+                Ok(response) => ctx.store_entries(response, false),
                 Err(err) => {
                     leptos::logging::warn!("could not load harness consent policy: {err}");
                 }

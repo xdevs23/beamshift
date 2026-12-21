@@ -6,6 +6,7 @@ use super::rows::{
     EmptyNote, HAIRLINE, MoreRow, PANE_SCROLL, ProjectRow, RowFit, SectionHead, SessionRow,
 };
 use super::{PaneEntry, SwitcherCtx, SwitcherDialog, SwitcherPane};
+use crate::access::AccessCtx;
 use crate::icons::IconPlus;
 
 const FOOTER_BUTTON: &str = "flex-1 min-w-0 min-h-9 max-md:min-h-11 px-2.5 py-2 rounded-[9px] flex items-center gap-2 text-[13px] font-medium text-brand-text whitespace-nowrap hover:bg-hover focus-visible:bg-hover focus-visible:outline-none transition-colors cursor-pointer";
@@ -80,27 +81,52 @@ pub fn MainPane(ctx: SwitcherCtx) -> impl IntoView {
                 .into_any()
             }}
         </div>
-        <div class=HAIRLINE></div>
-        <div class="flex-none flex items-center gap-0.5">
-            <button
-                type="button"
-                data-nav=""
-                class=FOOTER_BUTTON
-                on:click=move |_| ctx.add_project.run(())
-            >
-                <IconPlus class="!w-3.5 !h-3.5" />
-                <span class="truncate">"Add project"</span>
-            </button>
-            <span class="w-px h-4 mx-0.5 flex-none bg-border-strong" aria-hidden="true"></span>
-            <button
-                type="button"
-                data-nav=""
-                class=FOOTER_BUTTON
-                on:click=move |_| ctx.go(SwitcherPane::ChooseProject, PaneEntry::Forward)
-            >
-                <IconPlus class="!w-3.5 !h-3.5" />
-                <span class="truncate">"New session"</span>
-            </button>
-        </div>
+        <MainPaneFooter ctx=ctx />
+    }
+}
+
+#[component]
+fn MainPaneFooter(ctx: SwitcherCtx) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
+    let can_add_project = Memo::new(move |_| access.is_some_and(AccessCtx::can_projects_create));
+    let can_new_session = Memo::new(move |_| {
+        access.is_some_and(|a| {
+            a.can_host_scratch_use()
+                || a.can_any_project(&["project", "vm"], "use")
+                || a.can_any_project(&["project", "shell"], "local")
+        })
+    });
+
+    view! {
+        <Show when=move || can_add_project.get() || can_new_session.get()>
+            <div class=HAIRLINE></div>
+            <div class="flex-none flex items-center gap-0.5">
+                <Show when=move || can_add_project.get()>
+                    <button
+                        type="button"
+                        data-nav=""
+                        class=FOOTER_BUTTON
+                        on:click=move |_| ctx.add_project.run(())
+                    >
+                        <IconPlus class="!w-3.5 !h-3.5" />
+                        <span class="truncate">"Add project"</span>
+                    </button>
+                </Show>
+                <Show when=move || can_add_project.get() && can_new_session.get()>
+                    <span class="w-px h-4 mx-0.5 flex-none bg-border-strong" aria-hidden="true"></span>
+                </Show>
+                <Show when=move || can_new_session.get()>
+                    <button
+                        type="button"
+                        data-nav=""
+                        class=FOOTER_BUTTON
+                        on:click=move |_| ctx.go(SwitcherPane::ChooseProject, PaneEntry::Forward)
+                    >
+                        <IconPlus class="!w-3.5 !h-3.5" />
+                        <span class="truncate">"New session"</span>
+                    </button>
+                </Show>
+            </div>
+        </Show>
     }
 }

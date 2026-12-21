@@ -16,6 +16,7 @@ pub(super) struct MobileDrawerProps {
     pub(super) edit_mode: RwSignal<bool>,
     pub(super) trigger_ref: NodeRef<Button>,
     pub(super) on_new_chat: Callback<()>,
+    pub(super) can_import_session: Memo<bool>,
     pub(super) on_import_session: Option<Callback<()>>,
     pub(super) on_close: Callback<()>,
 }
@@ -95,18 +96,20 @@ pub(super) fn MobileChatDrawer(props: MobileDrawerProps, list: ChatListProps) ->
                     <IconPlus class="!w-[14px] !h-[14px] flex-none" />
                     <span class="truncate">"New chat"</span>
                 </button>
-                {props.on_import_session.map(|on_import| {
-                    view! {
-                        <button
-                            type="button"
-                            class="h-10 px-3 rounded-[9px] bg-transparent hover:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] inline-flex items-center justify-center gap-1.5 text-[12.5px] font-[540] text-text hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
-                            on:click=move |_| on_import.run(())
-                        >
-                            <IconArrowDown class="!w-3.5 !h-3.5" />
-                            <span>"Import"</span>
-                        </button>
-                    }
-                })}
+                <Show when=move || props.can_import_session.get()>
+                    {props.on_import_session.map(|on_import| {
+                        view! {
+                            <button
+                                type="button"
+                                class="h-10 px-3 rounded-[9px] bg-transparent hover:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] inline-flex items-center justify-center gap-1.5 text-[12.5px] font-[540] text-text hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                                on:click=move |_| on_import.run(())
+                            >
+                                <IconArrowDown class="!w-3.5 !h-3.5" />
+                                <span>"Import"</span>
+                            </button>
+                        }
+                    })}
+                </Show>
             </div>
             <div class="relative flex-1 min-h-0 flex flex-col">
                 <ChatListView props=list />

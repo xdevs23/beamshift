@@ -21,6 +21,8 @@
     {"component": "IconRadar", "lucide_name": "radar"},
     {"component": "IconSun", "lucide_name": "sun"},
     {"component": "IconMoon", "lucide_name": "moon"},
+    {"component": "IconSunMoon", "lucide_name": "sun-moon"},
+    {"component": "IconSettings", "lucide_name": "settings"},
     {"component": "IconMonitor", "lucide_name": "monitor"},
     {"component": "IconStop", "lucide_name": "square"},
     {"component": "IconSquareDashed", "lucide_name": "square-dashed"},

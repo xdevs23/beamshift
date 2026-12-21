@@ -1,0 +1,991 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod general_panels;
+mod links_panel;
+mod logic;
+mod roles_panel;
+
+use std::collections::HashMap;
+
+use beamshift_contracts::{AccessLinkDto, AccessLinkStatusWire, ProjectRecord, RoleSummaryDto};
+use leptos::html;
+use leptos::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::access::{AccessCtx, ResolvedAccess};
+use crate::api;
+use crate::dom_events::update_rim_pointer;
+use crate::drawer_shell::{COPY_FEEDBACK_MS, setup_modal_drawer_focus_and_keys_with_escape};
+use crate::harness_consent::HarnessConsentCtx;
+use crate::icons::{
+    IconClose, IconLink, IconSearch, IconSettings, IconShield, IconSlidersHorizontal, IconSunMoon,
+};
+use crate::theme::ThemeMode;
+
+use general_panels::{AppearancePanel, HarnessesPanel};
+use links_panel::LinksPanel;
+use roles_panel::RolesPanel;
+
+const MOBILE_SHEET_BREAKPOINT_PX: f64 = 820.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    Roles,
+    Links,
+    #[default]
+    Appearance,
+    Harnesses,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SettingsPopover {
+    #[default]
+    None,
+    ScopePicker(i64),
+    RolePicker,
+    TtlPicker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfirmAction {
+    DeleteRole(i64),
+    RevokeLink(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MintedLinkSecret {
+    pub url: String,
+    pub ttl_label: Option<&'static str>,
+    pub missing_origin: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SettingsExtra {
+    roles_loading: RwSignal<bool>,
+    roles_error: RwSignal<Option<String>>,
+    links_loading: RwSignal<bool>,
+    links_error: RwSignal<Option<String>>,
+    minted_urls: RwSignal<HashMap<i64, MintedLinkSecret>>,
+    newly_minted_id: RwSignal<Option<i64>>,
+    open_popover: RwSignal<SettingsPopover>,
+    confirm_action: RwSignal<Option<ConfirmAction>>,
+    new_role_open: RwSignal<bool>,
+    new_role_name: RwSignal<String>,
+    roles_req_seq: RwSignal<u64>,
+    links_req_seq: RwSignal<u64>,
+    access_rev: ReadSignal<u64>,
+    projects: Memo<Vec<ProjectRecord>>,
+    theme: ReadSignal<ThemeMode>,
+    set_theme: WriteSignal<ThemeMode>,
+    harness_consent: HarnessConsentCtx,
+    show_toast: Callback<(String, bool)>,
+    on_close_overlays: Callback<()>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SettingsCtx {
+    pub open: RwSignal<bool>,
+    pub section: RwSignal<SettingsSection>,
+    pub mobile_detail_open: RwSignal<bool>,
+    pub selected_role_id: RwSignal<Option<i64>>,
+    pub selected_link_id: RwSignal<Option<i64>>,
+    pub link_create_open: RwSignal<bool>,
+    pub search_query: RwSignal<String>,
+    pub roles: RwSignal<Vec<RoleSummaryDto>>,
+    pub links: RwSignal<Vec<AccessLinkDto>>,
+    pub access: AccessCtx,
+    extra: StoredValue<SettingsExtra>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SettingsInit {
+    pub access: AccessCtx,
+    pub access_rev: ReadSignal<u64>,
+    pub projects: Memo<Vec<ProjectRecord>>,
+    pub theme: ReadSignal<ThemeMode>,
+    pub set_theme: WriteSignal<ThemeMode>,
+    pub harness_consent: HarnessConsentCtx,
+    pub show_toast: Callback<(String, bool)>,
+    pub on_close_overlays: Callback<()>,
+}
+
+impl SettingsCtx {
+    #[must_use]
+    pub fn new(init: SettingsInit) -> Self {
+        let extra = StoredValue::new(SettingsExtra {
+            roles_loading: RwSignal::new(false),
+            roles_error: RwSignal::new(None),
+            links_loading: RwSignal::new(false),
+            links_error: RwSignal::new(None),
+            minted_urls: RwSignal::new(HashMap::new()),
+            newly_minted_id: RwSignal::new(None),
+            open_popover: RwSignal::new(SettingsPopover::None),
+            confirm_action: RwSignal::new(None),
+            new_role_open: RwSignal::new(false),
+            new_role_name: RwSignal::new(String::new()),
+            roles_req_seq: RwSignal::new(0),
+            links_req_seq: RwSignal::new(0),
+            access_rev: init.access_rev,
+            projects: init.projects,
+            theme: init.theme,
+            set_theme: init.set_theme,
+            harness_consent: init.harness_consent,
+            show_toast: init.show_toast,
+            on_close_overlays: init.on_close_overlays,
+        });
+        Self {
+            open: RwSignal::new(false),
+            section: RwSignal::new(SettingsSection::Appearance),
+            mobile_detail_open: RwSignal::new(false),
+            selected_role_id: RwSignal::new(None),
+            selected_link_id: RwSignal::new(None),
+            link_create_open: RwSignal::new(false),
+            search_query: RwSignal::new(String::new()),
+            roles: RwSignal::new(Vec::new()),
+            links: RwSignal::new(Vec::new()),
+            access: init.access,
+            extra,
+        }
+    }
+
+    pub(super) fn roles_loading(self) -> RwSignal<bool> {
+        self.extra.with_value(|e| e.roles_loading)
+    }
+
+    pub(super) fn roles_error(self) -> RwSignal<Option<String>> {
+        self.extra.with_value(|e| e.roles_error)
+    }
+
+    pub(super) fn links_loading(self) -> RwSignal<bool> {
+        self.extra.with_value(|e| e.links_loading)
+    }
+
+    pub(super) fn links_error(self) -> RwSignal<Option<String>> {
+        self.extra.with_value(|e| e.links_error)
+    }
+
+    pub(super) fn minted_urls(self) -> RwSignal<HashMap<i64, MintedLinkSecret>> {
+        self.extra.with_value(|e| e.minted_urls)
+    }
+
+    pub(super) fn newly_minted_id(self) -> RwSignal<Option<i64>> {
+        self.extra.with_value(|e| e.newly_minted_id)
+    }
+
+    pub(super) fn open_popover(self) -> RwSignal<SettingsPopover> {
+        self.extra.with_value(|e| e.open_popover)
+    }
+
+    pub(super) fn confirm_action(self) -> RwSignal<Option<ConfirmAction>> {
+        self.extra.with_value(|e| e.confirm_action)
+    }
+
+    pub(super) fn new_role_open(self) -> RwSignal<bool> {
+        self.extra.with_value(|e| e.new_role_open)
+    }
+
+    pub(super) fn new_role_name(self) -> RwSignal<String> {
+        self.extra.with_value(|e| e.new_role_name)
+    }
+
+    pub(super) fn clear_transient_ui(self) {
+        let pop = self.open_popover();
+        if !pop.is_disposed() {
+            pop.set(SettingsPopover::None);
+        }
+        let confirm = self.confirm_action();
+        if !confirm.is_disposed() {
+            confirm.set(None);
+        }
+        let new_role = self.new_role_open();
+        if !new_role.is_disposed() {
+            new_role.set(false);
+        }
+        let new_role_name = self.new_role_name();
+        if !new_role_name.is_disposed() {
+            new_role_name.set(String::new());
+        }
+    }
+
+    pub(super) fn clear_all_minted_secrets(self) {
+        let minted_urls = self.minted_urls();
+        if !minted_urls.is_disposed() && !minted_urls.with_untracked(HashMap::is_empty) {
+            minted_urls.set(HashMap::new());
+        }
+        let newly_minted = self.newly_minted_id();
+        if !newly_minted.is_disposed() && newly_minted.with_untracked(Option::is_some) {
+            newly_minted.set(None);
+        }
+    }
+
+    pub(super) fn projects(self) -> Memo<Vec<ProjectRecord>> {
+        self.extra.with_value(|e| e.projects)
+    }
+
+    pub(super) fn theme(self) -> ReadSignal<ThemeMode> {
+        self.extra.with_value(|e| e.theme)
+    }
+
+    pub(super) fn set_theme(self) -> WriteSignal<ThemeMode> {
+        self.extra.with_value(|e| e.set_theme)
+    }
+
+    pub(super) fn harness_consent(self) -> HarnessConsentCtx {
+        self.extra.with_value(|e| e.harness_consent)
+    }
+
+    pub(super) fn show_toast(self) -> Callback<(String, bool)> {
+        self.extra.with_value(|e| e.show_toast)
+    }
+
+    pub fn toggle(self) {
+        if self.open.get_untracked() {
+            self.close();
+        } else {
+            self.open_default();
+        }
+    }
+
+    pub fn open_default(self) {
+        self.extra.with_value(|e| e.on_close_overlays).run(());
+        let preferred = self.default_section_untracked();
+        let current = self.section.get_untracked();
+        if !self.is_section_permitted_untracked(current)
+            || (current == SettingsSection::Appearance && preferred != SettingsSection::Appearance)
+        {
+            self.section.set(preferred);
+        }
+        self.mobile_detail_open.set(false);
+        self.link_create_open.set(false);
+        self.search_query.set(String::new());
+        self.clear_transient_ui();
+        self.open.set(true);
+    }
+
+    pub fn close(self) {
+        self.open.set(false);
+        self.mobile_detail_open.set(false);
+        self.link_create_open.set(false);
+        self.clear_transient_ui();
+        self.clear_all_minted_secrets();
+    }
+
+    fn is_section_permitted_untracked(self, section: SettingsSection) -> bool {
+        match section {
+            SettingsSection::Roles => self
+                .access
+                .with_resolved_untracked(ResolvedAccess::can_access_roles_read)
+                .unwrap_or(false),
+            SettingsSection::Links => self
+                .access
+                .with_resolved_untracked(ResolvedAccess::can_access_links_read)
+                .unwrap_or(false),
+            SettingsSection::Appearance => true,
+            SettingsSection::Harnesses => self
+                .access
+                .with_resolved_untracked(ResolvedAccess::can_host_harnesses_manage)
+                .unwrap_or(false),
+        }
+    }
+
+    fn default_section_untracked(self) -> SettingsSection {
+        if self.is_section_permitted_untracked(SettingsSection::Roles) {
+            SettingsSection::Roles
+        } else if self.is_section_permitted_untracked(SettingsSection::Links) {
+            SettingsSection::Links
+        } else {
+            SettingsSection::Appearance
+        }
+    }
+
+    pub fn reload_roles(self) {
+        let can_read = self
+            .access
+            .with_resolved_untracked(|a| a.can_access_roles_read() || a.can_access_links_read())
+            .unwrap_or(false);
+        if !can_read {
+            return;
+        }
+        let roles_req_seq = self.extra.with_value(|e| e.roles_req_seq);
+        let roles_loading = self.roles_loading();
+        let roles_error = self.roles_error();
+        let seq = roles_req_seq.get_untracked().wrapping_add(1);
+        roles_req_seq.set(seq);
+        roles_loading.set(true);
+        roles_error.set(None);
+        spawn_local(async move {
+            let fetched = api::list_roles().await;
+            if roles_req_seq.try_get_untracked() != Some(seq) {
+                return;
+            }
+            if !roles_loading.is_disposed() {
+                roles_loading.set(false);
+            }
+            match fetched {
+                Ok(list) => {
+                    if self.roles.is_disposed() {
+                        return;
+                    }
+                    let keep_selected = self
+                        .selected_role_id
+                        .get_untracked()
+                        .and_then(|id| list.iter().any(|r| r.id == id).then_some(id));
+                    if keep_selected.is_none() {
+                        let first = list
+                            .iter()
+                            .find(|r| !r.immutable)
+                            .or_else(|| list.first())
+                            .map(|r| r.id);
+                        self.selected_role_id.set(first);
+                    }
+                    self.roles.set(list);
+                }
+                Err(err) => {
+                    if !roles_error.is_disposed() {
+                        roles_error.set(Some(err.to_string()));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn reload_links(self) {
+        let can_read = self
+            .access
+            .with_resolved_untracked(ResolvedAccess::can_access_links_read)
+            .unwrap_or(false);
+        if !can_read {
+            return;
+        }
+        let links_req_seq = self.extra.with_value(|e| e.links_req_seq);
+        let links_loading = self.links_loading();
+        let links_error = self.links_error();
+        let seq = links_req_seq.get_untracked().wrapping_add(1);
+        links_req_seq.set(seq);
+        links_loading.set(true);
+        links_error.set(None);
+        spawn_local(async move {
+            let fetched = api::list_access_links().await;
+            if links_req_seq.try_get_untracked() != Some(seq) {
+                return;
+            }
+            if !links_loading.is_disposed() {
+                links_loading.set(false);
+            }
+            match fetched {
+                Ok(list) => {
+                    if self.links.is_disposed() {
+                        return;
+                    }
+                    let keep_selected = self
+                        .selected_link_id
+                        .get_untracked()
+                        .and_then(|id| list.iter().any(|l| l.id == id).then_some(id));
+                    if keep_selected.is_none() {
+                        self.selected_link_id.set(list.first().map(|l| l.id));
+                    }
+                    self.links.set(list);
+                }
+                Err(err) => {
+                    if !links_error.is_disposed() {
+                        links_error.set(Some(err.to_string()));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn upsert_role(self, role: RoleSummaryDto) {
+        if self.roles.is_disposed() {
+            return;
+        }
+        self.roles.update(
+            |list| match list.iter_mut().find(|existing| existing.id == role.id) {
+                Some(existing) => *existing = role,
+                None => list.push(role),
+            },
+        );
+    }
+
+    pub fn remove_role(self, role_id: i64) {
+        if self.roles.is_disposed() {
+            return;
+        }
+        let mut next_selected = None;
+        self.roles.update(|list| {
+            list.retain(|role| role.id != role_id);
+            next_selected = list.first().map(|r| r.id);
+        });
+        if self.selected_role_id.get_untracked() == Some(role_id) {
+            self.selected_role_id.set(next_selected);
+        }
+    }
+
+    pub fn upsert_link(self, link: AccessLinkDto) {
+        if self.links.is_disposed() {
+            return;
+        }
+        self.links.update(
+            |list| match list.iter_mut().find(|existing| existing.id == link.id) {
+                Some(existing) => *existing = link,
+                None => list.insert(0, link),
+            },
+        );
+    }
+
+    pub(super) fn remember_minted_secret(self, link_id: i64, secret: MintedLinkSecret) {
+        let minted_urls = self.minted_urls();
+        if minted_urls.is_disposed() {
+            return;
+        }
+        minted_urls.update(|map| {
+            map.extend([(link_id, secret)]);
+        });
+    }
+
+    pub fn clear_minted_url(self, link_id: i64) {
+        let minted_urls = self.minted_urls();
+        if minted_urls.is_disposed() {
+            return;
+        }
+        minted_urls.update(|map| {
+            map.retain(|id, _| *id != link_id);
+        });
+        let newly_minted = self.newly_minted_id();
+        if !newly_minted.is_disposed() && newly_minted.get_untracked() == Some(link_id) {
+            newly_minted.set(None);
+        }
+    }
+}
+
+pub(super) fn flash_saved_indicator(signal: RwSignal<Option<i64>>, id: i64) {
+    if signal.is_disposed() {
+        return;
+    }
+    signal.set(Some(id));
+    if let Some(window) = web_sys::window() {
+        let clear = Closure::once_into_js(move || {
+            if !signal.is_disposed() && signal.get_untracked() == Some(id) {
+                signal.set(None);
+            }
+        });
+        if let Err(err) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            clear.unchecked_ref(),
+            COPY_FEEDBACK_MS,
+        ) {
+            web_sys::console::warn_2(&"saved hint clear timer failed".into(), &err);
+        }
+    }
+}
+
+#[component]
+pub(super) fn SettingsProgressRail(active: Signal<bool>) -> impl IntoView {
+    view! {
+        <div class=move || {
+            if active.get() {
+                "bs-progress-rail is-indeterminate flex-none"
+            } else {
+                "bs-progress-rail flex-none !bg-transparent"
+            }
+        }>
+            <div class="bs-progress-fill"></div>
+        </div>
+    }
+}
+
+#[component]
+pub(super) fn SettingsErrorBanner(
+    error: RwSignal<Option<String>>,
+    #[prop(default = "")] class: &'static str,
+) -> impl IntoView {
+    let cls = if class.is_empty() {
+        String::from(
+            "bs-rim-left flex items-center justify-between gap-2.5 px-3 py-2 text-[12.5px] text-danger-text",
+        )
+    } else {
+        format!(
+            "bs-rim-left flex items-center justify-between gap-2.5 px-3 py-2 text-[12.5px] text-danger-text {class}"
+        )
+    };
+    view! {
+        <Show when=move || error.with(Option::is_some)>
+            <div
+                class=cls.clone()
+                data-tone="failed"
+                role="alert"
+                on:pointermove=move |event| update_rim_pointer(&event)
+            >
+                <span class="min-w-0 break-words">
+                    {move || error.get().unwrap_or_default()}
+                </span>
+                <button
+                    type="button"
+                    class="bs-settings-icon-btn !w-6 !h-6"
+                    aria-label="Dismiss error"
+                    on:click=move |_| error.set(None)
+                >
+                    <IconClose class="!w-3 !h-3" />
+                </button>
+            </div>
+        </Show>
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NavSectionItem {
+    section: SettingsSection,
+    label: &'static str,
+    group_is_access: bool,
+}
+
+#[component]
+pub fn SettingsCornerButton(ctx: SettingsCtx) -> impl IntoView {
+    let is_open = Memo::new(move |_| ctx.open.get());
+    view! {
+        <button
+            type="button"
+            class="settings-corner-btn"
+            title="Settings"
+            aria-label=move || if is_open.get() { "Close settings" } else { "Open settings" }
+            aria-expanded=move || if is_open.get() { "true" } else { "false" }
+            on:pointermove=move |event| update_rim_pointer(&event)
+            on:click=move |event| {
+                event.stop_propagation();
+                ctx.toggle();
+            }
+        >
+            <IconSettings />
+        </button>
+    }
+}
+
+fn is_narrow_mobile_sheet() -> bool {
+    web_sys::window()
+        .and_then(|win| win.inner_width().ok())
+        .and_then(|w| w.as_f64())
+        .is_some_and(|w| w <= MOBILE_SHEET_BREAKPOINT_PX)
+}
+
+fn derive_visible_sections(ctx: SettingsCtx) -> Memo<Vec<NavSectionItem>> {
+    Memo::new(move |_| {
+        let mut sections = Vec::with_capacity(4);
+        if ctx.access.can_access_roles_read() {
+            sections.push(NavSectionItem {
+                section: SettingsSection::Roles,
+                label: "Roles",
+                group_is_access: true,
+            });
+        }
+        if ctx.access.can_access_links_read() {
+            sections.push(NavSectionItem {
+                section: SettingsSection::Links,
+                label: "Access links",
+                group_is_access: true,
+            });
+        }
+        sections.push(NavSectionItem {
+            section: SettingsSection::Appearance,
+            label: "Appearance",
+            group_is_access: false,
+        });
+        if ctx.access.can_host_harnesses_manage() {
+            sections.push(NavSectionItem {
+                section: SettingsSection::Harnesses,
+                label: "Harnesses",
+                group_is_access: false,
+            });
+        }
+        sections
+    })
+}
+
+fn setup_settings_effects(
+    ctx: SettingsCtx,
+    is_open: Memo<bool>,
+    visible_sections: Memo<Vec<NavSectionItem>>,
+) {
+    let reconcile_section = Effect::new(move |_| {
+        let allowed = visible_sections.get();
+        let current = ctx.section.get_untracked();
+        if !allowed.iter().any(|item| item.section == current)
+            && let Some(first) = allowed.first()
+        {
+            ctx.section.set(first.section);
+        }
+    });
+    on_cleanup(move || reconcile_section.stop());
+
+    let access_rev = ctx.extra.with_value(|e| e.access_rev);
+    let data_loader = Effect::new(move |_| {
+        let open = is_open.get();
+        let loaded = ctx.access.is_loaded();
+        access_rev.track();
+        if !open || !loaded {
+            return;
+        }
+        let (can_roles, can_links) = ctx
+            .access
+            .with_resolved_untracked(|resolved| {
+                (
+                    resolved.can_access_roles_read(),
+                    resolved.can_access_links_read(),
+                )
+            })
+            .unwrap_or((false, false));
+        if can_roles || can_links {
+            ctx.reload_roles();
+        }
+        if can_links {
+            ctx.reload_links();
+        }
+    });
+    on_cleanup(move || data_loader.stop());
+}
+
+fn build_settings_escape_handler(ctx: SettingsCtx) -> Callback<(), bool> {
+    Callback::new(move |()| {
+        let had_popover = ctx.open_popover().get_untracked() != SettingsPopover::None;
+        let had_confirm = ctx.confirm_action().with_untracked(Option::is_some);
+        if had_popover || had_confirm {
+            ctx.open_popover().set(SettingsPopover::None);
+            ctx.confirm_action().set(None);
+            return true;
+        }
+        if ctx.new_role_open().get_untracked() {
+            ctx.new_role_open().set(false);
+            ctx.new_role_name().set(String::new());
+            return true;
+        }
+        if is_narrow_mobile_sheet() && ctx.mobile_detail_open.get_untracked() {
+            ctx.mobile_detail_open.set(false);
+            ctx.link_create_open.set(false);
+            ctx.clear_all_minted_secrets();
+            return true;
+        }
+        false
+    })
+}
+
+#[component]
+pub fn SettingsModal(ctx: SettingsCtx) -> impl IntoView {
+    let dialog_ref = NodeRef::<html::Aside>::new();
+    let close_btn_ref = NodeRef::<html::Button>::new();
+    let is_open = Memo::new(move |_| ctx.open.get());
+
+    let on_close = Callback::new(move |()| ctx.close());
+    let on_escape = build_settings_escape_handler(ctx);
+
+    setup_modal_drawer_focus_and_keys_with_escape(
+        is_open,
+        on_close,
+        Some(on_escape),
+        dialog_ref,
+        close_btn_ref,
+    );
+
+    let visible_sections = derive_visible_sections(ctx);
+    setup_settings_effects(ctx, is_open, visible_sections);
+
+    let active_link_count = Memo::new(move |_| {
+        ctx.links.with(|list| {
+            list.iter()
+                .filter(|link| link.status == AccessLinkStatusWire::Active)
+                .count()
+        })
+    });
+    let role_count = Memo::new(move |_| ctx.roles.with(Vec::len));
+    let enabled_harness_count = Memo::new(move |_| {
+        ctx.harness_consent()
+            .entries()
+            .into_iter()
+            .filter(|entry| !entry.nonfree || entry.allowed)
+            .count()
+    });
+    let on_select = Callback::new(move |next: SettingsSection| {
+        ctx.section.set(next);
+        ctx.mobile_detail_open.set(false);
+        ctx.link_create_open.set(false);
+        ctx.search_query.set(String::new());
+        ctx.clear_transient_ui();
+        ctx.clear_all_minted_secrets();
+    });
+
+    view! {
+        <Show when=move || is_open.get()>
+            <div class="bs-settings-scrim" on:click=move |_| ctx.close()>
+                <aside
+                    node_ref=dialog_ref
+                    class=move || {
+                        if ctx.mobile_detail_open.get() {
+                            "bs-glass-sheet bs-settings-sheet is-mobile-detail"
+                        } else {
+                            "bs-glass-sheet bs-settings-sheet"
+                        }
+                    }
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="Settings"
+                    tabindex="-1"
+                    on:click=move |event| {
+                        event.stop_propagation();
+                        if ctx.open_popover().get_untracked() != SettingsPopover::None {
+                            ctx.open_popover().set(SettingsPopover::None);
+                        }
+                        if ctx.confirm_action().with_untracked(Option::is_some) {
+                            ctx.confirm_action().set(None);
+                        }
+                    }
+                >
+                    <SettingsModalHeader ctx=ctx close_btn_ref=close_btn_ref />
+                    <SettingsMobileStrip
+                        ctx=ctx
+                        visible_sections=visible_sections
+                        role_count=role_count
+                        active_link_count=active_link_count
+                        enabled_harness_count=enabled_harness_count
+                        on_select=on_select
+                    />
+                    <div class="bs-settings-body">
+                        <SettingsNavRail
+                            ctx=ctx
+                            visible_sections=visible_sections
+                            role_count=role_count
+                            active_link_count=active_link_count
+                            enabled_harness_count=enabled_harness_count
+                            on_select=on_select
+                        />
+                        <div class="bs-settings-stage">
+                            {move || match ctx.section.get() {
+                                SettingsSection::Roles => view! { <RolesPanel ctx=ctx /> }.into_any(),
+                                SettingsSection::Links => view! { <LinksPanel ctx=ctx /> }.into_any(),
+                                SettingsSection::Harnesses => view! { <HarnessesPanel ctx=ctx /> }.into_any(),
+                                SettingsSection::Appearance => view! { <AppearancePanel ctx=ctx /> }.into_any(),
+                            }}
+                        </div>
+                    </div>
+                </aside>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn SettingsModalHeader(ctx: SettingsCtx, close_btn_ref: NodeRef<html::Button>) -> impl IntoView {
+    let show_search = Memo::new(move |_| {
+        matches!(
+            ctx.section.get(),
+            SettingsSection::Roles | SettingsSection::Links
+        )
+    });
+    view! {
+        <header class="bs-settings-head">
+            <div class="flex items-center gap-[9px] min-w-0">
+                <IconSettings />
+                <h1 class="font-display m-0 text-[16px] font-[650] text-text-strong">
+                    "Settings"
+                </h1>
+            </div>
+
+            <div class="flex items-center gap-2 min-w-0">
+                <Show when=move || show_search.get()>
+                    <label class="bs-search-field w-[clamp(124px,18vw,192px)]">
+                        <IconSearch class="!w-3 !h-3 text-text-faint" />
+                        <input
+                            type="search"
+                            placeholder=move || match ctx.section.get() {
+                                SettingsSection::Roles => "Filter roles",
+                                SettingsSection::Links => "Filter links",
+                                SettingsSection::Appearance | SettingsSection::Harnesses => "Filter",
+                            }
+                            prop:value=move || ctx.search_query.get()
+                            on:input=move |event| ctx.search_query.set(event_target_value(&event))
+                        />
+                    </label>
+                </Show>
+                <button
+                    node_ref=close_btn_ref
+                    type="button"
+                    class="bs-settings-icon-btn"
+                    aria-label="Close settings"
+                    on:click=move |_| ctx.close()
+                >
+                    <IconClose />
+                </button>
+            </div>
+        </header>
+    }
+}
+
+#[component]
+fn SettingsMobileStrip(
+    ctx: SettingsCtx,
+    visible_sections: Memo<Vec<NavSectionItem>>,
+    role_count: Memo<usize>,
+    active_link_count: Memo<usize>,
+    enabled_harness_count: Memo<usize>,
+    on_select: Callback<SettingsSection>,
+) -> impl IntoView {
+    view! {
+        <div class="bs-settings-mobile-strip">
+            <div class="board-hscroll-row">
+                <div class="bs-seg-well" role="tablist" aria-label="Settings sections">
+                    {move || visible_sections.get().into_iter().map(|item| {
+                        let target = item.section;
+                        view! {
+                            <button
+                                type="button"
+                                role="tab"
+                                class="bs-seg-btn"
+                                aria-selected=move || if ctx.section.get() == target { "true" } else { "false" }
+                                on:click=move |_| on_select.run(target)
+                            >
+                                {section_icon(target, "!w-3 !h-3")}
+                                <span>{item.label}</span>
+                                <SectionBadge
+                                    section=target
+                                    role_count=role_count
+                                    active_link_count=active_link_count
+                                    enabled_harness_count=enabled_harness_count
+                                />
+                            </button>
+                        }
+                    }).collect_view()}
+                </div>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn SettingsNavRail(
+    ctx: SettingsCtx,
+    visible_sections: Memo<Vec<NavSectionItem>>,
+    role_count: Memo<usize>,
+    active_link_count: Memo<usize>,
+    enabled_harness_count: Memo<usize>,
+    on_select: Callback<SettingsSection>,
+) -> impl IntoView {
+    view! {
+        <nav class="bs-settings-nav-rail" aria-label="Settings sections">
+            {move || {
+                let all = visible_sections.get();
+                let access_items: Vec<NavSectionItem> = all
+                    .iter()
+                    .copied()
+                    .filter(|item| item.group_is_access)
+                    .collect();
+                let general_items: Vec<NavSectionItem> = all
+                    .iter()
+                    .copied()
+                    .filter(|item| !item.group_is_access)
+                    .collect();
+                let show_sep = !access_items.is_empty() && !general_items.is_empty();
+                view! {
+                    <>
+                        {access_items.into_iter().map(|item| view! {
+                            <RailNavButton
+                                ctx=ctx
+                                item=item
+                                role_count=role_count
+                                active_link_count=active_link_count
+                                enabled_harness_count=enabled_harness_count
+                                on_select=on_select
+                            />
+                        }).collect_view()}
+                        {show_sep.then(|| view! {
+                            <div class="bs-settings-rail-sep" aria-hidden="true"></div>
+                        })}
+                        {general_items.into_iter().map(|item| view! {
+                            <RailNavButton
+                                ctx=ctx
+                                item=item
+                                role_count=role_count
+                                active_link_count=active_link_count
+                                enabled_harness_count=enabled_harness_count
+                                on_select=on_select
+                            />
+                        }).collect_view()}
+                    </>
+                }
+            }}
+        </nav>
+    }
+}
+
+#[component]
+fn RailNavButton(
+    ctx: SettingsCtx,
+    item: NavSectionItem,
+    role_count: Memo<usize>,
+    active_link_count: Memo<usize>,
+    enabled_harness_count: Memo<usize>,
+    on_select: Callback<SettingsSection>,
+) -> impl IntoView {
+    let target = item.section;
+    let is_selected = Memo::new(move |_| ctx.section.get() == target);
+
+    view! {
+        <button
+            type="button"
+            class="bs-rim-row bs-settings-rail-btn"
+            data-tone=move || if is_selected.get() { "info" } else { "neutral" }
+            aria-current=move || is_selected.get().then_some("page")
+            on:pointermove=move |event| update_rim_pointer(&event)
+            on:click=move |_| on_select.run(target)
+        >
+            <span class="inline-flex items-center gap-2 min-w-0">
+                {section_icon(target, "!w-3.5 !h-3.5")}
+                <span class="truncate">{item.label}</span>
+            </span>
+            <SectionBadge
+                section=target
+                role_count=role_count
+                active_link_count=active_link_count
+                enabled_harness_count=enabled_harness_count
+            />
+        </button>
+    }
+}
+
+#[component]
+fn SectionBadge(
+    section: SettingsSection,
+    role_count: Memo<usize>,
+    active_link_count: Memo<usize>,
+    enabled_harness_count: Memo<usize>,
+) -> impl IntoView {
+    match section {
+        SettingsSection::Roles => view! {
+            <span class="bs-gauge-pill">{move || role_count.get()}</span>
+        }
+        .into_any(),
+        SettingsSection::Links => view! {
+            <span class=move || {
+                if active_link_count.get() > 0 {
+                    "bs-gauge-pill is-done"
+                } else {
+                    "bs-gauge-pill"
+                }
+            }>
+                {move || active_link_count.get()}
+            </span>
+        }
+        .into_any(),
+        SettingsSection::Harnesses => view! {
+            <span class="bs-gauge-pill">{move || enabled_harness_count.get()}</span>
+        }
+        .into_any(),
+        SettingsSection::Appearance => ().into_any(),
+    }
+}
+
+fn section_icon(section: SettingsSection, class: &'static str) -> AnyView {
+    match section {
+        SettingsSection::Roles => view! { <IconShield class=class /> }.into_any(),
+        SettingsSection::Links => view! { <IconLink class=class /> }.into_any(),
+        SettingsSection::Appearance => view! { <IconSunMoon class=class /> }.into_any(),
+        SettingsSection::Harnesses => view! { <IconSlidersHorizontal class=class /> }.into_any(),
+    }
+}

@@ -8,6 +8,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{DragEvent, KeyboardEvent, Node, PointerEvent};
 
+use crate::access::{AccessCtx, can_project_memo};
 use crate::api;
 use crate::board_card_meta::CardMeta;
 use crate::board_draft_badge::{DraftStatusButton, PILL_ROOMY};
@@ -138,56 +139,32 @@ pub fn LaneSection(
                     .is_some_and(|view| view.visible_count() == 0)
             })
     });
-    let lane_name = move || {
+    let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
+    let lane_name = Signal::derive(move || {
         view_of_lane.with(|current| {
             current
                 .as_ref()
                 .and_then(|view| view.header.as_ref())
                 .map_or_else(|| String::from("Unassigned"), |header| header.key.clone())
         })
-    };
+    });
 
     view! {
         <section
             class="mt-5 pt-3.5 border-t border-divider first:mt-3 first:pt-0 first:border-t-0"
-            aria-label=lane_name
+            aria-label=move || lane_name.get()
         >
-            <div class="flex items-center gap-2.5 min-h-11 pb-1.5 pr-1 max-md:flex-wrap max-md:gap-x-2 max-md:gap-y-1 max-md:py-1 max-md:pr-0">
-                <button
-                    type="button"
-                    class=LANE_ICON_BTN
-                    aria-expanded=move || if is_collapsed.get() { "false" } else { "true" }
-                    aria-label=move || format!("{} {}", if is_collapsed.get() { "Expand" } else { "Collapse" }, lane_name())
-                    on:click=move |_| {
-                        collapsed.update(|set| {
-                            if !set.remove(&lane) {
-                                set.extend([lane]);
-                            }
-                        });
-                    }
-                >
-                    {move || if is_collapsed.get() {
-                        view! { <IconChevronRight /> }.into_any()
-                    } else {
-                        view! { <IconChevronDown /> }.into_any()
-                    }}
-                </button>
-                <LaneTitle ctx=ctx lane=lane view_of_lane=view_of_lane />
-                <LaneDependencyBadge view_of_lane=view_of_lane />
-                <LaneReviewButton ctx=ctx view_of_lane=view_of_lane />
-                <span class="flex-1 max-md:hidden"></span>
-                <LaneProgress view_of_lane=view_of_lane />
-                <button
-                    type="button"
-                    class=format!("{LANE_ICON_BTN} max-md:order-3 !w-7 !h-7 max-md:!w-11 max-md:!h-11 !rounded-[7px] text-text bg-surface shadow-[inset_0_0_0_1px_var(--border)] hover:bg-surface-hi disabled:opacity-45")
-                    disabled=move || creating_task.get()
-                    aria-label=move || format!("Add task to {}", lane_name())
-                    title="Add task"
-                    on:click=move |_| on_create_task.run(lane.milestone_id())
-                >
-                    <IconPlus class="!w-3.5 !h-3.5 max-md:!w-4 max-md:!h-4" />
-                </button>
-            </div>
+            <LaneHeader
+                ctx=ctx
+                lane=lane
+                view_of_lane=view_of_lane
+                lane_name=lane_name
+                is_collapsed=is_collapsed
+                collapsed=collapsed
+                can_write=can_write
+                creating_task=creating_task
+                on_create_task=on_create_task
+            />
             {move || {
                 if is_collapsed.get() {
                     view! { <CollapsedCells view_of_lane=view_of_lane phone_status=phone_status /> }.into_any()
@@ -219,6 +196,60 @@ pub fn LaneSection(
                 }
             }}
         </section>
+    }
+}
+
+#[component]
+fn LaneHeader(
+    ctx: BoardCtx,
+    lane: LaneKey,
+    view_of_lane: Memo<Option<LaneView>>,
+    lane_name: Signal<String>,
+    is_collapsed: Memo<bool>,
+    collapsed: RwSignal<HashSet<LaneKey>>,
+    can_write: Memo<bool>,
+    creating_task: RwSignal<bool>,
+    on_create_task: Callback<Option<i64>>,
+) -> impl IntoView {
+    view! {
+        <div class="flex items-center gap-2.5 min-h-11 pb-1.5 pr-1 max-md:flex-wrap max-md:gap-x-2 max-md:gap-y-1 max-md:py-1 max-md:pr-0">
+            <button
+                type="button"
+                class=LANE_ICON_BTN
+                aria-expanded=move || if is_collapsed.get() { "false" } else { "true" }
+                aria-label=move || format!("{} {}", if is_collapsed.get() { "Expand" } else { "Collapse" }, lane_name.get())
+                on:click=move |_| {
+                    collapsed.update(|set| {
+                        if !set.remove(&lane) {
+                            set.extend([lane]);
+                        }
+                    });
+                }
+            >
+                {move || if is_collapsed.get() {
+                    view! { <IconChevronRight /> }.into_any()
+                } else {
+                    view! { <IconChevronDown /> }.into_any()
+                }}
+            </button>
+            <LaneTitle ctx=ctx lane=lane view_of_lane=view_of_lane />
+            <LaneDependencyBadge view_of_lane=view_of_lane />
+            <LaneReviewButton ctx=ctx view_of_lane=view_of_lane />
+            <span class="flex-1 max-md:hidden"></span>
+            <LaneProgress view_of_lane=view_of_lane />
+            <Show when=move || can_write.get()>
+                <button
+                    type="button"
+                    class=format!("{LANE_ICON_BTN} max-md:order-3 !w-7 !h-7 max-md:!w-11 max-md:!h-11 !rounded-[7px] text-text bg-surface shadow-[inset_0_0_0_1px_var(--border)] hover:bg-surface-hi disabled:opacity-45")
+                    disabled=move || creating_task.get()
+                    aria-label=move || format!("Add task to {}", lane_name.get())
+                    title="Add task"
+                    on:click=move |_| on_create_task.run(lane.milestone_id())
+                >
+                    <IconPlus class="!w-3.5 !h-3.5 max-md:!w-4 max-md:!h-4" />
+                </button>
+            </Show>
+        </div>
     }
 }
 
@@ -617,6 +648,7 @@ fn TaskCard(
     let is_selected = Memo::new(move |_| ctx.is_item_selected(BoardItem::Task(id)));
     let is_open = Memo::new(move |_| ctx.is_item_open(BoardItem::Task(id)));
     let live_title = Memo::new(move |_| ctx.live_title(BoardItem::Task(id)));
+    let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
     let is_dragging = Memo::new(move |_| drag.dragging.get() == Some(id));
     let open = move || ctx.open_item(BoardItem::Task(id));
 
@@ -644,7 +676,7 @@ fn TaskCard(
             data-selected=move || if is_selected.get() { "true" } else { "false" }
             role="button"
             tabindex="0"
-            draggable="true"
+            draggable=move || if can_write.get() { "true" } else { "false" }
             aria-label=move || {
                 let live = live_title.get();
                 card.with(|current| current.as_ref().map(|card| {
@@ -670,6 +702,10 @@ fn TaskCard(
                 }
             }
             on:dragstart=move |event: DragEvent| {
+                if !can_write.get_untracked() {
+                    event.prevent_default();
+                    return;
+                }
                 let Some(transfer) = event.data_transfer() else {
                     event.prevent_default();
                     return;

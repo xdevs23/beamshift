@@ -4,6 +4,7 @@ use beamshift_contracts::{CreateTaskRelationRequest, TaskRelationKindWire};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::access::{AccessCtx, can_project_memo};
 use crate::api;
 use crate::board_fields::{SaveError, SaveFailure, SaveIndicator, SaveState, run_save};
 use crate::board_links::{
@@ -17,6 +18,7 @@ use crate::styles::{
 
 #[component]
 pub fn TaskRelationSection(ctx: BoardCtx, task_id: i64) -> impl IntoView {
+    let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
     let save = RwSignal::new(SaveState::Idle);
     let rows = Memo::new(move |_| {
         ctx.snapshot.with(|current| {
@@ -34,17 +36,24 @@ pub fn TaskRelationSection(ctx: BoardCtx, task_id: i64) -> impl IntoView {
             </div>
             <Show when=move || rows.with(|rows| !rows.is_empty())>
                 <ul class="flex flex-col gap-0.5">
-                    {move || rows.get().into_iter().map(|row| view! { <RelationRowItem ctx=ctx row=row save=save /> }).collect_view()}
+                    {move || rows.get().into_iter().map(|row| view! { <RelationRowItem ctx=ctx row=row save=save can_write=can_write /> }).collect_view()}
                 </ul>
             </Show>
-            <RelationAdder ctx=ctx task_id=task_id save=save />
+            <Show when=move || can_write.get()>
+                <RelationAdder ctx=ctx task_id=task_id save=save />
+            </Show>
             <SaveError state=save />
         </section>
     }
 }
 
 #[component]
-fn RelationRowItem(ctx: BoardCtx, row: RelationRow, save: RwSignal<SaveState>) -> impl IntoView {
+fn RelationRowItem(
+    ctx: BoardCtx,
+    row: RelationRow,
+    save: RwSignal<SaveState>,
+    can_write: Memo<bool>,
+) -> impl IntoView {
     let RelationRow {
         relation_id,
         label,
@@ -65,15 +74,17 @@ fn RelationRowItem(ctx: BoardCtx, row: RelationRow, save: RwSignal<SaveState>) -
                 {other.key}
             </button>
             <span class="flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[13px] text-text">{other.title}</span>
-            <button
-                type="button"
-                class=ROW_ACTION
-                aria-label=remove_label.clone()
-                title=remove_label
-                on:click=move |_| run_save(save, api::delete_task_relation(relation_id))
-            >
-                <IconClose class="!w-3.5 !h-3.5" />
-            </button>
+            <Show when=move || can_write.get()>
+                <button
+                    type="button"
+                    class=ROW_ACTION
+                    aria-label=remove_label.clone()
+                    title=remove_label.clone()
+                    on:click=move |_| run_save(save, api::delete_task_relation(relation_id))
+                >
+                    <IconClose class="!w-3.5 !h-3.5" />
+                </button>
+            </Show>
         </li>
     }
 }

@@ -7,6 +7,7 @@ use beamshift_contracts::{
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::access::AccessCtx;
 use crate::api;
 use crate::icons::{
     IconArrowLeft, IconArrowUp, IconChevronRight, IconClose, IconFile, IconFolder, IconFolderPlus,
@@ -424,6 +425,8 @@ fn BrowserToolbar(
     on_navigate: Callback<String>,
     on_back: Callback<()>,
 ) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
+    let can_mkdir = Memo::new(move |_| access.is_some_and(AccessCtx::can_host_fs_mkdir));
     let can_go_back = move || !st.history.get().is_empty();
     let parent_path = move || st.listing.get().and_then(|data| data.parent_path);
 
@@ -465,19 +468,21 @@ fn BrowserToolbar(
                 >
                     <IconArrowUp />
                 </button>
-                <button
-                    type="button"
-                    class=format!("{NAV_BTN} {COARSE_TOUCH_TARGET}")
-                    title="New folder"
-                    aria-label="New folder"
-                    aria-expanded=move || if st.new_folder.with(NewFolderForm::is_open) { "true" } else { "false" }
-                    disabled=move || {
-                        st.listing.with(Option::is_none) || st.new_folder.with(NewFolderForm::is_creating)
-                    }
-                    on:click=move |_| st.new_folder.update(NewFolderForm::toggle)
-                >
-                    <IconFolderPlus />
-                </button>
+                <Show when=move || can_mkdir.get()>
+                    <button
+                        type="button"
+                        class=format!("{NAV_BTN} {COARSE_TOUCH_TARGET}")
+                        title="New folder"
+                        aria-label="New folder"
+                        aria-expanded=move || if st.new_folder.with(NewFolderForm::is_open) { "true" } else { "false" }
+                        disabled=move || {
+                            st.listing.with(Option::is_none) || st.new_folder.with(NewFolderForm::is_creating)
+                        }
+                        on:click=move |_| st.new_folder.update(NewFolderForm::toggle)
+                    >
+                        <IconFolderPlus />
+                    </button>
+                </Show>
             </div>
 
             {move || if st.editing_path.get() {
@@ -910,7 +915,19 @@ fn setup_reset_effects(st: BrowserState) {
 
 #[component]
 fn ProjectDeleteControls(st: BrowserState, on_delete: Callback<bool>) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
+    let can_delete = Memo::new(move |_| {
+        st.url_state.with(|state| {
+            state
+                .edit_project
+                .as_deref()
+                .is_some_and(|id| access.is_some_and(|a| a.can_project_delete(id)))
+        })
+    });
     move || {
+        if !can_delete.get() {
+            return ().into_any();
+        }
         match st.delete_confirm.get() {
         DeleteConfirmState::Idle => view! {
             <button

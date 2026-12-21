@@ -10,6 +10,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{Event, KeyboardEvent};
 
+use crate::access::{AccessCtx, can_project_memo};
 use crate::api::{self, ClientApiError};
 use crate::board_draft_badge::{DraftKindIcon, DraftStatusButton, PILL_COMPACT};
 use crate::board_draft_index::{DraftIndex, describe_draft, kind_label};
@@ -111,6 +112,7 @@ fn DraftSection(
     rows: Memo<Vec<DraftRow>>,
     unit: Signal<Option<DraftUnit>>,
 ) -> impl IntoView {
+    let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
     let removal = RwSignal::new(SaveState::Idle);
     let attaching = RwSignal::new(false);
 
@@ -125,32 +127,39 @@ fn DraftSection(
                     <For
                         each=move || rows.get()
                         key=|row| (row.draft.id, row.draft.status, row.draft.updated_at)
-                        children=move |row| view! { <DraftRowItem ctx=ctx row=row removal=removal /> }
+                        children=move |row| view! { <DraftRowItem ctx=ctx row=row removal=removal can_write=can_write /> }
                     />
                 </ul>
             </Show>
             <SaveError state=removal />
-            <Show
-                when=move || attaching.get()
-                fallback=move || view! {
-                    <button
-                        type="button"
-                        class="self-start inline-flex items-center gap-2 min-h-9 max-md:min-h-11 px-1.5 rounded-lg text-[13px] text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
-                        on:click=move |_| attaching.set(true)
-                    >
-                        <IconPlus class="!w-3.5 !h-3.5" />
-                        "Attach draft"
-                    </button>
-                }
-            >
-                <AttachDraftForm unit=unit attaching=attaching />
+            <Show when=move || can_write.get()>
+                <Show
+                    when=move || attaching.get()
+                    fallback=move || view! {
+                        <button
+                            type="button"
+                            class="self-start inline-flex items-center gap-2 min-h-9 max-md:min-h-11 px-1.5 rounded-lg text-[13px] text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                            on:click=move |_| attaching.set(true)
+                        >
+                            <IconPlus class="!w-3.5 !h-3.5" />
+                            "Attach draft"
+                        </button>
+                    }
+                >
+                    <AttachDraftForm unit=unit attaching=attaching />
+                </Show>
             </Show>
         </section>
     }
 }
 
 #[component]
-fn DraftRowItem(ctx: BoardCtx, row: DraftRow, removal: RwSignal<SaveState>) -> impl IntoView {
+fn DraftRowItem(
+    ctx: BoardCtx,
+    row: DraftRow,
+    removal: RwSignal<SaveState>,
+    can_write: Memo<bool>,
+) -> impl IntoView {
     let DraftRow { draft, subtask_key } = row;
     let draft_id = draft.id;
     let description = describe_draft(&draft);
@@ -186,15 +195,17 @@ fn DraftRowItem(ctx: BoardCtx, row: DraftRow, removal: RwSignal<SaveState>) -> i
                 size=PILL_COMPACT
                 on_open=Callback::new(move |()| ctx.open_draft(draft_id))
             />
-            <button
-                type="button"
-                class=ROW_ACTION
-                aria-label=remove_label.clone()
-                title=remove_label
-                on:click=move |_| run_save(removal, api::delete_draft(draft_id))
-            >
-                <IconTrash class="!w-3.5 !h-3.5" />
-            </button>
+            <Show when=move || can_write.get()>
+                <button
+                    type="button"
+                    class=ROW_ACTION
+                    aria-label=remove_label.clone()
+                    title=remove_label.clone()
+                    on:click=move |_| run_save(removal, api::delete_draft(draft_id))
+                >
+                    <IconTrash class="!w-3.5 !h-3.5" />
+                </button>
+            </Show>
         </li>
     }
 }

@@ -22,6 +22,7 @@ pub(super) struct DockExpandedProps {
     pub(super) search_query: RwSignal<String>,
     pub(super) search_input_ref: NodeRef<Input>,
     pub(super) on_new_chat: Callback<()>,
+    pub(super) can_import_session: Memo<bool>,
     pub(super) on_import_session: Option<Callback<()>>,
     pub(super) on_collapse: Callback<()>,
 }
@@ -137,7 +138,7 @@ fn DockControls(props: DockExpandedProps) -> impl IntoView {
                 >
                     <IconPlus class="!w-[14px] !h-[14px] flex-none" />
                     <span class="truncate">"New chat"</span>
-                    <Show when=move || props.on_import_session.is_none()>
+                    <Show when=move || !props.can_import_session.get()>
                         <span
                             class="ml-auto min-w-[19px] h-[19px] px-[5px] rounded-[5px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--dock-border)] font-mono text-[10.5px] font-medium text-text-muted grid place-items-center"
                             aria-hidden="true"
@@ -146,19 +147,21 @@ fn DockControls(props: DockExpandedProps) -> impl IntoView {
                         </span>
                     </Show>
                 </button>
-                {props.on_import_session.map(|on_import| {
-                    view! {
-                        <button
-                            type="button"
-                            title="Import a CLI session into headless chat"
-                            class="h-[35px] px-2.5 rounded-[9px] bg-transparent hover:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] inline-flex items-center justify-center gap-[5px] text-[12.4px] font-[540] text-text hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-                            on:click=move |_| on_import.run(())
-                        >
-                            <IconArrowDown class="!w-[13.5px] !h-[13.5px]" />
-                            <span>"Import"</span>
-                        </button>
-                    }
-                })}
+                <Show when=move || props.can_import_session.get()>
+                    {props.on_import_session.map(|on_import| {
+                        view! {
+                            <button
+                                type="button"
+                                title="Import a CLI session into headless chat"
+                                class="h-[35px] px-2.5 rounded-[9px] bg-transparent hover:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] inline-flex items-center justify-center gap-[5px] text-[12.4px] font-[540] text-text hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                                on:click=move |_| on_import.run(())
+                            >
+                                <IconArrowDown class="!w-[13.5px] !h-[13.5px]" />
+                                <span>"Import"</span>
+                            </button>
+                        }
+                    })}
+                </Show>
             </div>
 
             <Show when=move || props.active_count.get() != 0>

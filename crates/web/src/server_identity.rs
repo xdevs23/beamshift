@@ -5,7 +5,18 @@ use beamshift_contracts::PROTOCOL_VERSION;
 use crate::api::{self, ClientApiError};
 
 // RFC 9110 section 15.5.2 (https://www.rfc-editor.org/rfc/rfc9110#section-15.5.2), checked 2026-12-08.
-const HTTP_UNAUTHORIZED: u16 = 401;
+pub(crate) const HTTP_UNAUTHORIZED: u16 = 401;
+
+// RFC 9110 section 15.5.4 (https://www.rfc-editor.org/rfc/rfc9110#section-15.5.4), checked 2026-12-21.
+pub(crate) const HTTP_FORBIDDEN: u16 = 403;
+
+pub(crate) fn reload_for_revoked_session() {
+    if let Some(window) = web_sys::window()
+        && let Err(err) = window.location().reload()
+    {
+        web_sys::console::warn_2(&"session reload failed".into(), &err);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerIdentityCheck {

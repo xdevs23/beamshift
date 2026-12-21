@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+mod access;
 mod api;
 mod attachment_blocks;
 mod attachment_drop;
@@ -58,6 +59,7 @@ mod server_identity;
 mod session_actions;
 mod session_import;
 mod sessions;
+mod settings;
 mod shell;
 mod sidepane;
 mod socket;
@@ -92,6 +94,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
+use access::{AccessCtx, setup_access_loader, setup_access_redirect};
 use attachments::AttachmentController;
 use board::BoardStage;
 use board_cache::{BoardCache, setup_board_cache_loader};
@@ -113,6 +116,7 @@ use session_import::{SessionImportCtx, SessionImportModal};
 use sessions::{
     SessionEntry, SessionRequest, Workspace, collect_sessions, current_unix_secs, is_vm_detached,
 };
+use settings::{SettingsCornerButton, SettingsCtx, SettingsInit, SettingsModal};
 use shell::{
     BottomDock, OpenTabAction, PopoverKind, TerminalBarCtx, TopIslands, TopIslandsCtx,
     WorkspaceSplit,
@@ -167,6 +171,7 @@ fn App() -> impl IntoView {
     let (hostdo_rev, set_hostdo_rev) = signal(1_u64);
     let (voice_rev, set_voice_rev) = signal(1_u64);
     let (schedules_rev, set_schedules_rev) = signal(1_u64);
+    let (access_rev, set_access_rev) = signal(1_u64);
     let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
     let (projects, set_projects) = signal(Vec::<ProjectRecord>::new());
     let (projects_loaded, set_projects_loaded) = signal(false);
@@ -199,17 +204,21 @@ fn App() -> impl IntoView {
             hostdo: set_hostdo_rev,
             voice: set_voice_rev,
             schedules: set_schedules_rev,
+            access: set_access_rev,
             terminal_sync: set_terminal_sync_rev,
         },
     ));
 
     let show_toast = build_toast_callback(toast, toast_seq, set_toast, set_toast_seq);
-    let harness_consent = HarnessConsentCtx::new(set_catalog_rev, show_toast);
+    let access = AccessCtx::new(set_access_rev);
+    provide_context(access);
+    setup_access_loader(access_rev, access);
+    let harness_consent = HarnessConsentCtx::new(access, set_catalog_rev, show_toast);
     provide_context(harness_consent);
     provide_context(ManagerMaterializerCtx::new());
     setup_harness_consent_loader(catalog_rev, harness_consent);
     let host_commands = HostCommandsCtx::new(show_toast);
-    setup_host_commands_loader(hostdo_rev, host_commands);
+    setup_host_commands_loader(hostdo_rev, host_commands, access);
 
     let _url_sync = Effect::new(move |_| url_state.get().write_replace());
     let _theme_sync = Effect::new(move |_| theme.get().persist_and_apply());
@@ -227,6 +236,7 @@ fn App() -> impl IntoView {
         set_projects_loaded,
         show_toast,
     );
+    setup_access_redirect(access, url_state, set_url_state, recent_projects);
     let on_register_project = build_register_project_callback(set_projects, set_projects_rev);
     let on_project_created = build_project_created_callback(on_register_project, set_url_state);
 
@@ -290,7 +300,8 @@ fn App() -> impl IntoView {
         reattached_projects: RwSignal::new(HashSet::new()),
     };
 
-    setup_tabs_loader(
+    setup_tabs_loader(&TabsLoaderDeps {
+        access,
         tabs_rev,
         projects_loaded,
         set_all_tabs,
@@ -298,9 +309,10 @@ fn App() -> impl IntoView {
         active_project,
         session_deps,
         show_toast,
-    );
+    });
     let current_stage = Memo::new(move |_| url_state.with(UrlState::stage));
-    setup_vms_loader(
+    setup_vms_loader(VmsLoaderDeps {
+        access,
         tabs_rev,
         current_stage,
         open_popover,
@@ -308,8 +320,9 @@ fn App() -> impl IntoView {
         vms_fresh,
         set_vm_loading,
         show_toast,
-    );
+    });
     setup_headless_sessions_loader(
+        access,
         ledger_rev,
         tabs_rev,
         projects_rev,
@@ -318,6 +331,7 @@ fn App() -> impl IntoView {
         set_headless_sessions,
     );
     setup_worktrees_loader(WorktreesLoaderDeps {
+        access,
         projects_rev,
         worktrees_rev,
         projects,
@@ -385,6 +399,7 @@ fn App() -> impl IntoView {
     provide_context(sidepane);
     setup_board_cache_loader(
         board_cache,
+        access,
         board_rev,
         active_project_id,
         sidepane.open_tab_projects(),
@@ -450,7 +465,16 @@ fn App() -> impl IntoView {
             .and_then(|tab| tab.owner.scratch().cloned())
     });
     let has_project = Memo::new(move |_| active_project.get().is_some());
-    let can_open_session = Memo::new(move |_| workspace.get() != Workspace::Empty);
+    let can_open_session = Memo::new(move |_| {
+        workspace.with(|ws| match ws {
+            Workspace::Project(project) => {
+                access.can_project_vm_use(&project.id)
+                    || access.can_project_shell_local(&project.id)
+            }
+            Workspace::Scratch => access.can_host_scratch_use(),
+            Workspace::Empty => false,
+        })
+    });
     let detached_vms = Memo::new(move |_| {
         workspace.with(|current| {
             active_worktrees.with(|worktrees| {
@@ -654,6 +678,7 @@ fn App() -> impl IntoView {
     });
 
     let git_panel = setup_git_panel(GitPanelDeps {
+        access,
         url_state,
         current_stage,
         active_project_id,
@@ -676,6 +701,18 @@ fn App() -> impl IntoView {
         on_close_overlays,
     );
     provide_context(session_import);
+
+    let settings = SettingsCtx::new(SettingsInit {
+        access,
+        access_rev,
+        projects: recent_projects,
+        theme,
+        set_theme,
+        harness_consent,
+        show_toast,
+        on_close_overlays,
+    });
+    provide_context(settings);
 
     let on_switch_to_headless_chat = Callback::new(move |()| {
         on_select_sessions_mode.run(SessionsMode::Chat);
@@ -787,6 +824,7 @@ fn App() -> impl IntoView {
             ></div>
 
             <TopIslands ctx=top_ctx switcher=switcher sidepane=sidepane />
+            <SettingsCornerButton ctx=settings />
             <BottomDock
                 hotbar=hotbar
                 term_bar=term_bar_ctx
@@ -817,6 +855,8 @@ fn App() -> impl IntoView {
         <SessionImportModal ctx=session_import />
 
         <HarnessUnlockDialog ctx=harness_consent />
+
+        <SettingsModal ctx=settings />
 
         <HotbarDragGhost ctx=hotbar />
 
@@ -865,12 +905,65 @@ struct WorkspaceStageDeps {
 }
 
 #[component]
+fn WorkspaceStagePlaceholder(
+    message: &'static str,
+    error: Option<String>,
+    on_retry: Option<Callback<()>>,
+) -> impl IntoView {
+    view! {
+        <main class="fixed inset-0 z-[1] grid place-items-center bg-canvas px-6">
+            {match error {
+                Some(detail) => view! {
+                    <div
+                        class="bs-rim-left max-w-[420px] w-full px-4 py-3.5 flex flex-col gap-3"
+                        data-tone="failed"
+                        role="alert"
+                    >
+                        <div class="flex flex-col gap-1">
+                            <p class="font-display text-[15px] font-semibold text-text-strong">
+                                {message}
+                            </p>
+                            <p class="text-[12.8px] text-danger-text break-words">{detail}</p>
+                        </div>
+                        {on_retry.map(|retry| view! {
+                            <div class="flex justify-end">
+                                <button
+                                    type="button"
+                                    class="bs-settings-btn"
+                                    on:click=move |_| retry.run(())
+                                >
+                                    "Retry"
+                                </button>
+                            </div>
+                        })}
+                    </div>
+                }
+                .into_any(),
+                None => view! {
+                    <p class="font-display text-[15px] font-medium text-text-muted">{message}</p>
+                }
+                .into_any(),
+            }}
+        </main>
+    }
+}
+
+#[component]
 fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
-    let is_overview = Memo::new(move |_| {
-        deps.url_state
-            .with(|state| matches!(state.target, WorkspaceTarget::None))
-    });
+    let access = expect_context::<AccessCtx>();
+    let can_dashboard = Memo::new(move |_| access.can_host_dashboard_read());
     let in_headless_chat = Memo::new(move |_| deps.url_state.with(UrlState::is_headless_chat_mode));
+    let retry_access = Callback::new(move |()| access.retry_load());
+    let has_fallback_stage = Memo::new(move |_| {
+        can_dashboard.get()
+            || !deps.projects_loaded.get()
+            || deps.recent_projects.with(|list| {
+                access
+                    .with_resolved(|resolved| resolved.first_permitted_project_stage(list))
+                    .flatten()
+                    .is_some()
+            })
+    });
     let dashboard_deps = DashboardDeps {
         active_project_id: deps.active_project_id,
         theme: deps.theme,
@@ -884,7 +977,50 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
 
     view! {
         {move || {
-            if is_overview.get() {
+            if !access.is_loaded() {
+                if let Some(err) = access.error() {
+                    return view! {
+                        <WorkspaceStagePlaceholder
+                            message="Could not load workspace permissions."
+                            error=Some(err)
+                            on_retry=Some(retry_access)
+                        />
+                    }
+                    .into_any();
+                }
+                return view! {
+                    <WorkspaceStagePlaceholder
+                        message="Loading workspace…"
+                        error=None
+                        on_retry=None
+                    />
+                }
+                .into_any();
+            }
+
+            let target = deps.url_state.with(|state| state.target.clone());
+            let target_permitted = match &target {
+                WorkspaceTarget::None => can_dashboard.get(),
+                WorkspaceTarget::Scratch { .. } => access.can_host_scratch_use(),
+                WorkspaceTarget::Project { id, stage, .. } => access.can_project_stage(id, *stage),
+            };
+            if !target_permitted {
+                let message = if has_fallback_stage.get() {
+                    "Loading workspace…"
+                } else {
+                    "No permitted workspace stage available."
+                };
+                return view! {
+                    <WorkspaceStagePlaceholder
+                        message=message
+                        error=None
+                        on_retry=None
+                    />
+                }
+                .into_any();
+            }
+
+            if matches!(target, WorkspaceTarget::None) {
                 return view! { <DashboardStage deps=dashboard_deps /> }.into_any();
             }
             match deps.current_stage.get() {
@@ -1127,7 +1263,9 @@ fn setup_recent_project_tracking(
     });
 }
 
-fn setup_tabs_loader(
+#[derive(Clone, Copy)]
+struct TabsLoaderDeps {
+    access: AccessCtx,
     tabs_rev: ReadSignal<u64>,
     projects_loaded: ReadSignal<bool>,
     set_all_tabs: WriteSignal<Vec<TabSummary>>,
@@ -1135,11 +1273,28 @@ fn setup_tabs_loader(
     active_project: Memo<Option<ProjectRecord>>,
     session_deps: SessionActionDeps,
     show_toast: Callback<(String, bool)>,
-) {
+}
+
+fn setup_tabs_loader(deps: &TabsLoaderDeps) {
+    let TabsLoaderDeps {
+        access,
+        tabs_rev,
+        projects_loaded,
+        set_all_tabs,
+        tabs_fresh,
+        active_project,
+        session_deps,
+        show_toast,
+    } = *deps;
     let req_seq = RwSignal::new(0_u64);
     let _loader = Effect::new(move |_| {
         tabs_rev.track();
         let reconcile = projects_loaded.get();
+        if !access.is_loaded() || !access.can_read_tabs() {
+            set_all_tabs.set(Vec::new());
+            tabs_fresh.set(false);
+            return;
+        }
         let request = req_seq.get_untracked().wrapping_add(1);
         req_seq.set(request);
         spawn_local(async move {
@@ -1164,7 +1319,9 @@ fn setup_tabs_loader(
     });
 }
 
-fn setup_vms_loader(
+#[derive(Clone, Copy)]
+struct VmsLoaderDeps {
+    access: AccessCtx,
     tabs_rev: ReadSignal<u64>,
     current_stage: Memo<Stage>,
     open_popover: ReadSignal<PopoverKind>,
@@ -1172,9 +1329,27 @@ fn setup_vms_loader(
     vms_fresh: RwSignal<bool>,
     set_vm_loading: WriteSignal<bool>,
     show_toast: Callback<(String, bool)>,
-) {
+}
+
+fn setup_vms_loader(deps: VmsLoaderDeps) {
+    let VmsLoaderDeps {
+        access,
+        tabs_rev,
+        current_stage,
+        open_popover,
+        set_all_vms,
+        vms_fresh,
+        set_vm_loading,
+        show_toast,
+    } = deps;
     let latest_request = StoredValue::new(0_u64);
     let load = move |report_errors: bool| {
+        if !access.is_loaded() || !access.can_read_vms() {
+            set_all_vms.set(None);
+            vms_fresh.set(false);
+            set_vm_loading.set(false);
+            return;
+        }
         let request = latest_request.get_value().wrapping_add(1);
         latest_request.set_value(request);
         set_vm_loading.set(true);
@@ -1224,6 +1399,7 @@ fn setup_vms_loader(
 }
 
 fn setup_headless_sessions_loader(
+    access: AccessCtx,
     ledger_rev: ReadSignal<u64>,
     tabs_rev: ReadSignal<u64>,
     projects_rev: ReadSignal<u64>,
@@ -1233,6 +1409,10 @@ fn setup_headless_sessions_loader(
 ) {
     let latest_request = StoredValue::new(0_u64);
     let load = move || {
+        if !access.is_loaded() || !access.can_read_headless_sessions() {
+            set_headless_sessions.set(Vec::new());
+            return;
+        }
         let request = latest_request.get_value().wrapping_add(1);
         latest_request.set_value(request);
         spawn_local(async move {
@@ -1272,6 +1452,7 @@ fn setup_headless_sessions_loader(
 
 #[derive(Clone, Copy)]
 struct WorktreesLoaderDeps {
+    access: AccessCtx,
     projects_rev: ReadSignal<u64>,
     worktrees_rev: ReadSignal<u64>,
     projects: ReadSignal<Vec<ProjectRecord>>,
@@ -1285,18 +1466,30 @@ struct WorktreesLoaderDeps {
 
 fn setup_worktrees_loader(deps: WorktreesLoaderDeps) {
     let managed_ids = Memo::new(move |_| {
+        if !deps.access.is_loaded() {
+            return Vec::new();
+        }
         deps.projects.with(|list| {
             list.iter()
-                .filter(|project| project_display::is_managed_git(project))
+                .filter(|project| {
+                    project_display::is_managed_git(project)
+                        && deps.access.can_project_worktrees_read(&project.id)
+                })
                 .map(|project| project.id.clone())
                 .collect::<Vec<String>>()
         })
     });
     let active_managed_id = Memo::new(move |_| {
+        if !deps.access.is_loaded() {
+            return None;
+        }
         deps.active_project.with(|current| {
             current
                 .as_ref()
-                .filter(|project| project_display::is_managed_git(project))
+                .filter(|project| {
+                    project_display::is_managed_git(project)
+                        && deps.access.can_project_worktrees_read(&project.id)
+                })
                 .map(|project| project.id.clone())
         })
     });

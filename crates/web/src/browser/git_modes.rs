@@ -5,6 +5,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use super::{BrowserState, DeleteConfirmState, DialogBodyKind, ProjectDeleteControls};
+use crate::access::AccessCtx;
 use crate::api;
 use crate::icons::{IconDownload, IconFolder, IconGitBranch};
 use crate::project_create_fields::{
@@ -16,6 +17,9 @@ use crate::styles::{BTN, BTN_PRIMARY, SEGMENT_GROUP, SEGMENT_OPTION};
 
 #[component]
 pub(super) fn SourceModeTabs(st: BrowserState) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
+    let can_fs_browse = Memo::new(move |_| access.is_some_and(AccessCtx::can_host_fs_browse));
+
     view! {
         <div class="flex-none px-5 pb-3.5 max-sm:px-3 max-sm:pb-2.5">
             <div class=SEGMENT_GROUP role="radiogroup" aria-label="Project source">
@@ -28,32 +32,33 @@ pub(super) fn SourceModeTabs(st: BrowserState) -> impl IntoView {
                             CreateSourceMode::Local => DialogBodyKind::LocalBrowser,
                         };
                         let is_selected = move || st.body_kind.get() == expected_body;
-                        let icon = match mode {
-                            CreateSourceMode::NewGit => {
-                                view! { <IconGitBranch class="!w-3.5 !h-3.5" /> }.into_any()
-                            }
-                            CreateSourceMode::CloneGit => {
-                                view! { <IconDownload class="!w-3.5 !h-3.5" /> }.into_any()
-                            }
-                            CreateSourceMode::Local => {
-                                view! { <IconFolder class="!w-3.5 !h-3.5" /> }.into_any()
-                            }
-                        };
                         view! {
-                            <button
-                                type="button"
-                                role="radio"
-                                aria-checked=move || if is_selected() { "true" } else { "false" }
-                                disabled=move || st.submitting.get()
-                                class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5 max-sm:gap-1 px-2 max-sm:px-1.5")
-                                on:click=move |_| {
-                                    st.form_error.set(None);
-                                    st.git.update(|draft| draft.source_mode = mode);
-                                }
-                            >
-                                {icon}
-                                <span class="truncate">{mode.label()}</span>
-                            </button>
+                            <Show when=move || mode != CreateSourceMode::Local || can_fs_browse.get()>
+                                <button
+                                    type="button"
+                                    role="radio"
+                                    aria-checked=move || if is_selected() { "true" } else { "false" }
+                                    disabled=move || st.submitting.get()
+                                    class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5 max-sm:gap-1 px-2 max-sm:px-1.5")
+                                    on:click=move |_| {
+                                        st.form_error.set(None);
+                                        st.git.update(|draft| draft.source_mode = mode);
+                                    }
+                                >
+                                    {match mode {
+                                        CreateSourceMode::NewGit => {
+                                            view! { <IconGitBranch class="!w-3.5 !h-3.5" /> }.into_any()
+                                        }
+                                        CreateSourceMode::CloneGit => {
+                                            view! { <IconDownload class="!w-3.5 !h-3.5" /> }.into_any()
+                                        }
+                                        CreateSourceMode::Local => {
+                                            view! { <IconFolder class="!w-3.5 !h-3.5" /> }.into_any()
+                                        }
+                                    }}
+                                    <span class="truncate">{mode.label()}</span>
+                                </button>
+                            </Show>
                         }
                     })
                     .collect_view()}

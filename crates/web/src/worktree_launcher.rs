@@ -7,6 +7,7 @@ use beamshift_contracts::{
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::access::{AccessCtx, can_project_memo};
 use crate::api;
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::icons::{
@@ -156,10 +157,14 @@ pub fn WorktreeLauncherCard(ctx: WorktreeLauncherCtx) -> impl IntoView {
 
 #[component]
 fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
-    let tab = RwSignal::new(
+    let can_write_worktrees =
+        can_project_memo(ctx.project_id, AccessCtx::can_project_worktrees_write);
+    let tab = RwSignal::new(if can_write_worktrees.get_untracked() {
         ctx.worktrees
-            .with_untracked(|list| initial_launcher_tab(list)),
-    );
+            .with_untracked(|list| initial_launcher_tab(list))
+    } else {
+        LauncherTab::Existing
+    });
     let user_picked_tab = RwSignal::new(false);
     let last_project_id = RwSignal::new(ctx.project_id.get_untracked());
     let branch_draft = RwSignal::new(String::new());
@@ -182,8 +187,14 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
             tab: tab.get_untracked(),
             user_picked_tab: user_picked_tab.get_untracked(),
         };
-        let next_state =
-            reconcile_launcher_tab(current_state, project_switched, &list, loading, has_error);
+        let next_state = if can_write_worktrees.get() {
+            reconcile_launcher_tab(current_state, project_switched, &list, loading, has_error)
+        } else {
+            LauncherTabState {
+                tab: LauncherTab::Existing,
+                user_picked_tab: false,
+            }
+        };
         if next_state.tab != current_state.tab {
             tab.set(next_state.tab);
         }
@@ -246,25 +257,27 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
                     <IconClock class="!w-3.5 !h-3.5 flex-none" />
                     <span class="truncate tabular-nums">{existing_tab_label}</span>
                 </button>
-                <button
-                    type="button"
-                    role="radio"
-                    aria-checked=move || if tab.get() == LauncherTab::NewWorktree { "true" } else { "false" }
-                    disabled=move || creating_wt.get()
-                    class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5 px-2 disabled:opacity-45 disabled:cursor-default")
-                    on:click=move |_| {
-                        confirm_delete_id.set(None);
-                        user_picked_tab.set(true);
-                        tab.set(LauncherTab::NewWorktree);
-                    }
-                >
-                    <IconPlus class="!w-3.5 !h-3.5 flex-none" />
-                    <span class="truncate">"New worktree"</span>
-                </button>
+                <Show when=move || can_write_worktrees.get()>
+                    <button
+                        type="button"
+                        role="radio"
+                        aria-checked=move || if tab.get() == LauncherTab::NewWorktree { "true" } else { "false" }
+                        disabled=move || creating_wt.get()
+                        class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5 px-2 disabled:opacity-45 disabled:cursor-default")
+                        on:click=move |_| {
+                            confirm_delete_id.set(None);
+                            user_picked_tab.set(true);
+                            tab.set(LauncherTab::NewWorktree);
+                        }
+                    >
+                        <IconPlus class="!w-3.5 !h-3.5 flex-none" />
+                        <span class="truncate">"New worktree"</span>
+                    </button>
+                </Show>
             </div>
 
-            {move || match tab.get() {
-                LauncherTab::NewWorktree => view! {
+            {move || match (tab.get(), can_write_worktrees.get()) {
+                (LauncherTab::NewWorktree, true) => view! {
                     <NewWorktreePane
                         ctx=ctx
                         branch_draft=branch_draft
@@ -273,7 +286,7 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
                     />
                 }
                 .into_any(),
-                LauncherTab::Existing => view! {
+                _ => view! {
                     <ExistingWorktreesPane
                         ctx=ctx
                         selected_wt_id=selected_wt_id
@@ -336,6 +349,8 @@ fn NewWorktreePane(
         let trimmed = raw.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     };
+    let can_vm_use = can_project_memo(ctx.project_id, AccessCtx::can_project_vm_use);
+    let can_local_shell = can_project_memo(ctx.project_id, AccessCtx::can_project_shell_local);
     let consent = use_context::<HarnessConsentCtx>();
     let headless_launch = use_context::<HeadlessChatLaunchCtx>();
 
@@ -389,7 +404,7 @@ fn NewWorktreePane(
             <div class="h-px mx-1.5 bg-border flex-none"></div>
 
             <div class="flex flex-col gap-0.5 overflow-y-auto overscroll-contain max-h-[260px] [scrollbar-width:thin]">
-                {headless_launch.map(|launch_ctx| {
+                {move || can_vm_use.get().then(|| headless_launch.map(|launch_ctx| {
                     view! {
                         <button
                             type="button"
@@ -416,12 +431,15 @@ fn NewWorktreePane(
                             </span>
                         </button>
                     }
-                })}
+                }))}
                 {move || {
+                    let allow_vm = can_vm_use.get();
+                    let allow_local = can_local_shell.get();
                     let catalog = ctx.vm_catalog.get();
                     let shell_label = host_shell_label(catalog.as_ref());
                     let shell_flag = format!("{shell_label} on host");
-                    let vm_section = match catalog {
+                    let vm_section = if allow_vm {
+                        match catalog {
                         Some(catalog) => catalog
                             .entrypoints
                             .into_iter()
@@ -554,39 +572,44 @@ fn NewWorktreePane(
                             <p class="py-1.5 px-2.5 text-xs text-text-faint">"No VM information available."</p>
                         }
                         .into_any(),
+                        }
+                    } else {
+                        ().into_any()
                     };
                     view! {
                         <>
                             {vm_section}
-                            <button
-                                type="button"
-                                class="w-full min-h-[38px] max-md:min-h-11 px-2.5 rounded-[9px] flex items-center gap-2.5 text-left hover:enabled:bg-hover transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
-                                disabled=move || creating_wt.get()
-                                on:click=move |_| {
-                                    if creating_wt.get_untracked() {
-                                        return;
+                            {allow_local.then(|| view! {
+                                <button
+                                    type="button"
+                                    class="w-full min-h-[38px] max-md:min-h-11 px-2.5 rounded-[9px] flex items-center gap-2.5 text-left hover:enabled:bg-hover transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                                    disabled=move || creating_wt.get()
+                                    on:click=move |_| {
+                                        if creating_wt.get_untracked() {
+                                            return;
+                                        }
+                                        let Some(pid) = ctx.project_id.get_untracked() else {
+                                            return;
+                                        };
+                                        let branch = draft_branch_arg();
+                                        branch_draft.set(String::new());
+                                        ctx.open_tab.run(OpenTabAction::Local {
+                                            project_id: pid,
+                                            label: shell_label.clone(),
+                                            worktree_id: None,
+                                            branch,
+                                            create_worktree: true,
+                                        });
                                     }
-                                    let Some(pid) = ctx.project_id.get_untracked() else {
-                                        return;
-                                    };
-                                    let branch = draft_branch_arg();
-                                    branch_draft.set(String::new());
-                                    ctx.open_tab.run(OpenTabAction::Local {
-                                        project_id: pid,
-                                        label: shell_label.clone(),
-                                        worktree_id: None,
-                                        branch,
-                                        create_worktree: true,
-                                    });
-                                }
-                            >
-                                <span class="flex-1 min-w-0 text-[13.5px] font-medium text-text-strong truncate">
-                                    "Local shell"
-                                </span>
-                                <span class="flex-none font-mono text-[11.5px] text-text-muted whitespace-nowrap">
-                                    {shell_flag}
-                                </span>
-                            </button>
+                                >
+                                    <span class="flex-1 min-w-0 text-[13.5px] font-medium text-text-strong truncate">
+                                        "Local shell"
+                                    </span>
+                                    <span class="flex-none font-mono text-[11.5px] text-text-muted whitespace-nowrap">
+                                        {shell_flag}
+                                    </span>
+                                </button>
+                            })}
                         </>
                     }
                 }}
@@ -756,7 +779,12 @@ fn ExistingWorktreeRow(
             })
         })
     });
+    let can_write_worktrees =
+        can_project_memo(ctx.project_id, AccessCtx::can_project_worktrees_write);
     let can_delete = Memo::new(move |_| {
+        if !can_write_worktrees.get() {
+            return false;
+        }
         let open = is_open.get();
         worktree.with(|wt| {
             wt.as_ref()
@@ -925,6 +953,8 @@ fn SelectedWorktreeHarnessBar(
         };
         deleting_wt_id.with(|deleting| deleting.as_deref() == Some(selected_id.as_str()))
     });
+    let can_vm_use = can_project_memo(ctx.project_id, AccessCtx::can_project_vm_use);
+    let can_local_shell = can_project_memo(ctx.project_id, AccessCtx::can_project_shell_local);
     let consent = use_context::<HarnessConsentCtx>();
     let headless_launch = use_context::<HeadlessChatLaunchCtx>();
 
@@ -936,7 +966,7 @@ fn SelectedWorktreeHarnessBar(
                     {move || branch_label.get().unwrap_or_default()}
                 </span>
             </div>
-            {headless_launch.map(|launch_ctx| {
+            {move || can_vm_use.get().then(|| headless_launch.map(|launch_ctx| {
                 view! {
                     <button
                         type="button"
@@ -956,9 +986,11 @@ fn SelectedWorktreeHarnessBar(
                         <span>"Headless chat"</span>
                     </button>
                 }
-            })}
+            }))}
             {move || {
-                if ctx.vm_loading.get() && ctx.vm_catalog.with(Option::is_none) {
+                if !can_vm_use.get() {
+                    None
+                } else if ctx.vm_loading.get() && ctx.vm_catalog.with(Option::is_none) {
                     Some(view! {
                         <p class="px-1 text-xs text-text-faint">"Checking server VMs…"</p>
                     })
@@ -972,9 +1004,15 @@ fn SelectedWorktreeHarnessBar(
             }}
             <div class="grid grid-cols-3 gap-1">
                 {move || {
+                    let allow_vm = can_vm_use.get();
+                    let allow_local = can_local_shell.get();
                     let catalog = ctx.vm_catalog.get();
                     let shell_label = host_shell_label(catalog.as_ref());
-                    let entrypoints = catalog.map_or_else(Vec::new, |info| info.entrypoints);
+                    let entrypoints = if allow_vm {
+                        catalog.map_or_else(Vec::new, |info| info.entrypoints)
+                    } else {
+                        Vec::new()
+                    };
                     view! {
                         <>
                             {entrypoints
@@ -1070,29 +1108,31 @@ fn SelectedWorktreeHarnessBar(
                                     }
                                 })
                                 .collect_view()}
-                            <button
-                                type="button"
-                                class="min-w-0 overflow-hidden min-h-[34px] max-md:min-h-11 px-1.5 rounded-lg bg-surface-hi hover:enabled:bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] font-mono text-xs font-medium text-text-strong grid place-items-center transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
-                                title=format!("Local shell ({shell_label})")
-                                disabled=move || is_deleting_selected.get()
-                                on:click=move |_| {
-                                    let Some(pid) = ctx.project_id.get_untracked() else {
-                                        return;
-                                    };
-                                    let Some(wt_id) = selected_wt_id.get_untracked() else {
-                                        return;
-                                    };
-                                    ctx.open_tab.run(OpenTabAction::Local {
-                                        project_id: pid,
-                                        label: shell_label.clone(),
-                                        worktree_id: Some(wt_id),
-                                        branch: None,
-                                        create_worktree: false,
-                                    });
-                                }
-                            >
-                                <span class="truncate max-w-full min-w-0">"host"</span>
-                            </button>
+                            {allow_local.then(|| view! {
+                                <button
+                                    type="button"
+                                    class="min-w-0 overflow-hidden min-h-[34px] max-md:min-h-11 px-1.5 rounded-lg bg-surface-hi hover:enabled:bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] font-mono text-xs font-medium text-text-strong grid place-items-center transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                                    title=format!("Local shell ({shell_label})")
+                                    disabled=move || is_deleting_selected.get()
+                                    on:click=move |_| {
+                                        let Some(pid) = ctx.project_id.get_untracked() else {
+                                            return;
+                                        };
+                                        let Some(wt_id) = selected_wt_id.get_untracked() else {
+                                            return;
+                                        };
+                                        ctx.open_tab.run(OpenTabAction::Local {
+                                            project_id: pid,
+                                            label: shell_label.clone(),
+                                            worktree_id: Some(wt_id),
+                                            branch: None,
+                                            create_worktree: false,
+                                        });
+                                    }
+                                >
+                                    <span class="truncate max-w-full min-w-0">"host"</span>
+                                </button>
+                            })}
                         </>
                     }
                 }}

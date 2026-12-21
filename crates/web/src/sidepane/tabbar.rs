@@ -3,6 +3,7 @@
 use beamshift_contracts::TaskStatusWire;
 use leptos::prelude::*;
 
+use crate::access::{AccessCtx, can_project_memo};
 use crate::board_task_type::{TaskTypeIcon, task_type_icon_color_class};
 use crate::icons::{IconClose, IconFlag, IconPanelLeftClose, IconPlus};
 use crate::styles::BTN_PRIMARY;
@@ -13,10 +14,15 @@ use super::state::SidepaneTab;
 
 #[component]
 pub fn QuickNewTaskButton(sidepane: SidepaneCtx, compact: bool) -> impl IntoView {
-    let can_create = Memo::new(move |_| {
-        sidepane.active_project_id.with(Option::is_some) && !sidepane.creating_task.get()
-    });
+    let allowed = can_project_memo(
+        sidepane.active_project_id,
+        AccessCtx::can_project_board_write,
+    );
+    let can_create = Memo::new(move |_| allowed.get() && !sidepane.creating_task.get());
     let on_click = move |_| {
+        if !allowed.get_untracked() {
+            return;
+        }
         let Some(project_id) = sidepane.active_project_id.get_untracked() else {
             return;
         };
@@ -27,33 +33,37 @@ pub fn QuickNewTaskButton(sidepane: SidepaneCtx, compact: bool) -> impl IntoView
         sidepane.instant_create_task(project_id, None, TaskStatusWire::Recorded, task_type);
     };
 
-    if compact {
-        view! {
-            <button
-                type="button"
-                class="pane-icon-btn"
-                disabled=move || !can_create.get()
-                title="Create empty task"
-                aria-label="New task"
-                on:click=on_click
-            >
-                <IconPlus class="!w-3.5 !h-3.5" />
-            </button>
-        }
-        .into_any()
-    } else {
-        view! {
-            <button
-                type="button"
-                class=BTN_PRIMARY
-                disabled=move || !can_create.get()
-                on:click=on_click
-            >
-                <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
-                <span>"New task"</span>
-            </button>
-        }
-        .into_any()
+    view! {
+        <Show when=move || allowed.get()>
+            {if compact {
+                view! {
+                    <button
+                        type="button"
+                        class="pane-icon-btn"
+                        disabled=move || !can_create.get()
+                        title="Create empty task"
+                        aria-label="New task"
+                        on:click=on_click
+                    >
+                        <IconPlus class="!w-3.5 !h-3.5" />
+                    </button>
+                }
+                .into_any()
+            } else {
+                view! {
+                    <button
+                        type="button"
+                        class=BTN_PRIMARY
+                        disabled=move || !can_create.get()
+                        on:click=on_click
+                    >
+                        <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
+                        <span>"New task"</span>
+                    </button>
+                }
+                .into_any()
+            }}
+        </Show>
     }
 }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod activity;
 mod attachments;
 mod boot_status;
 mod chain_summary;
@@ -55,6 +56,7 @@ use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote, IconTerminal,
 };
+use crate::manager::activity::{ActivityViewer, ActivityViewerCtx};
 use crate::manager::attachments::new_chat_attachments;
 use crate::manager::composer::{
     ComposerActions, ComposerActivity, ComposerPopover, ComposerSignals, ManagerComposer,
@@ -1125,6 +1127,19 @@ fn ChatSessionView(
         on_open_task: spine_callbacks.open_task,
         show_toast: ctx.show_toast,
     };
+    let is_turn_running = Memo::new(move |_| ctx.thread.activity.get().turn_running);
+    let activity_ctx = ActivityViewerCtx {
+        project_id: ctx.thread.project_id,
+        conversation_id: active_conv_id,
+        subagents: ctx.thread.subagents,
+        blocks: ctx.thread.blocks,
+        streaming_tails: ctx.thread.streaming_tails,
+        is_turn_running,
+        stopping_subagent_ids: ctx.stopping_subagent_ids,
+        inspected_subagent_id: ctx.inspected_subagent_id,
+        on_inspect_subagent,
+        on_stop_subagent,
+    };
     let on_withdraw_queued =
         build_withdraw_callback(role, ctx.thread, ctx.set_local_refresh, ctx.show_toast);
     let railbar_ctx =
@@ -1176,8 +1191,9 @@ fn ChatSessionView(
                 subagent_spine_ctx=subagent_spine_ctx
                 on_edit_project=on_edit_project
             />
-            <div class="flex-none px-6 max-md:px-3 pt-2 pb-4 max-md:pb-3 relative z-[30]">
-                <div class="w-[min(780px,100%)] mx-auto flex flex-col gap-2">
+            <div class="flex-[0_1_auto] min-h-0 flex flex-col px-6 max-md:px-3 pt-2 pb-4 max-md:pb-3 relative z-[30]">
+                <div class="w-[min(780px,100%)] mx-auto flex-[0_1_auto] min-h-0 flex flex-col gap-2">
+                    <ActivityViewer ctx=activity_ctx />
                     <Show when=move || !ctx.thread.queued_messages.with(Vec::is_empty)>
                         <WaitingQueueStrip
                             messages=ctx.thread.queued_messages
@@ -1185,12 +1201,14 @@ fn ChatSessionView(
                             on_withdraw=on_withdraw_queued
                         />
                     </Show>
-                    <ManagerComposer
-                        role=role
-                        signals=StoredValue::new(ctx.composer)
-                        updating_worktree=ctx.updating_worktree
-                        actions=composer_actions
-                    />
+                    <div class="flex-none">
+                        <ManagerComposer
+                            role=role
+                            signals=StoredValue::new(ctx.composer)
+                            updating_worktree=ctx.updating_worktree
+                            actions=composer_actions
+                        />
+                    </div>
                 </div>
             </div>
             {transfer_modal_ctx.map(|modal_ctx| {

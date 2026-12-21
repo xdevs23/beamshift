@@ -5,16 +5,144 @@ use std::collections::HashSet;
 use beamshift_contracts::{ManagerSubagentDto, ManagerSubagentStatus};
 use leptos::prelude::*;
 
+use crate::dom_events::update_rim_pointer;
 use crate::harness_consent::HarnessConsentCtx;
-use crate::icons::{IconAlertCircle, IconBot, IconChevronRight, IconCircleCheck, IconStop};
-use crate::manager::tool_view::{ShimmerPace, running_spine_dot_node, spine_item_class};
-use crate::spinner::Spinner;
+use crate::icons::{
+    IconAlertCircle, IconBot, IconCheck, IconChevronRight, IconCircleCheck, IconStop,
+};
+use crate::manager::time_format::format_elapsed_ms;
+use crate::manager::tool_view::spine_item_class;
 
 use super::{
     SubagentSpineContext, find_subagent_by_id, format_subagent_model_badge,
     format_subagent_status_label, format_subagent_subtitle, resolve_subagent_harness_name,
-    status_pill_class,
+    subagent_card_tone, subagent_status_bar_class, subagent_status_text_class,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactSubagentDisplay {
+    pub role: String,
+    pub model_label: String,
+    pub status: ManagerSubagentStatus,
+    pub subtitle: String,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+impl CompactSubagentDisplay {
+    #[must_use]
+    pub fn from_dto(sub: &ManagerSubagentDto, consent: Option<HarnessConsentCtx>) -> Self {
+        let trimmed = sub.role.trim();
+        let role = if trimmed.is_empty() {
+            String::from("Subagent")
+        } else {
+            trimmed.to_owned()
+        };
+        Self {
+            role,
+            model_label: format_subagent_model_badge(sub, |hid| {
+                resolve_subagent_harness_name(consent, hid)
+            }),
+            status: sub.status,
+            subtitle: format_subagent_subtitle(sub),
+            created_at: sub.created_at,
+            finished_at: sub.finished_at,
+        }
+    }
+}
+
+fn render_inline_subagent_view(
+    sub: &ManagerSubagentDto,
+    has_next: Signal<bool>,
+    is_stopping: Memo<bool>,
+    consent: Option<HarnessConsentCtx>,
+    on_inspect: Callback<i64>,
+    on_stop: Callback<i64>,
+) -> impl IntoView + use<> {
+    let subagent_id = sub.id;
+    let status = sub.status;
+    let is_running = status == ManagerSubagentStatus::Running;
+    let is_completed = status == ManagerSubagentStatus::Completed;
+    let display = CompactSubagentDisplay::from_dto(sub, consent);
+    let role_tooltip = display.role.clone();
+    let id_ref = format!("#{subagent_id}");
+    let model_tooltip = display.model_label.clone();
+    let status_label = format_subagent_status_label(status);
+    let subtitle_tooltip = display.subtitle.clone();
+    let inspect_aria = format!("Inspect subagent {} ({id_ref})", display.role);
+    let stop_aria = format!("Stop subagent {} ({id_ref})", display.role);
+    let card_cls = if status == ManagerSubagentStatus::Stopped {
+        "bs-rim-card bs-compact-card group cursor-pointer opacity-60"
+    } else {
+        "bs-rim-card bs-compact-card group cursor-pointer"
+    };
+
+    view! {
+        <div class=move || spine_item_class(has_next.get())>
+            {render_subagent_spine_node(status)}
+            <div
+                class=card_cls
+                data-tone=subagent_card_tone(status)
+                on:pointermove=move |event| update_rim_pointer(&event)
+                on:click=move |_| on_inspect.run(subagent_id)
+            >
+                <div class="flex items-center gap-[7px] min-w-0 min-h-[20px]">
+                    <span class=subagent_status_bar_class(status) aria-hidden="true"></span>
+                    <button
+                        type="button"
+                        aria-label=inspect_aria
+                        class="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 rounded-[5px]"
+                        on:click=move |event| {
+                            event.stop_propagation();
+                            on_inspect.run(subagent_id);
+                        }
+                    >
+                        <span
+                            class="font-display text-[13px] font-semibold tracking-[-0.012em] text-text-strong truncate min-w-0"
+                            title=role_tooltip
+                        >
+                            {display.role}
+                        </span>
+                        <span class="font-mono tabular-nums text-[11px] text-text-faint flex-none">
+                            {id_ref}
+                        </span>
+                        <span
+                            class="text-[11px] text-text-muted truncate max-w-[240px] max-sm:hidden"
+                            title=model_tooltip
+                        >
+                            {display.model_label}
+                        </span>
+                    </button>
+                    <div class="flex items-center gap-1.5 flex-none">
+                        <span class=subagent_status_text_class(status)>{status_label}</span>
+                        {is_running.then(|| view! {
+                            <SubagentStopButton
+                                subagent_id=subagent_id
+                                aria_label=stop_aria
+                                is_stopping=is_stopping
+                                on_stop=on_stop
+                            />
+                        })}
+                        <span
+                            class="inline-flex flex-none text-text-faint opacity-45 group-hover:opacity-90 group-hover:text-text-muted transition-opacity"
+                            aria-hidden="true"
+                        >
+                            <IconChevronRight class="!w-3.5 !h-3.5" />
+                        </span>
+                    </div>
+                </div>
+                <div class="pl-[9.5px] flex items-center gap-1 min-w-0" title=subtitle_tooltip>
+                    {is_completed.then(|| view! {
+                        <span class="text-done inline-flex flex-none" aria-hidden="true">
+                            <IconCheck class="!w-3 !h-3" />
+                        </span>
+                    })}
+                    <span class=subtitle_class(status)>{display.subtitle}</span>
+                </div>
+            </div>
+        </div>
+    }
+}
 
 #[component]
 pub fn InlineSubagentCard(
@@ -32,203 +160,221 @@ pub fn InlineSubagentCard(
     view! {
         {move || {
             live_subagent.get().map(|sub| {
-                let status = sub.status;
-                let is_running = status == ManagerSubagentStatus::Running;
-                let role_label = if sub.role.trim().is_empty() {
-                    String::from("Subagent")
-                } else {
-                    sub.role.trim().to_owned()
-                };
-                let role_tooltip = role_label.clone();
-                let id_chip = format!("#{}", sub.id);
-                let model_badge = format_subagent_model_badge(&sub, |hid| {
-                    resolve_subagent_harness_name(consent, hid)
-                });
-                let model_tooltip = model_badge.clone();
-                let status_label = format_subagent_status_label(status);
-                let subtitle = format_subagent_subtitle(&sub);
-                let subtitle_tooltip = subtitle.clone();
-                let inspect_aria = format!("Inspect subagent {role_label} ({id_chip})");
-                let stop_aria = format!("Stop subagent {role_label} ({id_chip})");
-
-                view! {
-                    <div class=move || spine_item_class(has_next.get())>
-                        {render_subagent_spine_node(status)}
-                        <div
-                            class="min-w-0 rounded-[12px] bg-card-bg border border-card-border hover:bg-card-bg-hover transition-colors cursor-pointer overflow-hidden"
-                            on:click=move |_| ctx.on_inspect.run(subagent_id)
-                        >
-                            <div class="px-3 py-2.5 flex flex-col gap-1.5 min-w-0">
-                                <div class="flex items-center gap-2 min-w-0">
-                                    <button
-                                        type="button"
-                                        aria-label=inspect_aria
-                                        class="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 rounded-[6px]"
-                                        on:click=move |event| {
-                                            event.stop_propagation();
-                                            ctx.on_inspect.run(subagent_id);
-                                        }
-                                    >
-                                        <span
-                                            class="text-[13.5px] font-semibold text-text-strong truncate min-w-0"
-                                            title=role_tooltip
-                                        >
-                                            {role_label}
-                                        </span>
-                                        <span class="font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded-[5px] bg-well text-text-muted flex-none">
-                                            {id_chip}
-                                        </span>
-                                        <span
-                                            class="text-[11px] px-1.5 py-0.5 rounded-[5px] bg-well/80 text-text-muted truncate max-w-[230px] max-sm:hidden"
-                                            title=model_tooltip
-                                        >
-                                            {model_badge}
-                                        </span>
-                                    </button>
-                                    <div class="flex items-center gap-1.5 flex-none">
-                                        <span class=status_pill_class(status)>{status_label}</span>
-                                        {is_running.then(|| {
-                                            view! {
-                                                <SubagentStopButton
-                                                    subagent_id=subagent_id
-                                                    aria_label=stop_aria
-                                                    is_stopping=is_stopping
-                                                    on_stop=ctx.on_stop
-                                                />
-                                            }
-                                        })}
-                                        <span class="inline-flex flex-none text-text-muted" aria-hidden="true">
-                                            <IconChevronRight class="!w-3.5 !h-3.5" />
-                                        </span>
-                                    </div>
-                                </div>
-                                <div
-                                    class=subtitle_class(status)
-                                    title=subtitle_tooltip
-                                >
-                                    {subtitle}
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                }
+                render_inline_subagent_view(
+                    &sub,
+                    has_next,
+                    is_stopping,
+                    consent,
+                    ctx.on_inspect,
+                    ctx.on_stop,
+                )
             })
         }}
     }
 }
 
 #[component]
+fn CompactSubagentTrailingMeta(
+    subagent_id: i64,
+    item: Signal<Option<CompactSubagentDisplay>>,
+    status: Memo<ManagerSubagentStatus>,
+    now_ms: Option<ReadSignal<i64>>,
+    stop_aria: Signal<String>,
+    is_stopping: Memo<bool>,
+    on_stop: Callback<i64>,
+) -> impl IntoView {
+    let is_running = Memo::new(move |_| status.get() == ManagerSubagentStatus::Running);
+    view! {
+        <div class="ml-auto inline-flex items-center gap-1.5 flex-none">
+            {match now_ms {
+                Some(clock) => view! {
+                    <span class="font-mono text-[11px] font-medium text-text-faint tabular-nums whitespace-nowrap">
+                        {move || {
+                            let now = clock.get();
+                            item.with(|cur| {
+                                cur.as_ref().map_or_else(String::new, |d| {
+                                    format_elapsed_ms(d.created_at, d.finished_at, now)
+                                })
+                            })
+                        }}
+                    </span>
+                }
+                .into_any(),
+                None => view! {
+                    <span class=move || subagent_status_text_class(status.get())>
+                        {move || format_subagent_status_label(status.get())}
+                    </span>
+                }
+                .into_any(),
+            }}
+            <Show when=move || is_running.get()>
+                <SubagentStopButton
+                    subagent_id=subagent_id
+                    aria_label=stop_aria
+                    is_stopping=is_stopping
+                    on_stop=on_stop
+                />
+            </Show>
+            <span
+                class="inline-flex flex-none text-text-faint opacity-40 group-hover:opacity-90 group-hover:text-text-muted transition-opacity"
+                aria-hidden="true"
+            >
+                <IconChevronRight class="!w-3 !h-3" />
+            </span>
+        </div>
+    }
+}
+
+#[component]
 pub fn CompactSubagentCard(
-    subagent: ManagerSubagentDto,
+    subagent_id: i64,
+    #[prop(into)] item: Signal<Option<CompactSubagentDisplay>>,
     stopping_ids: RwSignal<HashSet<i64>>,
     on_inspect: Callback<i64>,
     on_stop: Callback<i64>,
+    #[prop(optional)] now_ms: Option<ReadSignal<i64>>,
+    #[prop(default = true)] show_id: bool,
+    #[prop(optional, into)] compact_model: Signal<bool>,
 ) -> impl IntoView {
-    let consent = use_context::<HarnessConsentCtx>();
-    let subagent_id = subagent.id;
-    let status = subagent.status;
-    let is_running = status == ManagerSubagentStatus::Running;
     let is_stopping = Memo::new(move |_| stopping_ids.with(|set| set.contains(&subagent_id)));
-    let id_chip = format!("#{subagent_id}");
-    let model_badge =
-        format_subagent_model_badge(&subagent, |hid| resolve_subagent_harness_name(consent, hid));
-    let status_label = format_subagent_status_label(status);
-    let subtitle = format_subagent_subtitle(&subagent);
-    let subtitle_tooltip = subtitle.clone();
-    let role_raw = subagent.role;
-    let role_trimmed = role_raw.trim();
-    let role_label = if role_trimmed.is_empty() {
-        String::from("Subagent")
-    } else if role_trimmed.len() == role_raw.len() {
-        role_raw
-    } else {
-        role_trimmed.to_owned()
-    };
-    let inspect_aria = format!("Inspect subagent {role_label} ({id_chip})");
-    let stop_aria = format!("Stop subagent {role_label} ({id_chip})");
+    let status = Memo::new(move |_| {
+        item.with(|cur| {
+            cur.as_ref()
+                .map_or(ManagerSubagentStatus::Unknown, |d| d.status)
+        })
+    });
+    let id_ref = format!("#{subagent_id}");
+    let inspect_aria = Signal::derive(move || {
+        item.with(|cur| {
+            let role = cur.as_ref().map_or("Subagent", |d| d.role.as_str());
+            format!("Inspect subagent {role} (#{subagent_id})")
+        })
+    });
+    let stop_aria = Signal::derive(move || {
+        item.with(|cur| {
+            let role = cur.as_ref().map_or("Subagent", |d| d.role.as_str());
+            format!("Stop subagent {role} (#{subagent_id})")
+        })
+    });
+    let is_completed = Memo::new(move |_| status.get() == ManagerSubagentStatus::Completed);
 
     view! {
         <div
-            class="min-w-0 rounded-[11px] bg-card-bg border border-card-border hover:bg-card-bg-hover transition-colors cursor-pointer px-3 py-2 flex flex-col gap-1"
+            class=move || {
+                if status.get() == ManagerSubagentStatus::Stopped {
+                    "bs-rim-card bs-compact-card group cursor-pointer opacity-55"
+                } else {
+                    "bs-rim-card bs-compact-card group cursor-pointer"
+                }
+            }
+            data-tone=move || subagent_card_tone(status.get())
+            on:pointermove=move |event| update_rim_pointer(&event)
             on:click=move |_| on_inspect.run(subagent_id)
         >
-            <div class="flex items-center gap-2 min-w-0">
+            <div class="flex items-center gap-[7px] min-w-0 min-h-[20px]">
+                <span class=move || subagent_status_bar_class(status.get()) aria-hidden="true"></span>
                 <button
                     type="button"
-                    aria-label=inspect_aria
-                    class="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 rounded-[6px]"
+                    aria-label=move || inspect_aria.get()
+                    class="flex-1 min-w-0 flex items-center gap-[7px] text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 rounded-[5px]"
                     on:click=move |event| {
                         event.stop_propagation();
                         on_inspect.run(subagent_id);
                     }
                 >
-                    <IconBot class="!w-3.5 !h-3.5 text-text-muted flex-none" />
-                    <span class="text-[13px] font-semibold text-text-strong truncate min-w-0">
-                        {role_label}
+                    <span
+                        class="font-display text-[12.6px] font-[590] tracking-[-0.012em] text-text-strong truncate min-w-0"
+                        title=move || item.with(|cur| cur.as_ref().map_or_else(String::new, |d| d.role.clone()))
+                    >
+                        {move || item.with(|cur| cur.as_ref().map_or_else(String::new, |d| d.role.clone()))}
                     </span>
-                    <span class="font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded-[5px] bg-well text-text-muted flex-none">
-                        {id_chip}
-                    </span>
-                    <span class="text-[11px] text-text-muted truncate max-sm:hidden">
-                        {model_badge}
+                    {show_id.then(|| view! {
+                        <span class="font-mono tabular-nums text-[11px] text-text-faint flex-none">
+                            {id_ref}
+                        </span>
+                    })}
+                    <span
+                        class=move || {
+                            if compact_model.get() {
+                                "text-[11px] font-normal text-text-muted truncate min-w-0 flex-[0_1_auto] hidden"
+                            } else {
+                                "text-[11px] font-normal text-text-muted truncate min-w-0 flex-[0_1_auto] max-sm:hidden"
+                            }
+                        }
+                        title=move || item.with(|cur| cur.as_ref().map_or_else(String::new, |d| d.model_label.clone()))
+                    >
+                        {move || item.with(|cur| cur.as_ref().map_or_else(String::new, |d| d.model_label.clone()))}
                     </span>
                 </button>
-                <div class="flex items-center gap-1.5 flex-none">
-                    <span class=status_pill_class(status)>{status_label}</span>
-                    {is_running.then(|| {
-                        view! {
-                            <SubagentStopButton
-                                subagent_id=subagent_id
-                                aria_label=stop_aria
-                                is_stopping=is_stopping
-                                on_stop=on_stop
-                            />
-                        }
-                    })}
-                    <span class="inline-flex flex-none text-text-muted" aria-hidden="true">
-                        <IconChevronRight class="!w-3.5 !h-3.5" />
-                    </span>
-                </div>
+                <CompactSubagentTrailingMeta
+                    subagent_id=subagent_id
+                    item=item
+                    status=status
+                    now_ms=now_ms
+                    stop_aria=stop_aria
+                    is_stopping=is_stopping
+                    on_stop=on_stop
+                />
             </div>
-            <div class=subtitle_class(status) title=subtitle_tooltip>
-                {subtitle}
+            <div
+                class="pl-[9.5px] text-[11.7px] leading-[1.35] flex items-center gap-1 min-w-0"
+                title=move || item.with(|cur| cur.as_ref().map_or_else(String::new, |d| d.subtitle.clone()))
+            >
+                <Show when=move || is_completed.get()>
+                    <span class="text-done inline-flex flex-none" aria-hidden="true">
+                        <IconCheck class="!w-3 !h-3" />
+                    </span>
+                </Show>
+                <span class=move || subtitle_class(status.get())>
+                    {move || item.with(|cur| cur.as_ref().map_or_else(String::new, |d| d.subtitle.clone()))}
+                </span>
             </div>
         </div>
     }
 }
 
 #[component]
-pub(super) fn SubagentStopButton(
+pub(in crate::manager) fn SubagentStopButton(
     subagent_id: i64,
-    aria_label: String,
+    #[prop(into)] aria_label: Signal<String>,
     is_stopping: Memo<bool>,
     on_stop: Callback<i64>,
 ) -> impl IntoView {
     view! {
         <button
             type="button"
-            aria-label=aria_label
+            aria-label=move || aria_label.get()
             disabled=move || is_stopping.get()
-            class="h-6 px-2 rounded-[7px] bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] hover:opacity-90 disabled:opacity-50 text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:cursor-default transition-opacity focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+            class="bs-ghost-danger relative z-[4] h-5 px-1.5 [@media(hover:hover)_and_(pointer:fine)]:opacity-55 group-hover:opacity-100 group-focus-within:opacity-100"
             on:click=move |event| {
                 event.stop_propagation();
                 on_stop.run(subagent_id);
             }
         >
-            <Show
-                when=move || is_stopping.get()
-                fallback=|| view! { <IconStop class="!w-2.5 !h-2.5 fill-current" /> }
-            >
-                <Spinner class="!w-3 !h-3" />
-            </Show>
-            <span>"Stop"</span>
+            <span class=move || {
+                if is_stopping.get() {
+                    "bs-shimmer-live"
+                } else {
+                    ""
+                }
+            }>
+                {move || if is_stopping.get() { "Stopping\u{2026}" } else { "Stop" }}
+            </span>
         </button>
     }
 }
 
 fn render_subagent_spine_node(status: ManagerSubagentStatus) -> AnyView {
     match status {
-        ManagerSubagentStatus::Running => running_spine_dot_node().into_any(),
+        ManagerSubagentStatus::Running => view! {
+            <span
+                class="mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)] flex-none"
+                aria-hidden="true"
+            >
+                <IconBot class="!w-3.5 !h-3.5" />
+            </span>
+        }
+        .into_any(),
         ManagerSubagentStatus::Completed => view! {
             <span
                 class="mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg text-done shadow-[inset_0_0_0_1px_var(--live-ring)] flex-none"
@@ -268,21 +414,13 @@ fn render_subagent_spine_node(status: ManagerSubagentStatus) -> AnyView {
     }
 }
 
-fn subtitle_class(status: ManagerSubagentStatus) -> String {
+const fn subtitle_class(status: ManagerSubagentStatus) -> &'static str {
     match status {
-        ManagerSubagentStatus::Running => {
-            format!(
-                "text-[12.5px] leading-[1.45] truncate {}",
-                ShimmerPace::Calm.text_class()
-            )
-        }
-        ManagerSubagentStatus::Failed => {
-            String::from("text-[12.5px] leading-[1.45] text-danger-text/90 truncate")
-        }
-        ManagerSubagentStatus::Completed
-        | ManagerSubagentStatus::Stopped
-        | ManagerSubagentStatus::Unknown => {
-            String::from("text-[12.5px] leading-[1.45] text-text-muted truncate")
+        ManagerSubagentStatus::Running => "bs-shimmer-live truncate min-w-0",
+        ManagerSubagentStatus::Failed => "text-danger-text/90 truncate min-w-0",
+        ManagerSubagentStatus::Stopped => "text-text-faint truncate min-w-0",
+        ManagerSubagentStatus::Completed | ManagerSubagentStatus::Unknown => {
+            "text-text-muted truncate min-w-0"
         }
     }
 }

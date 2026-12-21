@@ -1474,7 +1474,7 @@ body[data-dragging-project] * {
   }
   @media (max-width: 767px) {
     .bs-tray-bounds {
-      max-height: min(55dvh, calc(100dvh - var(--mobile-top-bar-h) - 180px));
+      max-height: min(50dvh, calc(100dvh - var(--mobile-top-bar-h) - 260px));
     }
   }
 

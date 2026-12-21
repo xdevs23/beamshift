@@ -8,27 +8,23 @@ use beamshift_contracts::{
 };
 use leptos::html;
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::chat_role::ChatSurfaceRole;
-use crate::clipboard::write_text_to_clipboard;
+use crate::dom_events::update_rim_pointer;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconArrowLeft, IconBot, IconCheck, IconChevronRight, IconCircleCheck,
     IconClose, IconCopy, IconFolder,
 };
-use crate::manager::COPY_FEEDBACK_MS;
+use crate::manager::activity::trigger_copy_with_feedback;
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
 use crate::markdown::{MarkdownFileScope, render_markdown};
-use crate::spinner::Spinner;
 use crate::styles::ICON_BTN;
 
-use super::card::{CompactSubagentCard, SubagentStopButton};
+use super::card::{CompactSubagentCard, CompactSubagentDisplay, SubagentStopButton};
 use super::{
     format_subagent_model_badge, format_subagent_status_label, resolve_subagent_harness_name,
-    status_pill_class,
+    subagent_status_text_class,
 };
 
 #[component]
@@ -47,7 +43,7 @@ pub(super) fn DrawerHeader(
     });
 
     view! {
-        <header class="flex-none px-4 py-3 flex flex-col gap-2 shadow-[inset_0_-1px_0_0_var(--divider)]">
+        <header class="flex-none px-4 py-3 flex flex-col gap-1.5 shadow-[inset_0_-1px_0_0_var(--divider)]">
             <div class="flex items-center justify-between gap-2 min-w-0">
                 <div class="flex items-center gap-2 min-w-0">
                     {move || {
@@ -59,7 +55,7 @@ pub(super) fn DrawerHeader(
                                     <button
                                         type="button"
                                         aria-label=format!("Inspect parent subagent #{parent_id}")
-                                        class="h-7 px-2 rounded-[8px] bg-surface-hi hover:bg-active shadow-[inset_0_0_0_1px_var(--border)] text-[11.5px] font-mono text-text-muted hover:text-text-strong inline-flex items-center gap-1 cursor-pointer flex-none transition-colors"
+                                        class="h-7 px-2 rounded-[8px] bg-hover hover:bg-active text-[11.5px] font-mono text-text-muted hover:text-text-strong inline-flex items-center gap-1 cursor-pointer flex-none transition-colors"
                                         on:click=move |_| inspected_id.set(Some(parent_id))
                                     >
                                         <IconArrowLeft class="!w-3 !h-3" />
@@ -69,7 +65,7 @@ pub(super) fn DrawerHeader(
                             })
                     }}
                     <IconBot class="!w-4 !h-4 text-text-muted flex-none" />
-                    <h2 class="font-display text-[15.5px] font-bold text-text-strong truncate min-w-0">
+                    <h2 class="font-display text-[15px] font-semibold tracking-[-0.012em] text-text-strong truncate min-w-0">
                         {move || {
                             subagent.with(|item| match item {
                                 Some(sub) if !sub.role.trim().is_empty() => sub.role.trim().to_owned(),
@@ -80,7 +76,7 @@ pub(super) fn DrawerHeader(
                     {move || {
                         inspected_id.get().map(|id| {
                             view! {
-                                <span class="font-mono tabular-nums text-[11.5px] px-1.5 py-0.5 rounded-[5px] bg-well text-text-muted flex-none">
+                                <span class="font-mono tabular-nums text-[11.5px] text-text-faint flex-none">
                                     {format!("#{id}")}
                                 </span>
                             }
@@ -94,7 +90,7 @@ pub(super) fn DrawerHeader(
                             let id = sub.id;
                             let stop_aria = format!("Stop subagent #{}", sub.id);
                             view! {
-                                <span class=status_pill_class(sub.status)>
+                                <span class=subagent_status_text_class(sub.status)>
                                     {format_subagent_status_label(sub.status)}
                                 </span>
                                 {is_running.then(|| {
@@ -138,13 +134,12 @@ fn DrawerHeaderMeta(
             });
             let subdir = sub.workspace_subdir.trim().to_owned();
             view! {
-                <div class="flex items-center gap-2 flex-wrap text-[11.5px] text-text-muted min-w-0">
-                    <span class="px-2 py-0.5 rounded-[6px] bg-well/85 shadow-[inset_0_0_0_1px_var(--border)] truncate max-w-full">
-                        {badge}
-                    </span>
+                <div class="flex items-center gap-1.5 flex-wrap text-[11.5px] text-text-muted min-w-0">
+                    <span class="truncate max-w-full">{badge}</span>
                     {(!subdir.is_empty()).then(|| {
                         view! {
-                            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-well/85 shadow-[inset_0_0_0_1px_var(--border)] font-mono truncate max-w-full">
+                            <span class="text-text-faint flex-none" aria-hidden="true">"\u{00b7}"</span>
+                            <span class="inline-flex items-center gap-1 font-mono text-text-faint truncate max-w-full">
                                 <IconFolder class="!w-3 !h-3 flex-none" />
                                 <span class="truncate">{subdir}</span>
                             </span>
@@ -179,82 +174,52 @@ pub(super) fn DrawerSubmittedResult(
         {move || {
             result_data.get().map(|(summary, content)| {
                 let copy_text = StoredValue::new(content.clone());
-                let on_copy = move |_| {
-                    let text = copy_text.get_value();
-                    spawn_local(async move {
-                        let Some(window) = web_sys::window() else {
-                            return;
-                        };
-                        match write_text_to_clipboard(&window, &text).await {
-                            Ok(()) => {
-                                if !copied.is_disposed() {
-                                    copied.set(true);
-                                }
-                                let reset = Closure::once_into_js(move || {
-                                    if !copied.is_disposed() {
-                                        copied.set(false);
-                                    }
-                                });
-                                if let Err(err) = window
-                                    .set_timeout_with_callback_and_timeout_and_arguments_0(
-                                        reset.unchecked_ref(),
-                                        COPY_FEEDBACK_MS,
-                                    )
-                                {
-                                    web_sys::console::warn_2(
-                                        &"subagent copy reset timer failed".into(),
-                                        &err,
-                                    );
-                                }
-                            }
-                            Err(err) => err.report(),
-                        }
-                    });
-                };
                 let pid = project_id.get();
                 let root = project_root.get();
                 let wt_id = worktree_id.get();
                 let has_summary = !summary.trim().is_empty();
                 view! {
-                    <section class="rounded-[12px] bg-card-bg border border-card-border overflow-hidden flex flex-col">
-                        <div class="px-3.5 py-2.5 flex items-center justify-between gap-2 shadow-[inset_0_-1px_0_0_var(--divider)]">
+                    <section
+                        class="bs-rim-left flex flex-col"
+                        data-tone="done"
+                        on:pointermove=move |event| update_rim_pointer(&event)
+                    >
+                        <div class="px-3.5 py-2 flex items-center justify-between gap-2 shadow-[inset_0_-1px_0_0_var(--divider)]">
                             <div class="flex items-center gap-2 min-w-0">
                                 <IconCircleCheck class="!w-4 !h-4 text-done flex-none" />
-                                <span class="text-[12.5px] font-semibold text-text-strong whitespace-nowrap">
+                                <span class="text-[12px] font-semibold text-done whitespace-nowrap">
                                     "Submitted result"
                                 </span>
                             </div>
                             <button
                                 type="button"
                                 aria-label="Copy submitted result"
-                                class="h-7 px-2 rounded-[7px] text-[12px] font-medium inline-flex items-center gap-1.5 text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
-                                on:click=on_copy
+                                class="h-6 px-2 rounded-[6px] text-[11.5px] font-medium inline-flex items-center gap-1 text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+                                on:click=move |_| trigger_copy_with_feedback(copied, copy_text.get_value())
                             >
                                 <Show
                                     when=move || copied.get()
                                     fallback=|| view! {
-                                        <IconCopy class="!w-3.5 !h-3.5" />
+                                        <IconCopy class="!w-3 !h-3" />
                                         <span>"Copy"</span>
                                     }
                                 >
-                                    <IconCheck class="!w-3.5 !h-3.5 text-done" />
+                                    <IconCheck class="!w-3 !h-3 text-done" />
                                     <span class="text-done">"Copied"</span>
                                 </Show>
                             </button>
                         </div>
-                        <div class="px-3.5 py-3 flex flex-col gap-2 min-w-0">
-                            {has_summary.then(|| {
-                                view! {
-                                    <p class="text-[13px] font-medium text-text-strong leading-[1.5] [overflow-wrap:anywhere]">
-                                        {summary}
-                                    </p>
-                                }
+                        <div class="px-3.5 py-2.5 flex flex-col gap-2 min-w-0">
+                            {has_summary.then(|| view! {
+                                <p class="text-[13px] font-medium text-text-strong leading-[1.5] [overflow-wrap:anywhere]">
+                                    {summary}
+                                </p>
                             })}
                             <div class="min-w-0">
                                 {render_markdown(
                                     &content,
                                     MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
-                                    "text-[13.5px] leading-[1.6] text-text gap-2 [&_p]:leading-[1.65]",
+                                    "text-[13px] leading-[1.6] text-text gap-2 [&_p]:leading-[1.6]",
                                 )}
                             </div>
                         </div>
@@ -276,8 +241,10 @@ pub(super) fn DrawerFailureBanner(subagent: Memo<Option<ManagerSubagentDto>>) ->
                 let message = sub.error_message.filter(|text| !text.trim().is_empty())?;
                 Some(view! {
                     <div
-                        class="px-3.5 py-2.5 rounded-[11px] bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] text-[12.5px] leading-[1.5] flex items-start gap-2"
+                        class="bs-rim-left px-3.5 py-2.5 text-[12.5px] leading-[1.5] text-danger-text flex items-start gap-2"
+                        data-tone="failed"
                         role="alert"
+                        on:pointermove=move |event| update_rim_pointer(&event)
                     >
                         <IconAlertCircle class="!w-4 !h-4 flex-none mt-0.5" />
                         <span class="min-w-0 [overflow-wrap:anywhere]">{message}</span>
@@ -303,12 +270,12 @@ pub(super) fn DrawerTaskPrompt(
         {move || {
             prompt_text.get().map(|prompt| {
                 view! {
-                    <details class="group rounded-[11px] bg-well/70 shadow-[inset_0_0_0_1px_var(--border)] overflow-hidden">
-                        <summary class="px-3 py-2 text-[12.5px] font-medium text-text-muted hover:text-text-strong cursor-pointer select-none flex items-center gap-1.5 list-none">
-                            <IconChevronRight class="!w-3.5 !h-3.5 transition-transform group-open:rotate-90" />
+                    <details class="group rounded-[11px] bg-well/60 overflow-hidden">
+                        <summary class="px-3 py-2 text-[12px] font-medium text-text-muted hover:text-text-strong cursor-pointer select-none flex items-center gap-1.5 list-none">
+                            <IconChevronRight class="!w-3 !h-3 transition-transform group-open:rotate-90" />
                             <span>"Delegated task prompt"</span>
                         </summary>
-                        <div class="px-3 pb-3 pt-1 text-[12.5px] leading-[1.6] text-text whitespace-pre-wrap [overflow-wrap:anywhere] border-t border-border">
+                        <div class="px-3 pb-3 pt-2 text-[12.5px] leading-[1.6] text-text whitespace-pre-wrap [overflow-wrap:anywhere] border-t border-divider">
                             {prompt}
                         </div>
                     </details>
@@ -325,7 +292,12 @@ pub(super) fn DrawerChildSubagents(
     inspected_id: RwSignal<Option<i64>>,
     on_stop: Callback<i64>,
 ) -> impl IntoView {
+    let consent = use_context::<HarnessConsentCtx>();
     let on_inspect = Callback::new(move |id: i64| inspected_id.set(Some(id)));
+    let child_ids = Memo::new(move |_| {
+        children.with(|list| list.iter().map(|child| child.id).collect::<Vec<_>>())
+    });
+
     view! {
         <Show when=move || !children.with(Vec::is_empty)>
             <section class="flex flex-col gap-2 min-w-0">
@@ -333,22 +305,26 @@ pub(super) fn DrawerChildSubagents(
                     "Child subagents"
                 </h3>
                 <div class="flex flex-col gap-1.5 min-w-0">
-                    {move || {
-                        children
-                            .get()
-                            .into_iter()
-                            .map(|child| {
-                                view! {
-                                    <CompactSubagentCard
-                                        subagent=child
-                                        stopping_ids=stopping_ids
-                                        on_inspect=on_inspect
-                                        on_stop=on_stop
-                                    />
-                                }
-                            })
-                            .collect_view()
-                    }}
+                    <For each=move || child_ids.get() key=|id| *id let:child_id>
+                        {
+                            let display = Memo::new(move |_| {
+                                children.with(|list| {
+                                    list.iter()
+                                        .find(|child| child.id == child_id)
+                                        .map(|child| CompactSubagentDisplay::from_dto(child, consent))
+                                })
+                            });
+                            view! {
+                                <CompactSubagentCard
+                                    subagent_id=child_id
+                                    item=display
+                                    stopping_ids=stopping_ids
+                                    on_inspect=on_inspect
+                                    on_stop=on_stop
+                                />
+                            }
+                        }
+                    </For>
                 </div>
             </section>
         </Show>
@@ -381,21 +357,24 @@ pub(super) fn DrawerTranscriptSection(
             <Show
                 when=move || !(loading.get() && detail.with(Option::is_none))
                 fallback=|| view! {
-                    <div class="py-8 flex items-center justify-center gap-2 text-[13px] text-text-muted">
-                        <Spinner class="!w-4 !h-4" />
-                        <span>"Loading subagent transcript\u{2026}"</span>
+                    <div class="flex flex-col gap-2.5 py-4 px-1">
+                        <div class="grid grid-cols-[16px_minmax(0,1fr)] gap-2 items-center font-mono text-[12px]">
+                            <span class="text-review text-center select-none" aria-hidden="true">"\u{273b}"</span>
+                            <span class="bs-shimmer-live">"Loading subagent transcript\u{2026}"</span>
+                        </div>
+                        <div class="bs-progress-rail is-indeterminate rounded-full" aria-hidden="true"></div>
                     </div>
                 }
             >
                 <Show
                     when=move || has_transcript.get() || active_working.get()
                     fallback=|| view! {
-                        <div class="px-3.5 py-6 rounded-[11px] bg-well/55 shadow-[inset_0_0_0_1px_var(--border)] text-center text-[12.5px] text-text-muted">
+                        <div class="px-3.5 py-6 rounded-[11px] bg-well/60 text-center text-[12.5px] text-text-muted">
                             "No transcript blocks recorded."
                         </div>
                     }
                 >
-                    <div class="min-w-0 rounded-[12px] bg-surface/55 shadow-[inset_0_0_0_1px_var(--border)]">
+                    <div class="min-w-0 rounded-[12px] bg-well/45">
                         <ManagerThreadView
                             role=role
                             blocks=blocks

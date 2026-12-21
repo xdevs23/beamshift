@@ -60,6 +60,22 @@ pub(super) fn format_measured_duration_ms(duration_ms: u64) -> Option<String> {
 }
 
 #[must_use]
+pub(super) fn format_elapsed_ms(
+    started_at_ms: i64,
+    finished_at_ms: Option<i64>,
+    now_ms: i64,
+) -> String {
+    if let Some(done_ms) = finished_at_ms {
+        let delta = u64::try_from(done_ms.saturating_sub(started_at_ms)).unwrap_or(0);
+        format_measured_duration_ms(delta).unwrap_or_else(|| String::from("0s"))
+    } else {
+        let delta = u64::try_from(now_ms.saturating_sub(started_at_ms)).unwrap_or(0);
+        let millis_per_sec = u64::try_from(MILLIS_PER_SECOND).unwrap_or(1_000);
+        format_duration_secs(delta / millis_per_sec)
+    }
+}
+
+#[must_use]
 pub(super) fn format_timestamp_utc(timestamp_ms: i64, seconds: UtcSecondsFormat) -> Option<String> {
     if !(-JS_DATE_MAX_MILLIS..=JS_DATE_MAX_MILLIS).contains(&timestamp_ms) {
         return None;

@@ -20,7 +20,7 @@ use crate::harness_consent::HarnessConsentCtx;
 use crate::manager::pickers::effort_short_label;
 use crate::manager::tool_view::{ToolExecution, ToolRunStatus};
 
-pub use card::{CompactSubagentCard, InlineSubagentCard};
+pub use card::{CompactSubagentCard, CompactSubagentDisplay, InlineSubagentCard};
 pub use drawer::SubagentInspectDrawer;
 pub use drawer_state::SubagentDrawerCtx;
 
@@ -149,26 +149,48 @@ pub fn format_subagent_model_badge(
     }
 }
 
-pub(super) fn resolve_subagent_harness_name(
+pub(in crate::manager) fn resolve_subagent_harness_name(
     consent: Option<HarnessConsentCtx>,
     id: &HarnessId,
 ) -> String {
     consent.map_or_else(|| id.as_str().to_owned(), |ctx| ctx.display_name(id))
 }
 
-pub(super) const fn status_pill_class(status: ManagerSubagentStatus) -> &'static str {
+pub(in crate::manager) const fn subagent_card_tone(status: ManagerSubagentStatus) -> &'static str {
+    match status {
+        ManagerSubagentStatus::Running => "running",
+        ManagerSubagentStatus::Completed => "done",
+        ManagerSubagentStatus::Failed => "failed",
+        ManagerSubagentStatus::Stopped | ManagerSubagentStatus::Unknown => "neutral",
+    }
+}
+
+pub(in crate::manager) const fn subagent_status_bar_class(
+    status: ManagerSubagentStatus,
+) -> &'static str {
+    match status {
+        ManagerSubagentStatus::Running => "w-[2.5px] h-3 rounded-full flex-none bg-info/85",
+        ManagerSubagentStatus::Completed => "w-[2.5px] h-3 rounded-full flex-none bg-done/80",
+        ManagerSubagentStatus::Failed => "w-[2.5px] h-3 rounded-full flex-none bg-danger-text/90",
+        ManagerSubagentStatus::Stopped | ManagerSubagentStatus::Unknown => {
+            "w-[2.5px] h-3 rounded-full flex-none bg-border-strong opacity-60"
+        }
+    }
+}
+
+pub(in crate::manager) const fn subagent_status_text_class(
+    status: ManagerSubagentStatus,
+) -> &'static str {
     match status {
         ManagerSubagentStatus::Running => {
-            "h-5 px-2 rounded-full bg-live-bg text-live shadow-[inset_0_0_0_1px_var(--live-ring)] text-[11px] font-medium inline-flex items-center whitespace-nowrap flex-none"
+            "bs-shimmer-live text-[11.5px] font-medium whitespace-nowrap"
         }
-        ManagerSubagentStatus::Completed => {
-            "h-5 px-2 rounded-full bg-live-bg text-done shadow-[inset_0_0_0_1px_var(--live-ring)] text-[11px] font-medium inline-flex items-center whitespace-nowrap flex-none"
-        }
+        ManagerSubagentStatus::Completed => "text-[11.5px] font-medium text-done whitespace-nowrap",
         ManagerSubagentStatus::Failed => {
-            "h-5 px-2 rounded-full bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] text-[11px] font-medium inline-flex items-center whitespace-nowrap flex-none"
+            "text-[11.5px] font-medium text-danger-text whitespace-nowrap"
         }
         ManagerSubagentStatus::Stopped | ManagerSubagentStatus::Unknown => {
-            "h-5 px-2 rounded-full bg-hover text-text-muted shadow-[inset_0_0_0_1px_var(--border)] text-[11px] font-medium inline-flex items-center whitespace-nowrap flex-none"
+            "text-[11.5px] font-medium text-text-muted whitespace-nowrap"
         }
     }
 }

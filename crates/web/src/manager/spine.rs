@@ -31,8 +31,9 @@ use crate::manager::spine_chains::{
     ThinkingStep, group_trace_entries,
 };
 use crate::manager::subagents::{
-    CompactSubagentCard, InlineSubagentCard, SubagentSpineContext, extract_spawned_subagent_id,
-    find_subagent_by_id, format_subagent_status_label, unlinked_running_subagents,
+    CompactSubagentCard, CompactSubagentDisplay, InlineSubagentCard, SubagentSpineContext,
+    extract_spawned_subagent_id, find_subagent_by_id, format_subagent_status_label,
+    unlinked_running_subagents,
 };
 use crate::manager::time_format::{UtcSecondsFormat, format_timestamp_utc};
 use crate::manager::tool_view::{
@@ -354,6 +355,47 @@ enum AssistantSegment {
 }
 
 #[component]
+fn UnlinkedSubagentsList(
+    unlinked_active: Memo<Vec<beamshift_contracts::ManagerSubagentDto>>,
+    sub_ctx: SubagentSpineContext,
+) -> impl IntoView {
+    let consent = use_context::<HarnessConsentCtx>();
+    let unlinked_ids = Memo::new(move |_| {
+        unlinked_active.with(|list| list.iter().map(|s| s.id).collect::<Vec<_>>())
+    });
+
+    view! {
+        <Show when=move || !unlinked_active.with(Vec::is_empty)>
+            <div class="flex flex-col gap-2 min-w-0">
+                <span class="text-[11.5px] font-medium text-text-muted px-0.5">
+                    "Active subagents"
+                </span>
+                <For each=move || unlinked_ids.get() key=|id| *id let:sub_id>
+                    {
+                        let display = Memo::new(move |_| {
+                            unlinked_active.with(|list| {
+                                list.iter()
+                                    .find(|s| s.id == sub_id)
+                                    .map(|s| CompactSubagentDisplay::from_dto(s, consent))
+                            })
+                        });
+                        view! {
+                            <CompactSubagentCard
+                                subagent_id=sub_id
+                                item=display
+                                stopping_ids=sub_ctx.stopping_ids
+                                on_inspect=sub_ctx.on_inspect
+                                on_stop=sub_ctx.on_stop
+                            />
+                        }
+                    }
+                </For>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
 pub fn ManagerThreadView(
     role: ChatSurfaceRole,
     blocks: Memo<Vec<ManagerBlockDto>>,
@@ -385,7 +427,10 @@ pub fn ManagerThreadView(
         (!pid.is_empty()).then(|| conversation_attachments_base_url(role, &pid, cid))
     });
     let turns = Memo::new(move |_| {
-        blocks.with(|block_list| streaming_tails.with(|tails| build_turns(block_list, tails)))
+        let running = active_working.get();
+        blocks.with(|block_list| {
+            streaming_tails.with(|tails| build_turns_with_running(block_list, tails, running))
+        })
     });
     let turn_keys = Memo::new(move |_| {
         turns.with(|list| list.iter().map(|t| t.key().to_owned()).collect::<Vec<_>>())
@@ -430,29 +475,10 @@ pub fn ManagerThreadView(
             </For>
             {subagents.map(|sub_ctx| {
                 view! {
-                    <Show when=move || !unlinked_active.with(Vec::is_empty)>
-                        <div class="flex flex-col gap-2 min-w-0">
-                            <span class="text-[11.5px] font-medium text-text-muted px-0.5">
-                                "Active subagents"
-                            </span>
-                            {move || {
-                                unlinked_active
-                                    .get()
-                                    .into_iter()
-                                    .map(|sub| {
-                                        view! {
-                                            <CompactSubagentCard
-                                                subagent=sub
-                                                stopping_ids=sub_ctx.stopping_ids
-                                                on_inspect=sub_ctx.on_inspect
-                                                on_stop=sub_ctx.on_stop
-                                            />
-                                        }
-                                    })
-                                    .collect_view()
-                            }}
-                        </div>
-                    </Show>
+                    <UnlinkedSubagentsList
+                        unlinked_active=unlinked_active
+                        sub_ctx=sub_ctx
+                    />
                 }
             })}
             <Show when=move || show_standalone_working.get()>
@@ -2241,10 +2267,10 @@ fn TurnErrorSpineRow(
     }
 }
 
-struct ToolOutcome {
-    status: ToolRunStatus,
-    output: String,
-    completed_at_ms: i64,
+pub(super) struct ToolOutcome {
+    pub(super) status: ToolRunStatus,
+    pub(super) output: String,
+    pub(super) completed_at_ms: i64,
     task_id: Option<i64>,
     draft_path: Option<String>,
     status_label: Option<String>,
@@ -2252,13 +2278,13 @@ struct ToolOutcome {
     quotes: Vec<String>,
 }
 
-struct BlockOutcomeIndex {
-    results_by_block: HashMap<i64, ToolOutcome>,
+pub(super) struct BlockOutcomeIndex {
+    pub(super) results_by_block: HashMap<i64, ToolOutcome>,
     decisions_by_req: HashMap<i64, ApprovalOutcome>,
 }
 
 impl BlockOutcomeIndex {
-    fn from_blocks(blocks: &[ManagerBlockDto]) -> Self {
+    pub(super) fn from_blocks(blocks: &[ManagerBlockDto]) -> Self {
         let mut results_by_block = HashMap::new();
         let mut decisions_by_req = HashMap::new();
         for block in blocks {
@@ -2469,6 +2495,7 @@ impl TurnBuilder {
         block: &ManagerBlockDto,
         prev_block_id: Option<i64>,
         index: &BlockOutcomeIndex,
+        allow_running: bool,
     ) {
         if let Some(boundary) = boundary_turn_item(block) {
             self.push_boundary(block.id, boundary);
@@ -2492,7 +2519,7 @@ impl TurnBuilder {
                 content,
                 queued_from,
             } => self.push_user_text(block.id, prev_block_id, content.clone(), *queued_from),
-            _ => self.push_assistant_block(block, index),
+            _ => self.push_assistant_block(block, index, allow_running),
         }
     }
 
@@ -2514,7 +2541,12 @@ impl TurnBuilder {
         });
     }
 
-    fn push_assistant_block(&mut self, block: &ManagerBlockDto, index: &BlockOutcomeIndex) {
+    fn push_assistant_block(
+        &mut self,
+        block: &ManagerBlockDto,
+        index: &BlockOutcomeIndex,
+        allow_running: bool,
+    ) {
         match &block.payload {
             ManagerBlockPayloadDto::Text {
                 role: ManagerRole::Assistant,
@@ -2551,8 +2583,15 @@ impl TurnBuilder {
                 self.ensure_key(format!("a-{}", block.id));
                 self.seen_calls.extend(std::iter::once(call_id.clone()));
                 let outcome = index.results_by_block.get(&block.id);
-                let tool =
-                    build_tool_execution(block.id, call_id, name, input, presentation, outcome);
+                let tool = build_tool_execution(
+                    block.id,
+                    call_id,
+                    name,
+                    input,
+                    presentation,
+                    outcome,
+                    allow_running,
+                );
                 self.trace.push(RawTraceEntry::Tool {
                     tool,
                     started_at_ms: block.created_at,
@@ -2631,6 +2670,7 @@ impl TurnBuilder {
                         &tail.content,
                         presentation.as_ref(),
                         None,
+                        true,
                     );
                     self.trace.push(RawTraceEntry::Tool {
                         tool,
@@ -2733,6 +2773,22 @@ fn boundary_turn_item(block: &ManagerBlockDto) -> Option<TurnItem> {
     }
 }
 
+pub(super) fn is_turn_boundary_block(payload: &ManagerBlockPayloadDto) -> bool {
+    matches!(
+        payload,
+        ManagerBlockPayloadDto::Text {
+            role: ManagerRole::User,
+            ..
+        } | ManagerBlockPayloadDto::Attachment {
+            role: ManagerRole::User,
+            ..
+        } | ManagerBlockPayloadDto::ScheduledWake { .. }
+            | ManagerBlockPayloadDto::BoardNotification { .. }
+            | ManagerBlockPayloadDto::SubagentNotification { .. }
+            | ManagerBlockPayloadDto::SlashCommand { .. }
+    )
+}
+
 fn build_tool_execution(
     block_id: i64,
     call_id: &str,
@@ -2740,6 +2796,7 @@ fn build_tool_execution(
     input: &str,
     presentation: &beamshift_contracts::ManagerToolPresentationDto,
     outcome: Option<&ToolOutcome>,
+    allow_running: bool,
 ) -> ToolExecution {
     match outcome {
         Some(result) if result.status == ToolRunStatus::Error => ToolExecution {
@@ -2800,7 +2857,11 @@ fn build_tool_execution(
             summary: presentation.summary.clone(),
             input: input.to_owned(),
             output: None,
-            status: ToolRunStatus::Running,
+            status: if allow_running {
+                ToolRunStatus::Running
+            } else {
+                ToolRunStatus::Error
+            },
             task_id: presentation.task_id,
             draft_id: presentation.draft_id,
             draft_kind: presentation.draft_kind,
@@ -2812,21 +2873,29 @@ fn build_tool_execution(
     }
 }
 
-fn build_turns(
+fn build_turns_with_running(
     blocks: &[ManagerBlockDto],
     streaming_tails: &[ManagerStreamingTailDto],
+    is_running: bool,
 ) -> Vec<TurnItem> {
     let index = BlockOutcomeIndex::from_blocks(blocks);
+    let active_turn_start = blocks
+        .iter()
+        .rposition(|block| is_turn_boundary_block(&block.payload))
+        .unwrap_or(0);
     let mut builder = TurnBuilder::default();
     let mut prev_visible_block_id: Option<i64> = None;
-    for block in blocks {
-        builder.push_block(block, prev_visible_block_id, &index);
+    for (idx, block) in blocks.iter().enumerate() {
+        let allow_running = is_running && idx >= active_turn_start;
+        builder.push_block(block, prev_visible_block_id, &index, allow_running);
         if !matches!(block.payload, ManagerBlockPayloadDto::ModelSwitch { .. }) {
             prev_visible_block_id = Some(block.id);
         }
     }
-    for tail in streaming_tails {
-        builder.push_streaming_tail(tail);
+    if is_running {
+        for tail in streaming_tails {
+            builder.push_streaming_tail(tail);
+        }
     }
     builder.finish()
 }
@@ -2840,9 +2909,16 @@ mod tests {
     };
 
     use super::{
-        AssistantSegment, SpineNode, TurnItem, build_turns, format_compaction_reason,
+        AssistantSegment, SpineNode, TurnItem, build_turns_with_running, format_compaction_reason,
         format_model_switch_labels,
     };
+
+    fn build_turns(
+        blocks: &[ManagerBlockDto],
+        streaming_tails: &[ManagerStreamingTailDto],
+    ) -> Vec<TurnItem> {
+        build_turns_with_running(blocks, streaming_tails, true)
+    }
     use crate::manager::chain_summary::CollapsibleToolKind;
     use crate::manager::tool_view::{
         ChainStableId, ExpandKey, ThinkingStableId, ToolRunStatus, ToolStableId,

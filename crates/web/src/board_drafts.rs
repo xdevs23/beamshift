@@ -146,7 +146,7 @@ fn DraftSection(
                         </button>
                     }
                 >
-                    <AttachDraftForm unit=unit attaching=attaching />
+                    <AttachDraftForm ctx=ctx unit=unit attaching=attaching />
                 </Show>
             </Show>
         </section>
@@ -201,7 +201,10 @@ fn DraftRowItem(
                     class=ROW_ACTION
                     aria-label=remove_label.clone()
                     title=remove_label.clone()
-                    on:click=move |_| run_save(removal, api::delete_draft(draft_id))
+                    on:click=move |_| {
+                        ctx.mark_edited();
+                        run_save(removal, api::delete_draft(draft_id));
+                    }
                 >
                     <IconTrash class="!w-3.5 !h-3.5" />
                 </button>
@@ -211,7 +214,11 @@ fn DraftRowItem(
 }
 
 #[component]
-fn AttachDraftForm(unit: Signal<Option<DraftUnit>>, attaching: RwSignal<bool>) -> impl IntoView {
+fn AttachDraftForm(
+    ctx: BoardCtx,
+    unit: Signal<Option<DraftUnit>>,
+    attaching: RwSignal<bool>,
+) -> impl IntoView {
     let kind = RwSignal::new(DraftKindWire::Design);
     let title = RwSignal::new(String::new());
     let file_path = RwSignal::new(String::new());
@@ -240,6 +247,7 @@ fn AttachDraftForm(unit: Signal<Option<DraftUnit>>, attaching: RwSignal<bool>) -
         let Some(unit) = unit.get_untracked() else {
             return;
         };
+        ctx.mark_edited();
         let request = CreateBoardDraftRequest {
             kind: kind.get_untracked(),
             title: title.get_untracked(),
@@ -276,6 +284,7 @@ fn AttachDraftForm(unit: Signal<Option<DraftUnit>>, attaching: RwSignal<bool>) -
     };
     let text_input = move |value: RwSignal<String>| {
         move |event: Event| {
+            ctx.mark_edited();
             clear_failure();
             value.set(event_target_value(&event));
         }

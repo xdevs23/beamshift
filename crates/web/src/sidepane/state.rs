@@ -85,16 +85,59 @@ impl SidepaneTab {
 pub struct SidepaneTabsState {
     pub tabs: Vec<SidepaneTab>,
     pub active: Option<SidepaneTab>,
+    pub preview_tab: Option<SidepaneTab>,
     pub open: bool,
 }
 
 impl SidepaneTabsState {
-    pub fn open_tab(&mut self, tab: SidepaneTab) {
+    pub fn open_preview_tab(&mut self, tab: SidepaneTab) -> Option<SidepaneTab> {
+        if self.tabs.contains(&tab) {
+            self.active = Some(tab);
+            self.open = true;
+            return None;
+        }
+        let replaced = if let Some(old_preview) = self.preview_tab.take() {
+            if let Some(index) = self
+                .tabs
+                .iter()
+                .position(|candidate| candidate == &old_preview)
+            {
+                self.tabs[index] = tab.clone();
+            } else {
+                self.tabs.insert(0, tab.clone());
+            }
+            Some(old_preview)
+        } else {
+            self.tabs.insert(0, tab.clone());
+            None
+        };
+        self.preview_tab = Some(tab.clone());
+        self.active = Some(tab);
+        self.open = true;
+        replaced
+    }
+
+    pub fn open_explicit_tab(&mut self, tab: SidepaneTab) {
         if !self.tabs.contains(&tab) {
             self.tabs.insert(0, tab.clone());
         }
+        if self.preview_tab.as_ref() == Some(&tab) {
+            self.preview_tab = None;
+        }
         self.active = Some(tab);
         self.open = true;
+    }
+
+    pub fn promote_tab(&mut self, tab: &SidepaneTab) {
+        if self.preview_tab.as_ref() == Some(tab) {
+            self.preview_tab = None;
+        }
+    }
+
+    pub fn dismiss_preview_on_navigation(&mut self) -> Option<SidepaneTab> {
+        let preview = self.preview_tab.take()?;
+        self.close_tab(&preview);
+        Some(preview)
     }
 
     pub fn select_tab(&mut self, tab: &SidepaneTab) {
@@ -106,6 +149,9 @@ impl SidepaneTabsState {
     }
 
     pub fn close_tab(&mut self, tab: &SidepaneTab) {
+        if self.preview_tab.as_ref() == Some(tab) {
+            self.preview_tab = None;
+        }
         let Some(index) = self.tabs.iter().position(|candidate| candidate == tab) else {
             return;
         };
@@ -123,6 +169,10 @@ impl SidepaneTabsState {
     }
 
     pub fn replace_tab(&mut self, old: &SidepaneTab, replacement: SidepaneTab) {
+        if self.preview_tab.as_ref() == Some(old) || self.preview_tab.as_ref() == Some(&replacement)
+        {
+            self.preview_tab = None;
+        }
         let was_active = self.active.as_ref() == Some(old);
         if let Some(old_index) = self.tabs.iter().position(|candidate| candidate == old) {
             if self.tabs.contains(&replacement) {
@@ -143,6 +193,11 @@ impl SidepaneTabsState {
         if self.open && self.active.is_none() {
             self.active = self.tabs.first().cloned();
         }
+    }
+
+    #[must_use]
+    pub fn is_preview(&self, tab: &SidepaneTab) -> bool {
+        self.preview_tab.as_ref() == Some(tab)
     }
 
     #[must_use]
@@ -254,55 +309,193 @@ mod tests {
     }
 
     #[test]
-    fn open_tab_inserts_new_at_front_and_deduplicates_existing() {
+    fn open_explicit_tab_inserts_new_at_front_and_deduplicates_existing() {
         let mut state = SidepaneTabsState::default();
         let t1 = task_tab("p1", 10);
         let t2 = task_tab("p1", 20);
         let m1 = ms_tab("p2", 3);
 
-        state.open_tab(t1.clone());
+        state.open_explicit_tab(t1.clone());
         assert_eq!(state.tabs, vec![t1.clone()]);
         assert_eq!(state.active, Some(t1.clone()));
+        assert_eq!(state.preview_tab, None);
         assert!(state.open);
 
-        state.open_tab(t2.clone());
+        state.open_explicit_tab(t2.clone());
         assert_eq!(state.tabs, vec![t2.clone(), t1.clone()]);
         assert_eq!(state.active, Some(t2.clone()));
+        assert_eq!(state.preview_tab, None);
 
-        state.open_tab(m1.clone());
+        state.open_explicit_tab(m1.clone());
         assert_eq!(state.tabs, vec![m1.clone(), t2.clone(), t1.clone()]);
         assert_eq!(state.active, Some(m1.clone()));
+        assert_eq!(state.preview_tab, None);
 
         state.set_open(false);
         assert!(!state.open);
 
-        state.open_tab(t1.clone());
+        state.open_explicit_tab(t1.clone());
         assert_eq!(state.tabs, vec![m1, t2, t1.clone()]);
+        assert_eq!(state.active, Some(t1));
+        assert_eq!(state.preview_tab, None);
+        assert!(state.open);
+    }
+
+    #[test]
+    fn preview_tab_replaces_in_place_without_piling_up() {
+        let mut state = SidepaneTabsState::default();
+        let t1 = task_tab("p1", 10);
+        let t2 = task_tab("p1", 20);
+        let t3 = task_tab("p1", 30);
+
+        assert_eq!(state.open_preview_tab(t1.clone()), None);
+        assert_eq!(state.tabs, vec![t1.clone()]);
+        assert_eq!(state.active, Some(t1.clone()));
+        assert!(state.is_preview(&t1));
+        assert!(state.open);
+
+        assert_eq!(state.open_preview_tab(t2.clone()), Some(t1.clone()));
+        assert_eq!(state.tabs, vec![t2.clone()]);
+        assert_eq!(state.active, Some(t2.clone()));
+        assert!(!state.is_preview(&t1));
+        assert!(state.is_preview(&t2));
+
+        assert_eq!(state.open_preview_tab(t3.clone()), Some(t2));
+        assert_eq!(state.tabs, vec![t3.clone()]);
+        assert_eq!(state.active, Some(t3.clone()));
+        assert!(state.is_preview(&t3));
+        assert_eq!(state.count(), 1);
+    }
+
+    #[test]
+    fn promoting_preview_tab_keeps_it_explicit_when_opening_another_preview() {
+        let mut state = SidepaneTabsState::default();
+        let t1 = task_tab("p1", 10);
+        let t2 = task_tab("p1", 20);
+        let t3 = task_tab("p1", 30);
+
+        assert_eq!(state.open_preview_tab(t1.clone()), None);
+        assert!(state.is_preview(&t1));
+
+        state.promote_tab(&t1);
+        assert!(!state.is_preview(&t1));
+        assert_eq!(state.preview_tab, None);
+
+        assert_eq!(state.open_preview_tab(t2.clone()), None);
+        assert_eq!(state.tabs, vec![t2.clone(), t1.clone()]);
+        assert_eq!(state.active, Some(t2.clone()));
+        assert!(!state.is_preview(&t1));
+        assert!(state.is_preview(&t2));
+
+        assert_eq!(state.open_preview_tab(t3.clone()), Some(t2));
+        assert_eq!(state.tabs, vec![t3.clone(), t1.clone()]);
+        assert_eq!(state.active, Some(t3.clone()));
+        assert!(!state.is_preview(&t1));
+        assert!(state.is_preview(&t3));
+    }
+
+    #[test]
+    fn opening_existing_explicit_tab_in_preview_mode_never_downgrades_it() {
+        let mut state = SidepaneTabsState::default();
+        let t1 = task_tab("p1", 10);
+        let t2 = task_tab("p1", 20);
+
+        state.open_explicit_tab(t1.clone());
+        assert_eq!(state.open_preview_tab(t2.clone()), None);
+        assert_eq!(state.tabs, vec![t2.clone(), t1.clone()]);
+        assert!(state.is_preview(&t2));
+
+        state.set_open(false);
+        assert_eq!(state.open_preview_tab(t1.clone()), None);
+        assert_eq!(state.tabs, vec![t2.clone(), t1.clone()]);
+        assert_eq!(state.active, Some(t1.clone()));
+        assert!(!state.is_preview(&t1));
+        assert!(state.is_preview(&t2));
+        assert!(state.open);
+    }
+
+    #[test]
+    fn open_explicit_tab_promotes_existing_preview_tab() {
+        let mut state = SidepaneTabsState::default();
+        let t1 = task_tab("p1", 10);
+
+        assert_eq!(state.open_preview_tab(t1.clone()), None);
+        assert!(state.is_preview(&t1));
+
+        state.open_explicit_tab(t1.clone());
+        assert_eq!(state.tabs, vec![t1.clone()]);
+        assert_eq!(state.active, Some(t1.clone()));
+        assert!(!state.is_preview(&t1));
+        assert_eq!(state.preview_tab, None);
+    }
+
+    #[test]
+    fn dismiss_preview_on_navigation_collapses_when_no_explicit_tabs_remain() {
+        let mut state = SidepaneTabsState::default();
+        let t1 = task_tab("p1", 10);
+
+        assert_eq!(state.open_preview_tab(t1.clone()), None);
+        assert_eq!(state.dismiss_preview_on_navigation(), Some(t1));
+        assert!(state.tabs.is_empty());
+        assert_eq!(state.active, None);
+        assert_eq!(state.preview_tab, None);
+        assert!(!state.open);
+
+        assert_eq!(state.dismiss_preview_on_navigation(), None);
+    }
+
+    #[test]
+    fn dismiss_preview_on_navigation_preserves_explicit_tabs_and_selects_neighbor() {
+        let mut state = SidepaneTabsState::default();
+        let t1 = task_tab("p1", 10);
+        let t2 = task_tab("p1", 20);
+        let preview = task_tab("p1", 30);
+
+        state.open_explicit_tab(t1.clone());
+        state.open_explicit_tab(t2.clone());
+        assert_eq!(state.open_preview_tab(preview.clone()), None);
+        assert_eq!(state.tabs, vec![preview.clone(), t2.clone(), t1.clone()]);
+        assert_eq!(state.active, Some(preview.clone()));
+
+        assert_eq!(state.dismiss_preview_on_navigation(), Some(preview));
+        assert_eq!(state.tabs, vec![t2.clone(), t1.clone()]);
+        assert_eq!(state.active, Some(t2.clone()));
+        assert_eq!(state.preview_tab, None);
+        assert!(state.open);
+
+        let preview2 = task_tab("p1", 40);
+        assert_eq!(state.open_preview_tab(preview2.clone()), None);
+        state.select_tab(&t1);
+        assert_eq!(state.dismiss_preview_on_navigation(), Some(preview2));
+        assert_eq!(state.tabs, vec![t2, t1.clone()]);
         assert_eq!(state.active, Some(t1));
         assert!(state.open);
     }
 
     #[test]
-    fn close_tab_activates_neighbor_and_collapses_on_last_tab() {
+    fn close_tab_clears_preview_tab_and_collapses_on_last_tab() {
         let mut state = SidepaneTabsState::default();
         let t1 = task_tab("p1", 1);
         let t2 = task_tab("p1", 2);
         let t3 = task_tab("p1", 3);
 
-        state.open_tab(t1.clone());
-        state.open_tab(t2.clone());
-        state.open_tab(t3.clone());
+        state.open_explicit_tab(t1.clone());
+        state.open_explicit_tab(t2.clone());
+        assert_eq!(state.open_preview_tab(t3.clone()), None);
         assert_eq!(state.tabs, vec![t3.clone(), t2.clone(), t1.clone()]);
+        assert!(state.is_preview(&t3));
 
         state.select_tab(&t2);
         state.close_tab(&t2);
         assert_eq!(state.tabs, vec![t3.clone(), t1.clone()]);
         assert_eq!(state.active, Some(t3.clone()));
+        assert!(state.is_preview(&t3));
         assert!(state.open);
 
         state.close_tab(&t3);
         assert_eq!(state.tabs, vec![t1.clone()]);
         assert_eq!(state.active, Some(t1.clone()));
+        assert_eq!(state.preview_tab, None);
         assert!(state.open);
 
         state.close_tab(&t1);
@@ -316,8 +509,8 @@ mod tests {
         let mut state = SidepaneTabsState::default();
         let t1 = task_tab("p1", 1);
         let t2 = task_tab("p1", 2);
-        state.open_tab(t1.clone());
-        state.open_tab(t2.clone());
+        state.open_explicit_tab(t1.clone());
+        state.open_explicit_tab(t2.clone());
 
         state.close_tab(&t1);
         assert_eq!(state.tabs, vec![t2.clone()]);
@@ -335,8 +528,8 @@ mod tests {
         let created = ms_tab("p1", 42);
         let existing = ms_tab("p1", 99);
 
-        state.open_tab(t1.clone());
-        state.open_tab(create.clone());
+        state.open_explicit_tab(t1.clone());
+        state.open_explicit_tab(create.clone());
         assert_eq!(state.tabs, vec![create.clone(), t1.clone()]);
         assert_eq!(state.active, Some(create.clone()));
 
@@ -344,7 +537,7 @@ mod tests {
         assert_eq!(state.tabs, vec![created.clone(), t1.clone()]);
         assert_eq!(state.active, Some(created.clone()));
 
-        state.open_tab(existing.clone());
+        state.open_explicit_tab(existing.clone());
         state.select_tab(&created);
         state.replace_tab(&created, existing.clone());
         assert_eq!(state.tabs, vec![existing.clone(), t1]);
@@ -358,6 +551,7 @@ mod tests {
         let mut state = SidepaneTabsState {
             tabs: vec![t1.clone(), t2],
             active: None,
+            preview_tab: None,
             open: false,
         };
 

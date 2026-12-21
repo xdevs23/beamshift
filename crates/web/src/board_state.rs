@@ -547,7 +547,9 @@ pub enum BoardMenu {
 #[derive(Clone, Copy)]
 pub struct BoardCtxCallbacks {
     pub open_item: Callback<BoardItem>,
+    pub open_item_explicit: Callback<BoardItem>,
     pub close_inspector: Callback<()>,
+    pub mark_edited: Callback<()>,
     pub open_draft: Callback<i64>,
     pub close_draft: Callback<()>,
     pub is_item_selected: Callback<BoardItem, bool>,
@@ -600,9 +602,18 @@ impl BoardCtx {
         self.callbacks.open_item.run(item);
     }
 
+    pub fn open_item_explicit(self, item: BoardItem) {
+        self.menu.set(BoardMenu::None);
+        self.callbacks.open_item_explicit.run(item);
+    }
+
     pub fn close_inspector(self) {
         self.menu.set(BoardMenu::None);
         self.callbacks.close_inspector.run(());
+    }
+
+    pub fn mark_edited(self) {
+        self.callbacks.mark_edited.run(());
     }
 
     pub fn is_item_selected(self, item: BoardItem) -> bool {

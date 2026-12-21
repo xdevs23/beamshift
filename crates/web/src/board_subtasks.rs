@@ -295,6 +295,7 @@ fn SubtaskRow(
         },
     );
     let patch = move |request: UpdateTaskRequest| {
+        ctx.mark_edited();
         run_save(save, async move { api::update_task(id, &request).await });
     };
     let commit_title = move || {
@@ -324,7 +325,10 @@ fn SubtaskRow(
             ..UpdateTaskRequest::default()
         });
     };
-    let remove = move |_| run_save(save, api::delete_task(id));
+    let remove = move |_| {
+        ctx.mark_edited();
+        run_save(save, api::delete_task(id));
+    };
 
     view! {
         <li class="group flex items-center gap-2 min-h-9 max-md:min-h-11 pl-1.5 pr-1 rounded-lg hover:bg-hover">
@@ -404,6 +408,7 @@ fn SubtaskRow(
                 }
                 on:input=move |event| {
                     if can_write.get_untracked() {
+                        ctx.mark_edited();
                         title.input(event_target_value(&event));
                     }
                 }
@@ -478,6 +483,7 @@ fn SubtaskAdder(
         let Some(title) = TextRule::RequiredTitle.normalize(&draft.get_untracked()) else {
             return;
         };
+        ctx.mark_edited();
         let request = CreateTaskRequest {
             title,
             description: String::new(),
@@ -527,6 +533,7 @@ fn SubtaskAdder(
                 prop:value=move || draft.get()
                 aria-busy=move || if state.with(SaveState::is_saving) { "true" } else { "false" }
                 on:input=move |event| {
+                    ctx.mark_edited();
                     if state.with_untracked(|current| matches!(current, SaveState::Failed(_))) {
                         state.set(SaveState::Idle);
                     }

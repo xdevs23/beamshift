@@ -90,7 +90,13 @@ fn build_board_context(
                 sidepane.open_item(&pid, item);
             }
         }),
+        open_item_explicit: Callback::new(move |item: BoardItem| {
+            if let Some(pid) = project_id.get_untracked() {
+                sidepane.open_item_explicit(&pid, item);
+            }
+        }),
         close_inspector: Callback::new(move |()| sidepane.collapse()),
+        mark_edited: Callback::new(|()| {}),
         open_draft: Callback::new(move |draft_id: i64| {
             if let Some(pid) = project_id.get_untracked() {
                 sidepane.open_draft(&pid, draft_id);

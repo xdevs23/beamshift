@@ -320,6 +320,7 @@ fn CommentCard(
     view! {
         <div class="group flex flex-col gap-[5px]">
             <CommentCardHeader
+                ctx=ctx
                 comment_id=comment_id
                 comment=comment
                 comments=comments
@@ -340,6 +341,7 @@ fn CommentCard(
 
 #[component]
 fn CommentCardHeader(
+    ctx: BoardCtx,
     comment_id: i64,
     comment: Memo<Option<TaskCommentRecord>>,
     comments: Memo<Vec<TaskCommentRecord>>,
@@ -393,7 +395,7 @@ fn CommentCardHeader(
                 })}
             </span>
             <Show when=move || can_delete.get()>
-                <CommentDeleteButton comment_id=comment_id comments=comments removal=removal />
+                <CommentDeleteButton ctx=ctx comment_id=comment_id comments=comments removal=removal />
             </Show>
         </div>
     }
@@ -401,6 +403,7 @@ fn CommentCardHeader(
 
 #[component]
 fn CommentDeleteButton(
+    ctx: BoardCtx,
     comment_id: i64,
     comments: Memo<Vec<TaskCommentRecord>>,
     removal: RwSignal<SaveState>,
@@ -436,6 +439,7 @@ fn CommentDeleteButton(
                     confirming_delete.set(true);
                 } else {
                     confirming_delete.set(false);
+                    ctx.mark_edited();
                     run_save(removal, api::delete_task_comment(comment_id));
                 }
             }
@@ -555,6 +559,7 @@ fn submit_comment(submit: &CommentSubmitContext) {
     if trimmed_body.is_none() && attachment_ids.is_empty() {
         return;
     }
+    submit.ctx.mark_edited();
     let payload = CreateTaskCommentRequest {
         parent_comment_id: submit.parent_comment_id,
         body: trimmed_body,
@@ -603,6 +608,12 @@ fn TaskCommentComposer(
     let scope_id = Memo::new(move |_| ctx.project_id.get().unwrap_or_default());
     let attachments =
         StagedAttachmentController::new(scope_id, BOARD_ATTACHMENT_ENDPOINT, ctx.show_toast);
+    let promote_on_attach = Effect::new(move |_| {
+        if attachments.has_any() {
+            ctx.mark_edited();
+        }
+    });
+    on_cleanup(move || promote_on_attach.stop());
     let drop_state = DragDropState::new();
     let send_block = Memo::new(move |_| {
         send_block_reason(attachments.has_uploading(), attachments.has_failed())
@@ -648,6 +659,7 @@ fn TaskCommentComposer(
                 prop:disabled=move || is_saving.get()
                 prop:value=move || body.get()
                 on:input=move |event| {
+                    ctx.mark_edited();
                     if save.with_untracked(|state| matches!(state, SaveState::Failed(_))) {
                         save.set(SaveState::Idle);
                     }

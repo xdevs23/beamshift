@@ -244,6 +244,7 @@ pub fn DescriptionField(
     save: RwSignal<SaveState>,
     placeholder: &'static str,
     #[prop(default = String::from("board-inspector-description"))] input_id: String,
+    #[prop(optional)] on_input_change: Option<Callback<()>>,
     #[prop(default = Signal::stored(false))] read_only: Signal<bool>,
 ) -> impl IntoView {
     let is_synced = source.is_synced();
@@ -270,6 +271,9 @@ pub fn DescriptionField(
                 }
                 on:input=move |event| {
                     if !read_only.get_untracked() {
+                        if let Some(cb) = on_input_change {
+                            cb.run(());
+                        }
                         source.input(event_target_value(&event));
                     }
                 }

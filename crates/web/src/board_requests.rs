@@ -152,6 +152,7 @@ fn OpenRequestCard(
             status,
             answer: body,
         };
+        ctx.mark_edited();
         save.set(SaveState::Saving);
         spawn_local(async move {
             let outcome = api::resolve_task_request(request_id, &payload).await;
@@ -186,6 +187,7 @@ fn OpenRequestCard(
                     prop:disabled=move || save.with(SaveState::is_saving)
                     prop:value=move || answer.get()
                     on:input=move |event| {
+                        ctx.mark_edited();
                         if save.with_untracked(|state| matches!(state, SaveState::Failed(_))) {
                             save.set(SaveState::Idle);
                         }
@@ -260,7 +262,10 @@ fn ResolvedRequestRow(
                         class=ROW_ACTION
                         aria-label="Delete request"
                         title="Delete request"
-                        on:click=move |_| run_save(removal, api::delete_task_request(request_id))
+                        on:click=move |_| {
+                            ctx.mark_edited();
+                            run_save(removal, api::delete_task_request(request_id));
+                        }
                     >
                         <IconTrash class="!w-3.5 !h-3.5" />
                     </button>

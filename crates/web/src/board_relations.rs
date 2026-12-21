@@ -80,7 +80,10 @@ fn RelationRowItem(
                     class=ROW_ACTION
                     aria-label=remove_label.clone()
                     title=remove_label.clone()
-                    on:click=move |_| run_save(save, api::delete_task_relation(relation_id))
+                    on:click=move |_| {
+                        ctx.mark_edited();
+                        run_save(save, api::delete_task_relation(relation_id));
+                    }
                 >
                     <IconClose class="!w-3.5 !h-3.5" />
                 </button>
@@ -120,6 +123,7 @@ fn RelationAdder(ctx: BoardCtx, task_id: i64, save: RwSignal<SaveState>) -> impl
         if save.with_untracked(SaveState::is_saving) {
             return;
         }
+        ctx.mark_edited();
         let request = CreateTaskRelationRequest {
             from_task_id: task_id,
             to_task_id,

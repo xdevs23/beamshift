@@ -119,6 +119,10 @@ impl SidepaneCtx {
         self.state.with(|state| state.contains(&target))
     }
 
+    pub fn is_preview(self, tab: &SidepaneTab) -> bool {
+        self.state.with(|state| state.is_preview(tab))
+    }
+
     pub fn is_active_busy(self) -> bool {
         if self.creating_task.get() {
             return true;
@@ -217,11 +221,23 @@ impl SidepaneCtx {
         }
     }
 
-    fn flush_active_tab(self) {
-        let active = self.state.with_untracked(|state| state.active.clone());
+    fn flush_active_tab_if_explicit(self) {
+        let active = self.state.with_untracked(|state| {
+            state
+                .active
+                .as_ref()
+                .filter(|tab| !state.is_preview(tab))
+                .cloned()
+        });
         if let Some(tab) = active {
             self.flush_tab(&tab);
         }
+    }
+
+    fn clear_tab_runtime_state(self, tab: &SidepaneTab) {
+        self.unregister_tab_hooks(tab);
+        self.set_live_title(tab, None);
+        self.set_tab_saving(tab, false);
     }
 
     fn tab_key_untracked(self, tab: &SidepaneTab) -> String {
@@ -327,36 +343,78 @@ impl SidepaneCtx {
     }
 
     pub fn open_item(self, project_id: &str, item: BoardItem) {
-        self.open_tab(SidepaneTab::from_board_item(project_id, item));
+        self.open_preview_tab(SidepaneTab::from_board_item(project_id, item));
+    }
+
+    pub fn open_item_explicit(self, project_id: &str, item: BoardItem) {
+        self.open_explicit_tab(SidepaneTab::from_board_item(project_id, item));
     }
 
     pub fn open_create_milestone(self, project_id: &str) {
-        self.open_tab(SidepaneTab::CreateMilestone {
+        self.open_explicit_tab(SidepaneTab::CreateMilestone {
             project_id: project_id.to_owned(),
         });
     }
 
-    pub fn open_tab(self, tab: SidepaneTab) {
+    fn apply_open_preview_tab(self, tab: SidepaneTab) {
         self.menu.set(BoardMenu::None);
         let switching = self
             .state
             .with_untracked(|state| state.active.as_ref() != Some(&tab));
         if switching {
-            self.flush_active_tab();
+            self.flush_active_tab_if_explicit();
         }
-        self.state.update(|state| state.open_tab(tab));
+        if let Some(old_preview) = self
+            .state
+            .try_update(|state| state.open_preview_tab(tab))
+            .flatten()
+        {
+            self.clear_tab_runtime_state(&old_preview);
+        }
+    }
+
+    pub fn open_preview_tab(self, tab: SidepaneTab) {
+        self.apply_open_preview_tab(tab);
         self.sync_url_board_item_if_on_board();
     }
 
-    fn open_tab_from_url(self, tab: SidepaneTab) {
+    pub fn open_explicit_tab(self, tab: SidepaneTab) {
         self.menu.set(BoardMenu::None);
         let switching = self
             .state
             .with_untracked(|state| state.active.as_ref() != Some(&tab));
         if switching {
-            self.flush_active_tab();
+            self.flush_active_tab_if_explicit();
         }
-        self.state.update(|state| state.open_tab(tab));
+        self.state.update(|state| state.open_explicit_tab(tab));
+        self.sync_url_board_item_if_on_board();
+    }
+
+    pub fn promote_tab(self, tab: &SidepaneTab) {
+        if !self.state.with_untracked(|state| state.is_preview(tab)) {
+            return;
+        }
+        self.state.update(|state| state.promote_tab(tab));
+    }
+
+    pub fn dismiss_preview_on_navigation(self) {
+        if !self
+            .state
+            .with_untracked(|state| state.preview_tab.is_some())
+        {
+            return;
+        }
+        if let Some(dismissed) = self
+            .state
+            .try_update(SidepaneTabsState::dismiss_preview_on_navigation)
+            .flatten()
+        {
+            self.clear_tab_runtime_state(&dismissed);
+        }
+    }
+
+    fn open_tab_from_url(self, tab: SidepaneTab) {
+        self.apply_open_preview_tab(tab);
     }
 
     pub fn select_tab(self, tab: &SidepaneTab) {
@@ -365,7 +423,7 @@ impl SidepaneCtx {
             .state
             .with_untracked(|state| state.active.as_ref() != Some(tab));
         if switching {
-            self.flush_active_tab();
+            self.flush_active_tab_if_explicit();
         }
         self.state.update(|state| state.select_tab(tab));
         self.sync_url_board_item_if_on_board();
@@ -373,7 +431,10 @@ impl SidepaneCtx {
 
     pub fn close_tab(self, tab: &SidepaneTab) {
         self.menu.set(BoardMenu::None);
-        self.flush_tab(tab);
+        let should_flush = self.state.with_untracked(|state| !state.is_preview(tab));
+        if should_flush {
+            self.flush_tab(tab);
+        }
         self.finish_close_tab(tab);
     }
 
@@ -383,18 +444,14 @@ impl SidepaneCtx {
     }
 
     fn finish_close_tab(self, tab: &SidepaneTab) {
-        self.unregister_tab_hooks(tab);
-        self.set_live_title(tab, None);
-        self.set_tab_saving(tab, false);
+        self.clear_tab_runtime_state(tab);
         self.state.update(|state| state.close_tab(tab));
         self.sync_url_board_item_if_on_board();
     }
 
     pub fn replace_tab(self, old: &SidepaneTab, replacement: SidepaneTab) {
         self.menu.set(BoardMenu::None);
-        self.unregister_tab_hooks(old);
-        self.set_live_title(old, None);
-        self.set_tab_saving(old, false);
+        self.clear_tab_runtime_state(old);
         self.state.update(|state| {
             state.replace_tab(old, replacement);
         });
@@ -403,7 +460,7 @@ impl SidepaneCtx {
 
     pub fn collapse(self) {
         self.menu.set(BoardMenu::None);
-        self.flush_active_tab();
+        self.flush_active_tab_if_explicit();
         self.state.update(|state| state.set_open(false));
         self.sync_url_board_item_if_on_board();
     }
@@ -449,7 +506,7 @@ impl SidepaneCtx {
         if self.creating_task.get_untracked() {
             return;
         }
-        self.flush_active_tab();
+        self.flush_active_tab_if_explicit();
         self.creating_task.set(true);
         let request = build_instant_create_task_request(milestone_id, status, Some(task_type));
         spawn_local(async move {
@@ -466,7 +523,7 @@ impl SidepaneCtx {
                         task_id,
                     };
                     self.auto_focus_tab.set(Some(tab.clone()));
-                    self.open_tab(tab);
+                    self.open_explicit_tab(tab);
                 }
                 Err(err) => self.show_toast.run((err.to_string(), true)),
             }
@@ -499,17 +556,27 @@ impl SidepaneCtx {
         });
 
         let pid_open = project_id.clone();
+        let pid_open_explicit = project_id.clone();
         let pid_open_draft = project_id.clone();
         let pid_selected = project_id.clone();
         let pid_is_open = project_id.clone();
         let pid_live = project_id;
+        let promote_target = close_target.clone();
         let callbacks = BoardCtxCallbacks {
             open_item: Callback::new(move |item: BoardItem| self.open_item(&pid_open, item)),
+            open_item_explicit: Callback::new(move |item: BoardItem| {
+                self.open_item_explicit(&pid_open_explicit, item);
+            }),
             close_inspector: Callback::new(move |()| {
                 if let Some(tab) = close_target.as_ref() {
                     self.close_tab(tab);
                 } else {
                     self.collapse();
+                }
+            }),
+            mark_edited: Callback::new(move |()| {
+                if let Some(tab) = promote_target.as_ref() {
+                    self.promote_tab(tab);
                 }
             }),
             open_draft: Callback::new(move |draft_id: i64| {
@@ -570,6 +637,7 @@ impl SidepaneCtx {
 struct BoardUrlSnapshot {
     stage: Stage,
     project_id: Option<String>,
+    in_scratch: bool,
     item: Option<BoardItem>,
 }
 
@@ -578,8 +646,17 @@ pub fn setup_sidepane_url_sync(sidepane: SidepaneCtx) {
         let current = sidepane.url_state.with(|state| BoardUrlSnapshot {
             stage: state.stage(),
             project_id: state.project_id().map(str::to_owned),
+            in_scratch: state.scratch_tab().is_some(),
             item: state.board_item(),
         });
+        let navigated = previous.as_ref().is_some_and(|prev| {
+            prev.stage != current.stage
+                || prev.project_id != current.project_id
+                || prev.in_scratch != current.in_scratch
+        });
+        if navigated {
+            sidepane.dismiss_preview_on_navigation();
+        }
         if current.stage == Stage::Board
             && let Some(pid) = current.project_id.as_deref()
         {

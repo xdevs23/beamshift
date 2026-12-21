@@ -89,7 +89,7 @@ pub fn TaskQuoteSection(ctx: BoardCtx, task: Memo<Option<TaskRecord>>) -> impl I
                     <For
                         each=move || rows.get()
                         key=|row| row.snippet_id
-                        children=move |row| view! { <QuoteCard row=row removal=removal can_write=can_write /> }
+                        children=move |row| view! { <QuoteCard ctx=ctx row=row removal=removal can_write=can_write /> }
                     />
                 </ul>
             </Show>
@@ -116,7 +116,12 @@ pub fn TaskQuoteSection(ctx: BoardCtx, task: Memo<Option<TaskRecord>>) -> impl I
 }
 
 #[component]
-fn QuoteCard(row: QuoteRow, removal: RwSignal<SaveState>, can_write: Memo<bool>) -> impl IntoView {
+fn QuoteCard(
+    ctx: BoardCtx,
+    row: QuoteRow,
+    removal: RwSignal<SaveState>,
+    can_write: Memo<bool>,
+) -> impl IntoView {
     let QuoteRow {
         snippet_id,
         content,
@@ -146,7 +151,10 @@ fn QuoteCard(row: QuoteRow, removal: RwSignal<SaveState>, can_write: Memo<bool>)
                     class=ROW_ACTION
                     aria-label=remove_label.clone()
                     title=remove_label.clone()
-                    on:click=move |_| run_save(removal, api::delete_task_snippet(snippet_id))
+                    on:click=move |_| {
+                        ctx.mark_edited();
+                        run_save(removal, api::delete_task_snippet(snippet_id));
+                    }
                 >
                     <IconTrash class="!w-3.5 !h-3.5" />
                 </button>
@@ -191,6 +199,7 @@ fn QuoteForm(
         else {
             return;
         };
+        ctx.mark_edited();
         let request = CreateTaskSnippetRequest {
             content: content.get_untracked(),
             source: source.get_untracked(),
@@ -225,6 +234,7 @@ fn QuoteForm(
                 placeholder="Paste exact wording"
                 prop:value=move || content.get()
                 on:input=move |event| {
+                    ctx.mark_edited();
                     clear_failure();
                     content.set(event_target_value(&event));
                 }
@@ -250,6 +260,7 @@ fn QuoteForm(
                 maxlength="160"
                 prop:value=move || source.get()
                 on:input=move |event| {
+                    ctx.mark_edited();
                     clear_failure();
                     source.set(event_target_value(&event));
                 }

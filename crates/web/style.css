@@ -1898,6 +1898,13 @@ body[data-dragging-project] * {
     white-space: nowrap;
     font-weight: 500;
   }
+  .pane-tab.is-preview .pane-tab-title {
+    font-style: italic;
+  }
+  .pane-tab-title.is-untitled {
+    color: var(--text-muted);
+    opacity: 0.78;
+  }
   .pane-tab-close {
     width: 18px;
     height: 18px;

@@ -284,6 +284,7 @@ fn LaneTitle(ctx: BoardCtx, lane: LaneKey, view_of_lane: Memo<Option<LaneView>>)
                         format!("{base} {state} cursor-pointer focus-visible:outline-2 focus-visible:outline-focus")
                     }
                     on:click=move |_| ctx.open_item(BoardItem::Milestone(id))
+                    on:dblclick=move |_| ctx.open_item_explicit(BoardItem::Milestone(id))
                 >
                     <span class="font-mono text-[11.5px] font-semibold text-text-strong bg-surface-hi shadow-[inset_0_0_0_1px_var(--border-strong)] px-[7px] py-0.5 rounded-md flex-none">
                         {move || header.with(|current| current.as_ref().map(|header| header.key.clone()))}
@@ -695,6 +696,7 @@ fn TaskCard(
                 update_card_specular_pointer(&event, task_type, is_done);
             }
             on:click=move |_| open()
+            on:dblclick=move |_| ctx.open_item_explicit(BoardItem::Task(id))
             on:keydown=move |event: KeyboardEvent| {
                 if event.key() == "Enter" || event.key() == " " {
                     event.prevent_default();

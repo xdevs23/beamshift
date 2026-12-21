@@ -155,6 +155,7 @@ fn build_title_live_callbacks(
 ) -> (Callback<String>, Callback<()>) {
     let input_tab = tab.clone();
     let on_input = Callback::new(move |value: String| {
+        sidepane.promote_tab(&input_tab);
         if title.matches_server_idle(&value) {
             sidepane.set_live_title(&input_tab, None);
         } else {
@@ -310,6 +311,7 @@ fn EditTaskFields(
         let project_id = project_id.clone();
         let tab = tab.clone();
         move |state: RwSignal<SaveState>, request: UpdateTaskRequest| {
+            sidepane.promote_tab(&tab);
             let pid = project_id.clone();
             let err_tab = tab.clone();
             run_save_with_effects(
@@ -519,6 +521,7 @@ fn EditTaskFields(
                         save=saves.description
                         placeholder="Add task notes (Markdown)…"
                         input_id=format!("board-inspector-description-{suffix}")
+                        on_input_change=Callback::new(move |()| ctx.mark_edited())
                         read_only=read_only
                     />
                 </div>
@@ -703,6 +706,7 @@ fn EditMilestoneFields(
                 save=saves.description
                 placeholder="Add milestone notes (Markdown)…"
                 input_id=format!("board-inspector-description-{suffix}")
+                on_input_change=Callback::new(move |()| ctx.mark_edited())
                 read_only=read_only
             />
             <MilestoneDraftSection ctx=ctx milestone_id=id />

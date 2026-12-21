@@ -134,7 +134,10 @@ fn DependencyChip(
                     class="w-6 h-6 max-md:w-11 max-md:h-11 grid place-items-center rounded-md flex-none text-text-muted hover:bg-active hover:text-text-strong cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
                     aria-label=remove_label.clone()
                     title=remove_label.clone()
-                    on:click=move |_| run_save(save, api::delete_milestone_dependency(dependency_id))
+                    on:click=move |_| {
+                        ctx.mark_edited();
+                        run_save(save, api::delete_milestone_dependency(dependency_id));
+                    }
                 >
                     <IconClose class="!w-3 !h-3" />
                 </button>
@@ -175,6 +178,7 @@ fn DependencyAdder(
         let Some(project_id) = ctx.project_id.get_untracked() else {
             return;
         };
+        ctx.mark_edited();
         let request = CreateMilestoneDependencyRequest {
             milestone_id,
             depends_on_milestone_id,

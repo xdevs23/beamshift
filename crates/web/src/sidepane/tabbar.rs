@@ -108,33 +108,44 @@ fn SidepaneTabChip(sidepane: SidepaneCtx, tab: SidepaneTab) -> impl IntoView {
             .state
             .with(|state| state.active.as_ref() == Some(&tab_for_active))
     });
+    let tab_for_preview = tab.clone();
+    let is_preview = Memo::new(move |_| sidepane.is_preview(&tab_for_preview));
 
     let tab_for_meta = tab.clone();
     let display = Memo::new(move |_| sidepane.resolve_tab_display(&tab_for_meta));
 
     let tab_for_select = tab.clone();
+    let tab_for_promote = tab.clone();
     let tab_for_close = tab.clone();
     let project_id = tab.project_id().to_owned();
 
     view! {
         <div
-            class=move || {
-                if is_active.get() {
-                    "pane-tab is-active"
-                } else {
-                    "pane-tab"
-                }
+            class=move || match (is_active.get(), is_preview.get()) {
+                (true, true) => "pane-tab is-active is-preview",
+                (true, false) => "pane-tab is-active",
+                (false, true) => "pane-tab is-preview",
+                (false, false) => "pane-tab",
             }
             role="tab"
             tabindex="0"
             aria-selected=move || if is_active.get() { "true" } else { "false" }
             title=move || {
+                let preview = is_preview.get();
                 display.with(|item| {
                     let (title, _) = item.chip_title();
-                    format!("{} — {} ({})", item.key, title, item.project_name)
+                    if preview {
+                        format!(
+                            "{} — {} ({}) · Preview tab — edit or double-click to keep open",
+                            item.key, title, item.project_name
+                        )
+                    } else {
+                        format!("{} — {} ({})", item.key, title, item.project_name)
+                    }
                 })
             }
             on:click=move |_| sidepane.select_tab(&tab_for_select)
+            on:dblclick=move |_| sidepane.promote_tab(&tab_for_promote)
             on:keydown=move |event| {
                 if event.key() == "Enter" || event.key() == " " {
                     event.prevent_default();
@@ -161,7 +172,7 @@ fn SidepaneTabChip(sidepane: SidepaneCtx, tab: SidepaneTab) -> impl IntoView {
             <span class="pane-tab-key">{move || display.with(|item| item.key.clone())}</span>
             <span class=move || {
                 if display.with(|item| item.chip_title().1) {
-                    "pane-tab-title italic text-text-muted"
+                    "pane-tab-title is-untitled"
                 } else {
                     "pane-tab-title"
                 }
@@ -177,6 +188,7 @@ fn SidepaneTabChip(sidepane: SidepaneCtx, tab: SidepaneTab) -> impl IntoView {
                         event.stop_propagation();
                     }
                 }
+                on:dblclick=move |event| event.stop_propagation()
                 on:click=move |event| {
                     event.stop_propagation();
                     sidepane.close_tab(&tab_for_close);

@@ -1024,21 +1024,38 @@ body[data-dragging-project] * {
     height: 14px;
     flex: none;
     border-radius: 9999px;
-    border: 1.5px solid currentColor;
-    box-sizing: border-box;
+    background: currentColor;
     pointer-events: none;
-    -webkit-mask-image: conic-gradient(
-      from var(--spinner-cutout-angle),
-      transparent 0deg 86deg,
-      #000 90deg 356deg,
-      transparent 360deg
-    );
-    mask-image: conic-gradient(
-      from var(--spinner-cutout-angle),
-      transparent 0deg 86deg,
-      #000 90deg 356deg,
-      transparent 360deg
-    );
+    -webkit-mask-image:
+      radial-gradient(
+        farthest-side,
+        transparent calc(100% - 2.35px),
+        #000 calc(100% - 1.65px),
+        #000 calc(100% - 0.45px),
+        transparent 100%
+      ),
+      conic-gradient(
+        from var(--spinner-cutout-angle),
+        transparent 0deg 82deg,
+        #000 92deg 350deg,
+        transparent 360deg
+      );
+    -webkit-mask-composite: source-in;
+    mask-image:
+      radial-gradient(
+        farthest-side,
+        transparent calc(100% - 2.35px),
+        #000 calc(100% - 1.65px),
+        #000 calc(100% - 0.45px),
+        transparent 100%
+      ),
+      conic-gradient(
+        from var(--spinner-cutout-angle),
+        transparent 0deg 82deg,
+        #000 92deg 350deg,
+        transparent 360deg
+      );
+    mask-composite: intersect;
   }
 
   @media (prefers-reduced-motion: no-preference) {

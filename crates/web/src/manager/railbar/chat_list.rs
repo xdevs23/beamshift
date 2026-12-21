@@ -427,14 +427,21 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                                         aria-label="Unread"
                                                     ></span>
                                                 </Show>
-                                                <span>{move || age_label.get()}</span>
                                             }
                                         }
                                     >
-                                        <span class="inline-flex text-live" aria-label="Running">
-                                            <Spinner class="!w-[13px] !h-[13px]" />
+                                        <span
+                                            class="inline-flex flex-none"
+                                            aria-label="Running"
+                                            title="Running"
+                                        >
+                                            <span
+                                                class="w-1.5 h-1.5 rounded-full bg-live flex-none"
+                                                aria-hidden="true"
+                                            ></span>
                                         </span>
                                     </Show>
+                                    <span>{move || age_label.get()}</span>
                                 </span>
 
                                 <Show when=move || show_hover_actions.get()>

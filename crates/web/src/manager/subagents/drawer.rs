@@ -7,14 +7,15 @@ use crate::dom_events::update_rim_pointer;
 use crate::drawer_shell::setup_modal_drawer_focus_and_keys;
 use crate::icons::IconAlertCircle;
 use crate::manager::spine::SpineUiState;
+use crate::manager::{ScrollToLatestButton, is_scroll_pinned_to_bottom};
 use crate::styles::GLASS_SHEET;
 
 use super::drawer_sections::{
     DrawerChildSubagents, DrawerFailureBanner, DrawerHeader, DrawerSubmittedResult,
-    DrawerTaskPrompt, DrawerTranscriptSection,
+    DrawerTaskPrompt, DrawerTranscriptSection, subagent_failure_message,
 };
 use super::drawer_state::{
-    DetailSignals, DrawerLoaderState, SubagentDrawerCtx, derive_drawer_view_state,
+    DetailSignals, DrawerLoaderState, DrawerViewState, SubagentDrawerCtx, derive_drawer_view_state,
     setup_drawer_effects,
 };
 
@@ -34,6 +35,96 @@ fn DrawerErrorBanner(error: ReadSignal<Option<String>>) -> impl IntoView {
                 </span>
             </div>
         </Show>
+    }
+}
+
+#[component]
+fn DrawerScrollableBody(
+    ctx: SubagentDrawerCtx,
+    state: DrawerViewState,
+    loading: ReadSignal<bool>,
+    spine_ui: SpineUiState,
+) -> impl IntoView {
+    let scroll_ref = NodeRef::<html::Div>::new();
+    let pinned_to_bottom = RwSignal::new(true);
+
+    let reset_scroll = Effect::new(move |prev: Option<Option<i64>>| {
+        let current = ctx.inspected_id.get();
+        if prev.is_some_and(|previous| previous != current) {
+            if let Some(el) = scroll_ref.get_untracked()
+                && el.scroll_top() != 0
+            {
+                el.set_scroll_top(0);
+            }
+            if !pinned_to_bottom.get_untracked() {
+                pinned_to_bottom.set(true);
+            }
+        }
+        current
+    });
+    on_cleanup(move || {
+        reset_scroll.stop();
+    });
+
+    let scroll_to_bottom = Callback::new(move |()| {
+        if let Some(el) = scroll_ref.get_untracked() {
+            el.set_scroll_top(0);
+        }
+        pinned_to_bottom.set(true);
+    });
+
+    view! {
+        <div class="relative flex-1 min-h-0">
+            <div
+                node_ref=scroll_ref
+                class="absolute inset-0 flex flex-col-reverse overflow-y-auto overflow-x-hidden overscroll-contain"
+                on:scroll=move |_| {
+                    if let Some(el) = scroll_ref.get_untracked() {
+                        let pinned = is_scroll_pinned_to_bottom(el.scroll_top());
+                        if pinned_to_bottom.get_untracked() != pinned {
+                            pinned_to_bottom.set(pinned);
+                        }
+                    }
+                }
+            >
+                <div class="min-w-0 w-full min-h-full flex-none flex flex-col gap-3.5 px-4 py-3.5">
+                    <DrawerTaskPrompt detail=ctx.detail />
+                    <DrawerChildSubagents
+                        children=state.child_subagents
+                        stopping_ids=ctx.stopping_ids
+                        inspected_id=ctx.inspected_id
+                        on_stop=ctx.on_stop
+                    />
+                    <DrawerTranscriptSection
+                        role=ctx.role
+                        loading=loading
+                        detail=ctx.detail
+                        blocks=state.blocks
+                        streaming_tails=state.streaming_tails
+                        active_working=state.active_working
+                        run_status=state.empty_run_status
+                        background_work_label=state.empty_bg_label
+                        project_id=ctx.project_id
+                        project_root=ctx.project_root
+                        worktree_id=ctx.worktree_id
+                        conversation_id=state.empty_conv_id
+                        spine_ui=spine_ui
+                        callbacks=state.read_only_callbacks
+                    />
+                    <DrawerSubmittedResult
+                        detail=ctx.detail
+                        project_id=ctx.project_id
+                        project_root=ctx.project_root
+                        worktree_id=ctx.worktree_id
+                    />
+                </div>
+            </div>
+
+            <ScrollToLatestButton
+                visible=Signal::derive(move || !pinned_to_bottom.get())
+                on_click=scroll_to_bottom
+            />
+        </div>
     }
 }
 
@@ -72,7 +163,7 @@ pub fn SubagentInspectDrawer(ctx: SubagentDrawerCtx) -> impl IntoView {
     view! {
         <Show when=move || is_open.get()>
             <div
-                class="fixed inset-0 z-[110] bg-dock-scrim backdrop-blur-[3px] flex items-center justify-center p-6 max-sm:p-2"
+                class="fixed inset-0 z-[110] bg-dock-scrim backdrop-blur-[3px] flex items-center justify-center pt-[74px] pb-6 px-6 @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+10px)] max-sm:px-2 max-sm:pb-[calc(env(safe-area-inset-bottom,0px)+8px)]"
                 on:click=move |event| {
                     event.stop_propagation();
                     ctx.inspected_id.set(None);
@@ -85,7 +176,7 @@ pub fn SubagentInspectDrawer(ctx: SubagentDrawerCtx) -> impl IntoView {
                     aria-modal="true"
                     aria-label=aria_label
                     class=format!(
-                        "{GLASS_SHEET} w-full max-w-4xl max-h-[calc(100dvh-48px)] max-sm:max-h-[calc(100dvh-16px)] !rounded-[16px] flex flex-col overflow-hidden focus:outline-none motion-safe:animate-rise"
+                        "{GLASS_SHEET} w-full max-w-4xl h-full max-h-full !rounded-[16px] flex flex-col overflow-hidden focus:outline-none motion-safe:animate-rise"
                     )
                     on:click=move |event| event.stop_propagation()
                 >
@@ -96,39 +187,25 @@ pub fn SubagentInspectDrawer(ctx: SubagentDrawerCtx) -> impl IntoView {
                         close_btn_ref=close_btn_ref
                         on_stop=ctx.on_stop
                     />
-                    <div class="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-3.5 flex flex-col gap-3.5">
-                        <DrawerErrorBanner error=error />
-                        <DrawerSubmittedResult
-                            detail=ctx.detail
-                            project_id=ctx.project_id
-                            project_root=ctx.project_root
-                            worktree_id=ctx.worktree_id
-                        />
-                        <DrawerFailureBanner subagent=state.summary_subagent />
-                        <DrawerTaskPrompt detail=ctx.detail />
-                        <DrawerChildSubagents
-                            children=state.child_subagents
-                            stopping_ids=ctx.stopping_ids
-                            inspected_id=ctx.inspected_id
-                            on_stop=ctx.on_stop
-                        />
-                        <DrawerTranscriptSection
-                            role=ctx.role
-                            loading=loading
-                            detail=ctx.detail
-                            blocks=state.blocks
-                            streaming_tails=state.streaming_tails
-                            active_working=state.active_working
-                            run_status=state.empty_run_status
-                            background_work_label=state.empty_bg_label
-                            project_id=ctx.project_id
-                            project_root=ctx.project_root
-                            worktree_id=ctx.worktree_id
-                            conversation_id=state.empty_conv_id
-                            spine_ui=spine_ui
-                            callbacks=state.read_only_callbacks
-                        />
-                    </div>
+                    <Show when=move || {
+                        error.with(Option::is_some)
+                            || state.summary_subagent.with(|item| {
+                                item.as_ref()
+                                    .and_then(subagent_failure_message)
+                                    .is_some()
+                            })
+                    }>
+                        <div class="flex-none px-4 pt-3 flex flex-col gap-2">
+                            <DrawerErrorBanner error=error />
+                            <DrawerFailureBanner subagent=state.summary_subagent />
+                        </div>
+                    </Show>
+                    <DrawerScrollableBody
+                        ctx=ctx
+                        state=state
+                        loading=loading
+                        spine_ui=spine_ui
+                    />
                 </aside>
             </div>
         </Show>

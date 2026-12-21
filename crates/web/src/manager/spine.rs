@@ -2717,7 +2717,7 @@ impl TurnBuilder {
                 self.trace.push(RawTraceEntry::Thinking(ThinkingStep {
                     id,
                     content: tail.content.clone(),
-                    streaming: true,
+                    streaming: liveness.is_running,
                     measured_duration_ms: None,
                 }));
             }
@@ -2749,7 +2749,7 @@ impl TurnBuilder {
                 if !tail.content.is_empty() {
                     self.segments.push(AssistantSegment::Prose {
                         content: tail.content.clone(),
-                        streaming: true,
+                        streaming: liveness.is_running,
                     });
                 }
             }

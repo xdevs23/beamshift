@@ -230,15 +230,21 @@ pub(super) fn DrawerSubmittedResult(
     }
 }
 
+pub(super) fn subagent_failure_message(sub: &ManagerSubagentDto) -> Option<&str> {
+    if sub.status != ManagerSubagentStatus::Failed {
+        return None;
+    }
+    sub.error_message
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+}
+
 #[component]
 pub(super) fn DrawerFailureBanner(subagent: Memo<Option<ManagerSubagentDto>>) -> impl IntoView {
     view! {
         {move || {
-            subagent.get().and_then(|sub| {
-                if sub.status != ManagerSubagentStatus::Failed {
-                    return None;
-                }
-                let message = sub.error_message.filter(|text| !text.trim().is_empty())?;
+            subagent.with(|item| {
+                let message = subagent_failure_message(item.as_ref()?)?.to_owned();
                 Some(view! {
                     <div
                         class="bs-rim-left px-3.5 py-2.5 text-[12.5px] leading-[1.5] text-danger-text flex items-start gap-2"

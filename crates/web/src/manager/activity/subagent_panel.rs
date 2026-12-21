@@ -8,9 +8,7 @@ use leptos::prelude::*;
 use crate::manager::subagents::CompactSubagentCard;
 
 use super::filter_bar::{TrayFilterBar, TrayFilterIcon};
-use super::model::{
-    ActivityStatusFilter, ActivitySubagentItem, filter_subagents, subagent_filter_counts,
-};
+use super::model::{ActivitySubagentItem, filter_subagents};
 use super::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
 
 #[component]
@@ -22,16 +20,14 @@ pub fn SubagentTrayPanel(
     on_stop: Callback<i64>,
     on_close: Callback<()>,
 ) -> impl IntoView {
-    let filter = RwSignal::new(ActivityStatusFilter::All);
     let query = RwSignal::new(String::new());
     let well_ref = NodeRef::<html::Div>::new();
     let scroller_ref = NodeRef::<html::Div>::new();
 
-    let counts = Memo::new(move |_| subagents.with(|list| subagent_filter_counts(list)));
+    let count = Memo::new(move |_| subagents.with(Vec::len));
     let filtered = Memo::new(move |_| {
-        let active_filter = filter.get();
         let search = query.get();
-        subagents.with(|list| filter_subagents(list, active_filter, &search))
+        subagents.with(|list| filter_subagents(list, &search))
     });
     let filtered_ids = Memo::new(move |_| {
         filtered.with(|list| list.iter().map(|item| item.id).collect::<Vec<_>>())
@@ -53,10 +49,8 @@ pub fn SubagentTrayPanel(
         <TrayFilterBar
             title="Subagents"
             icon=TrayFilterIcon::Subagents
-            counts=counts
-            filter=filter
+            count=count
             query=query
-            status_group_aria="Filter subagents by status"
             search_aria="Filter subagents"
             search_placeholder="Filter subagents\u{2026}"
             close_aria="Collapse subagents tray"
@@ -72,7 +66,7 @@ pub fn SubagentTrayPanel(
                     when=move || !filtered_ids.with(Vec::is_empty)
                     fallback=|| view! {
                         <div class="py-5 px-3 text-center text-[12px] text-text-faint">
-                            "No subagents match this filter."
+                            "No running subagents match this search."
                         </div>
                     }
                 >

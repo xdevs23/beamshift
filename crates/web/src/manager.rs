@@ -117,8 +117,33 @@ use crate::voice_model_status::VoiceModelStatus;
 const SCROLL_PIN_THRESHOLD_PX: i32 = 48;
 const QUOTE_FLIP_TOP_THRESHOLD_PX: f64 = 110.0;
 
-const fn is_scroll_pinned_to_bottom(scroll_top: i32) -> bool {
+pub(in crate::manager) const fn is_scroll_pinned_to_bottom(scroll_top: i32) -> bool {
     scroll_top.saturating_abs() <= SCROLL_PIN_THRESHOLD_PX
+}
+
+#[component]
+pub(in crate::manager) fn ScrollToLatestButton(
+    visible: Signal<bool>,
+    on_click: Callback<()>,
+) -> impl IntoView {
+    view! {
+        <Show when=move || visible.get()>
+            <button
+                type="button"
+                aria-label="Scroll to bottom"
+                class=format!(
+                    "{POP_SHEET} absolute bottom-3 left-1/2 -translate-x-1/2 z-[25] h-8 px-3 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium text-text hover:text-text-strong cursor-pointer transition-colors"
+                )
+                on:click=move |event| {
+                    event.stop_propagation();
+                    on_click.run(());
+                }
+            >
+                <IconChevronsDown class="!w-3.5 !h-3.5" />
+                <span>"Latest"</span>
+            </button>
+        </Show>
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -5328,22 +5353,10 @@ fn ScrollableThreadPane(
                 </div>
             </div>
 
-            <Show when=move || thread.has_messages.get() && !pinned_to_bottom.get()>
-                <button
-                    type="button"
-                    aria-label="Scroll to bottom"
-                    class=format!(
-                        "{POP_SHEET} absolute bottom-3 left-1/2 -translate-x-1/2 z-[25] h-8 px-3 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium text-text hover:text-text-strong cursor-pointer transition-colors"
-                    )
-                    on:click=move |event| {
-                        event.stop_propagation();
-                        scroll_to_bottom();
-                    }
-                >
-                    <IconChevronsDown class="!w-3.5 !h-3.5" />
-                    <span>"Latest"</span>
-                </button>
-            </Show>
+            <ScrollToLatestButton
+                visible=Signal::derive(move || thread.has_messages.get() && !pinned_to_bottom.get())
+                on_click=Callback::new(move |()| scroll_to_bottom())
+            />
 
             <Show when=move || quote_popover.get().is_some()>
                 {move || {

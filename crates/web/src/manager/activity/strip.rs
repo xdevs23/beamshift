@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::ManagerSubagentStatus;
 use leptos::prelude::*;
 
 use crate::icons::{IconBot, IconChevronDown, IconGitFork, IconTerminal};
-use crate::manager::tool_view::ToolRunStatus;
 
 use super::model::{
     ActivityBackgroundTask, ActivityConcern, ActivitySubagentItem, ActivityWorkflow,
-    background_filter_counts, subagent_filter_counts,
 };
 
 const STRIP_SEG_BASE: &str = "relative flex-1 min-w-0 px-2.5 max-sm:px-2 rounded-[9.5px] flex items-center gap-[7px] max-sm:gap-1.5 text-left overflow-hidden cursor-pointer transition-[background-color,box-shadow] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-[-2px]";
@@ -38,11 +35,10 @@ fn SubagentsStripSegment(
     on_toggle: Callback<ActivityConcern>,
 ) -> impl IntoView {
     let expanded = Memo::new(move |_| open_concern.get() == Some(ActivityConcern::Subagents));
-    let counts = Memo::new(move |_| items.with(|list| subagent_filter_counts(list)));
+    let count = Memo::new(move |_| items.with(Vec::len));
     let live_snippet = Memo::new(move |_| {
         items.with(|list| {
-            list.iter()
-                .find(|item| item.status == ManagerSubagentStatus::Running)
+            list.first()
                 .map(|item| format!("{} \u{00b7} {}", item.role, item.activity_line))
         })
     });
@@ -54,45 +50,15 @@ fn SubagentsStripSegment(
             class=move || segment_class(expanded.get())
             on:click=move |_| on_toggle.run(ActivityConcern::Subagents)
         >
-            <span
-                class=move || {
-                    let cur = counts.get();
-                    if cur.running > 0 {
-                        "inline-flex flex-none text-info"
-                    } else if cur.failed > 0 {
-                        "inline-flex flex-none text-danger-text"
-                    } else {
-                        "inline-flex flex-none text-done"
-                    }
-                }
-                aria-hidden="true"
-            >
+            <span class="inline-flex flex-none text-info" aria-hidden="true">
                 <IconBot class="!w-3.5 !h-3.5" />
             </span>
             <span class="font-display text-[12.4px] font-[590] tracking-[-0.012em] text-text-strong whitespace-nowrap">
                 {ActivityConcern::Subagents.label()}
             </span>
-            <span class=move || {
-                if counts.get().running > 0 {
-                    "bs-gauge-pill is-info"
-                } else {
-                    "bs-gauge-pill"
-                }
-            }>
-                {move || {
-                    let cur = counts.get();
-                    if cur.running > 0 {
-                        format!("{}/{}", cur.running, cur.total)
-                    } else {
-                        cur.total.to_string()
-                    }
-                }}
+            <span class="bs-gauge-pill is-info">
+                {move || count.get()}
             </span>
-            <Show when=move || counts.with(|cur| cur.failed > 0)>
-                <span class="bs-gauge-pill is-danger">
-                    {move || format!("{} failed", counts.get().failed)}
-                </span>
-            </Show>
             <Show when=move || live_snippet.with(Option::is_some)>
                 <span class="bs-shimmer-live text-[11.5px] truncate flex-1 min-w-0 max-md:hidden">
                     {move || live_snippet.get().unwrap_or_default()}
@@ -108,7 +74,6 @@ fn SubagentsStripSegment(
 #[derive(Clone, PartialEq, Eq)]
 struct WorkflowsStripSummary {
     total_workflows: usize,
-    active_workflows: usize,
     failed_agents: usize,
     pct: u8,
     indeterminate: bool,
@@ -125,7 +90,6 @@ fn WorkflowsStripSegment(
     let summary = Memo::new(move |_| {
         workflows.with(|list| {
             let total_workflows = list.len();
-            let active_workflows = list.iter().filter(|wf| wf.is_running()).count();
             let failed_agents: usize = list.iter().map(|wf| wf.failed_agents).sum();
             let total_agents: usize = list.iter().map(|wf| wf.total_agents).sum();
             let completed_agents: usize = list.iter().map(|wf| wf.completed_agents).sum();
@@ -141,10 +105,9 @@ fn WorkflowsStripSegment(
             };
             WorkflowsStripSummary {
                 total_workflows,
-                active_workflows,
                 failed_agents,
                 pct,
-                indeterminate: active_workflows > 0 && pct == 0,
+                indeterminate: pct == 0,
                 label,
             }
         })
@@ -157,41 +120,14 @@ fn WorkflowsStripSegment(
             class=move || segment_class(expanded.get())
             on:click=move |_| on_toggle.run(ActivityConcern::Workflows)
         >
-            <span
-                class=move || {
-                    summary.with(|cur| {
-                        if cur.active_workflows > 0 {
-                            "inline-flex flex-none text-info"
-                        } else if cur.failed_agents > 0 {
-                            "inline-flex flex-none text-danger-text"
-                        } else {
-                            "inline-flex flex-none text-done"
-                        }
-                    })
-                }
-                aria-hidden="true"
-            >
+            <span class="inline-flex flex-none text-info" aria-hidden="true">
                 <IconGitFork class="!w-3.5 !h-3.5" />
             </span>
             <span class="font-display text-[12.4px] font-[590] tracking-[-0.012em] text-text-strong truncate min-w-0">
                 {move || summary.with(|cur| cur.label.clone())}
             </span>
-            <span class=move || {
-                if summary.with(|cur| cur.active_workflows > 0) {
-                    "bs-gauge-pill is-info"
-                } else {
-                    "bs-gauge-pill"
-                }
-            }>
-                {move || {
-                    summary.with(|cur| {
-                        if cur.active_workflows > 0 {
-                            format!("{}/{}", cur.active_workflows, cur.total_workflows)
-                        } else {
-                            cur.total_workflows.to_string()
-                        }
-                    })
-                }}
+            <span class="bs-gauge-pill is-info">
+                {move || summary.with(|cur| cur.total_workflows)}
             </span>
             <Show when=move || summary.with(|cur| cur.failed_agents > 0)>
                 <span class="bs-gauge-pill is-danger">
@@ -223,14 +159,9 @@ fn BackgroundStripSegment(
     on_toggle: Callback<ActivityConcern>,
 ) -> impl IntoView {
     let expanded = Memo::new(move |_| open_concern.get() == Some(ActivityConcern::Background));
-    let counts = Memo::new(move |_| tasks.with(|list| background_filter_counts(list)));
-    let live_cmd = Memo::new(move |_| {
-        tasks.with(|list| {
-            list.iter()
-                .find(|task| task.status == ToolRunStatus::Running)
-                .map(|task| task.command.clone())
-        })
-    });
+    let count = Memo::new(move |_| tasks.with(Vec::len));
+    let live_cmd =
+        Memo::new(move |_| tasks.with(|list| list.first().map(|task| task.command.clone())));
 
     view! {
         <button
@@ -239,45 +170,15 @@ fn BackgroundStripSegment(
             class=move || segment_class(expanded.get())
             on:click=move |_| on_toggle.run(ActivityConcern::Background)
         >
-            <span
-                class=move || {
-                    let cur = counts.get();
-                    if cur.running > 0 {
-                        "inline-flex flex-none text-review"
-                    } else if cur.failed > 0 {
-                        "inline-flex flex-none text-danger-text"
-                    } else {
-                        "inline-flex flex-none text-done"
-                    }
-                }
-                aria-hidden="true"
-            >
+            <span class="inline-flex flex-none text-review" aria-hidden="true">
                 <IconTerminal class="!w-3.5 !h-3.5" />
             </span>
             <span class="font-display text-[12.4px] font-[590] tracking-[-0.012em] text-text-strong whitespace-nowrap">
                 {ActivityConcern::Background.label()}
             </span>
-            <span class=move || {
-                if counts.get().running > 0 {
-                    "bs-gauge-pill is-info"
-                } else {
-                    "bs-gauge-pill"
-                }
-            }>
-                {move || {
-                    let cur = counts.get();
-                    if cur.running > 0 {
-                        format!("{}/{}", cur.running, cur.total)
-                    } else {
-                        cur.total.to_string()
-                    }
-                }}
+            <span class="bs-gauge-pill is-info">
+                {move || count.get()}
             </span>
-            <Show when=move || counts.with(|cur| cur.failed > 0)>
-                <span class="bs-gauge-pill is-danger">
-                    {move || format!("{} failed", counts.get().failed)}
-                </span>
-            </Show>
             <Show when=move || live_cmd.with(Option::is_some)>
                 <span class="bs-shimmer-live font-mono text-[11px] truncate flex-1 min-w-0 max-md:hidden">
                     {move || live_cmd.get().unwrap_or_default()}

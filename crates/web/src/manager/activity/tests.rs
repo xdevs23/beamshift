@@ -9,12 +9,10 @@ use beamshift_contracts::{
 };
 
 use crate::manager::time_format::format_elapsed_ms;
-use crate::manager::tool_view::ToolRunStatus;
 
 use super::extract::{extract_background_tasks, partition_subagents};
 use super::model::{
-    ActivityConcern, ActivityStatusFilter, ActivityTrayState, FilterCounts, active_concerns,
-    background_filter_counts, filter_background_tasks, filter_subagents, subagent_filter_counts,
+    ActivityConcern, ActivityTrayState, active_concerns, filter_background_tasks, filter_subagents,
 };
 
 fn subagent_with_depth(
@@ -238,39 +236,8 @@ fn single_tray_state_toggles_switches_collapses_and_reconciles() {
 }
 
 #[test]
-fn progressive_disclosure_threshold_hides_controls_for_zero_or_one_item() {
-    assert!(
-        !FilterCounts {
-            total: 0,
-            running: 0,
-            done: 0,
-            failed: 0,
-        }
-        .show_controls()
-    );
-    assert!(
-        !FilterCounts {
-            total: 1,
-            running: 1,
-            done: 0,
-            failed: 0,
-        }
-        .show_controls()
-    );
-    assert!(
-        FilterCounts {
-            total: 2,
-            running: 1,
-            done: 1,
-            failed: 0,
-        }
-        .show_controls()
-    );
-}
-
-#[test]
-fn subagent_filtering_sorts_failures_and_running_first_and_searches_case_insensitively()
--> Result<(), InvalidHarnessId> {
+fn excludes_finished_standalone_subagents_and_searches_running_ones() -> Result<(), InvalidHarnessId>
+{
     let list = vec![
         subagent(
             1,
@@ -308,59 +275,51 @@ fn subagent_filtering_sorts_failures_and_running_first_and_searches_case_insensi
             None,
             25_000,
         )?,
+        subagent(
+            5,
+            None,
+            "Schema Inspector",
+            "opus-5.5",
+            ManagerSubagentStatus::Running,
+            Some("Checking foreign keys"),
+            30_000,
+        )?,
     ];
     let part = partition_subagents(&list, &|_| String::from("Pi"));
     assert!(part.workflows.is_empty());
-    assert_eq!(part.standalone.len(), 4);
-
-    let counts = subagent_filter_counts(&part.standalone);
     assert_eq!(
-        counts,
-        FilterCounts {
-            total: 4,
-            running: 1,
-            done: 2,
-            failed: 1,
-        }
+        part.standalone
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec![5, 2]
     );
 
-    let all = filter_subagents(&part.standalone, ActivityStatusFilter::All, "");
-    let ordered_ids: Vec<i64> = all.iter().map(|item| item.id).collect();
-    assert_eq!(ordered_ids, vec![3, 2, 1, 4]);
-
-    let only_running = filter_subagents(&part.standalone, ActivityStatusFilter::Running, "");
-    assert_eq!(only_running.len(), 1);
-    assert_eq!(only_running[0].id, 2);
-
-    let only_failed = filter_subagents(&part.standalone, ActivityStatusFilter::Failed, "");
-    assert_eq!(only_failed.len(), 1);
-    assert_eq!(only_failed[0].id, 3);
-
-    let only_done = filter_subagents(&part.standalone, ActivityStatusFilter::Done, "");
-    assert_eq!(only_done.len(), 2);
-
-    let by_model = filter_subagents(&part.standalone, ActivityStatusFilter::All, "OPUS-5.5");
+    let by_model = filter_subagents(&part.standalone, "OPUS-5.5");
     assert_eq!(
         by_model.iter().map(|item| item.id).collect::<Vec<_>>(),
-        vec![1, 4]
+        vec![5]
     );
 
-    let by_activity = filter_subagents(&part.standalone, ActivityStatusFilter::All, "sqlite_busy");
+    let by_activity = filter_subagents(&part.standalone, "manager.rs");
     assert_eq!(
         by_activity.iter().map(|item| item.id).collect::<Vec<_>>(),
-        vec![3]
-    );
-
-    let by_role = filter_subagents(&part.standalone, ActivityStatusFilter::All, "researcher");
-    assert_eq!(
-        by_role.iter().map(|item| item.id).collect::<Vec<_>>(),
         vec![2]
     );
+
+    let by_role = filter_subagents(&part.standalone, "inspector");
+    assert_eq!(
+        by_role.iter().map(|item| item.id).collect::<Vec<_>>(),
+        vec![5]
+    );
+
+    let by_finished = filter_subagents(&part.standalone, "sqlite_busy");
+    assert!(by_finished.is_empty());
     Ok(())
 }
 
 #[test]
-fn hierarchical_subagent_trees_form_workflows_while_flat_subagents_stay_standalone()
+fn hierarchical_subagent_trees_form_active_workflows_and_drop_finished_trees()
 -> Result<(), InvalidHarnessId> {
     let flat_only = vec![
         subagent(
@@ -383,7 +342,14 @@ fn hierarchical_subagent_trees_form_workflows_while_flat_subagents_stay_standalo
         )?,
     ];
     let flat_part = partition_subagents(&flat_only, &|_| String::from("Pi"));
-    assert_eq!(flat_part.standalone.len(), 2);
+    assert_eq!(
+        flat_part
+            .standalone
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
     assert!(flat_part.workflows.is_empty());
 
     let mixed = vec![
@@ -432,6 +398,24 @@ fn hierarchical_subagent_trees_form_workflows_while_flat_subagents_stay_standalo
             Some("Checking docs"),
             4_000,
         )?,
+        subagent(
+            40,
+            None,
+            "Finished Pipeline",
+            "neon",
+            ManagerSubagentStatus::Completed,
+            Some("All done"),
+            5_000,
+        )?,
+        subagent(
+            41,
+            Some(40),
+            "Finished Check",
+            "opus",
+            ManagerSubagentStatus::Failed,
+            Some("Failed earlier"),
+            6_000,
+        )?,
     ];
 
     let part = partition_subagents(&mixed, &|_| String::from("Pi"));
@@ -456,11 +440,52 @@ fn hierarchical_subagent_trees_form_workflows_while_flat_subagents_stay_standalo
     assert_eq!(wf.phases[2].label, "Stage 2");
     assert_eq!(wf.phases[2].agents.len(), 1);
     assert_eq!(wf.default_phase_index(), 1);
+
+    let all_finished = vec![
+        subagent(
+            10,
+            None,
+            "Release Pipeline",
+            "neon",
+            ManagerSubagentStatus::Completed,
+            Some("Dispatched checks"),
+            1_000,
+        )?,
+        subagent(
+            11,
+            Some(10),
+            "Clippy Audit",
+            "opus",
+            ManagerSubagentStatus::Completed,
+            Some("Clean"),
+            2_000,
+        )?,
+        subagent(
+            20,
+            None,
+            "Standalone Helper",
+            "neon",
+            ManagerSubagentStatus::Stopped,
+            None,
+            4_000,
+        )?,
+    ];
+    let finished_part = partition_subagents(&all_finished, &|_| String::from("Pi"));
+    assert!(finished_part.standalone.is_empty());
+    assert!(finished_part.workflows.is_empty());
+    assert!(
+        active_concerns(
+            finished_part.standalone.len(),
+            finished_part.workflows.len(),
+            0,
+        )
+        .is_empty()
+    );
     Ok(())
 }
 
 #[test]
-fn orphan_child_workflow_root_uses_stage_depth_label_instead_of_orchestrator()
+fn orphan_child_workflow_root_uses_stage_depth_label_and_hides_when_finished()
 -> Result<(), InvalidHarnessId> {
     let orphaned = vec![
         subagent_with_depth(
@@ -495,11 +520,37 @@ fn orphan_child_workflow_root_uses_stage_depth_label_instead_of_orchestrator()
     assert_eq!(wf.phases[0].label, "Stage 2");
     assert_eq!(wf.phases[1].depth, 3);
     assert_eq!(wf.phases[1].label, "Stage 3");
+
+    let orphaned_done = vec![
+        subagent_with_depth(
+            30,
+            Some(999),
+            2,
+            "QA Stage Lead",
+            "neon",
+            ManagerSubagentStatus::Completed,
+            Some("Done"),
+            1_000,
+        )?,
+        subagent_with_depth(
+            31,
+            Some(30),
+            3,
+            "Smoke Runner",
+            "helium",
+            ManagerSubagentStatus::Completed,
+            Some("Passed"),
+            2_000,
+        )?,
+    ];
+    let done_part = partition_subagents(&orphaned_done, &|_| String::from("Pi"));
+    assert!(done_part.standalone.is_empty());
+    assert!(done_part.workflows.is_empty());
     Ok(())
 }
 
 #[test]
-fn extracts_background_tasks_respecting_turn_boundaries_and_turn_running_state() {
+fn extracts_only_running_background_tasks_respecting_turn_boundaries_and_turn_running_state() {
     let blocks = vec![
         user_block(1, 1_000, "First turn"),
         tool_call_block(
@@ -597,63 +648,80 @@ fn extracts_background_tasks_respecting_turn_boundaries_and_turn_running_state()
     let mut stream_starts = HashMap::new();
     let running_tasks =
         extract_background_tasks(&blocks, &streaming_tails, true, &mut stream_starts);
-    assert_eq!(running_tasks.len(), 4);
-    assert!(
-        !running_tasks
-            .iter()
-            .any(|task| task.id == "call-old-unresolved")
-    );
-
-    assert_eq!(running_tasks[0].id, "call-active-fail");
-    assert_eq!(running_tasks[0].status, ToolRunStatus::Error);
-    assert_eq!(running_tasks[0].tail_preview, "error: could not compile");
-
-    assert_eq!(running_tasks[1].id, "call-live-stream");
-    assert_eq!(running_tasks[1].status, ToolRunStatus::Running);
     assert_eq!(
-        running_tasks[1].full_command,
+        running_tasks
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["call-live-stream", "call-active-running"]
+    );
+    assert_eq!(
+        running_tasks[0].full_command,
         "tailwindcss -i style.css -o out.css"
     );
 
-    assert_eq!(running_tasks[2].id, "call-active-running");
-    assert_eq!(running_tasks[2].status, ToolRunStatus::Running);
-
-    assert_eq!(running_tasks[3].id, "call-active-done");
-    assert_eq!(running_tasks[3].status, ToolRunStatus::Done);
-    assert_eq!(running_tasks[3].tail_preview, "test result: ok. 12 passed");
-    assert_eq!(
-        running_tasks[3].full_command,
-        "cargo test -p beamshift-web --lib"
-    );
-
-    let counts = background_filter_counts(&running_tasks);
-    assert_eq!(
-        counts,
-        FilterCounts {
-            total: 4,
-            running: 2,
-            done: 1,
-            failed: 1,
-        }
-    );
-
-    let search_tail =
-        filter_background_tasks(&running_tasks, ActivityStatusFilter::All, "12 PASSED");
-    assert_eq!(search_tail.len(), 1);
-    assert_eq!(search_tail[0].id, "call-active-done");
-
-    let search_running =
-        filter_background_tasks(&running_tasks, ActivityStatusFilter::Running, "tailwind");
+    let search_running = filter_background_tasks(&running_tasks, "tailwind");
     assert_eq!(search_running.len(), 1);
     assert_eq!(search_running[0].id, "call-live-stream");
 
+    let search_finished = filter_background_tasks(&running_tasks, "clippy");
+    assert!(search_finished.is_empty());
+
     let idle_tasks = extract_background_tasks(&blocks, &streaming_tails, false, &mut stream_starts);
-    assert!(
-        idle_tasks
-            .iter()
-            .all(|task| task.status != ToolRunStatus::Running)
+    assert!(idle_tasks.is_empty());
+    assert!(stream_starts.is_empty());
+    assert!(active_concerns(0, 0, idle_tasks.len()).is_empty());
+}
+
+#[test]
+fn empty_call_id_ordinal_stays_stable_when_earlier_command_finishes() {
+    let first_call = tool_call_block(
+        2,
+        1_100,
+        "",
+        "bash",
+        ManagerToolKind::Command,
+        "cargo check",
+        r#"{"command":"cargo check"}"#,
     );
-    assert!(idle_tasks.iter().all(|task| task.finished_at_ms.is_some()));
+    let second_call = tool_call_block(
+        3,
+        1_200,
+        "",
+        "bash",
+        ManagerToolKind::Command,
+        "cargo test",
+        r#"{"command":"cargo test"}"#,
+    );
+    let mut starts = HashMap::new();
+    let before = extract_background_tasks(
+        &[
+            user_block(1, 1_000, "Run"),
+            first_call.clone(),
+            second_call.clone(),
+        ],
+        &[],
+        true,
+        &mut starts,
+    );
+    assert_eq!(before.len(), 2);
+    let second_id_before = before[0].id.clone();
+    assert_eq!(before[0].command, "cargo test");
+
+    let after = extract_background_tasks(
+        &[
+            user_block(1, 1_000, "Run"),
+            first_call,
+            second_call,
+            tool_result_block(4, 1_500, "", 2, "Finished"),
+        ],
+        &[],
+        true,
+        &mut starts,
+    );
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, second_id_before);
+    assert_eq!(after[0].command, "cargo test");
 }
 
 #[test]
@@ -720,7 +788,6 @@ fn notification_blocks_act_as_turn_boundaries_for_background_tasks() {
         let tasks = extract_background_tasks(&blocks, &[], true, &mut starts);
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].id, "call-after-boundary");
-        assert_eq!(tasks[0].status, ToolRunStatus::Running);
     }
 }
 

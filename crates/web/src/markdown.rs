@@ -701,7 +701,7 @@ fn render_table(head: Vec<Vec<MdNode>>, rows: Vec<Vec<Vec<MdNode>>>) -> AnyView 
 fn streaming_caret() -> impl IntoView {
     view! {
         <span
-            class="inline-block w-[6px] h-[1em] ml-1 align-[-0.14em] rounded-[2px] bg-text-muted motion-safe:animate-caret-blink"
+            class="inline-block w-[6px] h-[1em] ml-1 align-[-0.14em] rounded-[2px] bg-text-muted animate-caret-blink motion-reduce:hidden"
             aria-hidden="true"
         ></span>
     }

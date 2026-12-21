@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
     ManagerBlockDto, ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentDto,
-    ManagerSubagentStatus, ManagerToolKind,
+    ManagerToolKind,
 };
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -27,7 +27,6 @@ use web_sys::Window;
 use crate::float_convert::float_to_u64;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::manager::subagents::resolve_subagent_harness_name;
-use crate::manager::tool_view::ToolRunStatus;
 
 use background_drawer::BackgroundTaskDrawer;
 use extract::{extract_background_tasks, partition_subagents};
@@ -95,7 +94,6 @@ fn attach_live_clock(set_now_ms: WriteSignal<i64>) -> Option<LiveClockGuard> {
 fn setup_activity_effects(
     ctx: ActivityViewerCtx,
     concerns: Memo<Vec<ActivityConcern>>,
-    has_running: Memo<bool>,
     tray_state: RwSignal<ActivityTrayState>,
     inspected_bg_id: RwSignal<Option<String>>,
     stream_start_times: StoredValue<HashMap<String, i64>>,
@@ -124,7 +122,7 @@ fn setup_activity_effects(
 
     let clock_guard = StoredValue::new_local(Option::<LiveClockGuard>::None);
     let sync_clock = Effect::new(move |_| {
-        let running = has_running.get();
+        let running = !concerns.with(Vec::is_empty);
         if running {
             set_now_ms.set(current_unix_ms());
             if clock_guard.with_value(Option::is_none) {
@@ -149,7 +147,6 @@ struct DerivedActivityState {
     workflows: Memo<Vec<model::ActivityWorkflow>>,
     background_tasks: Memo<Vec<model::ActivityBackgroundTask>>,
     concerns: Memo<Vec<ActivityConcern>>,
-    has_running: Memo<bool>,
 }
 
 fn derive_activity_state(
@@ -198,21 +195,11 @@ fn derive_activity_state(
             background_tasks.with(Vec::len),
         )
     });
-    let has_running = Memo::new(move |_| {
-        ctx.subagents.with(|list| {
-            list.iter()
-                .any(|item| item.status == ManagerSubagentStatus::Running)
-        }) || background_tasks.with(|list| {
-            list.iter()
-                .any(|item| item.status == ToolRunStatus::Running)
-        })
-    });
     DerivedActivityState {
         standalone_subagents,
         workflows,
         background_tasks,
         concerns,
-        has_running,
     }
 }
 
@@ -228,7 +215,6 @@ pub fn ActivityViewer(ctx: ActivityViewerCtx) -> impl IntoView {
     setup_activity_effects(
         ctx,
         derived.concerns,
-        derived.has_running,
         tray_state,
         inspected_bg_id,
         stream_start_times,

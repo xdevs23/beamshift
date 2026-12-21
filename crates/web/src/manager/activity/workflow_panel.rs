@@ -116,11 +116,7 @@ fn WorkflowSwitcherTab(
                 {move || {
                     wf.with(|cur| {
                         cur.as_ref().map_or_else(String::new, |item| {
-                            if item.running_agents > 0 {
-                                format!("{}/{}", item.running_agents, item.total_agents)
-                            } else {
-                                format!("{}/{}", item.completed_agents, item.total_agents)
-                            }
+                            format!("{}/{}", item.running_agents, item.total_agents)
                         })
                     })
                 }}
@@ -128,8 +124,7 @@ fn WorkflowSwitcherTab(
             <div
                 class=move || {
                     let indeterminate = wf.with(|cur| {
-                        cur.as_ref()
-                            .is_some_and(|item| item.is_running() && item.progress_pct() == 0)
+                        cur.as_ref().is_some_and(|item| item.progress_pct() == 0)
                     });
                     if indeterminate {
                         "bs-progress-rail is-indeterminate !absolute left-2 right-2 bottom-[1.5px] !w-auto rounded-full"
@@ -169,21 +164,11 @@ fn WorkflowHeaderBar(
                             <span class="font-display text-[12.6px] font-semibold tracking-[-0.014em] text-text-strong truncate">
                                 {move || active_workflow.with(|cur| cur.as_ref().map_or_else(String::new, |wf| wf.title.clone()))}
                             </span>
-                            <span class=move || {
-                                active_workflow.with(|cur| match cur.as_ref() {
-                                    Some(wf) if wf.running_agents > 0 => "bs-gauge-pill is-info",
-                                    Some(wf) if wf.failed_agents > 0 => "bs-gauge-pill is-danger",
-                                    _ => "bs-gauge-pill is-done",
-                                })
-                            }>
+                            <span class="bs-gauge-pill is-info">
                                 {move || {
                                     active_workflow.with(|cur| {
                                         cur.as_ref().map_or_else(String::new, |wf| {
-                                            if wf.running_agents > 0 {
-                                                format!("{}/{}", wf.running_agents, wf.total_agents)
-                                            } else {
-                                                wf.total_agents.to_string()
-                                            }
+                                            format!("{}/{}", wf.running_agents, wf.total_agents)
                                         })
                                     })
                                 }}
@@ -375,10 +360,8 @@ fn WorkflowPhaseStepper(
             </div>
             <div
                 class=move || {
-                    let indeterminate = active_workflow.with(|cur| {
-                        cur.as_ref()
-                            .is_some_and(|wf| wf.is_running() && wf.progress_pct() == 0)
-                    });
+                    let indeterminate = active_workflow
+                        .with(|cur| cur.as_ref().is_some_and(|wf| wf.progress_pct() == 0));
                     if indeterminate {
                         "bs-progress-rail is-indeterminate flex-none"
                     } else {

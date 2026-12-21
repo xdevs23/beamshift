@@ -7,7 +7,6 @@ use beamshift_contracts::{HarnessId, ManagerSubagentDto, ManagerSubagentStatus};
 use crate::manager::subagents::{
     CompactSubagentDisplay, format_subagent_model_badge, format_subagent_subtitle,
 };
-use crate::manager::tool_view::ToolRunStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActivityConcern {
@@ -23,39 +22,6 @@ impl ActivityConcern {
             Self::Subagents => "Subagents",
             Self::Workflows => "Workflows",
             Self::Background => "Background",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum ActivityStatusFilter {
-    #[default]
-    All,
-    Running,
-    Done,
-    Failed,
-}
-
-impl ActivityStatusFilter {
-    pub const ALL_OPTIONS: [Self; 4] = [Self::All, Self::Running, Self::Done, Self::Failed];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Running => "Running",
-            Self::Done => "Done",
-            Self::Failed => "Failed",
-        }
-    }
-
-    #[must_use]
-    pub const fn count(self, counts: FilterCounts) -> usize {
-        match self {
-            Self::All => counts.total,
-            Self::Running => counts.running,
-            Self::Done => counts.done,
-            Self::Failed => counts.failed,
         }
     }
 }
@@ -84,21 +50,6 @@ impl ActivityTrayState {
         {
             self.open_concern = None;
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct FilterCounts {
-    pub total: usize,
-    pub running: usize,
-    pub done: usize,
-    pub failed: usize,
-}
-
-impl FilterCounts {
-    #[must_use]
-    pub const fn show_controls(self) -> bool {
-        self.total > 1
     }
 }
 
@@ -158,19 +109,6 @@ impl ActivitySubagentItem {
             ManagerSubagentStatus::Completed => 2,
             ManagerSubagentStatus::Stopped => 3,
             ManagerSubagentStatus::Unknown => 4,
-        }
-    }
-
-    #[must_use]
-    pub const fn matches_filter(&self, filter: ActivityStatusFilter) -> bool {
-        match filter {
-            ActivityStatusFilter::All => true,
-            ActivityStatusFilter::Running => matches!(self.status, ManagerSubagentStatus::Running),
-            ActivityStatusFilter::Done => matches!(
-                self.status,
-                ManagerSubagentStatus::Completed | ManagerSubagentStatus::Stopped
-            ),
-            ActivityStatusFilter::Failed => matches!(self.status, ManagerSubagentStatus::Failed),
         }
     }
 
@@ -254,33 +192,6 @@ pub struct SubagentPartition {
     pub workflows: Vec<ActivityWorkflow>,
 }
 
-#[must_use]
-pub const fn background_status_tone(status: ToolRunStatus) -> &'static str {
-    match status {
-        ToolRunStatus::Running => "bg",
-        ToolRunStatus::Done => "done",
-        ToolRunStatus::Error => "failed",
-    }
-}
-
-#[must_use]
-pub const fn background_status_label(status: ToolRunStatus) -> &'static str {
-    match status {
-        ToolRunStatus::Running => "Running",
-        ToolRunStatus::Done => "Completed",
-        ToolRunStatus::Error => "Failed",
-    }
-}
-
-#[must_use]
-pub const fn background_status_sort_rank(status: ToolRunStatus) -> u8 {
-    match status {
-        ToolRunStatus::Error => 0,
-        ToolRunStatus::Running => 1,
-        ToolRunStatus::Done => 2,
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityBackgroundTask {
     pub id: String,
@@ -288,24 +199,10 @@ pub struct ActivityBackgroundTask {
     pub tool_name: String,
     pub command: String,
     pub full_command: String,
-    pub status: ToolRunStatus,
-    pub output: Option<String>,
-    pub tail_preview: String,
     pub started_at_ms: i64,
-    pub finished_at_ms: Option<i64>,
 }
 
 impl ActivityBackgroundTask {
-    #[must_use]
-    pub const fn matches_filter(&self, filter: ActivityStatusFilter) -> bool {
-        match filter {
-            ActivityStatusFilter::All => true,
-            ActivityStatusFilter::Running => matches!(self.status, ToolRunStatus::Running),
-            ActivityStatusFilter::Done => matches!(self.status, ToolRunStatus::Done),
-            ActivityStatusFilter::Failed => matches!(self.status, ToolRunStatus::Error),
-        }
-    }
-
     #[must_use]
     pub fn matches_query(&self, query_lower: &str) -> bool {
         if query_lower.is_empty() {
@@ -313,11 +210,6 @@ impl ActivityBackgroundTask {
         }
         self.command.to_lowercase().contains(query_lower)
             || self.full_command.to_lowercase().contains(query_lower)
-            || self.tail_preview.to_lowercase().contains(query_lower)
-            || self
-                .output
-                .as_deref()
-                .is_some_and(|out| out.to_lowercase().contains(query_lower))
     }
 }
 
@@ -351,52 +243,11 @@ pub fn active_concerns(
 }
 
 #[must_use]
-pub fn subagent_filter_counts(items: &[ActivitySubagentItem]) -> FilterCounts {
-    let mut counts = FilterCounts {
-        total: items.len(),
-        running: 0,
-        done: 0,
-        failed: 0,
-    };
-    for item in items {
-        match item.status {
-            ManagerSubagentStatus::Running => counts.running += 1,
-            ManagerSubagentStatus::Completed | ManagerSubagentStatus::Stopped => counts.done += 1,
-            ManagerSubagentStatus::Failed => counts.failed += 1,
-            ManagerSubagentStatus::Unknown => {}
-        }
-    }
-    counts
-}
-
-#[must_use]
-pub fn background_filter_counts(items: &[ActivityBackgroundTask]) -> FilterCounts {
-    let mut counts = FilterCounts {
-        total: items.len(),
-        running: 0,
-        done: 0,
-        failed: 0,
-    };
-    for item in items {
-        match item.status {
-            ToolRunStatus::Running => counts.running += 1,
-            ToolRunStatus::Done => counts.done += 1,
-            ToolRunStatus::Error => counts.failed += 1,
-        }
-    }
-    counts
-}
-
-#[must_use]
-pub fn filter_subagents(
-    items: &[ActivitySubagentItem],
-    filter: ActivityStatusFilter,
-    query: &str,
-) -> Vec<ActivitySubagentItem> {
+pub fn filter_subagents(items: &[ActivitySubagentItem], query: &str) -> Vec<ActivitySubagentItem> {
     let query_lower = query.trim().to_lowercase();
     let mut matched: Vec<ActivitySubagentItem> = items
         .iter()
-        .filter(|item| item.matches_filter(filter) && item.matches_query(&query_lower))
+        .filter(|item| item.matches_query(&query_lower))
         .cloned()
         .collect();
     sort_subagent_items(&mut matched);
@@ -406,13 +257,12 @@ pub fn filter_subagents(
 #[must_use]
 pub fn filter_background_tasks(
     items: &[ActivityBackgroundTask],
-    filter: ActivityStatusFilter,
     query: &str,
 ) -> Vec<ActivityBackgroundTask> {
     let query_lower = query.trim().to_lowercase();
     items
         .iter()
-        .filter(|item| item.matches_filter(filter) && item.matches_query(&query_lower))
+        .filter(|item| item.matches_query(&query_lower))
         .cloned()
         .collect()
 }

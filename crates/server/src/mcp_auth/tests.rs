@@ -240,6 +240,8 @@ fn jwt_round_trip_preserves_subtask_target_statuses() -> Result<(), Box<dyn Erro
     );
     let token = mint_jwt(&key, &pm)?;
     let decoded = verify_jwt(&key, token.as_str())?;
+    assert!(decoded.allows_target_status(TaskStatus::Recorded));
+    assert!(!decoded.allows_subtask_target_status(TaskStatus::Recorded));
     assert!(!decoded.allows_target_status(TaskStatus::Done));
     assert!(decoded.allows_subtask_target_status(TaskStatus::Done));
 
@@ -252,6 +254,8 @@ fn jwt_round_trip_preserves_subtask_target_statuses() -> Result<(), Box<dyn Erro
     );
     let manual_token = mint_jwt(&key, &manual)?;
     let decoded_manual = verify_jwt(&key, manual_token.as_str())?;
+    assert!(!decoded_manual.allows_target_status(TaskStatus::Recorded));
+    assert!(!decoded_manual.allows_subtask_target_status(TaskStatus::Recorded));
     assert!(!decoded_manual.allows_target_status(TaskStatus::Done));
     assert!(decoded_manual.allows_subtask_target_status(TaskStatus::Done));
 
@@ -264,6 +268,8 @@ fn jwt_round_trip_preserves_subtask_target_statuses() -> Result<(), Box<dyn Erro
     );
     let orchestrated_token = mint_jwt(&key, &orchestrated)?;
     let decoded_orchestrated = verify_jwt(&key, orchestrated_token.as_str())?;
+    assert!(!decoded_orchestrated.allows_target_status(TaskStatus::Recorded));
+    assert!(!decoded_orchestrated.allows_subtask_target_status(TaskStatus::Recorded));
     assert!(!decoded_orchestrated.allows_target_status(TaskStatus::Done));
     assert!(!decoded_orchestrated.allows_subtask_target_status(TaskStatus::Done));
     Ok(())

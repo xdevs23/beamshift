@@ -35,12 +35,12 @@ Transition rules:
 - Create subtasks under parents in `recorded`, `ready`, or `in_progress` (omit `status` and `track` so they inherit from the parent).
 - Subtasks inherit their parent's `track`; change the parent task's `track` instead.
 - Subtasks can only change status (`ready`, `in_progress`, `in_review`, or `done` where permitted) while their parent task is `in_progress`. Moving a subtask back to `ready` clears `stored_status` to `null`.
-- Moving a task out of `recorded` (promoting to `ready`) or into `recorded` (shelving) is user-only and not permitted via MCP. Never set a subtask directly to `recorded`; only the user shelves a parent task.
+- Moving a task out of `recorded` (promoting to `ready`) is user-only and not permitted via MCP. Never set a subtask directly to `recorded`; only the Project Manager (from `ready` or `in_progress`) or the user shelves a parent task.
 - A parent task cannot move to `in_review` or `done` until every subtask is `done`.
-- A parent task with any started or completed subtask (`stored_status != null`) cannot move back to `ready`; keep it `in_progress` or ask the user to shelve it into `recorded`.
+- A parent task with any started or completed subtask (`stored_status != null`) cannot move back to `ready`; keep it `in_progress` or shelve it into `recorded` (Project Manager or user).
 
 Role permissions:
-- Top-level tasks move between `ready`, `in_progress`, and `in_review` via MCP; moving out of `recorded` (promoting to `ready`), moving into `recorded` (shelving), and marking top-level tasks `done` are user-only and not permitted via MCP.
+- Top-level tasks move between `ready`, `in_progress`, and `in_review` via MCP; Project Manager may also shelve top-level `ready` or `in_progress` tasks back to `recorded`. Moving out of `recorded` (promoting to `ready`), shelving `in_review` or `done` tasks, and marking top-level tasks `done` are user-only and not permitted via MCP.
 - Subtasks can be marked `done` (or reopened while their parent is `in_progress`) by the Project Manager, manual sessions, and the user, so completed parents can move to `in_review`. Orchestrated agents move subtasks up to `in_review`.
 - Project Manager only: use `board_add_snippet` and `board_delete_snippet` to attach or remove verbatim user quotes on tasks.
 
@@ -354,10 +354,13 @@ mod tests {
             .split_once("Role permissions:")
             .ok_or("missing Role permissions section")?;
         assert!(transition_section.contains("out of `recorded` (promoting to `ready`)"));
-        assert!(transition_section.contains("into `recorded` (shelving)"));
+        assert!(transition_section.contains("Never set a subtask directly to `recorded`"));
         assert!(transition_section.contains("user-only and not permitted via MCP"));
         assert!(role_section.contains("out of `recorded` (promoting to `ready`)"));
-        assert!(role_section.contains("into `recorded` (shelving)"));
+        assert!(role_section.contains(
+            "Project Manager may also shelve top-level `ready` or `in_progress` tasks back to `recorded`"
+        ));
+        assert!(role_section.contains("shelving `in_review` or `done` tasks"));
         assert!(role_section.contains("user-only and not permitted via MCP"));
         assert!(decoded.instructions.contains("board_list_drafts"));
         assert!(decoded.instructions.contains("board_get_draft"));

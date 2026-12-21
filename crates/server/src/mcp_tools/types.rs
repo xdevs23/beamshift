@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::borrow::Cow;
+
 use beamshift_core::board::{
     FieldPatch, Milestone, MilestoneId, Task, TaskId, TaskRelation, TaskRelationKind, TaskStatus,
     TaskTrack, TaskType,
@@ -23,7 +25,7 @@ use super::media::MAX_MCP_TEXT_BYTES;
 #[serde(rename_all = "camelCase")]
 pub struct ToolDefinition {
     pub name: &'static str,
-    pub description: &'static str,
+    pub description: Cow<'static, str>,
     pub input_schema: Value,
 }
 

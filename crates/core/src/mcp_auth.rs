@@ -8,7 +8,10 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::board::{AuthorKind, SnippetWriteGuard, TaskId, TaskStatus, TaskTrack, TaskWriteGuard};
+use crate::board::{
+    AuthorKind, SnippetWriteGuard, TaskId, TaskStatus, TaskStatusGuard, TaskStatusTransition,
+    TaskTrack, TaskWriteGuard,
+};
 use crate::board_event::BoardEventActor;
 use crate::ledger::ConversationId;
 use crate::project::ProjectId;
@@ -251,17 +254,49 @@ const ORCHESTRATED_AGENT_PERMISSIONS: &[McpPermission] = &[
 
 const ORCHESTRATED_TRACKS: &[TaskTrack] = &[TaskTrack::Orchestrated];
 
-const ACTIVE_MOVE_STATUSES: &[TaskStatus] = &[
-    TaskStatus::Ready,
-    TaskStatus::InProgress,
-    TaskStatus::InReview,
+const ACTIVE_STATUS_TRANSITIONS: &[TaskStatusTransition] = &[
+    TaskStatusTransition::new(TaskStatus::Ready, TaskStatus::Ready),
+    TaskStatusTransition::new(TaskStatus::Ready, TaskStatus::InProgress),
+    TaskStatusTransition::new(TaskStatus::Ready, TaskStatus::InReview),
+    TaskStatusTransition::new(TaskStatus::InProgress, TaskStatus::Ready),
+    TaskStatusTransition::new(TaskStatus::InProgress, TaskStatus::InProgress),
+    TaskStatusTransition::new(TaskStatus::InProgress, TaskStatus::InReview),
+    TaskStatusTransition::new(TaskStatus::InReview, TaskStatus::Ready),
+    TaskStatusTransition::new(TaskStatus::InReview, TaskStatus::InProgress),
+    TaskStatusTransition::new(TaskStatus::InReview, TaskStatus::InReview),
 ];
 
-const SUBTASK_MANAGER_STATUSES: &[TaskStatus] = &[
-    TaskStatus::Ready,
-    TaskStatus::InProgress,
-    TaskStatus::InReview,
-    TaskStatus::Done,
+const PROJECT_MANAGER_TOP_LEVEL_TRANSITIONS: &[TaskStatusTransition] = &[
+    TaskStatusTransition::new(TaskStatus::Ready, TaskStatus::Recorded),
+    TaskStatusTransition::new(TaskStatus::Ready, TaskStatus::Ready),
+    TaskStatusTransition::new(TaskStatus::Ready, TaskStatus::InProgress),
+    TaskStatusTransition::new(TaskStatus::Ready, TaskStatus::InReview),
+    TaskStatusTransition::new(TaskStatus::InProgress, TaskStatus::Recorded),
+    TaskStatusTransition::new(TaskStatus::InProgress, TaskStatus::Ready),
+    TaskStatusTransition::new(TaskStatus::InProgress, TaskStatus::InProgress),
+    TaskStatusTransition::new(TaskStatus::InProgress, TaskStatus::InReview),
+    TaskStatusTransition::new(TaskStatus::InReview, TaskStatus::Ready),
+    TaskStatusTransition::new(TaskStatus::InReview, TaskStatus::InProgress),
+    TaskStatusTransition::new(TaskStatus::InReview, TaskStatus::InReview),
+];
+
+const SUBTASK_MANAGER_TRANSITIONS: &[TaskStatusTransition] = &[
+    TaskStatusTransition::new(TaskStatus::Ready, TaskStatus::Ready),
+    TaskStatusTransition::new(TaskStatus::Ready, TaskStatus::InProgress),
+    TaskStatusTransition::new(TaskStatus::Ready, TaskStatus::InReview),
+    TaskStatusTransition::new(TaskStatus::Ready, TaskStatus::Done),
+    TaskStatusTransition::new(TaskStatus::InProgress, TaskStatus::Ready),
+    TaskStatusTransition::new(TaskStatus::InProgress, TaskStatus::InProgress),
+    TaskStatusTransition::new(TaskStatus::InProgress, TaskStatus::InReview),
+    TaskStatusTransition::new(TaskStatus::InProgress, TaskStatus::Done),
+    TaskStatusTransition::new(TaskStatus::InReview, TaskStatus::Ready),
+    TaskStatusTransition::new(TaskStatus::InReview, TaskStatus::InProgress),
+    TaskStatusTransition::new(TaskStatus::InReview, TaskStatus::InReview),
+    TaskStatusTransition::new(TaskStatus::InReview, TaskStatus::Done),
+    TaskStatusTransition::new(TaskStatus::Done, TaskStatus::Ready),
+    TaskStatusTransition::new(TaskStatus::Done, TaskStatus::InProgress),
+    TaskStatusTransition::new(TaskStatus::Done, TaskStatus::InReview),
+    TaskStatusTransition::new(TaskStatus::Done, TaskStatus::Done),
 ];
 
 const RECORDED_ONLY_CREATE_STATUSES: &[TaskStatus] = &[TaskStatus::Recorded];
@@ -308,37 +343,37 @@ impl McpRole {
     }
 
     #[must_use]
-    pub const fn default_allowed_source_statuses(self) -> &'static [TaskStatus] {
+    pub const fn default_allowed_status_transitions(self) -> &'static [TaskStatusTransition] {
         match self {
-            Self::ManualSession | Self::ProjectManager | Self::OrchestratedAgent => {
-                ACTIVE_MOVE_STATUSES
-            }
+            Self::ProjectManager => PROJECT_MANAGER_TOP_LEVEL_TRANSITIONS,
+            Self::ManualSession | Self::OrchestratedAgent => ACTIVE_STATUS_TRANSITIONS,
         }
     }
 
     #[must_use]
-    pub const fn default_allowed_target_statuses(self) -> &'static [TaskStatus] {
+    pub const fn default_allowed_subtask_status_transitions(
+        self,
+    ) -> &'static [TaskStatusTransition] {
         match self {
-            Self::ManualSession | Self::ProjectManager | Self::OrchestratedAgent => {
-                ACTIVE_MOVE_STATUSES
-            }
+            Self::ProjectManager | Self::ManualSession => SUBTASK_MANAGER_TRANSITIONS,
+            Self::OrchestratedAgent => ACTIVE_STATUS_TRANSITIONS,
         }
     }
 
     #[must_use]
-    pub const fn default_allowed_subtask_source_statuses(self) -> &'static [TaskStatus] {
-        match self {
-            Self::ProjectManager | Self::ManualSession => SUBTASK_MANAGER_STATUSES,
-            Self::OrchestratedAgent => ACTIVE_MOVE_STATUSES,
-        }
+    pub fn default_allowed_target_statuses(self) -> BTreeSet<TaskStatus> {
+        self.default_allowed_status_transitions()
+            .iter()
+            .map(|transition| transition.to)
+            .collect()
     }
 
     #[must_use]
-    pub const fn default_allowed_subtask_target_statuses(self) -> &'static [TaskStatus] {
-        match self {
-            Self::ProjectManager | Self::ManualSession => SUBTASK_MANAGER_STATUSES,
-            Self::OrchestratedAgent => ACTIVE_MOVE_STATUSES,
-        }
+    pub fn default_allowed_subtask_target_statuses(self) -> BTreeSet<TaskStatus> {
+        self.default_allowed_subtask_status_transitions()
+            .iter()
+            .map(|transition| transition.to)
+            .collect()
     }
 
     #[must_use]
@@ -442,16 +477,8 @@ impl McpPrincipal {
             subagent_depth: 0,
             permissions: role.default_permissions().iter().copied().collect(),
             allowed_tracks: role.default_allowed_tracks().iter().copied().collect(),
-            allowed_target_statuses: role
-                .default_allowed_target_statuses()
-                .iter()
-                .copied()
-                .collect(),
-            allowed_subtask_target_statuses: role
-                .default_allowed_subtask_target_statuses()
-                .iter()
-                .copied()
-                .collect(),
+            allowed_target_statuses: role.default_allowed_target_statuses(),
+            allowed_subtask_target_statuses: role.default_allowed_subtask_target_statuses(),
         }
     }
 
@@ -675,8 +702,9 @@ impl McpPrincipal {
         self.allowed_target_statuses.contains(&status)
             && self
                 .role
-                .default_allowed_target_statuses()
-                .contains(&status)
+                .default_allowed_status_transitions()
+                .iter()
+                .any(|transition| transition.to == status)
     }
 
     #[must_use]
@@ -684,8 +712,9 @@ impl McpPrincipal {
         self.allowed_subtask_target_statuses.contains(&status)
             && self
                 .role
-                .default_allowed_subtask_target_statuses()
-                .contains(&status)
+                .default_allowed_subtask_status_transitions()
+                .iter()
+                .any(|transition| transition.to == status)
     }
 
     #[must_use]
@@ -713,44 +742,48 @@ impl McpPrincipal {
 
     #[must_use]
     pub fn allows_status_transition(&self, from: TaskStatus, to: TaskStatus) -> bool {
-        self.role.default_allowed_source_statuses().contains(&from) && self.allows_target_status(to)
+        self.role
+            .default_allowed_status_transitions()
+            .contains(&TaskStatusTransition::new(from, to))
+            && self.allows_target_status(to)
+    }
+
+    #[must_use]
+    pub fn allows_subtask_status_transition(&self, from: TaskStatus, to: TaskStatus) -> bool {
+        self.role
+            .default_allowed_subtask_status_transitions()
+            .contains(&TaskStatusTransition::new(from, to))
+            && self.allows_subtask_target_status(to)
     }
 
     #[must_use]
     pub fn task_write_guard(&self, check_status_transition: bool) -> TaskWriteGuard {
+        let status_guard = if check_status_transition {
+            TaskStatusGuard::Transitions {
+                top_level: self
+                    .role
+                    .default_allowed_status_transitions()
+                    .iter()
+                    .copied()
+                    .filter(|transition| self.allows_target_status(transition.to))
+                    .collect(),
+                subtask: self
+                    .role
+                    .default_allowed_subtask_status_transitions()
+                    .iter()
+                    .copied()
+                    .filter(|transition| self.allows_subtask_target_status(transition.to))
+                    .collect(),
+            }
+        } else {
+            TaskStatusGuard::Unrestricted
+        };
         TaskWriteGuard {
             project_id: self.project_id.clone(),
             actor: self.event_actor(),
             allowed_tracks: self.allowed_tracks.clone(),
             allow_track_change: self.has_permission(McpPermission::BoardTasksSetTrack),
-            allowed_source_statuses: check_status_transition.then(|| {
-                self.role
-                    .default_allowed_source_statuses()
-                    .iter()
-                    .copied()
-                    .collect()
-            }),
-            allowed_subtask_source_statuses: check_status_transition.then(|| {
-                self.role
-                    .default_allowed_subtask_source_statuses()
-                    .iter()
-                    .copied()
-                    .collect()
-            }),
-            allowed_target_statuses: check_status_transition.then(|| {
-                TaskStatus::ALL
-                    .iter()
-                    .copied()
-                    .filter(|&status| self.allows_target_status(status))
-                    .collect()
-            }),
-            allowed_subtask_target_statuses: check_status_transition.then(|| {
-                TaskStatus::ALL
-                    .iter()
-                    .copied()
-                    .filter(|&status| self.allows_subtask_target_status(status))
-                    .collect()
-            }),
+            status_guard,
         }
     }
 
@@ -761,10 +794,9 @@ impl McpPrincipal {
             actor: self.event_actor(),
             allowed_tracks: self.allowed_tracks.clone(),
             allow_track_change: false,
-            allowed_source_statuses: Some(OPEN_DRAFT_STATUSES.iter().copied().collect()),
-            allowed_subtask_source_statuses: None,
-            allowed_target_statuses: None,
-            allowed_subtask_target_statuses: None,
+            status_guard: TaskStatusGuard::AccessOnly(
+                OPEN_DRAFT_STATUSES.iter().copied().collect(),
+            ),
         }
     }
 
@@ -821,7 +853,10 @@ mod tests {
         for role in [McpRole::ProjectManager, McpRole::ManualSession] {
             let principal = principal_for(role);
             assert!(!principal.allows_target_status(TaskStatus::Done));
-            assert!(!principal.allows_target_status(TaskStatus::Recorded));
+            assert_eq!(
+                principal.allows_target_status(TaskStatus::Recorded),
+                role == McpRole::ProjectManager
+            );
             assert!(principal.allows_target_status(TaskStatus::Ready));
             assert!(principal.allows_target_status(TaskStatus::InProgress));
             assert!(principal.allows_target_status(TaskStatus::InReview));
@@ -832,7 +867,95 @@ mod tests {
             assert!(principal.allows_subtask_target_status(TaskStatus::InProgress));
             assert!(principal.allows_subtask_target_status(TaskStatus::InReview));
             assert!(principal.allows_any_target_status(TaskStatus::Done));
+            assert_eq!(
+                principal.allows_any_target_status(TaskStatus::Recorded),
+                role == McpRole::ProjectManager
+            );
         }
+    }
+
+    #[test]
+    fn status_transition_policy_allows_pm_shelving_only_from_ready_and_in_progress_top_level()
+    -> Result<(), crate::subagent::SubagentAttenuationError> {
+        use std::collections::BTreeSet;
+
+        use crate::subagent::SubagentAttenuation;
+
+        let pm = principal_for(McpRole::ProjectManager);
+        assert!(pm.allows_status_transition(TaskStatus::Ready, TaskStatus::Recorded));
+        assert!(pm.allows_status_transition(TaskStatus::InProgress, TaskStatus::Recorded));
+        assert!(!pm.allows_status_transition(TaskStatus::InReview, TaskStatus::Recorded));
+        assert!(!pm.allows_status_transition(TaskStatus::Done, TaskStatus::Recorded));
+        assert!(!pm.allows_status_transition(TaskStatus::Recorded, TaskStatus::Recorded));
+
+        for target in TaskStatus::ALL {
+            assert!(!pm.allows_status_transition(TaskStatus::Recorded, *target));
+            assert!(!pm.allows_status_transition(TaskStatus::Done, *target));
+            assert!(!pm.allows_status_transition(*target, TaskStatus::Done));
+            assert!(!pm.allows_subtask_status_transition(*target, TaskStatus::Recorded));
+            assert!(!pm.allows_subtask_status_transition(TaskStatus::Recorded, *target));
+        }
+
+        for role in [McpRole::ManualSession, McpRole::OrchestratedAgent] {
+            let principal = principal_for(role);
+            for source in TaskStatus::ALL {
+                assert!(!principal.allows_status_transition(*source, TaskStatus::Recorded));
+                assert!(!principal.allows_subtask_status_transition(*source, TaskStatus::Recorded));
+                assert!(!principal.allows_status_transition(TaskStatus::Recorded, *source));
+            }
+        }
+
+        let no_shelve_subagent = attenuate(
+            &pm,
+            100,
+            &SubagentAttenuation {
+                allowed_target_statuses: Some(BTreeSet::from([
+                    TaskStatus::Ready,
+                    TaskStatus::InProgress,
+                    TaskStatus::InReview,
+                ])),
+                ..SubagentAttenuation::default()
+            },
+        )?;
+        assert!(!no_shelve_subagent.allows_target_status(TaskStatus::Recorded));
+        assert!(
+            !no_shelve_subagent.allows_status_transition(TaskStatus::Ready, TaskStatus::Recorded)
+        );
+        assert!(
+            !no_shelve_subagent
+                .allows_status_transition(TaskStatus::InProgress, TaskStatus::Recorded)
+        );
+        let guard = no_shelve_subagent.task_write_guard(true);
+        assert!(!guard.status_guard.allows_transition(
+            false,
+            TaskStatus::Ready,
+            TaskStatus::Recorded
+        ));
+
+        let shelve_only_subagent = attenuate(
+            &pm,
+            101,
+            &SubagentAttenuation {
+                allowed_target_statuses: Some(BTreeSet::from([TaskStatus::Recorded])),
+                ..SubagentAttenuation::default()
+            },
+        )?;
+        assert!(
+            shelve_only_subagent.allows_status_transition(TaskStatus::Ready, TaskStatus::Recorded)
+        );
+        assert!(
+            shelve_only_subagent
+                .allows_status_transition(TaskStatus::InProgress, TaskStatus::Recorded)
+        );
+        assert!(
+            !shelve_only_subagent
+                .allows_status_transition(TaskStatus::InReview, TaskStatus::Recorded)
+        );
+        assert!(
+            !shelve_only_subagent
+                .allows_status_transition(TaskStatus::Ready, TaskStatus::InProgress)
+        );
+        Ok(())
     }
 
     #[test]

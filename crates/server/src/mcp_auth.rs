@@ -1732,11 +1732,7 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
         None if matches!(sub, McpSubject::Subagent(_)) => {
             return Err(McpAuthError::InvalidClaims);
         }
-        None => role
-            .default_allowed_subtask_target_statuses()
-            .iter()
-            .copied()
-            .collect(),
+        None => role.default_allowed_subtask_target_statuses(),
     };
 
     if permissions.contains(&McpPermission::SubagentSubmitResult)

@@ -1489,16 +1489,9 @@ pub(crate) fn enforce_task_write_guard_access(
         }
         .into());
     }
-    let allowed_sources = if task.is_subtask() {
-        guard
-            .allowed_subtask_source_statuses
-            .as_ref()
-            .or(guard.allowed_source_statuses.as_ref())
-    } else {
-        guard.allowed_source_statuses.as_ref()
-    };
-    if let Some(allowed_sources) = allowed_sources
-        && !allowed_sources.contains(&task.status)
+    if !guard
+        .status_guard
+        .allows_access(task.is_subtask(), task.status)
     {
         return Err(match target_status {
             Some(to) => TaskWriteRefusal::StatusTransitionNotAllowed {
@@ -1572,16 +1565,9 @@ fn enforce_task_write_guard_target(
     guard: &TaskWriteGuard,
     target_status: TaskStatus,
 ) -> Result<(), StoreError> {
-    let allowed_targets = if next_is_subtask {
-        guard
-            .allowed_subtask_target_statuses
-            .as_ref()
-            .or(guard.allowed_target_statuses.as_ref())
-    } else {
-        guard.allowed_target_statuses.as_ref()
-    };
-    if let Some(allowed_targets) = allowed_targets
-        && !allowed_targets.contains(&target_status)
+    if !guard
+        .status_guard
+        .allows_transition(next_is_subtask, task.status, target_status)
     {
         return Err(TaskWriteRefusal::StatusTransitionNotAllowed {
             id: task.id.as_i64(),

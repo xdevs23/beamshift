@@ -441,10 +441,10 @@ fn move_task_status_schema_exposes_done_for_project_manager_and_manual_sessions(
 -> Result<(), Box<dyn Error>> {
     let project_id = ProjectId::new("proj-schema");
 
-    for (role, expects_done) in [
-        (McpRole::ProjectManager, true),
-        (McpRole::ManualSession, true),
-        (McpRole::OrchestratedAgent, false),
+    for (role, expects_done, expects_recorded) in [
+        (McpRole::ProjectManager, true, true),
+        (McpRole::ManualSession, true, false),
+        (McpRole::OrchestratedAgent, false, false),
     ] {
         let tools = list_tools(&principal(&project_id, role));
         let move_tool = tools
@@ -461,7 +461,397 @@ fn move_task_status_schema_exposes_done_for_project_manager_and_manual_sessions(
                 .any(|status| status == "done"),
             expects_done
         );
+        assert_eq!(
+            schema
+                .properties
+                .status
+                .allowed
+                .iter()
+                .any(|status| status == "recorded"),
+            expects_recorded
+        );
+        assert_eq!(
+            move_tool.description.contains("shelved back to `recorded`"),
+            expects_recorded
+        );
+
+        if let Some(update_tool) = tools.iter().find(|tool| tool.name == "board_update_task") {
+            let update_schema: MoveStatusSchema =
+                serde_json::from_value(update_tool.input_schema.clone())?;
+            assert_eq!(
+                update_schema
+                    .properties
+                    .status
+                    .allowed
+                    .iter()
+                    .any(|status| status == "recorded"),
+                expects_recorded
+            );
+        }
     }
+
+    Ok(())
+}
+
+fn create_top_task(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    title: &str,
+    status: TaskStatus,
+    track: TaskTrack,
+) -> Result<TaskId, StoreError> {
+    store
+        .create_task(
+            &NewTask {
+                project_id: project_id.clone(),
+                parent_task_id: None,
+                milestone_id: None,
+                title: title.to_owned(),
+                description: String::new(),
+                status: Some(status),
+                track: Some(track),
+                task_type: None,
+            },
+            None,
+        )
+        .map(|task| task.id)
+}
+
+fn create_subtask_row(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    parent_id: TaskId,
+    title: &str,
+) -> Result<TaskId, StoreError> {
+    store
+        .create_task(
+            &NewTask {
+                project_id: project_id.clone(),
+                parent_task_id: Some(parent_id),
+                milestone_id: None,
+                title: title.to_owned(),
+                description: String::new(),
+                status: None,
+                track: None,
+                task_type: None,
+            },
+            None,
+        )
+        .map(|task| task.id)
+}
+
+#[tokio::test]
+async fn project_manager_can_shelve_top_level_ready_and_in_progress_and_pauses_subtasks()
+-> Result<(), Box<dyn Error>> {
+    let (dir, store, project_id) = setup_store("beamshift-mcp-pm-shelve-ok")?;
+    assert!(dir.path.is_dir());
+    let pm = principal(&project_id, McpRole::ProjectManager);
+
+    let ready_top = create_top_task(
+        &store,
+        &project_id,
+        "Ready Top",
+        TaskStatus::Ready,
+        TaskTrack::Manual,
+    )?;
+    let ready_for_update = create_top_task(
+        &store,
+        &project_id,
+        "Ready For Update",
+        TaskStatus::Ready,
+        TaskTrack::Manual,
+    )?;
+    let parent = create_top_task(
+        &store,
+        &project_id,
+        "In Progress Parent",
+        TaskStatus::InProgress,
+        TaskTrack::Manual,
+    )?;
+    let active_sub = create_subtask_row(&store, &project_id, parent, "Active Sub")?;
+    let done_sub = create_subtask_row(&store, &project_id, parent, "Done Sub")?;
+    assert_eq!(
+        mcp_move(&store, &pm, active_sub.as_i64(), "in_progress")
+            .await?
+            .status,
+        "in_progress"
+    );
+    assert_eq!(
+        mcp_move(&store, &pm, done_sub.as_i64(), "done")
+            .await?
+            .status,
+        "done"
+    );
+
+    let shelved_ready = mcp_move(&store, &pm, ready_top.as_i64(), "recorded").await?;
+    assert_eq!(shelved_ready.status, "recorded");
+    assert_eq!(shelved_ready.stored_status.as_deref(), Some("recorded"));
+
+    let shelved_via_update: TaskPayload = decode_ok_json(
+        handle_update_task(
+            &store,
+            &pm,
+            Some(json!({ "task_id": ready_for_update.as_i64(), "status": "recorded" })),
+        )
+        .await
+        .map_err(|err| err.to_string())?,
+    )?;
+    assert_eq!(shelved_via_update.status, "recorded");
+    assert_eq!(
+        shelved_via_update.stored_status.as_deref(),
+        Some("recorded")
+    );
+
+    let shelved_parent = mcp_move(&store, &pm, parent.as_i64(), "recorded").await?;
+    assert_eq!(shelved_parent.status, "recorded");
+    assert!(!shelved_parent.paused_by_parent);
+
+    let detail: TaskDetailPayload = decode_ok_json(
+        handle_get_task(&store, &pm, Some(json!({ "task_id": parent.as_i64() })))
+            .await
+            .map_err(|err| err.to_string())?,
+    )?;
+    assert_eq!(detail.subtasks.len(), 2);
+    assert_eq!(detail.subtasks[0].status, "recorded");
+    assert_eq!(
+        detail.subtasks[0].stored_status.as_deref(),
+        Some("in_progress")
+    );
+    assert!(detail.subtasks[0].paused_by_parent);
+    assert_eq!(detail.subtasks[1].status, "recorded");
+    assert_eq!(detail.subtasks[1].stored_status.as_deref(), Some("done"));
+    assert!(detail.subtasks[1].paused_by_parent);
+
+    for target in ["ready", "in_progress", "in_review", "done"] {
+        assert!(matches!(
+            handle_move_task_status(
+                &store,
+                &pm,
+                Some(json!({ "task_id": ready_top.as_i64(), "status": target })),
+            )
+            .await,
+            Err(ToolCallError::Store(StoreError::TaskWriteRefused(
+                TaskWriteRefusal::StatusTransitionNotAllowed {
+                    from: TaskStatus::Recorded,
+                    ..
+                }
+            )))
+        ));
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_manager_cannot_shelve_in_review_done_or_subtasks() -> Result<(), Box<dyn Error>> {
+    let (dir, store, project_id) = setup_store("beamshift-mcp-pm-shelve-deny")?;
+    assert!(dir.path.is_dir());
+    let pm = principal(&project_id, McpRole::ProjectManager);
+
+    let parent = create_top_task(
+        &store,
+        &project_id,
+        "In Progress Parent",
+        TaskStatus::InProgress,
+        TaskTrack::Manual,
+    )?;
+    let active_sub = create_subtask_row(&store, &project_id, parent, "Active Sub")?;
+    assert_eq!(
+        mcp_move(&store, &pm, active_sub.as_i64(), "in_progress")
+            .await?
+            .status,
+        "in_progress"
+    );
+    let in_review_top = create_top_task(
+        &store,
+        &project_id,
+        "In Review Top",
+        TaskStatus::InReview,
+        TaskTrack::Manual,
+    )?;
+    let done_top = create_top_task(
+        &store,
+        &project_id,
+        "Done Top",
+        TaskStatus::Done,
+        TaskTrack::Manual,
+    )?;
+
+    for (task_id, expected_from) in [
+        (active_sub.as_i64(), TaskStatus::InProgress),
+        (in_review_top.as_i64(), TaskStatus::InReview),
+        (done_top.as_i64(), TaskStatus::Done),
+    ] {
+        let args = json!({ "task_id": task_id, "status": "recorded" });
+        for outcome in [
+            handle_move_task_status(&store, &pm, Some(args.clone())).await,
+            handle_update_task(&store, &pm, Some(args)).await,
+        ] {
+            assert!(matches!(
+                outcome,
+                Err(ToolCallError::Store(StoreError::TaskWriteRefused(
+                    TaskWriteRefusal::StatusTransitionNotAllowed {
+                        from,
+                        to: TaskStatus::Recorded,
+                        ..
+                    }
+                ))) if from == expected_from
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_manager_cannot_reparent_in_review_or_done_into_recorded_parent()
+-> Result<(), Box<dyn Error>> {
+    let (dir, store, project_id) = setup_store("beamshift-mcp-pm-reparent-recorded")?;
+    assert!(dir.path.is_dir());
+    let pm = principal(&project_id, McpRole::ProjectManager);
+
+    let recorded_parent = create_top_task(
+        &store,
+        &project_id,
+        "Recorded Parent",
+        TaskStatus::Recorded,
+        TaskTrack::Manual,
+    )?;
+    let parent = create_top_task(
+        &store,
+        &project_id,
+        "In Progress Parent",
+        TaskStatus::InProgress,
+        TaskTrack::Manual,
+    )?;
+    let done_sub = create_subtask_row(&store, &project_id, parent, "Done Sub")?;
+    assert_eq!(
+        mcp_move(&store, &pm, done_sub.as_i64(), "done")
+            .await?
+            .status,
+        "done"
+    );
+    let in_review_top = create_top_task(
+        &store,
+        &project_id,
+        "In Review Top",
+        TaskStatus::InReview,
+        TaskTrack::Manual,
+    )?;
+    let done_top = create_top_task(
+        &store,
+        &project_id,
+        "Done Top",
+        TaskStatus::Done,
+        TaskTrack::Manual,
+    )?;
+
+    for (task_id, expected_from) in [
+        (in_review_top.as_i64(), TaskStatus::InReview),
+        (done_sub.as_i64(), TaskStatus::Done),
+    ] {
+        assert!(matches!(
+            handle_update_task(
+                &store,
+                &pm,
+                Some(json!({
+                    "task_id": task_id,
+                    "parent_task_id": recorded_parent.as_i64()
+                })),
+            )
+            .await,
+            Err(ToolCallError::Store(StoreError::TaskWriteRefused(
+                TaskWriteRefusal::StatusTransitionNotAllowed {
+                    from,
+                    to: TaskStatus::Recorded,
+                    ..
+                }
+            ))) if from == expected_from
+        ));
+    }
+    assert!(matches!(
+        handle_update_task(
+            &store,
+            &pm,
+            Some(json!({
+                "task_id": done_top.as_i64(),
+                "parent_task_id": recorded_parent.as_i64()
+            })),
+        )
+        .await,
+        Err(ToolCallError::Store(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::StatusNotAllowed {
+                status: TaskStatus::Done,
+                ..
+            }
+        )))
+    ));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_session_and_orchestrated_agent_cannot_shelve_tasks_to_recorded()
+-> Result<(), Box<dyn Error>> {
+    let (dir, store, project_id) = setup_store("beamshift-mcp-non-pm-shelve")?;
+    assert!(dir.path.is_dir());
+    let manual = principal(&project_id, McpRole::ManualSession);
+    let orch = principal(&project_id, McpRole::OrchestratedAgent);
+
+    let ready_top = create_top_task(
+        &store,
+        &project_id,
+        "Ready Top",
+        TaskStatus::Ready,
+        TaskTrack::Manual,
+    )?;
+    let in_progress_top = create_top_task(
+        &store,
+        &project_id,
+        "Active Top",
+        TaskStatus::InProgress,
+        TaskTrack::Manual,
+    )?;
+    let orch_ready = create_top_task(
+        &store,
+        &project_id,
+        "Orch Ready",
+        TaskStatus::Ready,
+        TaskTrack::Orchestrated,
+    )?;
+    let orch_active = create_top_task(
+        &store,
+        &project_id,
+        "Orch Active",
+        TaskStatus::InProgress,
+        TaskTrack::Orchestrated,
+    )?;
+
+    for (actor, task_id) in [
+        (&manual, ready_top.as_i64()),
+        (&manual, in_progress_top.as_i64()),
+        (&orch, orch_ready.as_i64()),
+        (&orch, orch_active.as_i64()),
+    ] {
+        assert!(matches!(
+            handle_move_task_status(
+                &store,
+                actor,
+                Some(json!({ "task_id": task_id, "status": "recorded" })),
+            )
+            .await,
+            Err(ToolCallError::TargetStatusNotAllowed(TaskStatus::Recorded))
+        ));
+    }
+    assert!(matches!(
+        handle_update_task(
+            &store,
+            &manual,
+            Some(json!({ "task_id": ready_top.as_i64(), "status": "recorded" })),
+        )
+        .await,
+        Err(ToolCallError::TargetStatusNotAllowed(TaskStatus::Recorded))
+    ));
 
     Ok(())
 }

@@ -573,16 +573,68 @@ impl Task {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskStatusTransition {
+    pub from: TaskStatus,
+    pub to: TaskStatus,
+}
+
+impl TaskStatusTransition {
+    #[must_use]
+    pub const fn new(from: TaskStatus, to: TaskStatus) -> Self {
+        Self { from, to }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskStatusGuard {
+    Unrestricted,
+    AccessOnly(BTreeSet<TaskStatus>),
+    Transitions {
+        top_level: BTreeSet<TaskStatusTransition>,
+        subtask: BTreeSet<TaskStatusTransition>,
+    },
+}
+
+impl TaskStatusGuard {
+    #[must_use]
+    pub fn allows_access(&self, is_subtask: bool, status: TaskStatus) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::AccessOnly(allowed) => allowed.contains(&status),
+            Self::Transitions { top_level, subtask } => {
+                let transitions = if is_subtask { subtask } else { top_level };
+                transitions
+                    .iter()
+                    .any(|transition| transition.from == status)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn allows_transition(
+        &self,
+        next_is_subtask: bool,
+        from: TaskStatus,
+        to: TaskStatus,
+    ) -> bool {
+        match self {
+            Self::Unrestricted | Self::AccessOnly(_) => true,
+            Self::Transitions { top_level, subtask } => {
+                let transitions = if next_is_subtask { subtask } else { top_level };
+                transitions.contains(&TaskStatusTransition::new(from, to))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskWriteGuard {
     pub project_id: ProjectId,
     pub actor: BoardEventActor,
     pub allowed_tracks: BTreeSet<TaskTrack>,
     pub allow_track_change: bool,
-    pub allowed_source_statuses: Option<BTreeSet<TaskStatus>>,
-    pub allowed_subtask_source_statuses: Option<BTreeSet<TaskStatus>>,
-    pub allowed_target_statuses: Option<BTreeSet<TaskStatus>>,
-    pub allowed_subtask_target_statuses: Option<BTreeSet<TaskStatus>>,
+    pub status_guard: TaskStatusGuard,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

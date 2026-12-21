@@ -16,6 +16,7 @@ pub(crate) mod subagent;
 mod tests;
 mod types;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
@@ -431,10 +432,21 @@ impl BoardTool {
     fn definition(self, principal: &McpPrincipal) -> ToolDefinition {
         let spec = self.spec();
         let reply_only = !principal.has_permission(McpPermission::BoardCommentsCreate);
-        let description = if reply_only {
-            spec.reply_only_description.unwrap_or(spec.description)
-        } else {
-            spec.description
+        let description = match self {
+            Self::MoveTaskStatus
+                if principal.allows_status_transition(TaskStatus::Ready, TaskStatus::Recorded)
+                    || principal
+                        .allows_status_transition(TaskStatus::InProgress, TaskStatus::Recorded) =>
+            {
+                Cow::Owned(format!(
+                    "{} Top-level `ready` or `in_progress` tasks may be shelved back to `recorded`; promoting `recorded` tasks and marking top-level tasks `done` remain user-only.",
+                    spec.description
+                ))
+            }
+            _ if reply_only => {
+                Cow::Borrowed(spec.reply_only_description.unwrap_or(spec.description))
+            }
+            _ => Cow::Borrowed(spec.description),
         };
         let input_schema = match self {
             Self::GetOverview => schema_get_overview(),

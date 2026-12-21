@@ -56,10 +56,33 @@ impl HotbarPins {
     }
 
     pub fn pin(&mut self, project_id: &str) -> bool {
+        self.pin_at(project_id, self.slots.len())
+    }
+
+    pub fn pin_at(&mut self, project_id: &str, insertion_index: usize) -> bool {
         if project_id.is_empty() || self.is_full() || self.contains(project_id) {
             return false;
         }
-        self.slots.push(project_id.to_owned());
+        let target = insertion_index.min(self.slots.len());
+        self.slots.insert(target, project_id.to_owned());
+        true
+    }
+
+    pub fn move_project(&mut self, project_id: &str, insertion_index: usize) -> bool {
+        let Some(from_index) = self.slot_for(project_id) else {
+            return false;
+        };
+        let target = insertion_index.min(self.slots.len());
+        if is_noop_reorder(from_index, target) {
+            return false;
+        }
+        let moved = self.slots.remove(from_index);
+        let destination = if target > from_index {
+            target - 1
+        } else {
+            target
+        };
+        self.slots.insert(destination, moved);
         true
     }
 
@@ -145,11 +168,37 @@ pub fn exceeds_drag_threshold(start_x: f64, start_y: f64, x: f64, y: f64) -> boo
     (x - start_x).hypot(y - start_y) >= DRAG_THRESHOLD_PX
 }
 
+#[must_use]
+pub const fn is_noop_reorder(from_index: usize, insertion_index: usize) -> bool {
+    insertion_index == from_index
+        || matches!(from_index.checked_add(1), Some(after) if insertion_index == after)
+}
+
+#[must_use]
+pub fn compute_insertion_index(x: f64, slot_midpoints: &[f64]) -> usize {
+    slot_midpoints
+        .iter()
+        .position(|&midpoint| x < midpoint)
+        .unwrap_or(slot_midpoints.len())
+}
+
+#[must_use]
+pub fn map_visible_insertion_index(
+    stored_pins: &HotbarPins,
+    visible_ids: &[String],
+    visible_insertion_index: usize,
+) -> usize {
+    visible_ids
+        .get(visible_insertion_index)
+        .and_then(|before_id| stored_pins.slot_for(before_id))
+        .unwrap_or_else(|| stored_pins.as_slice().len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        HotbarPins, KeyModifiers, MAX_HOTBAR_SLOTS, alt_digit_slot_index, exceeds_drag_threshold,
-        pointer_in_rect,
+        HotbarPins, KeyModifiers, MAX_HOTBAR_SLOTS, alt_digit_slot_index, compute_insertion_index,
+        exceeds_drag_threshold, is_noop_reorder, map_visible_insertion_index, pointer_in_rect,
     };
 
     #[test]
@@ -283,5 +332,118 @@ mod tests {
 
         assert!(!exceeds_drag_threshold(10.0, 10.0, 13.0, 13.0));
         assert!(exceeds_drag_threshold(10.0, 10.0, 13.0, 14.0));
+    }
+
+    #[test]
+    fn pin_at_inserts_at_front_middle_end_and_clamps() {
+        let mut pins = HotbarPins::default();
+        assert!(!pins.pin_at("", 0));
+        assert!(pins.pin_at("beta", 0));
+        assert!(pins.pin_at("alpha", 0));
+        assert!(pins.pin_at("mid", 1));
+        assert!(pins.pin_at("delta", 3));
+        assert!(pins.pin_at("omega", 99));
+        assert_eq!(pins.as_slice(), &["alpha", "mid", "beta", "delta", "omega"]);
+
+        assert!(!pins.pin_at("mid", 0));
+        for idx in 5..MAX_HOTBAR_SLOTS {
+            assert!(pins.pin_at(&format!("extra-{idx}"), idx));
+        }
+        assert!(pins.is_full());
+        assert!(!pins.pin_at("overflow", 0));
+    }
+
+    #[test]
+    fn move_project_reorders_left_right_and_rejects_noops() {
+        let mut pins = HotbarPins::default();
+        assert!(!pins.move_project("missing", 0));
+        assert!(pins.pin("a"));
+        assert!(!pins.move_project("a", 0));
+        assert!(!pins.move_project("a", 1));
+        assert!(!pins.move_project("a", 4));
+
+        assert!(pins.pin("b"));
+        assert!(pins.pin("c"));
+        assert!(pins.pin("d"));
+
+        assert!(pins.move_project("a", 2));
+        assert_eq!(pins.as_slice(), &["b", "a", "c", "d"]);
+
+        assert!(pins.move_project("b", 4));
+        assert_eq!(pins.as_slice(), &["a", "c", "d", "b"]);
+
+        assert!(pins.move_project("b", 0));
+        assert_eq!(pins.as_slice(), &["b", "a", "c", "d"]);
+
+        assert!(pins.move_project("d", 2));
+        assert_eq!(pins.as_slice(), &["b", "a", "d", "c"]);
+
+        assert!(!pins.move_project("a", 1));
+        assert!(!pins.move_project("a", 2));
+        assert!(!pins.move_project("c", 3));
+        assert!(!pins.move_project("c", 4));
+        assert!(!pins.move_project("c", 99));
+        assert!(!pins.move_project("ghost", 1));
+        assert_eq!(pins.as_slice(), &["b", "a", "d", "c"]);
+    }
+
+    #[test]
+    fn noop_reorder_matches_only_adjacent_gaps() {
+        assert!(is_noop_reorder(0, 0));
+        assert!(is_noop_reorder(0, 1));
+        assert!(!is_noop_reorder(0, 2));
+
+        assert!(!is_noop_reorder(2, 0));
+        assert!(!is_noop_reorder(2, 1));
+        assert!(is_noop_reorder(2, 2));
+        assert!(is_noop_reorder(2, 3));
+        assert!(!is_noop_reorder(2, 4));
+
+        assert!(is_noop_reorder(usize::MAX, usize::MAX));
+        assert!(!is_noop_reorder(usize::MAX, 0));
+    }
+
+    #[test]
+    fn compute_insertion_index_maps_pointer_x_across_midpoints() {
+        assert_eq!(compute_insertion_index(0.0, &[]), 0);
+        assert_eq!(compute_insertion_index(250.0, &[]), 0);
+
+        let single = [100.0];
+        assert_eq!(compute_insertion_index(99.9, &single), 0);
+        assert_eq!(compute_insertion_index(100.0, &single), 1);
+        assert_eq!(compute_insertion_index(150.0, &single), 1);
+
+        let three = [100.0, 140.0, 180.0];
+        assert_eq!(compute_insertion_index(0.0, &three), 0);
+        assert_eq!(compute_insertion_index(99.9, &three), 0);
+        assert_eq!(compute_insertion_index(100.0, &three), 1);
+        assert_eq!(compute_insertion_index(120.0, &three), 1);
+        assert_eq!(compute_insertion_index(139.9, &three), 1);
+        assert_eq!(compute_insertion_index(140.0, &three), 2);
+        assert_eq!(compute_insertion_index(179.9, &three), 2);
+        assert_eq!(compute_insertion_index(180.0, &three), 3);
+        assert_eq!(compute_insertion_index(420.0, &three), 3);
+    }
+
+    #[test]
+    fn map_visible_insertion_index_skips_hidden_stored_pins() {
+        let mut pins = HotbarPins::default();
+        assert!(pins.pin("unknown"));
+        assert!(pins.pin("a"));
+        assert!(pins.pin("b"));
+        let visible = vec![String::from("a"), String::from("b")];
+
+        assert_eq!(map_visible_insertion_index(&pins, &visible, 0), 1);
+        assert_eq!(map_visible_insertion_index(&pins, &visible, 1), 2);
+        assert_eq!(map_visible_insertion_index(&pins, &visible, 2), 3);
+        assert_eq!(map_visible_insertion_index(&pins, &visible, 5), 3);
+
+        let target = map_visible_insertion_index(&pins, &visible, 2);
+        assert!(pins.move_project("a", target));
+        assert_eq!(pins.as_slice(), &["unknown", "b", "a"]);
+
+        let missing_visible = vec![String::from("not-stored")];
+        assert_eq!(map_visible_insertion_index(&pins, &missing_visible, 0), 3);
+        assert_eq!(map_visible_insertion_index(&pins, &[], 0), 3);
     }
 }

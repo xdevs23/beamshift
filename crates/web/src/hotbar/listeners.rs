@@ -187,7 +187,7 @@ pub(super) fn save_pinned_projects(pins: &HotbarPins) {
     }
 }
 
-fn keyboard_modifiers(event: &KeyboardEvent) -> KeyModifiers {
+pub(super) fn keyboard_modifiers(event: &KeyboardEvent) -> KeyModifiers {
     let mut bits = KeyModifiers::NONE;
     if event.alt_key() {
         bits = bits.union(KeyModifiers::ALT);

@@ -12,14 +12,14 @@ use leptos::html;
 use leptos::prelude::*;
 use web_sys::PointerEvent;
 
-use self::drag::HotbarDragController;
+use self::drag::{HotbarDragController, HotbarDragKind, HotbarDrop};
 use self::listeners::{
     install_canvas_repaint_triggers, install_hotbar_hotkey, install_outside_click_dismiss,
     install_project_pruning, install_storage_sync, load_pinned_projects, save_pinned_projects,
 };
 use self::picker::HotbarDropupPicker;
 use self::slots::{HotbarAddSlot, HotbarSlot};
-use self::state::{HotbarPins, KeyModifiers};
+use self::state::{HotbarPins, KeyModifiers, map_visible_insertion_index};
 use crate::client_state::ProjectUiState;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::shell::PopoverKind;
@@ -48,6 +48,8 @@ pub struct HotbarDeps {
 #[derive(Clone, Copy)]
 pub struct HotbarCtx {
     pins: RwSignal<HotbarPins>,
+    visible_ids: Memo<Vec<String>>,
+    announcement: RwSignal<String>,
     drag: HotbarDragController,
     pill_ref: NodeRef<html::Div>,
     repaint_tick: RwSignal<u64>,
@@ -95,7 +97,70 @@ impl HotbarCtx {
         if !eligible {
             return;
         }
-        self.drag.begin(event, project_id, project_name);
+        self.drag
+            .begin(event, project_id, project_name, HotbarDragKind::PinNew);
+    }
+
+    pub(super) fn begin_slot_drag(
+        self,
+        event: &PointerEvent,
+        project_id: String,
+        project_name: String,
+    ) {
+        if self.pins.with_untracked(|pins| !pins.contains(&project_id)) {
+            return;
+        }
+        self.drag
+            .begin(event, project_id, project_name, HotbarDragKind::Reorder);
+    }
+
+    pub(super) fn nudge_slot(self, project_id: &str, project_name: &str, delta: isize) -> bool {
+        let Some(visible_ids) = self.visible_ids.try_get_untracked() else {
+            return false;
+        };
+        let Some(current_slot) = visible_ids.iter().position(|id| id == project_id) else {
+            return false;
+        };
+        let Some(new_slot) = current_slot.checked_add_signed(delta) else {
+            return false;
+        };
+        if new_slot >= visible_ids.len() {
+            return false;
+        }
+        let visible_insertion_index = if delta > 0 { new_slot + 1 } else { new_slot };
+        let changed = self.pins.try_update(|pins| {
+            let target_index =
+                map_visible_insertion_index(pins, &visible_ids, visible_insertion_index);
+            pins.move_project(project_id, target_index)
+        }) == Some(true);
+        if changed {
+            self.pins.with_untracked(save_pinned_projects);
+            if !self.announcement.is_disposed() {
+                self.announcement
+                    .set(format!("Moved {project_name} to slot {}", new_slot + 1));
+            }
+        }
+        changed
+    }
+
+    #[must_use]
+    pub(super) fn effective_drop_indicator(self) -> Option<usize> {
+        self.visible_ids
+            .with(|ids| self.drag.effective_drop_indicator(ids))
+    }
+
+    #[must_use]
+    pub(super) fn is_dragging(self) -> bool {
+        self.drag.project().with(Option::is_some)
+    }
+
+    #[must_use]
+    pub(super) fn is_reordering_project(self, project_id: &str) -> bool {
+        self.drag.project().with(|active| {
+            active.as_ref().is_some_and(|dragged| {
+                dragged.kind == HotbarDragKind::Reorder && dragged.project_id == project_id
+            })
+        })
     }
 
     #[must_use]
@@ -192,21 +257,61 @@ fn pin_project(pins: RwSignal<HotbarPins>, project_id: &str) {
     }
 }
 
+fn visible_pin_ids(pins: &HotbarPins, projects: &[ProjectRecord]) -> Vec<String> {
+    pins.as_slice()
+        .iter()
+        .filter(|id| projects.iter().any(|project| project.id == **id))
+        .cloned()
+        .collect()
+}
+
+pub(super) fn handle_hotbar_drop(
+    pins: RwSignal<HotbarPins>,
+    visible_ids: &[String],
+    set_open_popover: WriteSignal<PopoverKind>,
+    drop: &HotbarDrop,
+) -> bool {
+    let Some(changed) = pins.try_update(|current| {
+        let target_index = map_visible_insertion_index(current, visible_ids, drop.insertion_index);
+        match drop.kind {
+            HotbarDragKind::Reorder => current.move_project(&drop.project_id, target_index),
+            HotbarDragKind::PinNew => current.pin_at(&drop.project_id, target_index),
+        }
+    }) else {
+        return false;
+    };
+    if changed && drop.kind == HotbarDragKind::PinNew && !set_open_popover.is_disposed() {
+        set_open_popover.set(PopoverKind::None);
+    }
+    changed
+}
+
 pub fn setup_hotbar(deps: HotbarDeps) -> HotbarCtx {
     let pill_ref = NodeRef::<html::Div>::new();
     let pins = RwSignal::new(load_pinned_projects());
+    let visible_ids = Memo::new(move |_| {
+        pins.with(|current| {
+            deps.recent_projects
+                .with(|projects| visible_pin_ids(current, projects))
+        })
+    });
+    let announcement = RwSignal::new(String::new());
     let repaint_tick = RwSignal::new(0_u64);
     let set_open_popover = deps.set_open_popover;
-    let on_drop = Callback::new(move |dropped_id: String| {
-        pin_project(pins, &dropped_id);
-        if !set_open_popover.is_disposed() {
-            set_open_popover.set(PopoverKind::None);
+    let on_drop = Callback::new(move |drop: HotbarDrop| {
+        let Some(visible) = visible_ids.try_get_untracked() else {
+            return;
+        };
+        if handle_hotbar_drop(pins, &visible, set_open_popover, &drop) {
+            pins.with_untracked(save_pinned_projects);
         }
     });
     let drag = HotbarDragController::new(pill_ref, on_drop);
 
     let ctx = HotbarCtx {
         pins,
+        visible_ids,
+        announcement,
         drag,
         pill_ref,
         repaint_tick,
@@ -247,17 +352,10 @@ pub fn ProjectHotbar(ctx: HotbarCtx) -> impl IntoView {
             )
         })
     });
-    let pinned_ids = Memo::new(move |_| {
-        ctx.pins.with(|pins| {
-            ctx.recent_projects.with(|projects| {
-                pins.as_slice()
-                    .iter()
-                    .filter(|id| projects.iter().any(|project| project.id == **id))
-                    .cloned()
-                    .collect::<Vec<String>>()
-            })
-        })
-    });
+    let pinned_ids = ctx.visible_ids;
+    let slot_count = Memo::new(move |_| pinned_ids.with(Vec::len));
+    let drag_over_empty =
+        Memo::new(move |_| slot_count.get() == 0 && ctx.effective_drop_indicator().is_some());
 
     let close_when_full = Effect::new(move |_| {
         if is_full.get() && ctx.open_popover.get_untracked() == PopoverKind::HotbarPicker {
@@ -300,12 +398,12 @@ pub fn ProjectHotbar(ctx: HotbarCtx) -> impl IntoView {
                     each=move || pinned_ids.get()
                     key=|id| id.clone()
                     children=move |index, project_id| {
-                        let slot_number = Signal::derive(move || index.get() + 1);
                         view! {
                             <HotbarSlot
                                 ctx=ctx
                                 project_id=project_id
-                                slot_number=slot_number
+                                slot_index=index
+                                slot_count=slot_count
                                 add_btn_ref=add_btn_ref
                             />
                         }
@@ -317,11 +415,14 @@ pub fn ProjectHotbar(ctx: HotbarCtx) -> impl IntoView {
                         ctx=ctx
                         add_btn_ref=add_btn_ref
                         picker_open=picker_open
-                        drag_over=drag_over
+                        drag_over_empty=drag_over_empty
                         drag_letter=drag_letter
                     />
                 </Show>
             </div>
+            <span class="sr-only" role="status" aria-live="polite">
+                {move || ctx.announcement.get()}
+            </span>
         </div>
     }
 }

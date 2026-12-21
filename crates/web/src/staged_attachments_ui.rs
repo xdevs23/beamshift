@@ -5,8 +5,8 @@ use leptos::prelude::*;
 use crate::icons::{IconAlertCircle, IconBraces, IconClose, IconFile, IconFileText, IconUpload};
 use crate::spinner::Spinner;
 use crate::staged_attachments::{
-    FileVisualKind, StagedAttachmentController, StagedAttachmentStatus, classify_file_kind,
-    format_file_size,
+    AttachmentPreviewUrl, FileVisualKind, StagedAttachmentController, StagedAttachmentStatus,
+    classify_file_kind, format_file_size,
 };
 
 #[component]
@@ -75,7 +75,7 @@ fn AttachmentCard(
     file_name: String,
     initial_size: u64,
     is_image: bool,
-    preview_url: Option<String>,
+    preview_url: Option<AttachmentPreviewUrl>,
     attachments: StagedAttachmentController,
     disabled: Memo<bool>,
 ) -> impl IntoView {
@@ -87,18 +87,22 @@ fn AttachmentCard(
         })
     });
     match (is_image, preview_url) {
-        (true, Some(url)) => view! {
-            <ImageAttachmentCard
-                local_id=local_id
-                file_name=file_name
-                initial_size=initial_size
-                preview_url=url
-                live_state=live_state
-                attachments=attachments
-                disabled=disabled
-            />
+        (true, Some(url)) => {
+            let is_server_preview = matches!(url, AttachmentPreviewUrl::Server(_));
+            view! {
+                <ImageAttachmentCard
+                    local_id=local_id
+                    file_name=file_name
+                    initial_size=initial_size
+                    preview_url=url.into_string()
+                    is_server_preview=is_server_preview
+                    live_state=live_state
+                    attachments=attachments
+                    disabled=disabled
+                />
+            }
+            .into_any()
         }
-        .into_any(),
         _ => view! {
             <FileAttachmentCard
                 local_id=local_id
@@ -193,6 +197,7 @@ fn ImageAttachmentCard(
     file_name: String,
     initial_size: u64,
     preview_url: String,
+    is_server_preview: bool,
     live_state: LiveAttachmentState,
     attachments: StagedAttachmentController,
     disabled: Memo<bool>,
@@ -214,6 +219,11 @@ fn ImageAttachmentCard(
                 alt=file_name
                 draggable="false"
                 class="w-full h-full object-cover block"
+                on:error=move |_| {
+                    if is_server_preview {
+                        attachments.verify_active_attachment_preview(local_id);
+                    }
+                }
             />
 
             <div class="absolute inset-x-0 bottom-0 px-1.5 pt-4 pb-1 bg-gradient-to-t from-black/80 via-black/45 to-transparent text-white pointer-events-none">

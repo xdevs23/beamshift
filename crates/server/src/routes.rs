@@ -398,7 +398,8 @@ fn manager_routes() -> Router<Arc<ServerContext>> {
         )
         .route(
             "/api/projects/{id}/manager/attachments/{attachment_id}",
-            delete(manager_attachments_api::delete_attachment),
+            get(manager_attachments_api::serve_staged_attachment)
+                .delete(manager_attachments_api::delete_attachment),
         )
         .route(
             "/api/projects/{id}/manager/messages",
@@ -500,7 +501,8 @@ fn session_routes() -> Router<Arc<ServerContext>> {
         )
         .route(
             "/api/projects/{id}/sessions/attachments/{attachment_id}",
-            delete(manager_attachments_api::delete_attachment),
+            get(manager_attachments_api::serve_staged_attachment)
+                .delete(manager_attachments_api::delete_attachment),
         )
         .route(
             "/api/projects/{id}/sessions/conversations/{conv_id}/attachments/{name}",

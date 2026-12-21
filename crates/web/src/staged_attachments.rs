@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashMap;
+mod buckets;
+
+use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{ManagerAttachmentUploadResponse, is_safe_inline_image};
 use leptos::html::Input;
@@ -12,16 +14,42 @@ use crate::api::{self, ClientApiError};
 use crate::attachment_drop::{DragDropState, DroppedItems};
 use crate::attachments::{StreamingFileUpload, whole_percent};
 use crate::attachments_ui::file_list_items;
+use crate::client_state::{
+    ChatDraftKey, PersistedStagedAttachment, load_chat_draft_extras, update_chat_draft_extras,
+};
 use crate::float_convert::float_to_u64;
+
+use self::buckets::{
+    AttachmentBucketKey, BucketMutationEffects, ServerAttachmentCheck, StagedAttachmentBucketStore,
+    ready_persisted_items,
+};
 
 const KB: u64 = 1024;
 const MB: u64 = KB * 1024;
 const GB: u64 = MB * 1024;
+pub(crate) const MISSING_SERVER_FILE_MESSAGE: &str = "File no longer on server";
+const WAIT_FOR_CHAT_MESSAGE: &str = "Wait for the chat to load before attaching files";
 
 #[derive(Debug, Clone, Copy)]
 pub struct StagedAttachmentEndpoint {
-    pub upload_url: fn(&str) -> String,
-    pub delete_url: fn(&str, &str) -> String,
+    pub upload: fn(&str) -> String,
+    pub delete: fn(&str, &str) -> String,
+    pub preview: Option<fn(&str, &str) -> String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentPreviewUrl {
+    ObjectBlob(String),
+    Server(String),
+}
+
+impl AttachmentPreviewUrl {
+    #[must_use]
+    pub fn into_string(self) -> String {
+        match self {
+            Self::ObjectBlob(url) | Self::Server(url) => url,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,8 +123,31 @@ pub struct PendingStagedAttachment {
     pub file_name: String,
     pub size_bytes: u64,
     pub is_image: bool,
-    pub preview_url: Option<String>,
+    pub preview_url: Option<AttachmentPreviewUrl>,
     pub status: StagedAttachmentStatus,
+}
+
+impl PendingStagedAttachment {
+    #[must_use]
+    pub fn to_persisted(&self) -> Option<PersistedStagedAttachment> {
+        match &self.status {
+            StagedAttachmentStatus::Ready {
+                scope_id,
+                server_id,
+                server_name,
+            } if !scope_id.is_empty() && !server_id.is_empty() => Some(PersistedStagedAttachment {
+                scope_id: scope_id.clone(),
+                server_id: server_id.clone(),
+                file_name: self.file_name.clone(),
+                server_name: server_name.clone(),
+                size_bytes: self.size_bytes,
+                is_image: self.is_image,
+            }),
+            StagedAttachmentStatus::Ready { .. }
+            | StagedAttachmentStatus::Uploading { .. }
+            | StagedAttachmentStatus::Failed { .. } => None,
+        }
+    }
 }
 
 pub struct StagedSendAttachments {
@@ -116,6 +167,11 @@ impl StagedSendAttachments {
             .iter()
             .filter_map(|item| item.status.server_id().map(str::to_owned))
             .collect()
+    }
+
+    #[must_use]
+    pub fn persisted_items(&self) -> Vec<PersistedStagedAttachment> {
+        ready_persisted_items(&self.items)
     }
 
     #[must_use]
@@ -149,8 +205,8 @@ pub struct StagedAttachmentController {
     pub last_announcement: RwSignal<String>,
     scope_id: Memo<String>,
     endpoint: StagedAttachmentEndpoint,
+    store: StoredValue<StagedAttachmentBucketStore, LocalStorage>,
     in_flight: StoredValue<HashMap<u64, StreamingFileUpload>, LocalStorage>,
-    next_id: StoredValue<u64>,
     show_toast: Callback<(String, bool)>,
 }
 
@@ -160,6 +216,33 @@ impl StagedAttachmentController {
         endpoint: StagedAttachmentEndpoint,
         show_toast: Callback<(String, bool)>,
     ) -> Self {
+        Self::create(
+            scope_id,
+            endpoint,
+            StagedAttachmentBucketStore::new_single(endpoint),
+            show_toast,
+        )
+    }
+
+    pub fn new_persistent_chat(
+        scope_id: Memo<String>,
+        endpoint: StagedAttachmentEndpoint,
+        show_toast: Callback<(String, bool)>,
+    ) -> Self {
+        Self::create(
+            scope_id,
+            endpoint,
+            StagedAttachmentBucketStore::new_persistent_chat(endpoint),
+            show_toast,
+        )
+    }
+
+    fn create(
+        scope_id: Memo<String>,
+        endpoint: StagedAttachmentEndpoint,
+        bucket_store: StagedAttachmentBucketStore,
+        show_toast: Callback<(String, bool)>,
+    ) -> Self {
         let items = RwSignal::new(Vec::<PendingStagedAttachment>::new());
         let last_announcement = RwSignal::new(String::new());
         let controller = Self {
@@ -167,11 +250,11 @@ impl StagedAttachmentController {
             last_announcement,
             scope_id,
             endpoint,
+            store: StoredValue::new_local(bucket_store),
             in_flight: StoredValue::new_local(HashMap::new()),
-            next_id: StoredValue::new(0),
             show_toast,
         };
-        on_cleanup(move || controller.clear_and_delete_unclaimed());
+        on_cleanup(move || controller.cleanup_on_unmount());
         controller
     }
 
@@ -219,6 +302,57 @@ impl StagedAttachmentController {
             .unwrap_or(false)
     }
 
+    #[must_use]
+    pub fn has_any_for_chat_key(self, key: &ChatDraftKey) -> bool {
+        let in_memory = self
+            .store
+            .try_with_value(|store| {
+                store.has_any_for_bucket(&AttachmentBucketKey::Chat(key.clone()))
+            })
+            .unwrap_or(false);
+        in_memory || !load_persisted_for_chat_key(key).is_empty()
+    }
+
+    pub fn verify_bucket_attachments(self, key: &ChatDraftKey) {
+        let in_current_project = !self.store.is_disposed()
+            && self.scope_id.try_get_untracked().as_deref() == Some(key.project_id.as_str());
+        if in_current_project {
+            if let Some(checks) = self.store.try_with_value(|store| {
+                store.server_checks_for_bucket(&AttachmentBucketKey::Chat(key.clone()))
+            }) {
+                self.spawn_server_checks(checks);
+            }
+            return;
+        }
+        let Some(preview_fn) = self.endpoint.preview else {
+            return;
+        };
+        let persisted = load_persisted_for_chat_key(key);
+        verify_persisted_in_storage(key, persisted, preview_fn);
+    }
+
+    pub fn verify_active_attachment_preview(self, local_id: u64) {
+        if let Some(Some(check)) = self
+            .store
+            .try_with_value(|store| store.server_check_for_active_preview(local_id))
+        {
+            self.spawn_server_checks(vec![check]);
+        }
+    }
+
+    pub fn switch_chat_bucket(self, key: Option<ChatDraftKey>) {
+        if self.store.is_disposed() {
+            return;
+        }
+        let target = key.map(AttachmentBucketKey::Chat);
+        if let Some(effects) = self
+            .store
+            .try_update_value(|store| store.switch_bucket(target, load_persisted_for_chat_key))
+        {
+            self.apply_effects(effects);
+        }
+    }
+
     pub fn attach_files(self, files: Vec<File>) {
         if files.is_empty() {
             return;
@@ -230,28 +364,35 @@ impl StagedAttachmentController {
         else {
             return;
         };
-        let url = (self.endpoint.upload_url)(&scope);
+        if !self.has_active_bucket() {
+            self.notify_wait_for_chat();
+            return;
+        }
+        let url = (self.endpoint.upload)(&scope);
         for file in files {
             self.start_file_upload(&scope, &url, &file);
         }
     }
 
+    fn has_active_bucket(self) -> bool {
+        self.store
+            .try_with_value(StagedAttachmentBucketStore::has_active_bucket)
+            .unwrap_or(false)
+    }
+
+    fn notify_wait_for_chat(self) {
+        if !self.items.is_disposed() {
+            self.show_toast
+                .run((String::from(WAIT_FOR_CHAT_MESSAGE), true));
+        }
+    }
+
     pub fn remove(self, local_id: u64) {
-        self.abort_in_flight(local_id);
-        let removed = self
-            .items
-            .try_update(|list| {
-                let pos = list.iter().position(|item| item.local_id == local_id)?;
-                Some(list.remove(pos))
-            })
-            .flatten();
-        if let Some(item) = removed {
-            revoke_item_preview(&item);
-            if let Some((scope_id, server_id)) = item.status.server_target()
-                && !scope_id.is_empty()
-            {
-                delete_server_attachment_bg((self.endpoint.delete_url)(scope_id, server_id));
-            }
+        if let Some(effects) = self
+            .store
+            .try_update_value(|store| store.remove_from_active(local_id))
+        {
+            self.apply_effects(effects);
         }
     }
 
@@ -262,23 +403,16 @@ impl StagedAttachmentController {
 
     #[must_use]
     pub fn take_ready_for_send(self) -> StagedSendAttachments {
-        let mut taken = Vec::new();
-        if !self.items.is_disposed() {
-            self.items.update(|list| {
-                let mut remaining = Vec::with_capacity(list.len());
-                for item in list.drain(..) {
-                    if item.status.is_ready() {
-                        taken.push(item);
-                    } else {
-                        remaining.push(item);
-                    }
-                }
-                *list = remaining;
+        let taken = self
+            .store
+            .try_update_value(StagedAttachmentBucketStore::take_ready_for_send)
+            .map_or_else(Vec::new, |(items, effects)| {
+                self.apply_effects(effects);
+                items
             });
-        }
         StagedSendAttachments {
             items: taken,
-            delete_url: self.endpoint.delete_url,
+            delete_url: self.endpoint.delete,
         }
     }
 
@@ -291,42 +425,190 @@ impl StagedAttachmentController {
             return;
         }
         let restored = staged.into_items();
-        self.items.update(|list| {
-            prepend_restored_attachments(list, restored);
-        });
+        if let Some(effects) = self.store.try_update_value(|store| {
+            store.restore_after_failed_send_for(
+                &AttachmentBucketKey::Single,
+                restored,
+                load_persisted_for_chat_key,
+            )
+        }) {
+            self.apply_effects(effects);
+        }
     }
 
-    pub fn prepend_server_attachments(
+    pub fn restore_after_failed_send_for(self, key: &ChatDraftKey, staged: StagedSendAttachments) {
+        if staged.is_empty() {
+            return;
+        }
+        let in_current_project = !self.items.is_disposed()
+            && self.scope_id.try_get_untracked().as_deref() == Some(key.project_id.as_str());
+        if in_current_project {
+            let restored = staged.into_items();
+            if let Some(effects) = self.store.try_update_value(|store| {
+                store.restore_after_failed_send_for(
+                    &AttachmentBucketKey::Chat(key.clone()),
+                    restored,
+                    load_persisted_for_chat_key,
+                )
+            }) {
+                self.apply_effects(effects);
+            }
+            return;
+        }
+        let persisted = staged.persisted_items();
+        prepend_persisted_attachments_in_storage(key, &persisted);
+        drop(staged);
+    }
+
+    pub fn prepend_server_attachments_for(
         self,
+        key: &ChatDraftKey,
         scope_id: &str,
         attachments: Vec<ManagerAttachmentUploadResponse>,
     ) {
         if attachments.is_empty() || scope_id.is_empty() {
             return;
         }
-        if self.items.is_disposed() {
-            self.discard_server_attachments(scope_id, attachments);
+        let in_current_project = !self.items.is_disposed()
+            && self.scope_id.try_get_untracked().as_deref() == Some(key.project_id.as_str());
+        if in_current_project {
+            if let Some(effects) = self.store.try_update_value(|store| {
+                store.prepend_server_attachments_for(
+                    &AttachmentBucketKey::Chat(key.clone()),
+                    scope_id,
+                    attachments,
+                    load_persisted_for_chat_key,
+                )
+            }) {
+                self.apply_effects(effects);
+            }
             return;
         }
-        let mut restored = Vec::with_capacity(attachments.len());
-        for attachment in attachments {
-            let local_id = self
-                .next_id
-                .try_update_value(|seq| {
-                    *seq = seq.wrapping_add(1);
-                    *seq
-                })
-                .unwrap_or(0);
-            if local_id == 0 {
-                delete_server_attachment_bg((self.endpoint.delete_url)(scope_id, &attachment.id));
-                continue;
+        let persisted: Vec<PersistedStagedAttachment> = attachments
+            .into_iter()
+            .map(|att| server_response_to_persisted(scope_id, att))
+            .collect();
+        prepend_persisted_attachments_in_storage(key, &persisted);
+    }
+
+    pub fn migrate_chat_bucket(
+        self,
+        from: &ChatDraftKey,
+        to: &ChatDraftKey,
+        clear_from: bool,
+        activate_to: bool,
+    ) {
+        let same_live_project = !self.items.is_disposed()
+            && from.project_id == to.project_id
+            && self.scope_id.try_get_untracked().as_deref() == Some(from.project_id.as_str());
+        if same_live_project {
+            if let Some(effects) = self.store.try_update_value(|store| {
+                store.migrate_bucket(
+                    from,
+                    to,
+                    clear_from,
+                    activate_to,
+                    load_persisted_for_chat_key,
+                )
+            }) {
+                self.apply_effects(effects);
             }
-            restored.push(build_ready_server_attachment(
-                local_id, scope_id, attachment,
-            ));
+            return;
         }
-        self.items.update(|list| {
-            prepend_restored_attachments(list, restored);
+        migrate_persisted_attachments_in_storage(from, to, clear_from);
+    }
+
+    #[must_use]
+    pub fn park_bucket_for_materialization(
+        self,
+        from: &ChatDraftKey,
+        attempt: u64,
+    ) -> Vec<PersistedStagedAttachment> {
+        if let Some((persisted, effects)) = self.store.try_update_value(|store| {
+            store.park_bucket_for_materialization(from, attempt, load_persisted_for_chat_key)
+        }) {
+            self.apply_effects(effects);
+            return persisted;
+        }
+        let persisted = load_persisted_for_chat_key(from);
+        update_chat_draft_extras(
+            from.role,
+            &from.project_id,
+            from.conversation_id,
+            |extras| {
+                extras.attachments.clear();
+            },
+        );
+        persisted
+    }
+
+    pub fn migrate_detached_materialization_bucket(
+        self,
+        project_id: &str,
+        attempt: u64,
+        to: &ChatDraftKey,
+        fallback_detached: &[PersistedStagedAttachment],
+    ) {
+        let same_live_project = !self.store.is_disposed()
+            && self.scope_id.try_get_untracked().as_deref() == Some(project_id);
+        if same_live_project {
+            if let Some(effects) = self.store.try_update_value(|store| {
+                store.migrate_detached_materialization_bucket(
+                    project_id,
+                    attempt,
+                    to,
+                    fallback_detached,
+                    load_persisted_for_chat_key,
+                )
+            }) {
+                self.apply_effects(effects);
+            }
+            return;
+        }
+        prepend_persisted_attachments_in_storage(to, fallback_detached);
+    }
+
+    pub fn discard_detached_materialization_bucket(
+        self,
+        project_id: &str,
+        attempt: u64,
+        fallback_detached: &[PersistedStagedAttachment],
+    ) {
+        if let Some(effects) = self.store.try_update_value(|store| {
+            store.discard_detached_materialization_bucket(project_id, attempt, fallback_detached)
+        }) {
+            self.apply_effects(effects);
+            return;
+        }
+        for item in fallback_detached {
+            if item.is_valid() {
+                delete_server_attachment_bg((self.endpoint.delete)(
+                    &item.scope_id,
+                    &item.server_id,
+                ));
+            }
+        }
+    }
+
+    pub fn delete_chat_bucket(self, key: &ChatDraftKey) {
+        let persisted_on_disk = load_persisted_for_chat_key(key);
+        if let Some(effects) = self
+            .store
+            .try_update_value(|store| store.delete_bucket(key, persisted_on_disk.clone()))
+        {
+            self.apply_effects(effects);
+            return;
+        }
+        for item in persisted_on_disk {
+            if item.is_valid() {
+                delete_server_attachment_bg((self.endpoint.delete)(
+                    &item.scope_id,
+                    &item.server_id,
+                ));
+            }
+        }
+        update_chat_draft_extras(key.role, &key.project_id, key.conversation_id, |extras| {
+            extras.attachments.clear();
         });
     }
 
@@ -339,91 +621,139 @@ impl StagedAttachmentController {
             return;
         }
         for attachment in attachments {
-            delete_server_attachment_bg((self.endpoint.delete_url)(scope_id, &attachment.id));
+            delete_server_attachment_bg((self.endpoint.delete)(scope_id, &attachment.id));
         }
     }
 
     pub fn reset_for_project_switch(self, next_scope_id: &str) {
-        self.abort_all_in_flight();
-        let removed = self
-            .items
-            .try_update(|list| {
-                let mut keep = Vec::new();
-                let mut drop_list = Vec::new();
-                for item in list.drain(..) {
-                    if !next_scope_id.is_empty()
-                        && item
-                            .status
-                            .server_target()
-                            .is_some_and(|(scope, _)| scope == next_scope_id)
-                    {
-                        keep.push(item);
-                    } else {
-                        drop_list.push(item);
-                    }
-                }
-                *list = keep;
-                drop_list
-            })
-            .unwrap_or_default();
-        for item in removed {
-            revoke_item_preview(&item);
-            if let Some((scope_id, server_id)) = item.status.server_target()
-                && !scope_id.is_empty()
-            {
-                delete_server_attachment_bg((self.endpoint.delete_url)(scope_id, server_id));
-            }
+        if let Some(effects) = self
+            .store
+            .try_update_value(|store| store.reset_for_project_switch(next_scope_id))
+        {
+            self.apply_effects(effects);
         }
     }
 
-    pub fn clear(self) {
-        self.clear_and_delete_unclaimed();
+    fn cleanup_on_unmount(self) {
+        if let Some(effects) = self
+            .store
+            .try_update_value(StagedAttachmentBucketStore::cleanup_on_unmount)
+        {
+            self.apply_effects(effects);
+        } else {
+            drop(self.in_flight.try_update_value(std::mem::take));
+        }
     }
 
-    fn clear_and_delete_unclaimed(self) {
-        self.abort_all_in_flight();
-        let removed = self.items.try_update(std::mem::take).unwrap_or_default();
-        for item in removed {
-            revoke_item_preview(&item);
-            if let Some((scope_id, server_id)) = item.status.server_target()
-                && !scope_id.is_empty()
-            {
-                delete_server_attachment_bg((self.endpoint.delete_url)(scope_id, server_id));
-            }
+    fn apply_effects(self, effects: BucketMutationEffects) {
+        if !effects.abort_local_ids.is_empty()
+            && self
+                .in_flight
+                .try_update_value(|map| {
+                    for local_id in &effects.abort_local_ids {
+                        drop(map.remove(local_id));
+                    }
+                })
+                .is_none()
+        {
+            web_sys::console::debug_1(&"staged attachment store disposed".into());
+        }
+        for url in &effects.revoke_blob_urls {
+            revoke_blob_url(url);
+        }
+        for url in effects.delete_server_urls {
+            delete_server_attachment_bg(url);
+        }
+        for (chat_key, persisted) in effects.persist_buckets {
+            update_chat_draft_extras(
+                chat_key.role,
+                &chat_key.project_id,
+                chat_key.conversation_id,
+                |extras| {
+                    extras.attachments = persisted;
+                },
+            );
+        }
+        if effects.active_items_changed && !self.items.is_disposed() {
+            let next_items = self
+                .store
+                .try_with_value(|store| store.active_items().to_vec())
+                .unwrap_or_default();
+            self.items.set(next_items);
+        }
+        if !effects.verify_server_items.is_empty() {
+            self.spawn_server_checks(effects.verify_server_items);
+        }
+    }
+
+    fn spawn_server_checks(self, checks: Vec<ServerAttachmentCheck>) {
+        for check in checks {
+            spawn_local(async move {
+                if !matches!(api::check_url_exists(&check.url).await, Ok(false)) {
+                    return;
+                }
+                if !self.store.is_disposed()
+                    && let Some(Some(effects)) = self.store.try_update_value(|store| {
+                        store.mark_server_attachment_missing(
+                            &check.bucket,
+                            check.local_id,
+                            &check.scope_id,
+                            &check.server_id,
+                        )
+                    })
+                {
+                    let became_active_change = effects.active_items_changed;
+                    self.apply_effects(effects);
+                    if became_active_change && !self.last_announcement.is_disposed() {
+                        self.last_announcement
+                            .set(String::from(MISSING_SERVER_FILE_MESSAGE));
+                    }
+                    return;
+                }
+                if let AttachmentBucketKey::Chat(chat_key) = check.bucket {
+                    remove_persisted_attachment_from_storage(
+                        &chat_key,
+                        &check.scope_id,
+                        &check.server_id,
+                    );
+                }
+            });
         }
     }
 
     fn start_file_upload(self, scope_id: &str, url: &str, file: &File) {
-        let local_id = self
-            .next_id
-            .try_update_value(|seq| {
-                *seq = seq.wrapping_add(1);
-                *seq
-            })
-            .unwrap_or(0);
-        if local_id == 0 {
-            return;
-        }
         let mime = file.type_();
         let file_name = resolve_display_name(&file.name(), &mime);
         let raw_size = file.size().max(0.0);
         let size_bytes = float_to_u64(raw_size);
         let is_image = is_image_file(&mime, &file_name);
-        let preview_url = is_image.then(|| create_object_url(file)).flatten();
+        let preview_url = is_image
+            .then(|| create_object_url(file))
+            .flatten()
+            .map(AttachmentPreviewUrl::ObjectBlob);
 
-        self.items.update(|list| {
-            list.push(PendingStagedAttachment {
-                local_id,
-                file_name: file_name.clone(),
-                size_bytes,
-                is_image,
-                preview_url,
-                status: StagedAttachmentStatus::Uploading {
-                    bytes_sent: 0.0,
-                    bytes_total: raw_size,
-                },
-            });
-        });
+        let Some((local_id, begin_effects)) = self
+            .store
+            .try_update_value(|store| {
+                store.begin_upload(
+                    file_name.clone(),
+                    size_bytes,
+                    raw_size,
+                    is_image,
+                    preview_url.clone(),
+                )
+            })
+            .flatten()
+        else {
+            if let Some(AttachmentPreviewUrl::ObjectBlob(blob_url)) = preview_url {
+                revoke_blob_url(&blob_url);
+            }
+            if !self.store.is_disposed() {
+                self.notify_wait_for_chat();
+            }
+            return;
+        };
+        self.apply_effects(begin_effects);
 
         let upload_scope_id = scope_id.to_owned();
         let toast_name = file_name.clone();
@@ -444,7 +774,7 @@ impl StagedAttachmentController {
                 }
             }
             Err(err) => {
-                self.mark_failed(local_id, &file_name, &err);
+                self.handle_finished(local_id, scope_id, &file_name, Err(err));
             }
         }
     }
@@ -453,18 +783,12 @@ impl StagedAttachmentController {
         if self.items.is_disposed() {
             return;
         }
-        self.items.update(|list| {
-            if let Some(item) = list.iter_mut().find(|entry| entry.local_id == local_id)
-                && let StagedAttachmentStatus::Uploading {
-                    bytes_sent,
-                    bytes_total,
-                } = &mut item.status
-            {
-                let safe_total = total.max(*bytes_total).max(loaded);
-                *bytes_sent = loaded.clamp(0.0, safe_total);
-                *bytes_total = safe_total;
-            }
-        });
+        if let Some(effects) = self
+            .store
+            .try_update_value(|store| store.update_progress(local_id, loaded, total))
+        {
+            self.apply_effects(effects);
+        }
     }
 
     fn handle_finished(
@@ -479,74 +803,161 @@ impl StagedAttachmentController {
                 .try_update_value(|map| map.remove(&local_id))
                 .flatten(),
         );
-        if self.items.is_disposed() {
+        if self.store.is_disposed() {
             if let Ok(resp) = outcome
                 && !upload_scope_id.is_empty()
             {
-                delete_server_attachment_bg((self.endpoint.delete_url)(upload_scope_id, &resp.id));
+                delete_server_attachment_bg((self.endpoint.delete)(upload_scope_id, &resp.id));
             }
             return;
         }
-        match outcome {
-            Ok(resp) => {
-                let mut attached = false;
-                self.items.update(|list| {
-                    if let Some(item) = list.iter_mut().find(|entry| entry.local_id == local_id) {
-                        item.size_bytes = resp.size_bytes;
-                        item.status = StagedAttachmentStatus::Ready {
-                            scope_id: upload_scope_id.to_owned(),
-                            server_id: resp.id.clone(),
-                            server_name: resp.name.clone(),
-                        };
-                        attached = true;
-                    }
-                });
-                if attached {
-                    if !self.last_announcement.is_disposed() {
-                        self.last_announcement.set(format!("{file_name} attached"));
-                    }
-                } else if !upload_scope_id.is_empty() {
-                    delete_server_attachment_bg((self.endpoint.delete_url)(
-                        upload_scope_id,
-                        &resp.id,
-                    ));
-                }
+        let error_message = outcome.as_ref().err().map(ToString::to_string);
+        let mapped = outcome.map_err(|err| err.to_string());
+        let Some(result) = self
+            .store
+            .try_update_value(|store| store.finish_upload(local_id, upload_scope_id, mapped))
+        else {
+            return;
+        };
+        self.apply_effects(result.effects);
+        if result.attached {
+            if result.is_active && !self.last_announcement.is_disposed() {
+                self.last_announcement.set(format!("{file_name} attached"));
             }
-            Err(err) => {
-                self.mark_failed(local_id, file_name, &err);
-            }
-        }
-    }
-
-    fn mark_failed(self, local_id: u64, file_name: &str, err: &ClientApiError) {
-        let message = err.to_string();
-        if !self.items.is_disposed() {
-            self.items.update(|list| {
-                if let Some(item) = list.iter_mut().find(|entry| entry.local_id == local_id) {
-                    item.status = StagedAttachmentStatus::Failed {
-                        message: message.clone(),
-                    };
-                }
-            });
-            if !self.last_announcement.is_disposed() {
+        } else if result.failed
+            && let Some(message) = error_message
+        {
+            if result.is_active && !self.last_announcement.is_disposed() {
                 self.last_announcement
                     .set(format!("{file_name} failed to upload: {message}"));
             }
-            self.show_toast
-                .run((format!("{file_name}: {message}"), true));
+            if !self.items.is_disposed() {
+                self.show_toast
+                    .run((format!("{file_name}: {message}"), true));
+            }
         }
     }
+}
 
-    fn abort_in_flight(self, local_id: u64) {
-        drop(
-            self.in_flight
-                .try_update_value(|map| map.remove(&local_id))
-                .flatten(),
-        );
+fn load_persisted_for_chat_key(key: &ChatDraftKey) -> Vec<PersistedStagedAttachment> {
+    load_chat_draft_extras(key.role, &key.project_id, key.conversation_id).attachments
+}
+
+fn server_response_to_persisted(
+    scope_id: &str,
+    attachment: ManagerAttachmentUploadResponse,
+) -> PersistedStagedAttachment {
+    let is_image = is_image_file("", &attachment.name);
+    PersistedStagedAttachment {
+        scope_id: scope_id.to_owned(),
+        server_id: attachment.id,
+        file_name: attachment.name.clone(),
+        server_name: attachment.name,
+        size_bytes: attachment.size_bytes,
+        is_image,
     }
+}
 
-    fn abort_all_in_flight(self) {
-        drop(self.in_flight.try_update_value(std::mem::take));
+pub fn merge_persisted_attachments(
+    first: &[PersistedStagedAttachment],
+    second: &[PersistedStagedAttachment],
+) -> Vec<PersistedStagedAttachment> {
+    let mut merged = Vec::with_capacity(first.len() + second.len());
+    for item in first.iter().chain(second.iter()) {
+        if item.is_valid()
+            && !merged.iter().any(|existing: &PersistedStagedAttachment| {
+                existing.scope_id == item.scope_id && existing.server_id == item.server_id
+            })
+        {
+            merged.push(item.clone());
+        }
+    }
+    merged
+}
+
+fn prepend_persisted_attachments_in_storage(
+    key: &ChatDraftKey,
+    prepended: &[PersistedStagedAttachment],
+) {
+    if prepended.is_empty() {
+        return;
+    }
+    update_chat_draft_extras(key.role, &key.project_id, key.conversation_id, |extras| {
+        extras.attachments = merge_persisted_attachments(prepended, &extras.attachments);
+    });
+}
+
+fn migrate_persisted_attachments_in_storage(
+    from: &ChatDraftKey,
+    to: &ChatDraftKey,
+    clear_from: bool,
+) {
+    if !clear_from {
+        return;
+    }
+    let stored_from = load_persisted_for_chat_key(from);
+    update_chat_draft_extras(
+        from.role,
+        &from.project_id,
+        from.conversation_id,
+        |extras| {
+            extras.attachments.clear();
+        },
+    );
+    prepend_persisted_attachments_in_storage(to, &stored_from);
+}
+
+fn verify_persisted_in_storage(
+    key: &ChatDraftKey,
+    persisted: Vec<PersistedStagedAttachment>,
+    preview_fn: fn(&str, &str) -> String,
+) {
+    for item in persisted {
+        if !item.is_valid() {
+            continue;
+        }
+        let url = preview_fn(&item.scope_id, &item.server_id);
+        let key = key.clone();
+        spawn_local(async move {
+            if matches!(api::check_url_exists(&url).await, Ok(false)) {
+                remove_persisted_attachment_from_storage(&key, &item.scope_id, &item.server_id);
+            }
+        });
+    }
+}
+
+fn remove_persisted_attachment_from_storage(key: &ChatDraftKey, scope_id: &str, server_id: &str) {
+    update_chat_draft_extras(key.role, &key.project_id, key.conversation_id, |extras| {
+        extras
+            .attachments
+            .retain(|entry| !(entry.scope_id == scope_id && entry.server_id == server_id));
+    });
+}
+
+pub fn build_restored_staged_attachment(
+    local_id: u64,
+    persisted: PersistedStagedAttachment,
+    preview_url_fn: Option<fn(&str, &str) -> String>,
+) -> PendingStagedAttachment {
+    let preview_url = persisted
+        .is_image
+        .then(|| {
+            preview_url_fn.map(|build| {
+                AttachmentPreviewUrl::Server(build(&persisted.scope_id, &persisted.server_id))
+            })
+        })
+        .flatten();
+    PendingStagedAttachment {
+        local_id,
+        file_name: persisted.file_name,
+        size_bytes: persisted.size_bytes,
+        is_image: persisted.is_image,
+        preview_url,
+        status: StagedAttachmentStatus::Ready {
+            scope_id: persisted.scope_id,
+            server_id: persisted.server_id,
+            server_name: persisted.server_name,
+        },
     }
 }
 
@@ -554,14 +965,21 @@ pub fn build_ready_server_attachment(
     local_id: u64,
     scope_id: &str,
     attachment: ManagerAttachmentUploadResponse,
+    preview_url_fn: Option<fn(&str, &str) -> String>,
 ) -> PendingStagedAttachment {
     let is_image = is_image_file("", &attachment.name);
+    let preview_url = is_image
+        .then(|| {
+            preview_url_fn
+                .map(|build| AttachmentPreviewUrl::Server(build(scope_id, &attachment.id)))
+        })
+        .flatten();
     PendingStagedAttachment {
         local_id,
         file_name: attachment.name.clone(),
         size_bytes: attachment.size_bytes,
         is_image,
-        preview_url: None,
+        preview_url,
         status: StagedAttachmentStatus::Ready {
             scope_id: scope_id.to_owned(),
             server_id: attachment.id,
@@ -577,7 +995,22 @@ pub fn prepend_restored_attachments(
     if restored.is_empty() {
         return;
     }
-    restored.append(existing);
+    let restored_targets: HashSet<(String, String)> = restored
+        .iter()
+        .filter_map(|item| {
+            item.status
+                .server_target()
+                .map(|(scope, id)| (scope.to_owned(), id.to_owned()))
+        })
+        .collect();
+    for item in existing.drain(..) {
+        let duplicate = item.status.server_target().is_some_and(|(scope, id)| {
+            restored_targets.contains(&(scope.to_owned(), id.to_owned()))
+        });
+        if !duplicate {
+            restored.push(item);
+        }
+    }
     *existing = restored;
 }
 
@@ -888,11 +1321,15 @@ fn create_object_url(file: &File) -> Option<String> {
     }
 }
 
-fn revoke_item_preview(item: &PendingStagedAttachment) {
-    if let Some(url) = &item.preview_url
-        && let Err(err) = Url::revoke_object_url(url)
-    {
+fn revoke_blob_url(url: &str) {
+    if let Err(err) = Url::revoke_object_url(url) {
         web_sys::console::warn_2(&"attachment preview URL revoke failed".into(), &err);
+    }
+}
+
+fn revoke_item_preview(item: &PendingStagedAttachment) {
+    if let Some(AttachmentPreviewUrl::ObjectBlob(url)) = &item.preview_url {
+        revoke_blob_url(url);
     }
 }
 
@@ -909,11 +1346,12 @@ mod tests {
     use beamshift_contracts::ManagerAttachmentUploadResponse;
 
     use super::{
-        FileVisualKind, PendingStagedAttachment, StagedAttachmentStatus,
-        build_ready_server_attachment, classify_file_kind, format_file_size, is_image_file,
-        prepend_restored_attachments, resolve_display_name, send_block_reason,
-        should_intercept_paste,
+        AttachmentPreviewUrl, FileVisualKind, PendingStagedAttachment, StagedAttachmentStatus,
+        build_ready_server_attachment, build_restored_staged_attachment, classify_file_kind,
+        format_file_size, is_image_file, prepend_restored_attachments, resolve_display_name,
+        send_block_reason, should_intercept_paste,
     };
+    use crate::client_state::PersistedStagedAttachment;
 
     fn sample_ready_item(local_id: u64, name: &str) -> PendingStagedAttachment {
         PendingStagedAttachment {
@@ -921,7 +1359,9 @@ mod tests {
             file_name: String::from(name),
             size_bytes: 128,
             is_image: true,
-            preview_url: Some(format!("blob:preview-{local_id}")),
+            preview_url: Some(AttachmentPreviewUrl::ObjectBlob(format!(
+                "blob:preview-{local_id}"
+            ))),
             status: StagedAttachmentStatus::Ready {
                 scope_id: String::from("proj-1"),
                 server_id: format!("srv-{local_id}"),
@@ -945,8 +1385,18 @@ mod tests {
 
         let ids: Vec<u64> = current.iter().map(|item| item.local_id).collect();
         assert_eq!(ids, vec![1, 2, 3, 4]);
-        assert_eq!(current[0].preview_url.as_deref(), Some("blob:preview-1"));
-        assert_eq!(current[1].preview_url.as_deref(), Some("blob:preview-2"));
+        assert_eq!(
+            current[0].preview_url,
+            Some(AttachmentPreviewUrl::ObjectBlob(String::from(
+                "blob:preview-1"
+            )))
+        );
+        assert_eq!(
+            current[1].preview_url,
+            Some(AttachmentPreviewUrl::ObjectBlob(String::from(
+                "blob:preview-2"
+            )))
+        );
 
         prepend_restored_attachments(&mut current, Vec::new());
         let ids_after_noop: Vec<u64> = current.iter().map(|item| item.local_id).collect();
@@ -954,7 +1404,11 @@ mod tests {
     }
 
     #[test]
-    fn builds_ready_server_attachment_for_demoted_composer_chips() {
+    fn builds_ready_server_attachment_and_restored_attachment_with_server_preview_urls() {
+        fn preview(scope: &str, id: &str) -> String {
+            format!("/api/projects/{scope}/manager/attachments/{id}")
+        }
+
         let item = build_ready_server_attachment(
             7,
             "proj-target",
@@ -963,16 +1417,36 @@ mod tests {
                 name: String::from("shot.png"),
                 size_bytes: 4096,
             },
+            Some(preview),
         );
         assert_eq!(item.local_id, 7);
         assert_eq!(item.file_name, "shot.png");
         assert_eq!(item.size_bytes, 4096);
         assert!(item.is_image);
-        assert_eq!(item.preview_url, None);
+        assert_eq!(
+            item.preview_url,
+            Some(AttachmentPreviewUrl::Server(String::from(
+                "/api/projects/proj-target/manager/attachments/upload-uuid"
+            )))
+        );
         assert_eq!(
             item.status.server_target(),
             Some(("proj-target", "upload-uuid"))
         );
+
+        let restored_doc = build_restored_staged_attachment(
+            8,
+            PersistedStagedAttachment {
+                scope_id: String::from("proj-target"),
+                server_id: String::from("doc-uuid"),
+                file_name: String::from("spec.pdf"),
+                server_name: String::from("spec.pdf"),
+                size_bytes: 512,
+                is_image: false,
+            },
+            Some(preview),
+        );
+        assert_eq!(restored_doc.preview_url, None);
     }
 
     #[test]

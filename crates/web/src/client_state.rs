@@ -545,6 +545,163 @@ pub fn setup_project_ui_tracking(
     });
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ChatDraftKey {
+    pub role: ChatSurfaceRole,
+    pub project_id: String,
+    pub conversation_id: Option<i64>,
+}
+
+impl ChatDraftKey {
+    #[must_use]
+    pub fn new(
+        role: ChatSurfaceRole,
+        project_id: impl Into<String>,
+        conversation_id: Option<i64>,
+    ) -> Self {
+        Self {
+            role,
+            project_id: project_id.into(),
+            conversation_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedStagedAttachment {
+    pub scope_id: String,
+    pub server_id: String,
+    pub file_name: String,
+    pub server_name: String,
+    pub size_bytes: u64,
+    pub is_image: bool,
+}
+
+impl PersistedStagedAttachment {
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        !self.scope_id.is_empty() && !self.server_id.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatDraftExtras {
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    pub quotes: Vec<String>,
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    pub attachments: Vec<PersistedStagedAttachment>,
+}
+
+impl ChatDraftExtras {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.quotes.is_empty() && self.attachments.is_empty()
+    }
+
+    fn normalize(&mut self) {
+        let mut seen_quotes = HashSet::new();
+        self.quotes
+            .retain(|quote| !quote.is_empty() && seen_quotes.insert(quote.clone()));
+        let mut seen_attachments = HashSet::new();
+        self.attachments.retain(|item| {
+            item.is_valid()
+                && seen_attachments.insert((item.scope_id.clone(), item.server_id.clone()))
+        });
+    }
+}
+
+#[must_use]
+pub fn decode_chat_draft_extras(raw: &str) -> ChatDraftExtras {
+    let mut extras: ChatDraftExtras = serde_json::from_str(raw).unwrap_or_else(|error| {
+        leptos::logging::warn!("discarding unreadable chat draft extras: {error}");
+        ChatDraftExtras::default()
+    });
+    extras.normalize();
+    extras
+}
+
+#[must_use]
+pub fn encode_chat_draft_extras(extras: &ChatDraftExtras) -> Option<String> {
+    let mut normalized = extras.clone();
+    normalized.normalize();
+    if normalized.is_empty() {
+        return None;
+    }
+    match serde_json::to_string(&normalized) {
+        Ok(encoded) => Some(encoded),
+        Err(error) => {
+            leptos::logging::warn!("could not encode chat draft extras: {error}");
+            None
+        }
+    }
+}
+
+pub fn load_chat_draft_extras(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    conversation_id: Option<i64>,
+) -> ChatDraftExtras {
+    if project_id.is_empty() {
+        return ChatDraftExtras::default();
+    }
+    local_storage()
+        .and_then(|storage| {
+            storage
+                .get_item(&chat_draft_extras_key(role, project_id, conversation_id))
+                .ok()
+                .flatten()
+        })
+        .map_or_else(ChatDraftExtras::default, |raw| {
+            decode_chat_draft_extras(&raw)
+        })
+}
+
+pub fn save_chat_draft_extras(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    conversation_id: Option<i64>,
+    extras: &ChatDraftExtras,
+) {
+    if project_id.is_empty() {
+        return;
+    }
+    let Some(storage) = local_storage() else {
+        return;
+    };
+    let key = chat_draft_extras_key(role, project_id, conversation_id);
+    let outcome = match encode_chat_draft_extras(extras) {
+        Some(encoded) => storage.set_item(&key, &encoded),
+        None => storage.remove_item(&key),
+    };
+    if let Err(error) = outcome {
+        leptos::logging::warn!("could not update chat draft extras: {error:?}");
+    }
+}
+
+pub fn update_chat_draft_extras(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    conversation_id: Option<i64>,
+    change: impl FnOnce(&mut ChatDraftExtras),
+) {
+    if project_id.is_empty() {
+        return;
+    }
+    let mut extras = load_chat_draft_extras(role, project_id, conversation_id);
+    change(&mut extras);
+    save_chat_draft_extras(role, project_id, conversation_id, &extras);
+}
+
+pub fn clear_chat_draft(role: ChatSurfaceRole, project_id: &str, conversation_id: Option<i64>) {
+    save_chat_draft(role, project_id, conversation_id, "");
+    save_chat_draft_extras(
+        role,
+        project_id,
+        conversation_id,
+        &ChatDraftExtras::default(),
+    );
+}
+
 pub fn load_chat_draft(
     role: ChatSurfaceRole,
     project_id: &str,
@@ -596,6 +753,17 @@ pub(crate) fn chat_draft_key(
         Some(id) => format!("{prefix}{project_id}:{id}"),
         None => format!("{prefix}{project_id}:new"),
     }
+}
+
+pub(crate) fn chat_draft_extras_key(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    conversation_id: Option<i64>,
+) -> String {
+    format!(
+        "{}:extras",
+        chat_draft_key(role, project_id, conversation_id)
+    )
 }
 
 fn storage_key(project_id: &str) -> String {
@@ -655,7 +823,11 @@ mod tests {
         HarnessId, InvalidHarnessId, ManagerConversationSettingsDto, ReasoningEffortLevel,
     };
 
-    use super::{PersistedManagerTarget, ProjectUiState, SessionsMode, chat_draft_key};
+    use super::{
+        ChatDraftExtras, PersistedManagerTarget, PersistedStagedAttachment, ProjectUiState,
+        SessionsMode, chat_draft_extras_key, chat_draft_key, decode_chat_draft_extras,
+        encode_chat_draft_extras,
+    };
     use crate::chat_role::ChatSurfaceRole;
     use crate::url_state::Stage;
 
@@ -860,5 +1032,89 @@ mod tests {
             PersistedManagerTarget::Selected(9)
         );
         Ok(())
+    }
+
+    #[test]
+    fn chat_draft_extras_keys_are_distinct_from_text_keys_and_scoped_by_role_and_chat() {
+        let text_new = chat_draft_key(ChatSurfaceRole::Manager, "proj-1", None);
+        let extras_new = chat_draft_extras_key(ChatSurfaceRole::Manager, "proj-1", None);
+        let extras_conv = chat_draft_extras_key(ChatSurfaceRole::Manager, "proj-1", Some(4));
+        let extras_session =
+            chat_draft_extras_key(ChatSurfaceRole::CodingSession, "proj-1", Some(4));
+        assert_ne!(text_new, extras_new);
+        assert_ne!(extras_new, extras_conv);
+        assert_ne!(extras_conv, extras_session);
+    }
+
+    #[test]
+    fn chat_draft_extras_round_trip_cleans_up_empty_and_sanitizes_malformed_entries() {
+        assert_eq!(encode_chat_draft_extras(&ChatDraftExtras::default()), None);
+
+        let extras = ChatDraftExtras {
+            quotes: vec![
+                String::from("first quote"),
+                String::new(),
+                String::from("first quote"),
+                String::from("second quote"),
+            ],
+            attachments: vec![
+                PersistedStagedAttachment {
+                    scope_id: String::from("proj-1"),
+                    server_id: String::from("att-1"),
+                    file_name: String::from("photo.png"),
+                    server_name: String::from("photo.png"),
+                    size_bytes: 2048,
+                    is_image: true,
+                },
+                PersistedStagedAttachment {
+                    scope_id: String::from("proj-1"),
+                    server_id: String::from("att-1"),
+                    file_name: String::from("duplicate.png"),
+                    server_name: String::from("duplicate.png"),
+                    size_bytes: 2048,
+                    is_image: true,
+                },
+                PersistedStagedAttachment {
+                    scope_id: String::new(),
+                    server_id: String::from("bad"),
+                    file_name: String::from("bad.png"),
+                    server_name: String::from("bad.png"),
+                    size_bytes: 10,
+                    is_image: true,
+                },
+            ],
+        };
+
+        let encoded = encode_chat_draft_extras(&extras);
+        assert!(encoded.is_some());
+        if let Some(json) = encoded {
+            let decoded = decode_chat_draft_extras(&json);
+            assert_eq!(decoded.quotes, vec!["first quote", "second quote"]);
+            assert_eq!(decoded.attachments.len(), 1);
+            assert_eq!(decoded.attachments[0].server_id, "att-1");
+            assert!(decoded.attachments[0].is_image);
+        }
+
+        let only_invalid = ChatDraftExtras {
+            quotes: vec![String::new()],
+            attachments: vec![PersistedStagedAttachment {
+                scope_id: String::from("proj-1"),
+                server_id: String::new(),
+                file_name: String::from("bad.png"),
+                server_name: String::from("bad.png"),
+                size_bytes: 10,
+                is_image: true,
+            }],
+        };
+        assert_eq!(encode_chat_draft_extras(&only_invalid), None);
+
+        assert_eq!(
+            decode_chat_draft_extras("{not-json"),
+            ChatDraftExtras::default()
+        );
+        assert_eq!(
+            decode_chat_draft_extras(r#"{"quotes":123,"attachments":"nope"}"#),
+            ChatDraftExtras::default()
+        );
     }
 }

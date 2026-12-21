@@ -14,7 +14,10 @@ use leptos::prelude::{LocalStorage, StoredValue, UpdateValue, WithValue};
 
 use super::{DraftKey, ThreadTarget};
 use crate::chat_role::ChatSurfaceRole;
-use crate::client_state::{PersistedManagerTarget, load_chat_draft, save_chat_draft};
+use crate::client_state::{
+    PersistedManagerTarget, PersistedStagedAttachment, load_chat_draft, load_chat_draft_extras,
+    save_chat_draft, update_chat_draft_extras,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ComposerFocusTransition {
@@ -34,12 +37,20 @@ pub(super) enum NewChatActivityBlock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ComposerDraftContent<'a> {
     pub draft_text: &'a str,
+    pub has_quotes: bool,
+    pub has_attachments: bool,
 }
 
 impl ComposerDraftContent<'_> {
     pub(super) fn has_persisted_content(self) -> bool {
-        !self.draft_text.trim().is_empty()
+        !self.draft_text.trim().is_empty() || self.has_quotes || self.has_attachments
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct OriginDraftSnapshot {
+    pub text: String,
+    pub quotes: Vec<String>,
 }
 
 pub(super) fn should_materialize_on_blur(
@@ -67,31 +78,78 @@ pub(super) fn plan_draft_migration(
     }
 }
 
+pub(super) fn merge_draft_quotes(first: &[String], second: &[String]) -> Vec<String> {
+    let mut merged = Vec::with_capacity(first.len() + second.len());
+    for quote in first.iter().chain(second.iter()) {
+        if !quote.is_empty() && !merged.iter().any(|existing| existing == quote) {
+            merged.push(quote.clone());
+        }
+    }
+    merged
+}
+
+pub(super) fn plan_quotes_migration(
+    live_quotes: Option<&[String]>,
+    stored_new_quotes: &[String],
+    existing_target_quotes: &[String],
+) -> Option<Vec<String>> {
+    let candidate = live_quotes.unwrap_or(stored_new_quotes);
+    if !candidate.is_empty() && existing_target_quotes.is_empty() {
+        Some(merge_draft_quotes(candidate, &[]))
+    } else {
+        None
+    }
+}
+
 pub(super) fn migrate_new_chat_draft_storage(
     role: ChatSurfaceRole,
     project_id: &str,
     conversation_id: i64,
     live_draft: Option<&str>,
-    origin_draft: &str,
+    live_quotes: Option<&[String]>,
+    origin: &OriginDraftSnapshot,
     clear_new_chat_slot: bool,
 ) {
     let existing_target = load_chat_draft(role, project_id, Some(conversation_id));
     let migrated = if clear_new_chat_slot {
         let stored_new = load_chat_draft(role, project_id, None);
         let fallback = if stored_new.is_empty() {
-            origin_draft
+            origin.text.as_str()
         } else {
             &stored_new
         };
         plan_draft_migration(live_draft, fallback, &existing_target)
     } else {
-        plan_draft_migration(None, origin_draft, &existing_target)
+        plan_draft_migration(None, &origin.text, &existing_target)
     };
     if let Some(text) = migrated {
         save_chat_draft(role, project_id, Some(conversation_id), &text);
     }
+
+    let existing_target_quotes =
+        load_chat_draft_extras(role, project_id, Some(conversation_id)).quotes;
+    let migrated_quotes = if clear_new_chat_slot {
+        let stored_new_quotes = load_chat_draft_extras(role, project_id, None).quotes;
+        let fallback_quotes = if stored_new_quotes.is_empty() {
+            origin.quotes.as_slice()
+        } else {
+            stored_new_quotes.as_slice()
+        };
+        plan_quotes_migration(live_quotes, fallback_quotes, &existing_target_quotes)
+    } else {
+        plan_quotes_migration(None, &origin.quotes, &existing_target_quotes)
+    };
+    if let Some(quotes) = migrated_quotes {
+        update_chat_draft_extras(role, project_id, Some(conversation_id), |extras| {
+            extras.quotes = quotes;
+        });
+    }
+
     if clear_new_chat_slot {
         save_chat_draft(role, project_id, None, "");
+        update_chat_draft_extras(role, project_id, None, |extras| {
+            extras.quotes.clear();
+        });
     }
 }
 
@@ -327,16 +385,17 @@ impl Drop for MaterializationHandle {
 }
 
 pub(super) struct JoinedMaterialization {
+    pub attempt: u64,
     pub join_id: u64,
     pub waiter: MaterializationWaiter,
-    pub origin_draft: String,
+    pub origin_draft: OriginDraftSnapshot,
     pub settings: Option<ManagerConversationSettingsDto>,
 }
 
 struct InFlightEntry {
     attempt: u64,
     origin_persisted: PersistedManagerTarget,
-    origin_draft: String,
+    origin_draft: OriginDraftSnapshot,
     settings: Option<ManagerConversationSettingsDto>,
     slot: Rc<RefCell<MaterializationSlot>>,
     waiter: MaterializationWaiter,
@@ -347,6 +406,7 @@ pub(super) struct MaterializationTracker {
     next_attempt: u64,
     next_join_id: u64,
     in_flight: HashMap<(ChatSurfaceRole, String), InFlightEntry>,
+    detached_attachments: HashMap<u64, Vec<PersistedStagedAttachment>>,
     skip_dictation_cancel_for: Option<(ChatSurfaceRole, i64)>,
 }
 
@@ -360,7 +420,7 @@ impl MaterializationTracker {
         role: ChatSurfaceRole,
         project_id: &str,
         origin_persisted: PersistedManagerTarget,
-        origin_draft: String,
+        origin_draft: OriginDraftSnapshot,
         settings: Option<ManagerConversationSettingsDto>,
     ) -> Option<(u64, MaterializationHandle)> {
         let key = (role, project_id.to_owned());
@@ -409,6 +469,7 @@ impl MaterializationTracker {
         slot.owner = MaterializationOwner::JoinedView(join_id);
         drop(slot);
         Some(JoinedMaterialization {
+            attempt: entry.attempt,
             join_id,
             waiter: entry.waiter.clone(),
             origin_draft: entry.origin_draft.clone(),
@@ -426,10 +487,29 @@ impl MaterializationTracker {
         Some(entry.waiter.clone())
     }
 
-    pub(super) fn detach_for_new_chat(&mut self, role: ChatSurfaceRole, project_id: &str) -> bool {
+    pub(super) fn detach_for_new_chat(
+        &mut self,
+        role: ChatSurfaceRole,
+        project_id: &str,
+    ) -> Option<u64> {
         self.in_flight
             .remove(&(role, project_id.to_owned()))
-            .is_some()
+            .map(|entry| entry.attempt)
+    }
+
+    pub(super) fn record_detached_attachments(
+        &mut self,
+        attempt: u64,
+        attachments: Vec<PersistedStagedAttachment>,
+    ) {
+        drop(self.detached_attachments.insert(attempt, attachments));
+    }
+
+    pub(super) fn take_detached_attachments(
+        &mut self,
+        attempt: u64,
+    ) -> Option<Vec<PersistedStagedAttachment>> {
+        self.detached_attachments.remove(&attempt)
     }
 
     pub(super) fn finish(&mut self, role: ChatSurfaceRole, project_id: &str, attempt: u64) {
@@ -488,7 +568,7 @@ impl ManagerMaterializerCtx {
         role: ChatSurfaceRole,
         project_id: &str,
         origin_persisted: PersistedManagerTarget,
-        origin_draft: String,
+        origin_draft: OriginDraftSnapshot,
         settings: Option<ManagerConversationSettingsDto>,
     ) -> Option<(u64, MaterializationHandle)> {
         self.tracker
@@ -519,10 +599,39 @@ impl ManagerMaterializerCtx {
             .flatten()
     }
 
-    pub(super) fn detach_for_new_chat(self, role: ChatSurfaceRole, project_id: &str) -> bool {
+    pub(super) fn detach_for_new_chat(
+        self,
+        role: ChatSurfaceRole,
+        project_id: &str,
+    ) -> Option<u64> {
         self.tracker
             .try_update_value(|tracker| tracker.detach_for_new_chat(role, project_id))
-            .unwrap_or(false)
+            .flatten()
+    }
+
+    pub(super) fn record_detached_attachments(
+        self,
+        attempt: u64,
+        attachments: Vec<PersistedStagedAttachment>,
+    ) {
+        if self
+            .tracker
+            .try_update_value(|tracker| tracker.record_detached_attachments(attempt, attachments))
+            .is_none()
+        {
+            web_sys::console::debug_1(&wasm_bindgen::JsValue::from_str(
+                "manager materializer disposed",
+            ));
+        }
+    }
+
+    pub(super) fn take_detached_attachments(
+        self,
+        attempt: u64,
+    ) -> Option<Vec<PersistedStagedAttachment>> {
+        self.tracker
+            .try_update_value(|tracker| tracker.take_detached_attachments(attempt))
+            .flatten()
     }
 
     pub(super) fn finish(self, role: ChatSurfaceRole, project_id: &str, attempt: u64) {
@@ -573,8 +682,9 @@ mod tests {
     use super::{
         ComposerDraftContent, ComposerFocusTransition, MaterializationCompletion,
         MaterializationOutcome, MaterializationOwner, MaterializationTracker, NewChatActivityBlock,
-        append_conversation_to_snapshot, apply_materialized_conversation_to_snapshot,
-        merge_failed_send_draft, plan_draft_migration, plan_materialization_completion,
+        OriginDraftSnapshot, append_conversation_to_snapshot,
+        apply_materialized_conversation_to_snapshot, merge_draft_quotes, merge_failed_send_draft,
+        plan_draft_migration, plan_materialization_completion, plan_quotes_migration,
         plan_unmounted_send_persistence, should_materialize_on_blur,
     };
     use crate::chat_role::ChatSurfaceRole;
@@ -611,17 +721,47 @@ mod tests {
         };
         let typed = ComposerDraftContent {
             draft_text: "draft prompt",
+            has_quotes: false,
+            has_attachments: false,
         };
         let blank = ComposerDraftContent {
             draft_text: "   \n\t ",
+            has_quotes: false,
+            has_attachments: false,
         };
-        let empty = ComposerDraftContent { draft_text: "" };
+        let empty = ComposerDraftContent {
+            draft_text: "",
+            has_quotes: false,
+            has_attachments: false,
+        };
+        let with_quote_only = ComposerDraftContent {
+            draft_text: "",
+            has_quotes: true,
+            has_attachments: false,
+        };
+        let with_attachment_only = ComposerDraftContent {
+            draft_text: "",
+            has_quotes: false,
+            has_attachments: true,
+        };
 
         assert!(should_materialize_on_blur(
             Some(&new_key),
             ComposerFocusTransition::LeftComposer,
             NewChatActivityBlock::None,
             typed,
+        ));
+        assert!(should_materialize_on_blur(
+            Some(&new_key),
+            ComposerFocusTransition::LeftComposer,
+            NewChatActivityBlock::None,
+            with_quote_only,
+        ));
+        assert!(should_materialize_on_blur(
+            Some(&new_key),
+            ComposerFocusTransition::LeftComposer,
+            NewChatActivityBlock::None,
+            with_attachment_only,
         ));
         assert!(!should_materialize_on_blur(
             Some(&new_key),
@@ -880,6 +1020,26 @@ mod tests {
     }
 
     #[test]
+    fn plan_quotes_migration_and_merge_deduplicate_without_clobbering_target() {
+        let live = vec![String::from("q1"), String::from("q2")];
+        let stored = vec![String::from("stored")];
+        let existing = vec![String::from("already")];
+        assert_eq!(
+            plan_quotes_migration(Some(&live), &stored, &[]),
+            Some(live.clone())
+        );
+        assert_eq!(plan_quotes_migration(None, &stored, &[]), Some(stored));
+        assert_eq!(plan_quotes_migration(None, &live, &existing), None);
+        assert_eq!(
+            merge_draft_quotes(
+                &live,
+                &[String::from("q2"), String::from("q3"), String::new()]
+            ),
+            vec!["q1", "q2", "q3"]
+        );
+    }
+
+    #[test]
     fn materialization_tracker_deduplicates_blurs_and_coordinates_join_detach_and_send() {
         let mut tracker = MaterializationTracker::default();
         let role = ChatSurfaceRole::Manager;
@@ -887,7 +1047,10 @@ mod tests {
             role,
             "proj-1",
             PersistedManagerTarget::NewChat,
-            String::from("first draft"),
+            OriginDraftSnapshot {
+                text: String::from("first draft"),
+                quotes: vec![String::from("quoted line")],
+            },
             None,
         );
         assert!(started.is_some());
@@ -899,7 +1062,10 @@ mod tests {
                     role,
                     "proj-1",
                     PersistedManagerTarget::NewChat,
-                    String::from("dup"),
+                    OriginDraftSnapshot {
+                        text: String::from("dup"),
+                        ..OriginDraftSnapshot::default()
+                    },
                     None,
                 )
                 .is_none()
@@ -918,7 +1084,8 @@ mod tests {
         let Some(mut joined) = joined else {
             return;
         };
-        assert_eq!(joined.origin_draft, "first draft");
+        assert_eq!(joined.origin_draft.text, "first draft");
+        assert_eq!(joined.origin_draft.quotes, vec!["quoted line"]);
 
         let waiter = tracker.claim_for_send(role, "proj-1");
         assert!(waiter.is_some());
@@ -963,7 +1130,10 @@ mod tests {
             role,
             "proj-1",
             PersistedManagerTarget::NewChat,
-            String::from("draft one"),
+            OriginDraftSnapshot {
+                text: String::from("draft one"),
+                ..OriginDraftSnapshot::default()
+            },
             None,
         ) else {
             return;
@@ -980,15 +1150,21 @@ mod tests {
         };
         assert_ne!(first_join.join_id, second_join.join_id);
 
-        assert!(tracker.detach_for_new_chat(role, "proj-1"));
+        assert_eq!(
+            tracker.detach_for_new_chat(role, "proj-1"),
+            Some(attempt_one)
+        );
         assert!(!tracker.is_in_flight(role, "proj-1"));
-        assert!(!tracker.detach_for_new_chat(role, "proj-1"));
+        assert_eq!(tracker.detach_for_new_chat(role, "proj-1"), None);
 
         let second_attempt = tracker.begin(
             role,
             "proj-1",
             PersistedManagerTarget::NewChat,
-            String::from("draft two"),
+            OriginDraftSnapshot {
+                text: String::from("draft two"),
+                ..OriginDraftSnapshot::default()
+            },
             None,
         );
         assert!(second_attempt.is_some());

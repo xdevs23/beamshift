@@ -47,8 +47,9 @@ use crate::api::{self, ClientApiError};
 use crate::attachment_blocks::QueuedAttachmentBadges;
 use crate::chat_role::ChatSurfaceRole;
 use crate::client_state::{
-    ManagerModelPrefs, PersistedManagerTarget, ProjectUiState, SessionsMode, load_chat_draft,
-    save_chat_draft,
+    ChatDraftKey, ManagerModelPrefs, PersistedManagerTarget, ProjectUiState, SessionsMode,
+    clear_chat_draft, load_chat_draft, load_chat_draft_extras, save_chat_draft,
+    update_chat_draft_extras,
 };
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
@@ -67,8 +68,9 @@ pub use crate::manager::new_chat::ManagerMaterializerCtx;
 use crate::manager::new_chat::{
     ComposerDraftContent, ComposerFocusTransition, MaterializationCompletion,
     MaterializationOutcome, MaterializationOwner, MaterializationWaiter, NewChatActivityBlock,
-    append_conversation_to_snapshot, apply_materialized_conversation_to_snapshot,
-    merge_failed_send_draft, migrate_new_chat_draft_storage, plan_materialization_completion,
+    OriginDraftSnapshot, append_conversation_to_snapshot,
+    apply_materialized_conversation_to_snapshot, merge_draft_quotes, merge_failed_send_draft,
+    migrate_new_chat_draft_storage, plan_materialization_completion,
     plan_unmounted_send_persistence, should_materialize_on_blur,
 };
 use crate::manager::owning_vm::OwningVmControlCtx;
@@ -146,6 +148,12 @@ impl ThreadTarget {
 struct DraftKey {
     project_id: String,
     conversation_id: Option<i64>,
+}
+
+impl DraftKey {
+    fn to_chat_key(&self, role: ChatSurfaceRole) -> ChatDraftKey {
+        ChatDraftKey::new(role, self.project_id.clone(), self.conversation_id)
+    }
 }
 
 struct SelectionListenerGuard {
@@ -249,7 +257,6 @@ struct ResetTargets {
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     set_stopping: WriteSignal<bool>,
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
-    quotes: RwSignal<Vec<String>>,
     attachments: StagedAttachmentController,
     open_popover: RwSignal<ComposerPopover>,
     command_error: RwSignal<Option<String>>,
@@ -436,8 +443,10 @@ fn resolve_initial_session_state(
     if let Some(req) = initial_launch {
         if !initial_pid.is_empty() {
             ProjectUiState::update(initial_pid, |state| state.set_chat_new_chat(role));
-            if materializer.detach_for_new_chat(role, initial_pid) {
-                save_chat_draft(role, initial_pid, None, "");
+            if let Some(attempt) = materializer.detach_for_new_chat(role, initial_pid) {
+                let detached = load_chat_draft_extras(role, initial_pid, None).attachments;
+                clear_chat_draft(role, initial_pid, None);
+                materializer.record_detached_attachments(attempt, detached);
             }
         }
         return (ThreadTarget::NewChat, req.worktree, launch_ctx);
@@ -640,7 +649,6 @@ impl ActionCtx {
             set_snapshot: self.set_snapshot,
             set_stopping: self.set_stopping,
             awaiting_run_snapshot: self.awaiting_run_snapshot,
-            quotes: self.composer.quotes,
             attachments: self.composer.attachments,
             open_popover: self.composer.open_popover,
             command_error: self.composer.command_error,
@@ -687,6 +695,8 @@ impl ActionCtx {
             self.role,
             self.draft_key,
             self.composer.draft_text,
+            self.composer.quotes,
+            self.composer.attachments,
             self.deleting_targets,
             self.deleted_conversations,
         );
@@ -1743,11 +1753,20 @@ fn try_switch_thread_target(
 fn enter_new_chat(ctx: &ActionCtx, pid: &str, worktree: WorktreeChoice) {
     if !pid.is_empty() {
         ProjectUiState::update(pid, |state| state.set_chat_new_chat(ctx.role));
-        if ctx.materializer.detach_for_new_chat(ctx.role, pid) {
+        if let Some(attempt) = ctx.materializer.detach_for_new_chat(ctx.role, pid) {
+            let new_key = ChatDraftKey::new(ctx.role, pid, None);
             save_chat_draft(ctx.role, pid, None, "");
+            update_chat_draft_extras(ctx.role, pid, None, |extras| {
+                extras.quotes.clear();
+            });
             ctx.composer.draft_text.set(String::new());
             ctx.composer.quotes.set(Vec::new());
-            ctx.composer.attachments.clear();
+            let parked = ctx
+                .composer
+                .attachments
+                .park_bucket_for_materialization(&new_key, attempt);
+            ctx.materializer
+                .record_detached_attachments(attempt, parked);
         }
     }
     ctx.pending_worktree.set(worktree);
@@ -1799,7 +1818,6 @@ fn setup_project_reset_and_launch(
                 pending.clear();
                 had_entries
             });
-            targets.quotes.set(Vec::new());
             targets.attachments.reset_for_project_switch(&pid);
             targets.open_popover.set(ComposerPopover::None);
             targets.command_error.set(None);
@@ -2394,6 +2412,8 @@ fn setup_draft_sync(
     role: ChatSurfaceRole,
     draft_key: Memo<Option<DraftKey>>,
     draft_text: RwSignal<String>,
+    quotes: RwSignal<Vec<String>>,
+    attachments: StagedAttachmentController,
     deleting_targets: RwSignal<HashSet<(String, i64)>>,
     deleted_conversations: RwSignal<HashSet<(String, i64)>>,
 ) {
@@ -2401,16 +2421,27 @@ fn setup_draft_sync(
         let current_key = draft_key.get();
         let prev_key = loaded_key.flatten();
         if current_key != prev_key {
-            let next_text = current_key.as_ref().map_or_else(String::new, |key| {
-                load_chat_draft(role, &key.project_id, key.conversation_id)
-            });
+            let (next_text, next_quotes) = current_key.as_ref().map_or_else(
+                || (String::new(), Vec::new()),
+                |key| {
+                    let text = load_chat_draft(role, &key.project_id, key.conversation_id);
+                    let extras = load_chat_draft_extras(role, &key.project_id, key.conversation_id);
+                    (text, extras.quotes)
+                },
+            );
             if draft_text.get_untracked() != next_text {
                 draft_text.set(next_text);
             }
+            if quotes.get_untracked() != next_quotes {
+                quotes.set(next_quotes);
+            }
+            attachments.switch_chat_bucket(current_key.as_ref().map(|key| key.to_chat_key(role)));
             draft_text.track();
+            quotes.track();
             return current_key;
         }
         let text = draft_text.get();
+        let current_quotes = quotes.get();
         if let Some(key) = &current_key {
             let blocked_by_delete = key.conversation_id.is_some_and(|cid| {
                 is_conversation_deleting_or_deleted(
@@ -2422,6 +2453,9 @@ fn setup_draft_sync(
             });
             if !blocked_by_delete {
                 save_chat_draft(role, &key.project_id, key.conversation_id, &text);
+                update_chat_draft_extras(role, &key.project_id, key.conversation_id, |extras| {
+                    extras.quotes = current_quotes;
+                });
             }
         }
         current_key
@@ -2960,14 +2994,17 @@ impl ActionCtx {
                             }
                         }
                         if !resp.demoted_attachments.is_empty() {
-                            if !conv_deleted && same_project && same_conversation {
-                                composer
-                                    .attachments
-                                    .prepend_server_attachments(&pid, resp.demoted_attachments);
-                            } else {
+                            if conv_deleted {
                                 composer
                                     .attachments
                                     .discard_server_attachments(&pid, resp.demoted_attachments);
+                            } else {
+                                let stop_chat_key = stop_key.to_chat_key(role);
+                                composer.attachments.prepend_server_attachments_for(
+                                    &stop_chat_key,
+                                    &pid,
+                                    resp.demoted_attachments,
+                                );
                             }
                         }
                         if same_project && !set_local_refresh.is_disposed() {
@@ -3483,6 +3520,69 @@ impl ActionCtx {
     }
 }
 
+fn migrate_moved_conversation_draft(
+    ctx: &ActionCtx,
+    source_pid: &str,
+    source_conv_id: i64,
+    target_pid: &str,
+    target_conv_id: i64,
+    demoted_messages: &[String],
+    demoted_attachments: Vec<beamshift_contracts::ManagerAttachmentUploadResponse>,
+) -> bool {
+    let source_key = DraftKey {
+        project_id: source_pid.to_owned(),
+        conversation_id: Some(source_conv_id),
+    };
+    let source_chat_key = source_key.to_chat_key(ctx.role);
+    let target_chat_key = ChatDraftKey::new(ctx.role, target_pid, Some(target_conv_id));
+    let on_source = ctx.draft_key.try_get_untracked().flatten().as_ref() == Some(&source_key);
+    let existing_draft = if on_source {
+        ctx.composer
+            .draft_text
+            .try_get_untracked()
+            .unwrap_or_else(|| load_chat_draft(ctx.role, source_pid, Some(source_conv_id)))
+    } else {
+        load_chat_draft(ctx.role, source_pid, Some(source_conv_id))
+    };
+    let existing_quotes = if on_source {
+        ctx.composer.quotes.try_get_untracked().unwrap_or_else(|| {
+            load_chat_draft_extras(ctx.role, source_pid, Some(source_conv_id)).quotes
+        })
+    } else {
+        load_chat_draft_extras(ctx.role, source_pid, Some(source_conv_id)).quotes
+    };
+    let merged_draft = merge_moved_draft(&existing_draft, demoted_messages);
+    if !merged_draft.is_empty() {
+        save_chat_draft(ctx.role, target_pid, Some(target_conv_id), &merged_draft);
+    }
+    if !existing_quotes.is_empty() {
+        update_chat_draft_extras(ctx.role, target_pid, Some(target_conv_id), |extras| {
+            extras.quotes = merge_draft_quotes(&existing_quotes, &extras.quotes);
+        });
+    }
+    let discarded_draft_attachments = if source_pid == target_pid {
+        ctx.composer.attachments.migrate_chat_bucket(
+            &source_chat_key,
+            &target_chat_key,
+            true,
+            false,
+        );
+        false
+    } else {
+        ctx.composer
+            .attachments
+            .has_any_for_chat_key(&source_chat_key)
+    };
+    if !demoted_attachments.is_empty() {
+        ctx.composer.attachments.prepend_server_attachments_for(
+            &target_chat_key,
+            target_pid,
+            demoted_attachments,
+        );
+    }
+    discarded_draft_attachments
+}
+
 fn apply_transferred_conversation(
     ctx: &ActionCtx,
     dictation: ManagerDictation,
@@ -3504,37 +3604,16 @@ fn apply_transferred_conversation(
             .maybe_update(|deleted| deleted.remove(&(target_pid.clone(), target_conv_id)));
     }
 
-    if completed.mode == TransferMode::Move {
-        let source_key = DraftKey {
-            project_id: source_pid.clone(),
-            conversation_id: Some(completed.source_conv_id),
-        };
-        let existing_draft =
-            if ctx.draft_key.try_get_untracked().flatten().as_ref() == Some(&source_key) {
-                ctx.composer
-                    .draft_text
-                    .try_get_untracked()
-                    .unwrap_or_else(|| {
-                        load_chat_draft(ctx.role, &source_pid, Some(completed.source_conv_id))
-                    })
-            } else {
-                load_chat_draft(ctx.role, &source_pid, Some(completed.source_conv_id))
-            };
-        let merged_draft = merge_moved_draft(&existing_draft, &completed.demoted_messages);
-        if !merged_draft.is_empty() {
-            save_chat_draft(ctx.role, &target_pid, Some(target_conv_id), &merged_draft);
-        }
-        if !completed.demoted_attachments.is_empty() {
-            if completed.should_navigate {
-                ctx.composer
-                    .attachments
-                    .prepend_server_attachments(&target_pid, completed.demoted_attachments);
-            } else {
-                ctx.composer
-                    .attachments
-                    .discard_server_attachments(&target_pid, completed.demoted_attachments);
-            }
-        }
+    let discarded_draft_attachments = if completed.mode == TransferMode::Move {
+        let discarded = migrate_moved_conversation_draft(
+            ctx,
+            &source_pid,
+            completed.source_conv_id,
+            &target_pid,
+            target_conv_id,
+            &completed.demoted_messages,
+            completed.demoted_attachments,
+        );
         apply_deleted_conversation(
             ctx,
             dictation,
@@ -3543,7 +3622,10 @@ fn apply_transferred_conversation(
             current_pid == source_pid,
             true,
         );
-    }
+        discarded
+    } else {
+        false
+    };
 
     if completed.should_navigate {
         ProjectUiState::update(&target_pid, |state| {
@@ -3582,6 +3664,11 @@ fn apply_transferred_conversation(
     }
 
     let toast = match completed.mode {
+        TransferMode::Move if discarded_draft_attachments => {
+            format!(
+                "Moved Chat #{target_conv_id} to {target_name} — draft attachments aren't carried across projects"
+            )
+        }
         TransferMode::Move => format!("Moved Chat #{target_conv_id} to {target_name}"),
         TransferMode::Fork => format!("Forked Chat #{target_conv_id} to {target_name}"),
     };
@@ -3629,7 +3716,11 @@ fn apply_deleted_conversation(
         ctx.deleted_conversations
             .maybe_update(|deleted| deleted.insert((pid.to_owned(), cid)));
     }
-    save_chat_draft(ctx.role, pid, Some(cid), "");
+    let deleted_chat_key = ChatDraftKey::new(ctx.role, pid, Some(cid));
+    ctx.composer
+        .attachments
+        .delete_chat_bucket(&deleted_chat_key);
+    clear_chat_draft(ctx.role, pid, Some(cid));
     if !ctx.awaiting_run_snapshot.is_disposed() {
         ctx.awaiting_run_snapshot
             .maybe_update(|pending| pending.remove(&(pid.to_owned(), cid)));
@@ -3668,7 +3759,6 @@ fn apply_deleted_conversation(
         dictation.cancel();
         ctx.composer.draft_text.set(String::new());
         ctx.composer.quotes.set(Vec::new());
-        ctx.composer.attachments.clear();
         ctx.composer.open_popover.set(ComposerPopover::None);
         ctx.composer.command_error.set(None);
         ctx.quote_popover.set(None);
@@ -3773,9 +3863,12 @@ fn join_in_flight_materialization(ctx: &ActionCtx, pid: &str) {
             apply_materialized_conversation(
                 &ctx,
                 &pid,
-                origin_epoch,
-                origin_persisted,
-                &joined.origin_draft,
+                &MaterializationOrigin {
+                    attempt: joined.attempt,
+                    epoch: origin_epoch,
+                    persisted: origin_persisted,
+                    draft: &joined.origin_draft,
+                },
                 conversation,
                 joined.settings,
             );
@@ -3882,10 +3975,18 @@ fn materialize_new_chat(
     let Some(draft) = ctx.composer.draft_text.try_get_untracked() else {
         return;
     };
+    let Some(quotes) = ctx.composer.quotes.try_get_untracked() else {
+        return;
+    };
+    let has_attachments = ctx.composer.attachments.has_ready_untracked();
     let Some(block) = current_new_chat_block(ctx, dictation, &pid) else {
         return;
     };
-    let content = ComposerDraftContent { draft_text: &draft };
+    let content = ComposerDraftContent {
+        draft_text: &draft,
+        has_quotes: !quotes.is_empty(),
+        has_attachments,
+    };
     if !should_materialize_on_blur(draft_key.as_ref(), focus, block, content) {
         return;
     }
@@ -3897,16 +3998,25 @@ fn materialize_new_chat(
         return;
     };
     let origin_persisted = origin_thread.to_persisted();
+    let origin_snapshot = OriginDraftSnapshot {
+        text: draft.clone(),
+        quotes: quotes.clone(),
+    };
     let Some((attempt, handle)) = ctx.materializer.begin(
         ctx.role,
         &pid,
         origin_persisted,
-        draft.clone(),
+        origin_snapshot.clone(),
         settings.clone(),
     ) else {
         return;
     };
     save_chat_draft(ctx.role, &pid, None, &draft);
+    if !quotes.is_empty() {
+        update_chat_draft_extras(ctx.role, &pid, None, |extras| {
+            extras.quotes = quotes;
+        });
+    }
     let ctx = *ctx;
     spawn_local(async move {
         let outcome = api::create_conversation(ctx.role, &pid, &req).await;
@@ -3919,9 +4029,12 @@ fn materialize_new_chat(
                     apply_materialized_conversation(
                         &ctx,
                         &pid,
-                        origin_epoch,
-                        origin_persisted,
-                        &draft,
+                        &MaterializationOrigin {
+                            attempt,
+                            epoch: origin_epoch,
+                            persisted: origin_persisted,
+                            draft: &origin_snapshot,
+                        },
                         created,
                         settings,
                     );
@@ -3929,6 +4042,14 @@ fn materialize_new_chat(
             }
             Err(err) => {
                 handle.fail();
+                let detached = ctx.materializer.take_detached_attachments(attempt);
+                ctx.composer
+                    .attachments
+                    .discard_detached_materialization_bucket(
+                        &pid,
+                        attempt,
+                        detached.as_deref().unwrap_or(&[]),
+                    );
                 web_sys::console::warn_1(&JsValue::from_str(&format!(
                     "new chat materialization failed: {err}"
                 )));
@@ -3937,16 +4058,72 @@ fn materialize_new_chat(
     });
 }
 
-fn apply_materialized_conversation(
+fn activate_materialized_in_view(
     ctx: &ActionCtx,
     pid: &str,
-    origin_epoch: u64,
-    origin_persisted: PersistedManagerTarget,
-    origin_draft: &str,
+    origin_draft: &OriginDraftSnapshot,
     created: ManagerConversationDto,
     settings: Option<ManagerConversationSettingsDto>,
 ) {
     let created_id = created.id;
+    let created_worktree_id = created.worktree_id.clone();
+    let from_chat_key = ChatDraftKey::new(ctx.role, pid, None);
+    let to_chat_key = ChatDraftKey::new(ctx.role, pid, Some(created_id));
+    let live_draft = ctx.composer.draft_text.try_get_untracked();
+    let live_quotes = ctx.composer.quotes.try_get_untracked();
+    migrate_new_chat_draft_storage(
+        ctx.role,
+        pid,
+        created_id,
+        live_draft.as_deref(),
+        live_quotes.as_deref(),
+        origin_draft,
+        true,
+    );
+    ctx.composer
+        .attachments
+        .migrate_chat_bucket(&from_chat_key, &to_chat_key, true, true);
+    ProjectUiState::update(pid, |state| {
+        state.set_chat_conversation_id(ctx.role, Some(created_id));
+    });
+    ctx.materializer
+        .mark_materialized_transition(ctx.role, created_id);
+    if !ctx.set_snapshot.is_disposed() {
+        ctx.set_snapshot.update(|snap| {
+            apply_materialized_conversation_to_snapshot(snap, created, settings);
+        });
+    }
+    let prev_epoch = ctx.thread_epoch.try_get_untracked().unwrap_or(0);
+    if !ctx.materialized_from_epoch.is_disposed() {
+        ctx.materialized_from_epoch
+            .set_value(Some((pid.to_owned(), prev_epoch, created_id)));
+    }
+    switch_thread_target(
+        ctx.thread_target,
+        ctx.thread_epoch,
+        ThreadTarget::Selected(created_id),
+    );
+    reconcile_materialized_worktree(ctx, pid, created_id, created_worktree_id.as_deref());
+}
+
+struct MaterializationOrigin<'a> {
+    attempt: u64,
+    epoch: u64,
+    persisted: PersistedManagerTarget,
+    draft: &'a OriginDraftSnapshot,
+}
+
+fn apply_materialized_conversation(
+    ctx: &ActionCtx,
+    pid: &str,
+    origin: &MaterializationOrigin<'_>,
+    created: ManagerConversationDto,
+    settings: Option<ManagerConversationSettingsDto>,
+) {
+    let created_id = created.id;
+    let from_chat_key = ChatDraftKey::new(ctx.role, pid, None);
+    let to_chat_key = ChatDraftKey::new(ctx.role, pid, Some(created_id));
+    let detached = ctx.materializer.take_detached_attachments(origin.attempt);
     let live_project = ctx.thread.project_id.try_get_untracked();
     let live_target = ctx.thread_target.try_get_untracked();
     let live_epoch = ctx.thread_epoch.try_get_untracked();
@@ -3954,48 +4131,15 @@ fn apply_materialized_conversation(
 
     match plan_materialization_completion(
         pid,
-        origin_epoch,
-        origin_persisted,
+        origin.epoch,
+        origin.persisted,
         live_project.as_deref(),
         live_target,
         live_epoch,
         saved_persisted,
     ) {
         MaterializationCompletion::ActivateInView => {
-            let created_worktree_id = created.worktree_id.clone();
-            let live_draft = ctx.composer.draft_text.try_get_untracked();
-            migrate_new_chat_draft_storage(
-                ctx.role,
-                pid,
-                created_id,
-                live_draft.as_deref(),
-                origin_draft,
-                true,
-            );
-            ProjectUiState::update(pid, |state| {
-                state.set_chat_conversation_id(ctx.role, Some(created_id));
-            });
-            ctx.materializer
-                .mark_materialized_transition(ctx.role, created_id);
-            if !ctx.set_snapshot.is_disposed() {
-                ctx.set_snapshot.update(|snap| {
-                    apply_materialized_conversation_to_snapshot(snap, created, settings);
-                });
-            }
-            let prev_epoch = ctx.thread_epoch.try_get_untracked().unwrap_or(0);
-            if !ctx.materialized_from_epoch.is_disposed() {
-                ctx.materialized_from_epoch.set_value(Some((
-                    pid.to_owned(),
-                    prev_epoch,
-                    created_id,
-                )));
-            }
-            switch_thread_target(
-                ctx.thread_target,
-                ctx.thread_epoch,
-                ThreadTarget::Selected(created_id),
-            );
-            reconcile_materialized_worktree(ctx, pid, created_id, created_worktree_id.as_deref());
+            activate_materialized_in_view(ctx, pid, origin.draft, created, settings);
         }
         MaterializationCompletion::KeepCurrentView {
             clear_new_chat_slot,
@@ -4005,9 +4149,27 @@ fn apply_materialized_conversation(
                 pid,
                 created_id,
                 None,
-                origin_draft,
+                None,
+                origin.draft,
                 clear_new_chat_slot,
             );
+            if clear_new_chat_slot {
+                ctx.composer.attachments.migrate_chat_bucket(
+                    &from_chat_key,
+                    &to_chat_key,
+                    true,
+                    false,
+                );
+            } else if let Some(detached_items) = detached {
+                ctx.composer
+                    .attachments
+                    .migrate_detached_materialization_bucket(
+                        pid,
+                        origin.attempt,
+                        &to_chat_key,
+                        &detached_items,
+                    );
+            }
             if !ctx.set_snapshot.is_disposed() {
                 ctx.set_snapshot.update(|snap| {
                     append_conversation_to_snapshot(snap, created);
@@ -4021,7 +4183,33 @@ fn apply_materialized_conversation(
         MaterializationCompletion::PersistDetached {
             update_persisted_target,
         } => {
-            migrate_new_chat_draft_storage(ctx.role, pid, created_id, None, origin_draft, true);
+            let clear_new_chat_slot = detached.is_none();
+            migrate_new_chat_draft_storage(
+                ctx.role,
+                pid,
+                created_id,
+                None,
+                None,
+                origin.draft,
+                clear_new_chat_slot,
+            );
+            if let Some(detached_items) = detached {
+                ctx.composer
+                    .attachments
+                    .migrate_detached_materialization_bucket(
+                        pid,
+                        origin.attempt,
+                        &to_chat_key,
+                        &detached_items,
+                    );
+            } else {
+                ctx.composer.attachments.migrate_chat_bucket(
+                    &from_chat_key,
+                    &to_chat_key,
+                    true,
+                    false,
+                );
+            }
             if update_persisted_target {
                 ProjectUiState::update(pid, |state| {
                     state.set_chat_conversation_id(ctx.role, Some(created_id));
@@ -4171,10 +4359,13 @@ fn dispatch_message_from_composer(
     let req = build_send_request(&ctx, target_conv_id, content, attachment_ids);
     let session_worktree_fields = capture_session_worktree_fields(&ctx, target_conv_id);
     ctx.composer.draft_text.set(String::new());
+    ctx.composer.quotes.set(Vec::new());
     if let Some(key) = &origin_draft_key {
         save_chat_draft(ctx.role, &key.project_id, key.conversation_id, "");
+        update_chat_draft_extras(ctx.role, &key.project_id, key.conversation_id, |extras| {
+            extras.quotes.clear();
+        });
     }
-    ctx.composer.quotes.set(Vec::new());
     ctx.sending_targets
         .maybe_update(|pending| pending.insert((pid.clone(), origin_thread)));
     ctx.composer.open_popover.set(ComposerPopover::None);
@@ -4582,19 +4773,20 @@ fn handle_send_error(
                 cid,
             )
         });
-    if origin_deleted {
+    let verify_key = if origin_deleted {
         if let Some(attachments) = saved.attachments {
             attachments.discard_on_server();
         }
+        None
     } else if let Some(created) = origin.materialized.take() {
-        restore_failed_send_into_materialized(
+        Some(restore_failed_send_into_materialized(
             ctx,
             &origin,
             same_project,
             still_on_origin,
             created,
             saved,
-        );
+        ))
     } else {
         restore_failed_send_draft(
             ctx.role,
@@ -4602,7 +4794,12 @@ fn handle_send_error(
             still_on_origin,
             origin.draft_key,
             saved,
-        );
+        )
+    };
+    if err.is_server_code(404, "attachment_not_found")
+        && let Some(key) = verify_key
+    {
+        ctx.composer.attachments.verify_bucket_attachments(&key);
     }
     if still_on_origin
         && !origin_deleted
@@ -4640,43 +4837,96 @@ fn restore_failed_send_into_materialized(
     still_on_origin: bool,
     created: ManagerConversationDto,
     saved: SavedComposerInput,
-) {
+) -> ChatDraftKey {
+    if still_on_origin {
+        restore_failed_send_into_materialized_in_view(ctx, origin.project_id, created, saved)
+    } else {
+        restore_failed_send_into_materialized_detached(ctx, origin, same_project, created, saved)
+    }
+}
+
+fn restore_failed_send_into_materialized_in_view(
+    ctx: &ActionCtx,
+    pid: &str,
+    created: ManagerConversationDto,
+    saved: SavedComposerInput,
+) -> ChatDraftKey {
+    let created_id = created.id;
+    let from_chat_key = ChatDraftKey::new(ctx.role, pid, None);
+    let target_chat_key = ChatDraftKey::new(ctx.role, pid, Some(created_id));
+
+    let live_draft = ctx
+        .composer
+        .draft_text
+        .try_get_untracked()
+        .unwrap_or_else(|| load_chat_draft(ctx.role, pid, None));
+    let merged = merge_failed_send_draft(&saved.draft, &live_draft);
+    let existing_target = load_chat_draft(ctx.role, pid, Some(created_id));
+    let target_draft = merge_failed_send_draft(&existing_target, &merged);
+    if !target_draft.is_empty() {
+        save_chat_draft(ctx.role, pid, Some(created_id), &target_draft);
+    }
+    save_chat_draft(ctx.role, pid, None, "");
+
+    let live_quotes = ctx
+        .composer
+        .quotes
+        .try_get_untracked()
+        .unwrap_or_else(|| load_chat_draft_extras(ctx.role, pid, None).quotes);
+    let merged_quotes = merge_draft_quotes(&saved.quotes, &live_quotes);
+    let existing_target_quotes = load_chat_draft_extras(ctx.role, pid, Some(created_id)).quotes;
+    let target_quotes = merge_draft_quotes(&existing_target_quotes, &merged_quotes);
+    update_chat_draft_extras(ctx.role, pid, Some(created_id), |extras| {
+        extras.quotes.clone_from(&target_quotes);
+    });
+    update_chat_draft_extras(ctx.role, pid, None, |extras| {
+        extras.quotes.clear();
+    });
+
+    ctx.composer
+        .attachments
+        .migrate_chat_bucket(&from_chat_key, &target_chat_key, true, true);
+    if let Some(staged) = saved.attachments {
+        ctx.composer
+            .attachments
+            .restore_after_failed_send_for(&target_chat_key, staged);
+    }
+
+    ProjectUiState::update(pid, |state| {
+        state.set_chat_conversation_id(ctx.role, Some(created_id));
+    });
+    ctx.materializer
+        .mark_materialized_transition(ctx.role, created_id);
+    if !ctx.set_snapshot.is_disposed() {
+        ctx.set_snapshot.update(|snap| {
+            apply_materialized_conversation_to_snapshot(snap, created, None);
+        });
+    }
+    switch_thread_target(
+        ctx.thread_target,
+        ctx.thread_epoch,
+        ThreadTarget::Selected(created_id),
+    );
+    if !target_draft.is_empty() {
+        drop(ctx.composer.draft_text.try_set(target_draft));
+    }
+    if !target_quotes.is_empty() {
+        drop(ctx.composer.quotes.try_set(target_quotes));
+    }
+    target_chat_key
+}
+
+fn restore_failed_send_into_materialized_detached(
+    ctx: &ActionCtx,
+    origin: &SendOrigin<'_>,
+    same_project: bool,
+    created: ManagerConversationDto,
+    saved: SavedComposerInput,
+) -> ChatDraftKey {
     let pid = origin.project_id;
     let created_id = created.id;
-    if still_on_origin {
-        let live_draft = ctx
-            .composer
-            .draft_text
-            .try_get_untracked()
-            .unwrap_or_else(|| load_chat_draft(ctx.role, pid, None));
-        let merged = merge_failed_send_draft(&saved.draft, &live_draft);
-        let existing_target = load_chat_draft(ctx.role, pid, Some(created_id));
-        let target_draft = merge_failed_send_draft(&existing_target, &merged);
-        if !target_draft.is_empty() {
-            save_chat_draft(ctx.role, pid, Some(created_id), &target_draft);
-        }
-        save_chat_draft(ctx.role, pid, None, "");
-        ProjectUiState::update(pid, |state| {
-            state.set_chat_conversation_id(ctx.role, Some(created_id));
-        });
-        ctx.materializer
-            .mark_materialized_transition(ctx.role, created_id);
-        if !ctx.set_snapshot.is_disposed() {
-            ctx.set_snapshot.update(|snap| {
-                apply_materialized_conversation_to_snapshot(snap, created, None);
-            });
-        }
-        switch_thread_target(
-            ctx.thread_target,
-            ctx.thread_epoch,
-            ThreadTarget::Selected(created_id),
-        );
-        if !target_draft.is_empty() {
-            drop(ctx.composer.draft_text.try_set(target_draft));
-        }
-        restore_composer_extras_after_failed_send(&ctx.composer, saved.quotes, saved.attachments);
-        return;
-    }
+    let from_chat_key = ChatDraftKey::new(ctx.role, pid, None);
+    let target_chat_key = ChatDraftKey::new(ctx.role, pid, Some(created_id));
 
     let clear_new_chat_slot =
         !same_project || ctx.thread_target.try_get_untracked() != Some(ThreadTarget::NewChat);
@@ -4691,8 +4941,33 @@ fn restore_failed_send_into_materialized(
     if !target_draft.is_empty() {
         save_chat_draft(ctx.role, pid, Some(created_id), &target_draft);
     }
+
+    let pending_new_quotes = if clear_new_chat_slot {
+        load_chat_draft_extras(ctx.role, pid, None).quotes
+    } else {
+        Vec::new()
+    };
+    let merged_quotes = merge_draft_quotes(&saved.quotes, &pending_new_quotes);
+    let existing_target_quotes = load_chat_draft_extras(ctx.role, pid, Some(created_id)).quotes;
+    let target_quotes = merge_draft_quotes(&existing_target_quotes, &merged_quotes);
+    if !target_quotes.is_empty() {
+        update_chat_draft_extras(ctx.role, pid, Some(created_id), |extras| {
+            extras.quotes = target_quotes;
+        });
+    }
     if clear_new_chat_slot {
         save_chat_draft(ctx.role, pid, None, "");
+        update_chat_draft_extras(ctx.role, pid, None, |extras| {
+            extras.quotes.clear();
+        });
+        ctx.composer
+            .attachments
+            .migrate_chat_bucket(&from_chat_key, &target_chat_key, true, false);
+    }
+    if let Some(staged) = saved.attachments {
+        ctx.composer
+            .attachments
+            .restore_after_failed_send_for(&target_chat_key, staged);
     }
     if same_project {
         if !ctx.set_snapshot.is_disposed() {
@@ -4711,9 +4986,7 @@ fn restore_failed_send_into_materialized(
             }
         });
     }
-    if let Some(attachments) = saved.attachments {
-        attachments.discard_on_server();
-    }
+    target_chat_key
 }
 
 fn restore_failed_send_draft(
@@ -4722,46 +4995,58 @@ fn restore_failed_send_draft(
     still_on_origin: bool,
     origin_draft_key: Option<&DraftKey>,
     saved: SavedComposerInput,
-) {
+) -> Option<ChatDraftKey> {
     if still_on_origin {
-        restore_composer_after_failed_send(composer, saved);
-    } else {
-        if let Some(key) = origin_draft_key
-            && !saved.draft.is_empty()
-            && load_chat_draft(role, &key.project_id, key.conversation_id).is_empty()
-        {
-            save_chat_draft(role, &key.project_id, key.conversation_id, &saved.draft);
+        if let Some(cur_draft) = composer.draft_text.try_get_untracked() {
+            let merged = merge_failed_send_draft(&saved.draft, &cur_draft);
+            if merged != cur_draft {
+                drop(composer.draft_text.try_set(merged));
+            }
         }
-        if let Some(attachments) = saved.attachments {
-            attachments.discard_on_server();
+        if let Some(cur_quotes) = composer.quotes.try_get_untracked() {
+            let merged_quotes = merge_draft_quotes(&saved.quotes, &cur_quotes);
+            if merged_quotes != cur_quotes {
+                drop(composer.quotes.try_set(merged_quotes));
+            }
         }
+        if let Some(staged) = saved.attachments {
+            if let Some(key) = origin_draft_key {
+                let chat_key = key.to_chat_key(role);
+                composer
+                    .attachments
+                    .restore_after_failed_send_for(&chat_key, staged);
+                return Some(chat_key);
+            }
+            staged.discard_on_server();
+        }
+        return origin_draft_key.map(|key| key.to_chat_key(role));
     }
-}
 
-fn restore_composer_after_failed_send(composer: &ComposerSignals, saved: SavedComposerInput) {
-    if let Some(cur_draft) = composer.draft_text.try_get_untracked()
-        && cur_draft.trim().is_empty()
-        && !saved.draft.is_empty()
-    {
-        drop(composer.draft_text.try_set(saved.draft));
+    if let Some(key) = origin_draft_key {
+        let chat_key = key.to_chat_key(role);
+        if !saved.draft.is_empty() {
+            let existing = load_chat_draft(role, &key.project_id, key.conversation_id);
+            let merged = merge_failed_send_draft(&saved.draft, &existing);
+            if !merged.is_empty() {
+                save_chat_draft(role, &key.project_id, key.conversation_id, &merged);
+            }
+        }
+        if !saved.quotes.is_empty() {
+            update_chat_draft_extras(role, &key.project_id, key.conversation_id, |extras| {
+                extras.quotes = merge_draft_quotes(&saved.quotes, &extras.quotes);
+            });
+        }
+        if let Some(staged) = saved.attachments {
+            composer
+                .attachments
+                .restore_after_failed_send_for(&chat_key, staged);
+        }
+        return Some(chat_key);
     }
-    restore_composer_extras_after_failed_send(composer, saved.quotes, saved.attachments);
-}
-
-fn restore_composer_extras_after_failed_send(
-    composer: &ComposerSignals,
-    quotes: Vec<String>,
-    attachments: Option<StagedSendAttachments>,
-) {
-    if let Some(cur_quotes) = composer.quotes.try_get_untracked()
-        && cur_quotes.is_empty()
-        && !quotes.is_empty()
-    {
-        drop(composer.quotes.try_set(quotes));
+    if let Some(staged) = saved.attachments {
+        staged.discard_on_server();
     }
-    if let Some(staged) = attachments {
-        composer.attachments.restore_after_failed_send(staged);
-    }
+    None
 }
 
 fn build_withdraw_callback(
@@ -5648,5 +5933,60 @@ mod tests {
                 && req.branch.as_deref() == Some("feat/reconcile")
                 && req.create_worktree
         }));
+    }
+
+    #[test]
+    fn derive_draft_key_scopes_composer_state_per_project_and_conversation() {
+        use super::{DraftKey, derive_draft_key};
+
+        let root_owner = Owner::new();
+        root_owner.with(|| {
+            let pid = RwSignal::new(String::from("proj-1"));
+            let project_id = Memo::new(move |_| pid.get());
+            let thread_target = RwSignal::new(ThreadTarget::Selected(10));
+            let (snapshot, set_snapshot) = signal(Option::<ManagerConversationResponse>::None);
+            let draft_key = derive_draft_key(project_id, thread_target, snapshot);
+
+            assert_eq!(
+                draft_key.get_untracked(),
+                Some(DraftKey {
+                    project_id: String::from("proj-1"),
+                    conversation_id: Some(10),
+                })
+            );
+
+            thread_target.set(ThreadTarget::Selected(20));
+            assert_eq!(
+                draft_key.get_untracked(),
+                Some(DraftKey {
+                    project_id: String::from("proj-1"),
+                    conversation_id: Some(20),
+                })
+            );
+
+            thread_target.set(ThreadTarget::NewChat);
+            assert_eq!(
+                draft_key.get_untracked(),
+                Some(DraftKey {
+                    project_id: String::from("proj-1"),
+                    conversation_id: None,
+                })
+            );
+
+            thread_target.set(ThreadTarget::Latest);
+            assert_eq!(draft_key.get_untracked(), None);
+
+            set_snapshot.set(Some(sample_snapshot(42, None)));
+            assert_eq!(
+                draft_key.get_untracked(),
+                Some(DraftKey {
+                    project_id: String::from("proj-1"),
+                    conversation_id: Some(42),
+                })
+            );
+
+            pid.set(String::from("proj-2"));
+            assert_eq!(draft_key.get_untracked(), None);
+        });
     }
 }

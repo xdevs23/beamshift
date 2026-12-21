@@ -21,7 +21,8 @@ use crate::attachment_serving::{
     AttachmentDownloadQuery, ServeConfinedAttachmentError, serve_confined_attachment,
 };
 use crate::manager_attachments::{
-    ManagerAttachmentDeleteError, ManagerAttachmentStoreError, WORKSPACE_ATTACHMENTS_DIR,
+    ManagerAttachmentDeleteError, ManagerAttachmentResolveError, ManagerAttachmentStore,
+    ManagerAttachmentStoreError, WORKSPACE_ATTACHMENTS_DIR,
 };
 use crate::manager_vm::workspace_dir_for;
 use crate::routes::ServerContext;
@@ -37,6 +38,21 @@ impl FromRef<Arc<ServerContext>> for ManagerAttachmentServeState {
         Self {
             store: Arc::clone(&context.store),
             data_dir: context.data_dir.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ManagerStagedAttachmentServeState {
+    pub store: Arc<SqliteStore>,
+    pub manager_attachments: Arc<ManagerAttachmentStore>,
+}
+
+impl FromRef<Arc<ServerContext>> for ManagerStagedAttachmentServeState {
+    fn from_ref(context: &Arc<ServerContext>) -> Self {
+        Self {
+            store: Arc::clone(&context.store),
+            manager_attachments: Arc::clone(&context.manager_attachments),
         }
     }
 }
@@ -124,7 +140,7 @@ pub async fn upload_attachment(
             AttachmentNameHeaderError::Unreadable => ManagerAttachmentApiError::UnreadableFileName,
         })?;
     let project_id = ProjectId::new(project_id);
-    ensure_project_exists_async(&context, &project_id).await?;
+    ensure_project_exists_in_store(&context.store, &project_id).await?;
 
     let staged = context
         .manager_attachments
@@ -149,6 +165,96 @@ pub async fn upload_attachment(
         name: staged.name,
         size_bytes: staged.size_bytes,
     }))
+}
+
+pub async fn serve_staged_attachment(
+    State(state): State<ManagerStagedAttachmentServeState>,
+    AxumPath((project_id, attachment_id)): AxumPath<(String, String)>,
+    Query(query): Query<AttachmentDownloadQuery>,
+) -> Result<Response, ManagerAttachmentApiError> {
+    let project_id = ProjectId::new(project_id);
+    ensure_project_exists_in_store(&state.store, &project_id).await?;
+
+    let manager_attachments = Arc::clone(&state.manager_attachments);
+    let pid_for_open = project_id.clone();
+    let aid_for_open = attachment_id.clone();
+    let opened = task::spawn_blocking(move || {
+        manager_attachments.open_pending(&pid_for_open, &aid_for_open)
+    })
+    .await
+    .map_err(|err| {
+        error!(%err, "staged manager attachment open task failed");
+        ManagerAttachmentApiError::Storage
+    })?
+    .map_err(|err| match err {
+        ManagerAttachmentResolveError::InvalidProjectId
+        | ManagerAttachmentResolveError::InvalidAttachmentId { .. }
+        | ManagerAttachmentResolveError::DuplicateAttachmentId { .. }
+        | ManagerAttachmentResolveError::AttachmentNotFound { .. } => {
+            ManagerAttachmentApiError::AttachmentNotFound
+        }
+        ManagerAttachmentResolveError::UnexpectedDirectoryState { .. } => {
+            warn!(
+                %err,
+                project_id = project_id.as_str(),
+                attachment_id = attachment_id.as_str(),
+                "unexpected staged attachment directory state"
+            );
+            ManagerAttachmentApiError::AttachmentNotFound
+        }
+        ManagerAttachmentResolveError::Confined { source, .. } => match source {
+            ConfinedPathError::NotFound => ManagerAttachmentApiError::AttachmentNotFound,
+            ConfinedPathError::OutsideRoot
+            | ConfinedPathError::NotDirectory(_)
+            | ConfinedPathError::NotRegular
+            | ConfinedPathError::Symlink => {
+                warn!(
+                    %source,
+                    project_id = project_id.as_str(),
+                    attachment_id = attachment_id.as_str(),
+                    "confined staged attachment directory rejected"
+                );
+                ManagerAttachmentApiError::AttachmentNotFound
+            }
+            ConfinedPathError::PermissionDenied(io_err) | ConfinedPathError::Io(io_err) => {
+                error!(
+                    %io_err,
+                    project_id = project_id.as_str(),
+                    attachment_id = attachment_id.as_str(),
+                    "failed to open staged attachment directory"
+                );
+                ManagerAttachmentApiError::Storage
+            }
+        },
+        ManagerAttachmentResolveError::Io { source, .. } => {
+            error!(
+                %source,
+                project_id = project_id.as_str(),
+                attachment_id = attachment_id.as_str(),
+                "failed to inspect staged attachment directory"
+            );
+            ManagerAttachmentApiError::Storage
+        }
+    })?;
+
+    let force_download = query.force_download();
+    serve_confined_attachment(opened.upload_dir, opened.file_name, None, force_download)
+        .await
+        .map_err(|err| match err {
+            ServeConfinedAttachmentError::InvalidName => {
+                ManagerAttachmentApiError::UnreadableFileName
+            }
+            ServeConfinedAttachmentError::NotFound => ManagerAttachmentApiError::AttachmentNotFound,
+            ServeConfinedAttachmentError::Io(io_err) => {
+                error!(
+                    %io_err,
+                    project_id = project_id.as_str(),
+                    attachment_id = attachment_id.as_str(),
+                    "failed to read staged attachment"
+                );
+                ManagerAttachmentApiError::Storage
+            }
+        })
 }
 
 pub async fn delete_attachment(
@@ -310,11 +416,11 @@ async fn resolve_conversation_attachment_display_name(
     })?
 }
 
-async fn ensure_project_exists_async(
-    context: &ServerContext,
+async fn ensure_project_exists_in_store(
+    store: &Arc<SqliteStore>,
     project_id: &ProjectId,
 ) -> Result<(), ManagerAttachmentApiError> {
-    let store = Arc::clone(&context.store);
+    let store = Arc::clone(store);
     let pid = project_id.clone();
     let project = task::spawn_blocking(move || store.get_project(&pid))
         .await
@@ -339,7 +445,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use axum::body::to_bytes;
+    use axum::body::{Body, to_bytes};
     use axum::extract::{Path as AxumPath, Query, State};
     use axum::http::StatusCode;
     use axum::http::header::{
@@ -353,11 +459,15 @@ mod tests {
     use beamshift_store::SqliteStore;
     use uuid::Uuid;
 
+    use crate::attachment_name::AttachmentFileName;
     use crate::attachment_serving::AttachmentDownloadQuery;
-    use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
+    use crate::manager_attachments::{ManagerAttachmentStore, WORKSPACE_ATTACHMENTS_DIR};
     use crate::manager_vm::workspace_dir_for;
 
-    use super::{ManagerAttachmentServeState, serve_conversation_attachment};
+    use super::{
+        ManagerAttachmentServeState, ManagerStagedAttachmentServeState,
+        serve_conversation_attachment, serve_staged_attachment,
+    };
 
     struct TempDirGuard {
         path: PathBuf,
@@ -587,6 +697,119 @@ mod tests {
                 .to_str()
                 .map_err(std::io::Error::other)?
                 .starts_with("attachment; ")
+        );
+        Ok(())
+    }
+
+    async fn call_serve_staged(
+        state: ManagerStagedAttachmentServeState,
+        project_id: &ProjectId,
+        attachment_id: &str,
+        download: Option<&str>,
+    ) -> Response {
+        serve_staged_attachment(
+            State(state),
+            AxumPath((project_id.as_str().to_owned(), attachment_id.to_owned())),
+            Query(AttachmentDownloadQuery {
+                download: download.map(str::to_owned),
+            }),
+        )
+        .await
+        .into_response()
+    }
+
+    #[tokio::test]
+    async fn serve_staged_attachment_serves_inline_images_and_returns_404_when_deleted_or_invalid()
+    -> Result<(), std::io::Error> {
+        let fx = seed_serve_fixture()?;
+        let manager_attachments = Arc::new(
+            ManagerAttachmentStore::open_under_data_dir(&fx.state.data_dir)
+                .map_err(std::io::Error::other)?,
+        );
+        let state = ManagerStagedAttachmentServeState {
+            store: Arc::clone(&fx.state.store),
+            manager_attachments: Arc::clone(&manager_attachments),
+        };
+
+        let png = manager_attachments
+            .store(
+                &fx.project_a,
+                &AttachmentFileName::sanitized_from_client_name("preview.png"),
+                Body::from(b"\x89PNG\r\n\x1a\nstaged-png".to_vec()),
+            )
+            .await
+            .map_err(std::io::Error::other)?;
+        let svg = manager_attachments
+            .store(
+                &fx.project_a,
+                &AttachmentFileName::sanitized_from_client_name("diagram.svg"),
+                Body::from(b"\x3csvg onload=alert(1)\x3e\x3c/svg\x3e".to_vec()),
+            )
+            .await
+            .map_err(std::io::Error::other)?;
+
+        let png_resp = call_serve_staged(state.clone(), &fx.project_a, &png.id, None).await;
+        assert_eq!(png_resp.status(), StatusCode::OK);
+        assert_eq!(png_resp.headers()[CONTENT_TYPE], "image/png");
+        assert_eq!(png_resp.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(
+            png_resp.headers()[CONTENT_SECURITY_POLICY],
+            "default-src 'none'; sandbox"
+        );
+        assert_eq!(png_resp.headers()[CACHE_CONTROL], "private, no-store");
+        let inline_disp = png_resp.headers()[CONTENT_DISPOSITION]
+            .to_str()
+            .map_err(std::io::Error::other)?;
+        assert!(inline_disp.starts_with("inline; "));
+        assert!(inline_disp.contains("preview.png"));
+        let png_body = to_bytes(png_resp.into_body(), 1024)
+            .await
+            .map_err(std::io::Error::other)?;
+        assert_eq!(&png_body[..], b"\x89PNG\r\n\x1a\nstaged-png");
+
+        let dl_resp = call_serve_staged(state.clone(), &fx.project_a, &png.id, Some("1")).await;
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        assert!(
+            dl_resp.headers()[CONTENT_DISPOSITION]
+                .to_str()
+                .map_err(std::io::Error::other)?
+                .starts_with("attachment; ")
+        );
+
+        let svg_resp = call_serve_staged(state.clone(), &fx.project_a, &svg.id, None).await;
+        assert_eq!(svg_resp.status(), StatusCode::OK);
+        assert_eq!(svg_resp.headers()[CONTENT_TYPE], "application/octet-stream");
+        assert!(
+            svg_resp.headers()[CONTENT_DISPOSITION]
+                .to_str()
+                .map_err(std::io::Error::other)?
+                .starts_with("attachment; ")
+        );
+
+        assert_eq!(
+            call_serve_staged(state.clone(), &fx.project_b, &png.id, None)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        for invalid in ["not-a-uuid", "../escape", &Uuid::new_v4().to_string()] {
+            assert_eq!(
+                call_serve_staged(state.clone(), &fx.project_a, invalid, None)
+                    .await
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+
+        manager_attachments
+            .delete(&fx.project_a, &png.id)
+            .await
+            .map_err(std::io::Error::other)?;
+        assert_eq!(
+            call_serve_staged(state, &fx.project_a, &png.id, None)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
         );
         Ok(())
     }

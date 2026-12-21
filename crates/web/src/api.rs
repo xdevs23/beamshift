@@ -523,6 +523,14 @@ pub(crate) fn chat_attachment_delete_url(
     )
 }
 
+pub(crate) fn chat_attachment_preview_url(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    attachment_id: &str,
+) -> String {
+    chat_attachment_delete_url(role, project_id, attachment_id)
+}
+
 pub(crate) fn chat_conversation_attachments_base_url(
     role: ChatSurfaceRole,
     project_id: &str,
@@ -586,6 +594,22 @@ pub async fn update_session_worktree(
 
 pub async fn delete_resource(url: &str) -> Result<(), ClientApiError> {
     send_json::<()>("DELETE", url, None).await
+}
+
+pub async fn check_url_exists(url: &str) -> Result<bool, ClientApiError> {
+    let response = execute_request("HEAD", url, None).await?;
+    let status = response.status();
+    if response.ok() {
+        return Ok(true);
+    }
+    if status == StatusCode::NOT_FOUND.as_u16() {
+        return Ok(false);
+    }
+    Err(ClientApiError::Server {
+        status,
+        code: None,
+        message: format!("Request failed with status {status}."),
+    })
 }
 
 pub async fn fork_conversation(

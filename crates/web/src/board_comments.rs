@@ -27,8 +27,9 @@ use crate::staged_attachments_ui::{ComposerDropOverlay, StagedAttachmentStrip};
 use crate::styles::{BTN, BTN_PRIMARY, FIELD, ROW_ACTION};
 
 const BOARD_ATTACHMENT_ENDPOINT: StagedAttachmentEndpoint = StagedAttachmentEndpoint {
-    upload_url: board_attachments_url,
-    delete_url: board_attachment_delete_url,
+    upload: board_attachments_url,
+    delete: board_attachment_delete_url,
+    preview: None,
 };
 
 fn board_attachments_url(project_id: &str) -> String {

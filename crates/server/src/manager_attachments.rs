@@ -14,10 +14,10 @@ use uuid::Uuid;
 
 use crate::attachment_name::AttachmentFileName;
 use crate::staged_attachment_store::{
-    ClaimedStagedBatch, MaterializedStagedBatch, PendingDeleteOutcome, StagedAttachment,
-    StagedAttachmentDeleteError, StagedAttachmentMaterializeError, StagedAttachmentOpenError,
-    StagedAttachmentResolveError, StagedAttachmentStore, StagedAttachmentStoreError,
-    remove_dir_if_empty, remove_tree_sync_logged,
+    ClaimedStagedBatch, MaterializedStagedBatch, OpenedPendingAttachment, PendingDeleteOutcome,
+    StagedAttachment, StagedAttachmentDeleteError, StagedAttachmentMaterializeError,
+    StagedAttachmentOpenError, StagedAttachmentResolveError, StagedAttachmentStore,
+    StagedAttachmentStoreError, remove_dir_if_empty, remove_tree_sync_logged,
 };
 
 const PENDING_UPLOADS_SUBDIR: &str = "manager/pending-uploads";
@@ -180,6 +180,14 @@ impl ManagerAttachmentStore {
 
     pub async fn delete_project(&self, project_id: &ProjectId) {
         self.staged.delete_project_pending(project_id).await;
+    }
+
+    pub fn open_pending(
+        &self,
+        project_id: &ProjectId,
+        attachment_id: &str,
+    ) -> Result<OpenedPendingAttachment, ManagerAttachmentResolveError> {
+        self.staged.open_pending(project_id, attachment_id)
     }
 
     pub fn claim_batch(

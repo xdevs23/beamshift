@@ -49,6 +49,11 @@ pub struct StagedAttachment {
     pub size_bytes: u64,
 }
 
+pub struct OpenedPendingAttachment {
+    pub upload_dir: ConfinedDir,
+    pub file_name: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingDeleteOutcome {
     Deleted,
@@ -245,6 +250,40 @@ impl StagedAttachmentStore {
             remove_inactive_pending_entries(&project_dir, &active_uploads).await;
             remove_dir_if_empty(&project_dir);
         }
+    }
+
+    pub fn open_pending(
+        &self,
+        project_id: &ProjectId,
+        attachment_id: &str,
+    ) -> Result<OpenedPendingAttachment, StagedAttachmentResolveError> {
+        let project_uuid = Uuid::parse_str(project_id.as_str())
+            .map_err(|_| StagedAttachmentResolveError::InvalidProjectId)?;
+        let upload_uuid = Uuid::parse_str(attachment_id).map_err(|_| {
+            StagedAttachmentResolveError::InvalidAttachmentId {
+                id: attachment_id.to_owned(),
+            }
+        })?;
+        let rel_dir = PathBuf::from(project_uuid.to_string()).join(upload_uuid.to_string());
+        let upload_dir = match self.root.open_dir_handle_nofollow(&rel_dir) {
+            Ok(dir) => dir,
+            Err(ConfinedPathError::NotFound) => {
+                return Err(StagedAttachmentResolveError::AttachmentNotFound {
+                    id: attachment_id.to_owned(),
+                });
+            }
+            Err(source) => {
+                return Err(StagedAttachmentResolveError::Confined {
+                    id: attachment_id.to_owned(),
+                    source,
+                });
+            }
+        };
+        let file_name = find_staged_file_name(&upload_dir, attachment_id)?;
+        Ok(OpenedPendingAttachment {
+            upload_dir,
+            file_name,
+        })
     }
 
     pub fn claim_batch(

@@ -3,19 +3,22 @@
 use leptos::prelude::*;
 
 use crate::api::{
-    chat_attachment_delete_url, chat_attachments_upload_url, chat_conversation_attachments_base_url,
+    chat_attachment_delete_url, chat_attachment_preview_url, chat_attachments_upload_url,
+    chat_conversation_attachments_base_url,
 };
 use crate::chat_role::ChatSurfaceRole;
 use crate::staged_attachments::{StagedAttachmentController, StagedAttachmentEndpoint};
 
 const MANAGER_ATTACHMENT_ENDPOINT: StagedAttachmentEndpoint = StagedAttachmentEndpoint {
-    upload_url: manager_upload_url,
-    delete_url: manager_delete_url,
+    upload: manager_upload_url,
+    delete: manager_delete_url,
+    preview: Some(manager_preview_url),
 };
 
 const SESSION_ATTACHMENT_ENDPOINT: StagedAttachmentEndpoint = StagedAttachmentEndpoint {
-    upload_url: session_upload_url,
-    delete_url: session_delete_url,
+    upload: session_upload_url,
+    delete: session_delete_url,
+    preview: Some(session_preview_url),
 };
 
 #[must_use]
@@ -29,6 +32,11 @@ pub fn manager_delete_url(project_id: &str, attachment_id: &str) -> String {
 }
 
 #[must_use]
+pub fn manager_preview_url(project_id: &str, attachment_id: &str) -> String {
+    chat_attachment_preview_url(ChatSurfaceRole::Manager, project_id, attachment_id)
+}
+
+#[must_use]
 pub fn session_upload_url(project_id: &str) -> String {
     chat_attachments_upload_url(ChatSurfaceRole::CodingSession, project_id)
 }
@@ -36,6 +44,11 @@ pub fn session_upload_url(project_id: &str) -> String {
 #[must_use]
 pub fn session_delete_url(project_id: &str, attachment_id: &str) -> String {
     chat_attachment_delete_url(ChatSurfaceRole::CodingSession, project_id, attachment_id)
+}
+
+#[must_use]
+pub fn session_preview_url(project_id: &str, attachment_id: &str) -> String {
+    chat_attachment_preview_url(ChatSurfaceRole::CodingSession, project_id, attachment_id)
 }
 
 #[must_use]
@@ -56,5 +69,5 @@ pub fn new_chat_attachments(
         ChatSurfaceRole::Manager => MANAGER_ATTACHMENT_ENDPOINT,
         ChatSurfaceRole::CodingSession => SESSION_ATTACHMENT_ENDPOINT,
     };
-    StagedAttachmentController::new(project_id, endpoint, show_toast)
+    StagedAttachmentController::new_persistent_chat(project_id, endpoint, show_toast)
 }

@@ -9,8 +9,9 @@ use crate::icons::{IconBrain, IconChevronRight};
 use crate::manager::chain_summary::{CollapsibleTool, CollapsibleToolKind, plural};
 use crate::manager::time_format::format_measured_duration_ms;
 use crate::manager::tool_view::{
-    ChainStableId, ExpandKey, ShimmerPace, ThinkingStableId, ToolExecution, ToolRunStatus,
-    ToolStableId, aria_expanded_str, is_expanded, rotating_chevron_class, spine_item_class,
+    AbsorbedWorkingMemos, ChainStableId, ExpandKey, InlineWorkingStatus, ShimmerPace,
+    ThinkingStableId, ToolExecution, ToolRunStatus, ToolStableId, aria_expanded_str, is_expanded,
+    render_absorbed_working_sr_status, rotating_chevron_class, spine_item_class, spine_status_node,
     toggle_expand, toggle_standalone_expand,
 };
 
@@ -97,6 +98,20 @@ pub(super) enum SpineNode {
         block_id: i64,
         message: String,
     },
+}
+
+impl SpineNode {
+    #[must_use]
+    pub(super) const fn is_quiet(&self) -> bool {
+        matches!(
+            self,
+            Self::Thinking(_)
+                | Self::ThinkingChain { .. }
+                | Self::Tool(_)
+                | Self::ToolChain { .. }
+                | Self::ActivityChain { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,28 +315,113 @@ fn thinking_chain_live_preview(steps: &[ThinkingStep]) -> Option<String> {
         .map(str::to_owned)
 }
 
-const fn thinking_node_class(streaming: bool) -> &'static str {
-    if streaming {
-        "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] flex-none"
-    } else {
-        "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-well text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ThinkingTrailingPreview {
+    Thought(String),
+    Detail(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ThinkingHeaderPresentation {
+    title: String,
+    live_preview: Option<ThinkingTrailingPreview>,
+    duration_label: Option<String>,
+    streaming: bool,
+    active: bool,
+}
+
+impl ThinkingHeaderPresentation {
+    const fn has_trailing_meta(&self) -> bool {
+        self.streaming || self.duration_label.is_some()
     }
 }
 
-fn thinking_header_title_class(streaming: bool, has_preview: bool, chain_size: bool) -> String {
+fn resolve_thinking_step_header(
+    first_line: Option<&str>,
+    streaming: bool,
+    measured_duration_ms: Option<u64>,
+    inline_working: Option<&InlineWorkingStatus>,
+) -> ThinkingHeaderPresentation {
+    let working_status = (!streaming)
+        .then_some(inline_working)
+        .flatten()
+        .and_then(|status| status.trimmed_label().map(|label| (status, label)));
+    let active = streaming || working_status.is_some();
+    let duration_label = (!active)
+        .then_some(measured_duration_ms)
+        .flatten()
+        .and_then(format_measured_duration_ms);
+    let (title, live_preview) = if streaming {
+        (
+            String::from("Thinking\u{2026}"),
+            first_line.map(|line| ThinkingTrailingPreview::Thought(line.to_owned())),
+        )
+    } else if let Some((status, label)) = working_status {
+        let preview = first_line
+            .map(|line| ThinkingTrailingPreview::Thought(line.to_owned()))
+            .or_else(|| {
+                status
+                    .trimmed_detail()
+                    .map(|detail| ThinkingTrailingPreview::Detail(detail.to_owned()))
+            });
+        (format!("Thought \u{00b7} {label}"), preview)
+    } else {
+        (first_line.unwrap_or("Thought").to_owned(), None)
+    };
+    ThinkingHeaderPresentation {
+        title,
+        live_preview,
+        duration_label,
+        streaming,
+        active,
+    }
+}
+
+fn resolve_thinking_chain_header(
+    base_title: &str,
+    any_streaming: bool,
+    live_preview: Option<&str>,
+    inline_working: Option<&InlineWorkingStatus>,
+) -> ThinkingHeaderPresentation {
+    let working_status = (!any_streaming)
+        .then_some(inline_working)
+        .flatten()
+        .and_then(|status| status.trimmed_label().map(|label| (status, label)));
+    let active = any_streaming || working_status.is_some();
+    let (title, preview) = match working_status {
+        Some((status, label)) => {
+            let trailing = live_preview
+                .map(|line| ThinkingTrailingPreview::Thought(line.to_owned()))
+                .or_else(|| {
+                    status
+                        .trimmed_detail()
+                        .map(|detail| ThinkingTrailingPreview::Detail(detail.to_owned()))
+                });
+            (format!("{base_title} \u{00b7} {label}"), trailing)
+        }
+        None => (
+            base_title.to_owned(),
+            live_preview.map(|line| ThinkingTrailingPreview::Thought(line.to_owned())),
+        ),
+    };
+    ThinkingHeaderPresentation {
+        title,
+        live_preview: preview,
+        duration_label: None,
+        streaming: any_streaming,
+        active,
+    }
+}
+
+fn thinking_header_title_class(active: bool, chain_size: bool) -> String {
     let size_cls = if chain_size {
         "text-[13px] tabular-nums"
     } else {
         "text-[13.5px]"
     };
-    if streaming {
-        let flex_cls = if has_preview {
-            "flex-[0_1_auto]"
-        } else {
-            "flex-1"
-        };
+    if active {
         format!(
-            "{size_cls} font-medium min-w-0 truncate {flex_cls} {}",
+            "{size_cls} font-medium whitespace-nowrap min-w-0 truncate flex-[0_1_auto] {}",
             ShimmerPace::Calm.text_class()
         )
     } else {
@@ -332,35 +432,40 @@ fn thinking_header_title_class(streaming: bool, has_preview: bool, chain_size: b
 }
 
 fn render_thinking_header_inner(
-    title: String,
-    title_cls: String,
-    live_preview: Option<String>,
-    duration_label: Option<String>,
-    streaming: bool,
+    presentation: ThinkingHeaderPresentation,
+    chain_size: bool,
 ) -> impl IntoView {
-    let title_tooltip = title.clone();
-    let has_duration = duration_label.is_some();
+    let title_cls = thinking_header_title_class(presentation.active, chain_size);
+    let title_tooltip = presentation.title.clone();
+    let has_duration = presentation.duration_label.is_some();
     view! {
-        <span class=title_cls title=title_tooltip>{title}</span>
-        {live_preview.map(|preview| {
-            let preview_tooltip = preview.clone();
+        <span class=title_cls title=title_tooltip>{presentation.title}</span>
+        {presentation.live_preview.map(|preview| {
+            let (preview_cls, preview_text) = match preview {
+                ThinkingTrailingPreview::Thought(text) => (
+                    "text-[12px] text-text-muted/85 truncate flex-1 min-w-0",
+                    text,
+                ),
+                ThinkingTrailingPreview::Detail(text) => (
+                    "font-mono text-[12px] text-text-muted truncate flex-1 min-w-0",
+                    text,
+                ),
+            };
+            let preview_tooltip = preview_text.clone();
             view! {
-                <span
-                    class="text-[12px] text-text-muted/85 truncate flex-1 min-w-0"
-                    title=preview_tooltip
-                >
-                    {preview}
+                <span class=preview_cls title=preview_tooltip>
+                    {preview_text}
                 </span>
             }
         })}
-        {duration_label.map(|dur| {
+        {presentation.duration_label.map(|dur| {
             view! {
                 <span class="ml-auto text-[12px] text-text-muted tabular-nums whitespace-nowrap flex-none">
                     {dur}
                 </span>
             }
         })}
-        {streaming.then(|| {
+        {presentation.streaming.then(|| {
             let live_cls = if has_duration {
                 "text-[12px] text-text-muted whitespace-nowrap flex-none"
             } else {
@@ -378,38 +483,34 @@ pub(super) fn ThinkingSpineRow(
     step: ThinkingStep,
     has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
+    inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
 ) -> impl IntoView {
     let step_id = step.id.clone();
     let item_key = StoredValue::new(ExpandKey::ThinkingStep(step_id.clone()));
     let chain_key = StoredValue::new(ExpandKey::Chain(ChainStableId::Thinking(step_id)));
     let streaming = step.streaming;
+    let measured_duration_ms = step.measured_duration_ms;
     let has_body = !step.content.trim().is_empty();
-    let live_preview = streaming
-        .then(|| first_non_empty_line(&step.content).map(str::to_owned))
-        .flatten();
-    let duration_label = (!streaming)
-        .then_some(step.measured_duration_ms)
-        .flatten()
-        .and_then(format_measured_duration_ms);
-    let has_trailing_meta = streaming || duration_label.is_some();
-    let summary = if streaming {
-        String::from("Thinking…")
-    } else {
-        first_non_empty_line(&step.content)
-            .unwrap_or("Thought")
-            .to_owned()
-    };
+    let first_line = StoredValue::new(first_non_empty_line(&step.content).map(str::to_owned));
     let body_text = StoredValue::new(step.content);
-    let node_cls = thinking_node_class(streaming);
-    let title_cls = thinking_header_title_class(streaming, live_preview.is_some(), false);
-    let header_inner =
-        render_thinking_header_inner(summary, title_cls, live_preview, duration_label, streaming);
+    let working_memos = AbsorbedWorkingMemos::new(streaming, inline_working);
+    let resolved = Memo::new(move |_| {
+        let working = inline_working.and_then(|signal| signal.get());
+        first_line.with_value(|line| {
+            resolve_thinking_step_header(
+                line.as_deref(),
+                streaming,
+                measured_duration_ms,
+                working.as_ref(),
+            )
+        })
+    });
 
     view! {
         <div class=move || spine_item_class(has_next.get())>
-            <span class=node_cls aria-hidden="true">
-                <IconBrain class="!w-3.5 !h-3.5" />
-            </span>
+            {spine_status_node(working_memos, || {
+                view! { <IconBrain class="!w-3.5 !h-3.5" /> }.into_any()
+            })}
             <div class="min-w-0 flex flex-col">
                 {if has_body {
                     view! {
@@ -418,7 +519,7 @@ pub(super) fn ThinkingSpineRow(
                             aria-expanded=move || {
                                 aria_expanded_str(item_key.with_value(|k| is_expanded(expanded, k)))
                             }
-                            class="group/thinking w-full min-h-[34px] px-2 pl-1.5 py-1 rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
+                            class="group/thinking w-full min-h-[34px] px-2 pl-1.5 py-1 rounded-[9px] flex items-center gap-2 min-w-0 overflow-hidden hover:bg-hover cursor-pointer transition-colors text-left"
                             on:click=move |_| {
                                 item_key.with_value(|ik| {
                                     chain_key.with_value(|ck| {
@@ -427,12 +528,12 @@ pub(super) fn ThinkingSpineRow(
                                 });
                             }
                         >
-                            {header_inner}
+                            {move || render_thinking_header_inner(resolved.get(), false)}
                             <span class=move || {
                                 let base = rotating_chevron_class(
                                     item_key.with_value(|k| is_expanded(expanded, k)),
                                 );
-                                if has_trailing_meta {
+                                if resolved.with(ThinkingHeaderPresentation::has_trailing_meta) {
                                     String::from(base)
                                 } else {
                                     format!("ml-auto {base}")
@@ -445,12 +546,13 @@ pub(super) fn ThinkingSpineRow(
                     .into_any()
                 } else {
                     view! {
-                        <div class="w-full min-h-[34px] px-2 pl-1.5 py-1 rounded-[9px] flex items-center gap-2 min-w-0 text-left">
-                            {header_inner}
+                        <div class="w-full min-h-[34px] px-2 pl-1.5 py-1 rounded-[9px] flex items-center gap-2 min-w-0 overflow-hidden text-left">
+                            {move || render_thinking_header_inner(resolved.get(), false)}
                         </div>
                     }
                     .into_any()
                 }}
+                {render_absorbed_working_sr_status(working_memos.sr_label)}
                 <Show when=move || has_body && item_key.with_value(|k| is_expanded(expanded, k))>
                     <div class="px-2.5 pt-1 pb-2 text-[13px] leading-[1.65] text-text-muted whitespace-pre-wrap [overflow-wrap:anywhere]">
                         {body_text.get_value()}
@@ -467,37 +569,47 @@ pub(super) fn ThinkingChainRow(
     steps: Vec<ThinkingStep>,
     has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
+    inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
 ) -> impl IntoView {
     let key = StoredValue::new(ExpandKey::Chain(ChainStableId::Thinking(id)));
     let any_streaming = steps.iter().any(|step| step.streaming);
-    let title = format_thinking_chain_title(&steps);
-    let live_preview = thinking_chain_live_preview(&steps);
+    let base_title = StoredValue::new(format_thinking_chain_title(&steps));
+    let base_preview = StoredValue::new(thinking_chain_live_preview(&steps));
     let stored_steps = StoredValue::new(steps);
-
-    let node_cls = thinking_node_class(any_streaming);
-    let title_cls = thinking_header_title_class(any_streaming, live_preview.is_some(), true);
-    let header_inner =
-        render_thinking_header_inner(title, title_cls, live_preview, None, any_streaming);
+    let working_memos = AbsorbedWorkingMemos::new(any_streaming, inline_working);
+    let resolved = Memo::new(move |_| {
+        let working = inline_working.and_then(|signal| signal.get());
+        base_title.with_value(|title| {
+            base_preview.with_value(|preview| {
+                resolve_thinking_chain_header(
+                    title,
+                    any_streaming,
+                    preview.as_deref(),
+                    working.as_ref(),
+                )
+            })
+        })
+    });
 
     view! {
         <div class=move || spine_item_class(has_next.get())>
-            <span class=node_cls aria-hidden="true">
-                <IconBrain class="!w-3.5 !h-3.5" />
-            </span>
+            {spine_status_node(working_memos, || {
+                view! { <IconBrain class="!w-3.5 !h-3.5" /> }.into_any()
+            })}
             <div class="min-w-0 flex flex-col">
                 <button
                     type="button"
                     aria-expanded=move || {
                         aria_expanded_str(key.with_value(|k| is_expanded(expanded, k)))
                     }
-                    class="group/thinking w-full min-h-[34px] px-2 pl-1.5 py-1 rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
+                    class="group/thinking w-full min-h-[34px] px-2 pl-1.5 py-1 rounded-[9px] flex items-center gap-2 min-w-0 overflow-hidden hover:bg-hover cursor-pointer transition-colors text-left"
                     on:click=move |_| key.with_value(|k| toggle_expand(expanded, k))
                 >
-                    {header_inner}
+                    {move || render_thinking_header_inner(resolved.get(), true)}
                     <span class=move || {
                         let base =
                             rotating_chevron_class(key.with_value(|k| is_expanded(expanded, k)));
-                        if any_streaming {
+                        if resolved.with(ThinkingHeaderPresentation::has_trailing_meta) {
                             String::from(base)
                         } else {
                             format!("ml-auto {base}")
@@ -506,6 +618,7 @@ pub(super) fn ThinkingChainRow(
                         <IconChevronRight class="!w-3 !h-3" />
                     </span>
                 </button>
+                {render_absorbed_working_sr_status(working_memos.sr_label)}
 
                 <Show when=move || key.with_value(|k| is_expanded(expanded, k))>
                     <div class="mt-1 mb-0.5 rounded-[11px] bg-surface/65 shadow-[inset_0_0_0_1px_var(--border)] divide-y divide-border/60 overflow-hidden min-w-0">
@@ -660,15 +773,16 @@ mod tests {
     use beamshift_contracts::{ManagerApprovalDecisionKind, ManagerToolKind};
 
     use super::{
-        ApprovalOutcome, QuietStep, RawTraceEntry, SpineNode, ThinkingStep,
-        format_thinking_chain_title, group_trace_entries, thinking_chain_live_preview,
+        ApprovalOutcome, QuietStep, RawTraceEntry, SpineNode, ThinkingHeaderPresentation,
+        ThinkingStep, ThinkingTrailingPreview, format_thinking_chain_title, group_trace_entries,
+        resolve_thinking_chain_header, resolve_thinking_step_header, thinking_chain_live_preview,
         total_measured_thinking_ms,
     };
     use crate::manager::chain_summary::CollapsibleToolKind;
     use crate::manager::tool_view::tests::sample_tool;
     use crate::manager::tool_view::{
-        ChainStableId, ExpandKey, ThinkingStableId, ToolExecution, ToolRunStatus, ToolStableId,
-        toggle_standalone_expand_set,
+        ChainStableId, ExpandKey, InlineWorkingStatus, ThinkingStableId, ToolExecution,
+        ToolRunStatus, ToolStableId, toggle_standalone_expand_set,
     };
 
     fn raw_tool(tool: ToolExecution) -> RawTraceEntry {
@@ -1101,5 +1215,205 @@ mod tests {
                 if thinking_expanded.contains(&ExpandKey::ThinkingStep(step.id.clone()))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn spine_node_quiet_classification_matches_collapsible_nodes_only() {
+        let step = turn_thinking(1, 0, "Check layout", false);
+        let tool = crate::manager::chain_summary::CollapsibleTool {
+            kind: CollapsibleToolKind::FileRead,
+            tool: done_tool(1, ManagerToolKind::FileRead, "spine.rs"),
+        };
+        let quiet_nodes = [
+            SpineNode::Thinking(step.clone()),
+            SpineNode::ThinkingChain {
+                id: step.id.clone(),
+                steps: vec![step.clone()],
+            },
+            SpineNode::Tool(tool.clone()),
+            SpineNode::ToolChain {
+                id: tool.stable_id(),
+                tools: vec![tool.clone()],
+            },
+            SpineNode::ActivityChain {
+                id: ChainStableId::Thinking(step.id.clone()),
+                items: vec![QuietStep::Thinking(step), QuietStep::Tool(tool)],
+            },
+        ];
+        for node in &quiet_nodes {
+            assert!(node.is_quiet());
+        }
+
+        let boundary_nodes = [
+            SpineNode::Milestone(done_tool(2, ManagerToolKind::BoardWrite, "Updated #252")),
+            SpineNode::Approval {
+                target: String::from("git push"),
+                reason: String::from("Push"),
+                decision: None,
+            },
+            SpineNode::Stopped {
+                block_id: 3,
+                detail: None,
+            },
+            SpineNode::TurnError {
+                block_id: 4,
+                message: String::from("Timeout"),
+            },
+        ];
+        for node in &boundary_nodes {
+            assert!(!node.is_quiet());
+        }
+    }
+
+    #[test]
+    fn thinking_headers_absorb_inline_working_only_during_inter_step_gaps() {
+        let working = InlineWorkingStatus {
+            label: String::from("Working\u{2026}"),
+            detail: None,
+            progress_bps: None,
+        };
+        let working_with_detail = InlineWorkingStatus {
+            label: String::from("Compacting conversation\u{2026}"),
+            detail: Some(String::from("summarizing session")),
+            progress_bps: Some(4_000),
+        };
+
+        assert_eq!(
+            resolve_thinking_step_header(
+                Some("Inspecting spine rows"),
+                false,
+                Some(4_000),
+                Some(&working),
+            ),
+            ThinkingHeaderPresentation {
+                title: String::from("Thought \u{00b7} Working\u{2026}"),
+                live_preview: Some(ThinkingTrailingPreview::Thought(String::from(
+                    "Inspecting spine rows",
+                ))),
+                duration_label: None,
+                streaming: false,
+                active: true,
+            }
+        );
+
+        assert_eq!(
+            resolve_thinking_step_header(
+                Some("Inspecting spine rows"),
+                false,
+                Some(4_000),
+                Some(&working_with_detail),
+            ),
+            ThinkingHeaderPresentation {
+                title: String::from("Thought \u{00b7} Compacting conversation\u{2026}"),
+                live_preview: Some(ThinkingTrailingPreview::Thought(String::from(
+                    "Inspecting spine rows",
+                ))),
+                duration_label: None,
+                streaming: false,
+                active: true,
+            }
+        );
+
+        assert_eq!(
+            resolve_thinking_step_header(None, false, None, Some(&working_with_detail)),
+            ThinkingHeaderPresentation {
+                title: String::from("Thought \u{00b7} Compacting conversation\u{2026}"),
+                live_preview: Some(ThinkingTrailingPreview::Detail(String::from(
+                    "summarizing session",
+                ))),
+                duration_label: None,
+                streaming: false,
+                active: true,
+            }
+        );
+
+        assert_eq!(
+            resolve_thinking_step_header(None, false, None, Some(&working)),
+            ThinkingHeaderPresentation {
+                title: String::from("Thought \u{00b7} Working\u{2026}"),
+                live_preview: None,
+                duration_label: None,
+                streaming: false,
+                active: true,
+            }
+        );
+
+        assert_eq!(
+            resolve_thinking_step_header(
+                Some("Inspecting spine rows"),
+                true,
+                None,
+                Some(&working_with_detail),
+            ),
+            ThinkingHeaderPresentation {
+                title: String::from("Thinking\u{2026}"),
+                live_preview: Some(ThinkingTrailingPreview::Thought(String::from(
+                    "Inspecting spine rows",
+                ))),
+                duration_label: None,
+                streaming: true,
+                active: true,
+            }
+        );
+
+        assert_eq!(
+            resolve_thinking_step_header(Some("Inspecting spine rows"), false, Some(4_000), None),
+            ThinkingHeaderPresentation {
+                title: String::from("Inspecting spine rows"),
+                live_preview: None,
+                duration_label: Some(String::from("4s")),
+                streaming: false,
+                active: false,
+            }
+        );
+
+        assert_eq!(
+            resolve_thinking_chain_header(
+                "Thought \u{00b7} 3 steps",
+                false,
+                None,
+                Some(&working_with_detail),
+            ),
+            ThinkingHeaderPresentation {
+                title: String::from(
+                    "Thought \u{00b7} 3 steps \u{00b7} Compacting conversation\u{2026}"
+                ),
+                live_preview: Some(ThinkingTrailingPreview::Detail(String::from(
+                    "summarizing session",
+                ))),
+                duration_label: None,
+                streaming: false,
+                active: true,
+            }
+        );
+
+        assert_eq!(
+            resolve_thinking_chain_header(
+                "Thinking \u{00b7} 3 steps",
+                true,
+                Some("Comparing shimmer bands"),
+                Some(&working_with_detail),
+            ),
+            ThinkingHeaderPresentation {
+                title: String::from("Thinking \u{00b7} 3 steps"),
+                live_preview: Some(ThinkingTrailingPreview::Thought(String::from(
+                    "Comparing shimmer bands",
+                ))),
+                duration_label: None,
+                streaming: true,
+                active: true,
+            }
+        );
+
+        assert_eq!(
+            resolve_thinking_chain_header("Thought \u{00b7} 3 steps", false, None, None),
+            ThinkingHeaderPresentation {
+                title: String::from("Thought \u{00b7} 3 steps"),
+                live_preview: None,
+                duration_label: None,
+                streaming: false,
+                active: false,
+            }
+        );
     }
 }

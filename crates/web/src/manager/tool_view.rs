@@ -663,6 +663,89 @@ fn working_dot_scale(progress_bps: Option<u16>) -> f64 {
     (WORKING_DOT_MIN_PX + progress * (WORKING_DOT_MAX_PX - WORKING_DOT_MIN_PX)) / WORKING_DOT_MAX_PX
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineWorkingStatus {
+    pub label: String,
+    pub detail: Option<String>,
+    pub progress_bps: Option<u16>,
+}
+
+impl InlineWorkingStatus {
+    #[must_use]
+    pub fn trimmed_label(&self) -> Option<&str> {
+        let trimmed = self.label.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    #[must_use]
+    pub fn trimmed_detail(&self) -> Option<&str> {
+        self.detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpineDotKind {
+    Idle,
+    Running,
+    Progress,
+}
+
+#[derive(Clone, Copy)]
+pub struct AbsorbedWorkingMemos {
+    pub dot_kind: Memo<SpineDotKind>,
+    pub progress_bps: Memo<Option<u16>>,
+    pub label: Memo<String>,
+    pub sr_label: Memo<Option<String>>,
+}
+
+impl AbsorbedWorkingMemos {
+    #[must_use]
+    pub fn new(
+        base_active: bool,
+        inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
+    ) -> Self {
+        let absorbed = Memo::new(move |_| {
+            if base_active {
+                return None;
+            }
+            inline_working
+                .and_then(|signal| signal.get())
+                .filter(|status| status.trimmed_label().is_some())
+        });
+        let progress_bps = Memo::new(move |_| {
+            absorbed.with(|status| status.as_ref().and_then(|item| item.progress_bps))
+        });
+        let sr_label = Memo::new(move |_| {
+            absorbed.with(|status| {
+                status
+                    .as_ref()
+                    .and_then(|item| item.trimmed_label().map(str::to_owned))
+            })
+        });
+        let label = Memo::new(move |_| sr_label.get().unwrap_or_default());
+        let dot_kind = Memo::new(move |_| {
+            if base_active {
+                SpineDotKind::Running
+            } else {
+                absorbed.with(|status| match status {
+                    None => SpineDotKind::Idle,
+                    Some(item) if item.progress_bps.is_some() => SpineDotKind::Progress,
+                    Some(_) => SpineDotKind::Running,
+                })
+            }
+        });
+        Self {
+            dot_kind,
+            progress_bps,
+            label,
+            sr_label,
+        }
+    }
+}
+
 pub fn running_spine_dot_node() -> impl IntoView {
     view! {
         <span class=SPINE_LIVE_RING_CLASS>
@@ -672,6 +755,39 @@ pub fn running_spine_dot_node() -> impl IntoView {
             ></span>
             <span class="sr-only">"Running"</span>
         </span>
+    }
+}
+
+pub fn spine_status_node(
+    working: AbsorbedWorkingMemos,
+    idle_icon: impl Fn() -> AnyView + Send + 'static,
+) -> impl IntoView {
+    move || {
+        match working.dot_kind.get() {
+        SpineDotKind::Idle => view! {
+            <span
+                class="mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-well text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
+                aria-hidden="true"
+            >
+                {idle_icon()}
+            </span>
+        }
+        .into_any(),
+        SpineDotKind::Running => running_spine_dot_node().into_any(),
+        SpineDotKind::Progress => {
+            working_spine_dot_node(working.progress_bps, working.label).into_any()
+        }
+    }
+    }
+}
+
+pub fn render_absorbed_working_sr_status(sr_label: Memo<Option<String>>) -> impl IntoView {
+    view! {
+        <Show when=move || sr_label.with(Option::is_some)>
+            <span class="sr-only" role="status" aria-live="polite">
+                {move || sr_label.get().unwrap_or_default()}
+            </span>
+        </Show>
     }
 }
 

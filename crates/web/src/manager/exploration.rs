@@ -9,31 +9,18 @@ use crate::icons::{
     IconFileText, IconPencil, IconSearch, IconTerminal, IconWrench,
 };
 use crate::manager::chain_summary::{
-    ChainDisplayItem, ChainIconKind, ChainPresentation, CollapsibleTool, CollapsibleToolKind,
-    build_activity_chain_presentation, build_standalone_tool_header, build_tool_chain_presentation,
-    schema_batch_summary, step_action_verb, step_target_text,
+    ChainDisplayItem, ChainHeader, ChainIconKind, ChainPresentation, CollapsibleTool,
+    CollapsibleToolKind, build_activity_chain_presentation, build_standalone_tool_header,
+    build_tool_chain_presentation, resolve_chain_header, schema_batch_summary, step_action_verb,
+    step_target_text,
 };
 use crate::manager::spine_chains::{QuietStep, ThinkingChainStepRow};
 use crate::manager::tool_view::{
-    ChainStableId, ExpandKey, ToolStableId, aria_expanded_str, is_expanded, pretty_json,
-    rotating_chevron_class, running_spine_dot_node, spine_item_class, toggle_expand,
+    AbsorbedWorkingMemos, ChainStableId, ExpandKey, InlineWorkingStatus, ShimmerPace, ToolStableId,
+    aria_expanded_str, is_expanded, pretty_json, render_absorbed_working_sr_status,
+    rotating_chevron_class, spine_item_class, spine_status_node, toggle_expand,
     toggle_standalone_expand,
 };
-
-fn render_spine_status_node(any_running: bool, icon: impl FnOnce() -> AnyView) -> AnyView {
-    if any_running {
-        return running_spine_dot_node().into_any();
-    }
-    view! {
-        <span
-            class="mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-well text-text-muted shadow-[inset_0_0_0_1px_var(--border)] flex-none"
-            aria-hidden="true"
-        >
-            {icon()}
-        </span>
-    }
-    .into_any()
-}
 
 fn render_running_dot_status() -> AnyView {
     view! {
@@ -53,35 +40,27 @@ pub(super) fn StandaloneToolRow(
     tool: CollapsibleTool,
     has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
+    inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
 ) -> impl IntoView {
     let stable_id = tool.stable_id();
     let item_key = StoredValue::new(ExpandKey::Tool(stable_id.clone()));
     let chain_key = StoredValue::new(ExpandKey::Chain(ChainStableId::Tool(stable_id)));
-    let is_running = tool.is_running();
     let kind = tool.kind;
-    let header = build_standalone_tool_header(&tool);
+    let base_running_pace = tool.is_running().then(|| kind.shimmer_pace());
+    let base_header = StoredValue::new(build_standalone_tool_header(&tool));
     let CollapsibleTool { tool: exec, .. } = tool;
     let formatted_input = StoredValue::new(format_step_input(&exec.input));
     let formatted_output = StoredValue::new(exec.output.as_deref().map(pretty_json));
-    let title_tooltip = header.title.clone();
-    let has_live_target = header.live_target.is_some();
-    let title_cls = if is_running {
-        let flex_cls = if has_live_target {
-            "flex-[0_1_auto]"
-        } else {
-            "flex-1"
-        };
-        format!(
-            "text-[13px] font-medium tabular-nums min-w-0 truncate {flex_cls} {}",
-            kind.shimmer_pace().text_class()
-        )
-    } else {
-        String::from("text-[13px] font-medium text-text tabular-nums min-w-0 flex-1 truncate")
-    };
+    let working_memos = AbsorbedWorkingMemos::new(base_running_pace.is_some(), inline_working);
+    let resolved = Memo::new(move |_| {
+        let working = inline_working.and_then(|signal| signal.get());
+        base_header
+            .with_value(|header| resolve_chain_header(header, base_running_pace, working.as_ref()))
+    });
 
     view! {
         <div class=move || spine_item_class(has_next.get())>
-            {render_spine_status_node(is_running, || render_tool_kind_icon(kind))}
+            {spine_status_node(working_memos, move || render_tool_kind_icon(kind))}
 
             <div class="min-w-0 flex flex-col">
                 <button
@@ -89,27 +68,43 @@ pub(super) fn StandaloneToolRow(
                     aria-expanded=move || {
                         aria_expanded_str(item_key.with_value(|k| is_expanded(expanded, k)))
                     }
-                    class="w-full min-h-[34px] px-2 pl-1.5 py-1 rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
+                    class="w-full min-h-[34px] px-2 pl-1.5 py-1 rounded-[9px] flex items-center gap-2 min-w-0 overflow-hidden hover:bg-hover cursor-pointer transition-colors text-left"
                     on:click=move |_| {
                         item_key.with_value(|ik| {
                             chain_key.with_value(|ck| toggle_standalone_expand(expanded, ik, ck));
                         });
                     }
                 >
-                    <span class=title_cls title=title_tooltip>
-                        {header.title}
-                    </span>
-                    {header.live_target.map(|target| {
-                        let target_tooltip = target.clone();
+                    {move || {
+                        let (header, running_pace) = resolved.get();
+                        let title_tooltip = header.title.clone();
+                        let title_cls = if let Some(pace) = running_pace {
+                            format!(
+                                "text-[13px] font-medium tabular-nums whitespace-nowrap min-w-0 truncate flex-[0_1_auto] {}",
+                                pace.text_class()
+                            )
+                        } else {
+                            String::from(
+                                "text-[13px] font-medium text-text tabular-nums min-w-0 flex-1 truncate",
+                            )
+                        };
                         view! {
-                            <span
-                                class="font-mono text-[12px] text-text-muted truncate flex-1 min-w-0"
-                                title=target_tooltip
-                            >
-                                {target}
+                            <span class=title_cls title=title_tooltip>
+                                {header.title}
                             </span>
+                            {header.live_target.map(|target| {
+                                let target_tooltip = target.clone();
+                                view! {
+                                    <span
+                                        class="font-mono text-[12px] text-text-muted truncate flex-1 min-w-0"
+                                        title=target_tooltip
+                                    >
+                                        {target}
+                                    </span>
+                                }
+                            })}
                         }
-                    })}
+                    }}
                     <span class=move || {
                         let base = rotating_chevron_class(
                             item_key.with_value(|k| is_expanded(expanded, k)),
@@ -119,6 +114,7 @@ pub(super) fn StandaloneToolRow(
                         <IconChevronRight class="!w-3 !h-3" />
                     </span>
                 </button>
+                {render_absorbed_working_sr_status(working_memos.sr_label)}
 
                 <Show when=move || item_key.with_value(|k| is_expanded(expanded, k))>
                     <div class="mt-1 mb-0.5 rounded-[11px] bg-surface/65 shadow-[inset_0_0_0_1px_var(--border)] px-3 py-2.5 flex flex-col gap-2 min-w-0">
@@ -139,6 +135,7 @@ pub(super) fn ToolChainRow(
     tools: Vec<CollapsibleTool>,
     has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
+    inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
 ) -> impl IntoView {
     let presentation = build_tool_chain_presentation(tools);
     view! {
@@ -147,6 +144,7 @@ pub(super) fn ToolChainRow(
             presentation=presentation
             has_next=has_next
             expanded=expanded
+            inline_working=inline_working
         />
     }
 }
@@ -157,6 +155,7 @@ pub(super) fn ActivityChainRow(
     items: Vec<QuietStep>,
     has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
+    inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
 ) -> impl IntoView {
     let presentation = build_activity_chain_presentation(items);
     view! {
@@ -165,8 +164,69 @@ pub(super) fn ActivityChainRow(
             presentation=presentation
             has_next=has_next
             expanded=expanded
+            inline_working=inline_working
         />
     }
+}
+
+fn render_chain_header_content(header: ChainHeader, running_pace: Option<ShimmerPace>) -> AnyView {
+    let title_tooltip = header.title.clone();
+    if let Some(pace) = running_pace {
+        let summary_cls = format!(
+            "text-[13px] font-medium tabular-nums whitespace-nowrap min-w-0 truncate flex-[0_1_auto] {}",
+            pace.text_class()
+        );
+        return view! {
+            <span class="flex-1 min-w-0 flex items-center gap-2 leading-[20px] overflow-hidden">
+                <span class=summary_cls title=title_tooltip>
+                    {header.title}
+                </span>
+                {header.live_target.map(|target| {
+                    let target_tooltip = target.clone();
+                    view! {
+                        <span
+                            class="font-mono text-[12px] text-text-muted truncate flex-1 min-w-0"
+                            title=target_tooltip
+                        >
+                            {target}
+                        </span>
+                    }
+                })}
+            </span>
+        }
+        .into_any();
+    }
+
+    let has_chips = !header.chips.is_empty();
+    view! {
+        <span class="flex-1 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1 leading-[20px]">
+            <span class="flex-[0_1_auto] min-w-0 max-w-full overflow-hidden" title=title_tooltip>
+                <span class="flex flex-wrap items-center -ml-3 gap-y-0.5 leading-[20px]">
+                    {header
+                        .clauses
+                        .into_iter()
+                        .map(|clause| {
+                            view! {
+                                <span class="inline-flex items-center max-w-full whitespace-nowrap">
+                                    <span
+                                        class="w-3 text-center text-[13px] text-text-muted/70 select-none flex-none"
+                                        aria-hidden="true"
+                                    >
+                                        "·"
+                                    </span>
+                                    <span class="text-[13px] font-medium text-text tabular-nums min-w-0 truncate">
+                                        {clause}
+                                    </span>
+                                </span>
+                            }
+                        })
+                        .collect_view()}
+                </span>
+            </span>
+            {has_chips.then(|| render_preview_chips(header.chips, header.overflow_count))}
+        </span>
+    }
+    .into_any()
 }
 
 #[component]
@@ -175,31 +235,26 @@ fn ChainRow(
     presentation: ChainPresentation,
     has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
+    inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
 ) -> impl IntoView {
     let ChainPresentation {
         header,
-        running_pace,
+        running_pace: base_running_pace,
         node_icon_kind,
         display_items,
     } = presentation;
     let key = StoredValue::new(ExpandKey::Chain(id));
-    let any_running = running_pace.is_some();
-    let has_chips = !header.chips.is_empty();
+    let base_header = StoredValue::new(header);
     let stored_items = StoredValue::new(display_items);
-
-    let title_tooltip = header.title;
-    let clause_text_cls = if let Some(pace) = running_pace {
-        format!(
-            "text-[13px] font-medium tabular-nums min-w-0 truncate {}",
-            pace.text_class()
-        )
-    } else {
-        String::from("text-[13px] font-medium text-text tabular-nums min-w-0 truncate")
-    };
+    let working_memos = AbsorbedWorkingMemos::new(base_running_pace.is_some(), inline_working);
+    let resolved = Memo::new(move |_| {
+        let working = inline_working.and_then(|signal| signal.get());
+        base_header.with_value(|hdr| resolve_chain_header(hdr, base_running_pace, working.as_ref()))
+    });
 
     view! {
         <div class=move || spine_item_class(has_next.get())>
-            {render_spine_status_node(any_running, || render_group_node_icon(node_icon_kind))}
+            {spine_status_node(working_memos, move || render_group_node_icon(node_icon_kind))}
 
             <div class="min-w-0 flex flex-col">
                 <button
@@ -207,53 +262,32 @@ fn ChainRow(
                     aria-expanded=move || {
                         aria_expanded_str(key.with_value(|k| is_expanded(expanded, k)))
                     }
-                    class="w-full min-h-[34px] px-2 pl-1.5 py-[7px] rounded-[9px] flex items-start gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
+                    class=move || {
+                        if resolved.with(|(_, pace)| pace.is_some()) {
+                            "w-full min-h-[34px] px-2 pl-1.5 py-[7px] rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
+                        } else {
+                            "w-full min-h-[34px] px-2 pl-1.5 py-[7px] rounded-[9px] flex items-start gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
+                        }
+                    }
                     on:click=move |_| key.with_value(|k| toggle_expand(expanded, k))
                 >
-                    <span class="flex-1 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1 leading-[20px]">
-                        <span class="flex-[0_1_auto] min-w-0 max-w-full overflow-hidden" title=title_tooltip>
-                            <span class="flex flex-wrap items-center -ml-3 gap-y-0.5 leading-[20px]">
-                                {header
-                                    .clauses
-                                    .into_iter()
-                                    .map(|clause| {
-                                        let text_cls = clause_text_cls.clone();
-                                        view! {
-                                            <span class="inline-flex items-center max-w-full whitespace-nowrap">
-                                                <span
-                                                    class="w-3 text-center text-[13px] text-text-muted/70 select-none flex-none"
-                                                    aria-hidden="true"
-                                                >
-                                                    "·"
-                                                </span>
-                                                <span class=text_cls>{clause}</span>
-                                            </span>
-                                        }
-                                    })
-                                    .collect_view()}
-                            </span>
-                        </span>
-                        {header.live_target.map(|target| {
-                            let target_tooltip = target.clone();
-                            view! {
-                                <span
-                                    class="font-mono text-[12px] text-text-muted truncate flex-[1_1_14rem] min-w-0 max-w-full"
-                                    title=target_tooltip
-                                >
-                                    {target}
-                                </span>
-                            }
-                        })}
-                        {has_chips.then(|| render_preview_chips(header.chips, header.overflow_count))}
-                    </span>
+                    {move || {
+                        let (header, running_pace) = resolved.get();
+                        render_chain_header_content(header, running_pace)
+                    }}
                     <span class=move || {
                         let base =
                             rotating_chevron_class(key.with_value(|k| is_expanded(expanded, k)));
-                        format!("mt-[4px] {base}")
+                        if resolved.with(|(_, pace)| pace.is_some()) {
+                            String::from(base)
+                        } else {
+                            format!("mt-[4px] {base}")
+                        }
                     }>
                         <IconChevronRight class="!w-3 !h-3" />
                     </span>
                 </button>
+                {render_absorbed_working_sr_status(working_memos.sr_label)}
 
                 <Show when=move || key.with_value(|k| is_expanded(expanded, k))>
                     <div class="mt-1 mb-0.5 rounded-[11px] bg-surface/65 shadow-[inset_0_0_0_1px_var(--border)] divide-y divide-border/60 overflow-hidden min-w-0">

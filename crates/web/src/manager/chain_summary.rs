@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use beamshift_contracts::{ManagerToolKind, first_non_empty_line};
 
 use crate::manager::spine_chains::{QuietStep, ThinkingStep};
-use crate::manager::tool_view::{ShimmerPace, ToolExecution, ToolRunStatus, ToolStableId};
+use crate::manager::tool_view::{
+    InlineWorkingStatus, ShimmerPace, ToolExecution, ToolRunStatus, ToolStableId,
+};
 
 const MAX_PREVIEW_CHIPS: usize = 3;
 
@@ -843,6 +845,33 @@ fn running_pace_for_parts(
 }
 
 #[must_use]
+pub(super) fn resolve_chain_header(
+    base_header: &ChainHeader,
+    base_running_pace: Option<ShimmerPace>,
+    inline_working: Option<&InlineWorkingStatus>,
+) -> (ChainHeader, Option<ShimmerPace>) {
+    if base_running_pace.is_some() {
+        return (base_header.clone(), base_running_pace);
+    }
+    let Some(status) = inline_working else {
+        return (base_header.clone(), None);
+    };
+    let Some(label) = status.trimmed_label() else {
+        return (base_header.clone(), None);
+    };
+    let mut clauses = base_header.clauses.clone();
+    clauses.push(label.to_owned());
+    let live_target = base_header
+        .live_target
+        .clone()
+        .or_else(|| status.trimmed_detail().map(str::to_owned));
+    (
+        ChainHeader::from_clauses(clauses, live_target, Vec::new(), 0),
+        Some(ShimmerPace::Calm),
+    )
+}
+
+#[must_use]
 pub(super) fn build_tool_chain_presentation(tools: Vec<CollapsibleTool>) -> ChainPresentation {
     let tool_refs: Vec<&CollapsibleTool> = tools.iter().collect();
     let all_schemas = !tool_refs.is_empty()
@@ -984,11 +1013,13 @@ mod tests {
         ChainDisplayItem, ChainIconKind, CollapsibleTool, CollapsibleToolKind,
         build_activity_chain_presentation, build_standalone_tool_header,
         build_tool_chain_display_items, build_tool_chain_presentation, group_node_kind,
-        normalize_file_path, schema_batch_summary, step_action_verb,
+        normalize_file_path, resolve_chain_header, schema_batch_summary, step_action_verb,
     };
     use crate::manager::spine_chains::{QuietStep, ThinkingStep};
     use crate::manager::tool_view::tests::sample_tool;
-    use crate::manager::tool_view::{ShimmerPace, ThinkingStableId, ToolRunStatus, ToolStableId};
+    use crate::manager::tool_view::{
+        InlineWorkingStatus, ShimmerPace, ThinkingStableId, ToolRunStatus, ToolStableId,
+    };
 
     fn collapsible(
         block_id: i64,
@@ -1593,5 +1624,143 @@ mod tests {
         ] {
             assert_eq!(step_action_verb(kind, running), expected);
         }
+    }
+
+    #[test]
+    fn inline_working_keeps_calm_pace_suppresses_chips_and_appends_clause_only_during_gaps() {
+        let settled_items = vec![
+            QuietStep::Tool(done(1, CollapsibleToolKind::FileRead, "a.rs")),
+            QuietStep::Tool(done(2, CollapsibleToolKind::FileRead, "b.rs")),
+            QuietStep::Tool(done(3, CollapsibleToolKind::Command, "cargo test")),
+            QuietStep::Tool(done(4, CollapsibleToolKind::Command, "cargo clippy")),
+            QuietStep::Thinking(ThinkingStep {
+                id: ThinkingStableId::TurnSlot {
+                    turn_anchor: 1,
+                    ordinal: 0,
+                },
+                content: String::from("Verify output"),
+                streaming: false,
+                measured_duration_ms: None,
+            }),
+        ];
+        let base = build_activity_chain_presentation(settled_items);
+        assert_eq!(base.running_pace, None);
+        assert_eq!(base.header.chips, vec!["a.rs", "b.rs", "cargo test"]);
+        assert_eq!(base.header.overflow_count, 1);
+
+        let working = InlineWorkingStatus {
+            label: String::from("Working\u{2026}"),
+            detail: None,
+            progress_bps: None,
+        };
+        let (gap_header, gap_pace) =
+            resolve_chain_header(&base.header, base.running_pace, Some(&working));
+        assert_eq!(gap_pace, Some(ShimmerPace::Calm));
+        assert!(gap_header.chips.is_empty());
+        assert_eq!(gap_header.overflow_count, 0);
+        assert_eq!(gap_header.live_target, None);
+        assert_eq!(
+            gap_header.clauses,
+            vec![
+                "Explored 2 files",
+                "Ran 2 commands",
+                "1 thought",
+                "Working\u{2026}",
+            ]
+        );
+        assert_eq!(
+            gap_header.title,
+            "Explored 2 files \u{00b7} Ran 2 commands \u{00b7} 1 thought \u{00b7} Working\u{2026}"
+        );
+
+        let compacting = InlineWorkingStatus {
+            label: String::from("Compacting conversation\u{2026}"),
+            detail: Some(String::from("summarizing session")),
+            progress_bps: Some(5_000),
+        };
+        let (stage_header, stage_pace) =
+            resolve_chain_header(&base.header, base.running_pace, Some(&compacting));
+        assert_eq!(stage_pace, Some(ShimmerPace::Calm));
+        assert_eq!(
+            stage_header.title,
+            "Explored 2 files \u{00b7} Ran 2 commands \u{00b7} 1 thought \u{00b7} Compacting conversation\u{2026}"
+        );
+        assert_eq!(
+            stage_header.live_target.as_deref(),
+            Some("summarizing session")
+        );
+        assert!(stage_header.chips.is_empty());
+
+        let (settled_header, settled_pace) =
+            resolve_chain_header(&base.header, base.running_pace, None);
+        assert_eq!(settled_pace, None);
+        assert_eq!(settled_header, base.header);
+
+        let blank = InlineWorkingStatus {
+            label: String::from("   "),
+            detail: Some(String::from("ignored")),
+            progress_bps: None,
+        };
+        let (blank_header, blank_pace) =
+            resolve_chain_header(&base.header, base.running_pace, Some(&blank));
+        assert_eq!(blank_pace, None);
+        assert_eq!(blank_header, base.header);
+
+        let active_tools = vec![
+            done(10, CollapsibleToolKind::FileRead, "a.rs"),
+            collapsible(
+                11,
+                CollapsibleToolKind::Search,
+                "needle",
+                "needle",
+                ToolRunStatus::Running,
+            ),
+        ];
+        let active_base = build_tool_chain_presentation(active_tools);
+        let (active_header, active_pace) = resolve_chain_header(
+            &active_base.header,
+            active_base.running_pace,
+            Some(&compacting),
+        );
+        assert_eq!(active_pace, Some(ShimmerPace::Fast));
+        assert_eq!(active_header.title, "Exploring 1 file \u{00b7} 1 search");
+        assert_eq!(active_header.clauses, vec!["Exploring 1 file", "1 search"]);
+        assert_eq!(active_header.live_target.as_deref(), Some("needle"));
+        assert!(active_header.chips.is_empty());
+
+        let finished_standalone = done(20, CollapsibleToolKind::FileRead, "spine.rs");
+        let standalone_base = build_standalone_tool_header(&finished_standalone);
+        let (standalone_gap, standalone_pace) =
+            resolve_chain_header(&standalone_base, None, Some(&compacting));
+        assert_eq!(standalone_pace, Some(ShimmerPace::Calm));
+        assert_eq!(
+            standalone_gap.clauses,
+            vec!["Read spine.rs", "Compacting conversation\u{2026}"]
+        );
+        assert_eq!(
+            standalone_gap.title,
+            "Read spine.rs \u{00b7} Compacting conversation\u{2026}"
+        );
+        assert_eq!(
+            standalone_gap.live_target.as_deref(),
+            Some("summarizing session")
+        );
+
+        let running_standalone = collapsible(
+            21,
+            CollapsibleToolKind::FileRead,
+            "spine.rs",
+            "crates/web/src/manager/spine.rs",
+            ToolRunStatus::Running,
+        );
+        let running_base = build_standalone_tool_header(&running_standalone);
+        let (running_resolved, running_pace) = resolve_chain_header(
+            &running_base,
+            Some(running_standalone.kind.shimmer_pace()),
+            Some(&working),
+        );
+        assert_eq!(running_pace, Some(ShimmerPace::Fast));
+        assert_eq!(running_resolved.title, "Reading\u{2026}");
+        assert_eq!(running_resolved.live_target.as_deref(), Some("spine.rs"));
     }
 }

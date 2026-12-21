@@ -36,8 +36,8 @@ use crate::manager::subagents::{
 };
 use crate::manager::time_format::{UtcSecondsFormat, format_timestamp_utc};
 use crate::manager::tool_view::{
-    ExpandKey, MilestoneToolRow, ShimmerPace, ThinkingStableId, ToolExecution, ToolRunStatus,
-    spine_item_class, working_spine_dot_node,
+    ExpandKey, InlineWorkingStatus, MilestoneToolRow, ShimmerPace, ThinkingStableId, ToolExecution,
+    ToolRunStatus, spine_item_class, working_spine_dot_node,
 };
 use crate::markdown::{MarkdownFileScope, render_markdown, render_markdown_prose};
 use crate::spinner::Spinner;
@@ -399,8 +399,7 @@ pub fn ManagerThreadView(
             .with(|list| unlinked_running_subagents(list, &linked))
     });
     let show_standalone_working = Memo::new(move |_| {
-        active_working.get()
-            && turns.with(|list| !matches!(list.last(), Some(TurnItem::Assistant { .. })))
+        turns.with(|list| show_standalone_working_row(list, active_working.get()))
     });
     let container_cls = if read_only {
         "w-full px-3.5 py-3 flex flex-col gap-5 min-w-0"
@@ -539,6 +538,87 @@ fn resolve_harness_name(consent: Option<HarnessConsentCtx>, id: &HarnessId) -> S
     consent.map_or_else(|| id.as_str().to_owned(), |ctx| ctx.display_name(id))
 }
 
+fn resolve_working_label<F>(
+    run_status: Option<&ManagerRunStatusDto>,
+    background_work_label: Option<&str>,
+    harness_name: F,
+) -> String
+where
+    F: Fn(&HarnessId) -> String,
+{
+    if run_status.is_none()
+        && let Some(bg_label) = background_work_label
+    {
+        return bg_label.to_owned();
+    }
+    format_stage_label(run_status, harness_name)
+}
+
+fn resolve_working_status<F>(
+    run_status: Option<&ManagerRunStatusDto>,
+    background_work_label: Option<&str>,
+    harness_name: F,
+) -> InlineWorkingStatus
+where
+    F: Fn(&HarnessId) -> String,
+{
+    let label = resolve_working_label(run_status, background_work_label, &harness_name);
+    let detail = format_run_detail(run_status, &harness_name);
+    let progress_bps = run_status.and_then(|item| item.progress_bps);
+    InlineWorkingStatus {
+        label,
+        detail,
+        progress_bps,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveWorkingPlacement {
+    None,
+    TrailingQuietNode,
+    WorkingRow,
+}
+
+fn show_standalone_working_row(turns: &[TurnItem], active_working: bool) -> bool {
+    active_working && !matches!(turns.last(), Some(TurnItem::Assistant { .. }))
+}
+
+fn trailing_quiet_split(
+    segments: &[AssistantSegment],
+) -> Option<(&[AssistantSegment], &[SpineNode])> {
+    let (AssistantSegment::Spine(nodes), earlier_segments) = segments.split_last()? else {
+        return None;
+    };
+    let (_, earlier_nodes) = nodes.split_last().filter(|(last, _)| last.is_quiet())?;
+    Some((earlier_segments, earlier_nodes))
+}
+
+fn assistant_working_placement(
+    turn: &TurnItem,
+    is_last_turn: bool,
+    active_working: bool,
+) -> ActiveWorkingPlacement {
+    if !active_working || !is_last_turn {
+        return ActiveWorkingPlacement::None;
+    }
+    let TurnItem::Assistant { segments, .. } = turn else {
+        return ActiveWorkingPlacement::None;
+    };
+    if let Some((earlier_segments, earlier_nodes)) = trailing_quiet_split(segments) {
+        let earlier_active = earlier_segments.iter().any(segment_has_active_indicator)
+            || earlier_nodes.iter().any(spine_node_has_active_indicator);
+        if earlier_active {
+            ActiveWorkingPlacement::None
+        } else {
+            ActiveWorkingPlacement::TrailingQuietNode
+        }
+    } else if segments.iter().any(segment_has_active_indicator) {
+        ActiveWorkingPlacement::None
+    } else {
+        ActiveWorkingPlacement::WorkingRow
+    }
+}
+
 #[component]
 fn WorkingSpineRow(
     run_status: Memo<Option<ManagerRunStatusDto>>,
@@ -550,12 +630,13 @@ fn WorkingSpineRow(
     });
     let label = Memo::new(move |_| {
         run_status.with(|status| {
-            if status.is_none()
-                && let Some(bg_label) = background_work_label.get()
-            {
-                return bg_label;
-            }
-            format_stage_label(status.as_ref(), |id| resolve_harness_name(consent, id))
+            let bg = status
+                .is_none()
+                .then(|| background_work_label.get())
+                .flatten();
+            resolve_working_label(status.as_ref(), bg.as_deref(), |id| {
+                resolve_harness_name(consent, id)
+            })
         })
     });
     let detail = Memo::new(move |_| {
@@ -590,28 +671,29 @@ fn WorkingSpineRow(
     }
 }
 
-fn turn_has_active_indicator(turn: &TurnItem) -> bool {
-    let TurnItem::Assistant { segments, .. } = turn else {
-        return false;
-    };
-    segments.iter().any(|segment| match segment {
+fn spine_node_has_active_indicator(node: &SpineNode) -> bool {
+    match node {
+        SpineNode::Thinking(step) => step.streaming,
+        SpineNode::ThinkingChain { steps, .. } => steps.iter().any(|step| step.streaming),
+        SpineNode::Tool(tool) => tool.is_running(),
+        SpineNode::Milestone(tool) => tool.status == ToolRunStatus::Running,
+        SpineNode::ToolChain { tools, .. } => tools.iter().any(CollapsibleTool::is_running),
+        SpineNode::ActivityChain { items, .. } => items.iter().any(|item| match item {
+            QuietStep::Thinking(step) => step.streaming,
+            QuietStep::Tool(tool) => tool.is_running(),
+        }),
+        SpineNode::Approval { .. } | SpineNode::Stopped { .. } | SpineNode::TurnError { .. } => {
+            false
+        }
+    }
+}
+
+fn segment_has_active_indicator(segment: &AssistantSegment) -> bool {
+    match segment {
         AssistantSegment::Prose { streaming, .. } => *streaming,
         AssistantSegment::CommandOutput { .. } => false,
-        AssistantSegment::Spine(nodes) => nodes.iter().any(|node| match node {
-            SpineNode::Thinking(step) => step.streaming,
-            SpineNode::ThinkingChain { steps, .. } => steps.iter().any(|step| step.streaming),
-            SpineNode::Tool(tool) => tool.is_running(),
-            SpineNode::Milestone(tool) => tool.status == ToolRunStatus::Running,
-            SpineNode::ToolChain { tools, .. } => tools.iter().any(CollapsibleTool::is_running),
-            SpineNode::ActivityChain { items, .. } => items.iter().any(|item| match item {
-                QuietStep::Thinking(step) => step.streaming,
-                QuietStep::Tool(tool) => tool.is_running(),
-            }),
-            SpineNode::Approval { .. }
-            | SpineNode::Stopped { .. }
-            | SpineNode::TurnError { .. } => false,
-        }),
-    })
+        AssistantSegment::Spine(nodes) => nodes.iter().any(spine_node_has_active_indicator),
+    }
 }
 
 #[component]
@@ -632,23 +714,37 @@ fn KeyedTurnSlot(
     subagents: Option<SubagentSpineContext>,
     read_only: bool,
 ) -> impl IntoView {
+    let consent = use_context::<HarnessConsentCtx>();
     let lookup_key = StoredValue::new(turn_key);
     let turn = Memo::new(move |_| {
         lookup_key.with_value(|wanted| {
             turns.with(|list| list.iter().find(|item| item.key() == wanted).cloned())
         })
     });
-    let show_inline_working = Memo::new(move |_| {
-        active_working.get()
-            && lookup_key.with_value(|wanted| {
-                turns.with(|list| {
-                    list.last().is_some_and(|last| {
-                        last.key() == wanted
-                            && matches!(last, TurnItem::Assistant { .. })
-                            && !turn_has_active_indicator(last)
-                    })
+    let working_placement = Memo::new(move |_| {
+        let is_active = active_working.get();
+        lookup_key.with_value(|wanted| {
+            turns.with(|list| {
+                list.last().map_or(ActiveWorkingPlacement::None, |last| {
+                    assistant_working_placement(last, last.key() == wanted, is_active)
                 })
             })
+        })
+    });
+    let show_working_row =
+        Memo::new(move |_| working_placement.get() == ActiveWorkingPlacement::WorkingRow);
+    let inline_working = Memo::new(move |_| {
+        (working_placement.get() == ActiveWorkingPlacement::TrailingQuietNode).then(|| {
+            run_status.with(|status| {
+                let bg = status
+                    .is_none()
+                    .then(|| background_work_label.get())
+                    .flatten();
+                resolve_working_status(status.as_ref(), bg.as_deref(), |id| {
+                    resolve_harness_name(consent, id)
+                })
+            })
+        })
     });
 
     view! {
@@ -688,7 +784,8 @@ fn KeyedTurnSlot(
                     <AssistantTurnItem
                         segments=segments
                         copy_text=copy_text
-                        show_working=show_inline_working
+                        show_working=show_working_row
+                        inline_working=inline_working
                         run_status=run_status
                         background_work_label=background_work_label
                         project_id=project_id
@@ -1672,6 +1769,7 @@ fn AssistantTurnItem(
     segments: Vec<AssistantSegment>,
     copy_text: String,
     show_working: Memo<bool>,
+    inline_working: Memo<Option<InlineWorkingStatus>>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
     background_work_label: Memo<Option<String>>,
     project_id: Memo<String>,
@@ -1700,6 +1798,7 @@ fn AssistantTurnItem(
                             <SpineRun
                                 nodes=nodes
                                 show_trailing_working=is_last.then_some(show_working)
+                                trailing_inline_working=is_last.then_some(inline_working)
                                 run_status=run_status
                                 background_work_label=background_work_label
                                 expanded=ui.expanded
@@ -1767,6 +1866,7 @@ fn AssistantTurnItem(
 fn SpineRun(
     nodes: Vec<SpineNode>,
     show_trailing_working: Option<Memo<bool>>,
+    trailing_inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
     background_work_label: Memo<Option<String>>,
     expanded: RwSignal<HashSet<ExpandKey>>,
@@ -1784,6 +1884,8 @@ fn SpineRun(
                 .into_iter()
                 .enumerate()
                 .map(|(idx, node)| {
+                    let is_last_node = idx + 1 == total;
+                    let inline_working = is_last_node.then_some(trailing_inline_working).flatten();
                     let has_next = Signal::derive(move || {
                         idx + 1 < total || show_trailing_working.is_some_and(|show| show.get())
                     });
@@ -1793,6 +1895,7 @@ fn SpineRun(
                                 step=step
                                 has_next=has_next
                                 expanded=expanded
+                                inline_working=inline_working
                             />
                         }
                         .into_any(),
@@ -1802,6 +1905,7 @@ fn SpineRun(
                                 steps=steps
                                 has_next=has_next
                                 expanded=expanded
+                                inline_working=inline_working
                             />
                         }
                         .into_any(),
@@ -1810,6 +1914,7 @@ fn SpineRun(
                                 tool=tool
                                 has_next=has_next
                                 expanded=expanded
+                                inline_working=inline_working
                             />
                         }
                         .into_any(),
@@ -1819,6 +1924,7 @@ fn SpineRun(
                                 tools=tools
                                 has_next=has_next
                                 expanded=expanded
+                                inline_working=inline_working
                             />
                         }
                         .into_any(),
@@ -1828,6 +1934,7 @@ fn SpineRun(
                                 items=items
                                 has_next=has_next
                                 expanded=expanded
+                                inline_working=inline_working
                             />
                         }
                         .into_any(),
@@ -4345,6 +4452,305 @@ mod tests {
                 block_id: 15,
                 message: String::from("Command failed"),
             }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn trailing_quiet_nodes_absorb_active_working_while_other_endings_keep_working_row()
+    -> Result<(), &'static str> {
+        use beamshift_contracts::{ManagerRunStage, ManagerRunStatusDto};
+
+        use super::{
+            ActiveWorkingPlacement, assistant_working_placement, resolve_working_label,
+            show_standalone_working_row,
+        };
+
+        let tool_block =
+            |id: i64, call_id: &str, kind: ManagerToolKind, label: &str| ManagerBlockDto {
+                id,
+                created_at: id,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: call_id.to_owned(),
+                    name: String::from("tool"),
+                    input: String::new(),
+                    interactive: false,
+                    presentation: presentation(kind, label, label),
+                },
+            };
+        let result_block = |id: i64, source_block_id: i64, call_id: &str| ManagerBlockDto {
+            id,
+            created_at: id,
+            payload: ManagerBlockPayloadDto::ToolResult {
+                call_id: call_id.to_owned(),
+                source_block_id,
+                content: String::from("ok"),
+                render_version: 1,
+                task_id: None,
+                draft_path: None,
+                status_label: None,
+                description: None,
+                quotes: Vec::new(),
+            },
+        };
+        let thought_block = |id: i64, text: &str| ManagerBlockDto {
+            id,
+            created_at: id,
+            payload: ManagerBlockPayloadDto::Thinking {
+                content: text.to_owned(),
+            },
+        };
+
+        let quiet_cases: [Vec<ManagerBlockDto>; 5] = [
+            vec![
+                tool_block(1, "c1", ManagerToolKind::FileRead, "spine.rs"),
+                result_block(2, 1, "c1"),
+            ],
+            vec![thought_block(1, "Plan the change")],
+            vec![
+                tool_block(1, "c1", ManagerToolKind::FileRead, "a.rs"),
+                result_block(2, 1, "c1"),
+                tool_block(3, "c2", ManagerToolKind::Command, "cargo test"),
+                result_block(4, 3, "c2"),
+            ],
+            vec![thought_block(1, "Step one"), thought_block(2, "Step two")],
+            vec![
+                thought_block(1, "Inspect"),
+                tool_block(2, "c1", ManagerToolKind::FileRead, "a.rs"),
+                result_block(3, 2, "c1"),
+                tool_block(4, "c2", ManagerToolKind::Edit, "a.rs"),
+                result_block(5, 4, "c2"),
+            ],
+        ];
+
+        for (idx, blocks) in quiet_cases.into_iter().enumerate() {
+            let turns = build_turns(&blocks, &[]);
+            assert!(!show_standalone_working_row(&turns, true));
+            let Some(last) = turns.last() else {
+                return Err("expected assistant turn for quiet case");
+            };
+            let TurnItem::Assistant { segments, .. } = last else {
+                return Err("expected assistant turn");
+            };
+            let Some(AssistantSegment::Spine(nodes)) = segments.last() else {
+                return Err("expected trailing spine segment");
+            };
+            let Some(trailing_node) = nodes.last() else {
+                return Err("expected trailing spine node");
+            };
+            let matched_expected_variant = match idx {
+                0 => matches!(trailing_node, SpineNode::Tool(_)),
+                1 => matches!(trailing_node, SpineNode::Thinking(_)),
+                2 => matches!(trailing_node, SpineNode::ToolChain { .. }),
+                3 => matches!(trailing_node, SpineNode::ThinkingChain { .. }),
+                4 => matches!(trailing_node, SpineNode::ActivityChain { .. }),
+                _ => false,
+            };
+            assert!(matched_expected_variant);
+            assert_eq!(
+                assistant_working_placement(last, true, true),
+                ActiveWorkingPlacement::TrailingQuietNode
+            );
+            assert_eq!(
+                assistant_working_placement(last, false, true),
+                ActiveWorkingPlacement::None
+            );
+            assert_eq!(
+                assistant_working_placement(last, true, false),
+                ActiveWorkingPlacement::None
+            );
+        }
+
+        let working_row_cases: [Vec<ManagerBlockDto>; 5] = [
+            vec![
+                tool_block(1, "c1", ManagerToolKind::FileRead, "a.rs"),
+                result_block(2, 1, "c1"),
+                ManagerBlockDto {
+                    id: 3,
+                    created_at: 3,
+                    payload: ManagerBlockPayloadDto::Text {
+                        role: ManagerRole::Assistant,
+                        content: String::from("Done checking."),
+                        queued_from: None,
+                    },
+                },
+            ],
+            vec![
+                tool_block(1, "c1", ManagerToolKind::BoardWrite, "Updated #252"),
+                result_block(2, 1, "c1"),
+            ],
+            vec![ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::ApprovalRequest {
+                    call_block_id: 1,
+                    target: String::from("git push"),
+                    reason: String::from("Push changes"),
+                },
+            }],
+            vec![ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::Status {
+                    kind: ManagerStatusKind::Interrupted,
+                    detail: None,
+                },
+            }],
+            vec![ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::TurnError {
+                    message: String::from("Timed out"),
+                },
+            }],
+        ];
+
+        for blocks in working_row_cases {
+            let turns = build_turns(&blocks, &[]);
+            assert!(!show_standalone_working_row(&turns, true));
+            let Some(last) = turns.last() else {
+                return Err("expected assistant turn for working row case");
+            };
+            assert_eq!(
+                assistant_working_placement(last, true, true),
+                ActiveWorkingPlacement::WorkingRow
+            );
+            assert_eq!(
+                assistant_working_placement(last, true, false),
+                ActiveWorkingPlacement::None
+            );
+        }
+
+        let streaming_prose_turns = build_turns(
+            &[
+                tool_block(1, "c1", ManagerToolKind::FileRead, "a.rs"),
+                result_block(2, 1, "c1"),
+            ],
+            &[ManagerStreamingTailDto {
+                stream_id: String::from("s1"),
+                kind: ManagerStreamKind::Text,
+                content: String::from("Writing reply"),
+                updated_at: 3,
+            }],
+        );
+        let Some(streaming_prose) = streaming_prose_turns.last() else {
+            return Err("expected streaming prose turn");
+        };
+        assert_eq!(
+            assistant_working_placement(streaming_prose, true, true),
+            ActiveWorkingPlacement::None
+        );
+
+        let running_milestone_turns = build_turns(
+            &[tool_block(
+                1,
+                "c1",
+                ManagerToolKind::BoardWrite,
+                "Updating #252",
+            )],
+            &[],
+        );
+        let Some(running_milestone) = running_milestone_turns.last() else {
+            return Err("expected running milestone turn");
+        };
+        assert_eq!(
+            assistant_working_placement(running_milestone, true, true),
+            ActiveWorkingPlacement::None
+        );
+
+        let running_milestone_then_done_tool_turns = build_turns(
+            &[
+                tool_block(1, "c1", ManagerToolKind::BoardWrite, "Updating #252"),
+                tool_block(2, "c2", ManagerToolKind::FileRead, "spine.rs"),
+                result_block(3, 2, "c2"),
+            ],
+            &[],
+        );
+        let Some(running_milestone_then_done_tool) = running_milestone_then_done_tool_turns.last()
+        else {
+            return Err("expected running milestone followed by done tool turn");
+        };
+        assert_eq!(
+            assistant_working_placement(running_milestone_then_done_tool, true, true),
+            ActiveWorkingPlacement::None
+        );
+
+        let running_chain_approval_done_tool_turns = build_turns(
+            &[
+                tool_block(1, "c1", ManagerToolKind::Command, "cargo test"),
+                ManagerBlockDto {
+                    id: 2,
+                    created_at: 2,
+                    payload: ManagerBlockPayloadDto::ApprovalRequest {
+                        call_block_id: 1,
+                        target: String::from("cargo test"),
+                        reason: String::from("Run tests"),
+                    },
+                },
+                tool_block(3, "c2", ManagerToolKind::FileRead, "spine.rs"),
+                result_block(4, 3, "c2"),
+            ],
+            &[],
+        );
+        let Some(running_chain_approval_done_tool) = running_chain_approval_done_tool_turns.last()
+        else {
+            return Err("expected running chain, approval, and done tool turn");
+        };
+        assert_eq!(
+            assistant_working_placement(running_chain_approval_done_tool, true, true),
+            ActiveWorkingPlacement::None
+        );
+
+        let running_only_quiet_turns = build_turns(
+            &[tool_block(1, "c1", ManagerToolKind::Command, "cargo test")],
+            &[],
+        );
+        let Some(running_only_quiet) = running_only_quiet_turns.last() else {
+            return Err("expected running quiet tool turn");
+        };
+        assert_eq!(
+            assistant_working_placement(running_only_quiet, true, true),
+            ActiveWorkingPlacement::TrailingQuietNode
+        );
+
+        assert!(show_standalone_working_row(&[], true));
+        assert!(!show_standalone_working_row(&[], false));
+        let user_only_turns = build_turns(
+            &[ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::User,
+                    content: String::from("Hello"),
+                    queued_from: None,
+                },
+            }],
+            &[],
+        );
+        assert!(show_standalone_working_row(&user_only_turns, true));
+        assert!(!show_standalone_working_row(&user_only_turns, false));
+
+        let compacting = ManagerRunStatusDto {
+            stage: ManagerRunStage::CompactingHistory,
+            harness: None,
+            nix: None,
+            progress_bps: None,
+        };
+        assert_eq!(
+            resolve_working_label(Some(&compacting), Some("Background"), |id| {
+                id.as_str().to_owned()
+            }),
+            "Compacting conversation\u{2026}"
+        );
+        assert_eq!(
+            resolve_working_label(None, Some("Waiting for subagent\u{2026}"), |id| {
+                id.as_str().to_owned()
+            }),
+            "Waiting for subagent\u{2026}"
+        );
+        assert_eq!(
+            resolve_working_label(None, None, |id| id.as_str().to_owned()),
+            "Working\u{2026}"
         );
         Ok(())
     }

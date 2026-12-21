@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{MarkdownFileScope, MdNode, parse_markdown, safe_project_file_href};
+use super::{
+    MarkdownFileScope, MathKind, MdNode, fallback_math_source, parse_markdown, render_mathml,
+    safe_project_file_href,
+};
+
+fn inline_math(value: &str) -> MdNode {
+    MdNode::InlineMath(value.to_owned())
+}
+
+fn display_math(value: &str) -> MdNode {
+    MdNode::DisplayMath(value.to_owned())
+}
 
 fn text(value: &str) -> MdNode {
     MdNode::Text(value.to_owned())
@@ -50,6 +61,8 @@ fn has_nested_link(nodes: &[MdNode], inside_link: bool) -> bool {
         | MdNode::PlainText(_)
         | MdNode::RawHtml(_)
         | MdNode::Code(_)
+        | MdNode::InlineMath(_)
+        | MdNode::DisplayMath(_)
         | MdNode::SoftBreak
         | MdNode::HardBreak => false,
     })
@@ -575,4 +588,213 @@ fn board_notification_scope_links_draft_content_without_linking_bare_draft_filen
             },
         ])]
     );
+}
+
+#[test]
+fn parses_inline_math_in_ordered_list_plain_and_bold() {
+    let scope = MarkdownFileScope::none();
+
+    assert_eq!(
+        parse_markdown("3. $O(N)$ whole", scope),
+        vec![MdNode::List {
+            start: Some(3),
+            items: vec![vec![inline_math("O(N)"), text(" whole")]],
+        }]
+    );
+
+    assert_eq!(
+        parse_markdown("3. **$O(N)$ whole**", scope),
+        vec![MdNode::List {
+            start: Some(3),
+            items: vec![vec![MdNode::Strong(vec![
+                inline_math("O(N)"),
+                text(" whole"),
+            ])]],
+        }]
+    );
+
+    let rendered = render_mathml("O(N)", MathKind::Inline);
+    assert!(
+        rendered
+            .as_deref()
+            .is_some_and(|ml| ml.starts_with("<math>") && ml.contains("<mi>O</mi>")),
+        "expected inline MathML for O(N), got {rendered:?}"
+    );
+}
+
+#[test]
+fn parses_and_renders_inline_and_display_math_across_markdown_blocks() {
+    let md = concat!(
+        "## Complexity $O(n \\log n)$\n\n",
+        "Greek $\\alpha + \\beta = \\frac{1}{2}$ and sum $\\sum_{i=1}^n i = \\frac{n(n+1)}{2}$.\n\n",
+        "$$\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}$$\n\n",
+        "> Quoted **$x_1^2 + x_2^2$**\n\n",
+        "| Expr |\n",
+        "| --- |\n",
+        "| $a_i + b_i$ |\n",
+    );
+    let nodes = parse_markdown(md, MarkdownFileScope::none());
+    assert_eq!(
+        nodes,
+        vec![
+            MdNode::Heading {
+                level: 2,
+                children: vec![text("Complexity "), inline_math("O(n \\log n)")],
+            },
+            MdNode::Paragraph(vec![
+                text("Greek "),
+                inline_math("\\alpha + \\beta = \\frac{1}{2}"),
+                text(" and sum "),
+                inline_math("\\sum_{i=1}^n i = \\frac{n(n+1)}{2}"),
+                text("."),
+            ]),
+            MdNode::Paragraph(vec![display_math(
+                "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}"
+            )]),
+            MdNode::BlockQuote(vec![MdNode::Paragraph(vec![
+                text("Quoted "),
+                MdNode::Strong(vec![inline_math("x_1^2 + x_2^2")]),
+            ])]),
+            MdNode::Table {
+                head: vec![vec![text("Expr")]],
+                rows: vec![vec![vec![inline_math("a_i + b_i")]]],
+            },
+        ]
+    );
+
+    let greek = render_mathml(r"\alpha + \beta = \frac{1}{2}", MathKind::Inline);
+    assert!(
+        greek.as_deref().is_some_and(|ml| ml.starts_with("<math>")
+            && ml.contains("<mfrac>")
+            && ml.contains('\u{03b1}')
+            && ml.contains('\u{03b2}')),
+        "expected MathML fraction with Greek letters, got {greek:?}"
+    );
+
+    let integral = render_mathml(
+        r"\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}",
+        MathKind::Display,
+    );
+    assert!(
+        integral
+            .as_deref()
+            .is_some_and(|ml| ml.starts_with("<math display=\"block\">")
+                && ml.contains("<msqrt>")
+                && ml.contains("<mfrac>")
+                && ml.ends_with("</math>")),
+        "expected block MathML integral, got {integral:?}"
+    );
+}
+
+#[test]
+fn preserves_currency_inline_code_and_fenced_code_blocks_without_math_parsing() {
+    let scope = MarkdownFileScope::none();
+
+    let currency = "The price is $5 and $10.";
+    assert_eq!(
+        parse_markdown(currency, scope),
+        vec![MdNode::Paragraph(vec![text(currency)])]
+    );
+
+    let code_md = concat!(
+        "Inline `$O(N)$` stays code.\n\n",
+        "```tex\n",
+        "$$\\int_0^\\infty e^{-x^2}\\,dx$$\n",
+        "```\n",
+    );
+    assert_eq!(
+        parse_markdown(code_md, scope),
+        vec![
+            MdNode::Paragraph(vec![text("Inline "), code("$O(N)$"), text(" stays code."),]),
+            MdNode::CodeBlock {
+                language: String::from("tex"),
+                code: String::from("$$\\int_0^\\infty e^{-x^2}\\,dx$$\n"),
+            },
+        ]
+    );
+}
+
+#[test]
+fn handles_partial_and_malformed_streaming_latex_without_panicking() {
+    let scope = MarkdownFileScope::none();
+
+    let unclosed = r"Streaming $\frac{1";
+    assert_eq!(
+        parse_markdown(unclosed, scope),
+        vec![MdNode::Paragraph(vec![text(unclosed)])]
+    );
+
+    let unbalanced_brace = r"Broken $\frac{1$ here";
+    assert_eq!(
+        parse_markdown(unbalanced_brace, scope),
+        vec![MdNode::Paragraph(vec![text(unbalanced_brace)])]
+    );
+
+    let malformed_inline = r"Broken $\frac{1}$ here";
+    assert_eq!(
+        parse_markdown(malformed_inline, scope),
+        vec![MdNode::Paragraph(vec![
+            text("Broken "),
+            inline_math(r"\frac{1}"),
+            text(" here"),
+        ])]
+    );
+
+    assert_eq!(render_mathml(r"\frac{1", MathKind::Inline), None);
+    assert_eq!(render_mathml(r"\frac{1}", MathKind::Inline), None);
+    assert_eq!(
+        render_mathml(r"\notarealcommand{x}", MathKind::Display),
+        None
+    );
+    assert_eq!(render_mathml("   ", MathKind::Inline), None);
+    assert_eq!(
+        fallback_math_source(r"\frac{1}", MathKind::Inline),
+        r"$\frac{1}$"
+    );
+    assert_eq!(
+        fallback_math_source(r"\frac{1}", MathKind::Display),
+        r"$$\frac{1}$$"
+    );
+}
+
+#[test]
+fn blocks_xss_and_unsafe_links_inside_latex_math() {
+    let link_payloads = [
+        r"\href{javascript:alert(1)}{click}",
+        "\\href{java\tscript:alert(1)}{click}",
+        r"\href{data:text/html,<script>alert(1)</script>}{click}",
+        r"\href{https://example.com}{click}",
+        r"\url{javascript:alert(1)}",
+        r"\url{https://example.com}",
+    ];
+    for payload in link_payloads {
+        assert_eq!(
+            render_mathml(payload, MathKind::Inline),
+            None,
+            "expected link payload to be rejected: {payload:?}"
+        );
+    }
+
+    let html_payloads = [
+        "<script>alert(1)</script>",
+        r"\text{<script>alert(1)</script>}",
+        r"\operatorname{<img src=x onerror=alert(1)>}",
+    ];
+    for payload in html_payloads {
+        if let Some(mathml) = render_mathml(payload, MathKind::Inline) {
+            let lower = mathml.to_ascii_lowercase();
+            assert!(!lower.contains("<script"), "unsafe script tag in {mathml}");
+            assert!(!lower.contains("<img"), "unsafe img tag in {mathml}");
+            assert!(!lower.contains("<a"), "unsafe anchor tag in {mathml}");
+            assert!(!lower.contains("javascript:"), "unsafe scheme in {mathml}");
+            for segment in lower.split('<').skip(1) {
+                let tag = segment.split('>').next().unwrap_or("");
+                assert!(
+                    !tag.contains("onerror="),
+                    "unsafe event attribute in <{tag}>"
+                );
+                assert!(!tag.contains("href="), "unsafe href attribute in <{tag}>");
+            }
+        }
+    }
 }

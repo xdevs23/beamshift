@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod autolink;
+mod math;
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +13,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 
 pub(crate) use autolink::autolink_external_urls;
+pub(crate) use math::{MathKind, fallback_math_source, render_mathml};
 
 use crate::api::{project_file_url, project_worktree_file_url};
 use crate::clipboard::write_text_to_clipboard;
@@ -91,6 +93,8 @@ pub(crate) enum MdNode {
     Emphasis(Vec<MdNode>),
     Strikethrough(Vec<MdNode>),
     Code(String),
+    InlineMath(String),
+    DisplayMath(String),
     Link {
         href: Option<String>,
         children: Vec<MdNode>,
@@ -235,7 +239,7 @@ pub(crate) fn parse_markdown_nodes<F>(input: &str, resolve_href: F) -> Vec<MdNod
 where
     F: Fn(LinkType, &str) -> Option<String>,
 {
-    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES;
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_MATH;
     let parser = Parser::new_ext(input, options);
     let mut stack = vec![OpenFrame::Root(Vec::new())];
 
@@ -270,7 +274,10 @@ where
                     push_node(stack, MdNode::PlainText(alt));
                 }
             }
-            Event::Text(text) | Event::Code(text) => alt.push_str(text.as_ref()),
+            Event::Text(text)
+            | Event::Code(text)
+            | Event::InlineMath(text)
+            | Event::DisplayMath(text) => alt.push_str(text.as_ref()),
             Event::SoftBreak | Event::HardBreak => alt.push(' '),
             _ => {}
         }
@@ -291,16 +298,15 @@ where
         }
         Event::Text(text) => push_text(stack, text.as_ref()),
         Event::Code(code) => push_node(stack, MdNode::Code(code.into_string())),
+        Event::InlineMath(latex) => push_node(stack, MdNode::InlineMath(latex.into_string())),
+        Event::DisplayMath(latex) => push_node(stack, MdNode::DisplayMath(latex.into_string())),
         Event::SoftBreak => push_node(stack, MdNode::SoftBreak),
         Event::HardBreak => push_node(stack, MdNode::HardBreak),
         Event::Rule => push_node(stack, MdNode::Rule),
         Event::Html(raw) | Event::InlineHtml(raw) => {
             push_node(stack, MdNode::RawHtml(raw.into_string()));
         }
-        Event::FootnoteReference(_)
-        | Event::TaskListMarker(_)
-        | Event::InlineMath(_)
-        | Event::DisplayMath(_) => {}
+        Event::FootnoteReference(_) | Event::TaskListMarker(_) => {}
     }
 }
 
@@ -517,6 +523,8 @@ fn render_node(node: MdNode, show_caret: bool) -> AnyView {
             </code>
         }
         .into_any(),
+        MdNode::InlineMath(latex) => render_math_node(&latex, MathKind::Inline),
+        MdNode::DisplayMath(latex) => render_math_node(&latex, MathKind::Display),
         MdNode::Link { href, children } => match href {
             Some(url) => view! {
                 <a
@@ -533,6 +541,24 @@ fn render_node(node: MdNode, show_caret: bool) -> AnyView {
         },
         MdNode::SoftBreak => view! { <span>" "</span> }.into_any(),
         MdNode::HardBreak => view! { <br /> }.into_any(),
+    }
+}
+
+fn render_math_node(latex: &str, kind: MathKind) -> AnyView {
+    let class = match kind {
+        MathKind::Inline => "bs-math-inline",
+        MathKind::Display => "bs-math-display",
+    };
+    if let Some(mathml) = render_mathml(latex, kind) {
+        view! { <span class=class inner_html=mathml></span> }.into_any()
+    } else {
+        let fallback = fallback_math_source(latex, kind);
+        view! {
+            <span class=class>
+                <code class="bs-math-fallback">{fallback}</code>
+            </span>
+        }
+        .into_any()
     }
 }
 

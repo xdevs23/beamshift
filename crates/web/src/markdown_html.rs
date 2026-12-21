@@ -3,7 +3,10 @@
 use pulldown_cmark::LinkType;
 
 use crate::links::{is_safe_http_url, strip_prefix_ignore_ascii_case};
-use crate::markdown::{MdNode, autolink_external_urls, parse_markdown_nodes};
+use crate::markdown::{
+    MathKind, MdNode, autolink_external_urls, fallback_math_source, parse_markdown_nodes,
+    render_mathml,
+};
 
 #[must_use]
 pub(crate) fn markdown_to_sanitized_html(input: &str) -> String {
@@ -101,6 +104,8 @@ fn render_html_node(out: &mut String, node: &MdNode) {
             push_escaped_html(out, value);
             out.push_str("</code>");
         }
+        MdNode::InlineMath(latex) => render_html_math(out, latex, MathKind::Inline),
+        MdNode::DisplayMath(latex) => render_html_math(out, latex, MathKind::Display),
         MdNode::Link { href, children } => match href {
             Some(url) => {
                 out.push_str("<a href=\"");
@@ -113,6 +118,16 @@ fn render_html_node(out: &mut String, node: &MdNode) {
         },
         MdNode::SoftBreak => out.push(' '),
         MdNode::HardBreak => out.push_str("<br>"),
+    }
+}
+
+fn render_html_math(out: &mut String, latex: &str, kind: MathKind) {
+    if let Some(mathml) = render_mathml(latex, kind) {
+        out.push_str(&mathml);
+    } else {
+        out.push_str("<code>");
+        push_escaped_html(out, &fallback_math_source(latex, kind));
+        out.push_str("</code>");
     }
 }
 
@@ -376,5 +391,18 @@ mod tests {
                 "see https://example.com/alt plain.</p>",
             )
         );
+    }
+
+    #[test]
+    fn renders_math_and_safe_fallbacks_in_rich_copy_html() {
+        let html = markdown_to_sanitized_html(
+            "3. **$O(N)$ whole**\n\n$$\\frac{1}{2}$$\n\nBroken $\\frac{1}$ and $\\href{javascript:alert(1)}{click}$ and $5 and $10.",
+        );
+        assert!(html.contains("<ol start=\"3\"><li><strong><math>"));
+        assert!(html.contains("<math display=\"block\">"));
+        assert!(html.contains("<code>$\\frac{1}$</code>"));
+        assert!(html.contains("<code>$\\href{javascript:alert(1)}{click}$</code>"));
+        assert!(html.contains("and $5 and $10."));
+        assert!(!html.to_ascii_lowercase().contains("<a href=\"javascript:"));
     }
 }

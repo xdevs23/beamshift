@@ -86,6 +86,8 @@ where
         MdNode::Text(text) => autolink_text(&text, resolve, out),
         MdNode::Code(code) if link_inline_code => out.push(autolink_inline_code(code, resolve)),
         other @ (MdNode::Code(_)
+        | MdNode::InlineMath(_)
+        | MdNode::DisplayMath(_)
         | MdNode::CodeBlock { .. }
         | MdNode::Link { .. }
         | MdNode::PlainText(_)

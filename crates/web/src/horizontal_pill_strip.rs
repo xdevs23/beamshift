@@ -418,7 +418,7 @@ impl StripDragController {
 pub fn HorizontalPillStrip(
     role: &'static str,
     #[prop(optional)] aria_label: Option<&'static str>,
-    #[prop(optional)] aria_labelledby: Option<&'static str>,
+    #[prop(optional, into)] aria_labelledby: Option<String>,
     #[prop(default = "")] class: &'static str,
     children: Children,
 ) -> impl IntoView {

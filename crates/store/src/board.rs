@@ -297,9 +297,9 @@ impl BoardStore for SqliteStore {
                         BoardEventKind::TaskDeleted,
                         &actor,
                         format!(
-                            "Deleted {} \"{}\"",
+                            "Deleted {} {}",
                             id.display_key(),
-                            truncate_preview(&meta.title, 80)
+                            format_task_title_preview(&meta.title)
                         ),
                         now,
                     ),
@@ -907,6 +907,15 @@ fn sync_child_inherited_fields(
     Ok(())
 }
 
+fn format_task_title_preview(title: &str) -> String {
+    let preview = truncate_preview(title, 80);
+    if preview.is_empty() {
+        String::from("(untitled)")
+    } else {
+        format!("\"{preview}\"")
+    }
+}
+
 fn record_task_created_event(
     transaction: &Transaction<'_>,
     created: &Task,
@@ -920,9 +929,9 @@ fn record_task_created_event(
             BoardEventKind::TaskCreated,
             actor,
             format!(
-                "Created {} \"{}\" ({})",
+                "Created {} {} ({})",
                 created.id.display_key(),
-                truncate_preview(&created.title, 80),
+                format_task_title_preview(&created.title),
                 created.status.as_str()
             ),
             now,
@@ -946,22 +955,21 @@ fn record_task_updated_event(
             next_task.task_type.as_str()
         )
     };
+    let title_preview = format_task_title_preview(&next_task.title);
     let (kind, summary) = if next_task.status == before.status {
         (
             BoardEventKind::TaskUpdated,
             format!(
-                "Updated {} \"{}\"{type_suffix}",
-                next_task.id.display_key(),
-                truncate_preview(&next_task.title, 80)
+                "Updated {} {title_preview}{type_suffix}",
+                next_task.id.display_key()
             ),
         )
     } else {
         (
             BoardEventKind::TaskStatusMoved,
             format!(
-                "Moved {} \"{}\" from {} to {}{type_suffix}",
+                "Moved {} {title_preview} from {} to {}{type_suffix}",
                 next_task.id.display_key(),
-                truncate_preview(&next_task.title, 80),
                 before.status.as_str(),
                 next_task.status.as_str()
             ),

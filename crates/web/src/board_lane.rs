@@ -13,8 +13,9 @@ use crate::board_card_meta::CardMeta;
 use crate::board_draft_badge::{DraftStatusButton, PILL_ROOMY};
 use crate::board_links::LaneDependency;
 use crate::board_state::{
-    BOARD_COLUMNS, BoardCtx, BoardLayout, CardView, CreateKind, InspectorMode, LaneKey, LaneView,
-    StatusIcon, TASK_TRACKS, TrackIcon, plan_card_move, status_label, status_noun, track_label,
+    BOARD_COLUMNS, BoardCtx, BoardLayout, CardView, LaneKey, LaneView, StatusIcon, TASK_TRACKS,
+    TrackIcon, UNTITLED_MILESTONE_LABEL, UNTITLED_TASK_LABEL, display_optional_title,
+    plan_card_move, status_label, status_noun, track_label,
 };
 use crate::board_task_type::{TaskCardWatermark, TaskTypeBadge, update_card_specular_pointer};
 use crate::icons::{
@@ -116,7 +117,8 @@ pub fn LaneSection(
     phone_status: RwSignal<TaskStatusWire>,
     collapsed: RwSignal<HashSet<LaneKey>>,
     drag: DragState,
-    start_create: Callback<CreateKind>,
+    creating_task: RwSignal<bool>,
+    on_create_task: Callback<Option<i64>>,
 ) -> impl IntoView {
     let view_of_lane = Memo::new(move |_| {
         layout.with(|current| {
@@ -177,10 +179,11 @@ pub fn LaneSection(
                 <LaneProgress view_of_lane=view_of_lane />
                 <button
                     type="button"
-                    class=format!("{LANE_ICON_BTN} max-md:order-3 !w-7 !h-7 max-md:!w-11 max-md:!h-11 !rounded-[7px] text-text bg-surface shadow-[inset_0_0_0_1px_var(--border)] hover:bg-surface-hi")
+                    class=format!("{LANE_ICON_BTN} max-md:order-3 !w-7 !h-7 max-md:!w-11 max-md:!h-11 !rounded-[7px] text-text bg-surface shadow-[inset_0_0_0_1px_var(--border)] hover:bg-surface-hi disabled:opacity-45")
+                    disabled=move || creating_task.get()
                     aria-label=move || format!("Add task to {}", lane_name())
                     title="Add task"
-                    on:click=move |_| start_create.run(CreateKind::Task { milestone_id: lane.milestone_id() })
+                    on:click=move |_| on_create_task.run(lane.milestone_id())
                 >
                     <IconPlus class="!w-3.5 !h-3.5 max-md:!w-4 max-md:!h-4" />
                 </button>
@@ -233,7 +236,15 @@ fn LaneTitle(ctx: BoardCtx, lane: LaneKey, view_of_lane: Memo<Option<LaneView>>)
         }
         .into_any(),
         LaneKey::Milestone(id) => {
-            let is_selected = Memo::new(move |_| ctx.mode.get() == Some(InspectorMode::EditMilestone(id)));
+            let is_selected = Memo::new(move |_| ctx.is_item_selected(BoardItem::Milestone(id)));
+            let live_title = Memo::new(move |_| ctx.live_title(BoardItem::Milestone(id)));
+            let shown_title = Memo::new(move |_| {
+                let raw = live_title.get().or_else(|| {
+                    header.with(|current| current.as_ref().map(|header| header.title.clone()))
+                })?;
+                let (shown, is_untitled) = display_optional_title(&raw, UNTITLED_MILESTONE_LABEL);
+                Some((shown.to_owned(), is_untitled))
+            });
             view! {
                 <button
                     type="button"
@@ -246,8 +257,15 @@ fn LaneTitle(ctx: BoardCtx, lane: LaneKey, view_of_lane: Memo<Option<LaneView>>)
                     <span class="font-mono text-[11.5px] font-semibold text-text-strong bg-surface-hi shadow-[inset_0_0_0_1px_var(--border-strong)] px-[7px] py-0.5 rounded-md flex-none">
                         {move || header.with(|current| current.as_ref().map(|header| header.key.clone()))}
                     </span>
-                    <span class="font-display text-[15.5px] max-md:text-[15px] font-[640] tracking-[-0.012em] text-text-strong whitespace-nowrap overflow-hidden text-ellipsis">
-                        {move || header.with(|current| current.as_ref().map(|header| header.title.clone()))}
+                    <span class=move || {
+                        let tone = if shown_title.with(|entry| entry.as_ref().is_some_and(|(_, untitled)| *untitled)) {
+                            "text-text-muted italic font-medium"
+                        } else {
+                            "text-text-strong font-[640]"
+                        };
+                        format!("font-display text-[15.5px] max-md:text-[15px] tracking-[-0.012em] whitespace-nowrap overflow-hidden text-ellipsis {tone}")
+                    }>
+                        {move || shown_title.with(|entry| entry.as_ref().map(|(text, _)| text.clone()))}
                     </span>
                 </button>
             }
@@ -596,7 +614,9 @@ fn TaskCard(
     drag: DragState,
 ) -> impl IntoView {
     let card = Memo::new(move |_| cards.with(|map| map.get(&id).cloned()));
-    let is_selected = Memo::new(move |_| ctx.mode.get() == Some(InspectorMode::EditTask(id)));
+    let is_selected = Memo::new(move |_| ctx.is_item_selected(BoardItem::Task(id)));
+    let is_open = Memo::new(move |_| ctx.is_item_open(BoardItem::Task(id)));
+    let live_title = Memo::new(move |_| ctx.live_title(BoardItem::Task(id)));
     let is_dragging = Memo::new(move |_| drag.dragging.get() == Some(id));
     let open = move || ctx.open_item(BoardItem::Task(id));
 
@@ -625,7 +645,14 @@ fn TaskCard(
             role="button"
             tabindex="0"
             draggable="true"
-            aria-label=move || card.with(|current| current.as_ref().map(|card| format!("{} {}", card.key, card.title)))
+            aria-label=move || {
+                let live = live_title.get();
+                card.with(|current| current.as_ref().map(|card| {
+                    let raw = live.as_deref().unwrap_or(&card.title);
+                    let (shown, _) = display_optional_title(raw, UNTITLED_TASK_LABEL);
+                    format!("{} {shown}", card.key)
+                }))
+            }
             on:pointermove=move |event: PointerEvent| {
                 let target_meta = card.with_untracked(|current| {
                     current
@@ -657,11 +684,19 @@ fn TaskCard(
             on:dragend=move |_| drag.cancel()
         >
             {move || card.get().map(|card| {
-                let title_tone = if card.status == TaskStatusWire::Done {
-                    "text-text-muted"
+                let live = live_title.get();
+                let raw_title = live.as_deref().unwrap_or(&card.title);
+                let (shown_title, is_untitled) =
+                    display_optional_title(raw_title, UNTITLED_TASK_LABEL);
+                let title_text = shown_title.to_owned();
+                let title_tone = if is_untitled {
+                    "text-text-muted italic font-[480]"
+                } else if card.status == TaskStatusWire::Done {
+                    "text-text-muted font-[540]"
                 } else {
-                    "text-text-strong"
+                    "text-text-strong font-[540]"
                 };
+                let open_in_sidepane = is_open.get();
                 view! {
                     <TaskCardWatermark task_type=card.task_type />
                     <div class="relative z-[1] flex items-center justify-between gap-1.5 min-h-5">
@@ -669,9 +704,14 @@ fn TaskCard(
                             <span class="font-mono text-[11.8px] font-semibold tracking-[0.01em] text-text-muted flex-none">{card.key}</span>
                             <TaskTypeBadge task_type=card.task_type />
                         </div>
-                        <CardTrackBadge status=card.status track=card.track />
+                        <div class="inline-flex items-center gap-1.5 flex-none">
+                            {open_in_sidepane.then(|| view! {
+                                <span class="text-[11px] font-[540] text-info">"Open"</span>
+                            })}
+                            <CardTrackBadge status=card.status track=card.track />
+                        </div>
                     </div>
-                    <h3 class=format!("relative z-[1] text-[13.4px] leading-[18.8px] font-[540] line-clamp-2 min-h-[37.6px] break-words {title_tone}")>{card.title}</h3>
+                    <h3 class=format!("relative z-[1] text-[13.4px] leading-[18.8px] line-clamp-2 min-h-[37.6px] break-words {title_tone}")>{title_text}</h3>
                     <div class="relative z-[1]">
                         <CardMeta
                             subtasks_done=card.subtasks_done

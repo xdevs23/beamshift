@@ -8,6 +8,7 @@ mod attachments;
 mod attachments_ui;
 mod board;
 mod board_blocked_filter;
+mod board_cache;
 mod board_card_meta;
 mod board_comments;
 mod board_create;
@@ -57,6 +58,7 @@ mod server_identity;
 mod session_actions;
 mod sessions;
 mod shell;
+mod sidepane;
 mod socket;
 mod spinner;
 mod staged_attachments;
@@ -91,6 +93,7 @@ use web_sys::KeyboardEvent;
 
 use attachments::AttachmentController;
 use board::BoardStage;
+use board_cache::{BoardCache, setup_board_cache_loader};
 use browser::ProjectFormSheet;
 use client_state::{SessionsMode, setup_project_ui_tracking};
 use dashboard::{DashboardDeps, DashboardStage};
@@ -111,6 +114,9 @@ use sessions::{
 use shell::{
     BottomDock, OpenTabAction, PopoverKind, TerminalBarCtx, TopIslands, TopIslandsCtx,
     WorkspaceSplit,
+};
+use sidepane::{
+    GlobalDraftReviewModal, GlobalSidepane, SidepaneCtx, SidepaneDockPill, setup_sidepane_url_sync,
 };
 use socket::{ConnectionState, RevSignals, SocketHandle};
 use stages::{ManagerStage, SessionsChatStage, SupervisionStage, TerminalEmptyStage};
@@ -173,7 +179,6 @@ fn App() -> impl IntoView {
     let (headless_sessions, set_headless_sessions) = signal(Vec::<HeadlessSessionSummary>::new());
     let tabs_fresh = RwSignal::new(false);
     let vms_fresh = RwSignal::new(false);
-    let (board, set_board) = signal(Option::<BoardSnapshot>::None);
     let (open_popover, set_open_popover) = signal(PopoverKind::None);
     let (all_vms, set_all_vms) = signal(Option::<VmCatalogResponse>::None);
     let (vm_loading, set_vm_loading) = signal(false);
@@ -310,7 +315,6 @@ fn App() -> impl IntoView {
         switcher_dialog,
         set_headless_sessions,
     );
-    setup_board_loader(board_rev, active_project, set_board, show_toast);
     setup_worktrees_loader(WorktreesLoaderDeps {
         projects_rev,
         worktrees_rev,
@@ -365,6 +369,30 @@ fn App() -> impl IntoView {
                 .as_ref()
                 .map_or_else(String::new, |record| record.name.clone())
         })
+    });
+
+    let board_cache = BoardCache::new();
+    let sidepane = SidepaneCtx::new(
+        board_cache,
+        recent_projects,
+        active_project_id,
+        url_state,
+        set_url_state,
+        show_toast,
+    );
+    provide_context(sidepane);
+    setup_board_cache_loader(
+        board_cache,
+        board_rev,
+        active_project_id,
+        sidepane.open_tab_projects(),
+        show_toast,
+    );
+    setup_sidepane_url_sync(sidepane);
+
+    let board = Memo::new(move |_| {
+        let pid = active_project_id.get()?;
+        board_cache.snapshot_for(&pid)
     });
 
     let open_task_count = Memo::new(move |_| {
@@ -702,6 +730,7 @@ fn App() -> impl IntoView {
         has_detached_vms,
         coding_session_props,
         board,
+        sidepane,
         ledger_rev,
         catalog_rev,
         schedules_rev,
@@ -729,18 +758,35 @@ fn App() -> impl IntoView {
     view! {
         <div class="fixed inset-0 z-0 pointer-events-none bg-canvas" aria-hidden="true"></div>
 
-        <WorkspaceSplit host_commands=host_commands>
-            <ActiveWorkspaceStage deps=stage_deps />
+        <WorkspaceSplit host_commands=host_commands current_stage=current_stage>
+            <div class="relative z-0 flex-1 min-w-0 min-h-0 flex [contain:layout]">
+                <ActiveWorkspaceStage deps=stage_deps />
+            </div>
+            <div
+                class=move || {
+                    if sidepane.is_open() {
+                        "sidepane-stage-spacer is-open"
+                    } else {
+                        "sidepane-stage-spacer"
+                    }
+                }
+                aria-hidden="true"
+            ></div>
 
-            <TopIslands ctx=top_ctx switcher=switcher />
+            <TopIslands ctx=top_ctx switcher=switcher sidepane=sidepane />
             <BottomDock
                 hotbar=hotbar
                 term_bar=term_bar_ctx
                 worktree_launcher=worktree_launcher
                 attachments=attachments
                 voice=voice
+                sidepane=sidepane
             />
+            <GlobalSidepane sidepane=sidepane />
+            <SidepaneDockPill sidepane=sidepane />
         </WorkspaceSplit>
+
+        <GlobalDraftReviewModal sidepane=sidepane />
 
         <ProjectFormSheet
             url_state=url_state
@@ -777,7 +823,8 @@ struct WorkspaceStageDeps {
     is_managed_git_project: Memo<bool>,
     has_detached_vms: Memo<bool>,
     coding_session_props: CodingSessionViewProps,
-    board: ReadSignal<Option<BoardSnapshot>>,
+    board: Memo<Option<BoardSnapshot>>,
+    sidepane: SidepaneCtx,
     ledger_rev: ReadSignal<u64>,
     catalog_rev: ReadSignal<u64>,
     schedules_rev: ReadSignal<u64>,
@@ -851,8 +898,7 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
                         board=deps.board
                         projects_loaded=deps.projects_loaded
                         active_project=deps.active_project
-                        url_state=deps.url_state
-                        set_url_state=deps.set_url_state
+                        sidepane=deps.sidepane
                         on_backdrop_click=deps.close_popovers
                         show_toast=deps.show_toast
                     />
@@ -1349,28 +1395,6 @@ fn spawn_worktrees_fetch(
                 });
             }
         }
-    });
-}
-
-fn setup_board_loader(
-    board_rev: ReadSignal<u64>,
-    active_project: Memo<Option<ProjectRecord>>,
-    set_board: WriteSignal<Option<BoardSnapshot>>,
-    show_toast: Callback<(String, bool)>,
-) {
-    let _loader = Effect::new(move |_| {
-        let _rev = board_rev.get();
-        let project_id = active_project.get().map(|project| project.id);
-        let Some(pid) = project_id else {
-            set_board.set(None);
-            return;
-        };
-        spawn_local(async move {
-            match api::fetch_board(&pid).await {
-                Ok(snapshot) => set_board.set(Some(snapshot)),
-                Err(err) => show_toast.run((err.to_string(), true)),
-            }
-        });
     });
 }
 

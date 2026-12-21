@@ -103,6 +103,7 @@ use crate::manager::transfer_modal::{
     focus_manager_post_transfer,
 };
 use crate::project_display::worktree_branch_label;
+use crate::sidepane::SidepaneCtx;
 use crate::staged_attachments::{
     StagedAttachmentController, StagedSendAttachments, send_block_reason,
 };
@@ -1112,7 +1113,7 @@ fn ChatSessionView(
         show_toast,
     });
     let composer_actions = ctx.build_composer_actions(dictation);
-    let spine_callbacks = ctx.build_spine_callbacks(set_url_state);
+    let spine_callbacks = ctx.build_spine_callbacks();
     let on_stop_subagent = ctx.build_stop_subagent_callback();
     let on_inspect_subagent = Callback::new(move |subagent_id: i64| {
         ctx.inspected_subagent_id.set(Some(subagent_id));
@@ -3062,7 +3063,7 @@ impl ActionCtx {
         })
     }
 
-    fn build_spine_callbacks(&self, set_url_state: WriteSignal<UrlState>) -> SpineCallbacks {
+    fn build_spine_callbacks(&self) -> SpineCallbacks {
         let ctx = *self;
         let thread = self.thread;
 
@@ -3090,12 +3091,10 @@ impl ActionCtx {
             );
         });
 
+        let sidepane = expect_context::<SidepaneCtx>();
         let open_task = Callback::new(move |task_id: i64| {
             let pid = thread.project_id.get_untracked();
-            set_url_state.update(|state| {
-                state.enter_project_stage(pid, Stage::Board);
-                state.set_board_item(Some(BoardItem::Task(task_id)));
-            });
+            sidepane.open_item(&pid, BoardItem::Task(task_id));
         });
 
         SpineCallbacks {

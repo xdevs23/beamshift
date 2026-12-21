@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{AuthorKindWire, TaskStatusWire, TaskTrackWire};
+use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlElement, KeyboardEvent};
 
-use crate::board_fields::{SaveError, SaveIndicator, SaveState, SyncedText};
+use crate::board_fields::{SaveError, SaveState, SyncedText};
 use crate::board_state::{
     BOARD_COLUMNS, BoardCtx, BoardMenu, TASK_TRACKS, TrackIcon, status_label, status_short_label,
     track_label,
 };
-use crate::icons::{IconBot, IconCheck, IconChevronDown, IconClose, IconUser};
-use crate::styles::{
-    FIELD, ICON_BTN, MENU_OPTION, PICKER, POP_SHEET, SEGMENT_GROUP, SEGMENT_OPTION,
-};
+use crate::icons::{IconBot, IconCheck, IconChevronDown, IconUser};
+use crate::styles::{FIELD, MENU_OPTION, PICKER, POP_SHEET, SEGMENT_GROUP, SEGMENT_OPTION};
 
 pub fn blur_event_target(event: &KeyboardEvent) {
     if let Some(target) = event
@@ -28,29 +27,26 @@ pub fn blur_event_target(event: &KeyboardEvent) {
 #[derive(Clone, Copy)]
 pub enum TextSource {
     Draft(RwSignal<String>),
-    Synced {
-        text: SyncedText,
-        commit: Callback<String>,
-    },
+    Synced(SyncedText),
 }
 
 impl TextSource {
     fn shown(self) -> String {
         match self {
             Self::Draft(value) => value.get(),
-            Self::Synced { text, .. } => text.shown(),
+            Self::Synced(text) => text.shown(),
         }
     }
 
     fn is_rejected(self) -> bool {
         match self {
             Self::Draft(_) => false,
-            Self::Synced { text, .. } => text.is_rejected(),
+            Self::Synced(text) => text.is_rejected(),
         }
     }
 
     fn focus(self) {
-        if let Self::Synced { text, .. } = self {
+        if let Self::Synced(text) = self {
             text.focus();
         }
     }
@@ -58,24 +54,25 @@ impl TextSource {
     fn input(self, value: String) {
         match self {
             Self::Draft(draft) => draft.set(value),
-            Self::Synced { text, .. } => text.input(value),
+            Self::Synced(text) => {
+                text.input(value);
+                text.schedule_autosave();
+            }
         }
     }
 
     fn commit(self) {
-        if let Self::Synced { text, commit } = self
-            && let Some(value) = text.take_commit()
-        {
-            commit.run(value);
+        if let Self::Synced(text) = self {
+            text.commit();
         }
     }
 
     const fn is_synced(self) -> bool {
-        matches!(self, Self::Synced { .. })
+        matches!(self, Self::Synced(_))
     }
 
     fn revert(self) {
-        if let Self::Synced { text, .. } = self {
+        if let Self::Synced(text) = self {
             text.revert();
         }
     }
@@ -102,15 +99,52 @@ impl FieldSaves {
             milestone: RwSignal::new(SaveState::Idle),
         }
     }
+
+    const fn signals(self) -> [RwSignal<SaveState>; 6] {
+        [
+            self.title,
+            self.description,
+            self.task_type,
+            self.status,
+            self.track,
+            self.milestone,
+        ]
+    }
+
+    pub fn any_saving(self) -> bool {
+        self.signals()
+            .into_iter()
+            .any(|signal| signal.with(SaveState::is_saving))
+    }
+
+    pub fn aggregate_status(self) -> SaveState {
+        let all = self.signals();
+        if all.iter().any(|signal| signal.with(SaveState::is_saving)) {
+            return SaveState::Saving;
+        }
+        if let Some(failure) = all.iter().find_map(|signal| {
+            signal.with(|state| match state {
+                SaveState::Failed(err) => Some(err.clone()),
+                SaveState::Idle | SaveState::Saving | SaveState::Saved => None,
+            })
+        }) {
+            return SaveState::Failed(failure);
+        }
+        if all
+            .iter()
+            .any(|signal| signal.with(|state| matches!(state, SaveState::Saved)))
+        {
+            return SaveState::Saved;
+        }
+        SaveState::Idle
+    }
 }
 
-pub const HEADER: &str = "flex items-center gap-1.5 h-[52px] max-md:h-[60px] pl-[18px] pr-2.5 max-md:pl-4 max-md:pr-2 flex-none shadow-[inset_0_-1px_0_0_var(--border)]";
+pub const HEADER: &str = "flex items-center gap-1.5 h-[46px] max-md:h-[54px] pl-4 pr-2.5 flex-none border-b border-divider";
 
 pub const HEADER_KIND: &str = "inline-flex items-center gap-2 min-w-0 text-[12.5px] font-medium text-text-muted whitespace-nowrap";
 
-pub const BODY: &str = "flex-1 min-h-0 overflow-y-auto px-[18px] max-md:px-4 pt-4 pb-7 max-md:pb-10 flex flex-col gap-[22px] [scrollbar-width:thin] [&>*]:flex-none";
-
-pub const HEADER_BTN: &str = "max-md:!w-11 max-md:!h-11";
+pub const BODY: &str = "flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-4 pb-7 max-md:pb-10 flex flex-col gap-[20px] [scrollbar-width:thin] [&>*]:flex-none";
 
 const PROP_LABEL: &str = "text-[12.5px] font-medium text-text-muted";
 
@@ -120,11 +154,31 @@ pub fn TitleField(
     save: RwSignal<SaveState>,
     placeholder: &'static str,
     #[prop(optional)] on_enter: Option<Callback<()>>,
+    #[prop(optional)] on_input_change: Option<Callback<String>>,
+    #[prop(optional)] on_revert: Option<Callback<()>>,
+    #[prop(optional)] auto_focus: Option<Callback<(), bool>>,
 ) -> impl IntoView {
+    let textarea_ref = NodeRef::<html::Textarea>::new();
+    if let Some(should_focus) = auto_focus {
+        let focus_effect = Effect::new(move |_| {
+            if let Some(element) = textarea_ref.get()
+                && should_focus.run(())
+            {
+                request_animation_frame(move || {
+                    if let Err(err) = element.focus() {
+                        web_sys::console::warn_2(&"title focus failed".into(), &err);
+                    }
+                });
+            }
+        });
+        on_cleanup(move || focus_effect.stop());
+    }
+
     view! {
         <div class="flex flex-col gap-1.5">
             <textarea
-                class="block w-[calc(100%+16px)] -mx-2 -mt-1.5 px-2 py-1.5 rounded-lg resize-none field-sizing-content overflow-hidden bg-transparent font-display text-[19px] leading-[1.3] font-[640] tracking-[-0.014em] text-text-strong placeholder:text-text-faint hover:bg-hover focus:outline-none focus:bg-field focus:shadow-[inset_0_0_0_1px_var(--focus)] aria-[invalid=true]:shadow-[inset_0_0_0_1px_var(--danger-text)]"
+                node_ref=textarea_ref
+                class="block w-[calc(100%+12px)] -mx-1.5 -mt-1 px-1.5 py-1.5 rounded-lg resize-none field-sizing-content overflow-hidden bg-transparent font-display text-[18px] leading-[1.3] font-[640] tracking-[-0.014em] text-text-strong placeholder:text-text-faint placeholder:font-medium hover:bg-hover focus:outline-none focus:bg-field focus:shadow-[inset_0_0_0_1px_var(--focus)] aria-[invalid=true]:shadow-[inset_0_0_0_1px_var(--danger-text)]"
                 rows="1"
                 aria-label="Title"
                 placeholder=placeholder
@@ -135,7 +189,11 @@ pub fn TitleField(
                     if save.with_untracked(|state| matches!(state, SaveState::Failed(_))) {
                         save.set(SaveState::Idle);
                     }
-                    source.input(event_target_value(&event));
+                    let next = event_target_value(&event);
+                    if let Some(cb) = on_input_change {
+                        cb.run(next.clone());
+                    }
+                    source.input(next);
                 }
                 on:blur=move |_| source.commit()
                 on:keydown=move |event: KeyboardEvent| match event.key().as_str() {
@@ -149,6 +207,9 @@ pub fn TitleField(
                     "Escape" if source.is_synced() => {
                         event.stop_propagation();
                         source.revert();
+                        if let Some(cb) = on_revert {
+                            cb.run(());
+                        }
                     }
                     _ => {}
                 }
@@ -163,18 +224,22 @@ pub fn DescriptionField(
     source: TextSource,
     save: RwSignal<SaveState>,
     placeholder: &'static str,
+    #[prop(default = String::from("board-inspector-description"))] input_id: String,
 ) -> impl IntoView {
+    let is_synced = source.is_synced();
     view! {
         <section class="flex flex-col gap-2">
             <div class="flex items-center gap-2 min-h-[22px]">
                 <h3 class="text-[13px] font-semibold text-text-strong">
-                    <label for="board-inspector-description">"Description"</label>
+                    <label for=input_id.clone()>"Description"</label>
                 </h3>
-                <span class="ml-auto"><SaveIndicator state=save /></span>
+                {is_synced.then(|| view! {
+                    <span class="text-[11.2px] text-text-faint">"Auto-saves on pause & blur"</span>
+                })}
             </div>
             <textarea
-                id="board-inspector-description"
-                class=format!("block w-full min-h-[84px] px-[11px] py-2 rounded-[9px] resize-none field-sizing-content {FIELD}")
+                id=input_id
+                class=format!("block w-full min-h-[96px] px-[11px] py-2 rounded-[9px] resize-none field-sizing-content {FIELD}")
                 placeholder=placeholder
                 prop:value=move || source.shown()
                 on:focus=move |_| source.focus()
@@ -201,17 +266,17 @@ pub fn StatusPicker(
     current: Signal<TaskStatusWire>,
     on_pick: Callback<TaskStatusWire>,
     save: RwSignal<SaveState>,
+    #[prop(default = String::from("board-inspector-status"))] label_id: String,
 ) -> impl IntoView {
     view! {
         <div class="flex flex-col gap-1.5">
             <div class="flex items-center gap-2 min-h-5">
-                <span id="board-inspector-status" class=PROP_LABEL>"Status"</span>
-                <SaveIndicator state=save />
+                <span id=label_id.clone() class=PROP_LABEL>"Status"</span>
             </div>
             <div
                 class=STATUS_GROUP
                 role="radiogroup"
-                aria-labelledby="board-inspector-status"
+                aria-labelledby=label_id
             >
                 {BOARD_COLUMNS.into_iter().map(|status| {
                     let full = status_label(status);
@@ -246,17 +311,17 @@ pub fn TrackPicker(
     current: Signal<TaskTrackWire>,
     on_pick: Callback<TaskTrackWire>,
     save: RwSignal<SaveState>,
+    #[prop(default = String::from("board-inspector-track"))] label_id: String,
 ) -> impl IntoView {
     view! {
         <div class="flex flex-col gap-1.5">
             <div class="flex items-center gap-2 min-h-5">
-                <span id="board-inspector-track" class=PROP_LABEL>"Track"</span>
-                <SaveIndicator state=save />
+                <span id=label_id.clone() class=PROP_LABEL>"Track"</span>
             </div>
             <div
                 class=SEGMENT_GROUP
                 role="radiogroup"
-                aria-labelledby="board-inspector-track"
+                aria-labelledby=label_id
             >
                 {TASK_TRACKS.into_iter().map(|track| {
                     let tone = if track == TaskTrackWire::Orchestrated {
@@ -324,6 +389,7 @@ pub fn MilestonePicker(
     current: Signal<Option<i64>>,
     on_pick: Callback<Option<i64>>,
     save: RwSignal<SaveState>,
+    #[prop(default = String::from("board-inspector-milestone"))] label_id: String,
 ) -> impl IntoView {
     let options = Memo::new(move |_| {
         ctx.snapshot.with(|snapshot| {
@@ -360,15 +426,14 @@ pub fn MilestonePicker(
     view! {
         <div class="flex flex-col gap-1.5">
             <div class="flex items-center gap-2 min-h-5">
-                <span id="board-inspector-milestone" class=PROP_LABEL>"Milestone"</span>
-                <SaveIndicator state=save />
+                <span id=label_id.clone() class=PROP_LABEL>"Milestone"</span>
             </div>
             <div class="relative min-w-0">
                 <button
                     type="button"
                     class=format!("{PICKER} w-full")
                     aria-haspopup="listbox"
-                    aria-labelledby="board-inspector-milestone"
+                    aria-labelledby=label_id.clone()
                     aria-expanded=move || if is_open.get() { "true" } else { "false" }
                     on:click=move |event| {
                         event.stop_propagation();
@@ -389,7 +454,7 @@ pub fn MilestonePicker(
                     <div
                         class=format!("{POP_SHEET} absolute left-0 right-0 top-[calc(100%+6px)] z-10 p-1.5 max-h-[300px] overflow-y-auto flex flex-col")
                         role="listbox"
-                        aria-labelledby="board-inspector-milestone"
+                        aria-labelledby=label_id.clone()
                         on:click=move |event| event.stop_propagation()
                     >
                         {move || options.get().into_iter().map(|(id, key, title)| {
@@ -416,20 +481,5 @@ pub fn MilestonePicker(
             </div>
             <SaveError state=save />
         </div>
-    }
-}
-
-#[component]
-pub fn CloseButton(ctx: BoardCtx) -> impl IntoView {
-    view! {
-        <button
-            type="button"
-            class=format!("{ICON_BTN} {HEADER_BTN}")
-            aria-label="Close details"
-            title="Close"
-            on:click=move |_| ctx.close_inspector()
-        >
-            <IconClose />
-        </button>
     }
 }

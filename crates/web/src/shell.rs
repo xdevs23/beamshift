@@ -15,8 +15,8 @@ use crate::host_commands::{HostCommandRail, HostCommandsCtx};
 use crate::hotbar::{HotbarCtx, ProjectHotbar};
 use crate::icons::{
     IconChevronDown, IconChevronRight, IconClose, IconColumns, IconHome, IconLock,
-    IconMessageSquare, IconMonitor, IconMoon, IconPlus, IconRadar, IconShield, IconSquareDashed,
-    IconStop, IconSun, IconTerminal,
+    IconMessageSquare, IconMonitor, IconMoon, IconPanelLeftClose, IconPanelLeftOpen, IconPlus,
+    IconRadar, IconShield, IconSquareDashed, IconStop, IconSun, IconTerminal,
 };
 use crate::manager::SessionsModeSwitcher;
 use crate::project_display::{
@@ -25,6 +25,7 @@ use crate::project_display::{
 };
 use crate::session_actions::open_project_sessions_in_saved_mode;
 use crate::sessions::Workspace;
+use crate::sidepane::SidepaneCtx;
 use crate::socket::{ConnectionState, SocketHandle, SocketInitError};
 use crate::styles::{
     BTN, BTN_DANGER, BTN_PRIMARY, DOT_LIVE, DOT_OFF, DOT_WARN, ISLAND, NAV_PILL_ACTIVE,
@@ -125,9 +126,20 @@ pub struct TerminalBarCtx {
 }
 
 #[component]
-pub fn WorkspaceSplit(host_commands: HostCommandsCtx, children: Children) -> impl IntoView {
+pub fn WorkspaceSplit(
+    host_commands: HostCommandsCtx,
+    current_stage: Memo<Stage>,
+    children: Children,
+) -> impl IntoView {
+    let backdrop = move || {
+        if current_stage.get() == Stage::Board {
+            "bg-board-canvas"
+        } else {
+            "bg-canvas"
+        }
+    };
     view! {
-        <div class="fixed inset-0 flex">
+        <div class=move || format!("fixed inset-0 flex {}", backdrop())>
             <div class="relative flex-1 min-w-0 min-h-0 flex @container [contain:layout]">
                 {children()}
             </div>
@@ -157,7 +169,11 @@ const fn mobile_terminal_bar_surface_class(shared_row: bool) -> &'static str {
 }
 
 #[component]
-pub fn TopIslands(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
+pub fn TopIslands(
+    ctx: TopIslandsCtx,
+    switcher: SwitcherCtx,
+    sidepane: SidepaneCtx,
+) -> impl IntoView {
     let active_vm_id = Memo::new(move |_| {
         ctx.url_state
             .with(UrlState::is_terminal_mode)
@@ -177,10 +193,10 @@ pub fn TopIslands(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
             >
                 <StageNavButtons ctx=ctx />
             </nav>
-            <SystemIsland ctx=ctx active_vm_id=active_vm_id />
+            <SystemIsland ctx=ctx sidepane=sidepane active_vm_id=active_vm_id />
         </div>
 
-        <MobileTopIsland ctx=ctx switcher=switcher active_vm_id=active_vm_id />
+        <MobileTopIsland ctx=ctx switcher=switcher sidepane=sidepane active_vm_id=active_vm_id />
     }
 }
 
@@ -268,7 +284,11 @@ fn ProjectIsland(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
 }
 
 #[component]
-fn SystemIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> impl IntoView {
+fn SystemIsland(
+    ctx: TopIslandsCtx,
+    sidepane: SidepaneCtx,
+    active_vm_id: Memo<Option<String>>,
+) -> impl IntoView {
     view! {
         <div class="relative pointer-events-auto flex-none">
             <div class=format!("flex items-center gap-1 p-[5px] {ISLAND}")>
@@ -280,6 +300,8 @@ fn SystemIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> impl 
                         class=""
                     />
                 </Show>
+
+                <SidepaneToggleTrigger sidepane=sidepane compact=false />
 
                 <HostCommandsTrigger host_commands=ctx.host_commands compact=false />
 
@@ -319,6 +341,7 @@ fn SystemIsland(ctx: TopIslandsCtx, active_vm_id: Memo<Option<String>>) -> impl 
 fn MobileTopIsland(
     ctx: TopIslandsCtx,
     switcher: SwitcherCtx,
+    sidepane: SidepaneCtx,
     active_vm_id: Memo<Option<String>>,
 ) -> impl IntoView {
     let on_overview = Memo::new(move |_| {
@@ -392,6 +415,8 @@ fn MobileTopIsland(
                         class="max-md:hidden"
                     />
                 </Show>
+
+                <SidepaneToggleTrigger sidepane=sidepane compact=true />
 
                 <HostCommandsTrigger host_commands=ctx.host_commands compact=true />
 
@@ -559,6 +584,7 @@ pub fn BottomDock(
     worktree_launcher: WorktreeLauncherCtx,
     attachments: AttachmentController,
     voice: VoiceController,
+    sidepane: SidepaneCtx,
 ) -> impl IntoView {
     let in_terminal = Memo::new(move |_| term_bar.url_state.with(UrlState::is_terminal_mode));
     let desktop_dock_cls = move || {
@@ -575,8 +601,13 @@ pub fn BottomDock(
         } else {
             "bottom-4 [[data-kb=open]_&]:hidden"
         };
+        let sidepane_cls = if sidepane.is_open() {
+            "bottom-dock-desktop has-sidepane"
+        } else {
+            "bottom-dock-desktop"
+        };
         format!(
-            "max-md:hidden [@media(pointer:coarse)]:hidden fixed inset-x-3.5 {bottom} {layer} pointer-events-none flex items-end gap-3"
+            "max-md:hidden [@media(pointer:coarse)]:hidden fixed {sidepane_cls} {bottom} {layer} pointer-events-none flex items-end gap-3"
         )
     };
 
@@ -1155,6 +1186,52 @@ fn HostCommandsTrigger(host_commands: HostCommandsCtx, compact: bool) -> impl In
             }>
                 {move || open_count.get()}
             </span>
+        </button>
+    }
+}
+
+#[component]
+fn SidepaneToggleTrigger(sidepane: SidepaneCtx, compact: bool) -> impl IntoView {
+    let is_open = Memo::new(move |_| sidepane.is_open());
+    let count = Memo::new(move |_| sidepane.tab_count());
+    let cls = move || {
+        let base = if compact {
+            "h-10 px-1.5 rounded-[9px] inline-flex items-center justify-center gap-1 flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+        } else {
+            "h-9 px-2 rounded-[9px] inline-flex items-center justify-center gap-1.5 flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+        };
+        let state = if is_open.get() {
+            "bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)]"
+        } else {
+            "text-text-muted hover:bg-hover hover:text-text-strong"
+        };
+        format!("{base} {state}")
+    };
+
+    view! {
+        <button
+            type="button"
+            class=cls
+            aria-label=move || {
+                let n = count.get();
+                if is_open.get() {
+                    format!("Minimize sidepane ({n} open)")
+                } else {
+                    format!("Open sidepane ({n} open)")
+                }
+            }
+            aria-expanded=move || if is_open.get() { "true" } else { "false" }
+            title="Toggle global sidepane"
+            on:click=move |_| sidepane.toggle_open()
+        >
+            {move || if is_open.get() {
+                view! { <IconPanelLeftClose class="!w-3.5 !h-3.5" /> }.into_any()
+            } else {
+                view! { <IconPanelLeftOpen class="!w-3.5 !h-3.5" /> }.into_any()
+            }}
+            <Show when=move || count.get() != 0>
+                <span class="bs-gauge-pill is-info">{move || count.get()}</span>
+            </Show>
         </button>
     }
 }

@@ -17,7 +17,20 @@ use crate::icons::{
     IconBot, IconStatusDone, IconStatusInProgress, IconStatusInReview, IconStatusReady,
     IconStatusRecorded, IconTerminal,
 };
-use crate::url_state::{BoardItem, UrlState};
+use crate::url_state::BoardItem;
+
+pub const UNTITLED_TASK_LABEL: &str = "Untitled task";
+pub const UNTITLED_MILESTONE_LABEL: &str = "Untitled milestone";
+
+#[must_use]
+pub fn display_optional_title<'a>(raw: &'a str, fallback: &'static str) -> (&'a str, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        (fallback, true)
+    } else {
+        (trimmed, false)
+    }
+}
 
 pub const BOARD_COLUMNS: [TaskStatusWire; 5] = [
     TaskStatusWire::Recorded,
@@ -218,7 +231,12 @@ impl TaskQuery {
 
     fn matches(&self, task: &TaskRecord, indices: &SearchIndices<'_>) -> bool {
         let found = |text: &str| text.to_lowercase().contains(&self.needle);
-        found(&task.title)
+        let title_matches = if task.title.trim().is_empty() {
+            found(UNTITLED_TASK_LABEL)
+        } else {
+            found(&task.title)
+        };
+        title_matches
             || found(&task.key)
             || found(task.task_type.as_str())
             || found(task.task_type.display_label())
@@ -479,13 +497,6 @@ pub fn milestone_task_count(snapshot: &BoardSnapshot, id: i64) -> usize {
         .map_or(0, |lane| bucket_tasks(&lane.buckets).count())
 }
 
-fn contains_item(snapshot: &BoardSnapshot, item: BoardItem) -> bool {
-    match item {
-        BoardItem::Task(id) => find_task(snapshot, id).is_some(),
-        BoardItem::Milestone(id) => find_milestone(snapshot, id).is_some(),
-    }
-}
-
 pub fn plan_card_move(
     snapshot: &BoardSnapshot,
     task_id: i64,
@@ -520,43 +531,6 @@ pub fn plan_card_move(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CreateKind {
-    Task { milestone_id: Option<i64> },
-    Milestone,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreateSession {
-    project_id: String,
-    kind: CreateKind,
-    created: Option<BoardItem>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InspectorMode {
-    CreateTask { milestone_id: Option<i64> },
-    EditTask(i64),
-    CreateMilestone,
-    EditMilestone(i64),
-}
-
-impl InspectorMode {
-    const fn creating(kind: CreateKind) -> Self {
-        match kind {
-            CreateKind::Task { milestone_id } => Self::CreateTask { milestone_id },
-            CreateKind::Milestone => Self::CreateMilestone,
-        }
-    }
-
-    const fn editing(item: BoardItem) -> Self {
-        match item {
-            BoardItem::Task(id) => Self::EditTask(id),
-            BoardItem::Milestone(id) => Self::EditMilestone(id),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardMenu {
     None,
     MilestoneFilter,
@@ -571,135 +545,85 @@ pub enum BoardMenu {
 }
 
 #[derive(Clone, Copy)]
+pub struct BoardCtxCallbacks {
+    pub open_item: Callback<BoardItem>,
+    pub close_inspector: Callback<()>,
+    pub open_draft: Callback<i64>,
+    pub close_draft: Callback<()>,
+    pub is_item_selected: Callback<BoardItem, bool>,
+    pub is_item_open: Callback<BoardItem, bool>,
+    pub live_title: Callback<BoardItem, Option<String>>,
+}
+
+#[derive(Clone, Copy)]
 pub struct BoardCtx {
     pub snapshot: Memo<Option<BoardSnapshot>>,
     pub project_id: Memo<Option<String>>,
     pub project_root: Memo<Option<String>>,
-    pub set_url_state: WriteSignal<UrlState>,
     pub show_toast: Callback<(String, bool)>,
     pub menu: RwSignal<BoardMenu>,
-    pub mode: Memo<Option<InspectorMode>>,
-    pub active_draft: RwSignal<Option<i64>>,
+    pub active_draft: Memo<Option<i64>>,
     pub review_only: RwSignal<bool>,
     pub type_filter: RwSignal<TypeFilter>,
-    create: RwSignal<Option<CreateSession>>,
+    callbacks: BoardCtxCallbacks,
+}
+
+#[derive(Clone, Copy)]
+pub struct BoardCtxInit {
+    pub snapshot: Memo<Option<BoardSnapshot>>,
+    pub project_id: Memo<Option<String>>,
+    pub project_root: Memo<Option<String>>,
+    pub active_draft: Memo<Option<i64>>,
+    pub menu: RwSignal<BoardMenu>,
+    pub type_filter: RwSignal<TypeFilter>,
+    pub show_toast: Callback<(String, bool)>,
+    pub callbacks: BoardCtxCallbacks,
 }
 
 impl BoardCtx {
-    pub fn new(
-        snapshot: Memo<Option<BoardSnapshot>>,
-        project_id: Memo<Option<String>>,
-        project_root: Memo<Option<String>>,
-        url_state: ReadSignal<UrlState>,
-        set_url_state: WriteSignal<UrlState>,
-        show_toast: Callback<(String, bool)>,
-    ) -> Self {
-        let create = RwSignal::new(Option::<CreateSession>::None);
-        let mode = Memo::new(move |previous: Option<&Option<InspectorMode>>| {
-            let url_item = url_state.with(UrlState::board_item);
-            let current_project = project_id.get();
-            let session = create
-                .get()
-                .filter(|session| Some(&session.project_id) == current_project.as_ref());
-            let Some(session) = session else {
-                return url_item.map(InspectorMode::editing);
-            };
-            let Some(created) = session.created else {
-                return Some(InspectorMode::creating(session.kind));
-            };
-            if url_item != Some(created) {
-                return url_item.map(InspectorMode::editing);
-            }
-            let edit_mode = InspectorMode::editing(created);
-            let already_editing = previous.is_some_and(|prev| *prev == Some(edit_mode));
-            let arrived = snapshot.with(|current| {
-                current
-                    .as_ref()
-                    .is_some_and(|snapshot| contains_item(snapshot, created))
-            });
-            Some(if already_editing || arrived {
-                edit_mode
-            } else {
-                InspectorMode::creating(session.kind)
-            })
-        });
+    pub fn new(init: BoardCtxInit) -> Self {
         Self {
-            snapshot,
-            project_id,
-            project_root,
-            set_url_state,
-            show_toast,
-            menu: RwSignal::new(BoardMenu::None),
-            mode,
-            active_draft: RwSignal::new(None),
+            snapshot: init.snapshot,
+            project_id: init.project_id,
+            project_root: init.project_root,
+            show_toast: init.show_toast,
+            menu: init.menu,
+            active_draft: init.active_draft,
             review_only: RwSignal::new(false),
-            type_filter: RwSignal::new(TypeFilter::All),
-            create,
+            type_filter: init.type_filter,
+            callbacks: init.callbacks,
         }
     }
 
     pub fn open_item(self, item: BoardItem) {
         self.menu.set(BoardMenu::None);
-        self.create.set(None);
-        self.set_url_state
-            .update(|state| state.set_board_item(Some(item)));
-    }
-
-    pub fn open_create(self, kind: CreateKind) {
-        let Some(project_id) = self.project_id.get_untracked() else {
-            return;
-        };
-        self.menu.set(BoardMenu::None);
-        self.create.set(Some(CreateSession {
-            project_id,
-            kind,
-            created: None,
-        }));
-        self.set_url_state
-            .update(|state| state.set_board_item(None));
-    }
-
-    pub fn finish_create(self, kind: CreateKind, item: BoardItem) {
-        let current_project = self.project_id.get_untracked();
-        let still_creating = self.create.with_untracked(|session| {
-            session.as_ref().is_some_and(|active| {
-                active.kind == kind
-                    && active.created.is_none()
-                    && Some(&active.project_id) == current_project.as_ref()
-            })
-        });
-        if !still_creating {
-            return;
-        }
-        self.create.update(|session| {
-            if let Some(active) = session {
-                active.created = Some(item);
-            }
-        });
-        self.set_url_state
-            .update(|state| state.set_board_item(Some(item)));
+        self.callbacks.open_item.run(item);
     }
 
     pub fn close_inspector(self) {
         self.menu.set(BoardMenu::None);
-        self.create.set(None);
-        self.set_url_state
-            .update(|state| state.set_board_item(None));
+        self.callbacks.close_inspector.run(());
     }
 
-    pub fn close_if_showing(self, item: BoardItem) {
-        if self.mode.get_untracked() == Some(InspectorMode::editing(item)) {
-            self.close_inspector();
-        }
+    pub fn is_item_selected(self, item: BoardItem) -> bool {
+        self.callbacks.is_item_selected.run(item)
+    }
+
+    pub fn is_item_open(self, item: BoardItem) -> bool {
+        self.callbacks.is_item_open.run(item)
+    }
+
+    pub fn live_title(self, item: BoardItem) -> Option<String> {
+        self.callbacks.live_title.run(item)
     }
 
     pub fn open_draft(self, draft_id: i64) {
         self.menu.set(BoardMenu::None);
-        self.active_draft.set(Some(draft_id));
+        self.callbacks.open_draft.run(draft_id);
     }
 
     pub fn close_draft(self) {
-        self.active_draft.set(None);
+        self.callbacks.close_draft.run(());
     }
 
     pub fn toggle_menu(self, menu: BoardMenu) {

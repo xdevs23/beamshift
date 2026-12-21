@@ -16,7 +16,7 @@ use beamshift_contracts::{
 use beamshift_core::board::{
     AuthorKind, BoardStore, BoardTextRejection, FieldPatch, Milestone, MilestoneId, MilestonePatch,
     NewMilestone, NewTask, ProjectBoard, Task, TaskId, TaskPatch, TaskStatus, TaskTrack, TaskType,
-    validate_board_description, validate_board_title,
+    TitlePolicy, validate_board_description, validate_board_title_with_policy,
 };
 use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
@@ -182,7 +182,7 @@ pub async fn create_milestone(
     Path(project_id): Path<String>,
     Json(payload): Json<CreateMilestoneRequest>,
 ) -> Result<(StatusCode, Json<MilestoneRecord>), BoardApiError> {
-    let title = validate_title(&payload.title)?;
+    let title = validate_title(&payload.title, TitlePolicy::Required)?;
     let description = validate_description(&payload.description)?;
     let input = NewMilestone {
         project_id: ProjectId::new(project_id),
@@ -204,7 +204,11 @@ pub async fn update_milestone(
     Path(id): Path<i64>,
     Json(payload): Json<UpdateMilestoneRequest>,
 ) -> Result<Json<MilestoneRecord>, BoardApiError> {
-    let title = payload.title.as_deref().map(validate_title).transpose()?;
+    let title = payload
+        .title
+        .as_deref()
+        .map(|raw| validate_title(raw, TitlePolicy::Required))
+        .transpose()?;
     let description = payload
         .description
         .as_deref()
@@ -293,7 +297,7 @@ fn prepare_new_task(
     project_id: String,
     payload: &CreateTaskRequest,
 ) -> Result<NewTask, BoardApiError> {
-    let title = validate_title(&payload.title)?;
+    let title = validate_title(&payload.title, TitlePolicy::AllowEmpty)?;
     let description = validate_description(&payload.description)?;
     let status = payload.status.map(wire_to_status).transpose()?;
     let track = payload.track.map(wire_to_track).transpose()?;
@@ -311,7 +315,11 @@ fn prepare_new_task(
 }
 
 fn prepare_task_patch(payload: &UpdateTaskRequest) -> Result<TaskPatch, BoardApiError> {
-    let title = payload.title.as_deref().map(validate_title).transpose()?;
+    let title = payload
+        .title
+        .as_deref()
+        .map(|raw| validate_title(raw, TitlePolicy::AllowEmpty))
+        .transpose()?;
     let description = payload
         .description
         .as_deref()
@@ -380,8 +388,8 @@ fn map_patch_field<T, U>(field: PatchField<T>, map: impl FnOnce(T) -> U) -> Fiel
     }
 }
 
-fn validate_title(raw: &str) -> Result<String, BoardApiError> {
-    validate_board_title(raw).map_err(|err| match err {
+fn validate_title(raw: &str, policy: TitlePolicy) -> Result<String, BoardApiError> {
+    validate_board_title_with_policy(raw, policy).map_err(|err| match err {
         BoardTextRejection::Empty => {
             BoardApiError::bad_request("empty_title", "Title cannot be empty.")
         }
@@ -670,13 +678,15 @@ const fn evidence_kind_to_wire(kind: TaskEvidenceKind) -> TaskEvidenceKindWire {
 mod tests {
     use axum::http::StatusCode;
     use beamshift_contracts::{CreateTaskRequest, TaskStatusWire, TaskTypeWire, UpdateTaskRequest};
-    use beamshift_core::board::{ProjectBoard, Task, TaskId, TaskStatus, TaskTrack, TaskType};
+    use beamshift_core::board::{
+        MAX_TITLE_CHARS, ProjectBoard, Task, TaskId, TaskStatus, TaskTrack, TaskType, TitlePolicy,
+    };
     use beamshift_core::project::ProjectId;
     use beamshift_store::{BoardTransitionError, StoreError};
 
     use super::{
         BoardApiError, build_board_snapshot, prepare_new_task, prepare_task_patch,
-        task_type_to_wire, wire_to_task_type,
+        task_type_to_wire, validate_title, wire_to_task_type,
     };
 
     #[test]
@@ -901,5 +911,79 @@ mod tests {
             ok_update.ok().and_then(|patch| patch.task_type),
             Some(TaskType::Research)
         );
+    }
+
+    #[test]
+    fn task_title_allows_empty_while_enforcing_length_and_milestone_requires_non_empty() {
+        let created_empty = prepare_new_task(
+            String::from("proj-1"),
+            &CreateTaskRequest {
+                title: String::from("   \t "),
+                description: String::new(),
+                status: Some(TaskStatusWire::Recorded),
+                track: None,
+                task_type: None,
+                milestone_id: None,
+                parent_task_id: None,
+            },
+        );
+        assert_eq!(
+            created_empty.ok().map(|task| task.title),
+            Some(String::new())
+        );
+
+        let patched_empty = prepare_task_patch(&UpdateTaskRequest {
+            title: Some(String::from("  \n ")),
+            ..UpdateTaskRequest::default()
+        });
+        assert_eq!(
+            patched_empty.ok().and_then(|patch| patch.title),
+            Some(String::new())
+        );
+
+        let overlong = "x".repeat(MAX_TITLE_CHARS + 1);
+        let too_long_create = prepare_new_task(
+            String::from("proj-1"),
+            &CreateTaskRequest {
+                title: overlong.clone(),
+                description: String::new(),
+                status: None,
+                track: None,
+                task_type: None,
+                milestone_id: None,
+                parent_task_id: None,
+            },
+        );
+        assert!(matches!(
+            too_long_create,
+            Err(BoardApiError {
+                status: StatusCode::BAD_REQUEST,
+                code: "title_too_long",
+                ..
+            })
+        ));
+
+        let too_long_patch = prepare_task_patch(&UpdateTaskRequest {
+            title: Some(overlong),
+            ..UpdateTaskRequest::default()
+        });
+        assert!(matches!(
+            too_long_patch,
+            Err(BoardApiError {
+                status: StatusCode::BAD_REQUEST,
+                code: "title_too_long",
+                ..
+            })
+        ));
+
+        let empty_milestone = validate_title("   ", TitlePolicy::Required);
+        assert!(matches!(
+            empty_milestone,
+            Err(BoardApiError {
+                status: StatusCode::BAD_REQUEST,
+                code: "empty_title",
+                ..
+            })
+        ));
     }
 }

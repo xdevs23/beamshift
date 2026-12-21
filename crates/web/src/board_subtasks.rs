@@ -275,17 +275,23 @@ fn SubtaskRow(
         }),
         TextRule::RequiredTitle,
         save,
+        move |text| async move {
+            api::update_task(
+                id,
+                &UpdateTaskRequest {
+                    title: Some(text),
+                    ..UpdateTaskRequest::default()
+                },
+            )
+            .await
+            .map(|_| ())
+        },
     );
     let patch = move |request: UpdateTaskRequest| {
         run_save(save, async move { api::update_task(id, &request).await });
     };
     let commit_title = move || {
-        if let Some(text) = title.take_commit() {
-            patch(UpdateTaskRequest {
-                title: Some(text),
-                ..UpdateTaskRequest::default()
-            });
-        }
+        title.commit();
     };
     let pick_status = move |next: TaskStatusWire| {
         ctx.close_menu();

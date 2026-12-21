@@ -461,14 +461,23 @@ impl fmt::Display for AuthorLabelRejection {
 impl Error for AuthorLabelRejection {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitlePolicy {
+    Required,
+    AllowEmpty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardTextRejection {
     Empty,
     TooLong { max_chars: usize },
 }
 
-pub fn validate_board_title(raw: &str) -> Result<String, BoardTextRejection> {
+pub fn validate_board_title_with_policy(
+    raw: &str,
+    policy: TitlePolicy,
+) -> Result<String, BoardTextRejection> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() && policy == TitlePolicy::Required {
         return Err(BoardTextRejection::Empty);
     }
     if trimmed.chars().count() > MAX_TITLE_CHARS {
@@ -477,6 +486,10 @@ pub fn validate_board_title(raw: &str) -> Result<String, BoardTextRejection> {
         });
     }
     Ok(trimmed.to_owned())
+}
+
+pub fn validate_board_title(raw: &str) -> Result<String, BoardTextRejection> {
+    validate_board_title_with_policy(raw, TitlePolicy::Required)
 }
 
 pub fn validate_board_description(raw: &str) -> Result<String, BoardTextRejection> {
@@ -1038,7 +1051,9 @@ mod tests {
     use std::str::FromStr;
 
     use super::{
-        TaskStatus, TaskType, TaskTypeParseError, derive_effective_status, is_paused_by_parent,
+        BoardTextRejection, MAX_TITLE_CHARS, TaskStatus, TaskType, TaskTypeParseError, TitlePolicy,
+        derive_effective_status, is_paused_by_parent, validate_board_title,
+        validate_board_title_with_policy,
     };
 
     #[test]
@@ -1162,5 +1177,39 @@ mod tests {
         if let Err(parse_err) = err {
             assert_eq!(parse_err.to_string(), "unknown task type: epic");
         }
+    }
+
+    #[test]
+    fn validate_title_policies_enforce_empty_and_length_rules() {
+        assert_eq!(validate_board_title("  "), Err(BoardTextRejection::Empty));
+        assert_eq!(validate_board_title("  Task  "), Ok(String::from("Task")));
+        assert_eq!(
+            validate_board_title_with_policy("", TitlePolicy::AllowEmpty),
+            Ok(String::new())
+        );
+        assert_eq!(
+            validate_board_title_with_policy("   \t\n ", TitlePolicy::AllowEmpty),
+            Ok(String::new())
+        );
+        assert_eq!(
+            validate_board_title_with_policy("  Draft  ", TitlePolicy::AllowEmpty),
+            Ok(String::from("Draft"))
+        );
+        let max_valid = "a".repeat(MAX_TITLE_CHARS);
+        assert_eq!(
+            validate_board_title_with_policy(&max_valid, TitlePolicy::AllowEmpty),
+            Ok(max_valid)
+        );
+        let overlong = "a".repeat(MAX_TITLE_CHARS + 1);
+        assert_eq!(
+            validate_board_title_with_policy(&overlong, TitlePolicy::AllowEmpty),
+            Err(BoardTextRejection::TooLong {
+                max_chars: MAX_TITLE_CHARS,
+            })
+        );
+        assert_eq!(
+            validate_board_title_with_policy("", TitlePolicy::Required),
+            Err(BoardTextRejection::Empty)
+        );
     }
 }

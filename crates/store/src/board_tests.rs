@@ -2582,3 +2582,51 @@ fn recorded_reparent_guard_blocks_moving_or_promoting_paused_subtasks() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn empty_task_title_renders_untitled_in_board_event_summaries() -> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-untitled-events")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-untitled-events")?;
+
+    let created = store.create_task(
+        &new_top_task(&project_id, "", Some(TaskStatus::Recorded)),
+        None,
+    )?;
+    let updated = store.update_task(
+        created.id,
+        &TaskPatch {
+            description: Some(String::from("Draft notes")),
+            ..TaskPatch::default()
+        },
+        None,
+    )?;
+    assert_eq!(updated.title, "");
+    let moved = store.update_task(
+        created.id,
+        &TaskPatch {
+            status: Some(TaskStatus::Ready),
+            ..TaskPatch::default()
+        },
+        None,
+    )?;
+    assert_eq!(moved.status, TaskStatus::Ready);
+    let deleted = store.delete_task(created.id)?;
+    assert!(deleted.is_some());
+
+    let events = store.list_board_events_since(&project_id, 0, 20)?;
+    let summaries: Vec<&str> = events.iter().map(|event| event.summary.as_str()).collect();
+    assert_eq!(
+        summaries,
+        vec![
+            format!("Created {} (untitled) (recorded)", created.id.display_key()),
+            format!("Updated {} (untitled)", created.id.display_key()),
+            format!(
+                "Moved {} (untitled) from recorded to ready",
+                created.id.display_key()
+            ),
+            format!("Deleted {} (untitled)", created.id.display_key()),
+        ]
+    );
+    Ok(())
+}

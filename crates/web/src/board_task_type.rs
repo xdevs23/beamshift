@@ -4,7 +4,7 @@ use beamshift_contracts::TaskTypeWire;
 use leptos::prelude::*;
 use web_sys::PointerEvent;
 
-use crate::board_fields::{SaveError, SaveIndicator, SaveState};
+use crate::board_fields::{SaveError, SaveState};
 use crate::board_state::BoardLayout;
 use crate::dom_events::update_rim_pointer;
 use crate::horizontal_pill_strip::HorizontalPillStrip;
@@ -195,16 +195,16 @@ pub fn TaskTypePicker(
     current: Signal<TaskTypeWire>,
     on_pick: Callback<TaskTypeWire>,
     save: RwSignal<SaveState>,
+    #[prop(default = String::from("board-inspector-type"))] label_id: String,
 ) -> impl IntoView {
     view! {
         <div class="flex flex-col gap-1.5">
             <div class="flex items-center gap-2 min-h-5">
-                <span id="board-inspector-type" class="text-[12.5px] font-medium text-text-muted">"Type"</span>
-                <SaveIndicator state=save />
+                <span id=label_id.clone() class="text-[12.5px] font-medium text-text-muted">"Type"</span>
             </div>
             <HorizontalPillStrip
                 role="radiogroup"
-                aria_labelledby="board-inspector-type"
+                aria_labelledby=label_id
                 class="board-type-picker pt-[1px] px-[1px] pb-[2px]"
             >
                 {TaskTypeWire::ALL.into_iter().map(|task_type| {

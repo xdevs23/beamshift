@@ -7,25 +7,24 @@ use leptos::prelude::*;
 use web_sys::KeyboardEvent;
 
 use crate::board_blocked_filter::{BlockedMenuOption, BlockedToggle, blocked_filter};
-use crate::board_draft_modal::DraftReviewModal;
-use crate::board_inspector::BoardInspector;
 use crate::board_lane::{DragState, LaneSection};
 use crate::board_review_filter::{ReviewMenuOption, ReviewToggle, review_filter};
 use crate::board_show_only::ShowOnlyFilter;
 use crate::board_state::{
-    BOARD_COLUMNS, BoardCtx, BoardLayout, BoardMenu, CardView, CreateKind, LaneKey,
-    MilestoneFilter, StatusIcon, build_cards, build_layout, effective_filter, find_milestone,
-    status_label, status_short_label,
+    BOARD_COLUMNS, BoardCtx, BoardCtxCallbacks, BoardCtxInit, BoardLayout, BoardMenu, CardView,
+    LaneKey, MilestoneFilter, StatusIcon, build_cards, build_layout, effective_filter,
+    find_milestone, status_label, status_short_label,
 };
 use crate::board_task_type::{TaskTypeFilterBar, TypeFilter};
 use crate::icons::{
     IconCheck, IconChevronDown, IconColumns, IconFilter, IconFlag, IconPlus, IconSearch,
 };
+use crate::sidepane::SidepaneCtx;
 use crate::styles::{
     BTN, BTN_PRIMARY, ICON_BTN, MENU_HEADING, MENU_OPTION, PICKER, POP_SHEET, STAGE_CARD,
     STAGE_ICON_BOX,
 };
-use crate::url_state::UrlState;
+use crate::url_state::BoardItem;
 
 const FIELD: &str = "w-full min-h-9 max-md:min-h-11 px-[11px] py-2 rounded-[9px] bg-field text-text-strong text-[13.5px] max-md:text-[16px] shadow-[inset_0_0_0_1px_var(--border)] hover:shadow-[inset_0_0_0_1px_var(--border-strong)] focus:outline-none focus:shadow-[inset_0_0_0_1px_var(--focus)] placeholder:text-text-muted transition-shadow";
 
@@ -61,10 +60,9 @@ fn derive_board_layout(
 }
 
 fn build_board_context(
-    board: ReadSignal<Option<BoardSnapshot>>,
+    board: Memo<Option<BoardSnapshot>>,
     active_project: Memo<Option<ProjectRecord>>,
-    url_state: ReadSignal<UrlState>,
-    set_url_state: WriteSignal<UrlState>,
+    sidepane: SidepaneCtx,
     show_toast: Callback<(String, bool)>,
 ) -> (Memo<Option<BoardSnapshot>>, BoardCtx) {
     let project_id = Memo::new(move |_| {
@@ -77,29 +75,66 @@ fn build_board_context(
         let wanted = project_id.get()?;
         board.get().filter(|snapshot| snapshot.project_id == wanted)
     });
-    let ctx = BoardCtx::new(
+    let active_draft = Memo::new(move |_| {
+        let wanted = project_id.get()?;
+        sidepane
+            .active_draft
+            .get()
+            .filter(|(pid, _)| pid == &wanted)
+            .map(|(_, id)| id)
+    });
+    let callbacks = BoardCtxCallbacks {
+        open_item: Callback::new(move |item: BoardItem| {
+            if let Some(pid) = project_id.get_untracked() {
+                sidepane.open_item(&pid, item);
+            }
+        }),
+        close_inspector: Callback::new(move |()| sidepane.collapse()),
+        open_draft: Callback::new(move |draft_id: i64| {
+            if let Some(pid) = project_id.get_untracked() {
+                sidepane.open_draft(&pid, draft_id);
+            }
+        }),
+        close_draft: Callback::new(move |()| sidepane.close_draft()),
+        is_item_selected: Callback::new(move |item: BoardItem| {
+            project_id
+                .get()
+                .is_some_and(|pid| sidepane.is_item_selected(&pid, item))
+        }),
+        is_item_open: Callback::new(move |item: BoardItem| {
+            project_id
+                .get()
+                .is_some_and(|pid| sidepane.is_item_open(&pid, item))
+        }),
+        live_title: Callback::new(move |item: BoardItem| {
+            project_id
+                .get()
+                .and_then(|pid| sidepane.live_title_for_item(&pid, item))
+        }),
+    };
+    let ctx = BoardCtx::new(BoardCtxInit {
         snapshot,
         project_id,
         project_root,
-        url_state,
-        set_url_state,
+        active_draft,
+        menu: RwSignal::new(BoardMenu::None),
+        type_filter: sidepane.active_type_filter,
         show_toast,
-    );
+        callbacks,
+    });
     (snapshot, ctx)
 }
 
 #[component]
 pub fn BoardStage(
-    board: ReadSignal<Option<BoardSnapshot>>,
+    board: Memo<Option<BoardSnapshot>>,
     projects_loaded: ReadSignal<bool>,
     active_project: Memo<Option<ProjectRecord>>,
-    url_state: ReadSignal<UrlState>,
-    set_url_state: WriteSignal<UrlState>,
+    sidepane: SidepaneCtx,
     on_backdrop_click: Callback<()>,
     show_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
-    let (snapshot, ctx) =
-        build_board_context(board, active_project, url_state, set_url_state, show_toast);
+    let (snapshot, ctx) = build_board_context(board, active_project, sidepane, show_toast);
 
     let query = RwSignal::new(String::new());
     let filter = RwSignal::new(MilestoneFilter::All);
@@ -121,25 +156,31 @@ pub fn BoardStage(
         blocked,
         review,
     );
-    let inspector_open = Memo::new(move |_| ctx.mode.get().is_some());
 
-    let start_create = Callback::new(move |kind: CreateKind| {
-        if let CreateKind::Task { milestone_id } = kind {
-            phone_status.set(TaskStatusWire::Recorded);
-            let lane = LaneKey::from_milestone_id(milestone_id);
-            collapsed.update(|set| set.retain(|key| *key != lane));
-        }
-        ctx.open_create(kind);
+    let on_create_task = Callback::new(move |milestone_id: Option<i64>| {
+        let Some(pid) = ctx.project_id.get_untracked() else {
+            return;
+        };
+        ctx.close_menu();
+        phone_status.set(TaskStatusWire::Recorded);
+        let lane = LaneKey::from_milestone_id(milestone_id);
+        collapsed.update(|set| set.retain(|key| *key != lane));
+        let task_type = ctx.type_filter.get_untracked().default_create_type();
+        sidepane.instant_create_task(pid, milestone_id, TaskStatusWire::Recorded, task_type);
+    });
+    let on_create_milestone = Callback::new(move |()| {
+        let Some(pid) = ctx.project_id.get_untracked() else {
+            return;
+        };
+        ctx.close_menu();
+        sidepane.open_create_milestone(&pid);
     });
     let has_project = Memo::new(move |_| active_project.with(Option::is_some));
     let layout_ready = Memo::new(move |_| layout.with(Option::is_some));
 
     view! {
         <main
-            class=move || {
-                let docked = if inspector_open.get() { "lg:pr-[424px]" } else { "" };
-                format!("fixed inset-0 z-[1] flex flex-col bg-board-canvas pt-[76px] @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+4px)] px-[22px] max-md:px-3 {docked}")
-            }
+            class="fixed inset-0 z-[1] flex flex-col bg-board-canvas pt-[76px] @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+4px)] px-[22px] max-md:px-3"
             on:click=move |_| {
                 ctx.close_menu();
                 on_backdrop_click.run(());
@@ -166,7 +207,9 @@ pub fn BoardStage(
                         active_filter=active_filter
                         blocked=blocked
                         review=review
-                        start_create=start_create
+                        creating_task=sidepane.creating_task
+                        on_create_task=on_create_task
+                        on_create_milestone=on_create_milestone
                     />
                     <TaskTypeFilterBar type_filter=ctx.type_filter layout=layout />
                     <PhoneStatusTabs layout=layout phone_status=phone_status />
@@ -181,14 +224,14 @@ pub fn BoardStage(
                         phone_status=phone_status
                         collapsed=collapsed
                         drag=drag
-                        start_create=start_create
+                        creating_task=sidepane.creating_task
+                        on_create_task=on_create_task
+                        on_create_milestone=on_create_milestone
                     />
                 }
                 .into_any()
             }}
         </main>
-        <BoardInspector ctx=ctx />
-        <DraftReviewModal ctx=ctx />
     }
 }
 
@@ -214,7 +257,9 @@ fn BoardToolbar(
     active_filter: Memo<MilestoneFilter>,
     blocked: ShowOnlyFilter,
     review: ShowOnlyFilter,
-    start_create: Callback<CreateKind>,
+    creating_task: RwSignal<bool>,
+    on_create_task: Callback<Option<i64>>,
+    on_create_milestone: Callback<()>,
 ) -> impl IntoView {
     let filter_label = Memo::new(move |_| {
         ctx.snapshot.with(|current| match active_filter.get() {
@@ -234,7 +279,7 @@ fn BoardToolbar(
             MilestoneFilter::Lane(lane) => lane.milestone_id(),
             MilestoneFilter::All => None,
         };
-        start_create.run(CreateKind::Task { milestone_id });
+        on_create_task.run(milestone_id);
     };
 
     view! {
@@ -283,7 +328,7 @@ fn BoardToolbar(
                 class=format!("{BTN} max-md:hidden")
                 aria-label="New milestone"
                 title="New milestone"
-                on:click=move |_| start_create.run(CreateKind::Milestone)
+                on:click=move |_| on_create_milestone.run(())
             >
                 <IconFlag class="!w-3.5 !h-3.5" />
                 <span class="max-lg:hidden">"New milestone"</span>
@@ -291,6 +336,7 @@ fn BoardToolbar(
             <button
                 type="button"
                 class=format!("{BTN_PRIMARY} max-md:hidden")
+                disabled=move || creating_task.get()
                 on:click=move |_| new_task()
             >
                 <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
@@ -345,11 +391,11 @@ fn BoardToolbar(
                         role="menu"
                         on:click=move |event| event.stop_propagation()
                     >
-                        <button type="button" role="menuitem" class=MENU_OPTION on:click=move |_| new_task()>
+                        <button type="button" role="menuitem" class=MENU_OPTION disabled=move || creating_task.get() on:click=move |_| new_task()>
                             <IconPlus class="!w-3.5 !h-3.5 text-text-muted" />
                             <span>"New task"</span>
                         </button>
-                        <button type="button" role="menuitem" class=MENU_OPTION on:click=move |_| start_create.run(CreateKind::Milestone)>
+                        <button type="button" role="menuitem" class=MENU_OPTION on:click=move |_| on_create_milestone.run(())>
                             <IconFlag class="!w-3.5 !h-3.5 text-text-muted" />
                             <span>"New milestone"</span>
                         </button>
@@ -482,7 +528,9 @@ fn BoardBody(
     phone_status: RwSignal<TaskStatusWire>,
     collapsed: RwSignal<HashSet<LaneKey>>,
     drag: DragState,
-    start_create: Callback<CreateKind>,
+    creating_task: RwSignal<bool>,
+    on_create_task: Callback<Option<i64>>,
+    on_create_milestone: Callback<()>,
 ) -> impl IntoView {
     let is_empty = Memo::new(move |_| {
         layout.with(|current| current.as_ref().is_some_and(|layout| layout.is_empty))
@@ -510,7 +558,14 @@ fn BoardBody(
         <div class="flex-1 min-h-0 overflow-y-auto pb-20 max-md:pb-7 [scrollbar-width:thin]">
             {move || {
                 if is_empty.get() {
-                    return view! { <EmptyBoard start_create=start_create /> }.into_any();
+                    return view! {
+                        <EmptyBoard
+                            creating_task=creating_task
+                            on_create_task=on_create_task
+                            on_create_milestone=on_create_milestone
+                        />
+                    }
+                    .into_any();
                 }
                 view! {
                     <div class="max-md:hidden sticky top-0 z-[5] grid grid-cols-5 gap-[9px] pt-1 pb-2.5 bg-board-canvas border-b border-divider">
@@ -567,7 +622,8 @@ fn BoardBody(
                                         phone_status=phone_status
                                         collapsed=collapsed
                                         drag=drag
-                                        start_create=start_create
+                                        creating_task=creating_task
+                                        on_create_task=on_create_task
                                     />
                                 }
                             />
@@ -581,7 +637,11 @@ fn BoardBody(
 }
 
 #[component]
-fn EmptyBoard(start_create: Callback<CreateKind>) -> impl IntoView {
+fn EmptyBoard(
+    creating_task: RwSignal<bool>,
+    on_create_task: Callback<Option<i64>>,
+    on_create_milestone: Callback<()>,
+) -> impl IntoView {
     view! {
         <div class="h-full min-h-[280px] grid place-items-center pb-10">
             <div class=STAGE_CARD>
@@ -593,7 +653,7 @@ fn EmptyBoard(start_create: Callback<CreateKind>) -> impl IntoView {
                     <button
                         type="button"
                         class=BTN
-                        on:click=move |_| start_create.run(CreateKind::Milestone)
+                        on:click=move |_| on_create_milestone.run(())
                     >
                         <IconFlag class="!w-3.5 !h-3.5" />
                         <span>"New milestone"</span>
@@ -601,7 +661,8 @@ fn EmptyBoard(start_create: Callback<CreateKind>) -> impl IntoView {
                     <button
                         type="button"
                         class=BTN_PRIMARY
-                        on:click=move |_| start_create.run(CreateKind::Task { milestone_id: None })
+                        disabled=move || creating_task.get()
+                        on:click=move |_| on_create_task.run(None)
                     >
                         <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
                         <span>"New task"</span>

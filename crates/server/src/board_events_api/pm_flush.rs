@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use beamshift_core::board::BoardStore;
+use beamshift_core::board::{BoardStore, TaskId};
 use beamshift_core::board_draft::{PendingDraftRejection, PendingDraftRejectionRef};
 use beamshift_core::board_event::{
-    BoardChangesPage, BoardChangesStatus, BoardEventActor, format_board_notification_items_markdown,
+    BoardChangesPage, BoardChangesStatus, BoardEvent, BoardEventActor, BoardEventKind,
+    format_board_notification_items_markdown,
 };
 use beamshift_core::ledger::{
     BlockId, BlockPayload, BoardNotificationAppendOutcome, BoardNotificationCursorUpdate,
@@ -62,6 +63,31 @@ fn format_pending_draft_rejection_markdown(rejection: &PendingDraftRejection) ->
 }
 
 #[must_use]
+fn coalesce_task_updates(events: &[BoardEvent]) -> Vec<&BoardEvent> {
+    let mut latest_update_seq: HashMap<TaskId, i64> = HashMap::new();
+    for event in events {
+        if event.kind == BoardEventKind::TaskUpdated
+            && let Some(task_id) = event.task_id
+        {
+            let entry = latest_update_seq.entry(task_id).or_insert(event.seq);
+            *entry = (*entry).max(event.seq);
+        }
+    }
+    events
+        .iter()
+        .filter(|event| {
+            if event.kind == BoardEventKind::TaskUpdated
+                && let Some(task_id) = event.task_id
+            {
+                latest_update_seq.get(&task_id).copied() == Some(event.seq)
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+#[must_use]
 fn format_pm_notification_markdown(
     page: Option<&BoardChangesPage>,
     pending_rejections: &[PendingDraftRejection],
@@ -72,7 +98,7 @@ fn format_pm_notification_markdown(
         .collect();
     let mut entries: Vec<(i64, usize, String)> = Vec::new();
     if let Some(page) = page {
-        for (idx, event) in page.events.iter().enumerate() {
+        for (idx, event) in coalesce_task_updates(&page.events).into_iter().enumerate() {
             if !rejection_seqs.contains(&event.seq) {
                 entries.push((
                     event.seq,
@@ -186,7 +212,8 @@ fn append_board_update_with_rejections(
                 .iter()
                 .filter(|rejection| rejection.event_seq <= conv.board_notifications_cursor)
                 .count();
-            page.returned_count
+            coalesce_task_updates(&page.events)
+                .len()
                 .saturating_add(page.remaining_count)
                 .saturating_add(pre_cursor_rejections)
         }
@@ -301,5 +328,114 @@ pub(crate) fn flush_board_notifications_for_conversation(
                 now_ms,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_core::board::{AuthorKind, TaskId};
+    use beamshift_core::board_event::{
+        BoardChangesPage, BoardChangesStatus, BoardEvent, BoardEventKind,
+    };
+    use beamshift_core::project::ProjectId;
+
+    use super::{coalesce_task_updates, format_pm_notification_markdown};
+
+    fn make_event(
+        seq: i64,
+        task_id: Option<i64>,
+        kind: BoardEventKind,
+        summary: &str,
+    ) -> BoardEvent {
+        BoardEvent {
+            seq,
+            project_id: ProjectId::new("proj-1"),
+            task_id: task_id.map(TaskId::new),
+            secondary_task_id: None,
+            parent_task_id: None,
+            previous_parent_task_id: None,
+            milestone_id: None,
+            track: None,
+            previous_track: None,
+            kind,
+            actor_kind: AuthorKind::User,
+            actor_label: String::from("User"),
+            actor_subject: None,
+            summary: summary.to_owned(),
+            created_at: seq * 1_000,
+        }
+    }
+
+    #[test]
+    fn coalesce_task_updates_keeps_only_latest_update_per_task_and_preserves_other_kinds() {
+        let events = vec![
+            make_event(
+                1,
+                Some(10),
+                BoardEventKind::TaskCreated,
+                "Created #10 (untitled) (recorded)",
+            ),
+            make_event(
+                2,
+                Some(10),
+                BoardEventKind::TaskUpdated,
+                "Updated #10 \"Draft\"",
+            ),
+            make_event(
+                3,
+                Some(20),
+                BoardEventKind::TaskUpdated,
+                "Updated #20 \"Other v1\"",
+            ),
+            make_event(
+                4,
+                Some(10),
+                BoardEventKind::TaskUpdated,
+                "Updated #10 \"Draft title\"",
+            ),
+            make_event(
+                5,
+                Some(10),
+                BoardEventKind::TaskStatusMoved,
+                "Moved #10 \"Draft title\" from recorded to ready",
+            ),
+            make_event(
+                6,
+                Some(20),
+                BoardEventKind::TaskUpdated,
+                "Updated #20 \"Other v2\"",
+            ),
+            make_event(
+                7,
+                Some(10),
+                BoardEventKind::TaskUpdated,
+                "Updated #10 \"Final title\"",
+            ),
+        ];
+
+        let coalesced = coalesce_task_updates(&events);
+        let seqs: Vec<i64> = coalesced.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, vec![1, 5, 6, 7]);
+
+        let page = BoardChangesPage {
+            status: BoardChangesStatus::ChangesAvailable,
+            from_cursor: Some(0),
+            events,
+            returned_count: 7,
+            next_cursor: 7,
+            latest_cursor: 7,
+            has_more: false,
+            remaining_count: 0,
+            filtered_out_count: 0,
+            summary: String::new(),
+        };
+        let markdown = format_pm_notification_markdown(Some(&page), &[]);
+        assert!(markdown.contains("[#1] Created #10 (untitled) (recorded)"));
+        assert!(!markdown.contains("[#2]"));
+        assert!(!markdown.contains("[#3]"));
+        assert!(!markdown.contains("[#4]"));
+        assert!(markdown.contains("[#5] Moved #10"));
+        assert!(markdown.contains("[#6] Updated #20 \"Other v2\""));
+        assert!(markdown.contains("[#7] Updated #10 \"Final title\""));
     }
 }

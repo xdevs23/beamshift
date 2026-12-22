@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use beamshift_contracts::{
-    HarnessId, HeadlessSessionStatusWire, HeadlessSessionSummary, ProjectRecord,
+    AgentSessionStatusWire, HarnessId, HeadlessSessionSummary, ProjectRecord,
     ProjectWorktreeRecord, RunningVmSummary, ScratchSummary, TabKindWire, TabOwnerWire,
     TabStateWire, TabSummary,
 };
@@ -446,9 +446,9 @@ fn headless_session_entry(
         .find(|project| project.id == session.project_id)?
         .clone();
     let status = match session.status {
-        HeadlessSessionStatusWire::Booting => SessionStatus::Booting,
-        HeadlessSessionStatusWire::Running | HeadlessSessionStatusWire::Idle => SessionStatus::Live,
-        HeadlessSessionStatusWire::Unknown => SessionStatus::Ended,
+        AgentSessionStatusWire::Booting => SessionStatus::Booting,
+        AgentSessionStatusWire::Running | AgentSessionStatusWire::Idle => SessionStatus::Live,
+        AgentSessionStatusWire::Unknown => SessionStatus::Ended,
     };
     Some(SessionEntry {
         target: SessionTarget::Headless(session.conversation_id),
@@ -498,9 +498,9 @@ mod tests {
     use std::collections::HashMap;
 
     use beamshift_contracts::{
-        HarnessId, HeadlessSessionStatusWire, HeadlessSessionSummary, InvalidHarnessId,
-        ProjectRecord, ProjectSourceKindWire, RunningVmSummary, TabKindWire, TabOwnerWire,
-        TabStateWire, TabSummary,
+        AgentSessionStatusWire, HarnessId, HeadlessSessionSummary, InvalidHarnessId, ProjectRecord,
+        ProjectSourceKindWire, RunningVmSummary, TabKindWire, TabOwnerWire, TabStateWire,
+        TabSummary,
     };
 
     use super::{SessionRuntime, SessionStatus, SessionTarget, collect_sessions};
@@ -561,7 +561,7 @@ mod tests {
                 title: Some(String::from("Refactor switcher")),
                 harness: Some(HarnessId::parse("codex")?),
                 worktree_branch: Some(String::from("feat/switcher")),
-                status: HeadlessSessionStatusWire::Running,
+                status: AgentSessionStatusWire::Running,
                 uptime_secs: Some(30),
                 updated_at: 9_970_000,
             },
@@ -571,7 +571,7 @@ mod tests {
                 title: None,
                 harness: None,
                 worktree_branch: None,
-                status: HeadlessSessionStatusWire::Booting,
+                status: AgentSessionStatusWire::Booting,
                 uptime_secs: None,
                 updated_at: 9_990_000,
             },
@@ -581,7 +581,7 @@ mod tests {
                 title: Some(String::from("Warm idle")),
                 harness: Some(HarnessId::parse("pi")?),
                 worktree_branch: None,
-                status: HeadlessSessionStatusWire::Idle,
+                status: AgentSessionStatusWire::Idle,
                 uptime_secs: Some(200),
                 updated_at: 9_800_000,
             },
@@ -591,7 +591,7 @@ mod tests {
                 title: None,
                 harness: Some(HarnessId::parse("pi")?),
                 worktree_branch: None,
-                status: HeadlessSessionStatusWire::Unknown,
+                status: AgentSessionStatusWire::Unknown,
                 uptime_secs: Some(300),
                 updated_at: 9_700_000,
             },
@@ -601,7 +601,7 @@ mod tests {
                 title: Some(String::from("Orphaned")),
                 harness: Some(HarnessId::parse("codex")?),
                 worktree_branch: None,
-                status: HeadlessSessionStatusWire::Running,
+                status: AgentSessionStatusWire::Running,
                 uptime_secs: Some(5),
                 updated_at: 9_995_000,
             },

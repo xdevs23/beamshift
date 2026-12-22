@@ -91,6 +91,18 @@ pub fn format_background_work_label(
     }
 }
 
+pub const FALLBACK_SUBAGENT_ROLE: &str = "Subagent";
+
+#[must_use]
+pub fn subagent_role_label(role: &str) -> &str {
+    let trimmed = role.trim();
+    if trimmed.is_empty() {
+        FALLBACK_SUBAGENT_ROLE
+    } else {
+        trimmed
+    }
+}
+
 #[must_use]
 pub const fn format_subagent_status_label(status: ManagerSubagentStatus) -> &'static str {
     match status {

@@ -10,6 +10,7 @@ mod harness_consent;
 mod host_tls;
 mod manager;
 mod schedules;
+mod supervision;
 mod terminal_import;
 
 use std::fmt;
@@ -78,6 +79,9 @@ pub use schedules::{
     ScheduleActionWire, ScheduleDto, ScheduleListResponse, ScheduleOutcomeDto,
     ScheduleOutcomeKindWire, ScheduleOwnerWire, ScheduleStatusChangeWire, ScheduleStatusWire,
     ScheduleTriggerWire, UpdateScheduleRequest,
+};
+pub use supervision::{
+    SupervisionAgentDto, SupervisionAgentKindWire, SupervisionResponse, SupervisionSubagentDto,
 };
 pub use terminal_import::{
     ImportTerminalSessionRequest, ImportTerminalSessionResponse, ImportedSessionOriginDto,
@@ -322,14 +326,31 @@ pub struct VmCatalogResponse {
     pub host_shell: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum HeadlessSessionStatusWire {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSessionStatusWire {
     Booting,
     Running,
     Idle,
     #[serde(other)]
     Unknown,
+}
+
+impl AgentSessionStatusWire {
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Booting | Self::Running)
+    }
+
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Booting => "Booting",
+            Self::Running => "Running",
+            Self::Idle => "Idle",
+            Self::Unknown => "Unknown",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,7 +363,7 @@ pub struct HeadlessSessionSummary {
     pub harness: Option<HarnessId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
-    pub status: HeadlessSessionStatusWire,
+    pub status: AgentSessionStatusWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uptime_secs: Option<u64>,
     pub updated_at: i64,

@@ -97,9 +97,11 @@ use crate::manager::spine::{
     BranchIntoDraftRequest, ManagerThreadView, SpineCallbacks, SpineUiState,
     build_branch_into_draft_kind, build_rerun_fork_kind,
 };
+pub(crate) use crate::manager::subagents::subagent_role_label;
 use crate::manager::subagents::{
     SubagentDrawerCtx, SubagentInspectDrawer, SubagentSpineContext, format_background_work_label,
 };
+pub(crate) use crate::manager::time_format::format_elapsed_ms;
 use crate::manager::transfer_modal::{
     ConversationTransferModal, TransferCompleted, TransferModalCtx, TransferMode,
     focus_manager_post_transfer,

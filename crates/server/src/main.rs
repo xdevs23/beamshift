@@ -70,6 +70,7 @@ mod session_sockets;
 mod staged_attachment_store;
 mod subagent_api;
 mod subagent_manager;
+mod supervision_api;
 mod tab_launch;
 mod tcp_listener;
 mod term_ws;

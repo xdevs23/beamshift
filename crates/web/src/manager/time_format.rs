@@ -60,7 +60,7 @@ pub(super) fn format_measured_duration_ms(duration_ms: u64) -> Option<String> {
 }
 
 #[must_use]
-pub(super) fn format_elapsed_ms(
+pub(crate) fn format_elapsed_ms(
     started_at_ms: i64,
     finished_at_ms: Option<i64>,
     now_ms: i64,

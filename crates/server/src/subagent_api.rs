@@ -21,7 +21,7 @@ use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{SubagentId, SubagentRun, SubagentStatus, SubagentStore};
-use beamshift_store::SqliteStore;
+use beamshift_store::{SqliteStore, StoreError};
 use tracing::error;
 
 use crate::auth::AuthenticatedSession;
@@ -436,9 +436,16 @@ fn derive_running_latest_activity(
     ledger_conv_id: ConversationId,
     mcp_schema_prefixes: &[&str],
 ) -> Result<Option<String>, ManagerApiError> {
-    let raw_tails = store
-        .list_streaming_tails(ledger_conv_id)
-        .map_err(|err| ManagerApiError::from_store(&err))?;
+    derive_running_subagent_activity(store, ledger_conv_id, mcp_schema_prefixes)
+        .map_err(|err| ManagerApiError::from_store(&err))
+}
+
+pub(crate) fn derive_running_subagent_activity(
+    store: &SqliteStore,
+    ledger_conv_id: ConversationId,
+    mcp_schema_prefixes: &[&str],
+) -> Result<Option<String>, StoreError> {
+    let raw_tails = store.list_streaming_tails(ledger_conv_id)?;
     let streaming_tails: Vec<ManagerStreamingTailDto> = raw_tails
         .into_iter()
         .map(|tail| streaming_tail_to_dto(tail, mcp_schema_prefixes))
@@ -447,9 +454,7 @@ fn derive_running_latest_activity(
         return Ok(Some(label));
     }
 
-    let recent_blocks = store
-        .list_recent_blocks(ledger_conv_id, RECENT_ACTIVITY_BLOCK_LIMIT)
-        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let recent_blocks = store.list_recent_blocks(ledger_conv_id, RECENT_ACTIVITY_BLOCK_LIMIT)?;
     let blocks = blocks_to_dtos(recent_blocks, &[], mcp_schema_prefixes, true);
     Ok(latest_activity_from_dtos(&blocks, &streaming_tails))
 }

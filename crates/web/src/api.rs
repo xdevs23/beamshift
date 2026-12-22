@@ -25,13 +25,14 @@ use beamshift_contracts::{
     RevokeAccessLinkResponse, RoleSummaryDto, ScheduleDto, ScheduleListResponse,
     SendManagerMessageRequest, SendManagerMessageResponse, SendSlashCommandRequest,
     SendSlashCommandResponse, SetHarnessConsentRequest, SetManagerBoardNotificationsRequest,
-    StopManagerConversationResponse, StopManagerSubagentResponse, StopVmResponse, TabSummary,
-    TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
-    TerminalSessionListResponse, TerminalSessionPreviewResponse,
-    TransferManagerConversationRequest, TransferManagerConversationResponse,
-    UpdateAccessLinkRequest, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
-    UpdateProjectRequest, UpdateRoleRequest, UpdateScheduleRequest, UpdateSessionWorktreeRequest,
-    UpdateSessionWorktreeResponse, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
+    StopManagerConversationResponse, StopManagerSubagentResponse, StopVmResponse,
+    SupervisionResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
+    TaskRequestRecord, TaskSnippetRecord, TerminalSessionListResponse,
+    TerminalSessionPreviewResponse, TransferManagerConversationRequest,
+    TransferManagerConversationResponse, UpdateAccessLinkRequest, UpdateManagerSettingsRequest,
+    UpdateMilestoneRequest, UpdateProjectRequest, UpdateRoleRequest, UpdateScheduleRequest,
+    UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse, UpdateTaskRequest,
+    VmCatalogResponse, VoiceStatusResponse,
 };
 use http::StatusCode;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -185,6 +186,10 @@ pub async fn create_fs_directory(
 
 pub async fn fetch_dashboard() -> Result<DashboardSnapshot, ClientApiError> {
     get_json("/api/dashboard").await
+}
+
+pub async fn fetch_supervision() -> Result<SupervisionResponse, ClientApiError> {
+    get_json("/api/supervision").await
 }
 
 pub async fn fetch_host_tls() -> Result<HostTlsStatusDto, ClientApiError> {

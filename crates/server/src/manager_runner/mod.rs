@@ -589,6 +589,14 @@ impl ManagerRunner {
         self.is_turn_running(conv_id) || self.has_background_work(conv_id)
     }
 
+    #[must_use]
+    pub fn busy_conversation_ids(&self) -> Vec<ConversationId> {
+        let mut ids: HashSet<ConversationId> =
+            lock_unpoison(&self.active_turns).keys().copied().collect();
+        ids.extend(lock_unpoison(&self.pending_wakes).iter().copied());
+        ids.into_iter().collect()
+    }
+
     pub async fn notify_background_work_changed(&self, conv_id: ConversationId) {
         self.sync_vm_busy_state(conv_id).await;
         push_conversation_ledger(&self.store, &self.bus, conv_id).await;

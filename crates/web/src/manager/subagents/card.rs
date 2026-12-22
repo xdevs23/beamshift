@@ -16,7 +16,7 @@ use crate::manager::tool_view::spine_item_class;
 use super::{
     SubagentSpineContext, find_subagent_by_id, format_subagent_model_badge,
     format_subagent_status_label, format_subagent_subtitle, resolve_subagent_harness_name,
-    subagent_card_tone, subagent_status_bar_class, subagent_status_text_class,
+    subagent_card_tone, subagent_role_label, subagent_status_bar_class, subagent_status_text_class,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,14 +32,8 @@ pub struct CompactSubagentDisplay {
 impl CompactSubagentDisplay {
     #[must_use]
     pub fn from_dto(sub: &ManagerSubagentDto, consent: Option<HarnessConsentCtx>) -> Self {
-        let trimmed = sub.role.trim();
-        let role = if trimmed.is_empty() {
-            String::from("Subagent")
-        } else {
-            trimmed.to_owned()
-        };
         Self {
-            role,
+            role: subagent_role_label(&sub.role).to_owned(),
             model_label: format_subagent_model_badge(sub, |hid| {
                 resolve_subagent_harness_name(consent, hid)
             }),

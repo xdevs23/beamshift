@@ -66,6 +66,7 @@ use crate::session_git_api;
 use crate::session_sockets::ActiveSessionSockets;
 use crate::subagent_api;
 use crate::subagent_manager::SubagentManager;
+use crate::supervision_api;
 use crate::term_ws;
 use crate::terminal_import_api;
 use crate::title_generator::TitleGenerator;
@@ -116,13 +117,7 @@ pub struct ServerContext {
 
 pub fn build_router(context: Arc<ServerContext>) -> Router {
     browser_page_routes()
-        .route("/assets/style.css", get(assets::style))
-        .route("/assets/beamshift_web.js", get(assets::wasm_js))
-        .route("/assets/beamshift_web_bg.wasm", get(assets::wasm_binary))
-        .route("/assets/lucide-sprite.svg", get(assets::lucide_sprite))
-        .route("/assets/lucide-LICENSE", get(assets::lucide_license))
-        .route("/assets/voice-worklet.js", get(assets::voice_worklet))
-        .route("/assets/fonts/{file_name}", get(assets::font))
+        .merge(asset_routes())
         .route("/ws", get(ws::upgrade))
         .route("/ws/dashboard", get(dashboard::upgrade_ws))
         .route("/ws/terminal/{tab_id}", get(term_ws::upgrade))
@@ -201,6 +196,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/api/fs/browse", get(api::browse_fs))
         .route("/api/fs/mkdir", post(api::create_fs_directory))
         .route("/api/dashboard", get(dashboard::get_dashboard))
+        .route("/api/supervision", get(supervision_api::get_supervision))
         .route("/api/host/tls", get(host_tls_api::get_host_tls))
         .route("/api/vms", get(api::list_vms))
         .route("/api/vms/{vm_id}/stop", post(api::stop_vm))
@@ -225,6 +221,17 @@ pub fn is_browser_page_path(path: &str) -> bool {
         || BROWSER_PAGE_PREFIXES
             .iter()
             .any(|prefix| path.starts_with(prefix))
+}
+
+fn asset_routes() -> Router<Arc<ServerContext>> {
+    Router::new()
+        .route("/assets/style.css", get(assets::style))
+        .route("/assets/beamshift_web.js", get(assets::wasm_js))
+        .route("/assets/beamshift_web_bg.wasm", get(assets::wasm_binary))
+        .route("/assets/lucide-sprite.svg", get(assets::lucide_sprite))
+        .route("/assets/lucide-LICENSE", get(assets::lucide_license))
+        .route("/assets/voice-worklet.js", get(assets::voice_worklet))
+        .route("/assets/fonts/{file_name}", get(assets::font))
 }
 
 fn browser_page_routes() -> Router<Arc<ServerContext>> {

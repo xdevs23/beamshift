@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
-use beamshift_contracts::{HeadlessSessionStatusWire, HeadlessSessionSummary};
+use beamshift_contracts::{AgentSessionStatusWire, HarnessId, HeadlessSessionSummary};
 use beamshift_core::access::Permission;
 use beamshift_core::ledger::{
     Conversation, ConversationId, ConversationKind, ConversationSummary, LedgerStore,
@@ -62,23 +62,26 @@ pub async fn list_headless_sessions(
     Ok(Json(sessions))
 }
 
-struct HeadlessSessionCollector<'a> {
-    store: &'a SqliteStore,
-    manager_runner: &'a ManagerRunner,
-    vm_uptimes: HashMap<String, u64>,
-    summaries: HashMap<ProjectId, HashMap<ConversationId, ConversationSummary>>,
+pub(crate) struct ConversationRuntimeMetadata {
+    pub title: Option<String>,
+    pub harness: Option<HarnessId>,
+    pub model: Option<String>,
+    pub worktree_branch: Option<String>,
+    pub status: AgentSessionStatusWire,
+    pub updated_at: i64,
 }
 
-impl<'a> HeadlessSessionCollector<'a> {
-    fn new(
-        store: &'a SqliteStore,
-        manager_runner: &'a ManagerRunner,
-        vm_uptimes: HashMap<String, u64>,
-    ) -> Self {
+pub(crate) struct ConversationMetadataLoader<'a> {
+    store: &'a SqliteStore,
+    manager_runner: &'a ManagerRunner,
+    summaries: HashMap<(ProjectId, ConversationKind), HashMap<ConversationId, ConversationSummary>>,
+}
+
+impl<'a> ConversationMetadataLoader<'a> {
+    pub(crate) fn new(store: &'a SqliteStore, manager_runner: &'a ManagerRunner) -> Self {
         Self {
             store,
             manager_runner,
-            vm_uptimes,
             summaries: HashMap::new(),
         }
     }
@@ -86,14 +89,15 @@ impl<'a> HeadlessSessionCollector<'a> {
     fn summary_for(
         &mut self,
         project_id: &ProjectId,
+        kind: ConversationKind,
         conv_id: ConversationId,
     ) -> Result<Option<ConversationSummary>, ApiError> {
-        let project_summaries = match self.summaries.entry(project_id.clone()) {
+        let project_summaries = match self.summaries.entry((project_id.clone(), kind)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(slot) => {
                 let loaded: HashMap<ConversationId, ConversationSummary> = self
                     .store
-                    .list_conversation_summaries_by_kind(project_id, ConversationKind::Coding)
+                    .list_conversation_summaries_by_kind(project_id, kind)
                     .map_err(ApiError::from_store)?
                     .into_iter()
                     .map(|summary| (summary.conversation_id, summary))
@@ -104,12 +108,12 @@ impl<'a> HeadlessSessionCollector<'a> {
         Ok(project_summaries.get(&conv_id).cloned())
     }
 
-    fn build_summary(
+    pub(crate) fn load(
         &mut self,
-        conv: Conversation,
+        conv: &Conversation,
         vm_snapshot: Option<&ManagedVmSnapshot>,
-    ) -> Result<HeadlessSessionSummary, ApiError> {
-        let summary = self.summary_for(&conv.project_id, conv.id)?;
+    ) -> Result<ConversationRuntimeMetadata, ApiError> {
+        let summary = self.summary_for(&conv.project_id, conv.kind, conv.id)?;
         let latest_config = self
             .store
             .latest_conversation_config(conv.id)
@@ -120,9 +124,16 @@ impl<'a> HeadlessSessionCollector<'a> {
             .get_manager_session(conv.id)
             .map_err(ApiError::from_store)?;
 
-        let harness = latest_config
-            .map(|cfg| cfg.harness)
-            .or_else(|| session_record.as_ref().map(|record| record.harness.clone()));
+        let (config_harness, model) = match latest_config {
+            Some(cfg) => {
+                let trimmed = cfg.model.trim();
+                let model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                (Some(cfg.harness), model)
+            }
+            None => (None, None),
+        };
+        let harness =
+            config_harness.or_else(|| session_record.as_ref().map(|record| record.harness.clone()));
 
         let worktree_branch = match conv.worktree_id.as_ref() {
             Some(worktree_id) => self
@@ -134,11 +145,11 @@ impl<'a> HeadlessSessionCollector<'a> {
         };
 
         let status = if vm_snapshot.is_some_and(|vm| vm.booting) {
-            HeadlessSessionStatusWire::Booting
+            AgentSessionStatusWire::Booting
         } else if self.manager_runner.is_busy(conv.id) {
-            HeadlessSessionStatusWire::Running
+            AgentSessionStatusWire::Running
         } else {
-            HeadlessSessionStatusWire::Idle
+            AgentSessionStatusWire::Idle
         };
 
         let mut updated_at = summary
@@ -148,6 +159,40 @@ impl<'a> HeadlessSessionCollector<'a> {
             updated_at = updated_at.max(record.updated_at);
         }
 
+        Ok(ConversationRuntimeMetadata {
+            title: summary.and_then(|item| item.title),
+            harness,
+            model,
+            worktree_branch,
+            status,
+            updated_at,
+        })
+    }
+}
+
+struct HeadlessSessionCollector<'a> {
+    metadata: ConversationMetadataLoader<'a>,
+    vm_uptimes: HashMap<String, u64>,
+}
+
+impl<'a> HeadlessSessionCollector<'a> {
+    fn new(
+        store: &'a SqliteStore,
+        manager_runner: &'a ManagerRunner,
+        vm_uptimes: HashMap<String, u64>,
+    ) -> Self {
+        Self {
+            metadata: ConversationMetadataLoader::new(store, manager_runner),
+            vm_uptimes,
+        }
+    }
+
+    fn build_summary(
+        &mut self,
+        conv: Conversation,
+        vm_snapshot: Option<&ManagedVmSnapshot>,
+    ) -> Result<HeadlessSessionSummary, ApiError> {
+        let meta = self.metadata.load(&conv, vm_snapshot)?;
         let uptime_secs = vm_snapshot
             .and_then(|vm| vm.vm_id.as_ref())
             .and_then(|vm_id| self.vm_uptimes.get(vm_id.as_str()).copied())
@@ -156,12 +201,12 @@ impl<'a> HeadlessSessionCollector<'a> {
         Ok(HeadlessSessionSummary {
             conversation_id: conv.id.as_i64(),
             project_id: conv.project_id.into_inner(),
-            title: summary.and_then(|item| item.title),
-            harness,
-            worktree_branch,
-            status,
+            title: meta.title,
+            harness: meta.harness,
+            worktree_branch: meta.worktree_branch,
+            status: meta.status,
             uptime_secs,
-            updated_at,
+            updated_at: meta.updated_at,
         })
     }
 }
@@ -225,7 +270,7 @@ mod tests {
     use std::sync::Arc;
 
     use axum::extract::State;
-    use beamshift_contracts::{HarnessId, HeadlessSessionStatusWire};
+    use beamshift_contracts::{AgentSessionStatusWire, HarnessId};
     use beamshift_core::ledger::{
         BlockPayload, Conversation, ConversationKind, LedgerStore, NewBlock, ReasoningEffort,
         TitleSource, TitleWriteGuard, TitleWriteOutcome,
@@ -387,7 +432,7 @@ mod tests {
                 && item.title.as_deref() == Some("Refactor parser")
                 && item.harness.as_ref().map(HarnessId::as_str) == Some("codex")
                 && item.worktree_branch.as_deref() == Some("feat/parser")
-                && item.status == HeadlessSessionStatusWire::Idle
+                && item.status == AgentSessionStatusWire::Idle
                 && item.uptime_secs.is_some()
         }));
         assert!(find(booting_conv.id).is_some_and(|item| {
@@ -395,13 +440,13 @@ mod tests {
                 && item.title.is_none()
                 && item.harness.as_ref().map(HarnessId::as_str) == Some("claude")
                 && item.worktree_branch.is_none()
-                && item.status == HeadlessSessionStatusWire::Booting
+                && item.status == AgentSessionStatusWire::Booting
                 && item.uptime_secs.is_some()
         }));
         assert!(find(running_no_vm_no_harness.id).is_some_and(|item| {
             item.project_id == "proj-local"
                 && item.harness.is_none()
-                && item.status == HeadlessSessionStatusWire::Running
+                && item.status == AgentSessionStatusWire::Running
                 && item.uptime_secs.is_none()
         }));
 
@@ -505,7 +550,7 @@ mod tests {
             .0;
         assert_eq!(response.len(), 1);
         assert_eq!(response[0].conversation_id, active_coding.id.as_i64());
-        assert_eq!(response[0].status, HeadlessSessionStatusWire::Idle);
+        assert_eq!(response[0].status, AgentSessionStatusWire::Idle);
 
         fixture.shutdown_context().await;
         Ok(())

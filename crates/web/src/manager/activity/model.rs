@@ -6,6 +6,7 @@ use beamshift_contracts::{HarnessId, ManagerSubagentDto, ManagerSubagentStatus};
 
 use crate::manager::subagents::{
     CompactSubagentDisplay, format_subagent_model_badge, format_subagent_subtitle,
+    subagent_role_label,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,15 +72,9 @@ impl ActivitySubagentItem {
         dto: &ManagerSubagentDto,
         harness_name: &impl Fn(&HarnessId) -> String,
     ) -> Self {
-        let trimmed_role = dto.role.trim();
-        let role = if trimmed_role.is_empty() {
-            String::from("Subagent")
-        } else {
-            trimmed_role.to_owned()
-        };
         Self {
             id: dto.id,
-            role,
+            role: subagent_role_label(&dto.role).to_owned(),
             model_label: format_subagent_model_badge(dto, harness_name),
             status: dto.status,
             activity_line: format_subagent_subtitle(dto),

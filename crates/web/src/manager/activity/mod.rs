@@ -20,12 +20,9 @@ use beamshift_contracts::{
     ManagerToolKind,
 };
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
-use wasm_bindgen::closure::Closure;
-use web_sys::Window;
 
-use crate::float_convert::float_to_u64;
 use crate::harness_consent::HarnessConsentCtx;
+use crate::live_clock::use_live_clock;
 use crate::manager::subagents::resolve_subagent_harness_name;
 
 use background_drawer::BackgroundTaskDrawer;
@@ -33,8 +30,6 @@ use extract::{extract_background_tasks, partition_subagents};
 use model::{ActivityConcern, ActivityTrayState, active_concerns};
 use strip::ActivityLiveStrip;
 use tray::ActivityTray;
-
-const ELAPSED_TICK_MS: i32 = 1_000;
 
 #[derive(Clone, Copy)]
 pub struct ActivityViewerCtx {
@@ -50,54 +45,12 @@ pub struct ActivityViewerCtx {
     pub on_stop_subagent: Callback<i64>,
 }
 
-fn current_unix_ms() -> i64 {
-    let raw = float_to_u64(js_sys::Date::now());
-    i64::try_from(raw).unwrap_or(i64::MAX)
-}
-
-struct LiveClockGuard {
-    window: Window,
-    interval_id: i32,
-    callback: Option<Closure<dyn FnMut()>>,
-}
-
-impl Drop for LiveClockGuard {
-    fn drop(&mut self) {
-        self.window.clear_interval_with_handle(self.interval_id);
-        drop(self.callback.take());
-    }
-}
-
-fn attach_live_clock(set_now_ms: WriteSignal<i64>) -> Option<LiveClockGuard> {
-    let window = web_sys::window()?;
-    let callback = Closure::<dyn FnMut()>::new(move || {
-        if !set_now_ms.is_disposed() {
-            set_now_ms.set(current_unix_ms());
-        }
-    });
-    match window.set_interval_with_callback_and_timeout_and_arguments_0(
-        callback.as_ref().unchecked_ref(),
-        ELAPSED_TICK_MS,
-    ) {
-        Ok(interval_id) => Some(LiveClockGuard {
-            window,
-            interval_id,
-            callback: Some(callback),
-        }),
-        Err(err) => {
-            web_sys::console::warn_2(&"activity elapsed clock attach failed".into(), &err);
-            None
-        }
-    }
-}
-
 fn setup_activity_effects(
     ctx: ActivityViewerCtx,
     concerns: Memo<Vec<ActivityConcern>>,
     tray_state: RwSignal<ActivityTrayState>,
     inspected_bg_id: RwSignal<Option<String>>,
     stream_start_times: StoredValue<HashMap<String, i64>>,
-    set_now_ms: WriteSignal<i64>,
 ) {
     let reconcile_open = Effect::new(move |_| {
         let active = concerns.get();
@@ -120,24 +73,9 @@ fn setup_activity_effects(
         current
     });
 
-    let clock_guard = StoredValue::new_local(Option::<LiveClockGuard>::None);
-    let sync_clock = Effect::new(move |_| {
-        let running = !concerns.with(Vec::is_empty);
-        if running {
-            set_now_ms.set(current_unix_ms());
-            if clock_guard.with_value(Option::is_none) {
-                clock_guard.set_value(attach_live_clock(set_now_ms));
-            }
-        } else if clock_guard.with_value(Option::is_some) {
-            clock_guard.set_value(None);
-        }
-    });
-
     on_cleanup(move || {
         reconcile_open.stop();
         reset_on_context_change.stop();
-        sync_clock.stop();
-        clock_guard.set_value(None);
     });
 }
 
@@ -209,8 +147,9 @@ pub fn ActivityViewer(ctx: ActivityViewerCtx) -> impl IntoView {
     let tray_state = RwSignal::new(ActivityTrayState::default());
     let inspected_bg_id = RwSignal::new(Option::<String>::None);
     let stream_start_times = StoredValue::new(HashMap::<String, i64>::new());
-    let (now_ms, set_now_ms) = signal(current_unix_ms());
     let derived = derive_activity_state(ctx, consent, stream_start_times);
+    let has_active_concerns = Memo::new(move |_| !derived.concerns.with(Vec::is_empty));
+    let now_ms = use_live_clock(has_active_concerns);
 
     setup_activity_effects(
         ctx,
@@ -218,7 +157,6 @@ pub fn ActivityViewer(ctx: ActivityViewerCtx) -> impl IntoView {
         tray_state,
         inspected_bg_id,
         stream_start_times,
-        set_now_ms,
     );
 
     let open_concern = Memo::new(move |_| tray_state.get().open_concern);

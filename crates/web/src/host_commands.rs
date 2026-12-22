@@ -53,6 +53,10 @@ impl HostCommandsCtx {
         self.snapshot.with(|snapshot| snapshot.open.len())
     }
 
+    pub fn with_open_requests<R>(self, f: impl FnOnce(&[HostCommandRecord]) -> R) -> R {
+        self.snapshot.with(|snapshot| f(&snapshot.open))
+    }
+
     pub fn is_rail_open(self) -> bool {
         self.rail
             .with(|rail| rail.visibility != RailVisibility::Closed)

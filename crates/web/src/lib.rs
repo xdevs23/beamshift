@@ -50,6 +50,7 @@ mod host_tls;
 mod hotbar;
 mod icons;
 mod links;
+mod live_clock;
 mod manager;
 mod markdown;
 mod markdown_html;
@@ -69,6 +70,7 @@ mod staged_attachments;
 mod staged_attachments_ui;
 mod stages;
 mod styles;
+mod supervision;
 mod switcher;
 mod terminal;
 mod theme;
@@ -787,8 +789,11 @@ fn App() -> impl IntoView {
         coding_session_props,
         board,
         sidepane,
+        projects_rev,
+        tabs_rev,
         ledger_rev,
         catalog_rev,
+        access_rev,
         schedules_rev,
         terminal_sync_rev,
         theme,
@@ -887,8 +892,11 @@ struct WorkspaceStageDeps {
     coding_session_props: CodingSessionViewProps,
     board: Memo<Option<BoardSnapshot>>,
     sidepane: SidepaneCtx,
+    projects_rev: ReadSignal<u64>,
+    tabs_rev: ReadSignal<u64>,
     ledger_rev: ReadSignal<u64>,
     catalog_rev: ReadSignal<u64>,
+    access_rev: ReadSignal<u64>,
     schedules_rev: ReadSignal<u64>,
     terminal_sync_rev: ReadSignal<u64>,
     theme: ReadSignal<ThemeMode>,
@@ -1063,7 +1071,15 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
                 }
                 .into_any(),
                 Stage::Supervision => view! {
-                    <SupervisionStage on_backdrop_click=deps.close_popovers />
+                    <SupervisionStage
+                        ledger_rev=deps.ledger_rev
+                        tabs_rev=deps.tabs_rev
+                        projects_rev=deps.projects_rev
+                        access_rev=deps.access_rev
+                        set_url_state=deps.set_url_state
+                        host_commands=deps.host_commands
+                        on_backdrop_click=deps.close_popovers
+                    />
                 }
                 .into_any(),
                 Stage::Sessions => view! {

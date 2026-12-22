@@ -4,25 +4,20 @@ use beamshift_contracts::ProjectRecord;
 use leptos::prelude::*;
 
 use crate::access::AccessCtx;
+use crate::host_commands::HostCommandsCtx;
 use crate::icons::{
-    IconChevronRight, IconFolder, IconMessageSquare, IconPlus, IconRadar, IconSearch, IconTerminal,
+    IconChevronRight, IconFolder, IconMessageSquare, IconPlus, IconSearch, IconTerminal,
 };
 use crate::manager::{CodingSessionChatView, CodingSessionViewProps, ManagerChatView};
 use crate::project_display::{ProjectSubtitleRow, project_hover_title, project_subtitle};
 use crate::styles::{BTN, BTN_PRIMARY, ROW_BTN, STAGE_CARD, STAGE_ICON_BOX};
+use crate::supervision::SupervisionView;
 use crate::tiles::{TileSize, project_tile};
 use crate::url_state::UrlState;
 use crate::voice_model_status::VoiceModelStatus;
 use crate::worktree_launcher::{WorktreeLauncherCard, WorktreeLauncherCtx};
 
 const LANDING_RECENT_PROJECT_COUNT: usize = 3;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SupervisionFilter {
-    All,
-    Active,
-    Approvals,
-}
 
 #[component]
 fn ProjectGatedStage(
@@ -247,72 +242,25 @@ fn LandingProjectRow(project: ProjectRecord, on_select_project: Callback<String>
 }
 
 #[component]
-pub fn SupervisionStage(on_backdrop_click: Callback<()>) -> impl IntoView {
-    let (filter, set_filter) = signal(SupervisionFilter::All);
-
-    let tab_cls = move |target: SupervisionFilter| {
-        if filter.get() == target {
-            "h-8 max-md:h-9 px-3 rounded-lg inline-flex items-center gap-1.5 text-[13px] cursor-pointer bg-surface-hi text-text-strong font-semibold shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)]"
-        } else {
-            "h-8 max-md:h-9 px-3 rounded-lg inline-flex items-center gap-1.5 text-[13px] cursor-pointer text-text-muted hover:text-text-strong font-medium"
-        }
-    };
-
-    let zero_badge = "min-w-[18px] h-[18px] px-1 rounded-md bg-hover text-[11px] font-semibold grid place-items-center text-text-muted";
-
+pub fn SupervisionStage(
+    ledger_rev: ReadSignal<u64>,
+    tabs_rev: ReadSignal<u64>,
+    projects_rev: ReadSignal<u64>,
+    access_rev: ReadSignal<u64>,
+    set_url_state: WriteSignal<UrlState>,
+    host_commands: HostCommandsCtx,
+    on_backdrop_click: Callback<()>,
+) -> impl IntoView {
     view! {
-        <main
-            class="fixed inset-0 z-[1] flex flex-col items-center px-6 pt-20 @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+7px)] pb-8 max-md:px-4 max-md:pb-6 overflow-y-auto"
-            on:click=move |_| on_backdrop_click.run(())
-        >
-            <div
-                class="inline-flex items-center gap-0.5 p-[3px] rounded-[11px] bg-canvas-deep/80 shadow-[inset_0_0_0_1px_var(--border)] flex-none"
-                role="tablist"
-                aria-label="Agent filter"
-                on:click=move |event| event.stop_propagation()
-            >
-                <button
-                    type="button"
-                    role="tab"
-                    aria-selected=move || if filter.get() == SupervisionFilter::All { "true" } else { "false" }
-                    class=move || tab_cls(SupervisionFilter::All)
-                    on:click=move |_| set_filter.set(SupervisionFilter::All)
-                >
-                    <span>"All"</span>
-                    <span class=zero_badge>"0"</span>
-                </button>
-                <button
-                    type="button"
-                    role="tab"
-                    aria-selected=move || if filter.get() == SupervisionFilter::Active { "true" } else { "false" }
-                    class=move || tab_cls(SupervisionFilter::Active)
-                    on:click=move |_| set_filter.set(SupervisionFilter::Active)
-                >
-                    <span>"Active"</span>
-                    <span class=zero_badge>"0"</span>
-                </button>
-                <button
-                    type="button"
-                    role="tab"
-                    aria-selected=move || if filter.get() == SupervisionFilter::Approvals { "true" } else { "false" }
-                    class=move || tab_cls(SupervisionFilter::Approvals)
-                    on:click=move |_| set_filter.set(SupervisionFilter::Approvals)
-                >
-                    <span>"Approvals"</span>
-                    <span class=zero_badge>"0"</span>
-                </button>
-            </div>
-
-            <div class="flex-1 grid place-items-center w-full py-6">
-                <div class=STAGE_CARD>
-                    <div class=STAGE_ICON_BOX aria-hidden="true">
-                        <IconRadar />
-                    </div>
-                    <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"Supervision"</h1>
-                    <p class="text-[13.5px] text-text-muted max-w-[34ch] leading-relaxed">"No active agents yet."</p>
-                </div>
-            </div>
-        </main>
+        <SupervisionView
+            ledger_rev=ledger_rev
+            tabs_rev=tabs_rev
+            projects_rev=projects_rev
+            access_rev=access_rev
+            set_url_state=set_url_state
+            host_commands=host_commands
+            on_backdrop_click=on_backdrop_click
+        />
     }
 }
 

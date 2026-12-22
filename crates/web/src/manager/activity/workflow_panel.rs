@@ -7,7 +7,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlElement, KeyboardEvent};
 
-use crate::icons::{IconCheck, IconClose, IconGitFork};
+use crate::icons::IconCheck;
 use crate::manager::subagents::CompactSubagentCard;
 
 use super::model::{ActivitySubagentItem, ActivityWorkflow};
@@ -142,53 +142,24 @@ fn WorkflowSwitcherTab(
     }
 }
 
+#[must_use]
+pub(super) const fn should_show_workflow_switcher(workflow_count: usize) -> bool {
+    workflow_count > 1
+}
+
 #[component]
-fn WorkflowHeaderBar(
+fn WorkflowSwitcherBar(
     workflows: Memo<Vec<ActivityWorkflow>>,
     active_workflow: Memo<Option<ActivityWorkflow>>,
     selected_wf_id: RwSignal<Option<i64>>,
-    on_close: Callback<()>,
 ) -> impl IntoView {
     let workflow_ids = Memo::new(move |_| {
         workflows.with(|list| list.iter().map(|wf| wf.root_id).collect::<Vec<_>>())
     });
 
     view! {
-        <div class="min-h-[38px] px-2 py-1 border-b border-divider flex items-center gap-1.5 flex-none">
-            <Show
-                when=move || workflow_ids.with(|list| list.len() > 1)
-                fallback=move || {
-                    view! {
-                        <div class="inline-flex items-center gap-1.5 px-1 min-w-0 flex-1">
-                            <IconGitFork class="!w-3.5 !h-3.5 text-info flex-none" />
-                            <span class="font-display text-[12.6px] font-semibold tracking-[-0.014em] text-text-strong truncate">
-                                {move || active_workflow.with(|cur| cur.as_ref().map_or_else(String::new, |wf| wf.title.clone()))}
-                            </span>
-                            <span class="bs-gauge-pill is-info">
-                                {move || {
-                                    active_workflow.with(|cur| {
-                                        cur.as_ref().map_or_else(String::new, |wf| {
-                                            format!("{}/{}", wf.running_agents, wf.total_agents)
-                                        })
-                                    })
-                                }}
-                            </span>
-                            <Show when=move || active_workflow.with(|cur| cur.as_ref().is_some_and(|wf| wf.failed_agents > 0))>
-                                <span class="bs-gauge-pill is-danger">
-                                    {move || {
-                                        active_workflow.with(|cur| {
-                                            format!(
-                                                "{} failed",
-                                                cur.as_ref().map_or(0, |wf| wf.failed_agents)
-                                            )
-                                        })
-                                    }}
-                                </span>
-                            </Show>
-                        </div>
-                    }
-                }
-            >
+        <Show when=move || should_show_workflow_switcher(workflow_ids.with(Vec::len))>
+            <div class="min-h-[36px] px-2 py-1 border-b border-divider flex items-center gap-1 flex-none">
                 <div
                     class="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto [scrollbar-width:none]"
                     role="tablist"
@@ -207,16 +178,8 @@ fn WorkflowHeaderBar(
                         />
                     </For>
                 </div>
-            </Show>
-            <button
-                type="button"
-                aria-label="Collapse workflows tray"
-                class="ml-auto w-6 h-6 rounded-[6.5px] grid place-items-center text-text-faint hover:bg-dock-hover hover:text-text-strong flex-none cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-                on:click=move |_| on_close.run(())
-            >
-                <IconClose class="!w-3.5 !h-3.5" />
-            </button>
-        </div>
+            </div>
+        </Show>
     }
 }
 
@@ -452,7 +415,6 @@ pub fn WorkflowTrayPanel(
     stopping_ids: RwSignal<HashSet<i64>>,
     on_inspect: Callback<i64>,
     on_stop: Callback<i64>,
-    on_close: Callback<()>,
 ) -> impl IntoView {
     let selected_wf_id = RwSignal::new(Option::<i64>::None);
     let selected_phase_map = RwSignal::new(HashMap::<i64, usize>::new());
@@ -478,8 +440,13 @@ pub fn WorkflowTrayPanel(
                 .map_or_else(Vec::new, |phase| phase.agents.clone())
         })
     });
-    let active_wf_tab_id =
-        move || active_workflow.with(|cur| cur.as_ref().map(|wf| workflow_tab_id(wf.root_id)));
+    let has_switcher = Memo::new(move |_| should_show_workflow_switcher(workflows.with(Vec::len)));
+    let active_wf_tab_id = move || {
+        has_switcher
+            .get()
+            .then(|| active_workflow.with(|cur| cur.as_ref().map(|wf| workflow_tab_id(wf.root_id))))
+            .flatten()
+    };
     let active_phase_tab_id = Memo::new(move |_| {
         let idx = active_phase_idx.get();
         active_workflow.with(|cur| {
@@ -495,15 +462,14 @@ pub fn WorkflowTrayPanel(
     });
 
     view! {
-        <WorkflowHeaderBar
+        <WorkflowSwitcherBar
             workflows=workflows
             active_workflow=active_workflow
             selected_wf_id=selected_wf_id
-            on_close=on_close
         />
         <div
             id=WORKFLOW_PANEL_ID
-            role="tabpanel"
+            role=move || has_switcher.get().then_some("tabpanel")
             aria-labelledby=active_wf_tab_id
             class="flex-[0_1_auto] min-h-0 flex flex-col"
         >

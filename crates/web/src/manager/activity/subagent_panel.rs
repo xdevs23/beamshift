@@ -7,7 +7,7 @@ use leptos::prelude::*;
 
 use crate::manager::subagents::CompactSubagentCard;
 
-use super::filter_bar::{TrayFilterBar, TrayFilterIcon};
+use super::filter_bar::TraySearchBar;
 use super::model::{ActivitySubagentItem, filter_subagents};
 use super::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
 
@@ -18,7 +18,6 @@ pub fn SubagentTrayPanel(
     stopping_ids: RwSignal<HashSet<i64>>,
     on_inspect: Callback<i64>,
     on_stop: Callback<i64>,
-    on_close: Callback<()>,
 ) -> impl IntoView {
     let query = RwSignal::new(String::new());
     let well_ref = NodeRef::<html::Div>::new();
@@ -46,15 +45,11 @@ pub fn SubagentTrayPanel(
     };
 
     view! {
-        <TrayFilterBar
-            title="Subagents"
-            icon=TrayFilterIcon::Subagents
+        <TraySearchBar
             count=count
             query=query
             search_aria="Filter subagents"
             search_placeholder="Filter subagents\u{2026}"
-            close_aria="Collapse subagents tray"
-            on_close=on_close
         />
         <div node_ref=well_ref class="bs-scroll-well flex-[0_1_auto]" data-scroll-fade="false">
             <div

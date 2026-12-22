@@ -8,7 +8,12 @@ use super::model::{
     ActivityBackgroundTask, ActivityConcern, ActivitySubagentItem, ActivityWorkflow,
 };
 
-const STRIP_SEG_BASE: &str = "relative flex-1 min-w-0 px-2.5 max-sm:px-2 rounded-[9.5px] flex items-center gap-[7px] max-sm:gap-1.5 text-left overflow-hidden cursor-pointer transition-[background-color,box-shadow] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-[-2px]";
+const STRIP_SEG_BASE: &str = "relative flex-1 min-w-0 px-2.5 max-sm:px-2 rounded-[11px] flex items-center gap-[7px] max-sm:gap-1.5 text-left overflow-hidden cursor-pointer transition-[background-color,box-shadow] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-[-2px]";
+
+#[must_use]
+pub(super) const fn should_show_strip_preview(expanded: bool, has_preview: bool) -> bool {
+    !expanded && has_preview
+}
 
 fn segment_class(expanded: bool) -> String {
     if expanded {
@@ -59,7 +64,7 @@ fn SubagentsStripSegment(
             <span class="bs-gauge-pill is-info">
                 {move || count.get()}
             </span>
-            <Show when=move || live_snippet.with(Option::is_some)>
+            <Show when=move || should_show_strip_preview(expanded.get(), live_snippet.with(Option::is_some))>
                 <span class="bs-shimmer-live text-[11.5px] truncate flex-1 min-w-0 max-md:hidden">
                     {move || live_snippet.get().unwrap_or_default()}
                 </span>
@@ -180,7 +185,7 @@ fn BackgroundStripSegment(
             <span class="bs-gauge-pill is-info">
                 {move || count.get()}
             </span>
-            <Show when=move || live_cmd.with(Option::is_some)>
+            <Show when=move || should_show_strip_preview(expanded.get(), live_cmd.with(Option::is_some))>
                 <span class="bs-shimmer-live font-mono text-[11px] truncate flex-1 min-w-0 max-md:hidden">
                     {move || live_cmd.get().unwrap_or_default()}
                 </span>
@@ -214,7 +219,7 @@ pub fn ActivityLiveStrip(
 
     view! {
         <div
-            class="bs-glass-bar h-[38px] max-sm:h-[40px] flex-none min-w-0"
+            class="h-[38px] max-sm:h-[40px] p-[3px] flex items-stretch gap-0.5 flex-none min-w-0"
             role="region"
             aria-label="Activity status strip"
         >

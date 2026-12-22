@@ -7,7 +7,7 @@ use crate::dom_events::update_rim_pointer;
 use crate::icons::{IconChevronRight, IconTerminal};
 use crate::manager::time_format::format_elapsed_ms;
 
-use super::filter_bar::{TrayFilterBar, TrayFilterIcon};
+use super::filter_bar::TraySearchBar;
 use super::model::{ActivityBackgroundTask, filter_background_tasks};
 use super::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
 
@@ -78,7 +78,6 @@ pub fn BackgroundTrayPanel(
     tasks: Memo<Vec<ActivityBackgroundTask>>,
     now_ms: ReadSignal<i64>,
     on_inspect: Callback<String>,
-    on_close: Callback<()>,
 ) -> impl IntoView {
     let query = RwSignal::new(String::new());
     let well_ref = NodeRef::<html::Div>::new();
@@ -98,15 +97,11 @@ pub fn BackgroundTrayPanel(
     });
 
     view! {
-        <TrayFilterBar
-            title="Background"
-            icon=TrayFilterIcon::Background
+        <TraySearchBar
             count=count
             query=query
             search_aria="Filter background tasks"
             search_placeholder="Filter commands\u{2026}"
-            close_aria="Collapse background tasks tray"
-            on_close=on_close
         />
         <div node_ref=well_ref class="bs-scroll-well flex-[0_1_auto]" data-scroll-fade="false">
             <div

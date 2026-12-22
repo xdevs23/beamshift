@@ -11,9 +11,12 @@ use beamshift_contracts::{
 use crate::manager::time_format::format_elapsed_ms;
 
 use super::extract::{extract_background_tasks, partition_subagents};
+use super::filter_bar::should_show_tray_search;
 use super::model::{
     ActivityConcern, ActivityTrayState, active_concerns, filter_background_tasks, filter_subagents,
 };
+use super::strip::should_show_strip_preview;
+use super::workflow_panel::should_show_workflow_switcher;
 
 fn subagent_with_depth(
     id: i64,
@@ -233,6 +236,31 @@ fn single_tray_state_toggles_switches_collapses_and_reconciles() {
     state.toggle(ActivityConcern::Subagents);
     state.reconcile(&[ActivityConcern::Subagents, ActivityConcern::Background]);
     assert_eq!(state.open_concern, Some(ActivityConcern::Subagents));
+
+    state.collapse();
+    state.reconcile(&[]);
+    assert_eq!(state.open_concern, None);
+}
+
+#[test]
+fn tray_search_bar_and_workflow_switcher_show_only_for_multiple_items() {
+    assert!(!should_show_tray_search(0));
+    assert!(!should_show_tray_search(1));
+    assert!(should_show_tray_search(2));
+    assert!(should_show_tray_search(10));
+
+    assert!(!should_show_workflow_switcher(0));
+    assert!(!should_show_workflow_switcher(1));
+    assert!(should_show_workflow_switcher(2));
+    assert!(should_show_workflow_switcher(4));
+}
+
+#[test]
+fn strip_preview_hides_when_segment_is_expanded_or_preview_is_absent() {
+    assert!(should_show_strip_preview(false, true));
+    assert!(!should_show_strip_preview(true, true));
+    assert!(!should_show_strip_preview(false, false));
+    assert!(!should_show_strip_preview(true, false));
 }
 
 #[test]

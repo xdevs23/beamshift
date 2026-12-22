@@ -96,43 +96,42 @@ pub fn ActivityTray(
             open_concern.get().map(|concern| {
                 view! {
                     <div
-                        class="bs-glass-chassis bs-tray-bounds motion-safe:animate-rise"
+                        class="border-t border-divider flex-[0_1_auto] min-h-0 flex flex-col overflow-hidden"
                         role="region"
                         aria-label=format!("{} tray", concern.label())
                     >
-                        {match concern {
-                            ActivityConcern::Subagents => view! {
-                                <SubagentTrayPanel
-                                    subagents=standalone_subagents
-                                    now_ms=now_ms
-                                    stopping_ids=stopping_ids
-                                    on_inspect=on_inspect_subagent
-                                    on_stop=on_stop_subagent
-                                    on_close=on_close
-                                />
-                            }
-                            .into_any(),
-                            ActivityConcern::Workflows => view! {
-                                <WorkflowTrayPanel
-                                    workflows=workflows
-                                    now_ms=now_ms
-                                    stopping_ids=stopping_ids
-                                    on_inspect=on_inspect_subagent
-                                    on_stop=on_stop_subagent
-                                    on_close=on_close
-                                />
-                            }
-                            .into_any(),
-                            ActivityConcern::Background => view! {
-                                <BackgroundTrayPanel
-                                    tasks=background_tasks
-                                    now_ms=now_ms
-                                    on_inspect=on_inspect_background
-                                    on_close=on_close
-                                />
-                            }
-                            .into_any(),
-                        }}
+                        <div class="flex-[0_1_auto] min-h-0 flex flex-col motion-safe:animate-rise">
+                            {match concern {
+                                ActivityConcern::Subagents => view! {
+                                    <SubagentTrayPanel
+                                        subagents=standalone_subagents
+                                        now_ms=now_ms
+                                        stopping_ids=stopping_ids
+                                        on_inspect=on_inspect_subagent
+                                        on_stop=on_stop_subagent
+                                    />
+                                }
+                                .into_any(),
+                                ActivityConcern::Workflows => view! {
+                                    <WorkflowTrayPanel
+                                        workflows=workflows
+                                        now_ms=now_ms
+                                        stopping_ids=stopping_ids
+                                        on_inspect=on_inspect_subagent
+                                        on_stop=on_stop_subagent
+                                    />
+                                }
+                                .into_any(),
+                                ActivityConcern::Background => view! {
+                                    <BackgroundTrayPanel
+                                        tasks=background_tasks
+                                        now_ms=now_ms
+                                        on_inspect=on_inspect_background
+                                    />
+                                }
+                                .into_any(),
+                            }}
+                        </div>
                     </div>
                 }
             })

@@ -176,9 +176,23 @@ pub fn ActivityViewer(ctx: ActivityViewerCtx) -> impl IntoView {
     view! {
         <Show when=move || !derived.concerns.with(Vec::is_empty)>
             <section
-                class="flex-[0_1_auto] min-h-0 flex flex-col gap-1.5"
+                class=move || {
+                    if open_concern.get().is_some() {
+                        "bs-glass-chassis bs-tray-bounds min-w-0"
+                    } else {
+                        "bs-glass-chassis flex-none flex flex-col min-w-0"
+                    }
+                }
                 aria-label="Live activity"
             >
+                <ActivityLiveStrip
+                    concerns=derived.concerns
+                    standalone_subagents=derived.standalone_subagents
+                    workflows=derived.workflows
+                    background_tasks=derived.background_tasks
+                    open_concern=open_concern
+                    on_toggle=on_toggle
+                />
                 <ActivityTray
                     open_concern=open_concern
                     drawer_open=drawer_open
@@ -191,14 +205,6 @@ pub fn ActivityViewer(ctx: ActivityViewerCtx) -> impl IntoView {
                     on_stop_subagent=ctx.on_stop_subagent
                     on_inspect_background=on_inspect_background
                     on_close=on_close_tray
-                />
-                <ActivityLiveStrip
-                    concerns=derived.concerns
-                    standalone_subagents=derived.standalone_subagents
-                    workflows=derived.workflows
-                    background_tasks=derived.background_tasks
-                    open_concern=open_concern
-                    on_toggle=on_toggle
                 />
             </section>
         </Show>

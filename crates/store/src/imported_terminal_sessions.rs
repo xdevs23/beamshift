@@ -152,6 +152,7 @@ impl ImportedTerminalSessionStore for SqliteStore {
                     insert_blocks_in_tx(tx, conversation.id, &input.initial_blocks, now)?;
                 if let Some(last_id) = block_ids.last().copied() {
                     mark_conversation_processed_in_tx(tx, conversation.id, last_id)?;
+                    conversation.inherited_block_count = last_id.as_i64();
                     conversation.last_processed_block_id = last_id.as_i64();
                 }
             }
@@ -363,7 +364,10 @@ fn mark_conversation_processed_in_tx(
 ) -> Result<(), StoreError> {
     let updated = tx
         .execute(
-            "UPDATE conversations SET last_processed_block_id = ?2 WHERE id = ?1;",
+            "UPDATE conversations
+             SET inherited_block_count = ?2,
+                 last_processed_block_id = ?2
+             WHERE id = ?1;",
             params![conversation_id.as_i64(), last_id.as_i64()],
         )
         .map_err(|source| StoreError::Query {

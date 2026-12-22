@@ -12,7 +12,7 @@ use std::time::UNIX_EPOCH;
 use beamshift_confined_fs::{
     ConfinedDir, ConfinedOpenError, ConfinedPathError, open_confined_regular_file,
 };
-use beamshift_contracts::{HarnessId, MAX_CONVERSATION_TITLE_CHARS};
+use beamshift_contracts::{HarnessId, MAX_CONVERSATION_TITLE_CHARS, ReasoningEffortLevel};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -20,6 +20,26 @@ pub const MAX_DISCOVERY_SCAN_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TRANSCRIPT_TAIL_BYTES: usize = 512 * 1024;
 pub const MAX_TRANSCRIPT_PREVIEW_TURNS: usize = 40;
 pub const MAX_PREVIEW_TURN_CHARS: usize = 4_000;
+pub const MAX_IMPORT_THINKING_CHARS: usize = 8_000;
+pub const MAX_IMPORT_TOOL_OUTPUT_CHARS: usize = 8_000;
+pub const MAX_IMPORT_TOOL_INPUT_CHARS: usize = 16_000;
+pub const MAX_IMPORT_TOOL_META_CHARS: usize = 256;
+const COMPACT_TOOL_INPUT_FIELD_CHARS: usize = 1_024;
+const TIGHT_TOOL_INPUT_FIELD_CHARS: usize = 256;
+const FALLBACK_TOOL_INPUT_FIELD_CHARS: usize = 64;
+const PRESENTATION_TOOL_INPUT_KEYS: [&str; 11] = [
+    "Path",
+    "path",
+    "file_path",
+    "CommandLine",
+    "command",
+    "cmd",
+    "ServerName",
+    "ToolName",
+    "query",
+    "url",
+    "pattern",
+];
 const MAX_SESSION_ID_BYTES: usize = 256;
 
 #[derive(Debug)]
@@ -115,11 +135,38 @@ pub struct TerminalSessionPreviewTurn {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalSessionImportBlock {
+    UserText {
+        content: String,
+    },
+    AssistantText {
+        content: String,
+    },
+    Thinking {
+        content: String,
+    },
+    ToolCall {
+        call_id: String,
+        name: String,
+        input: String,
+    },
+    ToolResult {
+        call_id: String,
+        content: String,
+    },
+    ToolError {
+        call_id: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredTerminalSession {
     pub harness: HarnessId,
     pub session_id: String,
     pub title: Option<String>,
     pub model: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffortLevel>,
     pub git_branch: Option<String>,
     pub cwd: Option<String>,
     pub updated_at_ms: Option<i64>,
@@ -133,6 +180,7 @@ pub struct DiscoveredTerminalSession {
 pub struct TerminalSessionTranscript {
     pub session: DiscoveredTerminalSession,
     pub turns: Vec<TerminalSessionPreviewTurn>,
+    pub blocks: Vec<TerminalSessionImportBlock>,
     pub truncated: bool,
 }
 
@@ -577,6 +625,211 @@ pub fn keep_recent_turns(
     }
 }
 
+#[must_use]
+pub fn bound_import_tool_meta(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_IMPORT_TOOL_META_CHARS).collect())
+}
+
+const fn is_dialogue_import_block(block: &TerminalSessionImportBlock) -> bool {
+    matches!(
+        block,
+        TerminalSessionImportBlock::UserText { .. }
+            | TerminalSessionImportBlock::AssistantText { .. }
+    )
+}
+
+fn find_unpaired_tool_skip_start(blocks: &[TerminalSessionImportBlock], start: usize) -> usize {
+    let mut dropped_calls: HashMap<&str, usize> = HashMap::new();
+    for block in blocks.iter().take(start) {
+        match block {
+            TerminalSessionImportBlock::ToolCall { call_id, .. } => {
+                *dropped_calls.entry(call_id.as_str()).or_insert(0) += 1;
+            }
+            TerminalSessionImportBlock::ToolResult { call_id, .. }
+            | TerminalSessionImportBlock::ToolError { call_id, .. } => {
+                if let Some(count) = dropped_calls.get_mut(call_id.as_str())
+                    && *count > 0
+                {
+                    *count -= 1;
+                }
+            }
+            TerminalSessionImportBlock::UserText { .. }
+            | TerminalSessionImportBlock::AssistantText { .. }
+            | TerminalSessionImportBlock::Thinking { .. } => {}
+        }
+    }
+    let mut adjusted = start;
+    while let Some(block) = blocks.get(adjusted) {
+        match block {
+            TerminalSessionImportBlock::ToolResult { call_id, .. }
+            | TerminalSessionImportBlock::ToolError { call_id, .. }
+                if dropped_calls.get(call_id.as_str()).copied().unwrap_or(0) > 0 =>
+            {
+                if let Some(count) = dropped_calls.get_mut(call_id.as_str()) {
+                    *count -= 1;
+                }
+                adjusted += 1;
+            }
+            _ => break,
+        }
+    }
+    adjusted
+}
+
+#[must_use]
+pub fn keep_recent_import_blocks(
+    mut blocks: Vec<TerminalSessionImportBlock>,
+    already_truncated: bool,
+) -> (Vec<TerminalSessionImportBlock>, bool) {
+    let dialogue_count = blocks
+        .iter()
+        .filter(|block| is_dialogue_import_block(block))
+        .count();
+    if dialogue_count <= MAX_TRANSCRIPT_PREVIEW_TURNS {
+        return (blocks, already_truncated);
+    }
+    let drop_dialogue = dialogue_count - MAX_TRANSCRIPT_PREVIEW_TURNS;
+    let mut seen_dialogue = 0_usize;
+    let mut last_dropped_idx = None;
+    for (idx, block) in blocks.iter().enumerate() {
+        if is_dialogue_import_block(block) {
+            seen_dialogue += 1;
+            if seen_dialogue == drop_dialogue {
+                last_dropped_idx = Some(idx);
+                break;
+            }
+        }
+    }
+    let Some(last_dropped_idx) = last_dropped_idx else {
+        return (blocks, already_truncated);
+    };
+
+    let raw_start = last_dropped_idx + 1;
+    let aligned_start = blocks
+        .get(raw_start..)
+        .and_then(|tail| {
+            tail.iter()
+                .position(|block| matches!(block, TerminalSessionImportBlock::UserText { .. }))
+                .map(|offset| raw_start + offset)
+        })
+        .or_else(|| {
+            blocks
+                .iter()
+                .take(raw_start)
+                .rposition(|block| matches!(block, TerminalSessionImportBlock::UserText { .. }))
+        })
+        .unwrap_or_else(|| find_unpaired_tool_skip_start(&blocks, raw_start));
+
+    if aligned_start > 0 {
+        drop(blocks.drain(..aligned_start));
+        return (blocks, true);
+    }
+    (blocks, already_truncated)
+}
+
+fn truncate_json_string(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars {
+        let Some(ch) = chars.next() else {
+            return raw.to_owned();
+        };
+        out.push(ch);
+    }
+    if chars.next().is_some() {
+        out.push('…');
+        out
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn shrink_json_strings(value: &Value, max_field_chars: usize) -> Value {
+    match value {
+        Value::String(text) => Value::String(truncate_json_string(text, max_field_chars)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| shrink_json_strings(item, max_field_chars))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), shrink_json_strings(v, max_field_chars)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn build_truncated_tool_input_fallback(value: &Value, max_chars: usize) -> String {
+    let mut fallback = serde_json::Map::new();
+    drop(fallback.insert(String::from("_truncated"), Value::Bool(true)));
+    let base_encoded = serde_json::to_string(&Value::Object(fallback.clone())).unwrap_or_default();
+    if base_encoded.chars().count() > max_chars {
+        return String::from("{}");
+    }
+
+    if let Value::Object(map) = value {
+        for key in PRESENTATION_TOOL_INPUT_KEYS {
+            let Some(raw_val) = map.get(key) else {
+                continue;
+            };
+            let mut inserted = false;
+            for limit in [
+                TIGHT_TOOL_INPUT_FIELD_CHARS,
+                FALLBACK_TOOL_INPUT_FIELD_CHARS,
+            ] {
+                let bounded_val = shrink_json_strings(raw_val, limit);
+                drop(fallback.insert(key.to_owned(), bounded_val));
+                let encoded =
+                    serde_json::to_string(&Value::Object(fallback.clone())).unwrap_or_default();
+                if encoded.chars().count() <= max_chars {
+                    inserted = true;
+                    break;
+                }
+            }
+            if !inserted {
+                drop(fallback.remove(key));
+            }
+        }
+    }
+
+    serde_json::to_string(&Value::Object(fallback)).unwrap_or_else(|_| String::from("{}"))
+}
+
+#[must_use]
+pub fn serialize_bounded_tool_input(value: &Value, max_chars: usize) -> String {
+    let encoded = serde_json::to_string(value).unwrap_or_else(|_| String::from("{}"));
+    if encoded.chars().count() <= max_chars {
+        return encoded;
+    }
+    for field_limit in [COMPACT_TOOL_INPUT_FIELD_CHARS, TIGHT_TOOL_INPUT_FIELD_CHARS] {
+        let shrunk = shrink_json_strings(value, field_limit);
+        let candidate = serde_json::to_string(&shrunk).unwrap_or_else(|_| String::from("{}"));
+        if candidate.chars().count() <= max_chars {
+            return candidate;
+        }
+    }
+    build_truncated_tool_input_fallback(value, max_chars)
+}
+
+#[must_use]
+pub fn bound_tool_input_str(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::from("{}");
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return serialize_bounded_tool_input(&value, max_chars);
+    }
+    sanitize_preview_text(trimmed, max_chars)
+}
+
 pub fn copy_confined_file(
     src_root: &Path,
     src_rel: &Path,
@@ -634,9 +887,11 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        TerminalSessionError, agentic_vm_project_state_dir, copy_confined_file,
-        derive_title_from_prompt, finite_positive_f64_to_i64, is_valid_session_id,
-        parse_rfc3339_millis, sanitize_preview_text,
+        MAX_IMPORT_TOOL_META_CHARS, MAX_TRANSCRIPT_PREVIEW_TURNS, TerminalSessionError,
+        TerminalSessionImportBlock, agentic_vm_project_state_dir, bound_import_tool_meta,
+        bound_tool_input_str, copy_confined_file, derive_title_from_prompt,
+        finite_positive_f64_to_i64, is_valid_session_id, keep_recent_import_blocks,
+        parse_rfc3339_millis, sanitize_preview_text, serialize_bounded_tool_input,
     };
 
     #[test]
@@ -734,5 +989,253 @@ mod tests {
             Some(String::from("Fix parser crash"))
         );
         assert_eq!(sanitize_preview_text("abcdef", 4), "abcd…");
+    }
+
+    #[test]
+    fn keep_recent_import_blocks_aligns_with_recent_turns_and_preserves_preceding_tools() {
+        let mut blocks = Vec::new();
+        for idx in 0..=MAX_TRANSCRIPT_PREVIEW_TURNS {
+            blocks.push(TerminalSessionImportBlock::UserText {
+                content: format!("user-{idx}"),
+            });
+            blocks.push(TerminalSessionImportBlock::Thinking {
+                content: format!("think-{idx}"),
+            });
+            blocks.push(TerminalSessionImportBlock::ToolCall {
+                call_id: format!("call-{idx}"),
+                name: String::from("read_file"),
+                input: String::from("{\"Path\":\"/a.rs\"}"),
+            });
+            blocks.push(TerminalSessionImportBlock::ToolResult {
+                call_id: format!("call-{idx}"),
+                content: format!("res-{idx}"),
+            });
+            blocks.push(TerminalSessionImportBlock::AssistantText {
+                content: format!("assistant-{idx}"),
+            });
+        }
+        let (kept, truncated) = keep_recent_import_blocks(blocks, false);
+        assert!(truncated);
+        let dialogue_count = kept
+            .iter()
+            .filter(|block| {
+                matches!(
+                    block,
+                    TerminalSessionImportBlock::UserText { .. }
+                        | TerminalSessionImportBlock::AssistantText { .. }
+                )
+            })
+            .count();
+        assert_eq!(dialogue_count, MAX_TRANSCRIPT_PREVIEW_TURNS);
+        assert_eq!(
+            kept.first(),
+            Some(&TerminalSessionImportBlock::UserText {
+                content: format!("user-{}", MAX_TRANSCRIPT_PREVIEW_TURNS / 2 + 1),
+            })
+        );
+        assert!(kept.iter().any(|block| matches!(
+            block,
+            TerminalSessionImportBlock::ToolCall { call_id, .. }
+                if call_id == &format!("call-{MAX_TRANSCRIPT_PREVIEW_TURNS}")
+        )));
+    }
+
+    #[test]
+    fn serialize_bounded_tool_input_keeps_valid_json_when_shrinking_large_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let large_body = "x".repeat(5_000);
+        let payload = serde_json::json!({
+            "Path": "/repo/src/lib.rs",
+            "Content": large_body,
+        });
+        let bounded = serialize_bounded_tool_input(&payload, 2_000);
+        assert!(bounded.chars().count() <= 2_000);
+        let reparsed: serde_json::Value = serde_json::from_str(&bounded)?;
+        assert_eq!(
+            reparsed.get("Path").and_then(serde_json::Value::as_str),
+            Some("/repo/src/lib.rs")
+        );
+        assert_eq!(bound_tool_input_str("", 100), "{}");
+        assert_eq!(
+            bound_tool_input_str("{\"cmd\":\"git status\"}", 100),
+            "{\"cmd\":\"git status\"}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn keep_recent_import_blocks_cuts_on_user_turn_boundaries_for_multi_step_turns() {
+        let mut blocks = Vec::new();
+        for idx in 0..20 {
+            blocks.push(TerminalSessionImportBlock::UserText {
+                content: format!("question-{idx}"),
+            });
+            blocks.push(TerminalSessionImportBlock::Thinking {
+                content: format!("plan-{idx}-a"),
+            });
+            blocks.push(TerminalSessionImportBlock::ToolCall {
+                call_id: format!("call-{idx}-a"),
+                name: String::from("read_file"),
+                input: String::from("{\"Path\":\"/a.rs\"}"),
+            });
+            blocks.push(TerminalSessionImportBlock::ToolResult {
+                call_id: format!("call-{idx}-a"),
+                content: format!("out-{idx}-a"),
+            });
+            blocks.push(TerminalSessionImportBlock::AssistantText {
+                content: format!("step-{idx}-a"),
+            });
+            blocks.push(TerminalSessionImportBlock::Thinking {
+                content: format!("plan-{idx}-b"),
+            });
+            blocks.push(TerminalSessionImportBlock::ToolCall {
+                call_id: format!("call-{idx}-b"),
+                name: String::from("run_command"),
+                input: String::from("{\"CommandLine\":\"cargo test\"}"),
+            });
+            blocks.push(TerminalSessionImportBlock::ToolResult {
+                call_id: format!("call-{idx}-b"),
+                content: format!("out-{idx}-b"),
+            });
+            blocks.push(TerminalSessionImportBlock::AssistantText {
+                content: format!("step-{idx}-b"),
+            });
+        }
+
+        let (kept, truncated) = keep_recent_import_blocks(blocks, false);
+        assert!(truncated);
+        assert!(matches!(
+            kept.first(),
+            Some(TerminalSessionImportBlock::UserText { content }) if content == "question-7"
+        ));
+        let dialogue_count = kept
+            .iter()
+            .filter(|block| {
+                matches!(
+                    block,
+                    TerminalSessionImportBlock::UserText { .. }
+                        | TerminalSessionImportBlock::AssistantText { .. }
+                )
+            })
+            .count();
+        assert!(dialogue_count <= MAX_TRANSCRIPT_PREVIEW_TURNS);
+        assert!(!kept.iter().any(|block| matches!(
+            block,
+            TerminalSessionImportBlock::AssistantText { content } if content == "step-6-b"
+        )));
+
+        let mut odd_blocks = Vec::new();
+        for idx in 0..=20 {
+            odd_blocks.push(TerminalSessionImportBlock::UserText {
+                content: format!("q-{idx}"),
+            });
+            odd_blocks.push(TerminalSessionImportBlock::ToolCall {
+                call_id: format!("c-{idx}"),
+                name: String::from("read_file"),
+                input: String::from("{}"),
+            });
+            odd_blocks.push(TerminalSessionImportBlock::ToolResult {
+                call_id: format!("c-{idx}"),
+                content: String::from("ok"),
+            });
+            if idx < 20 {
+                odd_blocks.push(TerminalSessionImportBlock::AssistantText {
+                    content: format!("a-{idx}"),
+                });
+            }
+        }
+        let (odd_kept, odd_truncated) = keep_recent_import_blocks(odd_blocks, false);
+        assert!(odd_truncated);
+        assert_eq!(
+            odd_kept.first(),
+            Some(&TerminalSessionImportBlock::UserText {
+                content: String::from("q-1"),
+            })
+        );
+    }
+
+    #[test]
+    fn serialize_bounded_tool_input_preserves_short_whitespace_and_builds_valid_json_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let indented_old = "    let value = 1;\n";
+        let indented_new = "    let value = 2;\n";
+        let edit_payload = serde_json::json!({
+            "Path": "/repo/src/lib.rs",
+            "old_string": indented_old,
+            "new_string": indented_new,
+            "extra_blob": "z".repeat(4_000),
+        });
+        let shrunk = serialize_bounded_tool_input(&edit_payload, 1_500);
+        assert!(shrunk.chars().count() <= 1_500);
+        let reparsed_edit: serde_json::Value = serde_json::from_str(&shrunk)?;
+        assert_eq!(
+            reparsed_edit
+                .get("old_string")
+                .and_then(serde_json::Value::as_str),
+            Some(indented_old)
+        );
+        assert_eq!(
+            reparsed_edit
+                .get("new_string")
+                .and_then(serde_json::Value::as_str),
+            Some(indented_new)
+        );
+
+        let mut massive_map = serde_json::Map::new();
+        drop(massive_map.insert(
+            String::from("Path"),
+            serde_json::Value::String(String::from("/repo/src/main.rs")),
+        ));
+        drop(massive_map.insert(
+            String::from("CommandLine"),
+            serde_json::Value::String(String::from("cargo test --workspace")),
+        ));
+        for idx in 0..300 {
+            drop(massive_map.insert(
+                format!("key_{idx:03}"),
+                serde_json::Value::String("v".repeat(120)),
+            ));
+        }
+        let massive_obj = serde_json::Value::Object(massive_map);
+        let fallback_obj = serialize_bounded_tool_input(&massive_obj, 256);
+        assert!(fallback_obj.chars().count() <= 256);
+        let parsed_obj: serde_json::Value = serde_json::from_str(&fallback_obj)?;
+        assert_eq!(
+            parsed_obj
+                .get("_truncated")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            parsed_obj.get("Path").and_then(serde_json::Value::as_str),
+            Some("/repo/src/main.rs")
+        );
+        assert_eq!(
+            parsed_obj
+                .get("CommandLine")
+                .and_then(serde_json::Value::as_str),
+            Some("cargo test --workspace")
+        );
+
+        let massive_array = serde_json::Value::Array(
+            (0..500)
+                .map(|idx| serde_json::Value::String(format!("item-{idx}-{}", "a".repeat(64))))
+                .collect(),
+        );
+        let fallback_arr = serialize_bounded_tool_input(&massive_array, 128);
+        assert!(fallback_arr.chars().count() <= 128);
+        let parsed_arr: serde_json::Value = serde_json::from_str(&fallback_arr)?;
+        assert_eq!(
+            parsed_arr
+                .get("_truncated")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+
+        assert_eq!(bound_import_tool_meta("   "), None);
+        let huge_id = "c".repeat(MAX_IMPORT_TOOL_META_CHARS + 50);
+        let capped = bound_import_tool_meta(&huge_id).ok_or("expected capped meta")?;
+        assert_eq!(capped.chars().count(), MAX_IMPORT_TOOL_META_CHARS);
+        Ok(())
     }
 }

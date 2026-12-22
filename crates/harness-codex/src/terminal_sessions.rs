@@ -4,17 +4,20 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use beamshift_contracts::HarnessId;
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_harness::{
     DiscoveredTerminalSession, ImportedSessionVmMount, ImportedSessionVmMountRequest,
-    ImportedSessionVmRule, MAX_DISCOVERY_SCAN_BYTES, MAX_PREVIEW_TURN_CHARS,
+    ImportedSessionVmRule, MAX_DISCOVERY_SCAN_BYTES, MAX_IMPORT_THINKING_CHARS,
+    MAX_IMPORT_TOOL_INPUT_CHARS, MAX_IMPORT_TOOL_OUTPUT_CHARS, MAX_PREVIEW_TURN_CHARS,
     MAX_TRANSCRIPT_TAIL_BYTES, TerminalSessionDiscoveryEnv, TerminalSessionError,
-    TerminalSessionOrigin, TerminalSessionPreviewRole, TerminalSessionPreviewTurn,
-    TerminalSessionStore, TerminalSessionTranscript, agentic_vm_project_state_dir,
+    TerminalSessionImportBlock, TerminalSessionOrigin, TerminalSessionPreviewRole,
+    TerminalSessionPreviewTurn, TerminalSessionStore, TerminalSessionTranscript,
+    agentic_vm_project_state_dir, bound_import_tool_meta, bound_tool_input_str,
     canonical_project_targets, copy_confined_file, deduplicate_and_sort_sessions,
-    derive_title_from_prompt, file_modified_ms, is_valid_session_id, keep_recent_turns,
-    parse_json_timestamp_ms, path_matches_targets, read_bounded_head_and_tail_lines,
-    resolve_confined_dir, resolve_confined_regular_file, sanitize_preview_text,
+    derive_title_from_prompt, file_modified_ms, is_valid_session_id, keep_recent_import_blocks,
+    keep_recent_turns, parse_effort_token, parse_json_timestamp_ms, path_matches_targets,
+    read_bounded_head_and_tail_lines, resolve_confined_dir, resolve_confined_regular_file,
+    sanitize_preview_text, serialize_bounded_tool_input,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -133,6 +136,10 @@ struct CodexSessionMetaPayload {
     git: Option<CodexGitMeta>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -147,6 +154,10 @@ struct CodexTurnContextPayload {
     cwd: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +168,50 @@ struct CodexResponseItemPayload {
     role: Option<String>,
     #[serde(default)]
     content: Option<Value>,
+    #[serde(default)]
+    summary: Option<Value>,
+    #[serde(default)]
+    call_id: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<Value>,
+    #[serde(default)]
+    input: Option<Value>,
+    #[serde(default)]
+    action: Option<Value>,
+    #[serde(default)]
+    command: Option<Value>,
+    #[serde(default)]
+    output: Option<Value>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    is_error: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct CodexTextItem {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CodexToolOutputEnvelope {
+    #[serde(default)]
+    output: Option<String>,
+    #[serde(default)]
+    metadata: Option<CodexToolOutputMetadata>,
+}
+
+#[derive(Deserialize)]
+struct CodexToolOutputMetadata {
+    #[serde(default)]
+    exit_code: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -175,26 +230,34 @@ struct ParsedCodexRollout {
     cwd: Option<String>,
     git_branch: Option<String>,
     model: Option<String>,
+    reasoning_effort: Option<ReasoningEffortLevel>,
     last_timestamp_ms: Option<i64>,
     response_turns: Vec<TerminalSessionPreviewTurn>,
     event_turns: Vec<TerminalSessionPreviewTurn>,
+    response_blocks: Vec<TerminalSessionImportBlock>,
+    event_blocks: Vec<TerminalSessionImportBlock>,
     truncated: bool,
 }
 
 impl ParsedCodexRollout {
-    fn into_turns(self) -> (Vec<TerminalSessionPreviewTurn>, bool) {
+    fn into_turns_and_blocks(
+        self,
+    ) -> (
+        Vec<TerminalSessionPreviewTurn>,
+        Vec<TerminalSessionImportBlock>,
+        bool,
+    ) {
         let has_event_user = self
             .event_turns
             .iter()
             .any(|turn| turn.role == TerminalSessionPreviewRole::User);
-        let turns = if has_event_user {
-            self.event_turns
-        } else if !self.response_turns.is_empty() {
-            self.response_turns
+        if has_event_user {
+            (self.event_turns, self.event_blocks, self.truncated)
+        } else if !self.response_turns.is_empty() || !self.response_blocks.is_empty() {
+            (self.response_turns, self.response_blocks, self.truncated)
         } else {
-            self.event_turns
-        };
-        (turns, self.truncated)
+            (self.event_turns, self.event_blocks, self.truncated)
+        }
     }
 }
 
@@ -358,10 +421,11 @@ fn parse_codex_rollout_candidate(
     let cwd = parsed.cwd.clone();
     let git_branch = parsed.git_branch.clone();
     let model = parsed.model.clone();
+    let reasoning_effort = parsed.reasoning_effort;
     let updated_at_ms = parsed
         .last_timestamp_ms
         .or_else(|| file_modified_ms(&safe_file));
-    let (turns, _) = parsed.into_turns();
+    let (turns, _, _) = parsed.into_turns_and_blocks();
     if turns.is_empty() {
         return None;
     }
@@ -375,6 +439,7 @@ fn parse_codex_rollout_candidate(
         session_id,
         title,
         model,
+        reasoning_effort,
         git_branch,
         cwd,
         updated_at_ms,
@@ -458,6 +523,15 @@ fn apply_session_meta(parsed: &mut ParsedCodexRollout, payload: Value) {
     {
         parsed.model = Some(model.to_owned());
     }
+    if parsed.reasoning_effort.is_none()
+        && let Some(effort) = meta
+            .effort
+            .as_deref()
+            .or(meta.reasoning_effort.as_deref())
+            .and_then(parse_effort_token)
+    {
+        parsed.reasoning_effort = Some(effort);
+    }
     if let Some(ts_ms) = meta.timestamp.as_ref().and_then(parse_json_timestamp_ms) {
         parsed.last_timestamp_ms = Some(
             parsed
@@ -482,6 +556,14 @@ fn apply_turn_context(parsed: &mut ParsedCodexRollout, payload: Value) {
     {
         parsed.model = Some(model.to_owned());
     }
+    if let Some(effort) = ctx
+        .effort
+        .as_deref()
+        .or(ctx.reasoning_effort.as_deref())
+        .and_then(parse_effort_token)
+    {
+        parsed.reasoning_effort = Some(effort);
+    }
 }
 
 fn is_injected_codex_context(text: &str) -> bool {
@@ -498,9 +580,23 @@ fn apply_response_item(parsed: &mut ParsedCodexRollout, payload: Value, ts: Opti
     let Ok(item) = serde_json::from_value::<CodexResponseItemPayload>(payload) else {
         return;
     };
-    if item.kind.as_deref() != Some("message") {
-        return;
+    match item.kind.as_deref() {
+        Some("message") => apply_codex_response_message(parsed, &item, ts),
+        Some("reasoning") => apply_codex_reasoning(parsed, &item),
+        Some("function_call" | "custom_tool_call") => apply_codex_tool_call(parsed, &item),
+        Some("local_shell_call") => apply_codex_local_shell_call(parsed, &item),
+        Some("function_call_output" | "custom_tool_call_output") => {
+            apply_codex_tool_output(parsed, &item);
+        }
+        _ => {}
     }
+}
+
+fn apply_codex_response_message(
+    parsed: &mut ParsedCodexRollout,
+    item: &CodexResponseItemPayload,
+    ts: Option<i64>,
+) {
     let role = match item.role.as_deref() {
         Some("user") => TerminalSessionPreviewRole::User,
         Some("assistant") => TerminalSessionPreviewRole::Assistant,
@@ -517,11 +613,229 @@ fn apply_response_item(parsed: &mut ParsedCodexRollout, payload: Value, ts: Opti
     if clean.is_empty() {
         return;
     }
+    let block = match role {
+        TerminalSessionPreviewRole::User => TerminalSessionImportBlock::UserText {
+            content: clean.clone(),
+        },
+        TerminalSessionPreviewRole::Assistant => TerminalSessionImportBlock::AssistantText {
+            content: clean.clone(),
+        },
+    };
+    parsed.response_blocks.push(block);
     parsed.response_turns.push(TerminalSessionPreviewTurn {
         role,
         text: clean,
         timestamp_ms: ts,
     });
+}
+
+fn apply_codex_reasoning(parsed: &mut ParsedCodexRollout, item: &CodexResponseItemPayload) {
+    let mut parts = Vec::new();
+    if let Some(summary) = item.summary.as_ref() {
+        let text = extract_codex_reasoning_text(summary);
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+    if let Some(content) = item.content.as_ref() {
+        let text = extract_codex_reasoning_text(content);
+        if !text.is_empty() && !parts.iter().any(|existing| existing == &text) {
+            parts.push(text);
+        }
+    }
+    let clean = sanitize_preview_text(&parts.join("\n"), MAX_IMPORT_THINKING_CHARS);
+    if clean.is_empty() {
+        return;
+    }
+    let block = TerminalSessionImportBlock::Thinking { content: clean };
+    parsed.response_blocks.push(block.clone());
+    parsed.event_blocks.push(block);
+}
+
+fn apply_codex_tool_call(parsed: &mut ParsedCodexRollout, item: &CodexResponseItemPayload) {
+    let Some(call_id) = item
+        .call_id
+        .as_deref()
+        .or(item.id.as_deref())
+        .and_then(bound_import_tool_meta)
+    else {
+        return;
+    };
+    let Some(name) = item.name.as_deref().and_then(bound_import_tool_meta) else {
+        return;
+    };
+    let input = match item.arguments.as_ref().or(item.input.as_ref()) {
+        Some(Value::String(raw)) => bound_tool_input_str(raw, MAX_IMPORT_TOOL_INPUT_CHARS),
+        Some(other) => serialize_bounded_tool_input(other, MAX_IMPORT_TOOL_INPUT_CHARS),
+        None => String::from("{}"),
+    };
+    let block = TerminalSessionImportBlock::ToolCall {
+        call_id,
+        name,
+        input,
+    };
+    parsed.response_blocks.push(block.clone());
+    parsed.event_blocks.push(block);
+}
+
+fn format_codex_command_value(value: &Value) -> Value {
+    if let Value::Array(parts) = value {
+        let joined: Vec<&str> = parts
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|part| !part.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            return Value::String(joined.join(" "));
+        }
+    }
+    value.clone()
+}
+
+fn apply_codex_local_shell_call(parsed: &mut ParsedCodexRollout, item: &CodexResponseItemPayload) {
+    let Some(call_id) = item
+        .call_id
+        .as_deref()
+        .or(item.id.as_deref())
+        .and_then(bound_import_tool_meta)
+    else {
+        return;
+    };
+    let name = item
+        .name
+        .as_deref()
+        .and_then(bound_import_tool_meta)
+        .unwrap_or_else(|| String::from("local_shell"));
+    let input = if let Some(action) = item.action.as_ref() {
+        let normalized = match action {
+            Value::Object(map) => {
+                let mut cloned = map.clone();
+                if let Some(cmd_val) = cloned.get("command").cloned() {
+                    drop(cloned.insert(
+                        String::from("command"),
+                        format_codex_command_value(&cmd_val),
+                    ));
+                }
+                Value::Object(cloned)
+            }
+            other => other.clone(),
+        };
+        serialize_bounded_tool_input(&normalized, MAX_IMPORT_TOOL_INPUT_CHARS)
+    } else if let Some(cmd_val) = item.command.as_ref() {
+        let mut obj = serde_json::Map::new();
+        drop(obj.insert(String::from("command"), format_codex_command_value(cmd_val)));
+        serialize_bounded_tool_input(&Value::Object(obj), MAX_IMPORT_TOOL_INPUT_CHARS)
+    } else {
+        match item.arguments.as_ref().or(item.input.as_ref()) {
+            Some(Value::String(raw)) => bound_tool_input_str(raw, MAX_IMPORT_TOOL_INPUT_CHARS),
+            Some(other) => serialize_bounded_tool_input(other, MAX_IMPORT_TOOL_INPUT_CHARS),
+            None => String::from("{}"),
+        }
+    };
+    let block = TerminalSessionImportBlock::ToolCall {
+        call_id,
+        name,
+        input,
+    };
+    parsed.response_blocks.push(block.clone());
+    parsed.event_blocks.push(block);
+}
+
+fn apply_codex_tool_output(parsed: &mut ParsedCodexRollout, item: &CodexResponseItemPayload) {
+    let Some(call_id) = item.call_id.as_deref().and_then(bound_import_tool_meta) else {
+        return;
+    };
+    let (raw_output, envelope_error) = extract_codex_tool_output(item.output.as_ref());
+    let status_error = item.status.as_deref().is_some_and(|status| {
+        status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("failed")
+    });
+    let text_error = has_nonzero_exit_code_header(&raw_output);
+    let is_error = item.is_error == Some(true) || status_error || envelope_error || text_error;
+    let sanitized = sanitize_preview_text(&raw_output, MAX_IMPORT_TOOL_OUTPUT_CHARS);
+
+    let block = if is_error {
+        let message = if sanitized.is_empty() {
+            String::from("Tool execution failed")
+        } else {
+            sanitized
+        };
+        TerminalSessionImportBlock::ToolError { call_id, message }
+    } else {
+        TerminalSessionImportBlock::ToolResult {
+            call_id,
+            content: sanitized,
+        }
+    };
+    parsed.response_blocks.push(block.clone());
+    parsed.event_blocks.push(block);
+}
+
+fn extract_codex_reasoning_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.trim().to_owned(),
+        Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_owned());
+                    }
+                    continue;
+                }
+                let Ok(parsed_item) = serde_json::from_value::<CodexTextItem>(item.clone()) else {
+                    continue;
+                };
+                if let Some(text) = parsed_item.text.as_deref() {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_owned());
+                    }
+                }
+            }
+            parts.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+fn extract_codex_tool_output(value: Option<&Value>) -> (String, bool) {
+    let Some(val) = value else {
+        return (String::new(), false);
+    };
+    match val {
+        Value::String(raw) => {
+            if let Ok(envelope) = serde_json::from_str::<CodexToolOutputEnvelope>(raw)
+                && (envelope.output.is_some() || envelope.metadata.is_some())
+            {
+                let is_err = envelope
+                    .metadata
+                    .and_then(|meta| meta.exit_code)
+                    .is_some_and(|code| code != 0);
+                return (envelope.output.unwrap_or_default(), is_err);
+            }
+            (raw.clone(), false)
+        }
+        Value::Array(_) => (extract_codex_reasoning_text(val), false),
+        other => (serde_json::to_string(other).unwrap_or_default(), false),
+    }
+}
+
+fn has_nonzero_exit_code_header(text: &str) -> bool {
+    let Some(first_line) = text.lines().next().map(str::trim) else {
+        return false;
+    };
+    let rest = first_line
+        .strip_prefix("Exit code:")
+        .or_else(|| first_line.strip_prefix("Process exited with code "));
+    let Some(code_str) = rest.map(str::trim) else {
+        return false;
+    };
+    let digits = code_str
+        .split(|ch: char| !ch.is_ascii_digit() && ch != '-')
+        .next()
+        .unwrap_or("");
+    digits.parse::<i64>().is_ok_and(|code| code != 0)
 }
 
 fn apply_event_msg(parsed: &mut ParsedCodexRollout, payload: Value, ts: Option<i64>) {
@@ -543,6 +857,15 @@ fn apply_event_msg(parsed: &mut ParsedCodexRollout, payload: Value, ts: Option<i
     if clean.is_empty() {
         return;
     }
+    let block = match role {
+        TerminalSessionPreviewRole::User => TerminalSessionImportBlock::UserText {
+            content: clean.clone(),
+        },
+        TerminalSessionPreviewRole::Assistant => TerminalSessionImportBlock::AssistantText {
+            content: clean.clone(),
+        },
+    };
+    parsed.event_blocks.push(block);
     parsed.event_turns.push(TerminalSessionPreviewTurn {
         role,
         text: clean,
@@ -556,15 +879,15 @@ fn extract_codex_content(value: &Value) -> String {
         Value::Array(items) => {
             let mut parts = Vec::new();
             for item in items {
-                let Some(obj) = item.as_object() else {
+                let Ok(parsed_item) = serde_json::from_value::<CodexTextItem>(item.clone()) else {
                     continue;
                 };
-                if let Some(kind) = obj.get("type").and_then(Value::as_str)
+                if let Some(kind) = parsed_item.kind.as_deref()
                     && !matches!(kind, "input_text" | "output_text" | "text")
                 {
                     continue;
                 }
-                if let Some(text) = obj.get("text").and_then(Value::as_str) {
+                if let Some(text) = parsed_item.text.as_deref() {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
                         parts.push(trimmed.to_owned());
@@ -596,12 +919,23 @@ pub(crate) fn read_codex_terminal_transcript(
             context: "read Codex rollout transcript",
             source,
         })?;
-    let (raw_turns, truncated) = parsed.into_turns();
-    let (turns, truncated) = keep_recent_turns(raw_turns, truncated);
+    let parsed_model = parsed.model.clone();
+    let parsed_effort = parsed.reasoning_effort;
+    let (raw_turns, raw_blocks, base_truncated) = parsed.into_turns_and_blocks();
+    let (turns, turns_truncated) = keep_recent_turns(raw_turns, base_truncated);
+    let (blocks, blocks_truncated) = keep_recent_import_blocks(raw_blocks, base_truncated);
+    let mut enriched = session.clone();
+    if enriched.model.is_none() {
+        enriched.model = parsed_model;
+    }
+    if enriched.reasoning_effort.is_none() {
+        enriched.reasoning_effort = parsed_effort;
+    }
     Ok(TerminalSessionTranscript {
-        session: session.clone(),
+        session: enriched,
         turns,
-        truncated,
+        blocks,
+        truncated: turns_truncated || blocks_truncated,
     })
 }
 
@@ -746,9 +1080,11 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use beamshift_contracts::ReasoningEffortLevel;
     use beamshift_harness::{
         ImportedSessionVmMount, ImportedSessionVmMountRequest, TerminalSessionDiscoveryEnv,
-        TerminalSessionOrigin, TerminalSessionPreviewRole, agentic_vm_project_state_dir,
+        TerminalSessionImportBlock, TerminalSessionOrigin, TerminalSessionPreviewRole,
+        agentic_vm_project_state_dir,
     };
     use uuid::Uuid;
 
@@ -980,6 +1316,154 @@ mod tests {
         })
         .ok_or("expected RwShare for forked codex state dir")?;
         assert!(matches!(fork_mount, ImportedSessionVmMount::RwShare { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_codex_turn_context_effort_reasoning_and_tool_calls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDir::new("beamshift-codex-rich-blocks-test")?;
+        let codex_home = root.path.join("codex-home");
+        let project = root.path.join("workspace/demo");
+        fs::create_dir_all(&project)?;
+        let day_dir = codex_home.join("sessions/2026/12/22");
+        fs::create_dir_all(&day_dir)?;
+        fs::write(
+            day_dir.join("rollout-rich.jsonl"),
+            format!(
+                concat!(
+                    "{{\"timestamp\":\"2026-12-22T09:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"thread-rich\",\"cwd\":\"{}\"}}}}\n",
+                    "{{\"timestamp\":\"2026-12-22T09:00:01Z\",\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-5.3-codex\",\"effort\":\"xhigh\"}}}}\n",
+                    "{{\"timestamp\":\"2026-12-22T09:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"Check git log\"}}]}}}}\n",
+                    "{{\"timestamp\":\"2026-12-22T09:00:03Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"reasoning\",\"summary\":[{{\"type\":\"summary_text\",\"text\":\"Inspecting repository history\"}}]}}}}\n",
+                    "{{\"timestamp\":\"2026-12-22T09:00:04Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"shell_command\",\"arguments\":\"{{\\\"command\\\":\\\"git log -1\\\"}}\"}}}}\n",
+                    "{{\"timestamp\":\"2026-12-22T09:00:05Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"commit abc123\"}}}}\n",
+                    "{{\"timestamp\":\"2026-12-22T09:00:06Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"custom_tool_call\",\"call_id\":\"call_2\",\"name\":\"apply_patch\",\"input\":\"*** Begin Patch\"}}}}\n",
+                    "{{\"timestamp\":\"2026-12-22T09:00:07Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"custom_tool_call_output\",\"call_id\":\"call_2\",\"output\":\"{{\\\"output\\\":\\\"patch failed\\\",\\\"metadata\\\":{{\\\"exit_code\\\":1}}}}\"}}}}\n",
+                    "{{\"timestamp\":\"2026-12-22T09:00:08Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Checked history and saw patch error.\"}}]}}}}\n"
+                ),
+                project.display()
+            ),
+        )?;
+
+        let env = TerminalSessionDiscoveryEnv::isolated(
+            None,
+            None,
+            BTreeMap::from([(
+                String::from("CODEX_HOME"),
+                codex_home.to_string_lossy().into_owned(),
+            )]),
+        );
+        let session =
+            find_codex_terminal_session(std::slice::from_ref(&project), "thread-rich", &env)
+                .ok_or("missing codex rich session")?;
+        assert_eq!(session.model.as_deref(), Some("gpt-5.3-codex"));
+        assert_eq!(session.reasoning_effort, Some(ReasoningEffortLevel::XHigh));
+
+        let tx = read_codex_terminal_transcript(&session)?;
+        assert_eq!(tx.turns.len(), 2);
+        assert_eq!(
+            tx.blocks,
+            vec![
+                TerminalSessionImportBlock::UserText {
+                    content: String::from("Check git log"),
+                },
+                TerminalSessionImportBlock::Thinking {
+                    content: String::from("Inspecting repository history"),
+                },
+                TerminalSessionImportBlock::ToolCall {
+                    call_id: String::from("call_1"),
+                    name: String::from("shell_command"),
+                    input: String::from("{\"command\":\"git log -1\"}"),
+                },
+                TerminalSessionImportBlock::ToolResult {
+                    call_id: String::from("call_1"),
+                    content: String::from("commit abc123"),
+                },
+                TerminalSessionImportBlock::ToolCall {
+                    call_id: String::from("call_2"),
+                    name: String::from("apply_patch"),
+                    input: String::from("*** Begin Patch"),
+                },
+                TerminalSessionImportBlock::ToolError {
+                    call_id: String::from("call_2"),
+                    message: String::from("patch failed"),
+                },
+                TerminalSessionImportBlock::AssistantText {
+                    content: String::from("Checked history and saw patch error."),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_codex_local_shell_call_and_pairs_with_function_call_output()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDir::new("beamshift-codex-local-shell-test")?;
+        let codex_home = root.path.join("codex-home");
+        let project = root.path.join("workspace/demo");
+        fs::create_dir_all(&project)?;
+        let day_dir = codex_home.join("sessions/2026/12/22");
+        fs::create_dir_all(&day_dir)?;
+        fs::write(
+            day_dir.join("rollout-local-shell.jsonl"),
+            format!(
+                concat!(
+                    "{{\"timestamp\":\"2026-12-22T09:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"thread-lsh\",\"cwd\":\"{}\"}}}}\n",
+                    "{{\"timestamp\":\"2026-12-22T09:00:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"Check status\"}}]}}}}\n",
+                    "{{\"timestamp\":\"2026-12-22T09:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"local_shell_call\",\"call_id\":\"call_lsh_1\",\"action\":{{\"type\":\"exec\",\"command\":[\"git\",\"status\",\"--short\"],\"working_directory\":\"/repo\"}}}}}}\n",
+                    "{{\"timestamp\":\"2026-12-22T09:00:03Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"call_lsh_1\",\"output\":\"M Cargo.toml\"}}}}\n",
+                    "{{\"timestamp\":\"2026-12-22T09:00:04Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Cargo.toml is modified.\"}}]}}}}\n"
+                ),
+                project.display()
+            ),
+        )?;
+
+        let env = TerminalSessionDiscoveryEnv::isolated(
+            None,
+            None,
+            BTreeMap::from([(
+                String::from("CODEX_HOME"),
+                codex_home.to_string_lossy().into_owned(),
+            )]),
+        );
+        let session =
+            find_codex_terminal_session(std::slice::from_ref(&project), "thread-lsh", &env)
+                .ok_or("missing codex local_shell session")?;
+        let tx = read_codex_terminal_transcript(&session)?;
+
+        assert_eq!(tx.blocks.len(), 4);
+        let TerminalSessionImportBlock::ToolCall {
+            call_id,
+            name,
+            input,
+        } = &tx.blocks[1]
+        else {
+            return Err("expected ToolCall block for local_shell_call".into());
+        };
+        assert_eq!(call_id, "call_lsh_1");
+        assert_eq!(name, "local_shell");
+        let parsed_input: serde_json::Value = serde_json::from_str(input)?;
+        assert_eq!(
+            parsed_input
+                .get("command")
+                .and_then(serde_json::Value::as_str),
+            Some("git status --short")
+        );
+        assert_eq!(
+            parsed_input
+                .get("working_directory")
+                .and_then(serde_json::Value::as_str),
+            Some("/repo")
+        );
+        assert_eq!(
+            tx.blocks[2],
+            TerminalSessionImportBlock::ToolResult {
+                call_id: String::from("call_lsh_1"),
+                content: String::from("M Cargo.toml"),
+            }
+        );
         Ok(())
     }
 }

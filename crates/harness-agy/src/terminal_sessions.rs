@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use beamshift_confined_fs::copy_dir_confined;
-use beamshift_contracts::HarnessId;
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_harness::{
     DiscoveredTerminalSession, ImportedSessionVmMount, ImportedSessionVmMountRequest,
-    ImportedSessionVmRule, MAX_DISCOVERY_SCAN_BYTES, MAX_PREVIEW_TURN_CHARS,
+    ImportedSessionVmRule, MAX_DISCOVERY_SCAN_BYTES, MAX_IMPORT_THINKING_CHARS,
+    MAX_IMPORT_TOOL_INPUT_CHARS, MAX_IMPORT_TOOL_OUTPUT_CHARS, MAX_PREVIEW_TURN_CHARS,
     MAX_TRANSCRIPT_TAIL_BYTES, TerminalSessionDiscoveryEnv, TerminalSessionError,
-    TerminalSessionOrigin, TerminalSessionPreviewRole, TerminalSessionPreviewTurn,
-    TerminalSessionStore, TerminalSessionTranscript, agentic_vm_project_state_dir,
-    canonical_project_targets, copy_confined_file, deduplicate_and_sort_sessions,
-    derive_title_from_prompt, file_modified_ms, finite_positive_f64_to_i64, is_valid_session_id,
-    keep_recent_turns, parse_json_timestamp_ms, parse_rfc3339_millis, path_matches_targets,
+    TerminalSessionImportBlock, TerminalSessionOrigin, TerminalSessionPreviewRole,
+    TerminalSessionPreviewTurn, TerminalSessionStore, TerminalSessionTranscript,
+    agentic_vm_project_state_dir, bound_import_tool_meta, canonical_project_targets,
+    copy_confined_file, deduplicate_and_sort_sessions, derive_title_from_prompt, file_modified_ms,
+    finite_positive_f64_to_i64, is_valid_session_id, keep_recent_import_blocks, keep_recent_turns,
+    parse_effort_token, parse_json_timestamp_ms, parse_rfc3339_millis, path_matches_targets,
     read_bounded_head_and_tail_lines, resolve_confined_dir, resolve_confined_regular_file,
-    sanitize_preview_text,
+    sanitize_preview_text, serialize_bounded_tool_input,
 };
 use percent_encoding::percent_decode_str;
 use rusqlite::{Connection, OpenFlags, config::DbConfig, params, types::ValueRef};
@@ -91,11 +93,29 @@ impl TerminalSessionStore for AgyTerminalSessionStore {
 #[derive(Debug, Default)]
 struct ParsedAgyTranscript {
     turns: Vec<TerminalSessionPreviewTurn>,
+    blocks: Vec<TerminalSessionImportBlock>,
+    pending_tool_calls: VecDeque<String>,
     seen_steps: HashSet<u64>,
+    fallback_step_index: u64,
     model: Option<String>,
+    reasoning_effort: Option<ReasoningEffortLevel>,
     first_user_prompt: Option<String>,
     last_timestamp_ms: Option<i64>,
     truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct AgyTranscriptToolCall {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    args: Option<Value>,
+    #[serde(default)]
+    arguments: Option<Value>,
+    #[serde(default)]
+    input: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -115,7 +135,21 @@ struct AgyTranscriptLine {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
-    tool_calls: Option<Vec<Value>>,
+    effort: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    thought_level: Option<String>,
+    #[serde(default)]
+    thinking_level: Option<String>,
+    #[serde(default)]
+    thinking: Option<Value>,
+    #[serde(default)]
+    thought: Option<Value>,
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default)]
+    tool_calls: Option<Vec<AgyTranscriptToolCall>>,
 }
 
 fn agy_store_roots(
@@ -507,6 +541,7 @@ fn build_agy_summary_session(
         session_id: row.session_id,
         title: clean_title,
         model: parsed_tx.model,
+        reasoning_effort: parsed_tx.reasoning_effort,
         git_branch: None,
         cwd: matched_cwd.or_else(|| {
             row.workspace_uris
@@ -608,6 +643,7 @@ fn read_agy_brain_session(
         session_id: session_id.to_owned(),
         title,
         model: parsed.model,
+        reasoning_effort: parsed.reasoning_effort,
         git_branch: None,
         cwd: None,
         updated_at_ms,
@@ -702,6 +738,16 @@ fn apply_agy_transcript_entry(parsed: &mut ParsedAgyTranscript, entry: &AgyTrans
     {
         parsed.model = Some(model.to_owned());
     }
+    if let Some(effort) = entry
+        .reasoning_effort
+        .as_deref()
+        .or(entry.effort.as_deref())
+        .or(entry.thought_level.as_deref())
+        .or(entry.thinking_level.as_deref())
+        .and_then(parse_effort_token)
+    {
+        parsed.reasoning_effort = Some(effort);
+    }
     let ts = entry.created_at.as_ref().and_then(parse_json_timestamp_ms);
     if let Some(ts_ms) = ts {
         parsed.last_timestamp_ms = Some(
@@ -710,48 +756,254 @@ fn apply_agy_transcript_entry(parsed: &mut ParsedAgyTranscript, entry: &AgyTrans
                 .map_or(ts_ms, |prev| prev.max(ts_ms)),
         );
     }
-    if entry.status.as_deref().is_some_and(|status| {
+    let is_cancelled = entry.status.as_deref().is_some_and(|status| {
         status.eq_ignore_ascii_case("cancelled") || status.eq_ignore_ascii_case("canceled")
-    }) {
+    });
+    let step_num = if let Some(step) = entry.step_index {
+        if !parsed.seen_steps.insert(step) {
+            return;
+        }
+        step
+    } else {
+        let step = parsed.fallback_step_index;
+        parsed.fallback_step_index = parsed.fallback_step_index.saturating_add(1);
+        step
+    };
+
+    let kind = entry
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty());
+
+    if is_cancelled {
+        if kind.is_some_and(|k| k.eq_ignore_ascii_case("generic"))
+            && let Some(call_id) = parsed.pending_tool_calls.pop_front()
+        {
+            parsed.blocks.push(TerminalSessionImportBlock::ToolError {
+                call_id,
+                message: String::from("Cancelled"),
+            });
+        }
         return;
     }
-    if let Some(step) = entry.step_index
-        && !parsed.seen_steps.insert(step)
-    {
-        return;
+
+    if let Some(kind) = kind {
+        if kind.eq_ignore_ascii_case("generic") {
+            apply_agy_generic_entry(parsed, entry);
+            return;
+        }
+        if kind.eq_ignore_ascii_case("thinking") {
+            apply_agy_standalone_thinking_entry(parsed, entry);
+            return;
+        }
     }
-    let has_only_tool_calls = entry
-        .tool_calls
-        .as_ref()
-        .is_some_and(|calls| !calls.is_empty())
-        && entry.content.is_none();
-    if has_only_tool_calls {
-        return;
-    }
+
     let Some(role) = parse_agy_role(entry) else {
         return;
     };
+    match role {
+        TerminalSessionPreviewRole::User => apply_agy_user_entry(parsed, entry, ts),
+        TerminalSessionPreviewRole::Assistant => {
+            apply_agy_assistant_entry(parsed, entry, step_num, ts);
+        }
+    }
+}
+
+fn apply_agy_generic_entry(parsed: &mut ParsedAgyTranscript, entry: &AgyTranscriptLine) {
+    let Some(call_id) = parsed.pending_tool_calls.pop_front() else {
+        return;
+    };
+    let is_error_status = entry
+        .status
+        .as_deref()
+        .is_some_and(|status| status.eq_ignore_ascii_case("error"));
+    let error_text = entry
+        .error
+        .as_ref()
+        .map(extract_text_from_value)
+        .filter(|text| !text.is_empty());
+    let content_raw = entry
+        .content
+        .as_ref()
+        .map(extract_text_from_value)
+        .unwrap_or_default();
+    let stripped_content = strip_agy_generic_timestamps(&content_raw);
+
+    if is_error_status || error_text.is_some() {
+        let message_source = error_text.as_deref().unwrap_or(stripped_content);
+        let sanitized = sanitize_preview_text(message_source, MAX_IMPORT_TOOL_OUTPUT_CHARS);
+        let message = if sanitized.is_empty() {
+            String::from("Tool execution failed")
+        } else {
+            sanitized
+        };
+        parsed
+            .blocks
+            .push(TerminalSessionImportBlock::ToolError { call_id, message });
+    } else {
+        let content = sanitize_preview_text(stripped_content, MAX_IMPORT_TOOL_OUTPUT_CHARS);
+        parsed
+            .blocks
+            .push(TerminalSessionImportBlock::ToolResult { call_id, content });
+    }
+}
+
+fn apply_agy_standalone_thinking_entry(
+    parsed: &mut ParsedAgyTranscript,
+    entry: &AgyTranscriptLine,
+) {
+    let Some(raw) = entry
+        .thinking
+        .as_ref()
+        .or(entry.thought.as_ref())
+        .or(entry.content.as_ref())
+    else {
+        return;
+    };
+    let text = extract_text_from_value(raw);
+    let clean = sanitize_preview_text(&text, MAX_IMPORT_THINKING_CHARS);
+    if !clean.is_empty() {
+        parsed
+            .blocks
+            .push(TerminalSessionImportBlock::Thinking { content: clean });
+    }
+}
+
+fn apply_agy_user_entry(
+    parsed: &mut ParsedAgyTranscript,
+    entry: &AgyTranscriptLine,
+    ts: Option<i64>,
+) {
+    parsed.pending_tool_calls.clear();
     let Some(content) = entry.content.as_ref() else {
         return;
     };
     let raw_text = extract_text_from_value(content);
-    let unwrapped = if role == TerminalSessionPreviewRole::User {
-        unwrap_agy_user_text(&raw_text)
-    } else {
-        raw_text
-    };
+    let unwrapped = unwrap_agy_user_text(&raw_text);
     let clean = sanitize_preview_text(&unwrapped, MAX_PREVIEW_TURN_CHARS);
     if clean.is_empty() {
         return;
     }
-    if role == TerminalSessionPreviewRole::User && parsed.first_user_prompt.is_none() {
+    if parsed.first_user_prompt.is_none() {
         parsed.first_user_prompt = Some(clean.clone());
     }
+    parsed.blocks.push(TerminalSessionImportBlock::UserText {
+        content: clean.clone(),
+    });
     parsed.turns.push(TerminalSessionPreviewTurn {
-        role,
+        role: TerminalSessionPreviewRole::User,
         text: clean,
         timestamp_ms: ts,
     });
+}
+
+fn apply_agy_assistant_entry(
+    parsed: &mut ParsedAgyTranscript,
+    entry: &AgyTranscriptLine,
+    step_num: u64,
+    ts: Option<i64>,
+) {
+    if let Some(thinking_val) = entry.thinking.as_ref().or(entry.thought.as_ref()) {
+        let raw_thinking = extract_text_from_value(thinking_val);
+        let clean_thinking = sanitize_preview_text(&raw_thinking, MAX_IMPORT_THINKING_CHARS);
+        if !clean_thinking.is_empty() {
+            parsed.blocks.push(TerminalSessionImportBlock::Thinking {
+                content: clean_thinking,
+            });
+        }
+    }
+
+    if let Some(calls) = entry.tool_calls.as_deref() {
+        for (idx, call) in calls.iter().enumerate() {
+            let Some(name) = call.name.as_deref().and_then(bound_import_tool_meta) else {
+                continue;
+            };
+            let call_id = call
+                .id
+                .as_deref()
+                .and_then(bound_import_tool_meta)
+                .unwrap_or_else(|| format!("agy-step-{step_num}-{idx}"));
+            let input = call
+                .args
+                .as_ref()
+                .or(call.arguments.as_ref())
+                .or(call.input.as_ref())
+                .map_or_else(
+                    || String::from("{}"),
+                    |raw_args| {
+                        let unwrapped = unwrap_agy_tool_args(raw_args);
+                        serialize_bounded_tool_input(&unwrapped, MAX_IMPORT_TOOL_INPUT_CHARS)
+                    },
+                );
+            parsed.pending_tool_calls.push_back(call_id.clone());
+            parsed.blocks.push(TerminalSessionImportBlock::ToolCall {
+                call_id,
+                name,
+                input,
+            });
+        }
+    }
+
+    if let Some(content) = entry.content.as_ref() {
+        let raw_text = extract_text_from_value(content);
+        let clean = sanitize_preview_text(&raw_text, MAX_PREVIEW_TURN_CHARS);
+        if !clean.is_empty() {
+            parsed
+                .blocks
+                .push(TerminalSessionImportBlock::AssistantText {
+                    content: clean.clone(),
+                });
+            parsed.turns.push(TerminalSessionPreviewTurn {
+                role: TerminalSessionPreviewRole::Assistant,
+                text: clean,
+                timestamp_ms: ts,
+            });
+        }
+    }
+}
+
+fn unwrap_agy_double_encoded_string(raw: &str) -> Option<String> {
+    (raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"'))
+        .then(|| serde_json::from_str::<String>(raw).ok())
+        .flatten()
+}
+
+fn unwrap_agy_tool_args(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, val)| {
+                    let unwrapped = match val {
+                        Value::String(raw) => unwrap_agy_double_encoded_string(raw)
+                            .map_or_else(|| val.clone(), Value::String),
+                        other => other.clone(),
+                    };
+                    (key.clone(), unwrapped)
+                })
+                .collect(),
+        ),
+        Value::String(raw) => serde_json::from_str::<Value>(raw).unwrap_or_else(|_| value.clone()),
+        other => other.clone(),
+    }
+}
+
+fn strip_agy_generic_timestamps(raw: &str) -> &str {
+    let mut rest = raw.trim_start_matches(['\r', '\n']);
+    loop {
+        let Some(line_end) = rest.find('\n') else {
+            if rest.starts_with("Created At:") || rest.starts_with("Completed At:") {
+                return "";
+            }
+            return rest.trim();
+        };
+        let line = rest[..line_end].trim_end_matches('\r');
+        if line.starts_with("Created At:") || line.starts_with("Completed At:") {
+            rest = &rest[line_end + 1..];
+        } else {
+            return rest.trim();
+        }
+    }
 }
 
 const AGY_USER_STRIPPED_TAGS: [&str; 3] =
@@ -917,6 +1169,7 @@ pub(crate) fn read_agy_terminal_transcript(
             return Ok(TerminalSessionTranscript {
                 session: session.clone(),
                 turns: Vec::new(),
+                blocks: Vec::new(),
                 truncated: false,
             });
         }
@@ -932,15 +1185,20 @@ pub(crate) fn read_agy_terminal_transcript(
             context: "read AGY transcript file",
             source,
         })?;
-    let (turns, truncated) = keep_recent_turns(parsed.turns, parsed.truncated);
+    let (turns, turns_truncated) = keep_recent_turns(parsed.turns, parsed.truncated);
+    let (blocks, blocks_truncated) = keep_recent_import_blocks(parsed.blocks, parsed.truncated);
     let mut enriched = session.clone();
     if enriched.model.is_none() {
         enriched.model = parsed.model;
     }
+    if enriched.reasoning_effort.is_none() {
+        enriched.reasoning_effort = parsed.reasoning_effort;
+    }
     Ok(TerminalSessionTranscript {
         session: enriched,
         turns,
-        truncated,
+        blocks,
+        truncated: turns_truncated || blocks_truncated,
     })
 }
 
@@ -1021,9 +1279,11 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use beamshift_contracts::ReasoningEffortLevel;
     use beamshift_harness::{
         ImportedSessionVmMount, ImportedSessionVmMountRequest, TerminalSessionDiscoveryEnv,
-        TerminalSessionOrigin, TerminalSessionPreviewRole, agentic_vm_project_state_dir,
+        TerminalSessionImportBlock, TerminalSessionOrigin, TerminalSessionPreviewRole,
+        agentic_vm_project_state_dir,
     };
     use rusqlite::Connection;
     use uuid::Uuid;
@@ -1320,6 +1580,132 @@ mod tests {
         assert_eq!(
             unwrap_agy_user_text("<USER_REQUEST>unclosed prompt <ADDITIONAL_METADATA>still here"),
             "<USER_REQUEST>unclosed prompt <ADDITIONAL_METADATA>still here"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_agy_thinking_double_encoded_tool_calls_fifo_generic_outputs_and_effort()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDir::new("beamshift-agy-rich-blocks-test")?;
+        let tx_path = root.path.join("transcript.jsonl");
+        fs::write(
+            &tx_path,
+            concat!(
+                "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>\\nInspect Cargo.toml\\n</USER_REQUEST>\"}\n",
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-high\",\"thought_level\":\"high\",\"thinking\":\"Checking files first.\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"/repo/Cargo.toml\\\"\",\"StartLine\":\"1\"}},{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"\\\"git status\\\"\"}}]}\n",
+                "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"Created At: 2026-12-21T21:29:38+01:00\\nCompleted At: 2026-12-21T21:29:40+01:00\\n[workspace]\\nmembers = []\"}\n",
+                "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"ERROR\",\"error\":\"permission denied\",\"content\":\"Created At: 2026-12-21T21:29:41+01:00\\nCompleted At: 2026-12-21T21:29:42+01:00\\nEncountered error\"}\n",
+                "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-high\",\"content\":\"Done inspecting.\"}\n"
+            ),
+        )?;
+
+        let parsed = parse_agy_transcript_file(&tx_path)?;
+        assert_eq!(parsed.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(parsed.reasoning_effort, Some(ReasoningEffortLevel::High));
+        assert_eq!(parsed.turns.len(), 2);
+        assert_eq!(
+            parsed.blocks,
+            vec![
+                TerminalSessionImportBlock::UserText {
+                    content: String::from("Inspect Cargo.toml"),
+                },
+                TerminalSessionImportBlock::Thinking {
+                    content: String::from("Checking files first."),
+                },
+                TerminalSessionImportBlock::ToolCall {
+                    call_id: String::from("agy-step-1-0"),
+                    name: String::from("read_file"),
+                    input: String::from("{\"Path\":\"/repo/Cargo.toml\",\"StartLine\":\"1\"}"),
+                },
+                TerminalSessionImportBlock::ToolCall {
+                    call_id: String::from("agy-step-1-1"),
+                    name: String::from("run_command"),
+                    input: String::from("{\"CommandLine\":\"git status\"}"),
+                },
+                TerminalSessionImportBlock::ToolResult {
+                    call_id: String::from("agy-step-1-0"),
+                    content: String::from("[workspace]\nmembers = []"),
+                },
+                TerminalSessionImportBlock::ToolError {
+                    call_id: String::from("agy-step-1-1"),
+                    message: String::from("permission denied"),
+                },
+                TerminalSessionImportBlock::AssistantText {
+                    content: String::from("Done inspecting."),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_fifo_on_cancelled_generic_resets_on_user_input_and_unwraps_args_safely()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDir::new("beamshift-agy-fifo-args-test")?;
+        let tx_path = root.path.join("transcript.jsonl");
+        fs::write(
+            &tx_path,
+            concat!(
+                "{\"step_index\":0,\"source\":\"USER\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"Turn 1\"}\n",
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"/repo/Cargo.toml\\\"\",\"Count\":\"5\",\"Flag\":\"true\",\"Empty\":\"null\",\"Blob\":\"{\\\"k\\\":1}\"}},{\"name\":\"run_command\",\"args\":\"{\\\"CommandLine\\\":\\\"\\\\\\\"quoted\\\\\\\"\\\",\\\"Retries\\\":\\\"3\\\"}\"},{\"name\":\"orphan_tool\",\"args\":{\"Path\":\"\\\"/repo/orphan.rs\\\"\"}}]}\n",
+                "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"CANCELLED\",\"content\":\"ignored\"}\n",
+                "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"cmd output\"}\n",
+                "{\"step_index\":4,\"source\":\"USER\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"Turn 2\"}\n",
+                "{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"/repo/next.rs\\\"\"}}]}\n",
+                "{\"step_index\":6,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"next output\"}\n",
+                "{\"step_index\":7,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"All set.\"}\n"
+            ),
+        )?;
+
+        let parsed = parse_agy_transcript_file(&tx_path)?;
+        assert_eq!(
+            parsed.blocks,
+            vec![
+                TerminalSessionImportBlock::UserText {
+                    content: String::from("Turn 1"),
+                },
+                TerminalSessionImportBlock::ToolCall {
+                    call_id: String::from("agy-step-1-0"),
+                    name: String::from("read_file"),
+                    input: String::from(
+                        "{\"Blob\":\"{\\\"k\\\":1}\",\"Count\":\"5\",\"Empty\":\"null\",\"Flag\":\"true\",\"Path\":\"/repo/Cargo.toml\"}"
+                    ),
+                },
+                TerminalSessionImportBlock::ToolCall {
+                    call_id: String::from("agy-step-1-1"),
+                    name: String::from("run_command"),
+                    input: String::from("{\"CommandLine\":\"\\\"quoted\\\"\",\"Retries\":\"3\"}"),
+                },
+                TerminalSessionImportBlock::ToolCall {
+                    call_id: String::from("agy-step-1-2"),
+                    name: String::from("orphan_tool"),
+                    input: String::from("{\"Path\":\"/repo/orphan.rs\"}"),
+                },
+                TerminalSessionImportBlock::ToolError {
+                    call_id: String::from("agy-step-1-0"),
+                    message: String::from("Cancelled"),
+                },
+                TerminalSessionImportBlock::ToolResult {
+                    call_id: String::from("agy-step-1-1"),
+                    content: String::from("cmd output"),
+                },
+                TerminalSessionImportBlock::UserText {
+                    content: String::from("Turn 2"),
+                },
+                TerminalSessionImportBlock::ToolCall {
+                    call_id: String::from("agy-step-5-0"),
+                    name: String::from("read_file"),
+                    input: String::from("{\"Path\":\"/repo/next.rs\"}"),
+                },
+                TerminalSessionImportBlock::ToolResult {
+                    call_id: String::from("agy-step-5-0"),
+                    content: String::from("next output"),
+                },
+                TerminalSessionImportBlock::AssistantText {
+                    content: String::from("All set."),
+                },
+            ]
         );
         Ok(())
     }

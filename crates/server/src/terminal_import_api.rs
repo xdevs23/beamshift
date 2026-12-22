@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use beamshift_contracts::{
-    HarnessId, ImportTerminalSessionRequest, ImportTerminalSessionResponse,
+    HarnessId, ImportTerminalSessionRequest, ImportTerminalSessionResponse, ReasoningEffortLevel,
     TerminalSessionImportModeWire, TerminalSessionListResponse, TerminalSessionOriginWire,
     TerminalSessionPreviewResponse, TerminalSessionPreviewRoleWire, TerminalSessionPreviewTurnDto,
     TerminalSessionSummaryDto, normalize_auto_conversation_title, normalize_custom_model_slug,
@@ -20,17 +20,17 @@ use beamshift_core::imported_terminal_session::{
     ImportTerminalSessionTx, ImportedTerminalSessionStore, TerminalSessionImportMode,
 };
 use beamshift_core::ledger::{
-    BlockPayload, ConversationId, ConversationKind, LedgerStore, NewBlock, ReasoningEffort, Role,
-    TitleSource,
+    BlockPayload, BlockRef, ConversationId, ConversationKind, LedgerStore, NewBlock,
+    ReasoningEffort, RenderVersion, Role, StatusKind, TitleSource,
 };
-use beamshift_core::manager_catalog::ManagerCatalogStore;
+use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::HarnessSessionId;
 use beamshift_core::project::{Project, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::worktree::{ProjectWorktree, WorktreeId, WorktreeStore};
 use beamshift_harness::{
-    DiscoveredTerminalSession, TerminalSessionDiscoveryEnv, TerminalSessionOrigin,
-    TerminalSessionPreviewRole, TerminalSessionPreviewTurn, deduplicate_and_sort_sessions,
-    is_valid_session_id, path_matches_targets,
+    DiscoveredTerminalSession, TerminalSessionDiscoveryEnv, TerminalSessionImportBlock,
+    TerminalSessionOrigin, TerminalSessionPreviewRole, TerminalSessionPreviewTurn,
+    deduplicate_and_sort_sessions, is_valid_session_id, parse_effort_token, path_matches_targets,
 };
 use beamshift_store::SqliteStore;
 use serde::Deserialize;
@@ -40,6 +40,7 @@ use tracing::{error, warn};
 use crate::api::ApiError;
 use crate::auth::AuthenticatedSession;
 use crate::harness_policy::HarnessPolicy;
+use crate::manager_catalog::wire_to_effort;
 use crate::manager_vm::ConversationDirScope;
 use crate::routes::ServerContext;
 
@@ -328,8 +329,12 @@ fn persist_imported_session_tx(
         req.requested_worktree_id.as_deref(),
         transcript.session.cwd.as_deref(),
     )?;
-    let model_and_effort =
-        resolve_import_model_and_effort(store, &req.harness, transcript.session.model.as_deref())?;
+    let model_and_effort = resolve_import_model_and_effort(
+        store,
+        &req.harness,
+        transcript.session.model.as_deref(),
+        transcript.session.reasoning_effort,
+    )?;
     let title = transcript
         .session
         .title
@@ -339,6 +344,7 @@ fn persist_imported_session_tx(
         &req.harness,
         model_and_effort,
         title.as_deref(),
+        &transcript.blocks,
         &transcript.turns,
     );
     let source_root = transcript
@@ -636,33 +642,271 @@ fn resolve_import_model_and_effort(
     store: &SqliteStore,
     harness: &HarnessId,
     discovered_model: Option<&str>,
+    discovered_effort: Option<ReasoningEffortLevel>,
 ) -> Result<Option<(String, ReasoningEffort)>, ApiError> {
     let catalog_models = store.list_catalog_models().map_err(ApiError::from_store)?;
     let harness_models: Vec<_> = catalog_models
         .into_iter()
         .filter(|model| model.harness == *harness)
         .collect();
+    Ok(resolve_import_model_and_effort_from_catalog(
+        &harness_models,
+        discovered_model,
+        discovered_effort,
+    ))
+}
 
-    if let Some(raw_model) = discovered_model {
-        if let Some(matched) = harness_models.iter().find(|m| m.id == raw_model) {
-            return Ok(Some((matched.id.clone(), matched.default_effort)));
+fn pick_catalog_effort(
+    matched: &CatalogModel,
+    preferred: Option<ReasoningEffort>,
+    fallback: Option<ReasoningEffort>,
+) -> ReasoningEffort {
+    preferred
+        .filter(|effort| matched.supported_efforts.contains(effort))
+        .or_else(|| fallback.filter(|effort| matched.supported_efforts.contains(effort)))
+        .unwrap_or(matched.default_effort)
+}
+
+fn find_catalog_model<'a>(
+    harness_models: &'a [CatalogModel],
+    candidate: &str,
+) -> Option<&'a CatalogModel> {
+    harness_models
+        .iter()
+        .find(|model| model.id == candidate)
+        .or_else(|| {
+            harness_models
+                .iter()
+                .find(|model| model.id.eq_ignore_ascii_case(candidate))
+        })
+}
+
+fn resolve_import_model_and_effort_from_catalog(
+    harness_models: &[CatalogModel],
+    discovered_model: Option<&str>,
+    discovered_effort: Option<ReasoningEffortLevel>,
+) -> Option<(String, ReasoningEffort)> {
+    let explicit_effort = discovered_effort.and_then(|level| wire_to_effort(level).ok());
+
+    if let Some(raw_model) = discovered_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        if let Some(matched) = find_catalog_model(harness_models, raw_model) {
+            return Some((
+                matched.id.clone(),
+                pick_catalog_effort(matched, explicit_effort, None),
+            ));
         }
+
+        if let Some((base, suffix)) = raw_model.rsplit_once(['-', ':'])
+            && !base.is_empty()
+            && let Some(parsed_level) = parse_effort_token(suffix)
+            && let Ok(parsed_effort) = wire_to_effort(parsed_level)
+            && let Some(matched) = find_catalog_model(harness_models, base)
+        {
+            return Some((
+                matched.id.clone(),
+                pick_catalog_effort(matched, Some(parsed_effort), explicit_effort),
+            ));
+        }
+
         if let Some(slug) = normalize_custom_model_slug(raw_model) {
-            return Ok(Some((slug.to_owned(), ReasoningEffort::Medium)));
+            return Some((
+                slug.to_owned(),
+                explicit_effort.unwrap_or(ReasoningEffort::Medium),
+            ));
         }
     }
-    Ok(harness_models
-        .first()
-        .map(|first| (first.id.clone(), first.default_effort)))
+
+    harness_models.first().map(|first| {
+        (
+            first.id.clone(),
+            pick_catalog_effort(first, explicit_effort, None),
+        )
+    })
+}
+
+fn pair_resolved_tool_blocks(
+    import_blocks: &[TerminalSessionImportBlock],
+) -> (Vec<bool>, Vec<Option<usize>>) {
+    let mut pending_calls: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    let mut resolved_calls = vec![false; import_blocks.len()];
+    let mut result_to_call = vec![None; import_blocks.len()];
+
+    for (idx, block) in import_blocks.iter().enumerate() {
+        match block {
+            TerminalSessionImportBlock::ToolCall { call_id, .. } => {
+                if !call_id.is_empty() {
+                    pending_calls
+                        .entry(call_id.as_str())
+                        .or_default()
+                        .push_back(idx);
+                }
+            }
+            TerminalSessionImportBlock::ToolResult { call_id, .. }
+            | TerminalSessionImportBlock::ToolError { call_id, .. } => {
+                if let Some(call_idx) = pending_calls
+                    .get_mut(call_id.as_str())
+                    .and_then(VecDeque::pop_front)
+                    && let Some(resolved_slot) = resolved_calls.get_mut(call_idx)
+                {
+                    *resolved_slot = true;
+                    if let Some(result_slot) = result_to_call.get_mut(idx) {
+                        *result_slot = Some(call_idx);
+                    }
+                }
+            }
+            TerminalSessionImportBlock::UserText { .. }
+            | TerminalSessionImportBlock::AssistantText { .. }
+            | TerminalSessionImportBlock::Thinking { .. } => {}
+        }
+    }
+
+    (resolved_calls, result_to_call)
+}
+
+fn append_rich_import_blocks(
+    blocks: &mut Vec<NewBlock>,
+    import_blocks: &[TerminalSessionImportBlock],
+) {
+    let (resolved_calls, result_to_call) = pair_resolved_tool_blocks(import_blocks);
+    let mut emitted_call_batch_index = vec![None; import_blocks.len()];
+
+    for (idx, block) in import_blocks.iter().enumerate() {
+        match block {
+            TerminalSessionImportBlock::UserText { content } => {
+                if !content.is_empty() {
+                    blocks.push(NewBlock::visible(BlockPayload::Text {
+                        role: Role::User,
+                        content: content.clone(),
+                        queued_from: None,
+                    }));
+                }
+            }
+            TerminalSessionImportBlock::AssistantText { content } => {
+                if !content.is_empty() {
+                    blocks.push(NewBlock::visible(BlockPayload::Text {
+                        role: Role::Assistant,
+                        content: content.clone(),
+                        queued_from: None,
+                    }));
+                }
+            }
+            TerminalSessionImportBlock::Thinking { content } => {
+                if !content.is_empty() {
+                    blocks.push(NewBlock::visible(BlockPayload::Thinking {
+                        content: content.clone(),
+                    }));
+                }
+            }
+            TerminalSessionImportBlock::ToolCall {
+                call_id,
+                name,
+                input,
+            } => {
+                if resolved_calls.get(idx).copied().unwrap_or(false) {
+                    let batch_idx = blocks.len();
+                    if let Some(slot) = emitted_call_batch_index.get_mut(idx) {
+                        *slot = Some(batch_idx);
+                    }
+                    blocks.push(NewBlock::visible(BlockPayload::ToolCall {
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                        interactive: false,
+                    }));
+                }
+            }
+            TerminalSessionImportBlock::ToolResult { call_id, content } => {
+                if let Some(call_idx) = result_to_call.get(idx).copied().flatten()
+                    && let Some(batch_idx) =
+                        emitted_call_batch_index.get(call_idx).copied().flatten()
+                {
+                    blocks.push(NewBlock::visible(BlockPayload::ToolResult {
+                        call_id: call_id.clone(),
+                        source_block_id: BlockRef::InBatch(batch_idx),
+                        content: content.clone(),
+                        render_version: RenderVersion::new(1),
+                    }));
+                }
+            }
+            TerminalSessionImportBlock::ToolError { call_id, message } => {
+                if let Some(call_idx) = result_to_call.get(idx).copied().flatten()
+                    && let Some(batch_idx) =
+                        emitted_call_batch_index.get(call_idx).copied().flatten()
+                {
+                    blocks.push(NewBlock::visible(BlockPayload::ToolError {
+                        call_id: call_id.clone(),
+                        source_block_id: BlockRef::InBatch(batch_idx),
+                        message: message.clone(),
+                    }));
+                }
+            }
+        }
+    }
+}
+
+const fn is_import_block_frontier_transparent(payload: &BlockPayload<BlockRef>) -> bool {
+    matches!(
+        payload,
+        BlockPayload::Text {
+            role: Role::System,
+            ..
+        } | BlockPayload::Attachment {
+            role: Role::System,
+            ..
+        } | BlockPayload::Thinking { .. }
+            | BlockPayload::GateResponse { .. }
+            | BlockPayload::QueuedUserMessage { .. }
+            | BlockPayload::QueuedRemoved { .. }
+            | BlockPayload::Status {
+                kind: StatusKind::Compacted { .. },
+            }
+            | BlockPayload::ConversationConfig { .. }
+            | BlockPayload::Title { .. }
+    )
+}
+
+fn emitted_history_awaits_model(blocks: &[NewBlock]) -> bool {
+    let Some(frontier) = blocks
+        .iter()
+        .rev()
+        .find(|block| !is_import_block_frontier_transparent(&block.payload))
+    else {
+        return false;
+    };
+    matches!(
+        frontier.payload,
+        BlockPayload::Text {
+            role: Role::User | Role::Tool,
+            ..
+        } | BlockPayload::Attachment {
+            role: Role::User | Role::Tool,
+            ..
+        } | BlockPayload::ToolResult { .. }
+            | BlockPayload::ToolError { .. }
+            | BlockPayload::ScheduledWake { .. }
+            | BlockPayload::BoardNotification { .. }
+            | BlockPayload::SubagentNotification { .. }
+            | BlockPayload::TurnRetry { .. }
+            | BlockPayload::SlashCommand { .. }
+    )
 }
 
 fn build_initial_import_blocks(
     harness: &HarnessId,
     model_and_effort: Option<(String, ReasoningEffort)>,
     title: Option<&str>,
+    import_blocks: &[TerminalSessionImportBlock],
     turns: &[TerminalSessionPreviewTurn],
 ) -> Vec<NewBlock> {
-    let mut blocks = Vec::with_capacity(turns.len() + 2);
+    let estimated = if import_blocks.is_empty() {
+        turns.len() + 3
+    } else {
+        import_blocks.len() + 3
+    };
+    let mut blocks = Vec::with_capacity(estimated);
     if let Some((model, effort)) = model_and_effort {
         blocks.push(NewBlock::hidden(BlockPayload::ConversationConfig {
             harness: harness.as_str().to_owned(),
@@ -677,17 +921,29 @@ fn build_initial_import_blocks(
             source_block_id: None,
         }));
     }
-    for turn in turns {
-        let role = match turn.role {
-            TerminalSessionPreviewRole::User => Role::User,
-            TerminalSessionPreviewRole::Assistant => Role::Assistant,
-        };
-        blocks.push(NewBlock::visible(BlockPayload::Text {
-            role,
-            content: turn.text.clone(),
-            queued_from: None,
+
+    if import_blocks.is_empty() {
+        for turn in turns {
+            let role = match turn.role {
+                TerminalSessionPreviewRole::User => Role::User,
+                TerminalSessionPreviewRole::Assistant => Role::Assistant,
+            };
+            blocks.push(NewBlock::visible(BlockPayload::Text {
+                role,
+                content: turn.text.clone(),
+                queued_from: None,
+            }));
+        }
+    } else {
+        append_rich_import_blocks(&mut blocks, import_blocks);
+    }
+
+    if emitted_history_awaits_model(&blocks) {
+        blocks.push(NewBlock::visible(BlockPayload::Status {
+            kind: StatusKind::Interrupted { detail: None },
         }));
     }
+
     blocks
 }
 
@@ -824,16 +1080,24 @@ mod tests {
     use axum::Json;
     use axum::http::StatusCode;
     use beamshift_contracts::{
-        HarnessId, ImportTerminalSessionRequest, TerminalSessionImportModeWire,
+        HarnessId, ImportTerminalSessionRequest, ReasoningEffortLevel,
+        TerminalSessionImportModeWire,
     };
     use beamshift_core::imported_terminal_session::ImportedTerminalSessionStore;
-    use beamshift_core::ledger::{ConversationId, LedgerStore};
+    use beamshift_core::ledger::{
+        Awaiting, BlockPayload, ConversationId, LedgerStore, ReasoningEffort, Role, StatusKind,
+    };
+    use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
     use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
-    use beamshift_harness::{HarnessManifest, TerminalSessionDiscoveryEnv};
+    use beamshift_harness::{
+        HarnessManifest, TerminalSessionDiscoveryEnv, agentic_vm_project_state_dir,
+    };
+    use beamshift_ledger::agency::ratchet::{self, CursorPosition};
 
     use super::{
         ListTerminalImportsQuery, PreviewTerminalImportQuery, import_terminal_session_with_env,
         list_terminal_imports_with_env, preview_terminal_import_with_env,
+        resolve_import_model_and_effort_from_catalog,
     };
     use crate::api::tests::{ApiTestError, StopVmRouteFixture};
     use crate::harness_policy::HarnessPolicy;
@@ -1209,6 +1473,391 @@ mod tests {
             preview_imported.session.imported_conversation_id,
             Some(resumed.conversation_id)
         );
+
+        fixture.shutdown_context().await;
+        Ok(())
+    }
+
+    fn make_catalog_model(
+        harness: &HarnessId,
+        id: &str,
+        default_effort: ReasoningEffort,
+        supported_efforts: Vec<ReasoningEffort>,
+    ) -> CatalogModel {
+        CatalogModel {
+            harness: harness.clone(),
+            id: id.to_owned(),
+            name: id.to_owned(),
+            context: None,
+            default_effort,
+            supported_efforts,
+        }
+    }
+
+    #[test]
+    fn resolves_compound_model_slugs_from_catalog() -> Result<(), ApiTestError> {
+        let agy = HarnessId::parse("agy")?;
+        let pi = HarnessId::parse("pi")?;
+        let agy_models = vec![
+            make_catalog_model(
+                &agy,
+                "gemini-4-neon",
+                ReasoningEffort::Medium,
+                vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::XHigh,
+                ],
+            ),
+            make_catalog_model(
+                &agy,
+                "gemini-4-carbon",
+                ReasoningEffort::Medium,
+                vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                ],
+            ),
+        ];
+
+        for (raw, expected_id, expected_effort) in [
+            ("gemini-4-neon-high", "gemini-4-neon", ReasoningEffort::High),
+            (
+                "gemini-4-neon-xhigh",
+                "gemini-4-neon",
+                ReasoningEffort::XHigh,
+            ),
+            (
+                "gemini-4-carbon-low",
+                "gemini-4-carbon",
+                ReasoningEffort::Low,
+            ),
+            ("GEMINI-4-NEON-HIGH", "gemini-4-neon", ReasoningEffort::High),
+            (
+                "gemini-4-carbon-xhigh",
+                "gemini-4-carbon",
+                ReasoningEffort::Medium,
+            ),
+        ] {
+            assert_eq!(
+                resolve_import_model_and_effort_from_catalog(&agy_models, Some(raw), None),
+                Some((expected_id.to_owned(), expected_effort))
+            );
+        }
+
+        assert_eq!(
+            resolve_import_model_and_effort_from_catalog(
+                &agy_models,
+                Some("gemini-4-carbon-xhigh"),
+                Some(ReasoningEffortLevel::High),
+            ),
+            Some((String::from("gemini-4-carbon"), ReasoningEffort::High))
+        );
+
+        let pi_models = vec![make_catalog_model(
+            &pi,
+            "google/gemini-4-neon",
+            ReasoningEffort::Medium,
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+        )];
+        assert_eq!(
+            resolve_import_model_and_effort_from_catalog(
+                &pi_models,
+                Some("google/gemini-4-neon:high"),
+                None,
+            ),
+            Some((String::from("google/gemini-4-neon"), ReasoningEffort::High))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_explicit_efforts_and_custom_slug_fallbacks() -> Result<(), ApiTestError> {
+        let cc = HarnessId::parse("cc")?;
+        let cc_models = vec![make_catalog_model(
+            &cc,
+            "claude-opus-5-5",
+            ReasoningEffort::High,
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+        )];
+        assert_eq!(
+            resolve_import_model_and_effort_from_catalog(&cc_models, Some("claude-opus-5-5"), None),
+            Some((String::from("claude-opus-5-5"), ReasoningEffort::High))
+        );
+        assert_eq!(
+            resolve_import_model_and_effort_from_catalog(
+                &cc_models,
+                Some("claude-opus-5-5"),
+                Some(ReasoningEffortLevel::Low),
+            ),
+            Some((String::from("claude-opus-5-5"), ReasoningEffort::Low))
+        );
+        assert_eq!(
+            resolve_import_model_and_effort_from_catalog(
+                &cc_models,
+                Some("claude-opus-5-5"),
+                Some(ReasoningEffortLevel::XHigh),
+            ),
+            Some((String::from("claude-opus-5-5"), ReasoningEffort::High))
+        );
+        assert_eq!(
+            resolve_import_model_and_effort_from_catalog(
+                &cc_models,
+                Some("custom/unlisted-model"),
+                None,
+            ),
+            Some((
+                String::from("custom/unlisted-model"),
+                ReasoningEffort::Medium
+            ))
+        );
+        assert_eq!(
+            resolve_import_model_and_effort_from_catalog(
+                &cc_models,
+                Some("custom/unlisted-model"),
+                Some(ReasoningEffortLevel::High),
+            ),
+            Some((String::from("custom/unlisted-model"), ReasoningEffort::High))
+        );
+        Ok(())
+    }
+
+    fn seed_agy_rich_transcript(
+        fixture: &StopVmRouteFixture,
+        agy: &HarnessId,
+    ) -> Result<(), ApiTestError> {
+        let seeded = fixture.context.store.replace_harness_models_if_allowed(
+            agy,
+            CatalogWriteGate::Unconditional,
+            &[make_catalog_model(
+                agy,
+                "gemini-4-neon",
+                ReasoningEffort::Medium,
+                vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::XHigh,
+                ],
+            )],
+        )?;
+        assert!(seeded);
+
+        let alpha_dir = fixture.dir.path.join("project-alpha");
+        let state_home = fixture.dir.path.join("state");
+        let vm_state =
+            agentic_vm_project_state_dir(&state_home, "agy", &alpha_dir).ok_or_else(|| {
+                ApiTestError::Store(beamshift_store::StoreError::ProjectNotFound {
+                    id: String::from("agy-state-dir"),
+                })
+            })?;
+        let tx_dir = vm_state.join("brain/agy-rich-1/.system_generated/logs");
+        fs::create_dir_all(&tx_dir)?;
+        fs::write(
+            tx_dir.join("transcript.jsonl"),
+            concat!(
+                "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>\\nCheck server health\\n</USER_REQUEST>\",\"created_at\":\"2026-12-22T09:00:00Z\"}\n",
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-high\",\"thinking\":\"Let me inspect Cargo.toml and run a command.\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"/repo/Cargo.toml\\\"\"}},{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"\\\"cargo check\\\"\"}}],\"created_at\":\"2026-12-22T09:00:05Z\"}\n",
+                "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"Created At: 2026-12-22T09:00:05Z\\nCompleted At: 2026-12-22T09:00:06Z\\n[workspace]\",\"created_at\":\"2026-12-22T09:00:06Z\"}\n",
+                "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"ERROR\",\"error\":\"missing target\",\"content\":\"Created At: 2026-12-22T09:00:06Z\\nCompleted At: 2026-12-22T09:00:07Z\\nerror\",\"created_at\":\"2026-12-22T09:00:07Z\"}\n",
+                "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-high\",\"content\":\"Server workspace checked.\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"/repo/unclosed.rs\\\"\"}}],\"created_at\":\"2026-12-22T09:00:10Z\"}\n"
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn imports_agy_compound_model_thinking_and_tools_and_settles_to_awaiting_user()
+    -> Result<(), ApiTestError> {
+        let (fixture, alpha_id, env) = setup_two_project_import_fixture("bs-ti-agy-rich").await?;
+        let agy = HarnessId::parse("agy")?;
+        seed_agy_rich_transcript(&fixture, &agy)?;
+
+        let (status, Json(imported)) = import_terminal_session_with_env(
+            &fixture.context,
+            alpha_id,
+            ImportTerminalSessionRequest {
+                harness: agy,
+                session_id: String::from("agy-rich-1"),
+                mode: TerminalSessionImportModeWire::Resume,
+                worktree_id: None,
+            },
+            env,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let conv_id = ConversationId::new(imported.conversation_id);
+        let conversation = fixture
+            .context
+            .store
+            .get_conversation(conv_id)?
+            .ok_or_else(|| {
+                ApiTestError::Store(beamshift_store::StoreError::ProjectNotFound {
+                    id: String::from("missing-imported-conv"),
+                })
+            })?;
+        let blocks = fixture.context.store.list_blocks(conv_id)?;
+
+        assert!(blocks.iter().any(|block| matches!(
+            &block.payload,
+            BlockPayload::ConversationConfig {
+                harness,
+                model,
+                reasoning_effort,
+            } if harness == "agy"
+                && model == "gemini-4-neon"
+                && *reasoning_effort == ReasoningEffort::High
+        )));
+        assert!(blocks.iter().any(|block| matches!(
+            &block.payload,
+            BlockPayload::Thinking { content } if content == "Let me inspect Cargo.toml and run a command."
+        )));
+
+        let tool_call_blocks: Vec<_> = blocks
+            .iter()
+            .filter(|block| matches!(block.payload, BlockPayload::ToolCall { .. }))
+            .collect();
+        assert_eq!(tool_call_blocks.len(), 2);
+        let first_call_id = tool_call_blocks[0].id;
+        let second_call_id = tool_call_blocks[1].id;
+        assert!(matches!(
+            &tool_call_blocks[0].payload,
+            BlockPayload::ToolCall { name, input, .. }
+                if name == "read_file" && input == "{\"Path\":\"/repo/Cargo.toml\"}"
+        ));
+        assert!(blocks.iter().any(|block| matches!(
+            &block.payload,
+            BlockPayload::ToolResult {
+                source_block_id,
+                content,
+                ..
+            } if *source_block_id == first_call_id && content == "[workspace]"
+        )));
+        assert!(blocks.iter().any(|block| matches!(
+            &block.payload,
+            BlockPayload::ToolError {
+                source_block_id,
+                message,
+                ..
+            } if *source_block_id == second_call_id && message == "missing target"
+        )));
+        assert!(blocks.iter().any(|block| matches!(
+            &block.payload,
+            BlockPayload::Text {
+                role: Role::Assistant,
+                content,
+                ..
+            } if content == "Server workspace checked."
+        )));
+
+        let plan = ratchet::evaluate(&conversation, &blocks);
+        assert_eq!(
+            plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::User)
+            }
+        );
+        assert!(!plan.fires_model_turn());
+        assert_eq!(plan.redispatch, None);
+        assert_eq!(ratchet::is_prefix_settled(&blocks), None);
+        assert!(ratchet::send_admissible(&conversation, &blocks));
+
+        fixture.shutdown_context().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trailing_user_or_tool_result_import_does_not_fire_model_turn_and_admits_send()
+    -> Result<(), ApiTestError> {
+        let (fixture, alpha_id, env) = setup_two_project_import_fixture("bs-ti-trailing").await?;
+        let agy = HarnessId::parse("agy")?;
+        let alpha_dir = fixture.dir.path.join("project-alpha");
+        let state_home = fixture.dir.path.join("state");
+        let vm_state =
+            agentic_vm_project_state_dir(&state_home, "agy", &alpha_dir).ok_or_else(|| {
+                ApiTestError::Store(beamshift_store::StoreError::ProjectNotFound {
+                    id: String::from("agy-state-dir"),
+                })
+            })?;
+
+        let user_tail_dir = vm_state.join("brain/agy-user-tail/.system_generated/logs");
+        fs::create_dir_all(&user_tail_dir)?;
+        fs::write(
+            user_tail_dir.join("transcript.jsonl"),
+            concat!(
+                "{\"step_index\":0,\"source\":\"USER\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>\\nRun tests\\n</USER_REQUEST>\"}\n",
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"THINKING\",\"status\":\"DONE\",\"content\":\"Planning test run\"}\n"
+            ),
+        )?;
+
+        let tool_tail_dir = vm_state.join("brain/agy-tool-tail/.system_generated/logs");
+        fs::create_dir_all(&tool_tail_dir)?;
+        fs::write(
+            tool_tail_dir.join("transcript.jsonl"),
+            concat!(
+                "{\"step_index\":0,\"source\":\"USER\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>\\nInspect Cargo.toml\\n</USER_REQUEST>\"}\n",
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"/repo/Cargo.toml\\\"\"}}]}\n",
+                "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"[workspace]\"}\n",
+                "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"THINKING\",\"status\":\"DONE\",\"content\":\"Reviewing output\"}\n"
+            ),
+        )?;
+
+        for session_id in ["agy-user-tail", "agy-tool-tail"] {
+            let (status, Json(imported)) = import_terminal_session_with_env(
+                &fixture.context,
+                alpha_id.clone(),
+                ImportTerminalSessionRequest {
+                    harness: agy.clone(),
+                    session_id: String::from(session_id),
+                    mode: TerminalSessionImportModeWire::Resume,
+                    worktree_id: None,
+                },
+                env.clone(),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED);
+
+            let conv_id = ConversationId::new(imported.conversation_id);
+            let conversation = fixture
+                .context
+                .store
+                .get_conversation(conv_id)?
+                .ok_or_else(|| {
+                    ApiTestError::Store(beamshift_store::StoreError::ProjectNotFound {
+                        id: String::from("missing-trailing-conv"),
+                    })
+                })?;
+            let blocks = fixture.context.store.list_blocks(conv_id)?;
+            assert!(matches!(
+                blocks.last().map(|block| &block.payload),
+                Some(BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                })
+            ));
+
+            let plan = ratchet::evaluate(&conversation, &blocks);
+            assert_eq!(
+                plan.position,
+                CursorPosition::AtTail {
+                    frontier: Some(Awaiting::User),
+                }
+            );
+            assert!(!plan.fires_model_turn());
+            assert_eq!(plan.redispatch, None);
+            assert_eq!(ratchet::is_prefix_settled(&blocks), None);
+            assert!(ratchet::send_admissible(&conversation, &blocks));
+        }
 
         fixture.shutdown_context().await;
         Ok(())

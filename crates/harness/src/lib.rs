@@ -18,7 +18,9 @@ pub use attachments::{
     PreparedLocalTurnAttachments, PreparedTurnAttachments, compose_turn_text,
     compose_turn_text_from_references, prepare_turn_attachments, prepare_turn_local_images,
 };
-pub use beamshift_contracts::{HarnessId, InvalidHarnessId, MAX_HARNESS_ID_LEN};
+pub use beamshift_contracts::{
+    HarnessId, InvalidHarnessId, MAX_HARNESS_ID_LEN, ReasoningEffortLevel,
+};
 pub use child_io::ChildProcess;
 pub use commands::{
     COMPACT_COMMAND_NAME, SlashCommandDescriptor, compact_command_descriptor,
@@ -48,14 +50,16 @@ pub use process::{
 #[cfg(feature = "terminal-session-import")]
 pub use terminal_sessions::{
     DiscoveredTerminalSession, ImportedSessionVmMount, ImportedSessionVmMountRequest,
-    ImportedSessionVmRule, MAX_DISCOVERY_SCAN_BYTES, MAX_PREVIEW_TURN_CHARS,
-    MAX_TRANSCRIPT_PREVIEW_TURNS, MAX_TRANSCRIPT_TAIL_BYTES, TerminalSessionDiscoveryEnv,
-    TerminalSessionError, TerminalSessionOrigin, TerminalSessionPreviewRole,
-    TerminalSessionPreviewTurn, TerminalSessionStore, TerminalSessionTranscript,
-    agentic_vm_project_state_dir, canonical_project_targets, copy_confined_file,
+    ImportedSessionVmRule, MAX_DISCOVERY_SCAN_BYTES, MAX_IMPORT_THINKING_CHARS,
+    MAX_IMPORT_TOOL_INPUT_CHARS, MAX_IMPORT_TOOL_META_CHARS, MAX_IMPORT_TOOL_OUTPUT_CHARS,
+    MAX_PREVIEW_TURN_CHARS, MAX_TRANSCRIPT_PREVIEW_TURNS, MAX_TRANSCRIPT_TAIL_BYTES,
+    TerminalSessionDiscoveryEnv, TerminalSessionError, TerminalSessionImportBlock,
+    TerminalSessionOrigin, TerminalSessionPreviewRole, TerminalSessionPreviewTurn,
+    TerminalSessionStore, TerminalSessionTranscript, agentic_vm_project_state_dir,
+    bound_import_tool_meta, bound_tool_input_str, canonical_project_targets, copy_confined_file,
     deduplicate_and_sort_sessions, derive_title_from_prompt, file_modified_ms,
-    finite_positive_f64_to_i64, is_valid_session_id, keep_recent_turns, parse_json_timestamp_ms,
-    parse_rfc3339_millis, path_matches_targets, read_bounded_bytes,
+    finite_positive_f64_to_i64, is_valid_session_id, keep_recent_import_blocks, keep_recent_turns,
+    parse_json_timestamp_ms, parse_rfc3339_millis, path_matches_targets, read_bounded_bytes,
     read_bounded_head_and_tail_lines, resolve_confined_dir, resolve_confined_regular_file,
-    sanitize_preview_text,
+    sanitize_preview_text, serialize_bounded_tool_input,
 };

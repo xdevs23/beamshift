@@ -4,16 +4,19 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use beamshift_contracts::HarnessId;
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_harness::{
     DiscoveredTerminalSession, ImportedSessionVmMount, ImportedSessionVmMountRequest,
-    ImportedSessionVmRule, MAX_DISCOVERY_SCAN_BYTES, MAX_PREVIEW_TURN_CHARS,
+    ImportedSessionVmRule, MAX_DISCOVERY_SCAN_BYTES, MAX_IMPORT_THINKING_CHARS,
+    MAX_IMPORT_TOOL_INPUT_CHARS, MAX_IMPORT_TOOL_OUTPUT_CHARS, MAX_PREVIEW_TURN_CHARS,
     MAX_TRANSCRIPT_TAIL_BYTES, TerminalSessionDiscoveryEnv, TerminalSessionError,
-    TerminalSessionOrigin, TerminalSessionPreviewRole, TerminalSessionPreviewTurn,
-    TerminalSessionStore, TerminalSessionTranscript, canonical_project_targets, copy_confined_file,
+    TerminalSessionImportBlock, TerminalSessionOrigin, TerminalSessionPreviewRole,
+    TerminalSessionPreviewTurn, TerminalSessionStore, TerminalSessionTranscript,
+    bound_import_tool_meta, canonical_project_targets, copy_confined_file,
     deduplicate_and_sort_sessions, derive_title_from_prompt, file_modified_ms, is_valid_session_id,
-    keep_recent_turns, parse_json_timestamp_ms, read_bounded_head_and_tail_lines,
-    resolve_confined_dir, resolve_confined_regular_file, sanitize_preview_text,
+    keep_recent_import_blocks, keep_recent_turns, parse_effort_token, parse_json_timestamp_ms,
+    read_bounded_head_and_tail_lines, resolve_confined_dir, resolve_confined_regular_file,
+    sanitize_preview_text, serialize_bounded_tool_input,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -152,6 +155,10 @@ struct ClaudeJsonlLine {
     #[serde(default)]
     summary: Option<String>,
     #[serde(default)]
+    effort: Option<String>,
+    #[serde(default, alias = "reasoningEffort")]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
     message: Option<ClaudeJsonlMessage>,
 }
 
@@ -164,7 +171,41 @@ struct ClaudeJsonlMessage {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    effort: Option<String>,
+    #[serde(default, alias = "reasoningEffort")]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
     content: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeContentBlock {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    input: Option<Value>,
+    #[serde(default)]
+    tool_use_id: Option<String>,
+    #[serde(default)]
+    content: Option<Value>,
+    #[serde(default)]
+    is_error: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeToolResultPart {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
 }
 
 #[derive(Default)]
@@ -173,12 +214,14 @@ struct ParsedClaudeFile {
     summary_title: Option<String>,
     first_user_prompt: Option<String>,
     model: Option<String>,
+    reasoning_effort: Option<ReasoningEffortLevel>,
     git_branch: Option<String>,
     cwd: Option<String>,
     last_timestamp_ms: Option<i64>,
     is_sidechain: bool,
     last_assistant_message_id: Option<String>,
     turns: Vec<TerminalSessionPreviewTurn>,
+    blocks: Vec<TerminalSessionImportBlock>,
     truncated: bool,
 }
 
@@ -343,6 +386,7 @@ fn parse_claude_session_candidate(
         session_id: stem.to_owned(),
         title,
         model: parsed.model,
+        reasoning_effort: parsed.reasoning_effort,
         git_branch: parsed.git_branch,
         cwd: parsed.cwd.or_else(|| Some(target_str.to_owned())),
         updated_at_ms,
@@ -436,6 +480,14 @@ fn apply_claude_entry_metadata(
     {
         parsed.summary_title = Some(summary.to_owned());
     }
+    if let Some(effort) = entry
+        .reasoning_effort
+        .as_deref()
+        .or(entry.effort.as_deref())
+        .and_then(parse_effort_token)
+    {
+        parsed.reasoning_effort = Some(effort);
+    }
     ts
 }
 
@@ -453,6 +505,14 @@ fn apply_claude_message_turn(
     {
         parsed.model = Some(model.to_owned());
     }
+    if let Some(effort) = message
+        .reasoning_effort
+        .as_deref()
+        .or(message.effort.as_deref())
+        .and_then(parse_effort_token)
+    {
+        parsed.reasoning_effort = Some(effort);
+    }
     let role_str = message.role.as_deref().or(entry_kind).unwrap_or("");
     let role = match role_str {
         "user" => TerminalSessionPreviewRole::User,
@@ -462,24 +522,192 @@ fn apply_claude_message_turn(
     let Some(content) = message.content.as_ref() else {
         return;
     };
-    let text = extract_claude_content_text(content);
-    let clean = sanitize_preview_text(&text, MAX_PREVIEW_TURN_CHARS);
-    if clean.is_empty() {
-        return;
+    let msg_id = message
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+
+    match content {
+        Value::String(text) => {
+            let clean = sanitize_preview_text(text, MAX_PREVIEW_TURN_CHARS);
+            let same_assistant_msg = role == TerminalSessionPreviewRole::Assistant
+                && msg_id.is_some()
+                && parsed.last_assistant_message_id.as_deref() == msg_id.as_deref();
+            if !clean.is_empty() {
+                push_claude_text_block(parsed, role, same_assistant_msg, &clean);
+                push_claude_dialogue_turn(parsed, role, same_assistant_msg, clean, ts);
+            }
+            if role == TerminalSessionPreviewRole::Assistant {
+                parsed.last_assistant_message_id = msg_id;
+            } else {
+                parsed.last_assistant_message_id = None;
+            }
+        }
+        Value::Array(raw_blocks) => {
+            apply_claude_content_blocks(parsed, role, msg_id, raw_blocks, ts);
+        }
+        _ => {}
     }
+}
+
+fn apply_claude_content_blocks(
+    parsed: &mut ParsedClaudeFile,
+    role: TerminalSessionPreviewRole,
+    msg_id: Option<String>,
+    raw_blocks: &[Value],
+    ts: Option<i64>,
+) {
+    let same_assistant_msg = role == TerminalSessionPreviewRole::Assistant
+        && msg_id.is_some()
+        && parsed.last_assistant_message_id.as_deref() == msg_id.as_deref();
+    let mut text_parts = Vec::new();
+    for raw_block in raw_blocks {
+        let Ok(block) = serde_json::from_value::<ClaudeContentBlock>(raw_block.clone()) else {
+            continue;
+        };
+        match block.kind.as_deref() {
+            Some("thinking") if role == TerminalSessionPreviewRole::Assistant => {
+                if let Some(raw_thinking) = block.thinking.as_deref().or(block.text.as_deref()) {
+                    let clean = sanitize_preview_text(raw_thinking, MAX_IMPORT_THINKING_CHARS);
+                    if !clean.is_empty() {
+                        let is_duplicate = same_assistant_msg
+                            && matches!(
+                                parsed.blocks.last(),
+                                Some(TerminalSessionImportBlock::Thinking { content })
+                                    if content == &clean
+                            );
+                        if !is_duplicate {
+                            parsed
+                                .blocks
+                                .push(TerminalSessionImportBlock::Thinking { content: clean });
+                        }
+                    }
+                }
+            }
+            Some("tool_use") if role == TerminalSessionPreviewRole::Assistant => {
+                let Some(call_id) = block.id.as_deref().and_then(bound_import_tool_meta) else {
+                    continue;
+                };
+                let Some(name) = block.name.as_deref().and_then(bound_import_tool_meta) else {
+                    continue;
+                };
+                let input = block.input.as_ref().map_or_else(
+                    || String::from("{}"),
+                    |val| serialize_bounded_tool_input(val, MAX_IMPORT_TOOL_INPUT_CHARS),
+                );
+                parsed.blocks.push(TerminalSessionImportBlock::ToolCall {
+                    call_id,
+                    name,
+                    input,
+                });
+            }
+            Some("tool_result") => {
+                let Some(call_id) = block
+                    .tool_use_id
+                    .as_deref()
+                    .and_then(bound_import_tool_meta)
+                else {
+                    continue;
+                };
+                let raw_out = extract_claude_tool_result_text(block.content.as_ref());
+                let sanitized = sanitize_preview_text(&raw_out, MAX_IMPORT_TOOL_OUTPUT_CHARS);
+                if block.is_error == Some(true) {
+                    let message = if sanitized.is_empty() {
+                        String::from("Tool execution failed")
+                    } else {
+                        sanitized
+                    };
+                    parsed
+                        .blocks
+                        .push(TerminalSessionImportBlock::ToolError { call_id, message });
+                } else {
+                    parsed.blocks.push(TerminalSessionImportBlock::ToolResult {
+                        call_id,
+                        content: sanitized,
+                    });
+                }
+            }
+            Some("text") => {
+                if let Some(raw_text) = block.text.as_deref() {
+                    let trimmed = raw_text.trim();
+                    if !trimmed.is_empty() {
+                        text_parts.push(trimmed.to_owned());
+                        if role == TerminalSessionPreviewRole::Assistant {
+                            let clean = sanitize_preview_text(trimmed, MAX_PREVIEW_TURN_CHARS);
+                            push_claude_text_block(parsed, role, same_assistant_msg, &clean);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !text_parts.is_empty() {
+        let merged = text_parts.join("\n");
+        let clean = sanitize_preview_text(&merged, MAX_PREVIEW_TURN_CHARS);
+        if !clean.is_empty() {
+            if role == TerminalSessionPreviewRole::User {
+                push_claude_text_block(parsed, role, false, &clean);
+            }
+            push_claude_dialogue_turn(parsed, role, same_assistant_msg, clean, ts);
+        }
+    }
+
     if role == TerminalSessionPreviewRole::Assistant {
-        let msg_id = message
-            .id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
-        if msg_id.is_some()
-            && parsed.last_assistant_message_id == msg_id
+        parsed.last_assistant_message_id = msg_id;
+    } else {
+        parsed.last_assistant_message_id = None;
+    }
+}
+
+fn push_claude_text_block(
+    parsed: &mut ParsedClaudeFile,
+    role: TerminalSessionPreviewRole,
+    same_assistant_msg: bool,
+    clean: &str,
+) {
+    match role {
+        TerminalSessionPreviewRole::User => {
+            parsed.blocks.push(TerminalSessionImportBlock::UserText {
+                content: clean.to_owned(),
+            });
+        }
+        TerminalSessionPreviewRole::Assistant => {
+            if same_assistant_msg
+                && let Some(TerminalSessionImportBlock::AssistantText { content }) =
+                    parsed.blocks.last_mut()
+            {
+                if content != clean {
+                    let merged = format!("{content}\n{clean}");
+                    *content = sanitize_preview_text(&merged, MAX_PREVIEW_TURN_CHARS);
+                }
+                return;
+            }
+            parsed
+                .blocks
+                .push(TerminalSessionImportBlock::AssistantText {
+                    content: clean.to_owned(),
+                });
+        }
+    }
+}
+
+fn push_claude_dialogue_turn(
+    parsed: &mut ParsedClaudeFile,
+    role: TerminalSessionPreviewRole,
+    same_assistant_msg: bool,
+    clean: String,
+    ts: Option<i64>,
+) {
+    if role == TerminalSessionPreviewRole::Assistant {
+        if same_assistant_msg
             && let Some(last_turn) = parsed.turns.last_mut()
             && last_turn.role == TerminalSessionPreviewRole::Assistant
         {
-            if !last_turn.text.ends_with(&clean) {
+            if last_turn.text != clean {
                 let merged = format!("{}\n{clean}", last_turn.text);
                 last_turn.text = sanitize_preview_text(&merged, MAX_PREVIEW_TURN_CHARS);
             }
@@ -488,12 +716,8 @@ fn apply_claude_message_turn(
             }
             return;
         }
-        parsed.last_assistant_message_id = msg_id;
-    } else {
-        parsed.last_assistant_message_id = None;
-        if parsed.first_user_prompt.is_none() {
-            parsed.first_user_prompt = Some(clean.clone());
-        }
+    } else if parsed.first_user_prompt.is_none() {
+        parsed.first_user_prompt = Some(clean.clone());
     }
     parsed.turns.push(TerminalSessionPreviewTurn {
         role,
@@ -502,29 +726,49 @@ fn apply_claude_message_turn(
     });
 }
 
-fn extract_claude_content_text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.trim().to_owned(),
-        Value::Array(blocks) => {
-            let mut parts = Vec::new();
-            for block in blocks {
-                let Some(obj) = block.as_object() else {
-                    continue;
-                };
-                if obj.get("type").and_then(Value::as_str) != Some("text") {
-                    continue;
-                }
-                if let Some(text) = obj.get("text").and_then(Value::as_str) {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        parts.push(trimmed.to_owned());
-                    }
-                }
-            }
-            parts.join("\n")
-        }
-        _ => String::new(),
+fn extract_claude_tool_result_text(content: Option<&Value>) -> String {
+    let Some(value) = content else {
+        return String::new();
+    };
+    if let Some(text) = value.as_str() {
+        return text.trim().to_owned();
     }
+    if let Ok(part) = serde_json::from_value::<ClaudeToolResultPart>(value.clone()) {
+        if let Some(text) = part
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            return text.to_owned();
+        }
+        if part.kind.as_deref() == Some("image") {
+            return String::from("[image attachment]");
+        }
+    }
+    if let Ok(parts) = serde_json::from_value::<Vec<ClaudeToolResultPart>>(value.clone()) {
+        let mut joined = Vec::new();
+        let mut has_image = false;
+        for part in parts {
+            if part.kind.as_deref() == Some("image") {
+                has_image = true;
+            }
+            if let Some(text) = part
+                .text
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+            {
+                joined.push(text);
+            }
+        }
+        if !joined.is_empty() {
+            return joined.join("\n");
+        }
+        if has_image {
+            return String::from("[image attachment]");
+        }
+    }
+    serde_json::to_string(value).unwrap_or_default()
 }
 
 pub(crate) fn read_claude_terminal_transcript(
@@ -545,11 +789,20 @@ pub(crate) fn read_claude_terminal_transcript(
             context: "read Claude session transcript",
             source,
         })?;
-    let (turns, truncated) = keep_recent_turns(parsed.turns, parsed.truncated);
+    let (turns, turns_truncated) = keep_recent_turns(parsed.turns, parsed.truncated);
+    let (blocks, blocks_truncated) = keep_recent_import_blocks(parsed.blocks, parsed.truncated);
+    let mut enriched = session.clone();
+    if enriched.model.is_none() {
+        enriched.model = parsed.model;
+    }
+    if enriched.reasoning_effort.is_none() {
+        enriched.reasoning_effort = parsed.reasoning_effort;
+    }
     Ok(TerminalSessionTranscript {
-        session: session.clone(),
+        session: enriched,
         turns,
-        truncated,
+        blocks,
+        truncated: turns_truncated || blocks_truncated,
     })
 }
 
@@ -595,9 +848,10 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use beamshift_contracts::ReasoningEffortLevel;
     use beamshift_harness::{
         ImportedSessionVmMount, ImportedSessionVmMountRequest, TerminalSessionDiscoveryEnv,
-        TerminalSessionOrigin, TerminalSessionPreviewRole,
+        TerminalSessionImportBlock, TerminalSessionOrigin, TerminalSessionPreviewRole,
     };
     use uuid::Uuid;
 
@@ -732,6 +986,150 @@ mod tests {
             rules[0].namespace_dst,
             custom_claude_dir.join("projects").join(&slug)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_claude_thinking_tool_use_tool_results_and_ignores_tool_result_only_user_turns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDir::new("beamshift-cc-rich-blocks-test")?;
+        let claude_dir = root.path.join(".claude");
+        let project = root.path.join("workspace/app");
+        fs::create_dir_all(&project)?;
+        let project_str = project.to_str().ok_or("utf8")?;
+        let store_dir = claude_dir
+            .join("projects")
+            .join(claude_project_slug(project_str));
+        fs::create_dir_all(&store_dir)?;
+
+        fs::write(
+            store_dir.join("cc-tools.jsonl"),
+            concat!(
+                "{\"type\":\"user\",\"timestamp\":\"2026-12-21T08:00:00Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"orphan\",\"content\":\"ignored for prompt\"}]}}\n",
+                "{\"type\":\"user\",\"timestamp\":\"2026-12-21T08:01:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Run unit tests\"}}\n",
+                "{\"type\":\"assistant\",\"timestamp\":\"2026-12-21T08:02:00Z\",\"message\":{\"id\":\"msg_a\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"effort\":\"high\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Check test suite\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo test\"}},{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"Read\",\"input\":{\"file_path\":\"/missing\"}}]}}\n",
+                "{\"type\":\"user\",\"timestamp\":\"2026-12-21T08:03:00Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"all passed\"},{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_2\",\"is_error\":true,\"content\":[{\"type\":\"text\",\"text\":\"not found\"}]}]}}\n",
+                "{\"type\":\"assistant\",\"timestamp\":\"2026-12-21T08:04:00Z\",\"message\":{\"id\":\"msg_b\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"Tests passed.\"}]}}\n"
+            ),
+        )?;
+
+        let env =
+            TerminalSessionDiscoveryEnv::isolated(Some(root.path.clone()), None, BTreeMap::new());
+        let session =
+            find_claude_terminal_session(std::slice::from_ref(&project), "cc-tools", &env)
+                .ok_or("missing cc-tools session")?;
+        assert_eq!(session.title.as_deref(), Some("Run unit tests"));
+        assert_eq!(session.turn_count, 2);
+        assert_eq!(session.reasoning_effort, Some(ReasoningEffortLevel::High));
+
+        let tx = read_claude_terminal_transcript(&session)?;
+        assert_eq!(tx.turns.len(), 2);
+        assert_eq!(
+            tx.blocks,
+            vec![
+                TerminalSessionImportBlock::ToolResult {
+                    call_id: String::from("orphan"),
+                    content: String::from("ignored for prompt"),
+                },
+                TerminalSessionImportBlock::UserText {
+                    content: String::from("Run unit tests"),
+                },
+                TerminalSessionImportBlock::Thinking {
+                    content: String::from("Check test suite"),
+                },
+                TerminalSessionImportBlock::ToolCall {
+                    call_id: String::from("toolu_1"),
+                    name: String::from("Bash"),
+                    input: String::from("{\"command\":\"cargo test\"}"),
+                },
+                TerminalSessionImportBlock::ToolCall {
+                    call_id: String::from("toolu_2"),
+                    name: String::from("Read"),
+                    input: String::from("{\"file_path\":\"/missing\"}"),
+                },
+                TerminalSessionImportBlock::ToolResult {
+                    call_id: String::from("toolu_1"),
+                    content: String::from("all passed"),
+                },
+                TerminalSessionImportBlock::ToolError {
+                    call_id: String::from("toolu_2"),
+                    message: String::from("not found"),
+                },
+                TerminalSessionImportBlock::AssistantText {
+                    content: String::from("Tests passed."),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn summarizes_image_tool_results_joins_user_text_parts_and_dedups_exact_streaming_blocks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDir::new("beamshift-cc-image-dedup-test")?;
+        let claude_dir = root.path.join(".claude");
+        let project = root.path.join("workspace/app");
+        fs::create_dir_all(&project)?;
+        let project_str = project.to_str().ok_or("utf8")?;
+        let store_dir = claude_dir
+            .join("projects")
+            .join(claude_project_slug(project_str));
+        fs::create_dir_all(&store_dir)?;
+
+        let fake_b64 = "iVBORw0KGgoAAAANSUhEUg".repeat(200);
+        fs::write(
+            store_dir.join("cc-image-dedup.jsonl"),
+            format!(
+                concat!(
+                    "{{\"type\":\"user\",\"timestamp\":\"2026-12-21T08:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"First line\"}},{{\"type\":\"text\",\"text\":\"Second line\"}}]}}}}\n",
+                    "{{\"type\":\"assistant\",\"timestamp\":\"2026-12-21T08:01:00Z\",\"message\":{{\"id\":\"msg_img\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"Inspect screenshot\"}}]}}}}\n",
+                    "{{\"type\":\"assistant\",\"timestamp\":\"2026-12-21T08:01:01Z\",\"message\":{{\"id\":\"msg_img\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"Inspect screenshot\"}},{{\"type\":\"tool_use\",\"id\":\"toolu_img\",\"name\":\"Read\",\"input\":{{\"file_path\":\"/tmp/shot.png\"}}}}]}}}}\n",
+                    "{{\"type\":\"user\",\"timestamp\":\"2026-12-21T08:02:00Z\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_img\",\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{b64}\"}}}}]}}]}}}}\n",
+                    "{{\"type\":\"assistant\",\"timestamp\":\"2026-12-21T08:03:00Z\",\"message\":{{\"id\":\"msg_reply\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"Hello world\"}}]}}}}\n",
+                    "{{\"type\":\"assistant\",\"timestamp\":\"2026-12-21T08:03:01Z\",\"message\":{{\"id\":\"msg_reply\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"Hello world\"}}]}}}}\n",
+                    "{{\"type\":\"assistant\",\"timestamp\":\"2026-12-21T08:03:02Z\",\"message\":{{\"id\":\"msg_reply\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"world\"}}]}}}}\n"
+                ),
+                b64 = fake_b64
+            ),
+        )?;
+
+        let env =
+            TerminalSessionDiscoveryEnv::isolated(Some(root.path.clone()), None, BTreeMap::new());
+        let session =
+            find_claude_terminal_session(std::slice::from_ref(&project), "cc-image-dedup", &env)
+                .ok_or("missing cc-image-dedup session")?;
+        let tx = read_claude_terminal_transcript(&session)?;
+
+        assert_eq!(tx.turns.len(), 2);
+        assert_eq!(tx.turns[0].text, "First line\nSecond line");
+        assert_eq!(tx.turns[1].text, "Hello world\nworld");
+        assert_eq!(
+            tx.blocks,
+            vec![
+                TerminalSessionImportBlock::UserText {
+                    content: String::from("First line\nSecond line"),
+                },
+                TerminalSessionImportBlock::Thinking {
+                    content: String::from("Inspect screenshot"),
+                },
+                TerminalSessionImportBlock::ToolCall {
+                    call_id: String::from("toolu_img"),
+                    name: String::from("Read"),
+                    input: String::from("{\"file_path\":\"/tmp/shot.png\"}"),
+                },
+                TerminalSessionImportBlock::ToolResult {
+                    call_id: String::from("toolu_img"),
+                    content: String::from("[image attachment]"),
+                },
+                TerminalSessionImportBlock::AssistantText {
+                    content: String::from("Hello world\nworld"),
+                },
+            ]
+        );
+        assert!(!tx.blocks.iter().any(|block| matches!(
+            block,
+            TerminalSessionImportBlock::ToolResult { content, .. } if content.contains("iVBOR")
+        )));
         Ok(())
     }
 }

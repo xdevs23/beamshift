@@ -18,13 +18,13 @@ use tokio::fs;
 use tokio::sync::RwLock;
 use tracing::warn;
 
+use crate::http_compression::{AcceptedEncodings, VARY_ACCEPT_ENCODING};
 use crate::routes::ServerContext;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 const CACHE_CONTROL_NO_CACHE: &str = "no-cache";
 const CACHE_CONTROL_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const CACHE_CONTROL_FONT: &str = "public, max-age=604800";
-const VARY_ACCEPT_ENCODING: &str = "Accept-Encoding";
 
 const ALLOWED_FONTS: &[&str] = &[
     "MonaSans.woff2",
@@ -356,23 +356,18 @@ impl SelectedEncoding {
     }
 }
 
-#[derive(Default)]
-struct AcceptedEncodings {
-    br: Option<u16>,
-    gzip: Option<u16>,
-    wildcard: Option<u16>,
-}
-
 fn select_representation(asset: &EmbeddedAsset, headers: &HeaderMap) -> SelectedEncoding {
-    let accepted = parse_accept_encoding(headers);
-    let br_weight = asset
-        .brotli
-        .and_then(|_| accepted.br.or(accepted.wildcard))
-        .unwrap_or(0);
-    let gzip_weight = asset
-        .gzip
-        .and_then(|_| accepted.gzip.or(accepted.wildcard))
-        .unwrap_or(0);
+    let accepted = AcceptedEncodings::parse(headers);
+    let br_weight = if asset.brotli.is_some() {
+        accepted.br_weight()
+    } else {
+        0
+    };
+    let gzip_weight = if asset.gzip.is_some() {
+        accepted.gzip_weight()
+    } else {
+        0
+    };
 
     if let Some(variant) = asset.brotli
         && br_weight > 0
@@ -397,73 +392,6 @@ fn select_representation(asset: &EmbeddedAsset, headers: &HeaderMap) -> Selected
         body: asset.raw,
         etag: asset.etag,
     }
-}
-
-fn parse_accept_encoding(headers: &HeaderMap) -> AcceptedEncodings {
-    let mut accepted = AcceptedEncodings::default();
-    for value in headers.get_all(header::ACCEPT_ENCODING) {
-        let Ok(raw) = value.to_str() else {
-            continue;
-        };
-        for item in raw.split(',') {
-            let mut parts = item.split(';');
-            let coding = parts.next().map_or("", str::trim);
-            if coding.is_empty() {
-                continue;
-            }
-            let Some(weight) = parse_item_qvalue(parts) else {
-                continue;
-            };
-            if coding.eq_ignore_ascii_case("br") {
-                update_weight(&mut accepted.br, weight);
-            } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
-                update_weight(&mut accepted.gzip, weight);
-            } else if coding == "*" {
-                update_weight(&mut accepted.wildcard, weight);
-            }
-        }
-    }
-    accepted
-}
-
-fn update_weight(slot: &mut Option<u16>, weight: u16) {
-    *slot = Some(slot.map_or(weight, |current| current.max(weight)));
-}
-
-fn parse_item_qvalue<'a>(params: impl Iterator<Item = &'a str>) -> Option<u16> {
-    let mut weight = 1000_u16;
-    for param in params {
-        let trimmed = param.trim();
-        if let Some((key, value)) = trimmed.split_once('=')
-            && key.trim().eq_ignore_ascii_case("q")
-        {
-            weight = parse_qvalue(value.trim())?;
-        }
-    }
-    Some(weight)
-}
-
-fn parse_qvalue(raw: &str) -> Option<u16> {
-    if raw == "1" {
-        return Some(1000);
-    }
-    if let Some(frac) = raw.strip_prefix("1.") {
-        return (frac.len() <= 3 && frac.bytes().all(|byte| byte == b'0')).then_some(1000);
-    }
-    if raw == "0" {
-        return Some(0);
-    }
-    let frac = raw.strip_prefix("0.")?;
-    if frac.len() > 3 || !frac.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let mut weight = 0_u16;
-    let mut scale = 100_u16;
-    for byte in frac.bytes() {
-        weight += u16::from(byte - b'0') * scale;
-        scale /= 10;
-    }
-    Some(weight)
 }
 
 fn if_none_match_matches(headers: &HeaderMap, target_etag: &str) -> bool {

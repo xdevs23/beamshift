@@ -45,6 +45,7 @@ mod headless_sessions_api;
 mod host_tls_api;
 mod hostdo_api;
 mod hostdo_reconcile;
+mod http_compression;
 mod http_ranges;
 mod local_attachments;
 mod manager_api;

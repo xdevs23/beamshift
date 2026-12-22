@@ -32,6 +32,7 @@ beamshift-isolated-vm.workspace = true
 beamshift-ledger.workspace = true
 beamshift-store.workspace = true
 beamshift-voice.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 httpdate.workspace = true

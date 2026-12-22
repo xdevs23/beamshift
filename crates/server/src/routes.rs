@@ -50,6 +50,7 @@ use crate::harness_policy::HarnessPolicy;
 use crate::headless_sessions_api;
 use crate::host_tls_api;
 use crate::hostdo_api;
+use crate::http_compression;
 use crate::local_attachments::LocalAttachmentStore;
 use crate::manager_api;
 use crate::manager_attachments::ManagerAttachmentStore;
@@ -212,6 +213,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
             auth::require_browser_auth,
         ))
         .merge(public_routes())
+        .layer(middleware::from_fn(http_compression::compress_response))
         .with_state(context)
 }
 

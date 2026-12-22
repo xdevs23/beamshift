@@ -67,6 +67,7 @@ fn SubagentsStripSegment(
             <span class=move || caret_class(expanded.get()) aria-hidden="true">
                 <IconChevronDown class="!w-3.5 !h-3.5" />
             </span>
+            <span class="bs-progress-rail is-strip is-indeterminate" aria-hidden="true"></span>
         </button>
     }
 }
@@ -137,17 +138,17 @@ fn WorkflowsStripSegment(
             <span class=move || caret_class(expanded.get()) aria-hidden="true">
                 <IconChevronDown class="!w-3.5 !h-3.5" />
             </span>
-            <div
+            <span
                 class=move || {
                     if summary.with(|cur| cur.indeterminate) {
-                        "bs-progress-rail is-indeterminate !absolute left-2.5 right-2.5 bottom-[1.5px] !w-auto rounded-full pointer-events-none"
+                        "bs-progress-rail is-strip is-indeterminate"
                     } else {
-                        "bs-progress-rail !absolute left-2.5 right-2.5 bottom-[1.5px] !w-auto rounded-full pointer-events-none"
+                        "bs-progress-rail is-strip"
                     }
                 }
                 style=move || format!("--progress: {}%;", summary.with(|cur| cur.pct))
                 aria-hidden="true"
-            ></div>
+            ></span>
         </button>
     }
 }
@@ -187,6 +188,10 @@ fn BackgroundStripSegment(
             <span class=move || caret_class(expanded.get()) aria-hidden="true">
                 <IconChevronDown class="!w-3.5 !h-3.5" />
             </span>
+            <span
+                class="bs-progress-rail is-strip is-indeterminate is-review"
+                aria-hidden="true"
+            ></span>
         </button>
     }
 }

@@ -346,7 +346,6 @@ pub(super) fn DrawerTranscriptSection(
     streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
     active_working: Memo<bool>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
-    background_work_label: Memo<Option<String>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     worktree_id: Memo<Option<String>>,
@@ -387,7 +386,6 @@ pub(super) fn DrawerTranscriptSection(
                             streaming_tails=streaming_tails
                             active_working=active_working
                             run_status=run_status
-                            background_work_label=background_work_label
                             project_id=project_id
                             project_root=project_root
                             worktree_id=worktree_id

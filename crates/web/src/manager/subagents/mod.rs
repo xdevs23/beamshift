@@ -71,26 +71,6 @@ pub fn unlinked_running_subagents(
         .collect()
 }
 
-#[must_use]
-pub fn format_background_work_label(
-    subagents: &[ManagerSubagentDto],
-    has_background_work: bool,
-) -> Option<String> {
-    let running_count = subagents
-        .iter()
-        .filter(|item| item.status == ManagerSubagentStatus::Running)
-        .count();
-    if running_count == 1 {
-        Some(String::from("1 subagent running\u{2026}"))
-    } else if running_count > 1 {
-        Some(format!("{running_count} subagents running\u{2026}"))
-    } else if has_background_work {
-        Some(String::from("Subagent running\u{2026}"))
-    } else {
-        None
-    }
-}
-
 pub const FALLBACK_SUBAGENT_ROLE: &str = "Subagent";
 
 #[must_use]

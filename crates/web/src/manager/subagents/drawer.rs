@@ -103,7 +103,6 @@ fn DrawerScrollableBody(
                         streaming_tails=state.streaming_tails
                         active_working=state.active_working
                         run_status=state.empty_run_status
-                        background_work_label=state.empty_bg_label
                         project_id=ctx.project_id
                         project_root=ctx.project_root
                         worktree_id=ctx.worktree_id

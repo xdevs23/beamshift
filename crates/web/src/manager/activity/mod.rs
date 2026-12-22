@@ -38,7 +38,7 @@ pub struct ActivityViewerCtx {
     pub subagents: Memo<Vec<ManagerSubagentDto>>,
     pub blocks: Memo<Vec<ManagerBlockDto>>,
     pub streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
-    pub is_turn_running: Memo<bool>,
+    pub has_active_work: Memo<bool>,
     pub stopping_subagent_ids: RwSignal<HashSet<i64>>,
     pub inspected_subagent_id: RwSignal<Option<i64>>,
     pub on_inspect_subagent: Callback<i64>,
@@ -115,12 +115,12 @@ fn derive_activity_state(
         })
     });
     let background_tasks = Memo::new(move |_| {
-        let running = ctx.is_turn_running.get();
+        let active = ctx.has_active_work.get();
         ctx.blocks.with(|blocks| {
             command_streaming_tails.with(|tails| {
                 stream_start_times
                     .try_update_value(|starts| {
-                        extract_background_tasks(blocks, tails, running, starts)
+                        extract_background_tasks(blocks, tails, active, starts)
                     })
                     .unwrap_or_default()
             })

@@ -405,7 +405,6 @@ pub fn ManagerThreadView(
     streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
     active_working: Memo<bool>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
-    background_work_label: Memo<Option<String>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     worktree_id: Memo<Option<String>>,
@@ -464,7 +463,6 @@ pub fn ManagerThreadView(
                     turns=turns
                     active_working=active_working
                     run_status=run_status
-                    background_work_label=background_work_label
                     project_id=project_id
                     project_root=project_root
                     worktree_id=worktree_id
@@ -486,10 +484,7 @@ pub fn ManagerThreadView(
             })}
             <Show when=move || show_standalone_working.get()>
                 <div class="min-w-0">
-                    <WorkingSpineRow
-                        run_status=run_status
-                        background_work_label=background_work_label
-                    />
+                    <WorkingSpineRow run_status=run_status />
                 </div>
             </Show>
             <TrailingFallbackRecoveryRow turns=turns recovery_ctx=recovery_ctx />
@@ -567,31 +562,14 @@ fn resolve_harness_name(consent: Option<HarnessConsentCtx>, id: &HarnessId) -> S
     consent.map_or_else(|| id.as_str().to_owned(), |ctx| ctx.display_name(id))
 }
 
-fn resolve_working_label<F>(
-    run_status: Option<&ManagerRunStatusDto>,
-    background_work_label: Option<&str>,
-    harness_name: F,
-) -> String
-where
-    F: Fn(&HarnessId) -> String,
-{
-    if run_status.is_none()
-        && let Some(bg_label) = background_work_label
-    {
-        return bg_label.to_owned();
-    }
-    format_stage_label(run_status, harness_name)
-}
-
 fn resolve_working_status<F>(
     run_status: Option<&ManagerRunStatusDto>,
-    background_work_label: Option<&str>,
     harness_name: F,
 ) -> InlineWorkingStatus
 where
     F: Fn(&HarnessId) -> String,
 {
-    let label = resolve_working_label(run_status, background_work_label, &harness_name);
+    let label = format_stage_label(run_status, &harness_name);
     let detail = format_run_detail(run_status, &harness_name);
     let progress_bps = run_status.and_then(|item| item.progress_bps);
     InlineWorkingStatus {
@@ -649,23 +627,14 @@ fn assistant_working_placement(
 }
 
 #[component]
-fn WorkingSpineRow(
-    run_status: Memo<Option<ManagerRunStatusDto>>,
-    background_work_label: Memo<Option<String>>,
-) -> impl IntoView {
+fn WorkingSpineRow(run_status: Memo<Option<ManagerRunStatusDto>>) -> impl IntoView {
     let consent = use_context::<HarnessConsentCtx>();
     let progress_bps = Memo::new(move |_| {
         run_status.with(|status| status.as_ref().and_then(|item| item.progress_bps))
     });
     let label = Memo::new(move |_| {
         run_status.with(|status| {
-            let bg = status
-                .is_none()
-                .then(|| background_work_label.get())
-                .flatten();
-            resolve_working_label(status.as_ref(), bg.as_deref(), |id| {
-                resolve_harness_name(consent, id)
-            })
+            format_stage_label(status.as_ref(), |id| resolve_harness_name(consent, id))
         })
     });
     let detail = Memo::new(move |_| {
@@ -732,7 +701,6 @@ fn KeyedTurnSlot(
     turns: Memo<Vec<TurnItem>>,
     active_working: Memo<bool>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
-    background_work_label: Memo<Option<String>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     worktree_id: Memo<Option<String>>,
@@ -765,13 +733,7 @@ fn KeyedTurnSlot(
     let inline_working = Memo::new(move |_| {
         (working_placement.get() == ActiveWorkingPlacement::TrailingQuietNode).then(|| {
             run_status.with(|status| {
-                let bg = status
-                    .is_none()
-                    .then(|| background_work_label.get())
-                    .flatten();
-                resolve_working_status(status.as_ref(), bg.as_deref(), |id| {
-                    resolve_harness_name(consent, id)
-                })
+                resolve_working_status(status.as_ref(), |id| resolve_harness_name(consent, id))
             })
         })
     });
@@ -811,7 +773,6 @@ fn KeyedTurnSlot(
                         show_working=show_working_row
                         inline_working=inline_working
                         run_status=run_status
-                        background_work_label=background_work_label
                         project_id=project_id
                         project_root=project_root
                         worktree_id=worktree_id
@@ -1829,7 +1790,6 @@ fn AssistantTurnItem(
     show_working: Memo<bool>,
     inline_working: Memo<Option<InlineWorkingStatus>>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
-    background_work_label: Memo<Option<String>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
     worktree_id: Memo<Option<String>>,
@@ -1860,7 +1820,6 @@ fn AssistantTurnItem(
                                 show_trailing_working=is_last.then_some(show_working)
                                 trailing_inline_working=is_last.then_some(inline_working)
                                 run_status=run_status
-                                background_work_label=background_work_label
                                 expanded=ui.expanded
                                 project_id=project_id
                                 project_root=project_root
@@ -1930,10 +1889,7 @@ fn AssistantTurnItem(
                 .collect_view()}
             <Show when=move || !ends_with_spine && show_working.get()>
                 <div class="flex flex-col gap-2 min-w-0">
-                    <WorkingSpineRow
-                        run_status=run_status
-                        background_work_label=background_work_label
-                    />
+                    <WorkingSpineRow run_status=run_status />
                 </div>
             </Show>
         </div>
@@ -1946,7 +1902,6 @@ fn SpineRun(
     show_trailing_working: Option<Memo<bool>>,
     trailing_inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
-    background_work_label: Memo<Option<String>>,
     expanded: RwSignal<HashSet<ExpandKey>>,
     project_id: Memo<String>,
     project_root: Memo<String>,
@@ -2094,10 +2049,7 @@ fn SpineRun(
             {show_trailing_working.map(|show| {
                 view! {
                     <Show when=move || show.get()>
-                        <WorkingSpineRow
-                            run_status=run_status
-                            background_work_label=background_work_label
-                        />
+                        <WorkingSpineRow run_status=run_status />
                     </Show>
                 }
             })}
@@ -4703,7 +4655,7 @@ mod tests {
         use beamshift_contracts::{ManagerRunStage, ManagerRunStatusDto};
 
         use super::{
-            ActiveWorkingPlacement, assistant_working_placement, resolve_working_label,
+            ActiveWorkingPlacement, assistant_working_placement, resolve_working_status,
             show_standalone_working_row,
         };
 
@@ -4978,21 +4930,109 @@ mod tests {
             progress_bps: None,
         };
         assert_eq!(
-            resolve_working_label(Some(&compacting), Some("Background"), |id| {
-                id.as_str().to_owned()
-            }),
+            resolve_working_status(Some(&compacting), |id| id.as_str().to_owned()).label,
             "Compacting conversation\u{2026}"
         );
         assert_eq!(
-            resolve_working_label(None, Some("Waiting for subagent\u{2026}"), |id| {
-                id.as_str().to_owned()
-            }),
-            "Waiting for subagent\u{2026}"
-        );
-        assert_eq!(
-            resolve_working_label(None, None, |id| id.as_str().to_owned()),
+            resolve_working_status(None, |id| id.as_str().to_owned()).label,
             "Working\u{2026}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn idle_turn_with_active_background_work_suppresses_working_row_and_inline_status()
+    -> Result<(), &'static str> {
+        use super::{
+            ActiveWorkingPlacement, assistant_working_placement, show_standalone_working_row,
+        };
+
+        let prose_blocks = vec![ManagerBlockDto {
+            id: 1,
+            created_at: 1,
+            payload: ManagerBlockPayloadDto::Text {
+                role: ManagerRole::Assistant,
+                content: String::from("Running subagents in the background."),
+                queued_from: None,
+            },
+        }];
+        let idle_prose_list = build_turns_with_running(&prose_blocks, &[], false);
+        let Some(idle_prose_last) = idle_prose_list.last() else {
+            return Err("expected assistant prose turn");
+        };
+        assert!(!show_standalone_working_row(&idle_prose_list, false));
+        assert_eq!(
+            assistant_working_placement(idle_prose_last, true, false),
+            ActiveWorkingPlacement::None
+        );
+
+        let active_prose_list = build_turns_with_running(&prose_blocks, &[], true);
+        let Some(active_prose_last) = active_prose_list.last() else {
+            return Err("expected running assistant prose turn");
+        };
+        assert_eq!(
+            assistant_working_placement(active_prose_last, true, true),
+            ActiveWorkingPlacement::WorkingRow
+        );
+
+        let quiet_blocks = vec![
+            ManagerBlockDto {
+                id: 10,
+                created_at: 10,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c1"),
+                    name: String::from("read_file"),
+                    input: String::new(),
+                    interactive: false,
+                    presentation: presentation(ManagerToolKind::FileRead, "strip.rs", "strip.rs"),
+                },
+            },
+            ManagerBlockDto {
+                id: 11,
+                created_at: 11,
+                payload: ManagerBlockPayloadDto::ToolResult {
+                    call_id: String::from("c1"),
+                    source_block_id: 10,
+                    content: String::from("ok"),
+                    render_version: 1,
+                    task_id: None,
+                    draft_path: None,
+                    status_label: None,
+                    description: None,
+                    quotes: Vec::new(),
+                },
+            },
+        ];
+        let idle_quiet_list = build_turns_with_running(&quiet_blocks, &[], false);
+        let Some(idle_quiet_last) = idle_quiet_list.last() else {
+            return Err("expected trailing quiet turn");
+        };
+        assert_eq!(
+            assistant_working_placement(idle_quiet_last, true, false),
+            ActiveWorkingPlacement::None
+        );
+
+        let active_quiet_list = build_turns_with_running(&quiet_blocks, &[], true);
+        let Some(active_quiet_last) = active_quiet_list.last() else {
+            return Err("expected running trailing quiet turn");
+        };
+        assert_eq!(
+            assistant_working_placement(active_quiet_last, true, true),
+            ActiveWorkingPlacement::TrailingQuietNode
+        );
+
+        let user_blocks = vec![ManagerBlockDto {
+            id: 20,
+            created_at: 20,
+            payload: ManagerBlockPayloadDto::Text {
+                role: ManagerRole::User,
+                content: String::from("Check status"),
+                queued_from: None,
+            },
+        }];
+        let user_turns = build_turns_with_running(&user_blocks, &[], false);
+        assert!(!show_standalone_working_row(&user_turns, false));
+        assert!(show_standalone_working_row(&user_turns, true));
         Ok(())
     }
 

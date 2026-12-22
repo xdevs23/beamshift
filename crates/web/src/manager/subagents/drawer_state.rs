@@ -284,7 +284,6 @@ pub(super) struct DrawerViewState {
     pub(super) streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
     pub(super) active_working: Memo<bool>,
     pub(super) empty_run_status: Memo<Option<ManagerRunStatusDto>>,
-    pub(super) empty_bg_label: Memo<Option<String>>,
     pub(super) empty_conv_id: Memo<Option<i64>>,
     pub(super) read_only_callbacks: SpineCallbacks,
 }
@@ -342,7 +341,6 @@ pub(super) fn derive_drawer_view_state(ctx: SubagentDrawerCtx) -> DrawerViewStat
         streaming_tails,
         active_working,
         empty_run_status: Memo::new(|_| None),
-        empty_bg_label: Memo::new(|_| None),
         empty_conv_id: Memo::new(|_| None),
         read_only_callbacks: SpineCallbacks {
             edit_fork: noop_edit,

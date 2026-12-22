@@ -66,7 +66,7 @@ Machined smoked glass, tonal elevation, 1px specular rims, and calm liveness. Al
 | `.bs-rim-row` | Same `data-tone`, `data-type`, `data-done` | Flat, borderless-at-rest list row with `--row-bg-hover` and pointer-tracked 1px hover rim. |
 | `.bs-rim-left` | `data-tone="info\|done\|warn\|failed\|neutral"` | Rounded card with left-aligned 1px resting rim shine and pointer-tracked hover rim for notifications and callouts. |
 | `.bs-shimmer-live` | — | Calm `4s` tonal sweep across running status copy; falls back to steady muted text under reduced motion. |
-| `.bs-progress-rail` | `.is-indeterminate`, `--progress`, child `.bs-progress-fill` | Flush `1.5px` hairline progress rail; supports determinate fill via `--progress` or `.bs-progress-fill` width, and indeterminate sweep. |
+| `.bs-progress-rail` | `.is-indeterminate`, `.is-review`, `.is-strip`, `--progress`, child `.bs-progress-fill` | Flush `1.5px` hairline progress rail; supports determinate fill via `--progress` or `.bs-progress-fill` width, indeterminate sweep, `--review` tone, and tinted strip bottom rail. |
 | `.bs-compact-card` | Composable with `.bs-rim-card` | Compact 2-line card padding and vertical flex spacing (`8px 10px`, `3px` gap). |
 | `.bs-gauge-pill` | `.is-info`, `.is-warn`, `.is-danger`, `.is-done` | Monospace `tabular-nums` count badge (`18px` height) for live strip gauges and headers. |
 | `.bs-seg-well` | — | Recessed container (`--dock-seg-well`) holding segmented tab or toggle buttons. |

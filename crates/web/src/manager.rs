@@ -98,9 +98,7 @@ use crate::manager::spine::{
     build_branch_into_draft_kind, build_rerun_fork_kind,
 };
 pub(crate) use crate::manager::subagents::subagent_role_label;
-use crate::manager::subagents::{
-    SubagentDrawerCtx, SubagentInspectDrawer, SubagentSpineContext, format_background_work_label,
-};
+use crate::manager::subagents::{SubagentDrawerCtx, SubagentInspectDrawer, SubagentSpineContext};
 pub(crate) use crate::manager::time_format::format_elapsed_ms;
 use crate::manager::transfer_modal::{
     ConversationTransferModal, TransferCompleted, TransferModalCtx, TransferMode,
@@ -235,7 +233,6 @@ struct ThreadSignals {
     subagents: Memo<Vec<ManagerSubagentDto>>,
     recovery: Memo<Option<ManagerTurnRecoveryDto>>,
     owning_vm: Memo<Option<ManagerOwningVmDto>>,
-    background_work_label: Memo<Option<String>>,
     active_working: Memo<bool>,
     has_messages: Memo<bool>,
 }
@@ -1199,13 +1196,14 @@ fn ChatSessionView(
         show_toast: ctx.show_toast,
     };
     let is_turn_running = Memo::new(move |_| ctx.thread.activity.get().turn_running);
+    let has_active_work = Memo::new(move |_| ctx.thread.activity.get().is_active());
     let activity_ctx = ActivityViewerCtx {
         project_id: ctx.thread.project_id,
         conversation_id: active_conv_id,
         subagents: ctx.thread.subagents,
         blocks: ctx.thread.blocks,
         streaming_tails: ctx.thread.streaming_tails,
-        is_turn_running,
+        has_active_work,
         stopping_subagent_ids: ctx.stopping_subagent_ids,
         inspected_subagent_id: ctx.inspected_subagent_id,
         on_inspect_subagent,
@@ -2794,15 +2792,9 @@ fn derive_thread_signals(
             awaiting_run_snapshot.with(|pending| pending.contains(&(current_project, conv_id)))
         })
     });
-    let background_work_label = Memo::new(move |_| {
-        let cur_activity = activity.get();
-        if cur_activity.turn_running || sending.get() || awaiting_snapshot.get() {
-            return None;
-        }
-        subagents.with(|list| format_background_work_label(list, cur_activity.background_work))
+    let active_working = Memo::new(move |_| {
+        is_foreground_turn_working(activity.get(), sending.get(), awaiting_snapshot.get())
     });
-    let active_working =
-        Memo::new(move |_| activity.get().is_active() || sending.get() || awaiting_snapshot.get());
     let has_messages =
         Memo::new(move |_| !blocks.with(Vec::is_empty) || !streaming_tails.with(Vec::is_empty));
     ThreadSignals {
@@ -2818,10 +2810,17 @@ fn derive_thread_signals(
         subagents,
         recovery,
         owning_vm,
-        background_work_label,
         active_working,
         has_messages,
     }
+}
+
+pub(crate) const fn is_foreground_turn_working(
+    activity: ComposerActivity,
+    sending: bool,
+    awaiting_snapshot: bool,
+) -> bool {
+    activity.turn_running || sending || awaiting_snapshot
 }
 
 fn persist_conversation_settings(
@@ -5436,7 +5435,6 @@ fn ScrollableThreadPane(
                                 streaming_tails=thread.streaming_tails
                                 active_working=thread.active_working
                                 run_status=thread.run_status
-                                background_work_label=thread.background_work_label
                                 project_id=thread.project_id
                                 project_root=project_root
                                 worktree_id=worktree_id
@@ -6199,5 +6197,65 @@ mod tests {
         assert!(!is_turn_starting(None));
         assert!(is_turn_starting(Some(&preparing)));
         assert!(!is_turn_starting(Some(&working)));
+    }
+
+    #[test]
+    fn foreground_turn_working_excludes_idle_background_activity() {
+        use std::collections::HashSet;
+
+        use super::{ComposerActivity, derive_thread_signals, is_foreground_turn_working};
+
+        let idle_bg = ComposerActivity {
+            turn_running: false,
+            background_work: true,
+        };
+        assert!(idle_bg.is_active());
+        assert!(!is_foreground_turn_working(idle_bg, false, false));
+        assert!(is_foreground_turn_working(idle_bg, true, false));
+        assert!(is_foreground_turn_working(idle_bg, false, true));
+
+        let running_fg = ComposerActivity {
+            turn_running: true,
+            background_work: false,
+        };
+        assert!(is_foreground_turn_working(running_fg, false, false));
+
+        let running_both = ComposerActivity {
+            turn_running: true,
+            background_work: true,
+        };
+        assert!(is_foreground_turn_working(running_both, false, false));
+
+        let root_owner = Owner::new();
+        root_owner.with(|| {
+            let pid = RwSignal::new(String::from("proj-1"));
+            let project_id = Memo::new(move |_| pid.get());
+            let thread_target = RwSignal::new(ThreadTarget::Selected(10));
+            let mut snap = sample_snapshot(10, None);
+            snap.is_running = false;
+            snap.has_background_work = true;
+            let (snapshot, set_snapshot) = signal(Some(snap));
+            let sending_raw = RwSignal::new(false);
+            let sending = Memo::new(move |_| sending_raw.get());
+            let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
+
+            let signals = derive_thread_signals(
+                project_id,
+                thread_target,
+                snapshot,
+                sending,
+                awaiting_run_snapshot,
+            );
+            assert!(signals.activity.get_untracked().background_work);
+            assert!(signals.activity.get_untracked().is_active());
+            assert!(!signals.active_working.get_untracked());
+
+            set_snapshot.update(|entry| {
+                if let Some(resp) = entry.as_mut() {
+                    resp.is_running = true;
+                }
+            });
+            assert!(signals.active_working.get_untracked());
+        });
     }
 }

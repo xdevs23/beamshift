@@ -11,9 +11,8 @@ use crate::manager::tool_view::{ToolExecution, ToolRunStatus};
 
 use super::drawer_state::{DrawerLoaderState, DrawerLoaderStatus, should_refetch_open_subagent};
 use super::{
-    extract_spawned_subagent_id, find_subagent_by_id, format_background_work_label,
-    format_subagent_model_badge, format_subagent_status_label, format_subagent_subtitle,
-    unlinked_running_subagents,
+    extract_spawned_subagent_id, find_subagent_by_id, format_subagent_model_badge,
+    format_subagent_status_label, format_subagent_subtitle, unlinked_running_subagents,
 };
 
 fn sample_subagent(
@@ -197,7 +196,7 @@ fn excludes_nested_child_subagents_from_unlinked_running_strip() -> Result<(), I
 }
 
 #[test]
-fn formats_background_work_labels_and_subagent_subtitles() -> Result<(), InvalidHarnessId> {
+fn formats_subagent_subtitles_and_badges() -> Result<(), InvalidHarnessId> {
     let running_a = sample_subagent(
         1,
         ManagerSubagentStatus::Running,
@@ -221,20 +220,6 @@ fn formats_background_work_labels_and_subagent_subtitles() -> Result<(), Invalid
         Some("VM disconnected"),
     )?;
     let stopped = sample_subagent(5, ManagerSubagentStatus::Stopped, None, None, None)?;
-
-    assert_eq!(format_background_work_label(&[], false), None);
-    assert_eq!(
-        format_background_work_label(&[], true).as_deref(),
-        Some("Subagent running\u{2026}")
-    );
-    assert_eq!(
-        format_background_work_label(&[running_a.clone(), completed.clone()], true).as_deref(),
-        Some("1 subagent running\u{2026}")
-    );
-    assert_eq!(
-        format_background_work_label(&[running_a.clone(), running_b.clone()], true).as_deref(),
-        Some("2 subagents running\u{2026}")
-    );
 
     assert_eq!(
         format_subagent_subtitle(&running_a),

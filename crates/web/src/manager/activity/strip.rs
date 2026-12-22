@@ -1,18 +1,61 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use leptos::html;
 use leptos::prelude::*;
+use web_sys::HtmlElement;
 
 use crate::icons::{IconBot, IconChevronDown, IconGitFork, IconTerminal};
 
 use super::model::{
     ActivityBackgroundTask, ActivityConcern, ActivitySubagentItem, ActivityWorkflow,
 };
+use super::tray::ACTIVITY_TRAY_PANEL_ID;
 
 const STRIP_SEG_BASE: &str = "relative flex-1 min-w-0 px-2.5 max-sm:px-2 rounded-[11px] flex items-center gap-[7px] max-sm:gap-1.5 text-left overflow-hidden cursor-pointer transition-[background-color,box-shadow] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-[-2px]";
+
+#[derive(Clone, Copy)]
+pub(super) struct StripButtonRefs {
+    subagents: NodeRef<html::Button>,
+    workflows: NodeRef<html::Button>,
+    background: NodeRef<html::Button>,
+}
+
+impl StripButtonRefs {
+    pub(super) fn new() -> Self {
+        Self {
+            subagents: NodeRef::new(),
+            workflows: NodeRef::new(),
+            background: NodeRef::new(),
+        }
+    }
+
+    pub(super) fn focus(self, concern: ActivityConcern) {
+        let button_ref = match concern {
+            ActivityConcern::Subagents => self.subagents,
+            ActivityConcern::Workflows => self.workflows,
+            ActivityConcern::Background => self.background,
+        };
+        if let Some(button) = button_ref.try_get_untracked().flatten() {
+            let html_el: &HtmlElement = button.as_ref();
+            if let Err(err) = html_el.focus() {
+                web_sys::console::warn_2(&"activity strip button focus failed".into(), &err);
+            }
+        }
+    }
+}
 
 #[must_use]
 pub(super) const fn should_show_strip_preview(expanded: bool, has_preview: bool) -> bool {
     !expanded && has_preview
+}
+
+#[must_use]
+pub(super) const fn strip_button_aria_controls(expanded: bool) -> Option<&'static str> {
+    if expanded {
+        Some(ACTIVITY_TRAY_PANEL_ID)
+    } else {
+        None
+    }
 }
 
 fn segment_class(expanded: bool) -> String {
@@ -37,6 +80,7 @@ fn caret_class(expanded: bool) -> &'static str {
 fn SubagentsStripSegment(
     items: Memo<Vec<ActivitySubagentItem>>,
     open_concern: Memo<Option<ActivityConcern>>,
+    button_ref: NodeRef<html::Button>,
     on_toggle: Callback<ActivityConcern>,
 ) -> impl IntoView {
     let expanded = Memo::new(move |_| open_concern.get() == Some(ActivityConcern::Subagents));
@@ -50,18 +94,20 @@ fn SubagentsStripSegment(
 
     view! {
         <button
+            node_ref=button_ref
             type="button"
             aria-expanded=move || if expanded.get() { "true" } else { "false" }
+            aria-controls=move || strip_button_aria_controls(expanded.get())
             class=move || segment_class(expanded.get())
             on:click=move |_| on_toggle.run(ActivityConcern::Subagents)
         >
             <span class="inline-flex flex-none text-info" aria-hidden="true">
                 <IconBot class="!w-3.5 !h-3.5" />
             </span>
-            <span class="font-display text-[12.4px] font-[590] tracking-[-0.012em] text-text-strong whitespace-nowrap">
+            <span class="font-display text-[12.4px] font-[590] tracking-[-0.012em] text-text-strong truncate min-w-0">
                 {ActivityConcern::Subagents.label()}
             </span>
-            <span class="bs-gauge-pill is-info">
+            <span class="bs-gauge-pill is-info flex-none whitespace-nowrap">
                 {move || count.get()}
             </span>
             <Show when=move || should_show_strip_preview(expanded.get(), live_snippet.with(Option::is_some))>
@@ -90,6 +136,7 @@ struct WorkflowsStripSummary {
 fn WorkflowsStripSegment(
     workflows: Memo<Vec<ActivityWorkflow>>,
     open_concern: Memo<Option<ActivityConcern>>,
+    button_ref: NodeRef<html::Button>,
     on_toggle: Callback<ActivityConcern>,
 ) -> impl IntoView {
     let expanded = Memo::new(move |_| open_concern.get() == Some(ActivityConcern::Workflows));
@@ -121,8 +168,10 @@ fn WorkflowsStripSegment(
 
     view! {
         <button
+            node_ref=button_ref
             type="button"
             aria-expanded=move || if expanded.get() { "true" } else { "false" }
+            aria-controls=move || strip_button_aria_controls(expanded.get())
             class=move || segment_class(expanded.get())
             on:click=move |_| on_toggle.run(ActivityConcern::Workflows)
         >
@@ -132,11 +181,11 @@ fn WorkflowsStripSegment(
             <span class="font-display text-[12.4px] font-[590] tracking-[-0.012em] text-text-strong truncate min-w-0">
                 {move || summary.with(|cur| cur.label.clone())}
             </span>
-            <span class="bs-gauge-pill is-info">
+            <span class="bs-gauge-pill is-info flex-none whitespace-nowrap">
                 {move || summary.with(|cur| cur.total_workflows)}
             </span>
             <Show when=move || summary.with(|cur| cur.failed_agents > 0)>
-                <span class="bs-gauge-pill is-danger">
+                <span class="bs-gauge-pill is-danger flex-none whitespace-nowrap">
                     {move || format!("{} failed", summary.with(|cur| cur.failed_agents))}
                 </span>
             </Show>
@@ -162,6 +211,7 @@ fn WorkflowsStripSegment(
 fn BackgroundStripSegment(
     tasks: Memo<Vec<ActivityBackgroundTask>>,
     open_concern: Memo<Option<ActivityConcern>>,
+    button_ref: NodeRef<html::Button>,
     on_toggle: Callback<ActivityConcern>,
 ) -> impl IntoView {
     let expanded = Memo::new(move |_| open_concern.get() == Some(ActivityConcern::Background));
@@ -171,18 +221,20 @@ fn BackgroundStripSegment(
 
     view! {
         <button
+            node_ref=button_ref
             type="button"
             aria-expanded=move || if expanded.get() { "true" } else { "false" }
+            aria-controls=move || strip_button_aria_controls(expanded.get())
             class=move || segment_class(expanded.get())
             on:click=move |_| on_toggle.run(ActivityConcern::Background)
         >
             <span class="inline-flex flex-none text-review" aria-hidden="true">
                 <IconTerminal class="!w-3.5 !h-3.5" />
             </span>
-            <span class="font-display text-[12.4px] font-[590] tracking-[-0.012em] text-text-strong whitespace-nowrap">
+            <span class="font-display text-[12.4px] font-[590] tracking-[-0.012em] text-text-strong truncate min-w-0">
                 {ActivityConcern::Background.label()}
             </span>
-            <span class="bs-gauge-pill is-info">
+            <span class="bs-gauge-pill is-info flex-none whitespace-nowrap">
                 {move || count.get()}
             </span>
             <Show when=move || should_show_strip_preview(expanded.get(), live_cmd.with(Option::is_some))>
@@ -208,6 +260,7 @@ pub fn ActivityLiveStrip(
     workflows: Memo<Vec<ActivityWorkflow>>,
     background_tasks: Memo<Vec<ActivityBackgroundTask>>,
     open_concern: Memo<Option<ActivityConcern>>,
+    button_refs: StripButtonRefs,
     on_toggle: Callback<ActivityConcern>,
 ) -> impl IntoView {
     let has_subagents =
@@ -227,6 +280,7 @@ pub fn ActivityLiveStrip(
                 <SubagentsStripSegment
                     items=standalone_subagents
                     open_concern=open_concern
+                    button_ref=button_refs.subagents
                     on_toggle=on_toggle
                 />
             </Show>
@@ -240,6 +294,7 @@ pub fn ActivityLiveStrip(
                 <WorkflowsStripSegment
                     workflows=workflows
                     open_concern=open_concern
+                    button_ref=button_refs.workflows
                     on_toggle=on_toggle
                 />
             </Show>
@@ -253,6 +308,7 @@ pub fn ActivityLiveStrip(
                 <BackgroundStripSegment
                     tasks=background_tasks
                     open_concern=open_concern
+                    button_ref=button_refs.background
                     on_toggle=on_toggle
                 />
             </Show>

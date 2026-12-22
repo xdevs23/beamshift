@@ -11,6 +11,7 @@ use wasm_bindgen::closure::Closure;
 use web_sys::{Element, EventTarget, HtmlElement, KeyboardEvent};
 
 use crate::client_state::ManagerRailMode;
+use crate::dom_events::has_open_modal_dialog;
 use crate::manager::composer::ComposerPopover;
 use crate::manager::railbar::RailbarCtx;
 use crate::manager::railbar::delete_flow::{PendingDelete, RailbarDeleteController};
@@ -94,13 +95,6 @@ fn is_editable_target(target: Option<EventTarget>) -> bool {
     }
     el.dyn_ref::<HtmlElement>()
         .is_some_and(HtmlElement::is_content_editable)
-}
-
-fn has_open_modal_dialog() -> bool {
-    web_sys::window()
-        .and_then(|win| win.document())
-        .and_then(|doc| doc.query_selector("[role='dialog']").ok().flatten())
-        .is_some()
 }
 
 pub(super) fn hidden_ids_for_project(
@@ -336,13 +330,16 @@ fn attach_railbar_shortcuts(state: RailbarState, ctx: RailbarCtx) -> Option<Shor
         if event.default_prevented() {
             return;
         }
+        let overlays = ctx.overlays();
         let has_higher_surface = ctx
             .schedules
             .is_some_and(|schedules| schedules.open.get_untracked())
             || ctx
                 .session_controls()
                 .is_some_and(|ctrl| ctrl.worktree_menu_open.get_untracked())
-            || ctx.composer_popover.get_untracked() != ComposerPopover::None
+            || overlays.stop_vm_confirm_open.get_untracked()
+            || overlays.composer_popover.get_untracked() != ComposerPopover::None
+            || overlays.activity_tray_open.get_untracked()
             || has_open_modal_dialog();
         let key = event.key();
         if key == "Escape" {

@@ -59,8 +59,7 @@ use crate::icons::{
     IconAlertCircle, IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote,
     IconRefreshCw, IconTerminal, IconZap,
 };
-pub(crate) use crate::manager::activity::scroll_fade;
-use crate::manager::activity::{ActivityViewer, ActivityViewerCtx};
+use crate::manager::activity::{ActivityTrayState, ActivityViewer, ActivityViewerCtx};
 use crate::manager::attachments::new_chat_attachments;
 use crate::manager::composer::{
     ComposerActions, ComposerActivity, ComposerPopover, ComposerSignals, ManagerComposer,
@@ -86,8 +85,8 @@ use crate::manager::new_chat::{
 use crate::manager::owning_vm::OwningVmControlCtx;
 pub(crate) use crate::manager::railbar::focus_composer_input;
 use crate::manager::railbar::{
-    RailbarActions, RailbarCtx, RailbarDockAndDrawer, RailbarState, RailbarTitleCtx,
-    StageUtilityBar,
+    RailbarActions, RailbarCtx, RailbarDockAndDrawer, RailbarOverlayCtx, RailbarState,
+    RailbarTitleCtx, StageUtilityBar,
 };
 use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::session_controls::CodingSessionControlsCtx;
@@ -991,10 +990,42 @@ impl ActionCtx {
         })
     }
 
+    fn build_railbar_title_ctx(&self) -> RailbarTitleCtx {
+        let ctx = *self;
+        let renaming_conversation_ids = Memo::new(move |_| {
+            let current_project = ctx.thread.project_id.get();
+            ctx.renaming_targets.with(|pending| {
+                pending
+                    .iter()
+                    .filter(|(pid, _)| pid == &current_project)
+                    .map(|(_, cid)| *cid)
+                    .collect::<HashSet<i64>>()
+            })
+        });
+        let regenerating_title_ids = Memo::new(move |_| {
+            let current_project = ctx.thread.project_id.get();
+            ctx.regenerating_title_targets.with(|pending| {
+                pending
+                    .iter()
+                    .filter(|(pid, _)| pid == &current_project)
+                    .map(|(_, cid)| *cid)
+                    .collect::<HashSet<i64>>()
+            })
+        });
+        RailbarTitleCtx {
+            has_active_messages: self.thread.has_messages,
+            renaming_conversation_ids,
+            regenerating_title_ids,
+            on_rename: self.build_rename_conversation_callback(),
+            on_regenerate_title: self.build_regenerate_title_callback(),
+        }
+    }
+
     fn build_railbar_ctx(
         &self,
         dictation: ManagerDictation,
         schedules_rev: Option<ReadSignal<u64>>,
+        activity_tray_open: Memo<bool>,
     ) -> RailbarCtx {
         let ctx = *self;
         let toggling_board_notifications_id = Memo::new(move |_| {
@@ -1025,32 +1056,11 @@ impl ActionCtx {
                     .map(|(_, cid)| *cid)
             })
         });
-        let renaming_conversation_ids = Memo::new(move |_| {
-            let current_project = ctx.thread.project_id.get();
-            ctx.renaming_targets.with(|pending| {
-                pending
-                    .iter()
-                    .filter(|(pid, _)| pid == &current_project)
-                    .map(|(_, cid)| *cid)
-                    .collect::<HashSet<i64>>()
-            })
-        });
-        let regenerating_title_ids = Memo::new(move |_| {
-            let current_project = ctx.thread.project_id.get();
-            ctx.regenerating_title_targets.with(|pending| {
-                pending
-                    .iter()
-                    .filter(|(pid, _)| pid == &current_project)
-                    .map(|(_, cid)| *cid)
-                    .collect::<HashSet<i64>>()
-            })
-        });
-        let title = StoredValue::new(RailbarTitleCtx {
-            has_active_messages: self.thread.has_messages,
-            renaming_conversation_ids,
-            regenerating_title_ids,
-            on_rename: self.build_rename_conversation_callback(),
-            on_regenerate_title: self.build_regenerate_title_callback(),
+        let title = StoredValue::new(self.build_railbar_title_ctx());
+        let overlays = StoredValue::new(RailbarOverlayCtx {
+            composer_popover: self.composer.open_popover,
+            stop_vm_confirm_open: self.stop_vm_confirm_open,
+            activity_tray_open,
         });
         let on_retry_load = Callback::new(move |()| {
             if !ctx.retry_load_seq.is_disposed() {
@@ -1089,7 +1099,7 @@ impl ActionCtx {
             active_chat_load_error: self.thread.active_chat_load_error,
             schedules: schedules_rev.map(|rev| self.build_schedules_ctx(rev)),
             session_controls: StoredValue::new(self.build_session_controls_ctx()),
-            composer_popover: self.composer.open_popover,
+            overlays,
             toggling_board_notifications_id,
             deleting_conversation_ids,
             transferring_conversation_id,
@@ -1246,6 +1256,16 @@ fn ChatSessionView(
     };
     let is_turn_running = Memo::new(move |_| ctx.thread.activity.get().turn_running);
     let has_active_work = Memo::new(move |_| ctx.thread.activity.get().is_active());
+    let activity_tray_state = RwSignal::new(ActivityTrayState::default());
+    let activity_tray_open =
+        Memo::new(move |_| activity_tray_state.with(|state| state.open_concern.is_some()));
+    let activity_higher_layer_open = Memo::new(move |_| {
+        ctx.inspected_subagent_id.with(Option::is_some)
+            || ctx.composer.open_popover.get() != ComposerPopover::None
+            || ctx.schedules_menu_open.get()
+            || ctx.worktree_menu_open.get()
+            || ctx.stop_vm_confirm_open.get()
+    });
     let activity_ctx = ActivityViewerCtx {
         project_id: ctx.thread.project_id,
         conversation_id: active_conv_id,
@@ -1254,7 +1274,8 @@ fn ChatSessionView(
         streaming_tails: ctx.thread.streaming_tails,
         has_active_work,
         stopping_subagent_ids: ctx.stopping_subagent_ids,
-        inspected_subagent_id: ctx.inspected_subagent_id,
+        tray_state: activity_tray_state,
+        higher_layer_open: activity_higher_layer_open,
         on_inspect_subagent,
         on_stop_subagent,
     };
@@ -1275,8 +1296,11 @@ fn ChatSessionView(
         ctx.set_local_refresh,
         ctx.show_toast,
     );
-    let railbar_ctx =
-        ctx.build_railbar_ctx(dictation, manager_props.map(|props| props.schedules_rev));
+    let railbar_ctx = ctx.build_railbar_ctx(
+        dictation,
+        manager_props.map(|props| props.schedules_rev),
+        activity_tray_open,
+    );
     let owning_vm_ctx = ctx.build_owning_vm_ctx();
     let railbar_state = RailbarState::new(railbar_ctx);
     let transfer_modal_ctx = manager_props.map(|props| {

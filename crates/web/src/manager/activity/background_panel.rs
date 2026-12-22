@@ -6,11 +6,11 @@ use leptos::prelude::*;
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{IconChevronRight, IconTerminal};
 use crate::manager::time_format::format_elapsed_ms;
+use crate::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
 use crate::styles::RimTone;
 
 use super::filter_bar::TraySearchBar;
 use super::model::{ActivityBackgroundTask, filter_background_tasks};
-use super::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
 
 #[component]
 fn BackgroundTaskRow(

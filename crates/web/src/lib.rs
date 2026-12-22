@@ -57,6 +57,7 @@ mod markdown_html;
 mod mobile_keys;
 mod project_create_fields;
 mod project_display;
+mod scroll_fade;
 mod server_identity;
 mod session_actions;
 mod session_import;
@@ -1780,28 +1781,37 @@ fn install_window_listeners(
     };
 
     let on_keydown = Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
-        if event.key() != "Escape" {
+        if event.default_prevented() || event.key() != "Escape" {
             return;
         }
         if switcher_dialog.get_untracked().is_some() {
+            event.prevent_default();
             switcher_dialog.set(None);
         } else if open_popover.get_untracked() != PopoverKind::None {
+            event.prevent_default();
             set_open_popover.set(PopoverKind::None);
         } else if url_state.with_untracked(|state| state.view != SheetView::None)
             && !project_form_submitting.get_untracked()
         {
+            event.prevent_default();
             set_url_state.update(UrlState::close_sheet);
         }
     });
-    let _key_listener =
-        window.add_event_listener_with_callback("keydown", on_keydown.as_ref().unchecked_ref());
+    if let Err(err) =
+        window.add_event_listener_with_callback("keydown", on_keydown.as_ref().unchecked_ref())
+    {
+        web_sys::console::warn_2(&"window escape listener attach failed".into(), &err);
+    }
     on_keydown.forget();
 
     let on_popstate = Closure::<dyn FnMut()>::new(move || {
         set_url_state.set(UrlState::read_current());
     });
-    let _pop_listener =
-        window.add_event_listener_with_callback("popstate", on_popstate.as_ref().unchecked_ref());
+    if let Err(err) =
+        window.add_event_listener_with_callback("popstate", on_popstate.as_ref().unchecked_ref())
+    {
+        web_sys::console::warn_2(&"window popstate listener attach failed".into(), &err);
+    }
     on_popstate.forget();
 }
 

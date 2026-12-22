@@ -4,19 +4,20 @@ use std::collections::HashMap;
 
 use beamshift_contracts::{
     HarnessId, InvalidHarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole,
-    ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentDto, ManagerSubagentStatus,
-    ManagerToolKind, ManagerToolPresentationDto, ReasoningEffortLevel,
+    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentDto,
+    ManagerSubagentStatus, ManagerToolKind, ManagerToolPresentationDto, ReasoningEffortLevel,
 };
 
 use crate::manager::time_format::format_elapsed_ms;
 
-use super::extract::{extract_background_tasks, partition_subagents};
+use super::extract::{extract_background_tasks, partition_subagents, reconcile_stream_start_times};
 use super::filter_bar::should_show_tray_search;
 use super::model::{
     ActivityConcern, ActivityTrayState, active_concerns, filter_background_tasks, filter_subagents,
 };
-use super::strip::should_show_strip_preview;
-use super::workflow_panel::should_show_workflow_switcher;
+use super::strip::{should_show_strip_preview, strip_button_aria_controls};
+use super::tray::{ACTIVITY_TRAY_PANEL_ID, should_tray_handle_escape};
+use super::workflow_panel::{should_show_workflow_switcher, workflow_panel_labelledby};
 
 fn subagent_with_depth(
     id: i64,
@@ -253,14 +254,45 @@ fn tray_search_bar_and_workflow_switcher_show_only_for_multiple_items() {
     assert!(!should_show_workflow_switcher(1));
     assert!(should_show_workflow_switcher(2));
     assert!(should_show_workflow_switcher(4));
+
+    assert_eq!(workflow_panel_labelledby(0, None), None);
+    assert_eq!(workflow_panel_labelledby(1, Some(10)), None);
+    assert_eq!(
+        workflow_panel_labelledby(2, Some(10)),
+        Some(String::from("bs-wf-tab-10"))
+    );
 }
 
 #[test]
-fn strip_preview_hides_when_segment_is_expanded_or_preview_is_absent() {
+fn strip_preview_and_aria_controls_and_escape_layering_follow_active_state() {
     assert!(should_show_strip_preview(false, true));
     assert!(!should_show_strip_preview(true, true));
     assert!(!should_show_strip_preview(false, false));
     assert!(!should_show_strip_preview(true, false));
+
+    assert_eq!(strip_button_aria_controls(false), None);
+    assert_eq!(
+        strip_button_aria_controls(true),
+        Some(ACTIVITY_TRAY_PANEL_ID)
+    );
+
+    assert_eq!(
+        should_tray_handle_escape(false, Some(ActivityConcern::Background), false, false),
+        Some(ActivityConcern::Background)
+    );
+    assert_eq!(
+        should_tray_handle_escape(true, Some(ActivityConcern::Background), false, false),
+        None
+    );
+    assert_eq!(
+        should_tray_handle_escape(false, Some(ActivityConcern::Background), true, false),
+        None
+    );
+    assert_eq!(
+        should_tray_handle_escape(false, Some(ActivityConcern::Background), false, true),
+        None
+    );
+    assert_eq!(should_tray_handle_escape(false, None, false, false), None);
 }
 
 #[test]
@@ -467,7 +499,7 @@ fn hierarchical_subagent_trees_form_active_workflows_and_drop_finished_trees()
     assert_eq!(wf.phases[1].agents.len(), 2);
     assert_eq!(wf.phases[2].label, "Stage 2");
     assert_eq!(wf.phases[2].agents.len(), 1);
-    assert_eq!(wf.default_phase_index(), 1);
+    assert_eq!(wf.default_phase_index(), 2);
 
     let all_finished = vec![
         subagent(
@@ -673,9 +705,8 @@ fn extracts_only_running_background_tasks_respecting_turn_boundaries_and_turn_ru
         ),
     ];
 
-    let mut stream_starts = HashMap::new();
-    let running_tasks =
-        extract_background_tasks(&blocks, &streaming_tails, true, &mut stream_starts);
+    let stream_starts = HashMap::new();
+    let running_tasks = extract_background_tasks(&blocks, &streaming_tails, true, &stream_starts);
     assert_eq!(
         running_tasks
             .iter()
@@ -695,9 +726,9 @@ fn extracts_only_running_background_tasks_respecting_turn_boundaries_and_turn_ru
     let search_finished = filter_background_tasks(&running_tasks, "clippy");
     assert!(search_finished.is_empty());
 
-    let idle_tasks = extract_background_tasks(&blocks, &streaming_tails, false, &mut stream_starts);
+    let idle_tasks = extract_background_tasks(&blocks, &streaming_tails, false, &stream_starts);
     assert!(idle_tasks.is_empty());
-    assert!(stream_starts.is_empty());
+    assert!(reconcile_stream_start_times(&stream_starts, &idle_tasks).is_empty());
     assert!(active_concerns(0, 0, idle_tasks.len()).is_empty());
 }
 
@@ -721,7 +752,7 @@ fn empty_call_id_ordinal_stays_stable_when_earlier_command_finishes() {
         "cargo test",
         r#"{"command":"cargo test"}"#,
     );
-    let mut starts = HashMap::new();
+    let starts = HashMap::new();
     let before = extract_background_tasks(
         &[
             user_block(1, 1_000, "Run"),
@@ -730,7 +761,7 @@ fn empty_call_id_ordinal_stays_stable_when_earlier_command_finishes() {
         ],
         &[],
         true,
-        &mut starts,
+        &starts,
     );
     assert_eq!(before.len(), 2);
     let second_id_before = before[0].id.clone();
@@ -745,7 +776,7 @@ fn empty_call_id_ordinal_stays_stable_when_earlier_command_finishes() {
         ],
         &[],
         true,
-        &mut starts,
+        &starts,
     );
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].id, second_id_before);
@@ -753,8 +784,99 @@ fn empty_call_id_ordinal_stays_stable_when_earlier_command_finishes() {
 }
 
 #[test]
-fn notification_blocks_act_as_turn_boundaries_for_background_tasks() {
-    let boundaries = [
+fn excludes_shell_control_tools_from_background_tasks() {
+    let blocks = vec![
+        user_block(1, 1_000, "Inspect shells"),
+        tool_call_block(
+            2,
+            1_100,
+            "call-real",
+            "bash",
+            ManagerToolKind::Command,
+            "cargo test",
+            r#"{"command":"cargo test"}"#,
+        ),
+        tool_call_block(
+            3,
+            1_200,
+            "call-kill",
+            "kill_shell",
+            ManagerToolKind::Command,
+            "shell-1",
+            r#"{"shell_id":"shell-1"}"#,
+        ),
+        tool_call_block(
+            4,
+            1_300,
+            "call-output",
+            "bash_output",
+            ManagerToolKind::Command,
+            "shell-1",
+            r#"{"bash_id":"shell-1"}"#,
+        ),
+        tool_call_block(
+            5,
+            1_400,
+            "call-kill-pascal",
+            "KillShell",
+            ManagerToolKind::Command,
+            "shell-2",
+            r#"{"shell_id":"shell-2"}"#,
+        ),
+        tool_call_block(
+            6,
+            1_500,
+            "call-output-pascal",
+            "BashOutput",
+            ManagerToolKind::Command,
+            "shell-2",
+            r#"{"bash_id":"shell-2"}"#,
+        ),
+        tool_call_block(
+            7,
+            1_600,
+            "call-manage",
+            "manage_task",
+            ManagerToolKind::Command,
+            "status",
+            r#"{"Action":"status"}"#,
+        ),
+    ];
+    let streaming_tails = vec![
+        command_stream_tail("s-kill", "call-stream-kill", "kill_shell", "s1", "", 1_700),
+        command_stream_tail("s-out", "call-stream-out", "bash_output", "s1", "", 1_800),
+        command_stream_tail(
+            "s-manage",
+            "call-stream-manage",
+            "manage_task",
+            "list",
+            "",
+            1_850,
+        ),
+        command_stream_tail(
+            "s-real",
+            "call-stream-real",
+            "run_command",
+            "cargo build",
+            r#"{"command":"cargo build"}"#,
+            1_900,
+        ),
+    ];
+
+    let starts = HashMap::new();
+    let tasks = extract_background_tasks(&blocks, &streaming_tails, true, &starts);
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["call-stream-real", "call-real"]
+    );
+}
+
+#[test]
+fn mid_turn_notifications_and_wakes_preserve_unresolved_running_commands() {
+    let mid_turn_events = [
         ManagerBlockDto {
             id: 10,
             created_at: 2_000,
@@ -773,7 +895,7 @@ fn notification_blocks_act_as_turn_boundaries_for_background_tasks() {
                 from_cursor: 1,
                 to_cursor: 2,
                 event_count: 1,
-                markdown: String::from("Updated #202"),
+                markdown: String::from("Updated #287"),
                 delivered_at: 2_000,
             },
         },
@@ -789,13 +911,83 @@ fn notification_blocks_act_as_turn_boundaries_for_background_tasks() {
         },
     ];
 
-    for boundary in boundaries {
+    let starts = HashMap::new();
+    for event_block in mid_turn_events {
+        let initial_blocks = vec![
+            user_block(1, 1_000, "Initial turn"),
+            tool_call_block(
+                2,
+                1_100,
+                "call-before-event",
+                "bash",
+                ManagerToolKind::Command,
+                "cargo check",
+                r#"{"command":"cargo check"}"#,
+            ),
+            tool_call_block(
+                3,
+                1_200,
+                "",
+                "bash",
+                ManagerToolKind::Command,
+                "cargo test",
+                r#"{"command":"cargo test"}"#,
+            ),
+        ];
+        let before = extract_background_tasks(&initial_blocks, &[], true, &starts);
+        assert_eq!(before.len(), 2);
+        let empty_call_id_before = before[0].id.clone();
+
+        let mut after_blocks = initial_blocks;
+        after_blocks.push(event_block);
+        after_blocks.push(tool_call_block(
+            11,
+            2_100,
+            "call-after-event",
+            "bash",
+            ManagerToolKind::Command,
+            "cargo clippy",
+            r#"{"command":"cargo clippy"}"#,
+        ));
+
+        let after = extract_background_tasks(&after_blocks, &[], true, &starts);
+        assert_eq!(
+            after
+                .iter()
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "call-after-event",
+                empty_call_id_before.as_str(),
+                "call-before-event",
+            ]
+        );
+    }
+
+    let terminal_boundaries = [
+        ManagerBlockDto {
+            id: 20,
+            created_at: 2_000,
+            payload: ManagerBlockPayloadDto::Status {
+                kind: ManagerStatusKind::Interrupted,
+                detail: None,
+            },
+        },
+        ManagerBlockDto {
+            id: 20,
+            created_at: 2_000,
+            payload: ManagerBlockPayloadDto::TurnError {
+                message: String::from("Aborted"),
+            },
+        },
+    ];
+    for boundary in terminal_boundaries {
         let blocks = vec![
             user_block(1, 1_000, "Initial turn"),
             tool_call_block(
                 2,
                 1_100,
-                "call-before-boundary",
+                "call-before-interrupt",
                 "bash",
                 ManagerToolKind::Command,
                 "cargo check",
@@ -803,20 +995,164 @@ fn notification_blocks_act_as_turn_boundaries_for_background_tasks() {
             ),
             boundary,
             tool_call_block(
-                11,
+                21,
                 2_100,
-                "call-after-boundary",
+                "call-after-interrupt",
                 "bash",
                 ManagerToolKind::Command,
                 "cargo test",
                 r#"{"command":"cargo test"}"#,
             ),
         ];
-        let mut starts = HashMap::new();
-        let tasks = extract_background_tasks(&blocks, &[], true, &mut starts);
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].id, "call-after-boundary");
+        let tasks = extract_background_tasks(&blocks, &[], true, &starts);
+        assert_eq!(
+            tasks
+                .iter()
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["call-after-interrupt"]
+        );
     }
+}
+
+#[test]
+fn stopped_workflow_agents_do_not_count_as_completed_or_complete_phase()
+-> Result<(), InvalidHarnessId> {
+    let subagents = vec![
+        subagent(
+            100,
+            None,
+            "Orchestrator",
+            "neon",
+            ManagerSubagentStatus::Running,
+            Some("Coordinating stages"),
+            1_000,
+        )?,
+        subagent(
+            101,
+            Some(100),
+            "Cancelled Worker",
+            "opus",
+            ManagerSubagentStatus::Stopped,
+            None,
+            2_000,
+        )?,
+        subagent(
+            102,
+            Some(100),
+            "Done Worker",
+            "helium",
+            ManagerSubagentStatus::Completed,
+            Some("Finished"),
+            2_500,
+        )?,
+    ];
+
+    let part = partition_subagents(&subagents, &|_| String::from("Pi"));
+    assert_eq!(part.workflows.len(), 1);
+    let wf = &part.workflows[0];
+    assert_eq!(wf.total_agents, 3);
+    assert_eq!(wf.completed_agents, 1);
+    assert_eq!(wf.progress_pct(), 33);
+    assert_eq!(wf.phases.len(), 2);
+
+    let stage_one = &wf.phases[1];
+    assert_eq!(stage_one.total_count(), 2);
+    assert_eq!(stage_one.completed_count, 1);
+    assert!(!stage_one.is_complete());
+    Ok(())
+}
+
+#[test]
+fn default_phase_index_prefers_deepest_active_or_failed_phase_over_running_orchestrator()
+-> Result<(), InvalidHarnessId> {
+    let multi_stage = vec![
+        subagent(
+            1,
+            None,
+            "Orchestrator",
+            "neon",
+            ManagerSubagentStatus::Running,
+            Some("Waiting on children"),
+            1_000,
+        )?,
+        subagent(
+            2,
+            Some(1),
+            "Stage 1 Lead",
+            "neon",
+            ManagerSubagentStatus::Running,
+            Some("Running stage 1"),
+            2_000,
+        )?,
+        subagent(
+            3,
+            Some(2),
+            "Stage 2 Runner",
+            "helium",
+            ManagerSubagentStatus::Completed,
+            Some("Done"),
+            3_000,
+        )?,
+    ];
+    let part_stage_1 = partition_subagents(&multi_stage, &|_| String::from("Pi"));
+    assert_eq!(part_stage_1.workflows[0].default_phase_index(), 1);
+
+    let deepest_running = vec![
+        subagent(
+            1,
+            None,
+            "Orchestrator",
+            "neon",
+            ManagerSubagentStatus::Running,
+            Some("Waiting on children"),
+            1_000,
+        )?,
+        subagent(
+            2,
+            Some(1),
+            "Stage 1 Lead",
+            "neon",
+            ManagerSubagentStatus::Running,
+            Some("Waiting on stage 2"),
+            2_000,
+        )?,
+        subagent(
+            3,
+            Some(2),
+            "Stage 2 Runner",
+            "helium",
+            ManagerSubagentStatus::Running,
+            Some("Executing"),
+            3_000,
+        )?,
+    ];
+    let part_stage_2 = partition_subagents(&deepest_running, &|_| String::from("Pi"));
+    assert_eq!(part_stage_2.workflows[0].default_phase_index(), 2);
+
+    let only_root_running = vec![
+        subagent(
+            1,
+            None,
+            "Orchestrator",
+            "neon",
+            ManagerSubagentStatus::Running,
+            Some("Wrapping up"),
+            1_000,
+        )?,
+        subagent(
+            2,
+            Some(1),
+            "Stage 1 Lead",
+            "neon",
+            ManagerSubagentStatus::Completed,
+            Some("Done"),
+            2_000,
+        )?,
+    ];
+    let part_root = partition_subagents(&only_root_running, &|_| String::from("Pi"));
+    assert_eq!(part_root.workflows[0].default_phase_index(), 0);
+    Ok(())
 }
 
 #[test]
@@ -832,15 +1168,13 @@ fn preserves_monotonic_streaming_start_time_and_stable_empty_call_id() {
         r#"{"command":"cargo"}"#,
         5_000,
     )];
-    let tasks_chunk_1 = extract_background_tasks(
-        &[turn_start.clone()],
-        &first_chunk,
-        true,
-        &mut stream_starts,
-    );
+    let tasks_chunk_1 =
+        extract_background_tasks(&[turn_start.clone()], &first_chunk, true, &stream_starts);
+    stream_starts = reconcile_stream_start_times(&stream_starts, &tasks_chunk_1);
     assert_eq!(tasks_chunk_1.len(), 1);
     let streaming_id = tasks_chunk_1[0].id.clone();
     assert_eq!(tasks_chunk_1[0].started_at_ms, 5_000);
+    assert_eq!(stream_starts.get(&streaming_id), Some(&5_000));
 
     let second_chunk = vec![command_stream_tail(
         "s-1",
@@ -850,12 +1184,9 @@ fn preserves_monotonic_streaming_start_time_and_stable_empty_call_id() {
         r#"{"command":"cargo test -p beamshift-web"}"#,
         8_500,
     )];
-    let tasks_chunk_2 = extract_background_tasks(
-        &[turn_start.clone()],
-        &second_chunk,
-        true,
-        &mut stream_starts,
-    );
+    let tasks_chunk_2 =
+        extract_background_tasks(&[turn_start.clone()], &second_chunk, true, &stream_starts);
+    stream_starts = reconcile_stream_start_times(&stream_starts, &tasks_chunk_2);
     assert_eq!(tasks_chunk_2.len(), 1);
     assert_eq!(tasks_chunk_2[0].id, streaming_id);
     assert_eq!(tasks_chunk_2[0].started_at_ms, 5_000);
@@ -873,18 +1204,16 @@ fn preserves_monotonic_streaming_start_time_and_stable_empty_call_id() {
         &[turn_start.clone(), committed_block.clone()],
         &second_chunk,
         true,
-        &mut stream_starts,
+        &stream_starts,
     );
+    stream_starts = reconcile_stream_start_times(&stream_starts, &tasks_overlap);
     assert_eq!(tasks_overlap.len(), 1);
     assert_eq!(tasks_overlap[0].id, streaming_id);
     assert!(stream_starts.is_empty());
 
-    let tasks_committed = extract_background_tasks(
-        &[turn_start, committed_block],
-        &[],
-        true,
-        &mut stream_starts,
-    );
+    let tasks_committed =
+        extract_background_tasks(&[turn_start, committed_block], &[], true, &stream_starts);
+    stream_starts = reconcile_stream_start_times(&stream_starts, &tasks_committed);
     assert_eq!(tasks_committed.len(), 1);
     assert_eq!(tasks_committed[0].id, streaming_id);
     assert!(stream_starts.is_empty());
@@ -913,8 +1242,8 @@ fn preserves_multiline_command_line_in_full_command_while_keeping_single_line_su
             &serde_json::json!({ "CommandLine": multiline }).to_string(),
         ),
     ];
-    let mut starts = HashMap::new();
-    let tasks = extract_background_tasks(&blocks, &[], true, &mut starts);
+    let starts = HashMap::new();
+    let tasks = extract_background_tasks(&blocks, &[], true, &starts);
     assert_eq!(tasks.len(), 1);
     assert_eq!(
         tasks[0].command,

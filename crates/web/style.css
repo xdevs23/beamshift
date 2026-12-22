@@ -1532,7 +1532,7 @@ body[data-dragging-project] * {
   }
 
   .bs-gauge-pill {
-    @apply inline-flex items-center justify-center h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-text-muted bg-dock-seg-well;
+    @apply inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-text-muted bg-dock-seg-well;
     box-shadow: inset 0 0 0 1px var(--border);
   }
   .bs-gauge-pill.is-info {

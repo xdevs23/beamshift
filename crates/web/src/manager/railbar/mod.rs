@@ -90,6 +90,13 @@ pub(super) struct RailbarActions {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct RailbarOverlayCtx {
+    pub(super) composer_popover: RwSignal<ComposerPopover>,
+    pub(super) stop_vm_confirm_open: RwSignal<bool>,
+    pub(super) activity_tray_open: Memo<bool>,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct RailbarCtx {
     pub(super) role: ChatSurfaceRole,
     pub(super) project_id: Memo<String>,
@@ -102,7 +109,7 @@ pub(super) struct RailbarCtx {
     pub(super) active_chat_load_error: Memo<Option<String>>,
     pub(super) schedules: Option<SchedulesControlCtx>,
     pub(super) session_controls: StoredValue<Option<CodingSessionControlsCtx>>,
-    pub(super) composer_popover: RwSignal<ComposerPopover>,
+    pub(super) overlays: StoredValue<RailbarOverlayCtx>,
     pub(super) toggling_board_notifications_id: Memo<Option<i64>>,
     pub(super) deleting_conversation_ids: Memo<HashSet<i64>>,
     pub(super) transferring_conversation_id: Memo<Option<i64>>,
@@ -167,6 +174,10 @@ impl RailbarCtx {
 
     pub(super) fn session_controls(self) -> Option<CodingSessionControlsCtx> {
         self.session_controls.get_value()
+    }
+
+    pub(super) fn overlays(self) -> RailbarOverlayCtx {
+        self.overlays.get_value()
     }
 }
 

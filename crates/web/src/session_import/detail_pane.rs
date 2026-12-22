@@ -13,7 +13,7 @@ use crate::icons::{
     IconAlertCircle, IconArrowDown, IconArrowLeft, IconArrowUpRight, IconCheck, IconCircleCheck,
     IconClose, IconCopy, IconGitBranch, IconGitFork,
 };
-use crate::manager::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
+use crate::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
 use crate::session_import::logic::{
     PrimaryImportCta, format_turn_count_header, format_updated_phrase, import_mode_hint,
     primary_import_cta, session_display_title, short_session_id,

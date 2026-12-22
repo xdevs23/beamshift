@@ -6,10 +6,10 @@ use leptos::html;
 use leptos::prelude::*;
 
 use crate::manager::subagents::CompactSubagentCard;
+use crate::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
 
 use super::filter_bar::TraySearchBar;
 use super::model::{ActivitySubagentItem, filter_subagents};
-use super::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
 
 #[component]
 pub fn SubagentTrayPanel(

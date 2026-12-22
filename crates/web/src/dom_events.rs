@@ -20,6 +20,13 @@ fn prefers_reduced_motion() -> bool {
         .is_some_and(|list| list.matches())
 }
 
+pub fn has_open_modal_dialog() -> bool {
+    web_sys::window()
+        .and_then(|win| win.document())
+        .and_then(|doc| doc.query_selector("[role='dialog']").ok().flatten())
+        .is_some()
+}
+
 pub fn update_rim_pointer(event: &PointerEvent) {
     if prefers_reduced_motion() {
         return;

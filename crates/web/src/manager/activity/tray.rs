@@ -7,12 +7,29 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{EventTarget, KeyboardEvent};
 
+use crate::dom_events::has_open_modal_dialog;
+
 use super::background_panel::BackgroundTrayPanel;
 use super::model::{
     ActivityBackgroundTask, ActivityConcern, ActivitySubagentItem, ActivityWorkflow,
 };
 use super::subagent_panel::SubagentTrayPanel;
 use super::workflow_panel::WorkflowTrayPanel;
+
+pub(super) const ACTIVITY_TRAY_PANEL_ID: &str = "bs-activity-tray-panel";
+
+#[must_use]
+pub(super) const fn should_tray_handle_escape(
+    default_prevented: bool,
+    open_concern: Option<ActivityConcern>,
+    higher_layer_open: bool,
+    modal_dialog_open: bool,
+) -> Option<ActivityConcern> {
+    if default_prevented || higher_layer_open || modal_dialog_open {
+        return None;
+    }
+    open_concern
+}
 
 struct TrayEscapeGuard {
     target: EventTarget,
@@ -32,20 +49,24 @@ impl Drop for TrayEscapeGuard {
 
 fn attach_tray_escape_listener(
     open_concern: Memo<Option<ActivityConcern>>,
-    drawer_open: Memo<bool>,
-    on_close: Callback<()>,
+    higher_layer_open: Memo<bool>,
+    on_close: Callback<ActivityConcern>,
 ) -> Option<TrayEscapeGuard> {
     let window = web_sys::window()?;
     let target: EventTarget = window.into();
     let callback = Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
-        if event.default_prevented() || event.key() != "Escape" {
+        if event.key() != "Escape" {
             return;
         }
-        let tray_open = open_concern.try_get_untracked().flatten().is_some();
-        let any_drawer = drawer_open.try_get_untracked().unwrap_or(false);
-        if tray_open && !any_drawer {
+        let target_concern = should_tray_handle_escape(
+            event.default_prevented(),
+            open_concern.try_get_untracked().flatten(),
+            higher_layer_open.try_get_untracked().unwrap_or(false),
+            has_open_modal_dialog(),
+        );
+        if let Some(concern) = target_concern {
             event.prevent_default();
-            on_close.run(());
+            on_close.run(concern);
         }
     });
     match target.add_event_listener_with_callback("keydown", callback.as_ref().unchecked_ref()) {
@@ -60,7 +81,7 @@ fn attach_tray_escape_listener(
 #[component]
 pub fn ActivityTray(
     open_concern: Memo<Option<ActivityConcern>>,
-    drawer_open: Memo<bool>,
+    higher_layer_open: Memo<bool>,
     standalone_subagents: Memo<Vec<ActivitySubagentItem>>,
     workflows: Memo<Vec<ActivityWorkflow>>,
     background_tasks: Memo<Vec<ActivityBackgroundTask>>,
@@ -69,7 +90,7 @@ pub fn ActivityTray(
     on_inspect_subagent: Callback<i64>,
     on_stop_subagent: Callback<i64>,
     on_inspect_background: Callback<String>,
-    on_close: Callback<()>,
+    on_close: Callback<ActivityConcern>,
 ) -> impl IntoView {
     let listener = StoredValue::new_local(Option::<TrayEscapeGuard>::None);
 
@@ -78,7 +99,7 @@ pub fn ActivityTray(
         if is_open && listener.with_value(Option::is_none) {
             listener.set_value(attach_tray_escape_listener(
                 open_concern,
-                drawer_open,
+                higher_layer_open,
                 on_close,
             ));
         } else if !is_open && listener.with_value(Option::is_some) {
@@ -96,6 +117,7 @@ pub fn ActivityTray(
             open_concern.get().map(|concern| {
                 view! {
                     <div
+                        id=ACTIVITY_TRAY_PANEL_ID
                         class="border-b border-divider flex-[0_1_auto] min-h-0 flex flex-col overflow-hidden"
                         role="region"
                         aria-label=format!("{} tray", concern.label())

@@ -64,7 +64,10 @@ pub(in crate::manager) fn StageUtilityBar(
         if let Some(session_controls) = ctx.session_controls() {
             session_controls.worktree_menu_open.set(false);
         }
-        close_siblings_for_stop_vm(ctx.schedules.map(|s| s.open), ctx.composer_popover);
+        close_siblings_for_stop_vm(
+            ctx.schedules.map(|s| s.open),
+            ctx.overlays().composer_popover,
+        );
     });
 
     view! {
@@ -76,7 +79,7 @@ pub(in crate::manager) fn StageUtilityBar(
                 if let Some(session_controls) = ctx.session_controls() {
                     session_controls.worktree_menu_open.set(false);
                 }
-                ctx.composer_popover.set(ComposerPopover::None);
+                ctx.overlays().composer_popover.set(ComposerPopover::None);
             }
         >
             <StageTitleHeader
@@ -335,7 +338,7 @@ fn StageTitleHeader(
                                         session_controls.worktree_menu_open.set(false);
                                     }
                                     confirm_vm_open.set(false);
-                                    ctx.composer_popover.set(ComposerPopover::None);
+                                    ctx.overlays().composer_popover.set(ComposerPopover::None);
                                     state.mobile_drawer_open.update(|open| *open = !*open);
                                 }
                             >
@@ -586,7 +589,7 @@ fn BoardNotificationsToggle(
                         schedules.open.set(false);
                     }
                     confirm_vm_open.set(false);
-                    ctx.composer_popover.set(ComposerPopover::None);
+                    ctx.overlays().composer_popover.set(ComposerPopover::None);
                     if let Some((cid, enabled)) = active_state.get_untracked() {
                         ctx.actions()
                             .on_toggle_board_notifications

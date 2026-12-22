@@ -45,7 +45,7 @@ pub fn attach_window_escape(on_close: Callback<()>) {
     let guard = web_sys::window().and_then(|window| {
         let target: EventTarget = window.into();
         let callback = Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
-            if event.key() == "Escape" {
+            if !event.default_prevented() && event.key() == "Escape" {
                 event.prevent_default();
                 event.stop_propagation();
                 on_close.run(());

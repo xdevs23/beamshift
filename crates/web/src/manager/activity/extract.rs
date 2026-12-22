@@ -4,17 +4,48 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use beamshift_contracts::{
-    HarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerStreamKind, ManagerStreamingTailDto,
-    ManagerSubagentDto, ManagerSubagentStatus, ManagerToolKind, first_non_empty_line,
+    HarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole, ManagerStatusKind,
+    ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentDto, ManagerSubagentStatus,
+    ManagerToolKind, first_non_empty_line,
 };
 
-use crate::manager::spine::{BlockOutcomeIndex, is_turn_boundary_block};
+use crate::manager::spine::BlockOutcomeIndex;
 use crate::manager::tool_view::extract_command_from_input;
 
 use super::model::{
     ActivityBackgroundTask, ActivitySubagentItem, ActivityWorkflow, SubagentPartition,
     WorkflowPhase, sort_subagent_items,
 };
+
+fn is_shell_control_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.trim(),
+        "kill_shell" | "KillShell" | "bash_output" | "BashOutput" | "manage_task" | "ManageTask"
+    )
+}
+
+#[must_use]
+pub(super) fn is_background_command_tool(kind: ManagerToolKind, tool_name: &str) -> bool {
+    kind == ManagerToolKind::Command && !is_shell_control_tool(tool_name)
+}
+
+fn is_background_turn_boundary(payload: &ManagerBlockPayloadDto) -> bool {
+    matches!(
+        payload,
+        ManagerBlockPayloadDto::Text {
+            role: ManagerRole::User,
+            ..
+        } | ManagerBlockPayloadDto::Attachment {
+            role: ManagerRole::User,
+            ..
+        } | ManagerBlockPayloadDto::SlashCommand { .. }
+            | ManagerBlockPayloadDto::Status {
+                kind: ManagerStatusKind::Interrupted,
+                ..
+            }
+            | ManagerBlockPayloadDto::TurnError { .. }
+    )
+}
 
 fn resolve_command_strings(
     presentation_summary: &str,
@@ -81,7 +112,7 @@ fn collect_block_background_tasks<'a>(
         else {
             continue;
         };
-        if presentation.kind != ManagerToolKind::Command {
+        if !is_background_command_tool(presentation.kind, name) {
             continue;
         }
         if !call_id.is_empty() {
@@ -144,11 +175,9 @@ fn matches_unresolved_empty_call(
 fn append_stream_background_tasks(
     streaming_tails: &[ManagerStreamingTailDto],
     active_turn_anchor: i64,
-    stream_start_times: &mut HashMap<String, i64>,
+    stream_start_times: &HashMap<String, i64>,
     extraction: &mut BlockExtraction<'_>,
 ) {
-    let mut active_stream_keys = HashSet::<String>::new();
-
     for tail in streaming_tails {
         let ManagerStreamKind::ToolCall {
             call_id,
@@ -158,7 +187,7 @@ fn append_stream_background_tasks(
         else {
             continue;
         };
-        if presentation.kind != ManagerToolKind::Command {
+        if !is_background_command_tool(presentation.kind, name) {
             continue;
         }
         if !call_id.is_empty() && extraction.seen_calls.contains(call_id.as_str()) {
@@ -188,10 +217,10 @@ fn append_stream_background_tasks(
         } else {
             call_id.clone()
         };
-        active_stream_keys.extend(std::iter::once(id.clone()));
-        let started_at_ms = *stream_start_times
-            .entry(id.clone())
-            .or_insert(tail.updated_at);
+        let started_at_ms = stream_start_times
+            .get(&id)
+            .copied()
+            .unwrap_or(tail.updated_at);
         extraction.tasks.push(ActivityBackgroundTask {
             id,
             block_id: None,
@@ -201,8 +230,24 @@ fn append_stream_background_tasks(
             started_at_ms,
         });
     }
+}
 
-    stream_start_times.retain(|key, _| active_stream_keys.contains(key));
+#[must_use]
+pub fn reconcile_stream_start_times(
+    previous: &HashMap<String, i64>,
+    tasks: &[ActivityBackgroundTask],
+) -> HashMap<String, i64> {
+    let mut next = HashMap::new();
+    for task in tasks {
+        if task.block_id.is_none() {
+            let started_at = previous
+                .get(&task.id)
+                .copied()
+                .unwrap_or(task.started_at_ms);
+            next.extend(std::iter::once((task.id.clone(), started_at)));
+        }
+    }
+    next
 }
 
 #[must_use]
@@ -210,16 +255,15 @@ pub fn extract_background_tasks(
     blocks: &[ManagerBlockDto],
     streaming_tails: &[ManagerStreamingTailDto],
     is_turn_running: bool,
-    stream_start_times: &mut HashMap<String, i64>,
+    stream_start_times: &HashMap<String, i64>,
 ) -> Vec<ActivityBackgroundTask> {
     if !is_turn_running {
-        stream_start_times.clear();
         return Vec::new();
     }
     let outcomes = BlockOutcomeIndex::from_blocks(blocks);
     let active_turn_start = blocks
         .iter()
-        .rposition(|block| is_turn_boundary_block(&block.payload))
+        .rposition(|block| is_background_turn_boundary(&block.payload))
         .unwrap_or(0);
     let active_turn_anchor = blocks
         .get(active_turn_start)
@@ -301,12 +345,7 @@ fn build_workflow_tree(
         sort_subagent_items(&mut agents);
         let completed_count = agents
             .iter()
-            .filter(|item| {
-                matches!(
-                    item.status,
-                    ManagerSubagentStatus::Completed | ManagerSubagentStatus::Stopped
-                )
-            })
+            .filter(|item| item.status == ManagerSubagentStatus::Completed)
             .count();
         let running_count = agents
             .iter()

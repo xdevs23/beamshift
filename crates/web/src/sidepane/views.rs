@@ -31,12 +31,14 @@ pub fn GlobalSidepane(sidepane: SidepaneCtx) -> impl IntoView {
             aria-hidden=move || if sidepane.is_open() { "false" } else { "true" }
             on:click=move |_| sidepane.close_menu()
             on:keydown=move |event: KeyboardEvent| {
-                if event.key() != "Escape" {
+                if event.default_prevented() || event.key() != "Escape" {
                     return;
                 }
                 if sidepane.menu.get_untracked() != BoardMenu::None {
+                    event.prevent_default();
                     sidepane.close_menu();
                 } else if sidepane.is_open() {
+                    event.prevent_default();
                     sidepane.collapse();
                 }
             }

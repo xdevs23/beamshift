@@ -7,7 +7,7 @@ use leptos::prelude::*;
 use crate::dom_events::update_rim_pointer;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{IconAlertCircle, IconCircleCheck, IconRefreshCw, IconTerminal};
-use crate::manager::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
+use crate::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
 use crate::session_import::logic::{
     ListPaneEmptyState, SessionKey, format_relative_age, group_sessions_by_recency,
     resolve_list_pane_empty_state, session_display_title,

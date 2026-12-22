@@ -9,9 +9,9 @@ use web_sys::{HtmlElement, KeyboardEvent};
 
 use crate::icons::IconCheck;
 use crate::manager::subagents::CompactSubagentCard;
+use crate::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
 
 use super::model::{ActivitySubagentItem, ActivityWorkflow};
-use super::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
 
 const WORKFLOW_PANEL_ID: &str = "bs-activity-workflow-panel";
 const PHASE_PANEL_ID: &str = "bs-activity-phase-panel";
@@ -145,6 +145,17 @@ fn WorkflowSwitcherTab(
 #[must_use]
 pub(super) const fn should_show_workflow_switcher(workflow_count: usize) -> bool {
     workflow_count > 1
+}
+
+#[must_use]
+pub(super) fn workflow_panel_labelledby(
+    workflow_count: usize,
+    active_workflow_id: Option<i64>,
+) -> Option<String> {
+    should_show_workflow_switcher(workflow_count)
+        .then_some(active_workflow_id)
+        .flatten()
+        .map(workflow_tab_id)
 }
 
 #[component]
@@ -442,10 +453,10 @@ pub fn WorkflowTrayPanel(
     });
     let has_switcher = Memo::new(move |_| should_show_workflow_switcher(workflows.with(Vec::len)));
     let active_wf_tab_id = move || {
-        has_switcher
-            .get()
-            .then(|| active_workflow.with(|cur| cur.as_ref().map(|wf| workflow_tab_id(wf.root_id))))
-            .flatten()
+        workflow_panel_labelledby(
+            workflows.with(Vec::len),
+            active_workflow.with(|cur| cur.as_ref().map(|wf| wf.root_id)),
+        )
     };
     let active_phase_tab_id = Memo::new(move |_| {
         let idx = active_phase_idx.get();

@@ -138,7 +138,7 @@ impl WorkflowPhase {
 
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        !self.agents.is_empty() && self.running_count == 0 && self.failed_count == 0
+        !self.agents.is_empty() && self.completed_count == self.agents.len()
     }
 }
 
@@ -173,7 +173,7 @@ impl ActivityWorkflow {
         if let Some(idx) = self
             .phases
             .iter()
-            .position(|phase| phase.running_count > 0 || phase.failed_count > 0)
+            .rposition(|phase| phase.running_count > 0 || phase.failed_count > 0)
         {
             return idx;
         }

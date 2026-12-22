@@ -10,12 +10,12 @@ use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
 #[cfg(feature = "terminal-session-import")]
 use beamshift_harness::TerminalSessionStore;
 use beamshift_harness::{
-    BoxFuture, ChildProcess, CompactSupport, DriverError, DriverTurnEvent, ForkSupport,
-    HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
-    HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments,
-    SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession, SteerTurnRequest,
-    TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text,
-    format_slash_command_prompt, normalize_slash_commands, parse_effort_token,
+    BoxFuture, CancelSessionPolicy, ChildProcess, CompactSupport, DriverError, DriverTurnEvent,
+    ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver,
+    HarnessEntrypoint, HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle,
+    PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
+    SteerTurnRequest, TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env,
+    compose_turn_text, format_slash_command_prompt, normalize_slash_commands, parse_effort_token,
     pick_preferred_effort, prepare_turn_attachments, reply_oneshot, resolve_harness_program,
     resolve_mcp_config_path, sort_and_dedup_efforts, validate_advertised_command,
 };
@@ -67,6 +67,7 @@ pub const CC_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         image_prompt_support: ImagePromptSupport::Always,
         loads_guest_vm_prompt_natively: false,
         supports_mid_turn_steer: true,
+        cancel_session_policy: CancelSessionPolicy::KeepSession,
     },
 };
 

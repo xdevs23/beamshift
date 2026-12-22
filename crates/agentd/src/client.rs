@@ -723,11 +723,11 @@ mod tests {
     use beamshift_agent_protocol::StartSessionSpec;
     use beamshift_contracts::ReasoningEffortLevel;
     use beamshift_harness::{
-        BoxFuture, CompactSupport, DriverError, ForkSupport, HarnessCapabilities,
-        HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessId, HarnessLayer,
-        HarnessLayerError, HarnessManifest, HarnessManifestEntry, HarnessManifestError,
-        HarnessModel, ImagePromptSupport, InvalidHarnessId, SessionStartSpec, StartedSession,
-        TurnEventSink, resolve_harness_program,
+        BoxFuture, CancelSessionPolicy, CompactSupport, DriverError, ForkSupport,
+        HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessId,
+        HarnessLayer, HarnessLayerError, HarnessManifest, HarnessManifestEntry,
+        HarnessManifestError, HarnessModel, ImagePromptSupport, InvalidHarnessId, SessionStartSpec,
+        StartedSession, TurnEventSink, resolve_harness_program,
     };
     use beamshift_registry::Registry;
 
@@ -825,6 +825,7 @@ mod tests {
         image_prompt_support: ImagePromptSupport::Unsupported,
         loads_guest_vm_prompt_natively: false,
         supports_mid_turn_steer: false,
+        cancel_session_policy: CancelSessionPolicy::KeepSession,
     };
 
     const FIRST_DESC: HarnessDescriptor = HarnessDescriptor {

@@ -662,6 +662,7 @@ async fn resume_subagent_turn(
             &turn_id,
             after_seq,
             ctx.cancel,
+            &manager.detach_signal,
         ) => outcome,
     };
 
@@ -1120,7 +1121,7 @@ async fn stream_subagent_turn_events_with_state(
                 break;
             }
             () = manager.detach_signal.cancelled() => {
-                manager.agentd.unsubscribe_turn(ctx.peer_id, ctx.session_key, turn_id);
+                manager.agentd.detach_turn(ctx.peer_id, ctx.session_key, turn_id);
                 state.detached_for_shutdown = true;
                 break;
             }
@@ -1273,6 +1274,8 @@ async fn apply_subagent_turn_event(
         }
         HarnessTurnEvent::SessionUpdated { .. }
         | HarnessTurnEvent::CommandOutput { .. }
+        | HarnessTurnEvent::TurnWaitingForBackground
+        | HarnessTurnEvent::TurnResumedFromBackground
         | HarnessTurnEvent::TurnCompleted { .. }
         | HarnessTurnEvent::TurnFailed { .. } => false,
     }
@@ -1395,6 +1398,8 @@ async fn apply_subagent_tool_event(
         | HarnessTurnEvent::ContextCompacted { .. }
         | HarnessTurnEvent::CommandOutput { .. }
         | HarnessTurnEvent::SessionUpdated { .. }
+        | HarnessTurnEvent::TurnWaitingForBackground
+        | HarnessTurnEvent::TurnResumedFromBackground
         | HarnessTurnEvent::TurnCompleted { .. }
         | HarnessTurnEvent::TurnFailed { .. } => false,
     }

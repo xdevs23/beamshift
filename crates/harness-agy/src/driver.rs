@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,13 +12,13 @@ use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
 #[cfg(feature = "terminal-session-import")]
 use beamshift_harness::TerminalSessionStore;
 use beamshift_harness::{
-    BoxFuture, ChildProcess, CompactSupport, DriverError, DriverTurnEvent, ForkSupport,
-    HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
-    HarnessId, HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle,
-    PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
-    SteerTurnRequest, TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env,
-    compose_turn_text, format_slash_command_prompt, inject_beamshift_mcp_config_env,
-    is_beamshift_mcp_server_entry, is_beamshift_mcp_server_name,
+    BoxFuture, CancelSessionPolicy, ChildProcess, CompactSupport, DriverError, DriverTurnEvent,
+    ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver,
+    HarnessEntrypoint, HarnessId, HarnessManifest, HarnessModel, ImagePromptSupport,
+    LiveSessionHandle, PreparedTurnAttachments, SessionCommand, SessionStartSpec,
+    SlashCommandRequest, StartedSession, SteerTurnRequest, TurnEventSink, TurnRequest,
+    apply_beamshift_mcp_config_env, compose_turn_text, format_slash_command_prompt,
+    inject_beamshift_mcp_config_env, is_beamshift_mcp_server_entry, is_beamshift_mcp_server_name,
     is_scoped_beamshift_mcp_server_name, normalize_slash_commands, parse_effort_token,
     pick_preferred_effort, prepare_turn_attachments, reply_oneshot, resolve_harness_program,
     resolve_mcp_config_path, scoped_beamshift_mcp_server_name, sort_and_dedup_efforts,
@@ -60,11 +62,14 @@ pub const AGY_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         image_prompt_support: ImagePromptSupport::Negotiated,
         loads_guest_vm_prompt_natively: true,
         supports_mid_turn_steer: true,
+        cancel_session_policy: CancelSessionPolicy::RecycleSession,
     },
 };
 
 const AGY_COMPACT_PREFIX: &str = "Do not call any tools or run commands. Output only the summary.";
 const AGY_COMPACT_DEFAULT_TASK: &str = "Summarize this conversation concisely for handoff.";
+const MIN_EAGER_MCP_AGY_VERSION: (u64, u64, u64) = (1, 5, 26);
+const OUT_OF_TURN_ID_PREFIX: &str = "agy-oob-";
 
 #[derive(Debug, Clone, Copy)]
 pub struct AgyDriver;
@@ -184,14 +189,44 @@ struct EmptyObject {}
 #[serde(rename_all = "camelCase")]
 struct InitializeResult {
     #[serde(default)]
-    agent_capabilities: AgentCapabilities,
+    agent_info: Option<Value>,
+    #[serde(default)]
+    agent_capabilities: Option<Value>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentInfo {
+    #[serde(default)]
+    version: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AgentCapabilities {
     #[serde(default)]
-    prompt_capabilities: PromptCapabilities,
+    prompt_capabilities: Option<Value>,
+    #[serde(default, rename = "_meta")]
+    meta: Option<Value>,
+}
+
+#[derive(Default, Deserialize)]
+struct AgentCapabilitiesMeta {
+    #[serde(default)]
+    antigravity: Option<AntigravityCapabilitiesMeta>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AntigravityCapabilitiesMeta {
+    #[serde(default)]
+    system_prompt: Option<SystemPromptCapabilityMeta>,
+}
+
+#[derive(Default, Deserialize)]
+struct SystemPromptCapabilityMeta {
+    #[serde(default)]
+    append: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -201,13 +236,89 @@ struct PromptCapabilities {
     image: bool,
 }
 
-fn parse_supports_image_prompt(init_result: &Value) -> bool {
-    match serde_json::from_value::<InitializeResult>(init_result.clone()) {
-        Ok(parsed) => parsed.agent_capabilities.prompt_capabilities.image,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AgyInitCapabilities {
+    supports_image_prompt: bool,
+    supports_eager_mcp_servers: bool,
+    supports_system_prompt_append: bool,
+}
+
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    raw.split(|ch: char| !ch.is_ascii_digit() && ch != '.')
+        .find_map(|token| {
+            let segments: Vec<&str> = token.split('.').collect();
+            segments.windows(3).find_map(|window| {
+                let major = window[0].parse::<u64>().ok()?;
+                let minor = window[1].parse::<u64>().ok()?;
+                let patch = window[2].parse::<u64>().ok()?;
+                Some((major, minor, patch))
+            })
+        })
+}
+
+fn parse_init_capabilities(init_result: &Value) -> AgyInitCapabilities {
+    let parsed = match serde_json::from_value::<InitializeResult>(init_result.clone()) {
+        Ok(parsed) => parsed,
         Err(err) => {
-            debug!(error = %err, "failed to parse agy initialize agentCapabilities; defaulting image support to false");
-            false
+            debug!(error = %err, "failed to parse agy initialize result; using default capabilities");
+            return AgyInitCapabilities {
+                supports_image_prompt: false,
+                supports_eager_mcp_servers: false,
+                supports_system_prompt_append: true,
+            };
         }
+    };
+    let version = parsed
+        .agent_info
+        .and_then(|value| match serde_json::from_value::<AgentInfo>(value) {
+            Ok(info) => info.version,
+            Err(err) => {
+                debug!(error = %err, "failed to parse agy initialize agentInfo");
+                None
+            }
+        })
+        .as_deref()
+        .and_then(parse_semver_triple);
+    let agent_capabilities =
+        parsed.agent_capabilities.and_then(|value| {
+            match serde_json::from_value::<AgentCapabilities>(value) {
+                Ok(caps) => Some(caps),
+                Err(err) => {
+                    debug!(error = %err, "failed to parse agy initialize agentCapabilities");
+                    None
+                }
+            }
+        });
+    let supports_image_prompt = agent_capabilities
+        .as_ref()
+        .and_then(|caps| caps.prompt_capabilities.clone())
+        .and_then(
+            |value| match serde_json::from_value::<PromptCapabilities>(value) {
+                Ok(prompt_caps) => Some(prompt_caps.image),
+                Err(err) => {
+                    debug!(error = %err, "failed to parse agy initialize promptCapabilities");
+                    None
+                }
+            },
+        )
+        .unwrap_or(false);
+    let supports_system_prompt_append = agent_capabilities.and_then(|caps| caps.meta).and_then(
+        |value| match serde_json::from_value::<AgentCapabilitiesMeta>(value) {
+            Ok(meta) => meta
+                .antigravity
+                .and_then(|agy| agy.system_prompt)
+                .and_then(|sp| sp.append),
+            Err(err) => {
+                debug!(error = %err, "failed to parse agy initialize agentCapabilities._meta");
+                None
+            }
+        },
+    ) != Some(false);
+    AgyInitCapabilities {
+        supports_image_prompt,
+        supports_eager_mcp_servers: version
+            .is_some_and(|triple| triple >= MIN_EAGER_MCP_AGY_VERSION),
+        supports_system_prompt_append,
     }
 }
 
@@ -238,7 +349,10 @@ struct AcpSessionMeta {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AntigravityMeta {
-    system_prompt: SystemPromptMeta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_prompt: Option<SystemPromptMeta>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    eager_mcp_servers: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -402,13 +516,68 @@ struct SessionForkResult {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionUpdateParams {
+    #[serde(default)]
+    session_id: Option<String>,
     update: SessionUpdateBody,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SessionUpdateKind {
+    AgentMessageChunk,
+    AgentThoughtChunk,
+    UserMessageChunk,
+    ToolCall,
+    ToolCallUpdate,
+    UsageUpdate,
+    StateUpdate,
+    AvailableCommandsUpdate,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AcpSessionState {
+    Running,
+    Idle,
+    RequiresAction,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum AcpBackgroundItems {
+    #[default]
+    Absent,
+    Present(usize),
+    Malformed,
+}
+
+fn deserialize_background_items<'de, D>(deserializer: D) -> Result<AcpBackgroundItems, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(AcpBackgroundItems::Absent);
+    }
+    match serde_json::from_value::<Vec<serde::de::IgnoredAny>>(value) {
+        Ok(items) => Ok(AcpBackgroundItems::Present(items.len())),
+        Err(err) => {
+            debug!(
+                error = %err,
+                "ignoring malformed agy state_update background payload"
+            );
+            Ok(AcpBackgroundItems::Malformed)
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionUpdateBody {
-    session_update: String,
+    session_update: SessionUpdateKind,
     #[serde(default)]
     content: Option<Value>,
     #[serde(default)]
@@ -425,6 +594,10 @@ struct SessionUpdateBody {
     raw_output: Option<Value>,
     #[serde(default)]
     available_commands: Option<Vec<AcpAvailableCommand>>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    state: Option<AcpSessionState>,
+    #[serde(default, deserialize_with = "deserialize_background_items")]
+    background: AcpBackgroundItems,
 }
 
 #[derive(Deserialize)]
@@ -456,7 +629,7 @@ fn parse_acp_available_commands(commands: Vec<AcpAvailableCommand>) -> Vec<Slash
 
 fn extract_available_commands_update(params: &Value) -> Option<Vec<SlashCommandDescriptor>> {
     let parsed: SessionUpdateParams = serde_json::from_value(params.clone()).ok()?;
-    if parsed.update.session_update != "available_commands_update" {
+    if parsed.update.session_update != SessionUpdateKind::AvailableCommandsUpdate {
         return None;
     }
     parsed
@@ -1077,7 +1250,30 @@ fn load_mcp_servers(
     })
 }
 
-fn build_session_meta(spec: &SessionStartSpec) -> Option<AcpSessionMeta> {
+fn collect_eager_beamshift_mcp_servers(
+    servers: &[AcpMcpServer],
+    init_caps: AgyInitCapabilities,
+) -> Vec<String> {
+    if !init_caps.supports_eager_mcp_servers {
+        return Vec::new();
+    }
+    let mut eager = Vec::new();
+    for server in servers {
+        if (is_beamshift_mcp_server_name(&server.name)
+            || is_beamshift_mcp_server_entry(&server.name, &server.command))
+            && !eager.contains(&server.name)
+        {
+            eager.push(server.name.clone());
+        }
+    }
+    eager
+}
+
+fn build_session_meta(
+    spec: &SessionStartSpec,
+    servers: &[AcpMcpServer],
+    init_caps: AgyInitCapabilities,
+) -> Option<AcpSessionMeta> {
     let mut parts = Vec::new();
     if let Some(append) = &spec.system_prompt_append
         && !append.trim().is_empty()
@@ -1093,14 +1289,27 @@ fn build_session_meta(spec: &SessionStartSpec) -> Option<AcpSessionMeta> {
                 .to_owned(),
         );
     }
-    if parts.is_empty() {
+    let system_prompt = if init_caps.supports_system_prompt_append {
+        (!parts.is_empty()).then(|| SystemPromptMeta {
+            append: parts.join("\n\n"),
+        })
+    } else {
+        if !parts.is_empty() {
+            warn!(
+                dropped_parts = parts.len(),
+                "agy server does not advertise systemPrompt.append support; dropping system prompt append instructions"
+            );
+        }
+        None
+    };
+    let eager_mcp_servers = collect_eager_beamshift_mcp_servers(servers, init_caps);
+    if system_prompt.is_none() && eager_mcp_servers.is_empty() {
         None
     } else {
         Some(AcpSessionMeta {
             antigravity: AntigravityMeta {
-                system_prompt: SystemPromptMeta {
-                    append: parts.join("\n\n"),
-                },
+                system_prompt,
+                eager_mcp_servers,
             },
         })
     }
@@ -1135,6 +1344,7 @@ fn mcp_servers_for_spec(spec: &SessionStartSpec) -> Result<LoadedMcpServers, Dri
 async fn open_or_resume_agy_session(
     child: &mut ChildProcess,
     spec: &SessionStartSpec,
+    init_caps: AgyInitCapabilities,
     next_rpc_id: &mut u64,
     captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
     scoped_mcp_server_names: &mut Vec<String>,
@@ -1142,11 +1352,12 @@ async fn open_or_resume_agy_session(
     if let Some(resume_id) = &spec.resume_session_id {
         let loaded = mcp_servers_for_spec(spec)?;
         record_scoped_names(scoped_mcp_server_names, loaded.scoped_names);
+        let meta = build_session_meta(spec, &loaded.servers, init_caps);
         let load_params = SessionResumeParams {
             session_id: resume_id.clone(),
             cwd: spec.cwd.clone(),
             mcp_servers: loaded.servers,
-            meta: build_session_meta(spec),
+            meta,
         };
         let load_id = *next_rpc_id;
         *next_rpc_id += 1;
@@ -1170,11 +1381,12 @@ async fn open_or_resume_agy_session(
         }
         let loaded = mcp_servers_for_spec(spec)?;
         record_scoped_names(scoped_mcp_server_names, loaded.scoped_names);
+        let meta = build_session_meta(spec, &loaded.servers, init_caps);
         let resume_params = SessionResumeParams {
             session_id: resume_id.clone(),
             cwd: spec.cwd.clone(),
             mcp_servers: loaded.servers,
-            meta: build_session_meta(spec),
+            meta,
         };
         let resume_rpc_id = *next_rpc_id;
         *next_rpc_id += 1;
@@ -1190,10 +1402,11 @@ async fn open_or_resume_agy_session(
 
     let loaded = mcp_servers_for_spec(spec)?;
     record_scoped_names(scoped_mcp_server_names, loaded.scoped_names);
+    let meta = build_session_meta(spec, &loaded.servers, init_caps);
     let new_params = SessionNewParams {
         cwd: spec.cwd.clone(),
         mcp_servers: loaded.servers,
-        meta: build_session_meta(spec),
+        meta,
     };
     let new_id = *next_rpc_id;
     *next_rpc_id += 1;
@@ -1262,7 +1475,7 @@ async fn initialize_agy_connection(
     image_support: ImagePromptSupport,
     next_rpc_id: &mut u64,
     captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
-) -> Result<bool, DriverError> {
+) -> Result<AgyInitCapabilities, DriverError> {
     let init_params = InitializeParams {
         protocol_version: 1,
         client_info: ClientInfo {
@@ -1274,11 +1487,13 @@ async fn initialize_agy_connection(
     let rpc_id = *next_rpc_id;
     *next_rpc_id += 1;
     let init_value = rpc_call(child, rpc_id, "initialize", init_params, captured_commands).await?;
-    Ok(match image_support {
+    let mut caps = parse_init_capabilities(&init_value);
+    caps.supports_image_prompt = match image_support {
         ImagePromptSupport::Always => true,
-        ImagePromptSupport::Negotiated => parse_supports_image_prompt(&init_value),
+        ImagePromptSupport::Negotiated => caps.supports_image_prompt,
         ImagePromptSupport::Unsupported => false,
-    })
+    };
+    Ok(caps)
 }
 
 struct AgyHandshakeResult {
@@ -1298,7 +1513,7 @@ async fn setup_agy_session_handshake(
     let mut next_rpc_id: u64 = 1;
     let mut captured_commands = None;
 
-    let supports_image_prompt = initialize_agy_connection(
+    let init_caps = initialize_agy_connection(
         child,
         image_support,
         &mut next_rpc_id,
@@ -1309,6 +1524,7 @@ async fn setup_agy_session_handshake(
     let session_value = open_or_resume_agy_session(
         child,
         spec,
+        init_caps,
         &mut next_rpc_id,
         &mut captured_commands,
         scoped_mcp_server_names,
@@ -1368,7 +1584,7 @@ async fn setup_agy_session_handshake(
 
     Ok(AgyHandshakeResult {
         session_id,
-        supports_image_prompt,
+        supports_image_prompt: init_caps.supports_image_prompt,
         current_effort,
         commands,
         next_rpc_id,
@@ -1380,6 +1596,23 @@ async fn start_agy_session(
     program: OsString,
     events: Arc<dyn TurnEventSink>,
     image_support: ImagePromptSupport,
+) -> Result<StartedSession, DriverError> {
+    start_agy_session_with_brain_dir(
+        spec,
+        program,
+        events,
+        image_support,
+        default_transcript_brain_dir(),
+    )
+    .await
+}
+
+async fn start_agy_session_with_brain_dir(
+    spec: SessionStartSpec,
+    program: OsString,
+    events: Arc<dyn TurnEventSink>,
+    image_support: ImagePromptSupport,
+    transcript_brain_dir: Option<PathBuf>,
 ) -> Result<StartedSession, DriverError> {
     let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
     let mut child = spawn_agy(&program, Some(&spec.cwd), true, beamshift_mcp)?;
@@ -1414,6 +1647,9 @@ async fn start_agy_session(
         next_rpc_id: handshake.next_rpc_id,
         active_turn: None,
         scoped_mcp_server_names,
+        transcript_brain_dir,
+        transcript_check_generation: 0,
+        pending_transcript_check: None,
     };
     let task = tokio::spawn(actor.run(cmd_rx));
     Ok(StartedSession {
@@ -1470,15 +1706,276 @@ struct OpenStream {
     content: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+enum TranscriptEntryKind {
+    #[serde(
+        rename = "PLANNER_RESPONSE",
+        alias = "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+    )]
+    PlannerResponse,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct TranscriptPlannerEntry {
+    #[serde(default, rename = "type")]
+    kind: Option<TranscriptEntryKind>,
+    #[serde(default)]
+    tool_calls: Option<Vec<serde::de::IgnoredAny>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscriptPlannerOutcome {
+    HasToolCalls,
+    TextOnly,
+    Unavailable,
+}
+
+fn default_transcript_brain_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".gemini/antigravity-cli/brain"))
+}
+
+fn transcript_path_for_session(brain_dir: Option<&Path>, session_id: &str) -> Option<PathBuf> {
+    let brain_dir = brain_dir?;
+    if session_id.is_empty()
+        || session_id == "."
+        || session_id == ".."
+        || session_id.contains('/')
+        || session_id.contains('\\')
+    {
+        return None;
+    }
+    Some(
+        brain_dir
+            .join(session_id)
+            .join(".system_generated/logs/transcript.jsonl"),
+    )
+}
+
+enum ParsedTranscriptLine {
+    Blank,
+    Planner(TranscriptPlannerOutcome),
+    OtherEntry,
+    Malformed,
+}
+
+fn parse_transcript_line(line_bytes: &[u8]) -> ParsedTranscriptLine {
+    let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+    if trimmed.iter().all(u8::is_ascii_whitespace) {
+        return ParsedTranscriptLine::Blank;
+    }
+    let entry = match serde_json::from_slice::<TranscriptPlannerEntry>(trimmed) {
+        Ok(entry) => entry,
+        Err(err) => {
+            debug!(error = %err, "agy transcript line failed JSON parse");
+            return ParsedTranscriptLine::Malformed;
+        }
+    };
+    if entry.kind == Some(TranscriptEntryKind::PlannerResponse) {
+        let has_tools = entry
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty());
+        ParsedTranscriptLine::Planner(if has_tools {
+            TranscriptPlannerOutcome::HasToolCalls
+        } else {
+            TranscriptPlannerOutcome::TextOnly
+        })
+    } else {
+        ParsedTranscriptLine::OtherEntry
+    }
+}
+
+fn inspect_transcript_lines_rev<'a>(
+    lines: impl Iterator<Item = &'a [u8]>,
+    saw_non_empty_line: &mut bool,
+) -> Option<TranscriptPlannerOutcome> {
+    for line in lines {
+        match parse_transcript_line(line) {
+            ParsedTranscriptLine::Blank => {}
+            ParsedTranscriptLine::Malformed => {
+                if !*saw_non_empty_line {
+                    return Some(TranscriptPlannerOutcome::Unavailable);
+                }
+                *saw_non_empty_line = true;
+            }
+            ParsedTranscriptLine::Planner(outcome) => {
+                *saw_non_empty_line = true;
+                return Some(outcome);
+            }
+            ParsedTranscriptLine::OtherEntry => {
+                *saw_non_empty_line = true;
+            }
+        }
+    }
+    None
+}
+
+fn inspect_transcript_last_planner(path: &Path) -> TranscriptPlannerOutcome {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            debug!(
+                path = %path.display(),
+                error = %err,
+                "failed to open agy transcript for background wait check"
+            );
+            return TranscriptPlannerOutcome::Unavailable;
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => {
+            debug!(
+                path = %path.display(),
+                error = %err,
+                "failed to stat agy transcript for background wait check"
+            );
+            return TranscriptPlannerOutcome::Unavailable;
+        }
+    };
+    let file_len = meta.len();
+    if file_len == 0 {
+        return TranscriptPlannerOutcome::Unavailable;
+    }
+    let mut offset = file_len;
+    let mut chunk_size = meta.blksize().max(1);
+    let mut carry = Vec::new();
+    let mut saw_non_empty_line = false;
+    while offset > 0 {
+        let read_len = offset.min(chunk_size);
+        let Ok(read_usize) = usize::try_from(read_len) else {
+            return TranscriptPlannerOutcome::Unavailable;
+        };
+        let new_offset = offset - read_len;
+        if let Err(err) = file.seek(SeekFrom::Start(new_offset)) {
+            debug!(
+                path = %path.display(),
+                error = %err,
+                "failed to seek agy transcript during background wait check"
+            );
+            return TranscriptPlannerOutcome::Unavailable;
+        }
+        let mut chunk = vec![0u8; read_usize];
+        if let Err(err) = file.read_exact(&mut chunk) {
+            debug!(
+                path = %path.display(),
+                error = %err,
+                "failed to read agy transcript during background wait check"
+            );
+            return TranscriptPlannerOutcome::Unavailable;
+        }
+        offset = new_offset;
+        if !carry.is_empty() {
+            chunk.extend_from_slice(&carry);
+            carry.clear();
+        }
+        if offset > 0 {
+            if let Some(first_newline) = chunk.iter().position(|&byte| byte == b'\n') {
+                if let Some(outcome) = inspect_transcript_lines_rev(
+                    chunk[first_newline + 1..]
+                        .split(|&byte| byte == b'\n')
+                        .rev(),
+                    &mut saw_non_empty_line,
+                ) {
+                    return outcome;
+                }
+                carry.extend_from_slice(&chunk[..first_newline]);
+            } else {
+                carry = chunk;
+            }
+        } else if let Some(outcome) = inspect_transcript_lines_rev(
+            chunk.split(|&byte| byte == b'\n').rev(),
+            &mut saw_non_empty_line,
+        ) {
+            return outcome;
+        }
+        chunk_size = chunk_size.saturating_mul(2);
+    }
+    TranscriptPlannerOutcome::Unavailable
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionUpdateOutcome {
+    Continue,
+    CompleteOutOfTurn,
+    CheckTranscriptForBackgroundWait,
+}
+
+fn is_substantive_out_of_turn_update(update: &SessionUpdateBody) -> bool {
+    match update.session_update {
+        SessionUpdateKind::AgentMessageChunk | SessionUpdateKind::AgentThoughtChunk => {
+            extract_chunk_text(update.content.clone()).is_some()
+        }
+        SessionUpdateKind::ToolCall => true,
+        SessionUpdateKind::UserMessageChunk
+        | SessionUpdateKind::ToolCallUpdate
+        | SessionUpdateKind::UsageUpdate
+        | SessionUpdateKind::StateUpdate
+        | SessionUpdateKind::AvailableCommandsUpdate
+        | SessionUpdateKind::Unknown => false,
+    }
+}
+
+fn is_terminal_tool_status(status: Option<&str>) -> bool {
+    let Some(status) = status else {
+        return false;
+    };
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed"
+            | "done"
+            | "succeeded"
+            | "failed"
+            | "error"
+            | "cancelled"
+            | "canceled"
+            | "skipped"
+    )
+}
+
+fn should_cancel_transcript_check(update: &SessionUpdateBody) -> bool {
+    match update.session_update {
+        SessionUpdateKind::AgentMessageChunk
+        | SessionUpdateKind::AgentThoughtChunk
+        | SessionUpdateKind::UserMessageChunk
+        | SessionUpdateKind::ToolCall
+        | SessionUpdateKind::StateUpdate => true,
+        SessionUpdateKind::ToolCallUpdate => is_terminal_tool_status(update.status.as_deref()),
+        SessionUpdateKind::UsageUpdate
+        | SessionUpdateKind::AvailableCommandsUpdate
+        | SessionUpdateKind::Unknown => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgyTurnOrigin {
+    Prompt,
+    OutOfTurn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundWaitState {
+    Foreground,
+    Waiting,
+}
+
 struct ActiveAgyTurn {
     turn_id: String,
     in_flight_prompt_rpc_ids: BTreeSet<u64>,
     steered_prompt_rpc_ids: BTreeSet<u64>,
+    resumed_from_waiting_pending_output: bool,
+    origin: AgyTurnOrigin,
     cancel_requested: bool,
     open_stream: Option<OpenStream>,
     stream_seq: u64,
     open_tool_calls: Vec<String>,
     closed_tool_calls: HashSet<String>,
+    last_step_produced_text: bool,
+    background_wait: BackgroundWaitState,
 }
 
 impl ActiveAgyTurn {
@@ -1487,11 +1984,52 @@ impl ActiveAgyTurn {
             turn_id,
             in_flight_prompt_rpc_ids: BTreeSet::from([prompt_rpc_id]),
             steered_prompt_rpc_ids: BTreeSet::new(),
+            resumed_from_waiting_pending_output: false,
+            origin: AgyTurnOrigin::Prompt,
             cancel_requested: false,
             open_stream: None,
             stream_seq: 0,
             open_tool_calls: Vec::new(),
             closed_tool_calls: HashSet::new(),
+            last_step_produced_text: false,
+            background_wait: BackgroundWaitState::Foreground,
+        }
+    }
+
+    fn new_out_of_turn(turn_id: String) -> Self {
+        Self {
+            turn_id,
+            in_flight_prompt_rpc_ids: BTreeSet::new(),
+            steered_prompt_rpc_ids: BTreeSet::new(),
+            resumed_from_waiting_pending_output: false,
+            origin: AgyTurnOrigin::OutOfTurn,
+            cancel_requested: false,
+            open_stream: None,
+            stream_seq: 0,
+            open_tool_calls: Vec::new(),
+            closed_tool_calls: HashSet::new(),
+            last_step_produced_text: false,
+            background_wait: BackgroundWaitState::Foreground,
+        }
+    }
+
+    const fn is_out_of_turn(&self) -> bool {
+        matches!(self.origin, AgyTurnOrigin::OutOfTurn)
+    }
+
+    const fn is_waiting_for_background(&self) -> bool {
+        matches!(self.background_wait, BackgroundWaitState::Waiting)
+    }
+
+    fn resume_from_background_if_waiting(&mut self, events: &dyn TurnEventSink) {
+        let was_waiting = self.is_waiting_for_background();
+        self.background_wait = BackgroundWaitState::Foreground;
+        if was_waiting {
+            emit_turn_event(
+                events,
+                &self.turn_id,
+                HarnessTurnEvent::TurnResumedFromBackground,
+            );
         }
     }
 
@@ -1539,84 +2077,163 @@ impl ActiveAgyTurn {
         }
     }
 
-    fn apply_session_update(&mut self, update: SessionUpdateBody, events: &dyn TurnEventSink) {
-        match update.session_update.as_str() {
-            "agent_message_chunk" => {
+    fn apply_tool_call(&mut self, update: SessionUpdateBody, events: &dyn TurnEventSink) {
+        self.resumed_from_waiting_pending_output = false;
+        self.resume_from_background_if_waiting(events);
+        self.last_step_produced_text = false;
+        self.flush_stream(events);
+        self.stream_seq += 1;
+        let stream_id = format!("{}-tool-{}", self.turn_id, self.stream_seq);
+        let call_id = update.tool_call_id.unwrap_or_else(|| stream_id.clone());
+        let (name, input) = normalize_acp_tool_call(
+            update.title.as_deref(),
+            update.kind.as_deref(),
+            update.raw_input.as_ref(),
+        );
+        self.record_open_tool_call(&call_id);
+        emit_turn_event(
+            events,
+            &self.turn_id,
+            HarnessTurnEvent::ToolCallStart {
+                stream_id: stream_id.clone(),
+                call_id: call_id.clone(),
+                name: name.clone(),
+            },
+        );
+        if !input.is_empty() {
+            emit_turn_event(
+                events,
+                &self.turn_id,
+                HarnessTurnEvent::ToolCallDelta {
+                    stream_id,
+                    call_id: call_id.clone(),
+                    delta: input.clone(),
+                },
+            );
+        }
+        emit_turn_event(
+            events,
+            &self.turn_id,
+            HarnessTurnEvent::ToolCallEnd {
+                call_id: call_id.clone(),
+                name,
+                input,
+            },
+        );
+        if let Some(event) = terminal_tool_event(
+            call_id.clone(),
+            update.status.as_deref(),
+            update.content.as_ref(),
+            update.raw_output.as_ref(),
+        ) && self.close_tool_call(&call_id)
+        {
+            emit_turn_event(events, &self.turn_id, event);
+        }
+    }
+
+    fn apply_state_update(
+        &mut self,
+        update: &SessionUpdateBody,
+        events: &dyn TurnEventSink,
+    ) -> SessionUpdateOutcome {
+        match update.state {
+            Some(AcpSessionState::Idle) => {
+                self.flush_stream(events);
+                self.last_step_produced_text = false;
+                match update.background {
+                    AcpBackgroundItems::Present(1..) => {
+                        if !self.is_waiting_for_background() && !self.cancel_requested {
+                            self.resumed_from_waiting_pending_output = false;
+                            self.background_wait = BackgroundWaitState::Waiting;
+                            emit_turn_event(
+                                events,
+                                &self.turn_id,
+                                HarnessTurnEvent::TurnWaitingForBackground,
+                            );
+                        }
+                    }
+                    AcpBackgroundItems::Absent | AcpBackgroundItems::Present(0) => {
+                        if self.is_out_of_turn()
+                            && self.in_flight_prompt_rpc_ids.is_empty()
+                            && self.open_tool_calls.is_empty()
+                            && !self.cancel_requested
+                        {
+                            return SessionUpdateOutcome::CompleteOutOfTurn;
+                        }
+                    }
+                    AcpBackgroundItems::Malformed => {}
+                }
+            }
+            Some(AcpSessionState::Running) => {
+                self.resumed_from_waiting_pending_output = false;
+                self.resume_from_background_if_waiting(events);
+            }
+            Some(AcpSessionState::RequiresAction | AcpSessionState::Unknown) | None => {}
+        }
+        SessionUpdateOutcome::Continue
+    }
+
+    fn apply_session_update(
+        &mut self,
+        update: SessionUpdateBody,
+        events: &dyn TurnEventSink,
+    ) -> SessionUpdateOutcome {
+        match update.session_update {
+            SessionUpdateKind::AgentMessageChunk => {
                 if let Some(text) = extract_chunk_text(update.content) {
+                    self.resumed_from_waiting_pending_output = false;
+                    self.resume_from_background_if_waiting(events);
+                    self.last_step_produced_text = true;
                     self.push_chunk(OpenStreamKind::Text, text, events);
                 }
             }
-            "agent_thought_chunk" => {
+            SessionUpdateKind::AgentThoughtChunk => {
                 if let Some(text) = extract_chunk_text(update.content) {
+                    self.resumed_from_waiting_pending_output = false;
+                    self.resume_from_background_if_waiting(events);
                     self.push_chunk(OpenStreamKind::Thinking, text, events);
                 }
             }
-            "tool_call" => {
+            SessionUpdateKind::ToolCall => {
+                self.apply_tool_call(update, events);
+            }
+            SessionUpdateKind::ToolCallUpdate => {
+                if let Some(call_id) = update.tool_call_id
+                    && let Some(event) = terminal_tool_event(
+                        call_id.clone(),
+                        update.status.as_deref(),
+                        update.content.as_ref(),
+                        update.raw_output.as_ref(),
+                    )
+                {
+                    self.resumed_from_waiting_pending_output = false;
+                    self.resume_from_background_if_waiting(events);
+                    self.last_step_produced_text = false;
+                    if self.close_tool_call(&call_id) {
+                        emit_turn_event(events, &self.turn_id, event);
+                    }
+                }
+            }
+            SessionUpdateKind::UsageUpdate => {
                 self.flush_stream(events);
-                self.stream_seq += 1;
-                let stream_id = format!("{}-tool-{}", self.turn_id, self.stream_seq);
-                let call_id = update.tool_call_id.unwrap_or_else(|| stream_id.clone());
-                let (name, input) = normalize_acp_tool_call(
-                    update.title.as_deref(),
-                    update.kind.as_deref(),
-                    update.raw_input.as_ref(),
-                );
-                self.record_open_tool_call(&call_id);
-                emit_turn_event(
-                    events,
-                    &self.turn_id,
-                    HarnessTurnEvent::ToolCallStart {
-                        stream_id: stream_id.clone(),
-                        call_id: call_id.clone(),
-                        name: name.clone(),
-                    },
-                );
-                if !input.is_empty() {
-                    emit_turn_event(
-                        events,
-                        &self.turn_id,
-                        HarnessTurnEvent::ToolCallDelta {
-                            stream_id,
-                            call_id: call_id.clone(),
-                            delta: input.clone(),
-                        },
-                    );
-                }
-                emit_turn_event(
-                    events,
-                    &self.turn_id,
-                    HarnessTurnEvent::ToolCallEnd {
-                        call_id: call_id.clone(),
-                        name,
-                        input,
-                    },
-                );
-                if let Some(event) = terminal_tool_event(
-                    call_id.clone(),
-                    update.status.as_deref(),
-                    update.content.as_ref(),
-                    update.raw_output.as_ref(),
-                ) && self.close_tool_call(&call_id)
+                let produced_text = self.last_step_produced_text;
+                self.last_step_produced_text = false;
+                if produced_text
+                    && !self.cancel_requested
+                    && !self.is_waiting_for_background()
+                    && (self.is_out_of_turn() || !self.open_tool_calls.is_empty())
                 {
-                    emit_turn_event(events, &self.turn_id, event);
+                    return SessionUpdateOutcome::CheckTranscriptForBackgroundWait;
                 }
             }
-            "tool_call_update" => {
-                let Some(call_id) = update.tool_call_id else {
-                    return;
-                };
-                if let Some(event) = terminal_tool_event(
-                    call_id.clone(),
-                    update.status.as_deref(),
-                    update.content.as_ref(),
-                    update.raw_output.as_ref(),
-                ) && self.close_tool_call(&call_id)
-                {
-                    emit_turn_event(events, &self.turn_id, event);
-                }
+            SessionUpdateKind::StateUpdate => {
+                return self.apply_state_update(&update, events);
             }
-            _ => {}
+            SessionUpdateKind::UserMessageChunk
+            | SessionUpdateKind::AvailableCommandsUpdate
+            | SessionUpdateKind::Unknown => {}
         }
+        SessionUpdateOutcome::Continue
     }
 
     fn flush_stream(&mut self, events: &dyn TurnEventSink) {
@@ -1692,6 +2309,12 @@ impl ActiveAgyTurn {
     }
 }
 
+struct PendingTranscriptCheck {
+    turn_id: String,
+    generation: u64,
+    handle: tokio::task::JoinHandle<TranscriptPlannerOutcome>,
+}
+
 struct AgySessionActor {
     child: ChildProcess,
     events: Arc<dyn TurnEventSink>,
@@ -1705,20 +2328,50 @@ struct AgySessionActor {
     next_rpc_id: u64,
     active_turn: Option<ActiveAgyTurn>,
     scoped_mcp_server_names: Vec<String>,
+    transcript_brain_dir: Option<PathBuf>,
+    transcript_check_generation: u64,
+    pending_transcript_check: Option<PendingTranscriptCheck>,
 }
 
 impl Drop for AgySessionActor {
     fn drop(&mut self) {
+        if let Some(pending) = self.pending_transcript_check.take() {
+            pending.handle.abort();
+        }
         cleanup_scoped_mcp_schema_dirs(&self.scoped_mcp_server_names);
     }
 }
 
 impl AgySessionActor {
+    fn cancel_pending_transcript_check(&mut self) {
+        self.transcript_check_generation = self.transcript_check_generation.wrapping_add(1);
+        if let Some(pending) = self.pending_transcript_check.take() {
+            pending.handle.abort();
+        }
+    }
+
+    fn schedule_transcript_check(&mut self, turn_id: String) {
+        self.cancel_pending_transcript_check();
+        let Some(path) =
+            transcript_path_for_session(self.transcript_brain_dir.as_deref(), &self.session_id)
+        else {
+            return;
+        };
+        let generation = self.transcript_check_generation;
+        let handle = tokio::task::spawn_blocking(move || inspect_transcript_last_planner(&path));
+        self.pending_transcript_check = Some(PendingTranscriptCheck {
+            turn_id,
+            generation,
+            handle,
+        });
+    }
+
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<SessionCommand>) {
         loop {
             tokio::select! {
                 cmd = commands.recv() => {
                     let Some(cmd) = cmd else {
+                        self.cancel_pending_transcript_check();
                         self.child.terminate().await;
                         break;
                     };
@@ -1734,17 +2387,107 @@ impl AgySessionActor {
                             }
                         }
                         Some(Err(err)) => {
+                            self.cancel_pending_transcript_check();
                             self.fail_active_turn(err.to_string());
                             self.child.terminate().await;
                             break;
                         }
                         None => {
+                            self.cancel_pending_transcript_check();
                             self.fail_active_turn("agy process exited unexpectedly".to_owned());
                             break;
                         }
                     }
                 }
+                check = async {
+                    if let Some(pending) = self.pending_transcript_check.as_mut() {
+                        Some((
+                            pending.turn_id.clone(),
+                            pending.generation,
+                            (&mut pending.handle).await,
+                        ))
+                    } else {
+                        None
+                    }
+                }, if self.pending_transcript_check.is_some() => {
+                    self.pending_transcript_check = None;
+                    if let Some((turn_id, generation, join_result)) = check {
+                        match join_result {
+                            Ok(outcome) => {
+                                self.handle_transcript_check_outcome(&turn_id, generation, outcome);
+                            }
+                            Err(err) => {
+                                debug!(error = %err, "agy transcript inspection task did not complete");
+                            }
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    fn handle_transcript_check_outcome(
+        &mut self,
+        turn_id: &str,
+        generation: u64,
+        outcome: TranscriptPlannerOutcome,
+    ) {
+        if generation != self.transcript_check_generation
+            || outcome != TranscriptPlannerOutcome::TextOnly
+        {
+            return;
+        }
+        let should_complete_oob = {
+            let Some(turn) = self.active_turn.as_mut() else {
+                return;
+            };
+            if turn.turn_id != turn_id || turn.cancel_requested || turn.is_waiting_for_background()
+            {
+                return;
+            }
+            if turn.is_out_of_turn() {
+                if turn.open_tool_calls.is_empty() && turn.in_flight_prompt_rpc_ids.is_empty() {
+                    true
+                } else if !turn.open_tool_calls.is_empty() {
+                    turn.resumed_from_waiting_pending_output = false;
+                    turn.background_wait = BackgroundWaitState::Waiting;
+                    emit_turn_event(
+                        self.events.as_ref(),
+                        &turn.turn_id,
+                        HarnessTurnEvent::TurnWaitingForBackground,
+                    );
+                    false
+                } else {
+                    return;
+                }
+            } else if !turn.open_tool_calls.is_empty() {
+                turn.resumed_from_waiting_pending_output = false;
+                turn.background_wait = BackgroundWaitState::Waiting;
+                emit_turn_event(
+                    self.events.as_ref(),
+                    &turn.turn_id,
+                    HarnessTurnEvent::TurnWaitingForBackground,
+                );
+                false
+            } else {
+                return;
+            }
+        };
+        if should_complete_oob {
+            self.complete_out_of_turn();
+        }
+    }
+
+    fn complete_out_of_turn(&mut self) {
+        self.cancel_pending_transcript_check();
+        if let Some(mut turn) = self.active_turn.take() {
+            turn.flush_stream(self.events.as_ref());
+            turn.flush_open_tool_calls(None, self.events.as_ref());
+            emit_turn_event(
+                self.events.as_ref(),
+                &turn.turn_id,
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            );
         }
     }
 
@@ -1788,6 +2531,16 @@ impl AgySessionActor {
                 false
             }
             SessionCommand::Close { reply } => {
+                self.cancel_pending_transcript_check();
+                if let Some(mut turn) = self.active_turn.take() {
+                    turn.flush_stream(self.events.as_ref());
+                    turn.flush_open_tool_calls(Some("Session closed"), self.events.as_ref());
+                    emit_turn_event(
+                        self.events.as_ref(),
+                        &turn.turn_id,
+                        HarnessTurnEvent::TurnCompleted { cancelled: true },
+                    );
+                }
                 self.child.terminate().await;
                 reply_oneshot(reply, Ok(()));
                 true
@@ -1802,30 +2555,73 @@ impl AgySessionActor {
         }
     }
 
+    async fn actor_rpc_call<P: Serialize>(
+        &mut self,
+        method: &'static str,
+        params: P,
+    ) -> Result<Value, DriverError> {
+        let id = self.alloc_rpc_id();
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0",
+            id,
+            method,
+            params,
+        };
+        self.child.send_json(&request)?;
+        loop {
+            let Some(line_result) = self.child.recv_line().await else {
+                return Err(DriverError::Protocol {
+                    message: format!("agy closed stdout while waiting for {method} response"),
+                });
+            };
+            let line = line_result?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let incoming: JsonRpcIncoming = serde_json::from_str(&line)
+                .map_err(|source| DriverError::Deserialize { source })?;
+            if let Some(incoming_method) = incoming.method.as_deref() {
+                if incoming.id.is_some() {
+                    reply_server_request(&self.child, incoming)?;
+                } else if incoming_method == "session/update"
+                    && let Some(params) = incoming.params
+                {
+                    self.handle_session_update(params);
+                }
+                continue;
+            }
+            let response_id = incoming.id.as_ref().and_then(Value::as_u64);
+            if response_id == Some(id) {
+                if let Some(error) = incoming.error {
+                    return Err(DriverError::Protocol {
+                        message: format!("agy {method} error ({}): {}", error.code, error.message),
+                    });
+                }
+                return Ok(incoming.result.unwrap_or(Value::Null));
+            }
+            if let Some(other_id) = response_id {
+                self.handle_prompt_rpc_response(other_id, incoming.result, incoming.error);
+            }
+        }
+    }
+
     async fn apply_model_and_effort(
         &mut self,
         model: Option<String>,
         reasoning_effort: Option<ReasoningEffortLevel>,
     ) -> Result<(), DriverError> {
-        let mut captured_commands = None;
         if let Some(model) = model
             && !model.is_empty()
             && model != self.current_model
         {
-            let rpc_id = self.alloc_rpc_id();
             let params = SetConfigOptionParams {
                 session_id: self.session_id.clone(),
                 config_id: "model",
                 value: model.clone(),
             };
-            let response = rpc_call(
-                &mut self.child,
-                rpc_id,
-                "session/set_config_option",
-                params,
-                &mut captured_commands,
-            )
-            .await?;
+            let response = self
+                .actor_rpc_call("session/set_config_option", params)
+                .await?;
             debug!(?response, "agy model config updated");
             self.current_model = model;
         }
@@ -1833,20 +2629,14 @@ impl AgySessionActor {
             && self.current_effort != Some(effort)
             && let Some(effort_str) = agy_effort_value(effort)
         {
-            let rpc_id = self.alloc_rpc_id();
             let params = SetConfigOptionParams {
                 session_id: self.session_id.clone(),
                 config_id: "thought_level",
                 value: effort_str.to_owned(),
             };
-            match rpc_call(
-                &mut self.child,
-                rpc_id,
-                "session/set_config_option",
-                params,
-                &mut captured_commands,
-            )
-            .await
+            match self
+                .actor_rpc_call("session/set_config_option", params)
+                .await
             {
                 Ok(response) => {
                     debug!(?response, "agy thought_level updated");
@@ -1857,14 +2647,15 @@ impl AgySessionActor {
                 }
             }
         }
-        if let Some(commands) = captured_commands {
-            self.update_known_commands(commands);
-        }
         Ok(())
     }
 
     async fn start_turn(&mut self, request: TurnRequest) -> Result<(), DriverError> {
-        if self.active_turn.is_some() {
+        if self
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| !turn.is_out_of_turn())
+        {
             return Err(DriverError::TurnAlreadyRunning);
         }
         self.apply_model_and_effort(request.model, request.reasoning_effort)
@@ -1884,6 +2675,7 @@ impl AgySessionActor {
             prepared,
         );
         self.child.send_json(&prompt_req)?;
+        self.complete_out_of_turn();
         self.active_turn = Some(ActiveAgyTurn::new(request.turn_id, prompt_rpc_id));
         Ok(())
     }
@@ -1896,6 +2688,7 @@ impl AgySessionActor {
         if !can_steer {
             return Err(DriverError::NoActiveTurn);
         }
+        self.cancel_pending_transcript_check();
         let prepared = prepare_turn_attachments(
             Path::new(&self.cwd),
             &request.attachments,
@@ -1917,12 +2710,18 @@ impl AgySessionActor {
             prepared,
         );
         self.child.send_json(&prompt_req)?;
+        self.cancel_pending_transcript_check();
         let flushed_seq = if let Some(turn) = self.active_turn.as_mut() {
+            let was_waiting_before_steer = turn.is_waiting_for_background();
             let inserted = turn.in_flight_prompt_rpc_ids.insert(steer_rpc_id);
             debug_assert!(inserted);
             let inserted_steer = turn.steered_prompt_rpc_ids.insert(steer_rpc_id);
             debug_assert!(inserted_steer);
+            if was_waiting_before_steer {
+                turn.resumed_from_waiting_pending_output = true;
+            }
             turn.flush_stream(self.events.as_ref());
+            turn.resume_from_background_if_waiting(self.events.as_ref());
             self.events.current_event_seq(&turn.turn_id)
         } else {
             None
@@ -1931,7 +2730,11 @@ impl AgySessionActor {
     }
 
     async fn start_command(&mut self, request: SlashCommandRequest) -> Result<(), DriverError> {
-        if self.active_turn.is_some() {
+        if self
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| !turn.is_out_of_turn())
+        {
             return Err(DriverError::TurnAlreadyRunning);
         }
         let command_name =
@@ -1950,18 +2753,23 @@ impl AgySessionActor {
             },
         };
         self.child.send_json(&prompt_req)?;
+        self.complete_out_of_turn();
         self.active_turn = Some(ActiveAgyTurn::new(request.turn_id, prompt_rpc_id));
         Ok(())
     }
 
     fn cancel_turn(&mut self, turn_id: &str) -> Result<(), DriverError> {
-        let Some(turn) = &mut self.active_turn else {
-            return Ok(());
+        let complete_oob_now = {
+            let Some(turn) = &mut self.active_turn else {
+                return Ok(());
+            };
+            if turn.turn_id != turn_id {
+                return Ok(());
+            }
+            turn.cancel_requested = true;
+            turn.is_out_of_turn() && turn.in_flight_prompt_rpc_ids.is_empty()
         };
-        if turn.turn_id != turn_id {
-            return Ok(());
-        }
-        turn.cancel_requested = true;
+        self.cancel_pending_transcript_check();
         let cancel_msg = JsonRpcNotification {
             jsonrpc: "2.0",
             method: "session/cancel",
@@ -1969,7 +2777,17 @@ impl AgySessionActor {
                 session_id: self.session_id.clone(),
             },
         };
-        self.child.send_json(&cancel_msg)
+        let send_result = self.child.send_json(&cancel_msg);
+        if complete_oob_now && let Some(mut turn) = self.active_turn.take() {
+            turn.flush_stream(self.events.as_ref());
+            turn.flush_open_tool_calls(Some("Tool call cancelled"), self.events.as_ref());
+            emit_turn_event(
+                self.events.as_ref(),
+                &turn.turn_id,
+                HarnessTurnEvent::TurnCompleted { cancelled: true },
+            );
+        }
+        send_result
     }
 
     async fn fork_session(
@@ -2073,7 +2891,7 @@ impl AgySessionActor {
             id: rpc_id,
             method: "session/prompt",
             params: SessionPromptParams {
-                session_id: compact_session_id,
+                session_id: compact_session_id.clone(),
                 prompt: vec![PromptContentBlock::Text { text: prompt_text }],
             },
         };
@@ -2103,22 +2921,7 @@ impl AgySessionActor {
                 } else if method == "session/update"
                     && let Some(params) = incoming.params
                 {
-                    match serde_json::from_value::<SessionUpdateParams>(params) {
-                        Ok(parsed) => match parsed.update.session_update.as_str() {
-                            "agent_message_chunk" => {
-                                if let Some(text) = extract_chunk_text(parsed.update.content) {
-                                    summary.push_str(&text);
-                                }
-                            }
-                            "tool_call" => {
-                                summary.clear();
-                            }
-                            _ => {}
-                        },
-                        Err(err) => {
-                            debug!(error = %err, "ignoring unrecognized agy session/update during compact");
-                        }
-                    }
+                    apply_compact_session_update(params, &compact_session_id, &mut summary);
                 }
                 continue;
             }
@@ -2183,6 +2986,34 @@ impl AgySessionActor {
         self.handle_prompt_rpc_response(response_id, incoming.result, incoming.error);
     }
 
+    fn emit_failed_steer_and_restore_waiting(&mut self, error: &JsonRpcErrorBody) {
+        if let Some(turn) = self.active_turn.as_mut()
+            && !turn.cancel_requested
+        {
+            turn.flush_stream(self.events.as_ref());
+            emit_turn_event(
+                self.events.as_ref(),
+                &turn.turn_id,
+                HarnessTurnEvent::CommandOutput {
+                    content: format!("Steer request failed ({}): {}", error.code, error.message),
+                    is_error: true,
+                },
+            );
+            if turn.steered_prompt_rpc_ids.is_empty()
+                && turn.resumed_from_waiting_pending_output
+                && !turn.is_waiting_for_background()
+            {
+                turn.resumed_from_waiting_pending_output = false;
+                turn.background_wait = BackgroundWaitState::Waiting;
+                emit_turn_event(
+                    self.events.as_ref(),
+                    &turn.turn_id,
+                    HarnessTurnEvent::TurnWaitingForBackground,
+                );
+            }
+        }
+    }
+
     fn handle_prompt_rpc_response(
         &mut self,
         response_id: u64,
@@ -2211,22 +3042,8 @@ impl AgySessionActor {
                     was_steered,
                     "agy session/prompt rpc returned error while another prompt remains active"
                 );
-                if was_steered
-                    && let Some(turn) = self.active_turn.as_mut()
-                    && !turn.cancel_requested
-                {
-                    turn.flush_stream(self.events.as_ref());
-                    emit_turn_event(
-                        self.events.as_ref(),
-                        &turn.turn_id,
-                        HarnessTurnEvent::CommandOutput {
-                            content: format!(
-                                "Steer request failed ({}): {}",
-                                error.code, error.message
-                            ),
-                            is_error: true,
-                        },
-                    );
+                if was_steered {
+                    self.emit_failed_steer_and_restore_waiting(&error);
                 }
             } else {
                 debug!(
@@ -2236,6 +3053,24 @@ impl AgySessionActor {
             }
             return;
         }
+        if let Some(error_body) = error.as_ref()
+            && was_steered
+            && self.active_turn.as_ref().is_some_and(|turn| {
+                turn.is_out_of_turn()
+                    && !turn.cancel_requested
+                    && turn.resumed_from_waiting_pending_output
+            })
+        {
+            warn!(
+                rpc_id = response_id,
+                code = error_body.code,
+                message = %error_body.message,
+                "agy steered session/prompt rpc on waiting out-of-turn continuation returned error"
+            );
+            self.emit_failed_steer_and_restore_waiting(error_body);
+            return;
+        }
+        self.cancel_pending_transcript_check();
         if let Some(mut turn) = self.active_turn.take() {
             turn.flush_stream(self.events.as_ref());
             let event = if let Some(error) = error {
@@ -2274,20 +3109,52 @@ impl AgySessionActor {
                 return;
             }
         };
+        if let Some(update_session_id) = parsed.session_id.as_deref()
+            && update_session_id != self.session_id
+        {
+            debug!(
+                expected = %self.session_id,
+                received = %update_session_id,
+                "ignoring agy session/update for different session"
+            );
+            return;
+        }
         let update = parsed.update;
-        if update.session_update == "available_commands_update" {
+        if update.session_update == SessionUpdateKind::AvailableCommandsUpdate {
             if let Some(commands) = update.available_commands {
                 self.update_known_commands(parse_acp_available_commands(commands));
             }
             return;
         }
-        let Some(turn) = &mut self.active_turn else {
-            return;
+        if should_cancel_transcript_check(&update) {
+            self.cancel_pending_transcript_check();
+        }
+        if self.active_turn.is_none() {
+            if !is_substantive_out_of_turn_update(&update) {
+                return;
+            }
+            let oob_turn_id = format!("{OUT_OF_TURN_ID_PREFIX}{}", Uuid::new_v4());
+            self.active_turn = Some(ActiveAgyTurn::new_out_of_turn(oob_turn_id));
+        }
+        let outcome = match &mut self.active_turn {
+            Some(turn) => turn.apply_session_update(update, self.events.as_ref()),
+            None => SessionUpdateOutcome::Continue,
         };
-        turn.apply_session_update(update, self.events.as_ref());
+        match outcome {
+            SessionUpdateOutcome::Continue => {}
+            SessionUpdateOutcome::CompleteOutOfTurn => {
+                self.complete_out_of_turn();
+            }
+            SessionUpdateOutcome::CheckTranscriptForBackgroundWait => {
+                if let Some(turn_id) = self.active_turn.as_ref().map(|turn| turn.turn_id.clone()) {
+                    self.schedule_transcript_check(turn_id);
+                }
+            }
+        }
     }
 
     fn fail_active_turn(&mut self, message: String) {
+        self.cancel_pending_transcript_check();
         if let Some(mut turn) = self.active_turn.take() {
             turn.flush_stream(self.events.as_ref());
             turn.flush_open_tool_calls(Some(&message), self.events.as_ref());
@@ -2303,6 +3170,43 @@ impl AgySessionActor {
         let id = self.next_rpc_id;
         self.next_rpc_id += 1;
         id
+    }
+}
+
+fn apply_compact_session_update(params: Value, compact_session_id: &str, summary: &mut String) {
+    let parsed = match serde_json::from_value::<SessionUpdateParams>(params) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            debug!(error = %err, "ignoring unrecognized agy session/update during compact");
+            return;
+        }
+    };
+    if let Some(update_session_id) = parsed.session_id.as_deref()
+        && update_session_id != compact_session_id
+    {
+        debug!(
+            expected = %compact_session_id,
+            received = %update_session_id,
+            "ignoring agy session/update for different session during compact"
+        );
+        return;
+    }
+    match parsed.update.session_update {
+        SessionUpdateKind::AgentMessageChunk => {
+            if let Some(text) = extract_chunk_text(parsed.update.content) {
+                summary.push_str(&text);
+            }
+        }
+        SessionUpdateKind::ToolCall => {
+            summary.clear();
+        }
+        SessionUpdateKind::AgentThoughtChunk
+        | SessionUpdateKind::UserMessageChunk
+        | SessionUpdateKind::ToolCallUpdate
+        | SessionUpdateKind::UsageUpdate
+        | SessionUpdateKind::StateUpdate
+        | SessionUpdateKind::AvailableCommandsUpdate
+        | SessionUpdateKind::Unknown => {}
     }
 }
 
@@ -2668,7 +3572,7 @@ mod tests {
 
     use super::{
         build_session_prompt_request, extract_available_commands_update, extract_tool_output,
-        normalize_acp_tool_call, parse_supports_image_prompt,
+        normalize_acp_tool_call, parse_init_capabilities,
     };
 
     struct WireTestWorkspace {
@@ -2967,16 +3871,25 @@ mod tests {
 
     #[test]
     fn parses_acp_prompt_image_capability_defaulting_to_false() {
-        assert!(!parse_supports_image_prompt(&json!({})));
-        assert!(!parse_supports_image_prompt(&json!({
-            "agentCapabilities": {}
-        })));
-        assert!(!parse_supports_image_prompt(&json!({
-            "agentCapabilities": { "promptCapabilities": { "image": false } }
-        })));
-        assert!(parse_supports_image_prompt(&json!({
-            "agentCapabilities": { "promptCapabilities": { "image": true } }
-        })));
+        assert!(!parse_init_capabilities(&json!({})).supports_image_prompt);
+        assert!(
+            !parse_init_capabilities(&json!({
+                "agentCapabilities": {}
+            }))
+            .supports_image_prompt
+        );
+        assert!(
+            !parse_init_capabilities(&json!({
+                "agentCapabilities": { "promptCapabilities": { "image": false } }
+            }))
+            .supports_image_prompt
+        );
+        assert!(
+            parse_init_capabilities(&json!({
+                "agentCapabilities": { "promptCapabilities": { "image": true } }
+            }))
+            .supports_image_prompt
+        );
     }
 
     #[tokio::test]
@@ -3501,6 +4414,19 @@ done
         fn update_commands(&self, _commands: Vec<SlashCommandDescriptor>) {}
     }
 
+    fn apply_test_update(
+        turn: &mut super::ActiveAgyTurn,
+        payload: serde_json::Value,
+        sink: &RecordingSink,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let update: super::SessionUpdateBody = serde_json::from_value(payload)?;
+        assert_eq!(
+            turn.apply_session_update(update, sink),
+            super::SessionUpdateOutcome::Continue
+        );
+        Ok(())
+    }
+
     #[test]
     fn active_turn_closes_immediate_completed_cancelled_and_turn_end_open_tool_calls()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3510,55 +4436,70 @@ done
         let sink = RecordingSink(tx);
         let mut turn = super::ActiveAgyTurn::new(String::from("turn-1"), 7);
 
-        let immediate: super::SessionUpdateBody = serde_json::from_value(json!({
-            "sessionUpdate": "tool_call",
-            "toolCallId": "call-fast-read",
-            "title": "File SKILL.md",
-            "kind": "read",
-            "status": "completed",
-            "rawInput": { "Path": "SKILL.md" },
-            "rawOutput": { "text": "# Skill" }
-        }))?;
-        turn.apply_session_update(immediate, &sink);
-
-        let dup_update: super::SessionUpdateBody = serde_json::from_value(json!({
-            "sessionUpdate": "tool_call_update",
-            "toolCallId": "call-fast-read",
-            "status": "completed",
-            "rawOutput": { "text": "duplicate" }
-        }))?;
-        turn.apply_session_update(dup_update, &sink);
-
-        let cancelled_call: super::SessionUpdateBody = serde_json::from_value(json!({
-            "sessionUpdate": "tool_call",
-            "toolCallId": "call-cancel",
-            "title": "Command git status",
-            "kind": "execute",
-            "status": "in_progress",
-            "rawInput": { "CommandLine": "git status" }
-        }))?;
-        turn.apply_session_update(cancelled_call, &sink);
-
-        let cancelled_update: super::SessionUpdateBody = serde_json::from_value(json!({
-            "sessionUpdate": "tool_call_update",
-            "toolCallId": "call-cancel",
-            "status": "cancelled",
-            "rawOutput": { "message": "user cancelled" }
-        }))?;
-        turn.apply_session_update(cancelled_update, &sink);
-
-        let unclosed_call: super::SessionUpdateBody = serde_json::from_value(json!({
-            "sessionUpdate": "tool_call",
-            "toolCallId": "call-unclosed",
-            "title": "File README.md",
-            "kind": "read",
-            "status": "in_progress",
-            "rawInput": { "Path": "README.md" }
-        }))?;
-        turn.apply_session_update(unclosed_call, &sink);
+        apply_test_update(
+            &mut turn,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-fast-read",
+                "title": "File SKILL.md",
+                "kind": "read",
+                "status": "completed",
+                "rawInput": { "Path": "SKILL.md" },
+                "rawOutput": { "text": "# Skill" }
+            }),
+            &sink,
+        )?;
+        apply_test_update(
+            &mut turn,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-fast-read",
+                "status": "completed",
+                "rawOutput": { "text": "duplicate" }
+            }),
+            &sink,
+        )?;
+        apply_test_update(
+            &mut turn,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-cancel",
+                "title": "Command git status",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": { "CommandLine": "git status" }
+            }),
+            &sink,
+        )?;
+        apply_test_update(
+            &mut turn,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-cancel",
+                "status": "cancelled",
+                "rawOutput": { "message": "user cancelled" }
+            }),
+            &sink,
+        )?;
+        apply_test_update(
+            &mut turn,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-unclosed",
+                "title": "File README.md",
+                "kind": "read",
+                "status": "in_progress",
+                "rawInput": { "Path": "README.md" }
+            }),
+            &sink,
+        )?;
 
         assert_eq!(turn.open_tool_calls, vec![String::from("call-unclosed")]);
-        turn.flush_open_tool_calls(None, &sink);
+        assert_eq!(
+            super::tool_flush_error_for_stop_reason(false, Some("end_turn")),
+            None
+        );
+        turn.flush_open_tool_calls(Some("Session closed"), &sink);
         assert!(turn.open_tool_calls.is_empty());
 
         let mut events = Vec::new();
@@ -3575,10 +4516,7 @@ done
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            results,
-            vec![("call-fast-read", "# Skill"), ("call-unclosed", "")]
-        );
+        assert_eq!(results, vec![("call-fast-read", "# Skill")]);
 
         let errors: Vec<_> = events
             .iter()
@@ -3589,7 +4527,13 @@ done
                 _ => None,
             })
             .collect();
-        assert_eq!(errors, vec![("call-cancel", "user cancelled")]);
+        assert_eq!(
+            errors,
+            vec![
+                ("call-cancel", "user cancelled"),
+                ("call-unclosed", "Session closed"),
+            ]
+        );
         Ok(())
     }
 
@@ -3608,7 +4552,10 @@ done
             "status": "completed",
             "rawOutput": { "text": "early result" }
         }))?;
-        turn.apply_session_update(early_update, &sink);
+        assert_eq!(
+            turn.apply_session_update(early_update, &sink),
+            super::SessionUpdateOutcome::Continue
+        );
 
         let late_call: super::SessionUpdateBody = serde_json::from_value(json!({
             "sessionUpdate": "tool_call",
@@ -3618,7 +4565,10 @@ done
             "status": "in_progress",
             "rawInput": { "Path": "EARLY.md" }
         }))?;
-        turn.apply_session_update(late_call, &sink);
+        assert_eq!(
+            turn.apply_session_update(late_call, &sink),
+            super::SessionUpdateOutcome::Continue
+        );
         assert!(turn.open_tool_calls.is_empty());
 
         let max_tokens_call: super::SessionUpdateBody = serde_json::from_value(json!({
@@ -3629,10 +4579,15 @@ done
             "status": "in_progress",
             "rawInput": { "CommandLine": "cargo build" }
         }))?;
-        turn.apply_session_update(max_tokens_call, &sink);
+        assert_eq!(
+            turn.apply_session_update(max_tokens_call, &sink),
+            super::SessionUpdateOutcome::Continue
+        );
         let flush_err = super::tool_flush_error_for_stop_reason(false, Some("max_tokens"));
-        assert!(flush_err.is_some());
-        turn.flush_open_tool_calls(flush_err.as_deref(), &sink);
+        let Some(flush_err) = flush_err else {
+            return Err("expected flush error for max_tokens".into());
+        };
+        turn.flush_open_tool_calls(Some(&flush_err), &sink);
         assert!(turn.open_tool_calls.is_empty());
 
         assert_eq!(
@@ -4242,6 +5197,1353 @@ done
         verify_agy_steer_flush_case(&started.handle, &mut rx, agy_text_steer_flush_case()).await?;
         verify_agy_steer_flush_case(&started.handle, &mut rx, agy_thinking_steer_flush_case())
             .await?;
+
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn parses_agy_semver_and_init_capabilities() {
+        assert_eq!(super::parse_semver_triple("1.5.26"), Some((1, 5, 26)));
+        assert_eq!(
+            super::parse_semver_triple("agy_acp_server_1.5.26"),
+            Some((1, 5, 26))
+        );
+        assert_eq!(super::parse_semver_triple("v1.5.29-rc1"), Some((1, 5, 29)));
+        assert_eq!(super::parse_semver_triple("1.5"), None);
+        assert_eq!(super::parse_semver_triple(""), None);
+
+        let newer = super::parse_init_capabilities(&json!({
+            "agentInfo": { "version": "agy_acp_server_1.5.26" },
+            "agentCapabilities": {
+                "promptCapabilities": { "image": true },
+                "_meta": { "antigravity": { "systemPrompt": { "append": true } } }
+            }
+        }));
+        assert!(newer.supports_image_prompt);
+        assert!(newer.supports_eager_mcp_servers);
+        assert!(newer.supports_system_prompt_append);
+
+        let older = super::parse_init_capabilities(&json!({
+            "agentInfo": { "version": "1.5.25" },
+            "agentCapabilities": {
+                "promptCapabilities": { "image": false },
+                "_meta": { "antigravity": { "systemPrompt": { "append": false } } }
+            }
+        }));
+        assert!(!older.supports_image_prompt);
+        assert!(!older.supports_eager_mcp_servers);
+        assert!(!older.supports_system_prompt_append);
+    }
+
+    async fn run_eager_mcp_case(
+        dir: &std::path::Path,
+        mcp_path: &str,
+        version: &str,
+        resume_id: Option<String>,
+        creds: Option<String>,
+        tag: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::{ImagePromptSupport, SessionStartSpec, TurnEventSink};
+        use tokio::sync::mpsc;
+
+        let wire_log = dir.join(format!("wire-{tag}.log"));
+        let script = dir.join(format!("fake-agy-{tag}"));
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"agentInfo":{{"version":"{}"}},"agentCapabilities":{{"promptCapabilities":{{"image":false}}}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/load"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unsupported"}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*|*'"method":"session/resume"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-eager-1","configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                wire_log.display(),
+                version
+            ),
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("agy")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: resume_id,
+            fork_on_resume: false,
+            model: String::from("gemini-test"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: Some(mcp_path.to_owned()),
+            beamshift_mcp_config_path: creds,
+            disable_subagents: false,
+            disable_tools: false,
+        };
+        let started = super::start_agy_session(
+            spec,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+        )
+        .await?;
+        started.handle.close().await?;
+        Ok(fs::read_to_string(&wire_log)?)
+    }
+
+    fn find_rpc_method(
+        wire: &str,
+        method: &str,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        wire.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|msg| msg["method"] == method)
+            .ok_or_else(|| format!("missing {method}").into())
+    }
+
+    #[tokio::test]
+    async fn eager_mcp_servers_sent_for_agy_1_5_26_and_omitted_for_older_versions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("beamshift-agy-eager-mcp-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let mcp_file = dir.join("cc-mcp.json");
+        fs::write(
+            &mcp_file,
+            r#"{"mcpServers":{"beamshift":{"command":"beamshift-mcp-stdio"},"other":{"command":"other-mcp"}}}"#,
+        )?;
+        let sub_creds = dir.join("subagent-eager.json");
+        fs::write(&sub_creds, r#"{"url":"http://127.0.0.1/mcp","token":"t"}"#)?;
+        let mcp_path = mcp_file.to_string_lossy().into_owned();
+
+        let wire_new =
+            run_eager_mcp_case(&dir, &mcp_path, "agy_acp_server_1.5.26", None, None, "new").await?;
+        let new_req = find_rpc_method(&wire_new, "session/new")?;
+        assert_eq!(
+            new_req["params"]["_meta"]["antigravity"]["eagerMcpServers"],
+            json!(["beamshift"])
+        );
+
+        let creds_str = sub_creds.to_string_lossy().into_owned();
+        let expected_scoped =
+            beamshift_harness::scoped_beamshift_mcp_server_name("beamshift", &creds_str);
+        let wire_resume = run_eager_mcp_case(
+            &dir,
+            &mcp_path,
+            "v1.5.29-rc1",
+            Some(String::from("agy-prev-1")),
+            Some(creds_str),
+            "resume",
+        )
+        .await?;
+        let resume_req = find_rpc_method(&wire_resume, "session/resume")?;
+        assert_eq!(
+            resume_req["params"]["_meta"]["antigravity"]["eagerMcpServers"],
+            json!([expected_scoped])
+        );
+
+        let wire_old = run_eager_mcp_case(&dir, &mcp_path, "1.5.25", None, None, "old").await?;
+        let old_req = find_rpc_method(&wire_old, "session/new")?;
+        assert!(old_req["params"].get("_meta").is_none());
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    fn write_fake_agy_bg_wait_script(
+        dir: &std::path::Path,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("fake-agy-bg");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+first_prompt_id=""
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"agentInfo":{"version":"1.5.26"},"agentCapabilities":{"promptCapabilities":{"image":false}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-bg-1","configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"tool-immediate"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"checking"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Command ls","kind":"execute","status":"completed","rawInput":{"CommandLine":"ls"},"rawOutput":{"text":"ok"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"done"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"bg-wait-turn"'*)
+      first_prompt_id="$id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"bg-cmd-1","title":"Command sleep 60","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"sleep 60"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Started in background."}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update"}}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"wake-from-bg"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$first_prompt_id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"bg-cmd-1","status":"completed","rawOutput":{"text":"finished"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"All set."}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"v2-state"'*)
+      first_prompt_id="$id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Watching timer."}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"state_update","state":"idle","background":[{"id":"timer-1"}]}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"state_update","state":"running"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Timer fired."}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        Ok(script)
+    }
+
+    async fn verify_v2_state_update_turn(
+        handle: &beamshift_harness::LiveSessionHandle,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<beamshift_harness::DriverTurnEvent>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::TurnRequest;
+
+        handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-v2"),
+                prompt: String::from("v2-state"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        let v2_events = collect_agy_turn_events(rx).await;
+        let v2_end = v2_events
+            .iter()
+            .position(|ev| matches!(ev, HarnessTurnEvent::TextEnd { content, .. } if content == "Watching timer."))
+            .ok_or("missing v2 flushed text")?;
+        let v2_wait = v2_events
+            .iter()
+            .position(|ev| ev == &HarnessTurnEvent::TurnWaitingForBackground)
+            .ok_or("missing v2 waiting")?;
+        let v2_resume = v2_events
+            .iter()
+            .position(|ev| ev == &HarnessTurnEvent::TurnResumedFromBackground)
+            .ok_or("missing v2 resumed")?;
+        let v2_after = v2_events
+            .iter()
+            .position(|ev| matches!(ev, HarnessTurnEvent::TextEnd { content, .. } if content == "Timer fired."))
+            .ok_or("missing v2 post-resume text")?;
+        assert!(v2_end < v2_wait);
+        assert!(v2_wait < v2_resume);
+        assert!(v2_resume < v2_after);
+        Ok(())
+    }
+
+    fn write_session_transcript(
+        brain_dir: &std::path::Path,
+        session_id: &str,
+        contents: &str,
+    ) -> Result<PathBuf, std::io::Error> {
+        let logs_dir = brain_dir.join(session_id).join(".system_generated/logs");
+        fs::create_dir_all(&logs_dir)?;
+        let path = logs_dir.join("transcript.jsonl");
+        fs::write(&path, contents)?;
+        Ok(path)
+    }
+
+    #[tokio::test]
+    async fn usage_update_flushes_stream_emits_waiting_and_resumes_without_flickering_on_tool_calls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{ImagePromptSupport, SteerTurnRequest, TurnEventSink, TurnRequest};
+        use tokio::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-agy-bg-wait-{}", Uuid::new_v4()));
+        let brain_dir = dir.join("brain");
+        fs::create_dir_all(&brain_dir)?;
+        drop(write_session_transcript(
+            &brain_dir,
+            "agy-bg-1",
+            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[]}\n",
+        )?);
+        let script = write_fake_agy_bg_wait_script(&dir)?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let started = super::start_agy_session_with_brain_dir(
+            agy_steer_test_spec(&dir)?,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+            Some(brain_dir),
+        )
+        .await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-tool"),
+                prompt: String::from("tool-immediate"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        let tool_events = collect_agy_turn_events(&mut rx).await;
+        assert!(!tool_events.contains(&HarnessTurnEvent::TurnWaitingForBackground));
+        assert!(tool_events.iter().any(|ev| matches!(
+            ev,
+            HarnessTurnEvent::TextEnd { content, .. } if content == "checking"
+        )));
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-bg"),
+                prompt: String::from("bg-wait-turn"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        let (mut saw_text_end, mut saw_waiting, mut closed_bg_tool) = (false, false, false);
+        while let Some(ev) = rx.recv().await {
+            match ev.event {
+                HarnessTurnEvent::TextEnd { content, .. }
+                    if content == "Started in background." =>
+                {
+                    saw_text_end = true;
+                }
+                HarnessTurnEvent::ToolResult { .. } | HarnessTurnEvent::ToolError { .. } => {
+                    closed_bg_tool = true;
+                }
+                HarnessTurnEvent::TurnWaitingForBackground => {
+                    saw_waiting = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_text_end && saw_waiting && !closed_bg_tool);
+
+        assert_eq!(
+            started
+                .handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-bg"),
+                    prompt: String::from("wake-from-bg"),
+                    attachments: Vec::new(),
+                })
+                .await?,
+            None
+        );
+        let resumed_events = collect_agy_turn_events(&mut rx).await;
+        let resumed_pos = resumed_events
+            .iter()
+            .position(|ev| ev == &HarnessTurnEvent::TurnResumedFromBackground)
+            .ok_or("missing TurnResumedFromBackground")?;
+        let tool_result_pos = resumed_events
+            .iter()
+            .position(|ev| matches!(ev, HarnessTurnEvent::ToolResult { call_id, .. } if call_id == "bg-cmd-1"))
+            .ok_or("missing bg-cmd-1 ToolResult")?;
+        assert!(resumed_pos < tool_result_pos);
+
+        verify_v2_state_update_turn(&started.handle, &mut rx).await?;
+
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn out_of_turn_session_updates_emit_and_complete_continuation_turn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{ImagePromptSupport, TurnEventSink, TurnRequest};
+        use tokio::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-agy-oob-{}", Uuid::new_v4()));
+        let brain_dir = dir.join("brain");
+        fs::create_dir_all(&brain_dir)?;
+        drop(write_session_transcript(
+            &brain_dir,
+            "agy-oob-1",
+            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[]}\n",
+        )?);
+        let script = dir.join("fake-agy-oob");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"agentInfo":{"version":"1.5.26"},"agentCapabilities":{"promptCapabilities":{"image":false}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-oob-1","configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"launch-bg"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Initial done."}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Background task finished!"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update"}}}'
+      ;;
+  esac
+done
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let started = super::start_agy_session_with_brain_dir(
+            agy_steer_test_spec(&dir)?,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+            Some(brain_dir),
+        )
+        .await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-initial"),
+                prompt: String::from("launch-bg"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let initial_events = collect_agy_turn_events(&mut rx).await;
+        assert_eq!(
+            initial_events.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+
+        let mut oob_turn_id = None;
+        let mut oob_events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let Some(existing) = &oob_turn_id {
+                assert_eq!(existing, &ev.turn_id);
+            } else {
+                assert!(ev.turn_id.starts_with("agy-oob-"));
+                oob_turn_id = Some(ev.turn_id.clone());
+            }
+            let done = matches!(ev.event, HarnessTurnEvent::TurnCompleted { .. });
+            oob_events.push(ev.event);
+            if done {
+                break;
+            }
+        }
+        assert!(oob_events.iter().any(|ev| matches!(
+            ev,
+            HarnessTurnEvent::TextEnd { content, .. } if content == "Background task finished!"
+        )));
+        assert_eq!(
+            oob_events.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn transcript_planner_check_detects_pending_tool_calls() -> Result<(), std::io::Error> {
+        let dir = std::env::temp_dir().join(format!("beamshift-agy-transcript-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let tx_path = dir.join("transcript.jsonl");
+        fs::write(
+            &tx_path,
+            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"run_command\"}]}\n",
+        )?;
+        assert_eq!(
+            super::inspect_transcript_last_planner(&tx_path),
+            super::TranscriptPlannerOutcome::HasToolCalls
+        );
+
+        fs::write(
+            &tx_path,
+            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"run_command\"}]}\n{\"type\":\"CORTEX_STEP_TYPE_PLANNER_RESPONSE\",\"tool_calls\":[]}\n",
+        )?;
+        assert_eq!(
+            super::inspect_transcript_last_planner(&tx_path),
+            super::TranscriptPlannerOutcome::TextOnly
+        );
+
+        let large_padding = "x".repeat(96 * 1024);
+        fs::write(
+            &tx_path,
+            format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[]}}\n{{\"type\":\"PLANNER_RESPONSE\",\"text\":\"{large_padding}\",\"tool_calls\":[{{\"name\":\"run_command\"}}]}}\n"
+            ),
+        )?;
+        assert_eq!(
+            super::inspect_transcript_last_planner(&tx_path),
+            super::TranscriptPlannerOutcome::HasToolCalls
+        );
+
+        assert_eq!(
+            super::inspect_transcript_last_planner(&dir.join("missing.jsonl")),
+            super::TranscriptPlannerOutcome::Unavailable
+        );
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn init_capabilities_parses_resiliently_and_handles_semver_and_system_prompt() {
+        assert_eq!(super::parse_semver_triple("1.5.9"), Some((1, 5, 9)));
+        assert_eq!(super::parse_semver_triple("1.10.0"), Some((1, 10, 0)));
+        assert_eq!(super::parse_semver_triple("2.0.0"), Some((2, 0, 0)));
+        assert_eq!(
+            super::parse_semver_triple("99999999999999999999999.0.0"),
+            None
+        );
+        assert!(super::parse_semver_triple("1.5.9") < super::parse_semver_triple("1.5.26"));
+        assert!(super::parse_semver_triple("1.5.26") < super::parse_semver_triple("1.10.0"));
+        assert!(super::parse_semver_triple("1.10.0") < super::parse_semver_triple("2.0.0"));
+
+        let malformed_version = super::parse_init_capabilities(&json!({
+            "agentInfo": { "version": 15 },
+            "agentCapabilities": {
+                "promptCapabilities": { "image": true },
+                "_meta": { "antigravity": { "systemPrompt": {} } }
+            }
+        }));
+        assert!(malformed_version.supports_image_prompt);
+        assert!(!malformed_version.supports_eager_mcp_servers);
+        assert!(malformed_version.supports_system_prompt_append);
+
+        let omitted_append = super::parse_init_capabilities(&json!({
+            "agentInfo": { "version": "agy_acp_server_1.5.26" },
+            "agentCapabilities": {
+                "promptCapabilities": { "image": true },
+                "_meta": { "antigravity": { "systemPrompt": {} } }
+            }
+        }));
+        assert!(omitted_append.supports_image_prompt);
+        assert!(omitted_append.supports_eager_mcp_servers);
+        assert!(omitted_append.supports_system_prompt_append);
+
+        let disabled_append = super::parse_init_capabilities(&json!({
+            "agentInfo": { "version": "1.5.26" },
+            "agentCapabilities": {
+                "promptCapabilities": { "image": true },
+                "_meta": { "antigravity": { "systemPrompt": { "append": false } } }
+            }
+        }));
+        assert!(disabled_append.supports_image_prompt);
+        assert!(disabled_append.supports_eager_mcp_servers);
+        assert!(!disabled_append.supports_system_prompt_append);
+    }
+
+    #[tokio::test]
+    async fn missing_or_tool_call_transcript_fails_closed_without_emitting_waiting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{ImagePromptSupport, TurnEventSink, TurnRequest};
+        use tokio::sync::mpsc;
+
+        let dir =
+            std::env::temp_dir().join(format!("beamshift-agy-fail-closed-{}", Uuid::new_v4()));
+        let brain_dir = dir.join("brain");
+        fs::create_dir_all(&brain_dir)?;
+        let script = dir.join("fake-agy-fc");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"agentInfo":{"version":"1.5.26"},"agentCapabilities":{"promptCapabilities":{"image":false}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-fc-1","configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"missing-tx"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"bg-fc-1","title":"Command sleep","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"sleep"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Running."}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update"}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"large-tool-tx"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"bg-fc-2","title":"Command build","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"build"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Still running."}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update"}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let started = super::start_agy_session_with_brain_dir(
+            agy_steer_test_spec(&dir)?,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+            Some(brain_dir.clone()),
+        )
+        .await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-missing"),
+                prompt: String::from("missing-tx"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        let missing_events = collect_agy_turn_events(&mut rx).await;
+        assert!(!missing_events.contains(&HarnessTurnEvent::TurnWaitingForBackground));
+        assert!(missing_events.contains(&HarnessTurnEvent::ToolResult {
+            call_id: String::from("bg-fc-1"),
+            content: String::new(),
+        }));
+
+        let large_padding = "a".repeat(80 * 1024);
+        let large_tx_path = write_session_transcript(
+            &brain_dir,
+            "agy-fc-1",
+            &format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"text\":\"{large_padding}\",\"tool_calls\":[{{\"name\":\"run_command\"}}]}}\n"
+            ),
+        )?;
+        assert_eq!(
+            super::inspect_transcript_last_planner(&large_tx_path),
+            super::TranscriptPlannerOutcome::HasToolCalls
+        );
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-large"),
+                prompt: String::from("large-tool-tx"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        let large_events = collect_agy_turn_events(&mut rx).await;
+        assert!(!large_events.contains(&HarnessTurnEvent::TurnWaitingForBackground));
+        assert!(large_events.contains(&HarnessTurnEvent::ToolResult {
+            call_id: String::from("bg-fc-2"),
+            content: String::new(),
+        }));
+
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    fn write_fake_agy_oob_edge_script(
+        dir: &std::path::Path,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("fake-agy-oob-edge");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"agentInfo":{"version":"1.5.26"},"agentCapabilities":{"promptCapabilities":{"image":false}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-oob-edge-1","configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*'"value":"gemini-next"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":" during-config"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"turn-1"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"T1"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"stray-1","status":"completed","rawOutput":{"text":"ignored"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"oob-tool-1","title":"Command watch","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"watch"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"OOB start"}}}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"turn-2"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"oob-tool-1","status":"completed","rawOutput":{"text":"real-output"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"T2"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        Ok(script)
+    }
+
+    #[tokio::test]
+    async fn stray_tool_call_update_ignored_and_start_turn_over_oob_flushes_open_tools()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{ImagePromptSupport, TurnEventSink, TurnRequest};
+        use tokio::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-agy-oob-edge-{}", Uuid::new_v4()));
+        let brain_dir = dir.join("brain");
+        fs::create_dir_all(&brain_dir)?;
+        let script = write_fake_agy_oob_edge_script(&dir)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let started = super::start_agy_session_with_brain_dir(
+            agy_steer_test_spec(&dir)?,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+            Some(brain_dir),
+        )
+        .await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-1"),
+                prompt: String::from("turn-1"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        assert_eq!(
+            collect_agy_turn_events(&mut rx).await.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+
+        let mut oob_turn_id = None;
+        let mut oob_events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let Some(existing) = &oob_turn_id {
+                assert_eq!(existing, &ev.turn_id);
+            } else {
+                assert!(ev.turn_id.starts_with(super::OUT_OF_TURN_ID_PREFIX));
+                oob_turn_id = Some(ev.turn_id.clone());
+            }
+            let saw_start = matches!(
+                &ev.event,
+                HarnessTurnEvent::TextDelta { delta, .. } if delta == "OOB start"
+            );
+            oob_events.push(ev.event);
+            if saw_start {
+                break;
+            }
+        }
+        assert!(!oob_events.iter().any(|ev| matches!(
+            ev,
+            HarnessTurnEvent::ToolResult { call_id, .. } if call_id == "stray-1"
+        )));
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-2"),
+                prompt: String::from("turn-2"),
+                attachments: Vec::new(),
+                model: Some(String::from("gemini-next")),
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let (mut remaining_oob, mut t2_events) = (Vec::new(), Vec::new());
+        while let Some(ev) = rx.recv().await {
+            if Some(&ev.turn_id) == oob_turn_id.as_ref() {
+                remaining_oob.push(ev.event);
+            } else {
+                assert_eq!(ev.turn_id, "t-2");
+                let done = matches!(ev.event, HarnessTurnEvent::TurnCompleted { .. });
+                t2_events.push(ev.event);
+                if done {
+                    break;
+                }
+            }
+        }
+        assert!(remaining_oob.iter().any(|ev| matches!(
+            ev,
+            HarnessTurnEvent::TextEnd { content, .. } if content == "OOB start during-config"
+        )));
+        assert!(remaining_oob.contains(&HarnessTurnEvent::ToolResult {
+            call_id: String::from("oob-tool-1"),
+            content: String::new(),
+        }));
+        assert_eq!(
+            remaining_oob.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+        assert!(t2_events.iter().any(|ev| matches!(
+            ev,
+            HarnessTurnEvent::TextEnd { content, .. } if content == "T2"
+        )));
+
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    fn write_fake_agy_wait_err_script(
+        dir: &std::path::Path,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("fake-agy-wait-err");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"agentInfo":{"version":"1.5.26"},"agentCapabilities":{"promptCapabilities":{"image":false}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-wait-err-1","configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"start-bg"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"bg-live-1","title":"Command sleep","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"sleep"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Waiting."}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update"}}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"bad-steer"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32005,"message":"busy"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        Ok(script)
+    }
+
+    #[tokio::test]
+    async fn failed_steer_while_waiting_reenters_waiting_and_close_completes_active_turn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{ImagePromptSupport, SteerTurnRequest, TurnEventSink, TurnRequest};
+        use tokio::sync::mpsc;
+
+        let dir =
+            std::env::temp_dir().join(format!("beamshift-agy-steer-wait-err-{}", Uuid::new_v4()));
+        let brain_dir = dir.join("brain");
+        fs::create_dir_all(&brain_dir)?;
+        drop(write_session_transcript(
+            &brain_dir,
+            "agy-wait-err-1",
+            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[]}\n",
+        )?);
+        let script = write_fake_agy_wait_err_script(&dir)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let started = super::start_agy_session_with_brain_dir(
+            agy_steer_test_spec(&dir)?,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+            Some(brain_dir),
+        )
+        .await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-wait-err"),
+                prompt: String::from("start-bg"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        while let Some(ev) = rx.recv().await {
+            if ev.event == HarnessTurnEvent::TurnWaitingForBackground {
+                break;
+            }
+        }
+
+        assert_eq!(
+            started
+                .handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-wait-err"),
+                    prompt: String::from("bad-steer"),
+                    attachments: Vec::new(),
+                })
+                .await?,
+            None
+        );
+
+        let mut post_steer = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let reentered = ev.event == HarnessTurnEvent::TurnWaitingForBackground;
+            post_steer.push(ev.event);
+            if reentered {
+                break;
+            }
+        }
+        assert_eq!(
+            post_steer,
+            vec![
+                HarnessTurnEvent::TurnResumedFromBackground,
+                HarnessTurnEvent::CommandOutput {
+                    content: String::from("Steer request failed (-32005): busy"),
+                    is_error: true,
+                },
+                HarnessTurnEvent::TurnWaitingForBackground,
+            ]
+        );
+
+        started.handle.close().await?;
+        let close_events = collect_agy_turn_events(&mut rx).await;
+        assert_eq!(
+            close_events,
+            vec![
+                HarnessTurnEvent::ToolError {
+                    call_id: String::from("bg-live-1"),
+                    message: String::from("Session closed"),
+                },
+                HarnessTurnEvent::TurnCompleted { cancelled: true },
+            ]
+        );
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn transcript_inspection_returns_unavailable_on_partial_trailing_line_and_parses_strict_states()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("beamshift-agy-tx-partial-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let partial_path = write_session_transcript(
+            &dir,
+            "sess-partial",
+            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[]}\n{\"type\":\"PLANNER_RESPO",
+        )?;
+        assert_eq!(
+            super::inspect_transcript_last_planner(&partial_path),
+            super::TranscriptPlannerOutcome::Unavailable
+        );
+
+        let valid_path = write_session_transcript(
+            &dir,
+            "sess-valid",
+            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[]}\n{\"type\":\"TOOL_RESULT\"}\n\n",
+        )?;
+        assert_eq!(
+            super::inspect_transcript_last_planner(&valid_path),
+            super::TranscriptPlannerOutcome::TextOnly
+        );
+
+        let missing_path = dir.join("missing.jsonl");
+        assert_eq!(
+            super::inspect_transcript_last_planner(&missing_path),
+            super::TranscriptPlannerOutcome::Unavailable
+        );
+
+        assert_eq!(
+            serde_json::from_str::<super::AcpSessionState>("\"running\"")?,
+            super::AcpSessionState::Running
+        );
+        assert_eq!(
+            serde_json::from_str::<super::AcpSessionState>("\"idle\"")?,
+            super::AcpSessionState::Idle
+        );
+        assert_eq!(
+            serde_json::from_str::<super::AcpSessionState>("\"requires_action\"")?,
+            super::AcpSessionState::RequiresAction
+        );
+        assert_eq!(
+            serde_json::from_str::<super::AcpSessionState>("\"IDLE\"")?,
+            super::AcpSessionState::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<super::AcpSessionState>("\"RequiresAction\"")?,
+            super::AcpSessionState::Unknown
+        );
+
+        let unknown_update: super::SessionUpdateBody =
+            serde_json::from_value(json!({"sessionUpdate": "custom_vendor_ping"}))?;
+        assert!(!super::should_cancel_transcript_check(&unknown_update));
+        let in_progress_tool: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "c1",
+            "status": "in_progress"
+        }))?;
+        assert!(!super::should_cancel_transcript_check(&in_progress_tool));
+        let completed_tool: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "c1",
+            "status": "completed"
+        }))?;
+        assert!(super::should_cancel_transcript_check(&completed_tool));
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn in_progress_tool_update_stays_waiting_and_malformed_background_does_not_complete_oob()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use tokio::sync::mpsc;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = RecordingSink(tx);
+        let mut turn = super::ActiveAgyTurn::new_out_of_turn(String::from("agy-oob-state-1"));
+
+        let waiting_update: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "state_update",
+            "state": "idle",
+            "background": [{"id": "bg-1"}]
+        }))?;
+        assert_eq!(
+            turn.apply_session_update(waiting_update, &sink),
+            super::SessionUpdateOutcome::Continue
+        );
+        assert!(turn.is_waiting_for_background());
+
+        let progress_update: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "bg-1",
+            "status": "in_progress"
+        }))?;
+        assert_eq!(
+            turn.apply_session_update(progress_update, &sink),
+            super::SessionUpdateOutcome::Continue
+        );
+        assert!(turn.is_waiting_for_background());
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev.event);
+        }
+        assert_eq!(events, vec![HarnessTurnEvent::TurnWaitingForBackground]);
+
+        let malformed_bg: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "state_update",
+            "state": "idle",
+            "background": "corrupted-not-array"
+        }))?;
+        assert_eq!(
+            malformed_bg.background,
+            super::AcpBackgroundItems::Malformed
+        );
+        assert_eq!(
+            turn.apply_session_update(malformed_bg, &sink),
+            super::SessionUpdateOutcome::Continue
+        );
+
+        let mut oob_in_flight =
+            super::ActiveAgyTurn::new_out_of_turn(String::from("agy-oob-steer"));
+        assert!(oob_in_flight.in_flight_prompt_rpc_ids.insert(77));
+        let idle_empty_bg: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "state_update",
+            "state": "idle",
+            "background": []
+        }))?;
+        assert_eq!(
+            oob_in_flight.apply_session_update(idle_empty_bg, &sink),
+            super::SessionUpdateOutcome::Continue
+        );
+        Ok(())
+    }
+
+    fn write_fake_agy_polish_script(
+        dir: &std::path::Path,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("fake-agy-polish");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+first_prompt_id=""
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"agentInfo":{"version":"1.5.26"},"agentCapabilities":{"promptCapabilities":{"image":false}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-pol-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"status","description":"Show status"}]}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-pol-1","configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*'"value":"gemini-cmd"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other-session","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"WRONG SESSION"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-pol-1","update":{"sessionUpdate":"tool_call","toolCallId":"cmd-oob-tool","title":"Command watch","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"watch"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-pol-1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"OOB before cmd"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"/status"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-pol-1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Status OK"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"multi-steer-wait"'*)
+      first_prompt_id="$id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-pol-1","update":{"sessionUpdate":"state_update","state":"idle","background":[{"id":"bg-job"}]}}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"fail-steer-1"'*)
+      s1="$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"fail-steer-2"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32005,"message":"busy-1"}}\n' "$s1"
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32005,"message":"busy-2"}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$first_prompt_id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-pol-1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"OOB waiting"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-pol-1","update":{"sessionUpdate":"state_update","state":"idle","background":[{"id":"bg-oob"}]}}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"fail-oob-steer"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32006,"message":"oob-busy"}}\n' "$id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-pol-1","update":{"sessionUpdate":"state_update","state":"idle","background":[]}}}'
+      ;;
+  esac
+done
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        Ok(script)
+    }
+
+    #[tokio::test]
+    async fn start_command_closes_oob_and_ignores_mismatched_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{ImagePromptSupport, SlashCommandRequest, TurnEventSink};
+        use tokio::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-agy-cmd-oob-{}", Uuid::new_v4()));
+        let brain_dir = dir.join("brain");
+        fs::create_dir_all(&brain_dir)?;
+        let script = write_fake_agy_polish_script(&dir)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let started = super::start_agy_session_with_brain_dir(
+            agy_steer_test_spec(&dir)?,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+            Some(brain_dir),
+        )
+        .await?;
+
+        started
+            .handle
+            .run_command(SlashCommandRequest {
+                turn_id: String::from("cmd-1"),
+                name: String::from("status"),
+                args: String::new(),
+                model: Some(String::from("gemini-cmd")),
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let (mut oob_before_cmd, mut cmd_events) = (Vec::new(), Vec::new());
+        while let Some(ev) = rx.recv().await {
+            if ev.turn_id.starts_with(super::OUT_OF_TURN_ID_PREFIX) {
+                oob_before_cmd.push(ev.event);
+            } else {
+                assert_eq!(ev.turn_id, "cmd-1");
+                let done = matches!(ev.event, HarnessTurnEvent::TurnCompleted { .. });
+                cmd_events.push(ev.event);
+                if done {
+                    break;
+                }
+            }
+        }
+        assert!(!oob_before_cmd.iter().any(|ev| matches!(
+            ev,
+            HarnessTurnEvent::TextDelta { delta, .. } if delta.contains("WRONG SESSION")
+        )));
+        assert!(oob_before_cmd.contains(&HarnessTurnEvent::ToolResult {
+            call_id: String::from("cmd-oob-tool"),
+            content: String::new(),
+        }));
+        assert_eq!(
+            oob_before_cmd.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+        assert!(cmd_events.iter().any(|ev| matches!(
+            ev,
+            HarnessTurnEvent::TextEnd { content, .. } if content == "Status OK"
+        )));
+
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multiple_failed_steers_restore_waiting_without_open_tools_and_on_oob()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{ImagePromptSupport, SteerTurnRequest, TurnEventSink, TurnRequest};
+        use tokio::sync::mpsc;
+
+        let dir =
+            std::env::temp_dir().join(format!("beamshift-agy-multi-steer-{}", Uuid::new_v4()));
+        let brain_dir = dir.join("brain");
+        fs::create_dir_all(&brain_dir)?;
+        let script = write_fake_agy_polish_script(&dir)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let started = super::start_agy_session_with_brain_dir(
+            agy_steer_test_spec(&dir)?,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+            Some(brain_dir),
+        )
+        .await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-multi"),
+                prompt: String::from("multi-steer-wait"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        while let Some(ev) = rx.recv().await {
+            if ev.event == HarnessTurnEvent::TurnWaitingForBackground {
+                break;
+            }
+        }
+        for prompt in ["fail-steer-1", "fail-steer-2"] {
+            assert_eq!(
+                started
+                    .handle
+                    .steer_turn(SteerTurnRequest {
+                        turn_id: String::from("t-multi"),
+                        prompt: String::from(prompt),
+                        attachments: Vec::new(),
+                    })
+                    .await?,
+                None
+            );
+        }
+
+        assert_eq!(
+            collect_agy_turn_events(&mut rx).await,
+            vec![
+                HarnessTurnEvent::TurnResumedFromBackground,
+                HarnessTurnEvent::CommandOutput {
+                    content: String::from("Steer request failed (-32005): busy-1"),
+                    is_error: true,
+                },
+                HarnessTurnEvent::CommandOutput {
+                    content: String::from("Steer request failed (-32005): busy-2"),
+                    is_error: true,
+                },
+                HarnessTurnEvent::TurnWaitingForBackground,
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ]
+        );
+
+        let mut oob_wait_turn_id = String::new();
+        while let Some(ev) = rx.recv().await {
+            if ev.event == HarnessTurnEvent::TurnWaitingForBackground {
+                oob_wait_turn_id = ev.turn_id;
+                break;
+            }
+        }
+        assert!(oob_wait_turn_id.starts_with(super::OUT_OF_TURN_ID_PREFIX));
+
+        assert_eq!(
+            started
+                .handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: oob_wait_turn_id,
+                    prompt: String::from("fail-oob-steer"),
+                    attachments: Vec::new(),
+                })
+                .await?,
+            None
+        );
+        assert_eq!(
+            collect_agy_turn_events(&mut rx).await,
+            vec![
+                HarnessTurnEvent::TurnResumedFromBackground,
+                HarnessTurnEvent::CommandOutput {
+                    content: String::from("Steer request failed (-32006): oob-busy"),
+                    is_error: true,
+                },
+                HarnessTurnEvent::TurnWaitingForBackground,
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ]
+        );
 
         started.handle.close().await?;
         fs::remove_dir_all(&dir)?;

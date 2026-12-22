@@ -50,6 +50,7 @@ pub(super) enum TurnDispatchKind {
     #[default]
     Prompt,
     SlashCommand,
+    Continuation,
 }
 
 #[derive(Default)]
@@ -526,6 +527,13 @@ enum NextTurnEvent {
     Closed,
 }
 
+struct TurnEventTarget<'a> {
+    conv_id: ConversationId,
+    turn_id: &'a TurnId,
+    harness: &'a HarnessId,
+    lease: &'a ManagerVmLease,
+}
+
 impl ManagerRunner {
     async fn wait_for_steer_barriers(
         &self,
@@ -573,17 +581,21 @@ impl ManagerRunner {
                 BarrierWaitOutcome::Cancelled => return NextTurnEvent::Cancelled,
                 BarrierWaitOutcome::Detached => return NextTurnEvent::Detached,
             }
-            let notified = steer_gate.notified();
-            tokio::pin!(notified);
-            if notified.as_mut().enable() || steer_gate.has_reached_barrier() {
-                continue;
-            }
-            let next_event = tokio::select! {
-                biased;
-                () = turn_cancel.cancelled() => return NextTurnEvent::Cancelled,
-                () = self.detach_signal.cancelled() => return NextTurnEvent::Detached,
-                () = &mut notified => continue,
-                event = started.event_rx.recv() => event,
+            let next_event = if let Some(buffered) = started.buffered_events.pop_front() {
+                Some(buffered)
+            } else {
+                let notified = steer_gate.notified();
+                tokio::pin!(notified);
+                if notified.as_mut().enable() || steer_gate.has_reached_barrier() {
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    () = turn_cancel.cancelled() => return NextTurnEvent::Cancelled,
+                    () = self.detach_signal.cancelled() => return NextTurnEvent::Detached,
+                    () = &mut notified => continue,
+                    event = started.event_rx.recv() => event,
+                }
             };
             let Some(sequenced) = next_event else {
                 return NextTurnEvent::Closed;
@@ -640,11 +652,8 @@ impl ManagerRunner {
                     break;
                 }
                 NextTurnEvent::Detached => {
-                    self.agentd.unsubscribe_turn(
-                        started.lease.peer_id,
-                        &SessionKey::primary(),
-                        turn_id,
-                    );
+                    self.agentd
+                        .detach_turn(started.lease.peer_id, &SessionKey::primary(), turn_id);
                     return TurnStreamOutcome::DetachedForShutdown;
                 }
                 NextTurnEvent::Closed => {
@@ -690,15 +699,14 @@ impl ManagerRunner {
                         event_seq: seq,
                         completed: false,
                     });
+                    let target = TurnEventTarget {
+                        conv_id,
+                        turn_id,
+                        harness: &started.harness,
+                        lease: &started.lease,
+                    };
                     let committed = self
-                        .apply_turn_event(
-                            conv_id,
-                            &started.harness,
-                            &started.lease,
-                            &mut state,
-                            other,
-                            turn_cursor,
-                        )
+                        .apply_turn_event(&target, &mut state, other, turn_cursor)
                         .await;
                     if let Some(seq) = event_seq {
                         if committed {
@@ -727,13 +735,12 @@ impl ManagerRunner {
 
     async fn apply_turn_event(
         &self,
-        conv_id: ConversationId,
-        harness: &HarnessId,
-        lease: &ManagerVmLease,
+        target: &TurnEventTarget<'_>,
         state: &mut TurnStreamState,
         event: HarnessTurnEvent,
         turn_cursor: Option<TurnReplayCursor>,
     ) -> bool {
+        let conv_id = target.conv_id;
         match event {
             HarnessTurnEvent::TextStart { .. }
             | HarnessTurnEvent::TextDelta { .. }
@@ -755,8 +762,8 @@ impl ManagerRunner {
             HarnessTurnEvent::SessionUpdated { session_id } => {
                 self.record_peer_session(
                     conv_id,
-                    harness,
-                    lease,
+                    target.harness,
+                    target.lease,
                     HarnessSessionId::new(session_id),
                     None,
                 )
@@ -807,6 +814,24 @@ impl ManagerRunner {
                         false
                     }
                 }
+            }
+            HarnessTurnEvent::TurnWaitingForBackground => {
+                if self.set_waiting_for_background(conv_id, target.turn_id, true) {
+                    self.sync_vm_busy_state(conv_id).await;
+                    push_conversation_ledger(&self.store, &self.bus, conv_id).await;
+                    self.wake(conv_id);
+                    self.schedule_notify.notify_one();
+                    self.board_notify.notify_one();
+                    self.notify_conversation_idle(conv_id);
+                }
+                false
+            }
+            HarnessTurnEvent::TurnResumedFromBackground => {
+                if self.set_waiting_for_background(conv_id, target.turn_id, false) {
+                    self.sync_vm_busy_state(conv_id).await;
+                    push_conversation_ledger(&self.store, &self.bus, conv_id).await;
+                }
+                false
             }
             HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. } => false,
         }
@@ -1151,11 +1176,48 @@ impl ManagerRunner {
         }
     }
 
+    async fn finalize_completed_turn(
+        &self,
+        conv_id: ConversationId,
+        peer_id: Uuid,
+        turn_id: &TurnId,
+        state: TurnStreamState,
+    ) {
+        let last_event_seq = state.last_event_seq;
+        let terminal_event_seq = state.terminal_event_seq;
+        if !state.unresolved_tool_calls.is_empty() {
+            self.record_turn_error(conv_id, String::from(UNFINISHED_TOOL_TURN_ERROR))
+                .await;
+        } else if state.dispatch_kind == TurnDispatchKind::SlashCommand {
+            if !state.appended_any_block
+                && let Err(err) = self
+                    .record_command_output(conv_id, String::new(), false)
+                    .await
+            {
+                self.record_turn_error(conv_id, err.to_string()).await;
+            }
+        } else if state.dispatch_kind != TurnDispatchKind::Continuation
+            && (!state.appended_any_block || !state.emitted_assistant_text_since_tool)
+        {
+            self.record_turn_error(conv_id, String::from(EMPTY_RESPONSE_TURN_ERROR))
+                .await;
+        }
+        self.complete_and_ack_turn(
+            conv_id,
+            peer_id,
+            turn_id,
+            last_event_seq,
+            terminal_event_seq,
+        )
+        .await;
+    }
+
     pub(super) async fn finalize_turn(
         &self,
         conv_id: ConversationId,
         turn_id: &TurnId,
         peer_id: Uuid,
+        harness: &HarnessId,
         outcome: TurnStreamOutcome,
         turn_cancel: &CancellationToken,
     ) {
@@ -1175,6 +1237,9 @@ impl ManagerRunner {
                 .await;
             self.agentd
                 .ack_turn_events_nowait(peer_id, &SessionKey::primary(), turn_id, u64::MAX);
+            if self.harnesses.recycle_session_after_cancel(harness) {
+                self.abort_cancelled_peer_session(peer_id);
+            }
             return;
         }
 
@@ -1189,7 +1254,6 @@ impl ManagerRunner {
                     terminal_event_seq,
                 )
                 .await;
-                return;
             }
             TurnStopReason::CancelledByHarness => {
                 let mut batch =
@@ -1207,56 +1271,15 @@ impl ManagerRunner {
                     terminal_event_seq,
                 )
                 .await;
-                return;
+                if self.harnesses.recycle_session_after_cancel(harness) {
+                    self.abort_cancelled_peer_session(peer_id);
+                }
             }
-            TurnStopReason::Completed => {}
-        }
-
-        if !state.unresolved_tool_calls.is_empty() {
-            self.record_turn_error(conv_id, String::from(UNFINISHED_TOOL_TURN_ERROR))
-                .await;
-            self.complete_and_ack_turn(
-                conv_id,
-                peer_id,
-                turn_id,
-                last_event_seq,
-                terminal_event_seq,
-            )
-            .await;
-            return;
-        }
-
-        if state.dispatch_kind == TurnDispatchKind::SlashCommand {
-            if !state.appended_any_block
-                && let Err(err) = self
-                    .record_command_output(conv_id, String::new(), false)
-                    .await
-            {
-                self.record_turn_error(conv_id, err.to_string()).await;
+            TurnStopReason::Completed => {
+                self.finalize_completed_turn(conv_id, peer_id, turn_id, state)
+                    .await;
             }
-            self.complete_and_ack_turn(
-                conv_id,
-                peer_id,
-                turn_id,
-                last_event_seq,
-                terminal_event_seq,
-            )
-            .await;
-            return;
         }
-
-        if !state.appended_any_block || !state.emitted_assistant_text_since_tool {
-            self.record_turn_error(conv_id, String::from(EMPTY_RESPONSE_TURN_ERROR))
-                .await;
-        }
-        self.complete_and_ack_turn(
-            conv_id,
-            peer_id,
-            turn_id,
-            last_event_seq,
-            terminal_event_seq,
-        )
-        .await;
     }
 
     async fn complete_and_ack_turn(

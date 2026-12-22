@@ -260,7 +260,7 @@ fn commit_turn_recovery(
         store, project_id, kind, conv_id,
     )?);
 
-    if manager_runner.is_turn_running(conv_id) {
+    if manager_runner.has_active_or_pending_turn(conv_id) {
         return Err(ManagerApiError::TurnAlreadyRunning {
             id: conv_id.as_i64(),
         });

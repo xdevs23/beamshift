@@ -362,6 +362,8 @@ pub enum HarnessTurnEvent {
         content: String,
         is_error: bool,
     },
+    TurnWaitingForBackground,
+    TurnResumedFromBackground,
     TurnCompleted {
         cancelled: bool,
     },
@@ -401,9 +403,19 @@ pub struct TurnAttachment {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOrigin {
+    #[default]
+    Prompt,
+    Continuation,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveTurnSnapshot {
     pub turn_id: String,
+    #[serde(default)]
+    pub origin: TurnOrigin,
     pub completed: bool,
     #[serde(default)]
     pub first_available_seq: u64,
@@ -633,7 +645,7 @@ mod tests {
     use super::{
         AgentCapability, AgentErrorCode, AgentdToHost, DiscoveredHarness, HarnessTurnEvent,
         HostToAgentd, InvalidSessionKey, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
-        StartSessionSpec, TurnAttachment, UnknownAgentCapability, extract_request_id,
+        StartSessionSpec, TurnAttachment, TurnOrigin, UnknownAgentCapability, extract_request_id,
     };
 
     #[derive(Debug)]
@@ -1111,6 +1123,7 @@ mod tests {
                     }],
                     active_turn: Some(LiveTurnSnapshot {
                         turn_id: String::from("turn-p"),
+                        origin: TurnOrigin::Continuation,
                         completed: false,
                         first_available_seq: 7,
                         last_seq: 9,
@@ -1118,6 +1131,7 @@ mod tests {
                     }),
                     completed_unacked_turns: vec![LiveTurnSnapshot {
                         turn_id: String::from("turn-prev"),
+                        origin: TurnOrigin::Prompt,
                         completed: true,
                         first_available_seq: 1,
                         last_seq: 4,
@@ -1135,8 +1149,14 @@ mod tests {
             ],
         };
         let encoded_snapshot = serde_json::to_string(&snapshot)?;
+        assert!(encoded_snapshot.contains(r#""origin":"continuation""#));
         let decoded_snapshot: AgentdToHost = serde_json::from_str(&encoded_snapshot)?;
         assert_eq!(decoded_snapshot, snapshot);
+
+        let legacy_turn_snapshot: LiveTurnSnapshot = serde_json::from_str(
+            r#"{"turn_id":"legacy-1","completed":false,"last_seq":2,"buffered_count":2}"#,
+        )?;
+        assert_eq!(legacy_turn_snapshot.origin, TurnOrigin::Prompt);
 
         let minimal_snapshot: AgentdToHost = serde_json::from_str(
             r#"{"type":"active_sessions_snapshot","sessions":[{"session_id":"s0","harness":"cc"}]}"#,
@@ -1244,6 +1264,32 @@ mod tests {
             let decoded: AgentdToHost = serde_json::from_str(&serde_json::to_string(&err)?)?;
             assert_eq!(decoded, err);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn round_trips_background_wait_turn_events() -> Result<(), ProtocolTestError> {
+        let waiting = HarnessTurnEvent::TurnWaitingForBackground;
+        let waiting_json = serde_json::to_string(&waiting)?;
+        assert_eq!(waiting_json, r#"{"type":"turn_waiting_for_background"}"#);
+        let decoded_waiting: HarnessTurnEvent = serde_json::from_str(&waiting_json)?;
+        assert_eq!(decoded_waiting, waiting);
+
+        let resumed = HarnessTurnEvent::TurnResumedFromBackground;
+        let resumed_json = serde_json::to_string(&resumed)?;
+        assert_eq!(resumed_json, r#"{"type":"turn_resumed_from_background"}"#);
+        let decoded_resumed: HarnessTurnEvent = serde_json::from_str(&resumed_json)?;
+        assert_eq!(decoded_resumed, resumed);
+
+        let wrapped = AgentdToHost::TurnEvent {
+            session_key: SessionKey::primary(),
+            turn_id: String::from("turn-bg-1"),
+            event_seq: Some(4),
+            event: HarnessTurnEvent::TurnWaitingForBackground,
+        };
+        let decoded_wrapped: AgentdToHost =
+            serde_json::from_str(&serde_json::to_string(&wrapped)?)?;
+        assert_eq!(decoded_wrapped, wrapped);
         Ok(())
     }
 }

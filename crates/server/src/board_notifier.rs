@@ -195,7 +195,7 @@ impl BoardNotifier {
     }
 
     async fn deliver_for_conversation(&mut self, conv_id: ConversationId) {
-        if self.manager_runner.is_turn_running(conv_id) {
+        if self.manager_runner.has_active_or_pending_turn(conv_id) {
             return;
         }
         if let Some(&stopped_block) = self.stopped_at_block.get(&conv_id) {

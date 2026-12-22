@@ -1158,7 +1158,7 @@ async fn handle_run_turn(
     request_id: String,
     session_key: &SessionKey,
     request: TurnRequest,
-    relay: &OutboundRelay,
+    relay: &Arc<OutboundRelay>,
     session_state: &ActiveSessionState,
 ) {
     let Some(running) = session_state.running.as_ref() else {
@@ -1170,6 +1170,8 @@ async fn handle_run_turn(
         return;
     };
     let turn_id = request.turn_id.clone();
+    let requested_turn_guard =
+        relay.begin_requested_turn(session_key, running.instance_id, &turn_id);
     match running.handle.run_turn(request).await {
         Ok(()) => {
             relay.record_turn_started_and_accept(
@@ -1183,13 +1185,14 @@ async fn handle_run_turn(
             relay.emit_command_error(request_id, AgentErrorCode::TurnFailed, err.to_string());
         }
     }
+    drop(requested_turn_guard);
 }
 
 async fn handle_run_command(
     request_id: String,
     session_key: &SessionKey,
     request: SlashCommandRequest,
-    relay: &OutboundRelay,
+    relay: &Arc<OutboundRelay>,
     session_state: &ActiveSessionState,
 ) {
     let Some(running) = session_state.running.as_ref() else {
@@ -1201,6 +1204,8 @@ async fn handle_run_command(
         return;
     };
     let turn_id = request.turn_id.clone();
+    let requested_turn_guard =
+        relay.begin_requested_turn(session_key, running.instance_id, &turn_id);
     match running.handle.run_command(request).await {
         Ok(()) => {
             relay.record_turn_started_and_accept(
@@ -1212,6 +1217,7 @@ async fn handle_run_command(
         }
         Err(err) => relay.emit_command_error(request_id, err.error_code(), err.to_string()),
     }
+    drop(requested_turn_guard);
 }
 
 async fn handle_fork_session(

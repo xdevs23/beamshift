@@ -299,7 +299,7 @@ impl Scheduler {
                             conversation_id,
                             &append_block,
                             defer_if_busy,
-                            || manager_runner.is_turn_running(conversation_id),
+                            || manager_runner.is_turn_blocking_wakeup(conversation_id),
                         )
                     })
                     .await;

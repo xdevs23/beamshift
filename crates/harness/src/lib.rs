@@ -28,8 +28,8 @@ pub use commands::{
     validate_advertised_command,
 };
 pub use descriptor::{
-    CompactSupport, ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessEntrypoint,
-    ImagePromptSupport,
+    CancelSessionPolicy, CompactSupport, ForkSupport, HarnessCapabilities, HarnessDescriptor,
+    HarnessEntrypoint, ImagePromptSupport,
 };
 pub use driver::{
     BoxFuture, DriverError, DriverTurnEvent, HarnessDiscovery, HarnessDriver, HarnessModel,

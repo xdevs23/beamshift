@@ -1153,6 +1153,49 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
     })
 }
 
+pub(super) fn format_autonomous_notification(payload: &BlockPayload) -> Option<String> {
+    match payload {
+        BlockPayload::ScheduledWake {
+            schedule_id,
+            label,
+            prompt,
+            fired_at,
+        } => Some(format_scheduled_wake(
+            *schedule_id,
+            label.as_deref(),
+            prompt,
+            *fired_at,
+        )),
+        BlockPayload::BoardNotification {
+            from_cursor,
+            to_cursor,
+            event_count,
+            markdown,
+            delivered_at,
+        } => Some(format_board_notification(
+            *from_cursor,
+            *to_cursor,
+            *event_count,
+            markdown,
+            *delivered_at,
+        )),
+        BlockPayload::SubagentNotification {
+            subagent_id,
+            role,
+            status,
+            summary,
+            notified_at,
+        } => Some(format_subagent_notification(
+            *subagent_id,
+            role,
+            *status,
+            summary,
+            *notified_at,
+        )),
+        _ => None,
+    }
+}
+
 fn format_utc_timestamp(fired_at_ms: i64) -> String {
     OffsetDateTime::from_unix_timestamp(fired_at_ms.div_euclid(1_000))
         .ok()

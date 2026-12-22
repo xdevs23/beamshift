@@ -48,7 +48,7 @@ use super::liveness::BackgroundWorkFuture;
 use super::prompt::{extract_trailing_user_prompt, resolve_turn_config};
 use super::{
     ActiveTurnHandle, BackgroundWorkController, ManagerRunner, ManagerRunnerConfig,
-    StartedPeerSession, WakeEligibility, WakeEligibilityError,
+    StartedPeerSession, TurnActivityState, WakeEligibility, WakeEligibilityError,
 };
 
 #[derive(Default)]
@@ -414,10 +414,15 @@ fn active_turn_handle(turn_id: &TurnId) -> (ActiveTurnHandle, watch::Sender<bool
             turn_id: turn_id.clone(),
             project_id: None,
             harness: None,
+            active_config: None,
+            turn_start_block_id: None,
+            dispatched_notification_through_block_id: None,
+            steered_queued_record_ids: std::collections::HashSet::new(),
             peer_id: None,
             dispatch_kind: None,
             turn_accepted: false,
             did_cold_boot: false,
+            activity_state: TurnActivityState::Foreground,
             run_status: None,
             cancel: CancellationToken::new(),
             cancel_sent: false,

@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
-use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
     AGENT_PROTOCOL_VERSION, AgentCapability, AgentErrorCode, AgentdToHost, HarnessTurnEvent,
-    LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
+    LiveSessionSnapshot, LiveTurnSnapshot, SessionKey, TurnOrigin,
 };
 use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
 use beamshift_harness::{DriverError, DriverTurnEvent};
@@ -19,6 +19,7 @@ use tracing::{debug, warn};
 
 struct TurnReplayBuffer {
     turn_id: String,
+    origin: TurnOrigin,
     next_seq: u64,
     completed: bool,
     awaiting_resume: bool,
@@ -27,9 +28,10 @@ struct TurnReplayBuffer {
 }
 
 impl TurnReplayBuffer {
-    fn new(turn_id: String, awaiting_resume: bool) -> Self {
+    fn new(turn_id: String, origin: TurnOrigin, awaiting_resume: bool) -> Self {
         Self {
             turn_id,
+            origin,
             next_seq: 1,
             completed: false,
             awaiting_resume,
@@ -49,6 +51,7 @@ impl TurnReplayBuffer {
     fn snapshot(&self) -> LiveTurnSnapshot {
         LiveTurnSnapshot {
             turn_id: self.turn_id.clone(),
+            origin: self.origin,
             completed: self.completed,
             first_available_seq: self.first_available_seq(),
             last_seq: self.last_seq(),
@@ -81,6 +84,7 @@ struct LiveSessionRecord {
     commands: Vec<SlashCommandDescriptor>,
     active_turn: Option<TurnReplayBuffer>,
     completed_unacked: VecDeque<TurnReplayBuffer>,
+    pending_requested_turns: HashSet<String>,
 }
 
 impl LiveSessionRecord {
@@ -401,6 +405,7 @@ impl OutboundRelay {
             commands: commands.clone(),
             active_turn: None,
             completed_unacked: VecDeque::new(),
+            pending_requested_turns: HashSet::new(),
         };
         if state.sessions.insert(session_key.clone(), record).is_some() {
             debug!(%session_key, instance_id, "replaced live session metadata in relay");
@@ -443,6 +448,51 @@ impl OutboundRelay {
         }
     }
 
+    pub(crate) fn begin_requested_turn(
+        self: &Arc<Self>,
+        session_key: &SessionKey,
+        instance_id: u64,
+        turn_id: &str,
+    ) -> RequestedTurnGuard {
+        let mut state = lock_unpoison(&self.state);
+        if let Some(record) = state
+            .sessions
+            .get_mut(session_key)
+            .filter(|rec| rec.instance_id == instance_id)
+            && !record.pending_requested_turns.insert(turn_id.to_owned())
+        {
+            debug!(
+                %session_key,
+                instance_id,
+                %turn_id,
+                "requested turn id was already pending in relay"
+            );
+        }
+        RequestedTurnGuard {
+            relay: Arc::clone(self),
+            session_key: session_key.clone(),
+            instance_id,
+            turn_id: turn_id.to_owned(),
+        }
+    }
+
+    fn clear_requested_turn(&self, session_key: &SessionKey, instance_id: u64, turn_id: &str) {
+        let mut state = lock_unpoison(&self.state);
+        if let Some(record) = state
+            .sessions
+            .get_mut(session_key)
+            .filter(|rec| rec.instance_id == instance_id)
+            && !record.pending_requested_turns.remove(turn_id)
+        {
+            debug!(
+                %session_key,
+                instance_id,
+                %turn_id,
+                "requested turn id already cleared from relay"
+            );
+        }
+    }
+
     pub(crate) fn record_turn_started_and_accept(
         &self,
         request_id: String,
@@ -456,10 +506,17 @@ impl OutboundRelay {
             .sessions
             .get_mut(session_key)
             .filter(|rec| rec.instance_id == instance_id)
-            && record.find_turn(&turn_id).is_none()
         {
-            record.archive_active_turn();
-            record.active_turn = Some(TurnReplayBuffer::new(turn_id.clone(), is_disconnected));
+            if let Some(existing) = record.find_turn_mut(&turn_id) {
+                existing.origin = TurnOrigin::Prompt;
+            } else {
+                record.archive_active_turn();
+                record.active_turn = Some(TurnReplayBuffer::new(
+                    turn_id.clone(),
+                    TurnOrigin::Prompt,
+                    is_disconnected,
+                ));
+            }
         }
         let accepted = AgentdToHost::TurnAccepted {
             request_id,
@@ -567,8 +624,17 @@ impl OutboundRelay {
         }
         let turn_id = event.turn_id.clone();
         if record.find_turn(&turn_id).is_none() {
+            let origin = if record.pending_requested_turns.contains(&turn_id) {
+                TurnOrigin::Prompt
+            } else {
+                TurnOrigin::Continuation
+            };
             record.archive_active_turn();
-            record.active_turn = Some(TurnReplayBuffer::new(turn_id.clone(), is_disconnected));
+            record.active_turn = Some(TurnReplayBuffer::new(
+                turn_id.clone(),
+                origin,
+                is_disconnected,
+            ));
         }
         let Some(turn) = record.find_turn_mut(&turn_id) else {
             return;
@@ -739,5 +805,19 @@ impl OutboundRelay {
         {
             drop(record.completed_unacked.remove(idx));
         }
+    }
+}
+
+pub(crate) struct RequestedTurnGuard {
+    relay: Arc<OutboundRelay>,
+    session_key: SessionKey,
+    instance_id: u64,
+    turn_id: String,
+}
+
+impl Drop for RequestedTurnGuard {
+    fn drop(&mut self) {
+        self.relay
+            .clear_requested_turn(&self.session_key, self.instance_id, &self.turn_id);
     }
 }

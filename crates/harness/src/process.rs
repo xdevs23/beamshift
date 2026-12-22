@@ -199,7 +199,8 @@ mod tests {
     use uuid::Uuid;
 
     use crate::descriptor::{
-        CompactSupport, ForkSupport, HarnessCapabilities, HarnessDescriptor, ImagePromptSupport,
+        CancelSessionPolicy, CompactSupport, ForkSupport, HarnessCapabilities, HarnessDescriptor,
+        ImagePromptSupport,
     };
     use crate::manifest::{HarnessManifest, HarnessManifestEntry, HarnessManifestError};
 
@@ -400,6 +401,7 @@ mod tests {
                 image_prompt_support: ImagePromptSupport::Unsupported,
                 loads_guest_vm_prompt_natively: false,
                 supports_mid_turn_steer: false,
+                cancel_session_policy: CancelSessionPolicy::KeepSession,
             },
         };
 

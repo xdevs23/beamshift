@@ -209,6 +209,12 @@ impl HarnessPolicy {
     }
 
     #[must_use]
+    pub fn recycle_session_after_cancel(&self, id: &HarnessId) -> bool {
+        self.descriptor(id)
+            .is_some_and(|desc| desc.capabilities.recycle_session_after_cancel())
+    }
+
+    #[must_use]
     pub fn registered_harness_ids(&self) -> Vec<HarnessId> {
         self.layer
             .descriptors()
@@ -430,10 +436,10 @@ pub(crate) mod test_support {
     use std::sync::Arc;
 
     use beamshift_harness::{
-        BoxFuture, CompactSupport, DriverError, ForkSupport, HarnessCapabilities,
-        HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessLayer,
-        HarnessLayerError, HarnessManifest, ImagePromptSupport, SessionStartSpec, StartedSession,
-        TurnEventSink,
+        BoxFuture, CancelSessionPolicy, CompactSupport, DriverError, ForkSupport,
+        HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
+        HarnessLayer, HarnessLayerError, HarnessManifest, ImagePromptSupport, SessionStartSpec,
+        StartedSession, TurnEventSink,
     };
     use beamshift_registry::Registry;
 
@@ -491,6 +497,7 @@ pub(crate) mod test_support {
             image_prompt_support: ImagePromptSupport::Always,
             loads_guest_vm_prompt_natively: false,
             supports_mid_turn_steer: true,
+            cancel_session_policy: CancelSessionPolicy::KeepSession,
         },
     };
 
@@ -517,6 +524,7 @@ pub(crate) mod test_support {
             image_prompt_support: ImagePromptSupport::Always,
             loads_guest_vm_prompt_natively: false,
             supports_mid_turn_steer: true,
+            cancel_session_policy: CancelSessionPolicy::KeepSession,
         },
     };
 
@@ -539,6 +547,7 @@ pub(crate) mod test_support {
             image_prompt_support: ImagePromptSupport::Negotiated,
             loads_guest_vm_prompt_natively: true,
             supports_mid_turn_steer: true,
+            cancel_session_policy: CancelSessionPolicy::RecycleSession,
         },
     };
 

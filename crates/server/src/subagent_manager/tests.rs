@@ -18,7 +18,7 @@ use axum::http::HeaderMap;
 use axum::routing::get;
 use beamshift_agent_protocol::{
     AGENT_PROTOCOL_VERSION, AgentCapability, AgentdClientConfig, AgentdToHost, HarnessTurnEvent,
-    HostToAgentd, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
+    HostToAgentd, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey, TurnOrigin,
 };
 use beamshift_contracts::{HarnessId, InvalidHarnessId};
 use beamshift_core::change::ChangeTopic;
@@ -2121,6 +2121,7 @@ async fn start_active_parent_turn_via_reconnect_for(
                 commands: Vec::new(),
                 active_turn: Some(LiveTurnSnapshot {
                     turn_id: turn_id.to_owned(),
+                    origin: TurnOrigin::Prompt,
                     completed: false,
                     first_available_seq: 1,
                     last_seq: 0,

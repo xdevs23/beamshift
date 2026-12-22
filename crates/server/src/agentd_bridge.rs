@@ -224,6 +224,9 @@ pub type SessionCommandsListener =
 pub type SessionReconnectListener =
     Arc<dyn Fn(ConversationId, Uuid, Vec<LiveSessionSnapshot>) + Send + Sync>;
 
+pub type UnsolicitedTurnListener =
+    Arc<dyn Fn(ConversationId, Uuid, TurnId, mpsc::Receiver<SequencedTurnEvent>) + Send + Sync>;
+
 enum PendingReply {
     Message(AgentdToHost),
     MalformedFrame,
@@ -236,12 +239,47 @@ struct PendingRequest {
     on_reply: Option<PendingReplyHook>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IgnoredTurnPolicy {
+    DropAndAck,
+    DetachPreserve,
+}
+
+enum TurnEventAction {
+    Deliver {
+        tx: mpsc::Sender<SequencedTurnEvent>,
+    },
+    StartUnsolicited {
+        conv_id: ConversationId,
+        turn_id: TurnId,
+        tx: mpsc::Sender<SequencedTurnEvent>,
+        rx: mpsc::Receiver<SequencedTurnEvent>,
+    },
+    AckUnhandled {
+        through_seq: u64,
+    },
+    DropSilent,
+}
+
+const fn unhandled_ack_action(terminal: bool, event_seq: Option<u64>) -> TurnEventAction {
+    if terminal {
+        TurnEventAction::AckUnhandled {
+            through_seq: u64::MAX,
+        }
+    } else if let Some(seq) = event_seq {
+        TurnEventAction::AckUnhandled { through_seq: seq }
+    } else {
+        TurnEventAction::DropSilent
+    }
+}
+
 struct PeerHandle {
     owner: PeerOwner,
     capabilities: BTreeSet<AgentCapability>,
     outbound_tx: mpsc::UnboundedSender<HostToAgentd>,
     pending_requests: HashMap<String, PendingRequest>,
     turn_subscribers: HashMap<(SessionKey, String), mpsc::Sender<SequencedTurnEvent>>,
+    ignored_turn_ids: HashMap<(SessionKey, String), IgnoredTurnPolicy>,
 }
 
 impl PeerHandle {
@@ -318,6 +356,7 @@ pub struct AgentdBroker {
     state: StdMutex<BrokerState>,
     commands_listener: StdMutex<Option<SessionCommandsListener>>,
     reconnect_listener: StdMutex<Option<SessionReconnectListener>>,
+    unsolicited_turn_listener: StdMutex<Option<UnsolicitedTurnListener>>,
     peer_connected: Notify,
 }
 
@@ -330,6 +369,7 @@ impl AgentdBroker {
             state: StdMutex::new(BrokerState::default()),
             commands_listener: StdMutex::new(None),
             reconnect_listener: StdMutex::new(None),
+            unsolicited_turn_listener: StdMutex::new(None),
             peer_connected: Notify::new(),
         }
     }
@@ -340,6 +380,10 @@ impl AgentdBroker {
 
     pub fn set_reconnect_listener(&self, listener: SessionReconnectListener) {
         *lock_unpoison(&self.reconnect_listener) = Some(listener);
+    }
+
+    pub fn set_unsolicited_turn_listener(&self, listener: UnsolicitedTurnListener) {
+        *lock_unpoison(&self.unsolicited_turn_listener) = Some(listener);
     }
 
     fn notify_session_commands(
@@ -974,6 +1018,9 @@ impl AgentdBroker {
                 return Err(AgentdBridgeError::ConnectionClosed);
             };
             peer.ensure_session_key_supported(session_key)?;
+            if peer.ignored_turn_ids.remove(&subscriber_key).is_some() {
+                debug!(%peer_id, %session_key, %turn_id, "cleared previously ignored turn id");
+            }
             if peer
                 .turn_subscribers
                 .insert(subscriber_key, event_tx)
@@ -982,11 +1029,13 @@ impl AgentdBroker {
                 warn!(%peer_id, %session_key, %turn_id, "replaced existing turn event subscriber");
             }
         }
-        let cleanup = TurnSubscriberGuard {
+        let mut cleanup = TurnSubscriberGuard {
             broker: self,
             peer_id,
             session_key: session_key.clone(),
             turn_id: turn_id.clone(),
+            cleanup: TurnSubscriberCleanup::DropAndAck,
+            detach: None,
             armed: true,
         };
         let request_id = Uuid::new_v4().to_string();
@@ -1001,16 +1050,24 @@ impl AgentdBroker {
         };
         match self
             .send_request(peer_id, request_id, command, cancel)
-            .await?
+            .await
         {
-            AgentdToHost::TurnAccepted {
+            Ok(AgentdToHost::TurnAccepted {
                 session_key: reply_key,
                 ..
-            } if reply_key == *session_key => {
+            }) if reply_key == *session_key => {
                 cleanup.disarm();
                 Ok(event_rx)
             }
-            _ => Err(AgentdBridgeError::UnexpectedReply),
+            Ok(_) => {
+                cleanup.set_cleanup(TurnSubscriberCleanup::RemoveOnly);
+                Err(AgentdBridgeError::UnexpectedReply)
+            }
+            Err(AgentdBridgeError::Cancelled) => Err(AgentdBridgeError::Cancelled),
+            Err(err) => {
+                cleanup.set_cleanup(TurnSubscriberCleanup::RemoveOnly);
+                Err(err)
+            }
         }
     }
 
@@ -1033,6 +1090,9 @@ impl AgentdBroker {
             if !peer.supports_slash_commands() {
                 return Err(AgentdBridgeError::SlashCommandsUnsupported);
             }
+            if peer.ignored_turn_ids.remove(&subscriber_key).is_some() {
+                debug!(%peer_id, %session_key, %turn_id, "cleared previously ignored turn id");
+            }
             if peer
                 .turn_subscribers
                 .insert(subscriber_key, event_tx)
@@ -1041,11 +1101,13 @@ impl AgentdBroker {
                 warn!(%peer_id, %session_key, %turn_id, "replaced existing turn event subscriber");
             }
         }
-        let cleanup = TurnSubscriberGuard {
+        let mut cleanup = TurnSubscriberGuard {
             broker: self,
             peer_id,
             session_key: session_key.clone(),
             turn_id: turn_id.clone(),
+            cleanup: TurnSubscriberCleanup::DropAndAck,
+            detach: None,
             armed: true,
         };
         let request_id = Uuid::new_v4().to_string();
@@ -1060,16 +1122,24 @@ impl AgentdBroker {
         };
         match self
             .send_request(peer_id, request_id, command, cancel)
-            .await?
+            .await
         {
-            AgentdToHost::TurnAccepted {
+            Ok(AgentdToHost::TurnAccepted {
                 session_key: reply_key,
                 ..
-            } if reply_key == *session_key => {
+            }) if reply_key == *session_key => {
                 cleanup.disarm();
                 Ok(event_rx)
             }
-            _ => Err(AgentdBridgeError::UnexpectedReply),
+            Ok(_) => {
+                cleanup.set_cleanup(TurnSubscriberCleanup::RemoveOnly);
+                Err(AgentdBridgeError::UnexpectedReply)
+            }
+            Err(AgentdBridgeError::Cancelled) => Err(AgentdBridgeError::Cancelled),
+            Err(err) => {
+                cleanup.set_cleanup(TurnSubscriberCleanup::RemoveOnly);
+                Err(err)
+            }
         }
     }
 
@@ -1080,6 +1150,7 @@ impl AgentdBroker {
         turn_id: &TurnId,
         after_seq: u64,
         cancel: &CancellationToken,
+        detach: &CancellationToken,
     ) -> Result<mpsc::Receiver<SequencedTurnEvent>, AgentdBridgeError> {
         let (event_tx, event_rx) = mpsc::channel(TURN_EVENT_CHANNEL_CAPACITY);
         let subscriber_key = (session_key.clone(), turn_id.as_str().to_owned());
@@ -1092,6 +1163,9 @@ impl AgentdBroker {
             if !peer.supports_reconnect_resume() {
                 return Err(AgentdBridgeError::ReconnectResumeUnsupported);
             }
+            if peer.ignored_turn_ids.remove(&subscriber_key).is_some() {
+                debug!(%peer_id, %session_key, %turn_id, "cleared previously ignored turn id on resume");
+            }
             if peer
                 .turn_subscribers
                 .insert(subscriber_key, event_tx)
@@ -1100,11 +1174,13 @@ impl AgentdBroker {
                 warn!(%peer_id, %session_key, %turn_id, "replaced existing turn event subscriber on resume");
             }
         }
-        let cleanup = TurnSubscriberGuard {
+        let mut cleanup = TurnSubscriberGuard {
             broker: self,
             peer_id,
             session_key: session_key.clone(),
             turn_id: turn_id.clone(),
+            cleanup: TurnSubscriberCleanup::DropAndAck,
+            detach: Some(detach.clone()),
             armed: true,
         };
         let request_id = Uuid::new_v4().to_string();
@@ -1116,16 +1192,24 @@ impl AgentdBroker {
         };
         match self
             .send_request(peer_id, request_id, command, cancel)
-            .await?
+            .await
         {
-            AgentdToHost::TurnAccepted {
+            Ok(AgentdToHost::TurnAccepted {
                 session_key: reply_key,
                 ..
-            } if reply_key == *session_key => {
+            }) if reply_key == *session_key => {
                 cleanup.disarm();
                 Ok(event_rx)
             }
-            _ => Err(AgentdBridgeError::UnexpectedReply),
+            Ok(_) => {
+                cleanup.set_cleanup(TurnSubscriberCleanup::RemoveOnly);
+                Err(AgentdBridgeError::UnexpectedReply)
+            }
+            Err(AgentdBridgeError::Cancelled) => Err(AgentdBridgeError::Cancelled),
+            Err(err) => {
+                cleanup.set_cleanup(TurnSubscriberCleanup::RemoveOnly);
+                Err(err)
+            }
         }
     }
 
@@ -1244,12 +1328,64 @@ impl AgentdBroker {
     }
 
     pub fn unsubscribe_turn(&self, peer_id: Uuid, session_key: &SessionKey, turn_id: &TurnId) {
+        self.remove_turn_subscription(peer_id, session_key, turn_id, IgnoredTurnPolicy::DropAndAck);
+    }
+
+    pub fn detach_turn(&self, peer_id: Uuid, session_key: &SessionKey, turn_id: &TurnId) {
+        self.remove_turn_subscription(
+            peer_id,
+            session_key,
+            turn_id,
+            IgnoredTurnPolicy::DetachPreserve,
+        );
+    }
+
+    fn remove_turn_subscriber_only(
+        &self,
+        peer_id: Uuid,
+        session_key: &SessionKey,
+        turn_id: &TurnId,
+    ) {
         let mut guard = lock_unpoison(&self.state);
         let subscriber_key = (session_key.clone(), turn_id.as_str().to_owned());
         if let Some(peer) = guard.peers.get_mut(&peer_id)
             && peer.turn_subscribers.remove(&subscriber_key).is_some()
         {
-            debug!(%peer_id, %session_key, %turn_id, "unsubscribed from agentd turn events");
+            debug!(
+                %peer_id,
+                %session_key,
+                %turn_id,
+                "removed failed agentd turn subscriber without marking ignored"
+            );
+        }
+    }
+
+    fn remove_turn_subscription(
+        &self,
+        peer_id: Uuid,
+        session_key: &SessionKey,
+        turn_id: &TurnId,
+        policy: IgnoredTurnPolicy,
+    ) {
+        let mut guard = lock_unpoison(&self.state);
+        let subscriber_key = (session_key.clone(), turn_id.as_str().to_owned());
+        if let Some(peer) = guard.peers.get_mut(&peer_id) {
+            if peer.turn_subscribers.remove(&subscriber_key).is_some() {
+                debug!(%peer_id, %session_key, %turn_id, "unsubscribed from agentd turn events");
+            }
+            if peer
+                .ignored_turn_ids
+                .insert(subscriber_key, policy)
+                .is_none()
+            {
+                debug!(
+                    %peer_id,
+                    %session_key,
+                    %turn_id,
+                    ?policy,
+                    "recorded unsubscribed turn id as ignored"
+                );
+            }
         }
     }
 
@@ -1433,6 +1569,7 @@ impl AgentdBroker {
                         outbound_tx,
                         pending_requests: HashMap::new(),
                         turn_subscribers: HashMap::new(),
+                        ignored_turn_ids: HashMap::new(),
                     },
                 )
                 .is_some()
@@ -1544,29 +1681,119 @@ impl AgentdBroker {
                 );
             }
             reply => {
-                let Some(request_id) = reply_request_id(&reply) else {
-                    return;
-                };
-                let pending = {
-                    let mut guard = lock_unpoison(&self.state);
-                    guard
-                        .peers
-                        .get_mut(&conn_id)
-                        .and_then(|peer| peer.pending_requests.remove(request_id))
-                };
-                if let Some(pending) = pending {
-                    if let Some(on_reply) = pending.on_reply {
-                        on_reply(&reply);
-                    }
-                    if pending.reply_tx.send(PendingReply::Message(reply)).is_err() {
-                        debug!(
-                            peer = peer_label,
-                            "agentd reply arrived after caller stopped waiting"
-                        );
-                    }
-                }
+                self.handle_incoming_reply(peer_label, conn_id, reply);
             }
         }
+    }
+
+    fn handle_incoming_reply(&self, peer_label: &str, conn_id: Uuid, reply: AgentdToHost) {
+        if let AgentdToHost::SessionClosed {
+            ref session_key, ..
+        } = reply
+        {
+            self.clear_session_turn_state(peer_label, conn_id, session_key);
+        }
+        let Some(request_id) = reply_request_id(&reply) else {
+            return;
+        };
+        let pending = {
+            let mut guard = lock_unpoison(&self.state);
+            guard
+                .peers
+                .get_mut(&conn_id)
+                .and_then(|peer| peer.pending_requests.remove(request_id))
+        };
+        if let Some(pending) = pending {
+            if let Some(on_reply) = pending.on_reply {
+                on_reply(&reply);
+            }
+            if pending.reply_tx.send(PendingReply::Message(reply)).is_err() {
+                debug!(
+                    peer = peer_label,
+                    "agentd reply arrived after caller stopped waiting"
+                );
+            }
+        }
+    }
+
+    fn clear_session_turn_state(&self, peer_label: &str, conn_id: Uuid, session_key: &SessionKey) {
+        let mut guard = lock_unpoison(&self.state);
+        if let Some(peer) = guard.peers.get_mut(&conn_id) {
+            let before_subs = peer.turn_subscribers.len();
+            peer.turn_subscribers
+                .retain(|(key, _), _| key != session_key);
+            let before_ignored = peer.ignored_turn_ids.len();
+            peer.ignored_turn_ids
+                .retain(|(key, _), _| key != session_key);
+            let dropped_subs = before_subs.saturating_sub(peer.turn_subscribers.len());
+            let dropped_ignored = before_ignored.saturating_sub(peer.ignored_turn_ids.len());
+            if dropped_subs > 0 || dropped_ignored > 0 {
+                debug!(
+                    peer = peer_label,
+                    %session_key,
+                    dropped_subs,
+                    dropped_ignored,
+                    "cleared turn subscriptions and ignored turn ids on session close"
+                );
+            }
+        }
+    }
+
+    fn classify_turn_event_action(
+        &self,
+        peer_label: &str,
+        conn_id: Uuid,
+        subscriber_key: &(SessionKey, String),
+        sequenced: &SequencedTurnEvent,
+        terminal: bool,
+    ) -> TurnEventAction {
+        let mut guard = lock_unpoison(&self.state);
+        let Some(peer) = guard.peers.get_mut(&conn_id) else {
+            return TurnEventAction::DropSilent;
+        };
+        if let Some(tx) = if terminal {
+            peer.turn_subscribers.remove(subscriber_key)
+        } else {
+            peer.turn_subscribers.get(subscriber_key).cloned()
+        } {
+            return TurnEventAction::Deliver { tx };
+        }
+        if let Some(&policy) = peer.ignored_turn_ids.get(subscriber_key) {
+            if terminal && peer.ignored_turn_ids.remove(subscriber_key).is_some() {
+                debug!(
+                    peer = peer_label,
+                    session_key = %subscriber_key.0,
+                    turn_id = %subscriber_key.1,
+                    "cleared ignored turn id on terminal event"
+                );
+            }
+            return match policy {
+                IgnoredTurnPolicy::DetachPreserve => TurnEventAction::DropSilent,
+                IgnoredTurnPolicy::DropAndAck => {
+                    unhandled_ack_action(terminal, sequenced.event_seq)
+                }
+            };
+        }
+        if subscriber_key.0.is_primary()
+            && let PeerOwner::Conversation(conv_id) = peer.owner
+            && (!terminal || matches!(sequenced.event, HarnessTurnEvent::TurnFailed { .. }))
+            && lock_unpoison(&self.unsolicited_turn_listener).is_some()
+        {
+            let (event_tx, event_rx) = mpsc::channel(TURN_EVENT_CHANNEL_CAPACITY);
+            if !terminal {
+                drop(
+                    peer.turn_subscribers
+                        .insert(subscriber_key.clone(), event_tx.clone()),
+                );
+            }
+            return TurnEventAction::StartUnsolicited {
+                conv_id,
+                turn_id: TurnId::new(subscriber_key.1.clone()),
+                tx: event_tx,
+                rx: event_rx,
+            };
+        }
+        unhandled_ack_action(terminal, sequenced.event_seq)
     }
 
     async fn handle_turn_event(
@@ -1583,45 +1810,86 @@ impl AgentdBroker {
             HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. }
         );
         let subscriber_key = (session_key, turn_id);
-        let subscriber = {
-            let mut guard = lock_unpoison(&self.state);
-            let Some(peer) = guard.peers.get_mut(&conn_id) else {
-                return;
-            };
-            if terminal {
-                peer.turn_subscribers.remove(&subscriber_key)
-            } else {
-                peer.turn_subscribers.get(&subscriber_key).cloned()
+        let action = self.classify_turn_event_action(
+            peer_label,
+            conn_id,
+            &subscriber_key,
+            &sequenced,
+            terminal,
+        );
+
+        match action {
+            TurnEventAction::DropSilent => {}
+            TurnEventAction::AckUnhandled { through_seq } => {
+                if !shutdown.is_cancelled() {
+                    let typed_turn_id = TurnId::new(subscriber_key.1);
+                    self.ack_turn_events_nowait(
+                        conn_id,
+                        &subscriber_key.0,
+                        &typed_turn_id,
+                        through_seq,
+                    );
+                }
             }
-        };
-        if let Some(tx) = subscriber {
-            let send_outcome = tokio::select! {
-                () = shutdown.cancelled() => return,
-                outcome = tx.send(sequenced) => outcome,
-            };
-            if send_outcome.is_err() && !terminal {
-                let mut guard = lock_unpoison(&self.state);
-                if let Some(peer) = guard.peers.get_mut(&conn_id)
-                    && peer
-                        .turn_subscribers
-                        .get(&subscriber_key)
-                        .is_some_and(|current| current.same_channel(&tx))
-                    && peer.turn_subscribers.remove(&subscriber_key).is_some()
-                {
+            TurnEventAction::StartUnsolicited {
+                conv_id,
+                turn_id: unsolicited_turn_id,
+                tx,
+                rx,
+            } => {
+                if let Err(err) = tx.try_send(sequenced) {
+                    debug!(
+                        peer = peer_label,
+                        conversation_id = conv_id.as_i64(),
+                        %err,
+                        "failed to enqueue initial unsolicited agentd turn event"
+                    );
+                    return;
+                }
+                let listener = lock_unpoison(&self.unsolicited_turn_listener).clone();
+                if let Some(callback) = listener {
+                    callback(conv_id, conn_id, unsolicited_turn_id, rx);
+                } else {
+                    self.unsubscribe_turn(conn_id, &subscriber_key.0, &unsolicited_turn_id);
+                    if !shutdown.is_cancelled() {
+                        self.ack_turn_events_nowait(
+                            conn_id,
+                            &subscriber_key.0,
+                            &unsolicited_turn_id,
+                            u64::MAX,
+                        );
+                    }
+                }
+            }
+            TurnEventAction::Deliver { tx } => {
+                let send_outcome = tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    outcome = tx.send(sequenced) => outcome,
+                };
+                if send_outcome.is_err() && !terminal {
+                    let mut guard = lock_unpoison(&self.state);
+                    if let Some(peer) = guard.peers.get_mut(&conn_id)
+                        && peer
+                            .turn_subscribers
+                            .get(&subscriber_key)
+                            .is_some_and(|current| current.same_channel(&tx))
+                        && peer.turn_subscribers.remove(&subscriber_key).is_some()
+                    {
+                        debug!(
+                            peer = peer_label,
+                            session_key = %subscriber_key.0,
+                            turn_id = %subscriber_key.1,
+                            "removed turn event subscriber"
+                        );
+                    }
+                } else if terminal {
                     debug!(
                         peer = peer_label,
                         session_key = %subscriber_key.0,
                         turn_id = %subscriber_key.1,
-                        "removed turn event subscriber"
+                        "removed terminal turn event subscriber"
                     );
                 }
-            } else if terminal {
-                debug!(
-                    peer = peer_label,
-                    session_key = %subscriber_key.0,
-                    turn_id = %subscriber_key.1,
-                    "removed terminal turn event subscriber"
-                );
             }
         }
     }
@@ -1756,15 +2024,27 @@ impl Drop for PendingRequestGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TurnSubscriberCleanup {
+    RemoveOnly,
+    DropAndAck,
+}
+
 struct TurnSubscriberGuard<'a> {
     broker: &'a AgentdBroker,
     peer_id: Uuid,
     session_key: SessionKey,
     turn_id: TurnId,
+    cleanup: TurnSubscriberCleanup,
+    detach: Option<CancellationToken>,
     armed: bool,
 }
 
 impl TurnSubscriberGuard<'_> {
+    const fn set_cleanup(&mut self, cleanup: TurnSubscriberCleanup) {
+        self.cleanup = cleanup;
+    }
+
     fn disarm(mut self) {
         self.armed = false;
     }
@@ -1775,8 +2055,28 @@ impl Drop for TurnSubscriberGuard<'_> {
         if !self.armed {
             return;
         }
-        self.broker
-            .unsubscribe_turn(self.peer_id, &self.session_key, &self.turn_id);
+        if self
+            .detach
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            self.broker
+                .detach_turn(self.peer_id, &self.session_key, &self.turn_id);
+            return;
+        }
+        match self.cleanup {
+            TurnSubscriberCleanup::RemoveOnly => {
+                self.broker.remove_turn_subscriber_only(
+                    self.peer_id,
+                    &self.session_key,
+                    &self.turn_id,
+                );
+            }
+            TurnSubscriberCleanup::DropAndAck => {
+                self.broker
+                    .unsubscribe_turn(self.peer_id, &self.session_key, &self.turn_id);
+            }
+        }
     }
 }
 
@@ -3063,12 +3363,36 @@ mod tests {
         Ok(cfg.token)
     }
 
+    fn surviving_session_snapshot(turn_id: &str) -> Result<AgentdToHost, BridgeTestError> {
+        use beamshift_agent_protocol::{LiveSessionSnapshot, LiveTurnSnapshot, TurnOrigin};
+        use beamshift_contracts::SlashCommandDescriptor;
+
+        Ok(AgentdToHost::ActiveSessionsSnapshot {
+            sessions: vec![LiveSessionSnapshot {
+                session_key: SessionKey::primary(),
+                session_id: String::from("sess-surviving"),
+                harness: HarnessId::parse("pi")?,
+                commands: vec![SlashCommandDescriptor {
+                    name: String::from("compact"),
+                    description: String::from("Compact context"),
+                    argument_hint: None,
+                }],
+                active_turn: Some(LiveTurnSnapshot {
+                    turn_id: turn_id.to_owned(),
+                    origin: TurnOrigin::Prompt,
+                    completed: true,
+                    first_available_seq: 1,
+                    last_seq: 2,
+                    buffered_count: 2,
+                }),
+                completed_unacked_turns: Vec::new(),
+            }],
+        })
+    }
+
     #[tokio::test]
     async fn adopt_conversation_accepts_reconnecting_peer_and_resumes_turn_stream()
     -> Result<(), BridgeTestError> {
-        use beamshift_agent_protocol::{LiveSessionSnapshot, LiveTurnSnapshot};
-        use beamshift_contracts::SlashCommandDescriptor;
-
         let temp_dir = TempDirGuard::new("beamshift-bridge-adopt")?;
         let creds_dir = temp_dir.path.join("guest-credentials");
         let conv_id = ConversationId::new(404);
@@ -3106,30 +3430,10 @@ mod tests {
         let cancel = CancellationToken::new();
         let peer_id = broker.wait_for_conversation_peer(conv_id, &cancel).await?;
 
-        let snapshot = AgentdToHost::ActiveSessionsSnapshot {
-            sessions: vec![LiveSessionSnapshot {
-                session_key: SessionKey::primary(),
-                session_id: String::from("sess-surviving"),
-                harness: HarnessId::parse("pi")?,
-                commands: vec![SlashCommandDescriptor {
-                    name: String::from("compact"),
-                    description: String::from("Compact context"),
-                    argument_hint: None,
-                }],
-                active_turn: Some(LiveTurnSnapshot {
-                    turn_id: String::from("turn-surviving"),
-                    completed: true,
-                    first_available_seq: 1,
-                    last_seq: 2,
-                    buffered_count: 2,
-                }),
-                completed_unacked_turns: Vec::new(),
-            }],
-        };
+        let snapshot = surviving_session_snapshot("turn-surviving")?;
+        let encoded_snapshot = serde_json::to_string(&snapshot)?;
         ws_stream
-            .send(ClientMessage::Text(
-                serde_json::to_string(&snapshot)?.into(),
-            ))
+            .send(ClientMessage::Text(encoded_snapshot.into()))
             .await?;
 
         let (seen_conv, seen_peer, seen_sessions) = snap_rx
@@ -3151,8 +3455,10 @@ mod tests {
 
         let peer_task = spawn_resume_replay_peer(ws_stream);
         let turn_id = TurnId::new(String::from("turn-surviving"));
+        let primary = SessionKey::primary();
+        let detach = CancellationToken::new();
         let mut rx = broker
-            .resume_turn_stream(peer_id, &SessionKey::primary(), &turn_id, 0, &cancel)
+            .resume_turn_stream(peer_id, &primary, &turn_id, 0, &cancel, &detach)
             .await?;
         for expected_seq in [1_u64, 2_u64] {
             let ev = rx
@@ -3160,14 +3466,13 @@ mod tests {
                 .await
                 .ok_or(BridgeTestError::Protocol("missing replayed event"))?;
             assert_eq!(ev.event_seq, Some(expected_seq));
-            broker.ack_turn_events_nowait(peer_id, &SessionKey::primary(), &turn_id, expected_seq);
+            broker.ack_turn_events_nowait(peer_id, &primary, &turn_id, expected_seq);
         }
         assert_eq!(peer_task.await??, vec![1, 2]);
         shutdown.cancel();
         broker.shutdown();
         restarted_creds.shutdown().await;
         server_task.await?;
-        drop(temp_dir);
         Ok(())
     }
 
@@ -3289,6 +3594,273 @@ mod tests {
             Some(4)
         );
         peer_task.await??;
+
+        shutdown.cancel();
+        broker.shutdown();
+        credentials.shutdown().await;
+        server_task.await?;
+        drop(temp_dir);
+        Ok(())
+    }
+
+    async fn collect_unhandled_turn_acks(
+        ws_stream: &mut TestWsStream,
+        expected_key: &SessionKey,
+        expected_turn_id: &str,
+        expected_count: usize,
+    ) -> Result<Vec<u64>, BridgeTestError> {
+        let mut acks = Vec::with_capacity(expected_count);
+        while acks.len() < expected_count {
+            let Some(frame) = ws_stream.next().await else {
+                return Err(BridgeTestError::Protocol("ws closed before unhandled acks"));
+            };
+            let ClientMessage::Text(text) = frame? else {
+                continue;
+            };
+            if let HostToAgentd::AckTurnEvents {
+                session_key,
+                turn_id,
+                through_seq,
+            } = serde_json::from_str(text.as_str())?
+            {
+                assert_eq!(&session_key, expected_key);
+                assert_eq!(turn_id, expected_turn_id);
+                acks.push(through_seq);
+            }
+        }
+        Ok(acks)
+    }
+
+    fn seed_close_test_turn_maps(
+        broker: &AgentdBroker,
+        peer_id: Uuid,
+        primary: &SessionKey,
+        sub_key: &SessionKey,
+    ) -> Result<
+        (
+            tokio::sync::mpsc::Receiver<super::SequencedTurnEvent>,
+            tokio::sync::mpsc::Receiver<super::SequencedTurnEvent>,
+        ),
+        BridgeTestError,
+    > {
+        use beamshift_actor::lock_unpoison;
+
+        let (active_tx, active_rx) = tokio::sync::mpsc::channel(4);
+        let (other_tx, other_rx) = tokio::sync::mpsc::channel(4);
+        let mut guard = lock_unpoison(&broker.state);
+        let peer = guard
+            .peers
+            .get_mut(&peer_id)
+            .ok_or(BridgeTestError::Protocol("missing peer handle"))?;
+        assert!(
+            peer.turn_subscribers
+                .insert(
+                    (primary.clone(), String::from("turn-close-active")),
+                    active_tx
+                )
+                .is_none()
+        );
+        assert!(
+            peer.turn_subscribers
+                .insert((sub_key.clone(), String::from("turn-sub-keep")), other_tx)
+                .is_none()
+        );
+        assert!(
+            peer.ignored_turn_ids
+                .insert(
+                    (primary.clone(), String::from("turn-close-ignored")),
+                    super::IgnoredTurnPolicy::DropAndAck,
+                )
+                .is_none()
+        );
+        assert!(
+            peer.ignored_turn_ids
+                .insert(
+                    (sub_key.clone(), String::from("turn-sub-ignored")),
+                    super::IgnoredTurnPolicy::DropAndAck,
+                )
+                .is_none()
+        );
+        Ok((active_rx, other_rx))
+    }
+
+    #[tokio::test]
+    async fn session_closed_drops_subscribers_and_prunes_ignored_turns_and_unhandled_events_ack()
+    -> Result<(), BridgeTestError> {
+        use beamshift_actor::lock_unpoison;
+
+        let temp_dir = TempDirGuard::new("beamshift-bridge-close-ack")?;
+        let creds_dir = temp_dir.path.join("guest-credentials");
+        let (credentials, broker, ws_addr, shutdown, server_task) =
+            start_bridge_with_credentials_dir(creds_dir).await?;
+        let cancel = CancellationToken::new();
+
+        let conv_id = ConversationId::new(503);
+        let path = broker.provision_conversation(conv_id).await?;
+        let cfg: AgentdClientConfig = serde_json::from_slice(&fs::read(path)?)?;
+        let mut ws_stream = connect_ws_with_token(
+            ws_addr,
+            &cfg.token,
+            vec![
+                AgentCapability::Session.as_str().to_owned(),
+                AgentCapability::Multiplex.as_str().to_owned(),
+                AgentCapability::ReconnectResume.as_str().to_owned(),
+            ],
+        )
+        .await?;
+        let peer_id = broker.wait_for_conversation_peer(conv_id, &cancel).await?;
+
+        let primary = SessionKey::primary();
+        let sub_key = SessionKey::parse("subagent-close")?;
+        let (mut active_rx, _other_rx) =
+            seed_close_test_turn_maps(&broker, peer_id, &primary, &sub_key)?;
+
+        let closed = AgentdToHost::SessionClosed {
+            request_id: String::new(),
+            session_key: primary.clone(),
+        };
+        ws_stream
+            .send(ClientMessage::Text(serde_json::to_string(&closed)?.into()))
+            .await?;
+
+        assert!(active_rx.recv().await.is_none());
+        {
+            let guard = lock_unpoison(&broker.state);
+            let peer = guard
+                .peers
+                .get(&peer_id)
+                .ok_or(BridgeTestError::Protocol("missing peer handle"))?;
+            assert!(
+                !peer
+                    .turn_subscribers
+                    .contains_key(&(primary.clone(), String::from("turn-close-active")))
+            );
+            assert!(
+                !peer
+                    .ignored_turn_ids
+                    .contains_key(&(primary, String::from("turn-close-ignored")))
+            );
+            assert!(
+                peer.turn_subscribers
+                    .contains_key(&(sub_key.clone(), String::from("turn-sub-keep")))
+            );
+            assert!(
+                peer.ignored_turn_ids
+                    .contains_key(&(sub_key.clone(), String::from("turn-sub-ignored")))
+            );
+        }
+
+        for (seq, event) in [
+            (
+                3_u64,
+                HarnessTurnEvent::TextDelta {
+                    stream_id: String::from("s1"),
+                    delta: String::from("stray"),
+                },
+            ),
+            (4_u64, HarnessTurnEvent::TurnCompleted { cancelled: false }),
+        ] {
+            let msg = AgentdToHost::TurnEvent {
+                session_key: sub_key.clone(),
+                turn_id: String::from("turn-unhandled-sub"),
+                event_seq: Some(seq),
+                event,
+            };
+            ws_stream
+                .send(ClientMessage::Text(serde_json::to_string(&msg)?.into()))
+                .await?;
+        }
+        let acks =
+            collect_unhandled_turn_acks(&mut ws_stream, &sub_key, "turn-unhandled-sub", 2).await?;
+        assert_eq!(acks, vec![3, u64::MAX]);
+
+        shutdown.cancel();
+        broker.shutdown();
+        credentials.shutdown().await;
+        server_task.await?;
+        drop(temp_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_run_turn_cleans_up_subscriber_without_leaking_ignored_turn_id()
+    -> Result<(), BridgeTestError> {
+        use beamshift_actor::lock_unpoison;
+
+        let temp_dir = TempDirGuard::new("beamshift-bridge-run-turn-fail")?;
+        let creds_dir = temp_dir.path.join("guest-credentials");
+        let (credentials, broker, ws_addr, shutdown, server_task) =
+            start_bridge_with_credentials_dir(creds_dir).await?;
+        let cancel = CancellationToken::new();
+
+        let conv_id = ConversationId::new(504);
+        let path = broker.provision_conversation(conv_id).await?;
+        let cfg: AgentdClientConfig = serde_json::from_slice(&fs::read(path)?)?;
+        let mut ws_stream = connect_ws_with_token(
+            ws_addr,
+            &cfg.token,
+            vec![AgentCapability::Session.as_str().to_owned()],
+        )
+        .await?;
+        let peer_id = broker.wait_for_conversation_peer(conv_id, &cancel).await?;
+
+        let peer_task = tokio::spawn(async move {
+            while let Some(Ok(frame)) = ws_stream.next().await {
+                let ClientMessage::Text(text) = frame else {
+                    continue;
+                };
+                if let Ok(HostToAgentd::RunTurn { request_id, .. }) =
+                    serde_json::from_str::<HostToAgentd>(text.as_str())
+                {
+                    let reply = AgentdToHost::CommandError {
+                        request_id,
+                        code: AgentErrorCode::TurnFailed,
+                        message: String::from("turn rejected"),
+                    };
+                    let encoded = serde_json::to_string(&reply)?;
+                    ws_stream.send(ClientMessage::Text(encoded.into())).await?;
+                    break;
+                }
+            }
+            Ok::<_, BridgeTestError>(ws_stream)
+        });
+
+        let turn_id = TurnId::new("turn-fail-no-leak");
+        let outcome = broker
+            .run_turn(
+                peer_id,
+                &SessionKey::primary(),
+                &turn_id,
+                super::RunTurnParams {
+                    prompt: String::from("hello"),
+                    attachments: Vec::new(),
+                    model: None,
+                    reasoning_effort: None,
+                },
+                &cancel,
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            Err(AgentdBridgeError::CommandFailed {
+                code: AgentErrorCode::TurnFailed,
+                ..
+            })
+        ));
+        let ws_stream = peer_task.await??;
+
+        {
+            let guard = lock_unpoison(&broker.state);
+            let peer = guard
+                .peers
+                .get(&peer_id)
+                .ok_or(BridgeTestError::Protocol("missing peer handle"))?;
+            let key = (SessionKey::primary(), turn_id.as_str().to_owned());
+            assert!(!peer.turn_subscribers.contains_key(&key));
+            assert!(!peer.ignored_turn_ids.contains_key(&key));
+        }
+
+        drop(ws_stream);
 
         shutdown.cancel();
         broker.shutdown();

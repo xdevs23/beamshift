@@ -80,6 +80,20 @@ pub enum ImagePromptSupport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelSessionPolicy {
+    KeepSession,
+    RecycleSession,
+}
+
+impl CancelSessionPolicy {
+    #[must_use]
+    pub const fn recycles_session(self) -> bool {
+        matches!(self, Self::RecycleSession)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HarnessCapabilities {
     pub fork: ForkSupport,
     pub compact: CompactSupport,
@@ -87,6 +101,14 @@ pub struct HarnessCapabilities {
     pub image_prompt_support: ImagePromptSupport,
     pub loads_guest_vm_prompt_natively: bool,
     pub supports_mid_turn_steer: bool,
+    pub cancel_session_policy: CancelSessionPolicy,
+}
+
+impl HarnessCapabilities {
+    #[must_use]
+    pub const fn recycle_session_after_cancel(self) -> bool {
+        self.cancel_session_policy.recycles_session()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]

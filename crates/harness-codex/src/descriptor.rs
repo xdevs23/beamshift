@@ -5,9 +5,9 @@ use std::sync::Arc;
 #[cfg(feature = "terminal-session-import")]
 use beamshift_harness::TerminalSessionStore;
 use beamshift_harness::{
-    BoxFuture, CompactSupport, DriverError, ForkSupport, HarnessCapabilities, HarnessDescriptor,
-    HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessManifest, ImagePromptSupport,
-    SessionStartSpec, StartedSession, TurnEventSink, resolve_harness_program,
+    BoxFuture, CancelSessionPolicy, CompactSupport, DriverError, ForkSupport, HarnessCapabilities,
+    HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessManifest,
+    ImagePromptSupport, SessionStartSpec, StartedSession, TurnEventSink, resolve_harness_program,
 };
 
 use crate::discovery::discover_codex;
@@ -45,6 +45,7 @@ pub const CODEX_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         image_prompt_support: ImagePromptSupport::Always,
         loads_guest_vm_prompt_natively: false,
         supports_mid_turn_steer: true,
+        cancel_session_policy: CancelSessionPolicy::KeepSession,
     },
 };
 

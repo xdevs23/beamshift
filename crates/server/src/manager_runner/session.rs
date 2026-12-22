@@ -1541,8 +1541,9 @@ mod tests {
                 conv.id,
                 &turn_id,
                 crate::manager_runner::StartedTurn {
-                    harness: config.harness,
+                    harness: config.harness.clone(),
                     lease,
+                    buffered_events: std::collections::VecDeque::new(),
                     event_rx,
                     dispatch_kind: crate::manager_runner::TurnDispatchKind::Prompt,
                 },
@@ -1552,7 +1553,7 @@ mod tests {
             .await;
         fixture
             .runner
-            .finalize_turn(conv.id, &turn_id, peer_id, state, &cancel)
+            .finalize_turn(conv.id, &turn_id, peer_id, &config.harness, state, &cancel)
             .await;
         assert!(drain_has_ledger_topic(&mut bus_rx));
 
@@ -2059,12 +2060,34 @@ mod tests {
         })
     }
 
+    fn reattached_turn_snapshot(harness: HarnessId) -> AgentdToHost {
+        use beamshift_agent_protocol::{
+            LiveSessionSnapshot, LiveTurnSnapshot, SessionKey, TurnOrigin,
+        };
+
+        AgentdToHost::ActiveSessionsSnapshot {
+            sessions: vec![LiveSessionSnapshot {
+                session_key: SessionKey::primary(),
+                session_id: String::from("sess-reattached"),
+                harness,
+                commands: Vec::new(),
+                active_turn: Some(LiveTurnSnapshot {
+                    turn_id: String::from("turn-reattach-1"),
+                    origin: TurnOrigin::Prompt,
+                    completed: true,
+                    first_available_seq: 1,
+                    last_seq: 3,
+                    buffered_count: 3,
+                }),
+                completed_unacked_turns: Vec::new(),
+            }],
+        }
+    }
+
     #[tokio::test]
     async fn reconnect_snapshot_resumes_active_turn_commits_blocks_and_acks_events()
     -> Result<(), SessionTestError> {
-        use beamshift_agent_protocol::{
-            AgentCapability, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
-        };
+        use beamshift_agent_protocol::AgentCapability;
         use beamshift_core::ledger::{StreamId, StreamingDelta, StreamingKind};
         use beamshift_core::manager_session::VmId;
 
@@ -2091,10 +2114,11 @@ mod tests {
             },
         )?;
         assert_eq!(tail.conversation_id, conv.id);
+        let vm_id = VmId::parse("vm-reattach-1")?;
         crate::manager_vm::test_support::insert_adopted_vm_with_id(
             &fixture.pool,
             conv.id,
-            VmId::parse("vm-reattach-1")?,
+            vm_id,
             false,
         )
         .await;
@@ -2118,22 +2142,7 @@ mod tests {
         .await?;
         assert!(!peer_id.is_nil());
 
-        let snapshot = AgentdToHost::ActiveSessionsSnapshot {
-            sessions: vec![LiveSessionSnapshot {
-                session_key: SessionKey::primary(),
-                session_id: String::from("sess-reattached"),
-                harness: pi,
-                commands: Vec::new(),
-                active_turn: Some(LiveTurnSnapshot {
-                    turn_id: String::from("turn-reattach-1"),
-                    completed: true,
-                    first_available_seq: 1,
-                    last_seq: 3,
-                    buffered_count: 3,
-                }),
-                completed_unacked_turns: Vec::new(),
-            }],
-        };
+        let snapshot = reattached_turn_snapshot(pi);
         ws_stream
             .send(ClientMessage::Text(
                 serde_json::to_string(&snapshot)?.into(),
@@ -2229,8 +2238,9 @@ mod tests {
                     conv.id,
                     &turn_id,
                     crate::manager_runner::StartedTurn {
-                        harness: config.harness,
+                        harness: config.harness.clone(),
                         lease,
+                        buffered_events: std::collections::VecDeque::new(),
                         event_rx,
                         dispatch_kind: crate::manager_runner::TurnDispatchKind::Prompt,
                     },
@@ -2239,7 +2249,14 @@ mod tests {
                 )
                 .await;
             runner
-                .finalize_turn(conv.id, &turn_id, peer_id, state, &turn_cancel)
+                .finalize_turn(
+                    conv.id,
+                    &turn_id,
+                    peer_id,
+                    &config.harness,
+                    state,
+                    &turn_cancel,
+                )
                 .await;
         });
 

@@ -417,7 +417,9 @@ pub(super) async fn collect_turn_text(
             | HarnessTurnEvent::ThinkingEnd { .. }
             | HarnessTurnEvent::SessionUpdated { .. }
             | HarnessTurnEvent::ContextCompacted { .. }
-            | HarnessTurnEvent::CommandOutput { .. } => {}
+            | HarnessTurnEvent::CommandOutput { .. }
+            | HarnessTurnEvent::TurnWaitingForBackground
+            | HarnessTurnEvent::TurnResumedFromBackground => {}
         }
     }
 

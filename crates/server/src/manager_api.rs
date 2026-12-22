@@ -63,7 +63,7 @@ use crate::manager_attachments::{
     ManagerAttachmentStore, MaterializedBatch, StagedAttachmentSurface,
 };
 use crate::manager_catalog::{
-    CatalogSelectionError, catalog_response, config_block, resolve_config,
+    CatalogSelectionError, ConversationConfig, catalog_response, config_block, resolve_config,
 };
 use crate::manager_conversation::{
     self, AllowedCatalog, ConversationServiceError, MAX_CAS_ATTEMPTS, SelectionOverride,
@@ -74,7 +74,9 @@ use crate::manager_records::{
     conversation_to_dto_full, conversation_to_dto_with_details, conversation_to_dto_with_worktree,
     queued_record_to_dto, stored_config_to_conversation_config, streaming_tail_to_dto,
 };
-use crate::manager_runner::{ActiveSteerState, ManagerRunner, SteerActiveTurnError};
+use crate::manager_runner::{
+    ActiveSteerState, ManagerRunner, SteerActiveTurnError, SteerAttemptMode,
+};
 use crate::manager_vm::{CatalogRefreshError, ConversationDirScope, ManagerVmPool};
 use crate::routes::ServerContext;
 use crate::subagent_api::load_conversation_subagent_dtos;
@@ -673,8 +675,13 @@ fn load_active_conversation_payload(
         None
     };
     let settings = active_conversation_config(&raw_blocks).map(config_to_dto);
-    let recovery =
-        derive_conversation_recovery(store, conv, &raw_blocks, settings.as_ref(), is_running)?;
+    let recovery = derive_conversation_recovery(
+        store,
+        conv,
+        &raw_blocks,
+        settings.as_ref(),
+        !raw_tails.is_empty() || manager_runner.has_active_or_pending_turn(conv.id),
+    )?;
     let queued = queued_state(conv, &raw_blocks);
     let queued_messages = queued.records().iter().map(queued_record_to_dto).collect();
     let queued_parked_by_stop = queued.is_parked_by_stop();
@@ -1151,34 +1158,45 @@ async fn send_message_for_kind(
         reasoning_effort: payload.reasoning_effort,
     };
 
-    if delivery_mode == MessageDeliveryMode::Steer
-        && let Some(raw_conv_id) = conversation_id
-    {
+    if let Some(raw_conv_id) = conversation_id {
         let conv_id = ConversationId::new(raw_conv_id);
         let steer_state = context.manager_runner.active_steer_state(conv_id);
-        if steer_state != ActiveSteerState::Idle
-            && let Some(steered_response) = try_send_direct_steer(
+        let should_direct_steer = match delivery_mode {
+            MessageDeliveryMode::Steer => steer_state != ActiveSteerState::Idle,
+            MessageDeliveryMode::Queue => steer_state == ActiveSteerState::WaitingForBackground,
+        };
+        if should_direct_steer {
+            let running_config = context.manager_runner.active_turn_config(conv_id);
+            if let Some(steered_response) = try_send_direct_steer(
                 &session,
                 &context,
                 DirectSteerInput {
                     project_id: &project_id,
                     kind,
                     conv_id,
+                    delivery_mode,
                     steer_state,
+                    running_config: running_config.as_ref(),
                     message_text: &message_text,
                     attachment_ids: &attachment_ids,
                     selection: &selection,
                 },
             )
             .await?
-        {
-            return Ok((StatusCode::CREATED, Json(steered_response)));
+            {
+                return Ok((StatusCode::CREATED, Json(steered_response)));
+            }
         }
     }
 
     let harnesses = Arc::clone(&context.harnesses);
     let manager_attachments = Arc::clone(&context.manager_attachments);
     let manager_vms = Arc::clone(&context.manager_vms);
+    let has_active_turn = conversation_id.is_some_and(|raw_conv_id| {
+        context
+            .manager_runner
+            .has_in_flight_turn(ConversationId::new(raw_conv_id))
+    });
 
     let response = run_storage(&context.store, move |store| {
         commit_send_message(
@@ -1193,6 +1211,7 @@ async fn send_message_for_kind(
                 content: &message_text,
                 attachment_ids: &attachment_ids,
                 selection: &selection,
+                has_active_turn,
             },
         )
     })
@@ -1216,10 +1235,81 @@ struct DirectSteerInput<'a> {
     project_id: &'a ProjectId,
     kind: ConversationKind,
     conv_id: ConversationId,
+    delivery_mode: MessageDeliveryMode,
     steer_state: ActiveSteerState,
+    running_config: Option<&'a ConversationConfig>,
     message_text: &'a str,
     attachment_ids: &'a [String],
     selection: &'a SelectionOverride,
+}
+
+enum PreparedDirectSteer {
+    Ready(Option<MaterializedBatch>),
+    FallbackToQueue,
+}
+
+fn should_fallback_steer_error_to_queue(
+    delivery_mode: MessageDeliveryMode,
+    err: &SteerActiveTurnError,
+) -> bool {
+    matches!(err, SteerActiveTurnError::NoActiveTurn)
+        || (delivery_mode == MessageDeliveryMode::Queue
+            && matches!(
+                err,
+                SteerActiveTurnError::NotWaitingForBackground
+                    | SteerActiveTurnError::TurnStarting
+                    | SteerActiveTurnError::SteerUnsupported
+                    | SteerActiveTurnError::Failed(_)
+                    | SteerActiveTurnError::Cancelled
+            ))
+}
+
+struct SteeredMessageCommit<'a> {
+    project_id: ProjectId,
+    conv_id: ConversationId,
+    role_id: beamshift_core::access::RoleId,
+    link_id: beamshift_core::access::AccessLinkId,
+    prepared: Option<MaterializedBatch>,
+    trimmed: &'a str,
+    stored_attachments: &'a [StoredAttachment],
+    commit_lease: crate::manager_runner::SteerCommitLease,
+}
+
+async fn commit_direct_steered_message(
+    context: &ServerContext,
+    commit: SteeredMessageCommit<'_>,
+) -> Result<SendManagerMessageResponse, ManagerApiError> {
+    if let Some(materialized) = commit.prepared {
+        materialized.commit();
+    }
+    let blocks = build_user_turn_blocks(commit.trimmed, commit.stored_attachments);
+    let conv_id = commit.conv_id;
+    let response = run_storage(&context.store, move |store| {
+        let ids = store
+            .append_blocks(conv_id, &blocks)
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
+        Ok(SendManagerMessageResponse {
+            conversation_id: conv_id.as_i64(),
+            block_id: block_id.as_i64(),
+            queued: false,
+        })
+    })
+    .await;
+    drop(commit.commit_lease);
+    let response = response?;
+    context
+        .manager_vms
+        .record_conversation_access_binding(conv_id, commit.role_id, Some(commit.link_id))
+        .await;
+    context.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Ledger,
+        commit.project_id,
+    ));
+    if !context.manager_runner.has_in_flight_turn(conv_id) {
+        context.manager_runner.wake(conv_id);
+    }
+    Ok(response)
 }
 
 async fn try_send_direct_steer(
@@ -1241,9 +1331,11 @@ async fn try_send_direct_steer(
     };
     let conv_id = input.conv_id;
     let kind = input.kind;
+    let delivery_mode = input.delivery_mode;
     let steer_state = input.steer_state;
+    let running_config_for_prep = input.running_config.cloned();
 
-    let prepared = run_storage(&context.store, move |store| {
+    let prepared = match run_storage(&context.store, move |store| {
         prepare_direct_steer(
             store,
             &harnesses,
@@ -1253,18 +1345,28 @@ async fn try_send_direct_steer(
                 project_id: &project_id_for_prep,
                 kind,
                 conv_id,
+                delivery_mode,
                 steer_state,
+                running_config: running_config_for_prep.as_ref(),
                 message_text: &trimmed_for_prep,
                 attachment_ids: &attachment_ids_for_prep,
                 selection: &selection_for_prep,
             },
         )
     })
-    .await?;
+    .await?
+    {
+        PreparedDirectSteer::Ready(prepared) => prepared,
+        PreparedDirectSteer::FallbackToQueue => return Ok(None),
+    };
 
     let stored_attachments = prepared
         .as_ref()
         .map_or_else(Vec::new, MaterializedBatch::attachments);
+    let attempt_mode = match delivery_mode {
+        MessageDeliveryMode::Queue => SteerAttemptMode::OnlyIfWaitingForBackground,
+        MessageDeliveryMode::Steer => SteerAttemptMode::AnyRunningTurn,
+    };
     let task_context = Arc::clone(context);
     let task_project_id = input.project_id.clone();
     let role_id = session.session.role_id;
@@ -1273,52 +1375,33 @@ async fn try_send_direct_steer(
     tokio::spawn(async move {
         match task_context
             .manager_runner
-            .steer_active_turn(conv_id, &trimmed, &stored_attachments)
+            .steer_active_turn(conv_id, &trimmed, &stored_attachments, attempt_mode)
             .await
         {
-            Ok(commit_lease) => {
-                if let Some(materialized) = prepared {
-                    materialized.commit();
-                }
-                let blocks = build_user_turn_blocks(&trimmed, &stored_attachments);
-                let response = run_storage(&task_context.store, move |store| {
-                    let ids = store
-                        .append_blocks(conv_id, &blocks)
-                        .map_err(|err| ManagerApiError::from_store(&err))?;
-                    let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
-                    Ok(SendManagerMessageResponse {
-                        conversation_id: conv_id.as_i64(),
-                        block_id: block_id.as_i64(),
-                        queued: false,
-                    })
-                })
-                .await;
-                drop(commit_lease);
-                let response = response?;
-                task_context
-                    .manager_vms
-                    .record_conversation_access_binding(conv_id, role_id, Some(link_id))
-                    .await;
-                task_context.bus.push(ChangeSignal::for_project(
-                    ChangeTopic::Ledger,
-                    task_project_id,
-                ));
-                if !task_context.manager_runner.has_in_flight_turn(conv_id) {
-                    task_context.manager_runner.wake(conv_id);
-                }
-                Ok(Some(response))
-            }
-            Err(SteerActiveTurnError::NoActiveTurn) => {
+            Ok(commit_lease) => commit_direct_steered_message(
+                &task_context,
+                SteeredMessageCommit {
+                    project_id: task_project_id,
+                    conv_id,
+                    role_id,
+                    link_id,
+                    prepared,
+                    trimmed: &trimmed,
+                    stored_attachments: &stored_attachments,
+                    commit_lease,
+                },
+            )
+            .await
+            .map(Some),
+            Err(err) => {
                 if let Some(materialized) = prepared {
                     materialized.rollback();
                 }
-                Ok(None)
-            }
-            Err(other) => {
-                if let Some(materialized) = prepared {
-                    materialized.rollback();
+                if should_fallback_steer_error_to_queue(delivery_mode, &err) {
+                    Ok(None)
+                } else {
+                    Err(map_steer_active_turn_error(err))
                 }
-                Err(map_steer_active_turn_error(other))
             }
         }
     })
@@ -1328,7 +1411,9 @@ async fn try_send_direct_steer(
 
 fn map_steer_active_turn_error(err: SteerActiveTurnError) -> ManagerApiError {
     match err {
-        SteerActiveTurnError::NoActiveTurn => ManagerApiError::NoActiveTurn,
+        SteerActiveTurnError::NoActiveTurn | SteerActiveTurnError::NotWaitingForBackground => {
+            ManagerApiError::NoActiveTurn
+        }
         SteerActiveTurnError::Cancelled => ManagerApiError::TurnCancelled,
         SteerActiveTurnError::TurnStarting => ManagerApiError::TurnStarting,
         SteerActiveTurnError::SteerUnsupported => ManagerApiError::SteerUnsupported,
@@ -1659,7 +1744,7 @@ fn commit_existing_conversation_command(
             plan.position,
             CursorPosition::AtTail { frontier } if frontier != Some(Awaiting::Model)
         );
-        if ctx.manager_runner.is_turn_running(conv_id)
+        if ctx.manager_runner.has_active_or_pending_turn(conv_id)
             || !streaming_tails.is_empty()
             || !conversation_idle
         {
@@ -1720,6 +1805,7 @@ struct SendMessageInput<'a> {
     content: &'a str,
     attachment_ids: &'a [String],
     selection: &'a SelectionOverride,
+    has_active_turn: bool,
 }
 
 fn commit_send_message(
@@ -2026,7 +2112,12 @@ async fn steer_queued_message_for_kind(
     tokio::spawn(async move {
         let outcome = context
             .manager_runner
-            .steer_active_turn(conv_id, &record.content, &record.attachments)
+            .steer_active_turn(
+                conv_id,
+                &record.content,
+                &record.attachments,
+                SteerAttemptMode::AnyRunningTurn,
+            )
             .await;
 
         match outcome {
@@ -2998,7 +3089,7 @@ fn prepare_direct_steer(
     attachments: &ManagerAttachmentStore,
     workspace_dir_for: impl Fn(ConversationId) -> PathBuf,
     input: &DirectSteerInput<'_>,
-) -> Result<Option<MaterializedBatch>, ManagerApiError> {
+) -> Result<PreparedDirectSteer, ManagerApiError> {
     let trimmed = input.message_text.trim();
     if trimmed.is_empty() && input.attachment_ids.is_empty() {
         return Err(ManagerApiError::EmptyMessage);
@@ -3011,34 +3102,46 @@ fn prepare_direct_steer(
     };
     validate_selection_override(&catalog, input.selection)?;
     ensure_project_exists(store, input.project_id)?;
-    drop(load_project_conversation_by_kind(
-        store,
-        input.project_id,
-        input.kind,
-        input.conv_id,
-    )?);
+    let conversation =
+        load_project_conversation_by_kind(store, input.project_id, input.kind, input.conv_id)?;
     let blocks = store
         .list_blocks(input.conv_id)
         .map_err(|err| ManagerApiError::from_store(&err))?;
+    if input.delivery_mode == MessageDeliveryMode::Queue
+        && !queued_state(&conversation, &blocks).records().is_empty()
+    {
+        return Ok(PreparedDirectSteer::FallbackToQueue);
+    }
     let existing_config = active_conversation_config(&blocks);
+    let baseline_config = input.running_config.or(existing_config.as_ref());
+    if input.delivery_mode == MessageDeliveryMode::Queue
+        && !input.selection.is_present()
+        && let (Some(running), Some(latest)) = (input.running_config, existing_config.as_ref())
+        && running != latest
+    {
+        return Ok(PreparedDirectSteer::FallbackToQueue);
+    }
     let effective_harness = if input.selection.is_present() {
         let resolved = resolve_config(
             catalog.harnesses,
             catalog.models,
-            existing_config.as_ref(),
+            baseline_config,
             input.selection.harness.as_ref(),
             input.selection.model.as_deref(),
             input.selection.reasoning_effort,
         )
         .map_err(ManagerApiError::InvalidSelection)?;
         ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &resolved.harness)?;
-        if let Some(active) = existing_config.as_ref()
+        if let Some(active) = baseline_config
             && resolved != *active
         {
+            if input.delivery_mode == MessageDeliveryMode::Queue {
+                return Ok(PreparedDirectSteer::FallbackToQueue);
+            }
             return Err(ManagerApiError::SteerConfigChangeNotSupported);
         }
         Some(resolved.harness)
-    } else if let Some(active_cfg) = existing_config.as_ref() {
+    } else if let Some(active_cfg) = baseline_config {
         ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &active_cfg.harness)?;
         Some(active_cfg.harness.clone())
     } else if let Some(session) = store
@@ -3053,9 +3156,15 @@ fn prepare_direct_steer(
     if let Some(harness) = effective_harness.as_ref()
         && !harnesses.supports_mid_turn_steer(harness)
     {
+        if input.delivery_mode == MessageDeliveryMode::Queue {
+            return Ok(PreparedDirectSteer::FallbackToQueue);
+        }
         return Err(ManagerApiError::SteerUnsupported);
     }
     if input.steer_state == ActiveSteerState::Starting {
+        if input.delivery_mode == MessageDeliveryMode::Queue {
+            return Ok(PreparedDirectSteer::FallbackToQueue);
+        }
         return Err(ManagerApiError::TurnStarting);
     }
     let claimed = attachments
@@ -3066,13 +3175,13 @@ fn prepare_direct_steer(
         )
         .map_err(ManagerApiError::from_attachment_resolve)?;
     if claimed.is_empty() {
-        return Ok(None);
+        return Ok(PreparedDirectSteer::Ready(None));
     }
     let workspace_dir = workspace_dir_for(input.conv_id);
     let materialized = claimed
         .materialize_into_workspace(&workspace_dir)
         .map_err(|err| ManagerApiError::from_attachment_materialize(&err))?;
-    Ok(Some(materialized))
+    Ok(PreparedDirectSteer::Ready(Some(materialized)))
 }
 
 fn load_waiting_queued_record(
@@ -3196,7 +3305,8 @@ fn append_or_queue_user_message(
         {
             ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &session.harness)?;
         }
-        let (queued, outcome) = if send_admissible(&conversation, &blocks) {
+        let (queued, outcome) = if !input.has_active_turn && send_admissible(&conversation, &blocks)
+        {
             let observed = observed_state(&conversation, &blocks);
             batch.extend(build_user_turn_blocks(content, attachments));
             (
@@ -3756,6 +3866,7 @@ mod send_message_attachment_tests {
                     content,
                     attachment_ids,
                     selection: &selection,
+                    has_active_turn: false,
                 },
             )
         }
@@ -3987,6 +4098,7 @@ mod send_message_attachment_tests {
                 content: "Check this spec",
                 attachment_ids: std::slice::from_ref(&staged.id),
                 selection: &selection,
+                has_active_turn: false,
             },
         );
         assert!(matches!(
@@ -4038,6 +4150,7 @@ mod send_message_attachment_tests {
                 content: "first turn",
                 attachment_ids: &[],
                 selection: &selection,
+                has_active_turn: false,
             },
         )
         .map_err(|_| String::from("expected initial send to succeed"))?;
@@ -4055,6 +4168,7 @@ mod send_message_attachment_tests {
                     content: &format!("queued {idx}"),
                     attachment_ids: &[],
                     selection: &selection,
+                    has_active_turn: false,
                 },
             )
             .map_err(|_| format!("expected queued message {idx} to succeed"))?;
@@ -4085,6 +4199,7 @@ mod send_message_attachment_tests {
                 content: "one too many",
                 attachment_ids: std::slice::from_ref(&staged.id),
                 selection: &selection,
+                has_active_turn: false,
             },
         );
         assert!(matches!(overflow, Err(ManagerApiError::QueueFull)));
@@ -4108,6 +4223,7 @@ mod send_message_attachment_tests {
                 content: "retry on fresh conversation",
                 attachment_ids: &[staged.id],
                 selection: &selection,
+                has_active_turn: false,
             },
         )
         .map_err(|_| String::from("expected retry after rollback to succeed"))?;
@@ -4194,6 +4310,7 @@ mod send_message_attachment_tests {
                         content: label,
                         attachment_ids: &[id],
                         selection: &sel,
+                        has_active_turn: false,
                     },
                 )
             })
@@ -4309,14 +4426,19 @@ mod send_message_attachment_tests {
                 project_id: &env.project_id,
                 kind: ConversationKind::Manager,
                 conv_id,
+                delivery_mode: beamshift_contracts::MessageDeliveryMode::Steer,
                 steer_state: ActiveSteerState::Ready,
+                running_config: None,
                 message_text: "steer prompt",
                 attachment_ids: &[],
                 selection: &same_selection,
             },
         )
         .map_err(|err| format!("unexpected direct steer prep error: {err:?}"))?;
-        assert!(prepared_ok.is_none());
+        assert!(matches!(
+            prepared_ok,
+            super::PreparedDirectSteer::Ready(None)
+        ));
 
         let starting_err = prepare_direct_steer(
             &env.store,
@@ -4327,7 +4449,9 @@ mod send_message_attachment_tests {
                 project_id: &env.project_id,
                 kind: ConversationKind::Manager,
                 conv_id,
+                delivery_mode: beamshift_contracts::MessageDeliveryMode::Steer,
                 steer_state: ActiveSteerState::Starting,
+                running_config: None,
                 message_text: "steer prompt",
                 attachment_ids: &[],
                 selection: &same_selection,
@@ -4349,7 +4473,9 @@ mod send_message_attachment_tests {
                 project_id: &env.project_id,
                 kind: ConversationKind::Manager,
                 conv_id,
+                delivery_mode: beamshift_contracts::MessageDeliveryMode::Steer,
                 steer_state: ActiveSteerState::Ready,
+                running_config: None,
                 message_text: "steer prompt",
                 attachment_ids: &[],
                 selection: &changed_effort,
@@ -5312,6 +5438,7 @@ mod create_conversation_tests {
                     model: Some(String::from("pi-default")),
                     reasoning_effort: Some(ReasoningEffortLevel::Medium),
                 },
+                has_active_turn: false,
             },
         )?;
         assert_eq!(sent.conversation_id, created.id);
@@ -5397,6 +5524,7 @@ mod create_conversation_tests {
                     model: Some(String::from("pi-pro")),
                     reasoning_effort: Some(ReasoningEffortLevel::High),
                 },
+                has_active_turn: false,
             },
         )?;
         assert_eq!(sent.conversation_id, created.id);
@@ -6975,6 +7103,9 @@ mod session_routes_tests {
     use beamshift_core::project::{
         NewProject, Project, ProjectId, ProjectSourceKind, ProjectStore,
     };
+
+    use crate::manager_catalog::ConversationConfig;
+    use crate::manager_conversation::SelectionOverride;
     use beamshift_core::worktree::{NewProjectWorktree, WorktreeId, WorktreeStore};
     use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError};
     use beamshift_daemon_protocol::frame::{FrameReader, FrameWriter};
@@ -8224,9 +8355,9 @@ mod session_routes_tests {
     -> Result<(), SessionRouteTestError> {
         use crate::harness_policy::HarnessPolicy;
         use beamshift_harness::{
-            BoxFuture, CompactSupport, DriverError, ForkSupport, HarnessCapabilities,
-            HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessLayer, HarnessManifest,
-            ImagePromptSupport, SessionStartSpec, StartedSession, TurnEventSink,
+            BoxFuture, CancelSessionPolicy, CompactSupport, DriverError, ForkSupport,
+            HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessLayer,
+            HarnessManifest, ImagePromptSupport, SessionStartSpec, StartedSession, TurnEventSink,
         };
         use beamshift_registry::Registry;
 
@@ -8251,6 +8382,7 @@ mod session_routes_tests {
                 image_prompt_support: ImagePromptSupport::Always,
                 loads_guest_vm_prompt_natively: false,
                 supports_mid_turn_steer: true,
+                cancel_session_policy: CancelSessionPolicy::KeepSession,
             },
         };
 
@@ -8422,7 +8554,7 @@ mod session_routes_tests {
         use axum::http::header::AUTHORIZATION;
         use beamshift_agent_protocol::{
             AGENT_PROTOCOL_VERSION, AgentCapability, AgentdClientConfig, AgentdToHost,
-            LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
+            LiveSessionSnapshot, LiveTurnSnapshot, SessionKey, TurnOrigin,
         };
         use futures_util::SinkExt;
         use tokio_tungstenite::connect_async;
@@ -8464,6 +8596,7 @@ mod session_routes_tests {
                 commands: Vec::new(),
                 active_turn: Some(LiveTurnSnapshot {
                     turn_id: turn_id.to_owned(),
+                    origin: TurnOrigin::Prompt,
                     completed: false,
                     first_available_seq: 1,
                     last_seq: 2,
@@ -8844,6 +8977,1892 @@ mod session_routes_tests {
 
         fx.agentd.shutdown();
         fx.manager_runner.shutdown().await;
+        fx.finish().await;
+        Ok(())
+    }
+
+    async fn connect_fake_agentd_peer_with_snapshot(
+        fx: &SessionRouteFixture,
+        conv_id: beamshift_core::ledger::ConversationId,
+        harness: &str,
+        active_turn: Option<beamshift_agent_protocol::LiveTurnSnapshot>,
+    ) -> Result<FakeAgentdWs, SessionRouteTestError> {
+        use axum::http::HeaderValue;
+        use axum::http::header::AUTHORIZATION;
+        use beamshift_agent_protocol::{
+            AGENT_PROTOCOL_VERSION, AgentCapability, AgentdClientConfig, AgentdToHost,
+            LiveSessionSnapshot, SessionKey,
+        };
+        use futures_util::SinkExt;
+        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let token_path = fx
+            .agentd
+            .provision_conversation(conv_id)
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let cfg: AgentdClientConfig = serde_json::from_slice(&fs::read(token_path)?)?;
+        let mut ws_req = format!("ws://{}/api/agentd/connect", fx.addr)
+            .into_client_request()
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let auth_header = HeaderValue::from_str(&format!("Bearer {}", cfg.token.as_str()))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        drop(ws_req.headers_mut().insert(AUTHORIZATION, auth_header));
+        let (mut ws, _) = connect_async(ws_req)
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?;
+
+        let hello = AgentdToHost::Hello {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            capabilities: AgentCapability::ALL
+                .into_iter()
+                .map(|cap| cap.as_str().to_owned())
+                .collect(),
+        };
+        ws.send(WsMessage::Text(serde_json::to_string(&hello)?.into()))
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?;
+
+        let snapshot = AgentdToHost::ActiveSessionsSnapshot {
+            sessions: vec![LiveSessionSnapshot {
+                session_key: SessionKey::primary(),
+                session_id: format!("sess-{harness}-e2e"),
+                harness: HarnessId::parse(harness)?,
+                commands: Vec::new(),
+                active_turn,
+                completed_unacked_turns: Vec::new(),
+            }],
+        };
+        ws.send(WsMessage::Text(serde_json::to_string(&snapshot)?.into()))
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        Ok(ws)
+    }
+
+    async fn wait_for_condition(
+        bus_rx: &mut mpsc::Receiver<
+            beamshift_ledger::bus::PushEnvelope<beamshift_core::change::ChangeSignal>,
+        >,
+        mut check: impl FnMut() -> bool,
+        context: &'static str,
+    ) -> Result<(), SessionRouteTestError> {
+        while !check() {
+            if bus_rx.recv().await.is_none() {
+                return Err(SessionRouteTestError::Io(io::Error::other(context)));
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_bg_wait_post_steer_completion(
+        ws: &mut FakeAgentdWs,
+        steer_req_id: String,
+        steer_key: beamshift_agent_protocol::SessionKey,
+        peer_turn_id: String,
+    ) -> Result<(), io::Error> {
+        use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, SessionKey};
+
+        send_agentd_messages(
+            ws,
+            &[
+                AgentdToHost::TurnEvent {
+                    session_key: steer_key.clone(),
+                    turn_id: peer_turn_id.clone(),
+                    event_seq: Some(5),
+                    event: HarnessTurnEvent::TurnResumedFromBackground,
+                },
+                AgentdToHost::TurnSteered {
+                    request_id: steer_req_id,
+                    session_key: steer_key,
+                    turn_id: peer_turn_id.clone(),
+                    flushed_event_seq: Some(5),
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: peer_turn_id.clone(),
+                    event_seq: Some(6),
+                    event: HarnessTurnEvent::TextStart {
+                        stream_id: String::from("s2"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: peer_turn_id.clone(),
+                    event_seq: Some(7),
+                    event: HarnessTurnEvent::TextEnd {
+                        stream_id: String::from("s2"),
+                        content: String::from("Build succeeded."),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: peer_turn_id,
+                    event_seq: Some(8),
+                    event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+                },
+            ],
+        )
+        .await
+    }
+
+    async fn run_fake_bg_wait_peer_script(
+        mut ws: FakeAgentdWs,
+        peer_turn_id: String,
+    ) -> Result<(), io::Error> {
+        use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, HostToAgentd};
+
+        let (resume_req_id, resume_key) = loop {
+            if let HostToAgentd::ResumeTurnStream {
+                request_id,
+                session_key,
+                turn_id,
+                ..
+            } = next_host_command(&mut ws, "ws closed before resume_turn_stream").await?
+            {
+                assert_eq!(turn_id, peer_turn_id);
+                break (request_id, session_key);
+            }
+        };
+        send_agentd_messages(
+            &mut ws,
+            &[
+                AgentdToHost::TurnAccepted {
+                    request_id: resume_req_id,
+                    session_key: resume_key.clone(),
+                    turn_id: peer_turn_id.clone(),
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key.clone(),
+                    turn_id: peer_turn_id.clone(),
+                    event_seq: Some(1),
+                    event: HarnessTurnEvent::TextStart {
+                        stream_id: String::from("s1"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key.clone(),
+                    turn_id: peer_turn_id.clone(),
+                    event_seq: Some(2),
+                    event: HarnessTurnEvent::TextDelta {
+                        stream_id: String::from("s1"),
+                        delta: String::from("Started background build."),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key.clone(),
+                    turn_id: peer_turn_id.clone(),
+                    event_seq: Some(3),
+                    event: HarnessTurnEvent::TextEnd {
+                        stream_id: String::from("s1"),
+                        content: String::from("Started background build."),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key,
+                    turn_id: peer_turn_id.clone(),
+                    event_seq: Some(4),
+                    event: HarnessTurnEvent::TurnWaitingForBackground,
+                },
+            ],
+        )
+        .await?;
+
+        let (steer_req_id, steer_key) = loop {
+            if let HostToAgentd::SteerTurn {
+                request_id,
+                session_key,
+                turn_id,
+                prompt,
+                ..
+            } = next_host_command(&mut ws, "ws closed before steer_turn").await?
+            {
+                assert_eq!(turn_id, peer_turn_id);
+                assert_eq!(prompt, "status check");
+                break (request_id, session_key);
+            }
+        };
+        send_bg_wait_post_steer_completion(&mut ws, steer_req_id, steer_key, peer_turn_id.clone())
+            .await?;
+
+        loop {
+            if let HostToAgentd::AckTurnEvents {
+                turn_id,
+                through_seq,
+                ..
+            } = next_host_command(&mut ws, "ws closed before final ack").await?
+                && turn_id == peer_turn_id
+                && through_seq >= 8
+            {
+                break;
+            }
+        }
+        if let Err(err) = ws.close(None).await {
+            tracing::debug!(%err, "fake bg-wait peer close ended with error");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_for_background_shows_idle_send_and_dispatches_queue_mode_via_steer()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_agent_protocol::{LiveTurnSnapshot, TurnOrigin};
+        use beamshift_contracts::{ManagerConversationResponse, SendManagerMessageResponse};
+        use beamshift_core::ledger::{BlockPayload, ConversationKind, LedgerStore, NewBlock, Role};
+
+        let fx = SessionRouteFixture::new("beamshift-http-bg-wait-send").await?;
+        let (project, _) = fx.create_managed_project("proj-bg-wait-send", "main")?;
+        let conv =
+            fx.store
+                .create_conversation_for_kind(&project.id, ConversationKind::Manager, None)?;
+        let initial_ids = fx.store.append_blocks(
+            conv.id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("start build"),
+                queued_from: None,
+            })],
+        )?;
+        assert_eq!(initial_ids.len(), 1);
+
+        let (mut bus_rx, attach) = fx.bus.attach(None);
+        assert!(matches!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { .. }
+        ));
+        let turn_id = String::from("turn-bg-wait-e2e");
+        let ws = connect_fake_agentd_peer_with_snapshot(
+            &fx,
+            conv.id,
+            "pi",
+            Some(LiveTurnSnapshot {
+                turn_id: turn_id.clone(),
+                origin: TurnOrigin::Prompt,
+                completed: false,
+                first_available_seq: 1,
+                last_seq: 4,
+                buffered_count: 4,
+            }),
+        )
+        .await?;
+
+        let peer_task = tokio::spawn(run_fake_bg_wait_peer_script(ws, turn_id));
+
+        wait_for_condition(
+            &mut bus_rx,
+            || fx.manager_runner.is_waiting_for_background(conv.id),
+            "bus closed before turn entered waiting_for_background",
+        )
+        .await?;
+
+        assert!(!fx.manager_runner.is_turn_running(conv.id));
+        assert!(fx.manager_runner.has_background_work(conv.id));
+        assert!(fx.manager_runner.is_busy(conv.id));
+        assert_eq!(
+            fx.manager_runner.active_steer_state(conv.id),
+            super::ActiveSteerState::WaitingForBackground
+        );
+
+        let get_path = format!(
+            "/api/projects/{}/manager?conversation_id={}",
+            project.id.as_str(),
+            conv.id.as_i64()
+        );
+        let (get_status, get_body) = fx.request("GET", &get_path, None).await?;
+        assert_eq!(get_status, StatusCode::OK, "unexpected body: {get_body}");
+        let snapshot: ManagerConversationResponse = serde_json::from_str(&get_body)?;
+        assert!(!snapshot.is_running);
+        assert!(snapshot.has_background_work);
+
+        let post_path = format!("/api/projects/{}/manager/messages", project.id.as_str());
+        let post_body = format!(
+            r#"{{"conversation_id":{},"content":"status check","delivery_mode":"queue"}}"#,
+            conv.id.as_i64()
+        );
+        let (post_status, post_resp_body) =
+            fx.request("POST", &post_path, Some(&post_body)).await?;
+        assert_eq!(
+            post_status,
+            StatusCode::CREATED,
+            "unexpected body: {post_resp_body}"
+        );
+        let send_resp: SendManagerMessageResponse = serde_json::from_str(&post_resp_body)?;
+        assert!(!send_resp.queued);
+
+        peer_task.await??;
+        wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv.id).await?;
+        assert_eq!(
+            visible_text_blocks(&fx.store, conv.id)?,
+            vec![
+                (Role::User, String::from("start build")),
+                (Role::Assistant, String::from("Started background build.")),
+                (Role::User, String::from("status check")),
+                (Role::Assistant, String::from("Build succeeded.")),
+            ]
+        );
+
+        fx.agentd.shutdown();
+        fx.manager_runner.shutdown().await;
+        fx.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsolicited_out_of_turn_continuation_ingests_into_ledger_without_run_turn()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, HostToAgentd, SessionKey};
+        use beamshift_core::ledger::{ConversationKind, LedgerStore, Role};
+
+        let fx = SessionRouteFixture::new("beamshift-http-oob-ingest").await?;
+        let (project, _) = fx.create_managed_project("proj-oob-ingest", "main")?;
+        let conv =
+            fx.store
+                .create_conversation_for_kind(&project.id, ConversationKind::Manager, None)?;
+
+        let (mut bus_rx, attach) = fx.bus.attach(None);
+        assert!(matches!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { .. }
+        ));
+        let pi = HarnessId::parse("pi")?;
+        let mut ws = connect_fake_agentd_peer_with_snapshot(&fx, conv.id, "pi", None).await?;
+        wait_for_condition(
+            &mut bus_rx,
+            || {
+                fx.manager_runner
+                    .live_session_commands(conv.id, &pi)
+                    .is_some()
+            },
+            "bus closed before idle peer session registered",
+        )
+        .await?;
+
+        let oob_turn_id = String::from("agy-oob-server-1");
+        send_agentd_messages(
+            &mut ws,
+            &[
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: oob_turn_id.clone(),
+                    event_seq: Some(1),
+                    event: HarnessTurnEvent::TextStart {
+                        stream_id: String::from("oob-s1"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: oob_turn_id.clone(),
+                    event_seq: Some(2),
+                    event: HarnessTurnEvent::TextDelta {
+                        stream_id: String::from("oob-s1"),
+                        delta: String::from("Background job completed!"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: oob_turn_id.clone(),
+                    event_seq: Some(3),
+                    event: HarnessTurnEvent::TextEnd {
+                        stream_id: String::from("oob-s1"),
+                        content: String::from("Background job completed!"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: oob_turn_id.clone(),
+                    event_seq: Some(4),
+                    event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+                },
+            ],
+        )
+        .await?;
+
+        loop {
+            if let HostToAgentd::AckTurnEvents {
+                turn_id,
+                through_seq,
+                ..
+            } = next_host_command(&mut ws, "ws closed before oob ack_turn_events").await?
+                && turn_id == oob_turn_id
+                && through_seq >= 4
+            {
+                break;
+            }
+        }
+        wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv.id).await?;
+        assert!(fx.store.list_streaming_tails(conv.id)?.is_empty());
+        assert_eq!(
+            visible_text_blocks(&fx.store, conv.id)?,
+            vec![(Role::Assistant, String::from("Background job completed!"))]
+        );
+
+        if let Err(err) = ws.close(None).await {
+            tracing::debug!(%err, "fake oob peer close ended with error");
+        }
+        fx.agentd.shutdown();
+        fx.manager_runner.shutdown().await;
+        fx.finish().await;
+        Ok(())
+    }
+
+    async fn run_fake_agy_cancel_peer_script(
+        mut ws: FakeAgentdWs,
+        peer_turn_id: String,
+    ) -> Result<(), io::Error> {
+        use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, HostToAgentd};
+
+        let (resume_req_id, resume_key) = loop {
+            if let HostToAgentd::ResumeTurnStream {
+                request_id,
+                session_key,
+                turn_id,
+                ..
+            } = next_host_command(&mut ws, "ws closed before resume_turn_stream").await?
+            {
+                assert_eq!(turn_id, peer_turn_id);
+                break (request_id, session_key);
+            }
+        };
+        send_agentd_messages(
+            &mut ws,
+            &[
+                AgentdToHost::TurnAccepted {
+                    request_id: resume_req_id,
+                    session_key: resume_key.clone(),
+                    turn_id: peer_turn_id.clone(),
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key.clone(),
+                    turn_id: peer_turn_id.clone(),
+                    event_seq: Some(1),
+                    event: HarnessTurnEvent::TextStart {
+                        stream_id: String::from("s1"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key,
+                    turn_id: peer_turn_id.clone(),
+                    event_seq: Some(2),
+                    event: HarnessTurnEvent::TextDelta {
+                        stream_id: String::from("s1"),
+                        delta: String::from("working on it"),
+                    },
+                },
+            ],
+        )
+        .await?;
+
+        let (mut saw_cancel, mut saw_close) = (false, false);
+        while !saw_cancel || !saw_close {
+            match next_host_command(&mut ws, "ws closed before cancel and close").await? {
+                HostToAgentd::CancelTurn {
+                    turn_id,
+                    session_key,
+                    ..
+                } => {
+                    assert_eq!(turn_id, peer_turn_id);
+                    assert!(session_key.is_primary());
+                    saw_cancel = true;
+                }
+                HostToAgentd::CloseSession { session_key, .. } => {
+                    assert!(session_key.is_primary());
+                    saw_close = true;
+                }
+                _ => {}
+            }
+        }
+        if let Err(err) = ws.close(None).await {
+            tracing::debug!(%err, "fake agy cancel peer close ended with error");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_cancel_on_agy_recycles_peer_session_via_close_session()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_agent_protocol::{LiveTurnSnapshot, TurnOrigin};
+        use beamshift_core::ledger::{BlockPayload, ConversationKind, LedgerStore, NewBlock, Role};
+
+        let fx = SessionRouteFixture::new("bs-agy-cancel").await?;
+        let (project, _) = fx.create_managed_project("proj-agy-cancel", "main")?;
+        let conv =
+            fx.store
+                .create_conversation_for_kind(&project.id, ConversationKind::Manager, None)?;
+        let initial_ids = fx.store.append_blocks(
+            conv.id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("run something"),
+                queued_from: None,
+            })],
+        )?;
+        assert_eq!(initial_ids.len(), 1);
+
+        let (mut bus_rx, attach) = fx.bus.attach(None);
+        assert!(matches!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { .. }
+        ));
+        let turn_id = String::from("turn-agy-cancel-1");
+        let ws = connect_fake_agentd_peer_with_snapshot(
+            &fx,
+            conv.id,
+            "agy",
+            Some(LiveTurnSnapshot {
+                turn_id: turn_id.clone(),
+                origin: TurnOrigin::Prompt,
+                completed: false,
+                first_available_seq: 1,
+                last_seq: 2,
+                buffered_count: 2,
+            }),
+        )
+        .await?;
+
+        let peer_task = tokio::spawn(run_fake_agy_cancel_peer_script(ws, turn_id));
+
+        wait_for_streaming_tail_text(&fx.store, &mut bus_rx, conv.id, "working on it").await?;
+
+        let stop_path = format!(
+            "/api/projects/{}/manager/conversations/{}/stop",
+            project.id.as_str(),
+            conv.id.as_i64()
+        );
+        let (stop_status, stop_body) = fx.request("POST", &stop_path, None).await?;
+        assert_eq!(stop_status, StatusCode::OK, "unexpected body: {stop_body}");
+
+        peer_task.await??;
+        wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv.id).await?;
+
+        fx.agentd.shutdown();
+        fx.manager_runner.shutdown().await;
+        fx.finish().await;
+        Ok(())
+    }
+
+    async fn await_ack_through(
+        ws: &mut FakeAgentdWs,
+        expected_turn_id: &str,
+        min_seq: u64,
+        context: &'static str,
+    ) -> Result<(), io::Error> {
+        use beamshift_agent_protocol::HostToAgentd;
+
+        loop {
+            if let HostToAgentd::AckTurnEvents {
+                turn_id,
+                through_seq,
+                ..
+            } = next_host_command(ws, context).await?
+                && turn_id == expected_turn_id
+                && through_seq >= min_seq
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn send_prev_and_back_to_back_oob_events(
+        ws: &mut FakeAgentdWs,
+        prev_turn_id: &str,
+        oob_turn_id: &str,
+    ) -> Result<(), io::Error> {
+        use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, HostToAgentd, SessionKey};
+
+        let (resume_req_id, resume_key) = loop {
+            if let HostToAgentd::ResumeTurnStream {
+                request_id,
+                session_key,
+                turn_id,
+                ..
+            } = next_host_command(ws, "ws closed before resume").await?
+            {
+                assert_eq!(turn_id, prev_turn_id);
+                break (request_id, session_key);
+            }
+        };
+        send_agentd_messages(
+            ws,
+            &[
+                AgentdToHost::TurnAccepted {
+                    request_id: resume_req_id,
+                    session_key: resume_key.clone(),
+                    turn_id: prev_turn_id.to_owned(),
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key.clone(),
+                    turn_id: prev_turn_id.to_owned(),
+                    event_seq: Some(1),
+                    event: HarnessTurnEvent::TextStart {
+                        stream_id: String::from("prev-s1"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key.clone(),
+                    turn_id: prev_turn_id.to_owned(),
+                    event_seq: Some(2),
+                    event: HarnessTurnEvent::TextEnd {
+                        stream_id: String::from("prev-s1"),
+                        content: String::from("Prev reply."),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key,
+                    turn_id: prev_turn_id.to_owned(),
+                    event_seq: Some(3),
+                    event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: oob_turn_id.to_owned(),
+                    event_seq: Some(1),
+                    event: HarnessTurnEvent::TextStart {
+                        stream_id: String::from("oob-s1"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: oob_turn_id.to_owned(),
+                    event_seq: Some(2),
+                    event: HarnessTurnEvent::TextEnd {
+                        stream_id: String::from("oob-s1"),
+                        content: String::from("OOB after prev!"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: oob_turn_id.to_owned(),
+                    event_seq: Some(3),
+                    event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+                },
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn unsolicited_oob_waits_for_finishing_turn_and_dropped_oob_acks_max()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_agent_protocol::{
+            AgentdToHost, HarnessTurnEvent, LiveTurnSnapshot, SessionKey, TurnOrigin,
+        };
+        use beamshift_core::ledger::{
+            BlockPayload, ConversationKind, LedgerStore, NewBlock, Role, StatusKind,
+        };
+
+        let fx = SessionRouteFixture::new("bs-oob-race").await?;
+        let (project, _) = fx.create_managed_project("proj-oob-race", "main")?;
+        let conv =
+            fx.store
+                .create_conversation_for_kind(&project.id, ConversationKind::Manager, None)?;
+        assert_eq!(
+            fx.store
+                .append_blocks(
+                    conv.id,
+                    &[NewBlock::visible(BlockPayload::Text {
+                        role: Role::User,
+                        content: String::from("launch"),
+                        queued_from: None,
+                    })],
+                )?
+                .len(),
+            1
+        );
+
+        let (mut bus_rx, attach) = fx.bus.attach(None);
+        assert!(matches!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { .. }
+        ));
+        let prev_turn_id = String::from("turn-prev-1");
+        let oob_turn_id = String::from("unsolicited-after-prev-1");
+        let mut ws = connect_fake_agentd_peer_with_snapshot(
+            &fx,
+            conv.id,
+            "agy",
+            Some(LiveTurnSnapshot {
+                turn_id: prev_turn_id.clone(),
+                origin: TurnOrigin::Prompt,
+                completed: false,
+                first_available_seq: 1,
+                last_seq: 3,
+                buffered_count: 3,
+            }),
+        )
+        .await?;
+
+        send_prev_and_back_to_back_oob_events(&mut ws, &prev_turn_id, &oob_turn_id).await?;
+        await_ack_through(&mut ws, &oob_turn_id, 3, "ws closed before oob ack").await?;
+        wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv.id).await?;
+        assert_eq!(
+            visible_text_blocks(&fx.store, conv.id)?,
+            vec![
+                (Role::User, String::from("launch")),
+                (Role::Assistant, String::from("Prev reply.")),
+                (Role::Assistant, String::from("OOB after prev!")),
+            ]
+        );
+
+        assert_eq!(
+            fx.store
+                .append_blocks(
+                    conv.id,
+                    &[NewBlock::visible(BlockPayload::Status {
+                        kind: StatusKind::Interrupted { detail: None },
+                    })],
+                )?
+                .len(),
+            1
+        );
+        let dropped_turn_id = String::from("unsolicited-after-stop-1");
+        send_agentd_messages(
+            &mut ws,
+            &[AgentdToHost::TurnEvent {
+                session_key: SessionKey::primary(),
+                turn_id: dropped_turn_id.clone(),
+                event_seq: Some(1),
+                event: HarnessTurnEvent::TextStart {
+                    stream_id: String::from("drop-s1"),
+                },
+            }],
+        )
+        .await?;
+        await_ack_through(&mut ws, &dropped_turn_id, u64::MAX, "ws closed before ack").await?;
+        assert_eq!(visible_text_blocks(&fx.store, conv.id)?.len(), 3);
+
+        if let Err(err) = ws.close(None).await {
+            tracing::debug!(%err, "fake oob race peer close ended with error");
+        }
+        fx.agentd.shutdown();
+        fx.manager_runner.shutdown().await;
+        fx.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reattached_agy_oob_turn_preserves_continuation_dispatch_kind()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_agent_protocol::{
+            AgentdToHost, HarnessTurnEvent, HostToAgentd, LiveTurnSnapshot, TurnOrigin,
+        };
+        use beamshift_core::ledger::{BlockPayload, ConversationKind, LedgerStore};
+
+        let fx = SessionRouteFixture::new("bs-oob-reattach").await?;
+        let (project, _) = fx.create_managed_project("proj-oob-reattach", "main")?;
+        let conv =
+            fx.store
+                .create_conversation_for_kind(&project.id, ConversationKind::Manager, None)?;
+
+        let (mut bus_rx, attach) = fx.bus.attach(None);
+        assert!(matches!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { .. }
+        ));
+        let oob_turn_id = String::from("reattached-continuation-1");
+        let mut ws = connect_fake_agentd_peer_with_snapshot(
+            &fx,
+            conv.id,
+            "agy",
+            Some(LiveTurnSnapshot {
+                turn_id: oob_turn_id.clone(),
+                origin: TurnOrigin::Continuation,
+                completed: false,
+                first_available_seq: 1,
+                last_seq: 2,
+                buffered_count: 2,
+            }),
+        )
+        .await?;
+
+        let (resume_req_id, resume_key) = loop {
+            if let HostToAgentd::ResumeTurnStream {
+                request_id,
+                session_key,
+                turn_id,
+                ..
+            } = next_host_command(&mut ws, "ws closed before oob resume").await?
+            {
+                assert_eq!(turn_id, oob_turn_id);
+                break (request_id, session_key);
+            }
+        };
+        send_agentd_messages(
+            &mut ws,
+            &[
+                AgentdToHost::TurnAccepted {
+                    request_id: resume_req_id,
+                    session_key: resume_key.clone(),
+                    turn_id: oob_turn_id.clone(),
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key.clone(),
+                    turn_id: oob_turn_id.clone(),
+                    event_seq: Some(1),
+                    event: HarnessTurnEvent::ThinkingEnd {
+                        stream_id: String::from("oob-think-1"),
+                        content: String::from("Checked status."),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key,
+                    turn_id: oob_turn_id.clone(),
+                    event_seq: Some(2),
+                    event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+                },
+            ],
+        )
+        .await?;
+
+        loop {
+            if let HostToAgentd::AckTurnEvents {
+                turn_id,
+                through_seq,
+                ..
+            } = next_host_command(&mut ws, "ws closed before reattached oob ack").await?
+                && turn_id == oob_turn_id
+                && through_seq >= 2
+            {
+                break;
+            }
+        }
+        wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv.id).await?;
+        let blocks = fx.store.list_blocks(conv.id)?;
+        assert!(
+            !blocks
+                .iter()
+                .any(|block| matches!(block.payload, BlockPayload::TurnError { .. }))
+        );
+
+        if let Err(err) = ws.close(None).await {
+            tracing::debug!(%err, "fake reattached oob peer close ended with error");
+        }
+        fx.agentd.shutdown();
+        fx.manager_runner.shutdown().await;
+        fx.finish().await;
+        Ok(())
+    }
+
+    async fn wait_for_reattached_waiting_state(
+        fx: &SessionRouteFixture,
+        conv_id: beamshift_core::ledger::ConversationId,
+        turn_id: &str,
+    ) -> Result<
+        (
+            FakeAgentdWs,
+            mpsc::Receiver<
+                beamshift_ledger::bus::PushEnvelope<beamshift_core::change::ChangeSignal>,
+            >,
+        ),
+        SessionRouteTestError,
+    > {
+        use beamshift_agent_protocol::{
+            AgentdToHost, HarnessTurnEvent, HostToAgentd, LiveTurnSnapshot, TurnOrigin,
+        };
+
+        let (mut bus_rx, attach) = fx.bus.attach(None);
+        assert!(matches!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { .. }
+        ));
+        let mut ws = connect_fake_agentd_peer_with_snapshot(
+            fx,
+            conv_id,
+            "pi",
+            Some(LiveTurnSnapshot {
+                turn_id: turn_id.to_owned(),
+                origin: TurnOrigin::Prompt,
+                completed: false,
+                first_available_seq: 1,
+                last_seq: 3,
+                buffered_count: 3,
+            }),
+        )
+        .await?;
+        let (resume_req_id, resume_key) = loop {
+            if let HostToAgentd::ResumeTurnStream {
+                request_id,
+                session_key,
+                turn_id: seen_turn,
+                ..
+            } = next_host_command(&mut ws, "ws closed before resume").await?
+            {
+                assert_eq!(seen_turn, turn_id);
+                break (request_id, session_key);
+            }
+        };
+        send_agentd_messages(
+            &mut ws,
+            &[
+                AgentdToHost::TurnAccepted {
+                    request_id: resume_req_id,
+                    session_key: resume_key.clone(),
+                    turn_id: turn_id.to_owned(),
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key.clone(),
+                    turn_id: turn_id.to_owned(),
+                    event_seq: Some(1),
+                    event: HarnessTurnEvent::TextStart {
+                        stream_id: String::from("s1"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key.clone(),
+                    turn_id: turn_id.to_owned(),
+                    event_seq: Some(2),
+                    event: HarnessTurnEvent::TextEnd {
+                        stream_id: String::from("s1"),
+                        content: String::from("Waiting on background work."),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key,
+                    turn_id: turn_id.to_owned(),
+                    event_seq: Some(3),
+                    event: HarnessTurnEvent::TurnWaitingForBackground,
+                },
+            ],
+        )
+        .await?;
+        wait_for_condition(
+            &mut bus_rx,
+            || fx.manager_runner.is_waiting_for_background(conv_id),
+            "bus closed before waiting_for_background",
+        )
+        .await?;
+        Ok((ws, bus_rx))
+    }
+
+    fn seed_two_pi_models(
+        store: &SqliteStore,
+        pi: &HarnessId,
+    ) -> Result<(), SessionRouteTestError> {
+        use beamshift_core::ledger::ReasoningEffort;
+        use beamshift_core::manager_catalog::CatalogModel;
+
+        assert!(store.replace_harness_models_if_allowed(
+            pi,
+            CatalogWriteGate::Unconditional,
+            &[
+                CatalogModel {
+                    harness: pi.clone(),
+                    id: String::from("pi-default"),
+                    name: String::from("Pi Default"),
+                    context: None,
+                    default_effort: ReasoningEffort::Medium,
+                    supported_efforts: vec![ReasoningEffort::Medium],
+                },
+                CatalogModel {
+                    harness: pi.clone(),
+                    id: String::from("pi-next"),
+                    name: String::from("Pi Next"),
+                    context: None,
+                    default_effort: ReasoningEffort::High,
+                    supported_efforts: vec![ReasoningEffort::High],
+                },
+            ],
+        )?);
+        Ok(())
+    }
+
+    async fn post_manager_message_expect_queued(
+        fx: &SessionRouteFixture,
+        project_id: &ProjectId,
+        body: &str,
+    ) -> Result<(), SessionRouteTestError> {
+        use beamshift_contracts::SendManagerMessageResponse;
+
+        let post_path = format!("/api/projects/{}/manager/messages", project_id.as_str());
+        let (status, resp_body) = fx.request("POST", &post_path, Some(body)).await?;
+        assert_eq!(status, StatusCode::CREATED, "{resp_body}");
+        assert!(serde_json::from_str::<SendManagerMessageResponse>(&resp_body)?.queued);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queue_mode_with_config_override_or_resume_race_while_waiting_falls_back_to_queuing()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, SessionKey};
+        use beamshift_contracts::MessageDeliveryMode;
+        use beamshift_core::ledger::{
+            BlockPayload, ConversationKind, LedgerStore, NewBlock, ReasoningEffort, Role,
+        };
+
+        let fx = SessionRouteFixture::new("bs-bg-queue-fallback").await?;
+        let pi = HarnessId::parse("pi")?;
+        seed_two_pi_models(&fx.store, &pi)?;
+        let (project, _) = fx.create_managed_project("proj-bg-fallback", "main")?;
+        let conv =
+            fx.store
+                .create_conversation_for_kind(&project.id, ConversationKind::Manager, None)?;
+        assert_eq!(
+            fx.store
+                .append_blocks(
+                    conv.id,
+                    &[
+                        NewBlock::hidden(BlockPayload::ConversationConfig {
+                            harness: pi.to_string(),
+                            model: String::from("pi-default"),
+                            reasoning_effort: ReasoningEffort::Medium,
+                        }),
+                        NewBlock::visible(BlockPayload::Text {
+                            role: Role::User,
+                            content: String::from("start"),
+                            queued_from: None,
+                        }),
+                    ],
+                )?
+                .len(),
+            2
+        );
+
+        let turn_id = String::from("turn-bg-fallback-1");
+        let (mut ws, mut bus_rx) =
+            wait_for_reattached_waiting_state(&fx, conv.id, &turn_id).await?;
+
+        let override_body = format!(
+            r#"{{"conversation_id":{},"content":"switch model next","delivery_mode":"queue","model":"pi-next","reasoning_effort":"high"}}"#,
+            conv.id.as_i64()
+        );
+        post_manager_message_expect_queued(&fx, &project.id, &override_body).await?;
+
+        send_agentd_messages(
+            &mut ws,
+            &[AgentdToHost::TurnEvent {
+                session_key: SessionKey::primary(),
+                turn_id: turn_id.clone(),
+                event_seq: Some(4),
+                event: HarnessTurnEvent::TurnResumedFromBackground,
+            }],
+        )
+        .await?;
+        wait_for_condition(
+            &mut bus_rx,
+            || !fx.manager_runner.is_waiting_for_background(conv.id),
+            "bus closed before turn resumed from background",
+        )
+        .await?;
+
+        assert_eq!(
+            fx.manager_runner
+                .steer_active_turn(
+                    conv.id,
+                    "raced queue message",
+                    &[],
+                    super::SteerAttemptMode::OnlyIfWaitingForBackground,
+                )
+                .await
+                .err(),
+            Some(super::SteerActiveTurnError::NotWaitingForBackground)
+        );
+        assert!(super::should_fallback_steer_error_to_queue(
+            MessageDeliveryMode::Queue,
+            &super::SteerActiveTurnError::NotWaitingForBackground,
+        ));
+        assert!(!super::should_fallback_steer_error_to_queue(
+            MessageDeliveryMode::Steer,
+            &super::SteerActiveTurnError::NotWaitingForBackground,
+        ));
+
+        let resumed_body = format!(
+            r#"{{"conversation_id":{},"content":"raced queue message","delivery_mode":"queue"}}"#,
+            conv.id.as_i64()
+        );
+        post_manager_message_expect_queued(&fx, &project.id, &resumed_body).await?;
+
+        send_agentd_messages(
+            &mut ws,
+            &[AgentdToHost::TurnEvent {
+                session_key: SessionKey::primary(),
+                turn_id,
+                event_seq: Some(5),
+                event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+            }],
+        )
+        .await?;
+        wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv.id).await?;
+
+        if let Err(err) = ws.close(None).await {
+            tracing::debug!(%err, "fake bg fallback peer close ended with error");
+        }
+        fx.agentd.shutdown();
+        fx.manager_runner.shutdown().await;
+        fx.finish().await;
+        Ok(())
+    }
+
+    async fn handle_expected_waiting_steer(
+        ws: &mut FakeAgentdWs,
+        expected_turn_id: &str,
+        expected_prompt_substring: &str,
+        next_seq: u64,
+        follow_up_event: beamshift_agent_protocol::HarnessTurnEvent,
+    ) -> Result<(), io::Error> {
+        use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, HostToAgentd, SessionKey};
+
+        let (steer_req_id, steer_key) = loop {
+            if let HostToAgentd::SteerTurn {
+                request_id,
+                session_key,
+                turn_id,
+                prompt,
+                ..
+            } = next_host_command(ws, "ws closed before waiting-turn steer").await?
+            {
+                assert_eq!(turn_id, expected_turn_id);
+                assert!(
+                    prompt.contains(expected_prompt_substring),
+                    "expected steer prompt containing {expected_prompt_substring:?}, got {prompt:?}"
+                );
+                break (request_id, session_key);
+            }
+        };
+        send_agentd_messages(
+            ws,
+            &[
+                AgentdToHost::TurnEvent {
+                    session_key: steer_key.clone(),
+                    turn_id: expected_turn_id.to_owned(),
+                    event_seq: Some(next_seq),
+                    event: HarnessTurnEvent::TurnResumedFromBackground,
+                },
+                AgentdToHost::TurnSteered {
+                    request_id: steer_req_id,
+                    session_key: steer_key,
+                    turn_id: expected_turn_id.to_owned(),
+                    flushed_event_seq: Some(next_seq),
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: expected_turn_id.to_owned(),
+                    event_seq: Some(next_seq + 1),
+                    event: follow_up_event,
+                },
+            ],
+        )
+        .await
+    }
+
+    fn append_subagent_completed_notification(
+        store: &SqliteStore,
+        conv_id: beamshift_core::ledger::ConversationId,
+        summary: &str,
+    ) -> Result<(), SessionRouteTestError> {
+        use beamshift_core::ledger::{BlockPayload, LedgerStore, NewBlock};
+        use beamshift_core::subagent::SubagentStatus;
+
+        assert_eq!(
+            store
+                .append_blocks(
+                    conv_id,
+                    &[NewBlock::visible(BlockPayload::SubagentNotification {
+                        subagent_id: None,
+                        role: String::from("researcher"),
+                        status: SubagentStatus::Completed,
+                        summary: summary.to_owned(),
+                        notified_at: 1_700_000_000_000,
+                    })],
+                )?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    fn seed_prequeued_waiting_conversation(
+        store: &SqliteStore,
+        project_id: &ProjectId,
+    ) -> Result<beamshift_core::ledger::ConversationId, SessionRouteTestError> {
+        use beamshift_core::ledger::{BlockPayload, ConversationKind, LedgerStore, NewBlock, Role};
+
+        let conv =
+            store.create_conversation_for_kind(project_id, ConversationKind::Manager, None)?;
+        assert_eq!(
+            store
+                .append_blocks(
+                    conv.id,
+                    &[
+                        NewBlock::visible(BlockPayload::Text {
+                            role: Role::User,
+                            content: String::from("kick off background work"),
+                            queued_from: None,
+                        }),
+                        NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                            content: String::from("pre-queued follow-up"),
+                            attachments: Vec::new(),
+                        }),
+                    ],
+                )?
+                .len(),
+            2
+        );
+        Ok(conv.id)
+    }
+
+    #[tokio::test]
+    async fn waiting_for_background_delivers_prequeued_message_and_subagent_notification()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, SessionKey};
+        use beamshift_core::ledger::Role;
+
+        let mut fx = SessionRouteFixture::new("bs-bg-wakeup-steer").await?;
+        let (_dummy_tx, dummy_rx) = mpsc::unbounded_channel();
+        let real_wake_rx = std::mem::replace(&mut fx.wake_rx, dummy_rx);
+        fx.manager_runner.unlatch();
+        let runner_loop = fx.manager_runner.spawn_loop(real_wake_rx);
+
+        let (project, _) = fx.create_managed_project("proj-bg-wakeup", "main")?;
+        let conv_id = seed_prequeued_waiting_conversation(&fx.store, &project.id)?;
+
+        let turn_id = String::from("turn-bg-wakeup-1");
+        let (mut ws, mut bus_rx) =
+            wait_for_reattached_waiting_state(&fx, conv_id, &turn_id).await?;
+
+        handle_expected_waiting_steer(
+            &mut ws,
+            &turn_id,
+            "pre-queued follow-up",
+            4,
+            HarnessTurnEvent::TurnWaitingForBackground,
+        )
+        .await?;
+        wait_for_condition(
+            &mut bus_rx,
+            || {
+                fx.manager_runner.is_waiting_for_background(conv_id)
+                    && visible_text_blocks(&fx.store, conv_id).is_ok_and(|texts| {
+                        texts.contains(&(Role::User, String::from("pre-queued follow-up")))
+                    })
+            },
+            "bus closed before pre-queued message materialized and re-entered waiting",
+        )
+        .await?;
+
+        assert_eq!(
+            fx.manager_runner
+                .can_deliver_subagent_notification(conv_id)
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))?,
+            crate::manager_runner::WakeEligibility::Ready
+        );
+        append_subagent_completed_notification(&fx.store, conv_id, "Found root cause.")?;
+        fx.manager_runner.wake(conv_id);
+
+        handle_expected_waiting_steer(
+            &mut ws,
+            &turn_id,
+            "Found root cause.",
+            6,
+            HarnessTurnEvent::TextEnd {
+                stream_id: String::from("s-final"),
+                content: String::from("Got the subagent result."),
+            },
+        )
+        .await?;
+        send_agentd_messages(
+            &mut ws,
+            &[AgentdToHost::TurnEvent {
+                session_key: SessionKey::primary(),
+                turn_id: turn_id.clone(),
+                event_seq: Some(8),
+                event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+            }],
+        )
+        .await?;
+
+        await_ack_through(&mut ws, &turn_id, 8, "ws closed before final wakeup ack").await?;
+        wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv_id).await?;
+        assert_eq!(
+            visible_text_blocks(&fx.store, conv_id)?,
+            vec![
+                (Role::User, String::from("kick off background work")),
+                (Role::Assistant, String::from("Waiting on background work.")),
+                (Role::User, String::from("pre-queued follow-up")),
+                (Role::Assistant, String::from("Got the subagent result.")),
+            ]
+        );
+
+        if let Err(err) = ws.close(None).await {
+            tracing::debug!(%err, "fake bg wakeup peer close ended with error");
+        }
+        fx.agentd.shutdown();
+        fx.manager_runner.shutdown().await;
+        assert!(runner_loop.await.is_ok());
+        fx.finish().await;
+        Ok(())
+    }
+
+    fn seed_idle_pi_conversation(
+        fx: &SessionRouteFixture,
+        project_id: &ProjectId,
+        pi: &HarnessId,
+        model: &str,
+        effort: beamshift_core::ledger::ReasoningEffort,
+        include_assistant: bool,
+    ) -> Result<beamshift_core::ledger::ConversationId, SessionRouteTestError> {
+        use beamshift_core::ledger::{BlockPayload, ConversationKind, LedgerStore, NewBlock, Role};
+
+        let conv =
+            fx.store
+                .create_conversation_for_kind(project_id, ConversationKind::Manager, None)?;
+        let mut blocks = vec![
+            NewBlock::hidden(BlockPayload::ConversationConfig {
+                harness: pi.to_string(),
+                model: model.to_owned(),
+                reasoning_effort: effort,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("first prompt"),
+                queued_from: None,
+            }),
+        ];
+        if include_assistant {
+            blocks.push(NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("first answer"),
+                queued_from: None,
+            }));
+        }
+        assert_eq!(
+            fx.store.append_blocks(conv.id, &blocks)?.len(),
+            blocks.len()
+        );
+        Ok(conv.id)
+    }
+
+    async fn finish_route_ws(fx: SessionRouteFixture, mut ws: FakeAgentdWs) {
+        if let Err(err) = ws.close(None).await {
+            tracing::debug!(%err, "fake peer ws close ended with error");
+        }
+        fx.agentd.shutdown();
+        fx.manager_runner.shutdown().await;
+        fx.finish().await;
+    }
+
+    fn run_prepare_direct_steer_for_test(
+        fx: &SessionRouteFixture,
+        project_id: &ProjectId,
+        conv_id: beamshift_core::ledger::ConversationId,
+        delivery_mode: beamshift_contracts::MessageDeliveryMode,
+        steer_state: super::ActiveSteerState,
+        running_config: &ConversationConfig,
+        selection: &SelectionOverride,
+    ) -> Result<super::PreparedDirectSteer, super::ManagerApiError> {
+        let harnesses = test_harness_policy().map_err(|_| super::ManagerApiError::Storage)?;
+        let attachments = ManagerAttachmentStore::open_under_data_dir(&fx.dir.path)
+            .map_err(|_| super::ManagerApiError::Storage)?;
+        super::prepare_direct_steer(
+            &fx.store,
+            &harnesses,
+            &attachments,
+            |cid| fx.manager_runner.manager_vms().workspace_dir(cid),
+            &super::DirectSteerInput {
+                project_id,
+                kind: beamshift_core::ledger::ConversationKind::Manager,
+                conv_id,
+                delivery_mode,
+                steer_state,
+                running_config: Some(running_config),
+                message_text: "follow up",
+                attachment_ids: &[],
+                selection,
+            },
+        )
+    }
+
+    async fn send_oob_text_pair(
+        ws: &mut FakeAgentdWs,
+        turn_id: &str,
+        start_seq: u64,
+        first: beamshift_agent_protocol::HarnessTurnEvent,
+        second: beamshift_agent_protocol::HarnessTurnEvent,
+    ) -> Result<(), io::Error> {
+        use beamshift_agent_protocol::{AgentdToHost, SessionKey};
+
+        send_agentd_messages(
+            ws,
+            &[
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: turn_id.to_owned(),
+                    event_seq: Some(start_seq),
+                    event: first,
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: turn_id.to_owned(),
+                    event_seq: Some(start_seq + 1),
+                    event: second,
+                },
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn queue_during_oob_turn_persists_queued_and_does_not_leapfrog_earlier_queued()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_contracts::MessageDeliveryMode;
+        use beamshift_core::ledger::{LedgerStore, ReasoningEffort};
+        use beamshift_ledger::agency::queued_state;
+
+        let fx = SessionRouteFixture::new("bs-oob-queue-mode").await?;
+        let pi = HarnessId::parse("pi")?;
+        seed_two_pi_models(&fx.store, &pi)?;
+        let (project, _) = fx.create_managed_project("proj-oob-queue", "main")?;
+        let conv_id = seed_idle_pi_conversation(
+            &fx,
+            &project.id,
+            &pi,
+            "pi-default",
+            ReasoningEffort::Medium,
+            true,
+        )?;
+        let (mut bus_rx, attach) = fx.bus.attach(None);
+        assert!(matches!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { .. }
+        ));
+        let mut ws = connect_fake_agentd_peer_with_snapshot(&fx, conv_id, "pi", None).await?;
+        let oob_turn_id = String::from("oob-streaming-1");
+        send_oob_text_pair(
+            &mut ws,
+            &oob_turn_id,
+            1,
+            HarnessTurnEvent::TextStart {
+                stream_id: String::from("oob-s1"),
+            },
+            HarnessTurnEvent::TextDelta {
+                stream_id: String::from("oob-s1"),
+                delta: String::from("OOB streaming"),
+            },
+        )
+        .await?;
+        wait_for_streaming_tail_text(&fx.store, &mut bus_rx, conv_id, "OOB streaming").await?;
+
+        let queue_body = format!(
+            r#"{{"conversation_id":{},"content":"queued during oob","delivery_mode":"queue"}}"#,
+            conv_id.as_i64()
+        );
+        post_manager_message_expect_queued(&fx, &project.id, &queue_body).await?;
+
+        let refreshed = fx
+            .store
+            .get_conversation(conv_id)?
+            .ok_or_else(|| io::Error::other("missing conversation"))?;
+        let blocks = fx.store.list_blocks(conv_id)?;
+        let queued = queued_state(&refreshed, &blocks);
+        assert_eq!(queued.records().len(), 1);
+        assert_eq!(queued.records()[0].content, "queued during oob");
+
+        let running_cfg = ConversationConfig {
+            harness: pi,
+            model: String::from("pi-default"),
+            reasoning_effort: ReasoningEffort::Medium,
+        };
+        let empty_sel = SelectionOverride {
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        let m2_behind_m1 = run_prepare_direct_steer_for_test(
+            &fx,
+            &project.id,
+            conv_id,
+            MessageDeliveryMode::Queue,
+            super::ActiveSteerState::WaitingForBackground,
+            &running_cfg,
+            &empty_sel,
+        )
+        .map_err(|err| io::Error::other(format!("{err:?}")))?;
+        assert!(matches!(
+            m2_behind_m1,
+            super::PreparedDirectSteer::FallbackToQueue
+        ));
+
+        send_oob_text_pair(
+            &mut ws,
+            &oob_turn_id,
+            3,
+            HarnessTurnEvent::TextEnd {
+                stream_id: String::from("oob-s1"),
+                content: String::from("OOB streaming"),
+            },
+            HarnessTurnEvent::TurnCompleted { cancelled: false },
+        )
+        .await?;
+        await_ack_through(&mut ws, &oob_turn_id, 4, "ws closed before oob final ack").await?;
+        wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv_id).await?;
+        finish_route_ws(fx, ws).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_steer_compares_running_config_and_queue_falls_back_on_transient_steer_failure()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, HostToAgentd, SessionKey};
+        use beamshift_contracts::{MessageDeliveryMode, ReasoningEffortLevel};
+        use beamshift_core::ledger::ReasoningEffort;
+
+        let fx = SessionRouteFixture::new("bs-running-cfg-fallback").await?;
+        let pi = HarnessId::parse("pi")?;
+        seed_two_pi_models(&fx.store, &pi)?;
+        let (project, _) = fx.create_managed_project("proj-running-cfg", "main")?;
+        let conv2_id = seed_idle_pi_conversation(
+            &fx,
+            &project.id,
+            &pi,
+            "pi-next",
+            ReasoningEffort::High,
+            false,
+        )?;
+        let running_old = ConversationConfig {
+            harness: pi.clone(),
+            model: String::from("pi-default"),
+            reasoning_effort: ReasoningEffort::Medium,
+        };
+        let next_sel = SelectionOverride {
+            harness: Some(pi),
+            model: Some(String::from("pi-next")),
+            reasoning_effort: Some(ReasoningEffortLevel::High),
+        };
+        let steer_vs_running = run_prepare_direct_steer_for_test(
+            &fx,
+            &project.id,
+            conv2_id,
+            MessageDeliveryMode::Steer,
+            super::ActiveSteerState::Ready,
+            &running_old,
+            &next_sel,
+        );
+        assert!(matches!(
+            steer_vs_running,
+            Err(super::ManagerApiError::SteerConfigChangeNotSupported)
+        ));
+        for err in [
+            super::SteerActiveTurnError::Failed(String::from("connection closed")),
+            super::SteerActiveTurnError::Cancelled,
+        ] {
+            assert!(super::should_fallback_steer_error_to_queue(
+                MessageDeliveryMode::Queue,
+                &err,
+            ));
+            assert!(!super::should_fallback_steer_error_to_queue(
+                MessageDeliveryMode::Steer,
+                &err,
+            ));
+        }
+
+        let (mut ws2, mut bus_rx2) =
+            wait_for_reattached_waiting_state(&fx, conv2_id, "turn-transient-fail").await?;
+        let fail_peer = tokio::spawn(async move {
+            loop {
+                if let HostToAgentd::SteerTurn { request_id, .. } =
+                    next_host_command(&mut ws2, "ws2 closed before steer").await?
+                {
+                    send_agentd_messages(
+                        &mut ws2,
+                        &[AgentdToHost::CommandError {
+                            request_id,
+                            code: beamshift_agent_protocol::AgentErrorCode::Internal,
+                            message: String::from("transient drop"),
+                        }],
+                    )
+                    .await?;
+                    break;
+                }
+            }
+            Ok::<_, io::Error>(ws2)
+        });
+        let queue_on_fail_body = format!(
+            r#"{{"conversation_id":{},"content":"survives transient steer failure","delivery_mode":"queue"}}"#,
+            conv2_id.as_i64()
+        );
+        post_manager_message_expect_queued(&fx, &project.id, &queue_on_fail_body).await?;
+        let mut ws2 = fail_peer
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))??;
+        send_agentd_messages(
+            &mut ws2,
+            &[AgentdToHost::TurnEvent {
+                session_key: SessionKey::primary(),
+                turn_id: String::from("turn-transient-fail"),
+                event_seq: Some(4),
+                event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+            }],
+        )
+        .await?;
+        wait_for_turn_idle(&fx.manager_runner, &mut bus_rx2, conv2_id).await?;
+        finish_route_ws(fx, ws2).await;
+        Ok(())
+    }
+
+    fn build_oob_burst_messages(
+        resume_req_id: String,
+        resume_key: beamshift_agent_protocol::SessionKey,
+        prev_turn_id: &str,
+        oob_turn_id: &str,
+    ) -> Vec<beamshift_agent_protocol::AgentdToHost> {
+        use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, SessionKey};
+
+        let mut burst = vec![
+            AgentdToHost::TurnAccepted {
+                request_id: resume_req_id,
+                session_key: resume_key.clone(),
+                turn_id: prev_turn_id.to_owned(),
+            },
+            AgentdToHost::TurnEvent {
+                session_key: resume_key.clone(),
+                turn_id: prev_turn_id.to_owned(),
+                event_seq: Some(1),
+                event: HarnessTurnEvent::TextStart {
+                    stream_id: String::from("prev-s1"),
+                },
+            },
+            AgentdToHost::TurnEvent {
+                session_key: SessionKey::primary(),
+                turn_id: oob_turn_id.to_owned(),
+                event_seq: Some(1),
+                event: HarnessTurnEvent::TextStart {
+                    stream_id: String::from("oob-burst-s1"),
+                },
+            },
+        ];
+        for seq in 2..=78_u64 {
+            burst.push(AgentdToHost::TurnEvent {
+                session_key: SessionKey::primary(),
+                turn_id: oob_turn_id.to_owned(),
+                event_seq: Some(seq),
+                event: HarnessTurnEvent::TextDelta {
+                    stream_id: String::from("oob-burst-s1"),
+                    delta: String::from("x"),
+                },
+            });
+        }
+        burst.extend([
+            AgentdToHost::TurnEvent {
+                session_key: SessionKey::primary(),
+                turn_id: oob_turn_id.to_owned(),
+                event_seq: Some(79),
+                event: HarnessTurnEvent::TextEnd {
+                    stream_id: String::from("oob-burst-s1"),
+                    content: String::from("Burst OOB complete!"),
+                },
+            },
+            AgentdToHost::TurnEvent {
+                session_key: SessionKey::primary(),
+                turn_id: oob_turn_id.to_owned(),
+                event_seq: Some(80),
+                event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+            },
+            AgentdToHost::TurnEvent {
+                session_key: resume_key.clone(),
+                turn_id: prev_turn_id.to_owned(),
+                event_seq: Some(2),
+                event: HarnessTurnEvent::TextEnd {
+                    stream_id: String::from("prev-s1"),
+                    content: String::from("Prev burst reply."),
+                },
+            },
+            AgentdToHost::TurnEvent {
+                session_key: resume_key,
+                turn_id: prev_turn_id.to_owned(),
+                event_seq: Some(3),
+                event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+            },
+        ]);
+        burst
+    }
+
+    #[tokio::test]
+    async fn unsolicited_oob_buffers_over_64_events_without_deadlock_while_prev_turn_finishes()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_agent_protocol::{HostToAgentd, LiveTurnSnapshot, TurnOrigin};
+        use beamshift_core::ledger::{BlockPayload, ConversationKind, LedgerStore, NewBlock, Role};
+
+        let fx = SessionRouteFixture::new("bs-oob-burst").await?;
+        let (project, _) = fx.create_managed_project("proj-oob-burst", "main")?;
+        let conv =
+            fx.store
+                .create_conversation_for_kind(&project.id, ConversationKind::Manager, None)?;
+        assert_eq!(
+            fx.store
+                .append_blocks(
+                    conv.id,
+                    &[NewBlock::visible(BlockPayload::Text {
+                        role: Role::User,
+                        content: String::from("burst"),
+                        queued_from: None,
+                    })],
+                )?
+                .len(),
+            1
+        );
+
+        let (mut bus_rx, attach) = fx.bus.attach(None);
+        assert!(matches!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { .. }
+        ));
+        let prev_turn_id = String::from("turn-prev-burst");
+        let oob_turn_id = String::from("unsolicited-burst-1");
+        let mut ws = connect_fake_agentd_peer_with_snapshot(
+            &fx,
+            conv.id,
+            "agy",
+            Some(LiveTurnSnapshot {
+                turn_id: prev_turn_id.clone(),
+                origin: TurnOrigin::Prompt,
+                completed: false,
+                first_available_seq: 1,
+                last_seq: 3,
+                buffered_count: 3,
+            }),
+        )
+        .await?;
+
+        let (resume_req_id, resume_key) = loop {
+            if let HostToAgentd::ResumeTurnStream {
+                request_id,
+                session_key,
+                turn_id,
+                ..
+            } = next_host_command(&mut ws, "ws closed before burst resume").await?
+            {
+                assert_eq!(turn_id, prev_turn_id);
+                break (request_id, session_key);
+            }
+        };
+        let burst =
+            build_oob_burst_messages(resume_req_id, resume_key, &prev_turn_id, &oob_turn_id);
+        send_agentd_messages(&mut ws, &burst).await?;
+
+        await_ack_through(&mut ws, &oob_turn_id, 80, "ws closed before burst oob ack").await?;
+        wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv.id).await?;
+        assert_eq!(
+            visible_text_blocks(&fx.store, conv.id)?,
+            vec![
+                (Role::User, String::from("burst")),
+                (Role::Assistant, String::from("Prev burst reply.")),
+                (Role::Assistant, String::from("Burst OOB complete!")),
+            ]
+        );
+
+        if let Err(err) = ws.close(None).await {
+            tracing::debug!(%err, "fake burst peer close ended with error");
+        }
+        fx.agentd.shutdown();
+        fx.manager_runner.shutdown().await;
+        fx.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn detach_preserves_unsolicited_oob_and_in_flight_resume_without_acking_events()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_agent_protocol::{
+            AgentdToHost, HarnessTurnEvent, HostToAgentd, LiveTurnSnapshot, SessionKey, TurnOrigin,
+        };
+        use beamshift_core::ledger::{ConversationKind, LedgerStore};
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let fx = SessionRouteFixture::new("bs-detach-no-ack").await?;
+        let (project, _) = fx.create_managed_project("proj-detach-no-ack", "main")?;
+        let conv =
+            fx.store
+                .create_conversation_for_kind(&project.id, ConversationKind::Manager, None)?;
+
+        let reattach_turn_id = String::from("turn-detach-resume-1");
+        let mut ws = connect_fake_agentd_peer_with_snapshot(
+            &fx,
+            conv.id,
+            "agy",
+            Some(LiveTurnSnapshot {
+                turn_id: reattach_turn_id.clone(),
+                origin: TurnOrigin::Prompt,
+                completed: false,
+                first_available_seq: 1,
+                last_seq: 2,
+                buffered_count: 2,
+            }),
+        )
+        .await?;
+
+        let (resume_req_id, resume_key) = loop {
+            if let HostToAgentd::ResumeTurnStream {
+                request_id,
+                session_key,
+                turn_id,
+                ..
+            } = next_host_command(&mut ws, "ws closed before detach resume").await?
+            {
+                assert_eq!(turn_id, reattach_turn_id);
+                break (request_id, session_key);
+            }
+        };
+
+        fx.manager_runner.begin_detach_for_shutdown();
+        let oob_turn_id = String::from("unsolicited-detach-1");
+        send_agentd_messages(
+            &mut ws,
+            &[
+                AgentdToHost::TurnAccepted {
+                    request_id: resume_req_id,
+                    session_key: resume_key.clone(),
+                    turn_id: reattach_turn_id.clone(),
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key.clone(),
+                    turn_id: reattach_turn_id.clone(),
+                    event_seq: Some(1),
+                    event: HarnessTurnEvent::TextEnd {
+                        stream_id: String::from("det-s1"),
+                        content: String::from("preserve me"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key,
+                    turn_id: reattach_turn_id.clone(),
+                    event_seq: Some(2),
+                    event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: oob_turn_id.clone(),
+                    event_seq: Some(1),
+                    event: HarnessTurnEvent::TextStart {
+                        stream_id: String::from("oob-det-s1"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: oob_turn_id.clone(),
+                    event_seq: Some(2),
+                    event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+                },
+            ],
+        )
+        .await?;
+
+        fx.manager_runner.detach_for_shutdown().await;
+        fx.agentd.shutdown();
+        let mut received_acks = Vec::new();
+        while let Some(Ok(frame)) = ws.next().await {
+            if let WsMessage::Text(text) = frame
+                && let Ok(HostToAgentd::AckTurnEvents { turn_id, .. }) =
+                    serde_json::from_str::<HostToAgentd>(text.as_str())
+            {
+                received_acks.push(turn_id);
+            }
+        }
+        assert!(
+            received_acks.is_empty(),
+            "unexpected acks: {received_acks:?}"
+        );
         fx.finish().await;
         Ok(())
     }

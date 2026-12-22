@@ -1534,6 +1534,7 @@ mod tests {
         };
         let cancel = CancellationToken::new();
         let turn_id = TurnId::new(String::from("turn-stream"));
+        let steer_gate = Arc::new(crate::manager_runner::SteerCommitGate::new());
         let state = fixture
             .runner
             .stream_turn_events(
@@ -1546,6 +1547,7 @@ mod tests {
                     dispatch_kind: crate::manager_runner::TurnDispatchKind::Prompt,
                 },
                 &cancel,
+                &steer_gate,
             )
             .await;
         fixture
@@ -2220,6 +2222,7 @@ mod tests {
         let turn_id = TurnId::new(String::from("turn-detach"));
         let turn_cancel = CancellationToken::new();
         let runner = Arc::clone(&fixture.runner);
+        let steer_gate = Arc::new(crate::manager_runner::SteerCommitGate::new());
         let stream_task = tokio::spawn(async move {
             let state = runner
                 .stream_turn_events(
@@ -2232,6 +2235,7 @@ mod tests {
                         dispatch_kind: crate::manager_runner::TurnDispatchKind::Prompt,
                     },
                     &turn_cancel,
+                    &steer_gate,
                 )
                 .await;
             runner

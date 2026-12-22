@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::{BTreeMap, VecDeque};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
@@ -10,8 +13,8 @@ use beamshift_agent_protocol::{
     LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
 };
 use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
-use beamshift_harness::DriverTurnEvent;
-use tokio::sync::mpsc;
+use beamshift_harness::{DriverError, DriverTurnEvent};
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
 struct TurnReplayBuffer {
@@ -119,10 +122,19 @@ impl LiveSessionRecord {
     }
 }
 
+struct PendingSteerAck {
+    ack_id: u64,
+    request_id: String,
+    session_key: SessionKey,
+    turn_id: String,
+    reply_rx: oneshot::Receiver<Result<Option<u64>, DriverError>>,
+}
+
 struct RelayState {
     outbound: Option<mpsc::UnboundedSender<AgentdToHost>>,
     sessions: BTreeMap<SessionKey, LiveSessionRecord>,
     pending_commands: BTreeMap<(SessionKey, u64), Option<Vec<SlashCommandDescriptor>>>,
+    pending_steer_acks: Vec<PendingSteerAck>,
 }
 
 impl RelayState {
@@ -143,6 +155,97 @@ impl RelayState {
             return false;
         }
         true
+    }
+
+    fn emit_steer_outcome(
+        &mut self,
+        request_id: String,
+        session_key: SessionKey,
+        turn_id: String,
+        outcome: Result<Option<u64>, DriverError>,
+    ) {
+        match outcome {
+            Ok(flushed_event_seq) => {
+                let msg = AgentdToHost::TurnSteered {
+                    request_id,
+                    session_key,
+                    turn_id,
+                    flushed_event_seq,
+                };
+                if !self.send_now(msg) {
+                    debug!("dropped turn_steered while host disconnected");
+                }
+            }
+            Err(err) => {
+                let msg = AgentdToHost::CommandError {
+                    request_id,
+                    code: err.error_code(),
+                    message: err.to_string(),
+                };
+                if !self.send_now(msg) {
+                    debug!("dropped steer command error while host disconnected");
+                }
+            }
+        }
+    }
+
+    fn flush_ready_steer_acks_for_turn(&mut self, session_key: &SessionKey, turn_id: &str) {
+        let mut index = 0;
+        while index < self.pending_steer_acks.len() {
+            let matches_turn = self.pending_steer_acks[index].session_key == *session_key
+                && self.pending_steer_acks[index].turn_id == turn_id;
+            if !matches_turn {
+                index += 1;
+                continue;
+            }
+            match self.pending_steer_acks[index].reply_rx.try_recv() {
+                Ok(outcome) => {
+                    let ack = self.pending_steer_acks.remove(index);
+                    self.emit_steer_outcome(ack.request_id, ack.session_key, ack.turn_id, outcome);
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    let ack = self.pending_steer_acks.remove(index);
+                    self.emit_steer_outcome(
+                        ack.request_id,
+                        ack.session_key,
+                        ack.turn_id,
+                        Err(DriverError::SessionClosed),
+                    );
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    index += 1;
+                }
+            }
+        }
+    }
+
+    fn poll_steer_ack(&mut self, ack_id: u64, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(pos) = self
+            .pending_steer_acks
+            .iter()
+            .position(|ack| ack.ack_id == ack_id)
+        else {
+            return Poll::Ready(());
+        };
+        match Pin::new(&mut self.pending_steer_acks[pos].reply_rx).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(received) => {
+                let ack = self.pending_steer_acks.remove(pos);
+                let outcome = received.unwrap_or(Err(DriverError::SessionClosed));
+                self.emit_steer_outcome(ack.request_id, ack.session_key, ack.turn_id, outcome);
+                Poll::Ready(())
+            }
+        }
+    }
+
+    fn remove_steer_ack(&mut self, ack_id: u64) {
+        if let Some(pos) = self
+            .pending_steer_acks
+            .iter()
+            .position(|ack| ack.ack_id == ack_id)
+        {
+            drop(self.pending_steer_acks.remove(pos));
+        }
     }
 
     fn snapshot_sessions(&self) -> Vec<LiveSessionSnapshot> {
@@ -176,6 +279,7 @@ pub(crate) struct StartedSessionRegistration {
 
 pub(crate) struct OutboundRelay {
     next_instance_id: AtomicU64,
+    next_steer_ack_id: AtomicU64,
     state: StdMutex<RelayState>,
 }
 
@@ -183,10 +287,12 @@ impl OutboundRelay {
     pub(crate) fn new() -> Self {
         Self {
             next_instance_id: AtomicU64::new(1),
+            next_steer_ack_id: AtomicU64::new(1),
             state: StdMutex::new(RelayState {
                 outbound: None,
                 sessions: BTreeMap::new(),
                 pending_commands: BTreeMap::new(),
+                pending_steer_acks: Vec::new(),
             }),
         }
     }
@@ -365,6 +471,69 @@ impl OutboundRelay {
         }
     }
 
+    pub(crate) fn current_turn_event_seq(
+        &self,
+        session_key: &SessionKey,
+        instance_id: u64,
+        turn_id: &str,
+    ) -> Option<u64> {
+        let state = lock_unpoison(&self.state);
+        state
+            .sessions
+            .get(session_key)
+            .filter(|rec| rec.instance_id == instance_id)
+            .and_then(|record| record.find_turn(turn_id))
+            .map(TurnReplayBuffer::last_seq)
+            .filter(|&seq| seq > 0)
+    }
+
+    pub(crate) fn register_steer_ack(
+        &self,
+        request_id: String,
+        session_key: SessionKey,
+        turn_id: String,
+        reply_rx: oneshot::Receiver<Result<Option<u64>, DriverError>>,
+    ) -> u64 {
+        let ack_id = self.next_steer_ack_id.fetch_add(1, Ordering::Relaxed);
+        let mut state = lock_unpoison(&self.state);
+        state.pending_steer_acks.push(PendingSteerAck {
+            ack_id,
+            request_id,
+            session_key,
+            turn_id,
+            reply_rx,
+        });
+        ack_id
+    }
+
+    pub(crate) fn remove_steer_ack(&self, ack_id: u64) {
+        let mut state = lock_unpoison(&self.state);
+        state.remove_steer_ack(ack_id);
+    }
+
+    pub(crate) async fn await_steer_ack(&self, ack_id: u64) {
+        struct SteerAckGuard<'a> {
+            relay: &'a OutboundRelay,
+            ack_id: u64,
+        }
+
+        impl Drop for SteerAckGuard<'_> {
+            fn drop(&mut self) {
+                self.relay.remove_steer_ack(self.ack_id);
+            }
+        }
+
+        let guard = SteerAckGuard {
+            relay: self,
+            ack_id,
+        };
+        poll_fn(|cx| {
+            let mut state = lock_unpoison(&guard.relay.state);
+            state.poll_steer_ack(guard.ack_id, cx)
+        })
+        .await;
+    }
+
     pub(crate) fn emit_turn_event(
         &self,
         session_key: &SessionKey,
@@ -372,17 +541,25 @@ impl OutboundRelay {
         event: DriverTurnEvent,
     ) {
         let mut state = lock_unpoison(&self.state);
+        let instance_matches = state
+            .sessions
+            .get(session_key)
+            .is_some_and(|rec| rec.instance_id == instance_id);
+        if !instance_matches {
+            debug!(
+                %session_key,
+                instance_id,
+                "ignoring turn event from stale or closed session instance"
+            );
+            return;
+        }
+        state.flush_ready_steer_acks_for_turn(session_key, &event.turn_id);
         let is_disconnected = state.outbound.is_none();
         let Some(record) = state
             .sessions
             .get_mut(session_key)
             .filter(|rec| rec.instance_id == instance_id)
         else {
-            debug!(
-                %session_key,
-                instance_id,
-                "ignoring turn event from stale or closed session instance"
-            );
             return;
         };
         if let HarnessTurnEvent::SessionUpdated { session_id } = &event.event {

@@ -1778,29 +1778,25 @@ async fn steer_turn_dispatches_immediate_and_deferred_rpc_and_rejects_idle() -> 
         Err(DriverError::NoActiveTurn)
     ));
 
-    started
-        .handle
-        .steer_turn(SteerTurnRequest {
-            turn_id: String::from("t-1"),
-            prompt: String::from("change course"),
-            attachments: vec![TurnAttachment {
-                path: img_path.display().to_string(),
-                display_name: String::from("shot.png"),
-                media_type: String::from("image/png"),
-                size_bytes: 8,
-            }],
-        })
-        .await?;
+    assert_eq!(
+        started
+            .handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-1"),
+                prompt: String::from("change course"),
+                attachments: vec![TurnAttachment {
+                    path: img_path.display().to_string(),
+                    display_name: String::from("shot.png"),
+                    media_type: String::from("image/png"),
+                    size_bytes: 8,
+                }],
+            })
+            .await?,
+        None
+    );
 
     let events = collect_codex_turn_events(&mut rx).await;
-    assert!(events.contains(&HarnessTurnEvent::TextEnd {
-        stream_id: String::from("m1"),
-        content: String::from("working steered!"),
-    }));
-    assert_eq!(
-        events.last(),
-        Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
-    );
+    assert_codex_split_events(&events);
 
     verify_codex_deferred_steer(&started.handle, &mut rx, &delayed_gate).await?;
     verify_codex_cancel_beats_deferred_steer(&started.handle, &mut rx, &cancel_gate).await?;
@@ -1856,7 +1852,10 @@ async fn verify_codex_deferred_steer(
         Err(DriverError::NoActiveTurn)
     ));
     tokio::fs::write(delayed_gate, b"go\n").await?;
-    deferred_rx.await.map_err(|_| TestError::ChannelClosed)??;
+    assert_eq!(
+        deferred_rx.await.map_err(|_| TestError::ChannelClosed)??,
+        None
+    );
 
     let done2 = rx.recv().await.ok_or(TestError::ChannelClosed)?;
     assert_eq!(
@@ -2014,17 +2013,205 @@ async fn verify_codex_steer_error_mapping_and_late_ack(
             .await,
         Err(DriverError::SteerUnsupported { .. })
     ));
-    handle
-        .steer_turn(SteerTurnRequest {
-            turn_id: String::from("t-err-map"),
-            prompt: String::from("late-ack"),
-            attachments: Vec::new(),
-        })
-        .await?;
+    assert_eq!(
+        handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-err-map"),
+                prompt: String::from("late-ack"),
+                attachments: Vec::new(),
+            })
+            .await?,
+        None
+    );
     let err_turn_events = collect_codex_turn_events(rx).await;
     assert_eq!(
         err_turn_events.last(),
         Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
     );
+    Ok(())
+}
+
+fn assert_codex_split_events(events: &[HarnessTurnEvent]) {
+    assert_eq!(
+        events,
+        &[
+            HarnessTurnEvent::TextDelta {
+                stream_id: String::from("m1"),
+                delta: String::from("working "),
+            },
+            HarnessTurnEvent::TextEnd {
+                stream_id: String::from("m1"),
+                content: String::from("working "),
+            },
+            HarnessTurnEvent::TextStart {
+                stream_id: String::from("m1-s1"),
+            },
+            HarnessTurnEvent::TextDelta {
+                stream_id: String::from("m1-s1"),
+                delta: String::from("steered!"),
+            },
+            HarnessTurnEvent::TextEnd {
+                stream_id: String::from("m1-s1"),
+                content: String::from("steered!"),
+            },
+            HarnessTurnEvent::TurnCompleted { cancelled: false },
+        ]
+    );
+}
+
+fn write_fake_codex_steer_flush_script(ws: &TempWorkspace) -> std::io::Result<std::path::PathBuf> {
+    ws.write_script(
+        "fake-codex-flush",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":%s,"result":{"userAgent":"fake-codex"}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"id":%s,"result":{"thread":{"id":"th-flush"}}}\n' "$id"
+      ;;
+    *'"method":"skills/list"'*)
+      printf '{"id":%s,"result":{"data":[]}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*'"text":"no-post-delta"'*)
+      printf '{"id":%s,"result":{"turn":{"id":"ct-nodelta"}}}\n' "$id"
+      printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"th-flush","turnId":"ct-nodelta","itemId":"m-only","delta":"already written"}}'
+      ;;
+    *'"method":"turn/steer"'*'"expectedTurnId":"ct-nodelta"'*)
+      printf '{"id":%s,"result":{"turnId":"ct-nodelta"}}\n' "$id"
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"th-flush","turnId":"ct-nodelta","item":{"type":"agentMessage","id":"m-only","text":"already written"}}}'
+      printf '%s\n' '{"method":"turn/completed","params":{"threadId":"th-flush","turnId":"ct-nodelta","turn":{"id":"ct-nodelta","status":"completed"}}}'
+      ;;
+    *'"method":"turn/start"'*'"text":"thinking-split"'*)
+      printf '{"id":%s,"result":{"turn":{"id":"ct-think"}}}\n' "$id"
+      printf '%s\n' '{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"th-flush","turnId":"ct-think","itemId":"r1","summaryIndex":0,"delta":"step 1"}}'
+      ;;
+    *'"method":"turn/steer"'*'"expectedTurnId":"ct-think"'*)
+      printf '{"id":%s,"result":{"turnId":"ct-think"}}\n' "$id"
+      printf '%s\n' '{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"th-flush","turnId":"ct-think","itemId":"r1","summaryIndex":1,"delta":"step 2"}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"th-flush","turnId":"ct-think","item":{"type":"reasoning","id":"r1","summary":["step 1","step 2"],"content":[]}}}'
+      printf '%s\n' '{"method":"turn/completed","params":{"threadId":"th-flush","turnId":"ct-think","turn":{"id":"ct-think","status":"completed"}}}'
+      ;;
+  esac
+done
+"#,
+    )
+}
+
+async fn run_codex_steer_flush_case(
+    handle: &beamshift_harness::LiveSessionHandle,
+    rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>,
+    turn_id: &str,
+    initial_prompt: &str,
+    steer_prompt: &str,
+    pre_events: &[HarnessTurnEvent],
+    expected_post: &[HarnessTurnEvent],
+) -> Result<(), TestError> {
+    handle
+        .run_turn(TurnRequest {
+            turn_id: turn_id.to_owned(),
+            prompt: initial_prompt.to_owned(),
+            attachments: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+    for expected in pre_events {
+        assert_eq!(
+            rx.recv().await.ok_or(TestError::ChannelClosed)?.event,
+            *expected
+        );
+    }
+    assert_eq!(
+        handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: turn_id.to_owned(),
+                prompt: steer_prompt.to_owned(),
+                attachments: Vec::new(),
+            })
+            .await?,
+        None
+    );
+    assert_eq!(collect_codex_turn_events(rx).await, expected_post);
+    Ok(())
+}
+
+#[tokio::test]
+async fn steer_turn_flushes_open_text_and_thinking_without_duplicating_item_completed()
+-> Result<(), TestError> {
+    let ws = TempWorkspace::new("beamshift-codex-steer-flush")?;
+    let script = write_fake_codex_steer_flush_script(&ws)?;
+
+    let manifest = manifest_for_binary(&script)?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+    let started = CodexDriver::new()
+        .start_session(default_session_spec(&ws, None)?, &manifest, sink)
+        .await?;
+
+    run_codex_steer_flush_case(
+        &started.handle,
+        &mut rx,
+        "t-nodelta",
+        "no-post-delta",
+        "pivot",
+        &[
+            HarnessTurnEvent::TextStart {
+                stream_id: String::from("m-only"),
+            },
+            HarnessTurnEvent::TextDelta {
+                stream_id: String::from("m-only"),
+                delta: String::from("already written"),
+            },
+        ],
+        &[
+            HarnessTurnEvent::TextEnd {
+                stream_id: String::from("m-only"),
+                content: String::from("already written"),
+            },
+            HarnessTurnEvent::TurnCompleted { cancelled: false },
+        ],
+    )
+    .await?;
+
+    run_codex_steer_flush_case(
+        &started.handle,
+        &mut rx,
+        "t-think",
+        "thinking-split",
+        "pivot-think",
+        &[
+            HarnessTurnEvent::ThinkingStart {
+                stream_id: String::from("r1"),
+            },
+            HarnessTurnEvent::ThinkingDelta {
+                stream_id: String::from("r1"),
+                delta: String::from("step 1"),
+            },
+        ],
+        &[
+            HarnessTurnEvent::ThinkingEnd {
+                stream_id: String::from("r1"),
+                content: String::from("step 1"),
+            },
+            HarnessTurnEvent::ThinkingStart {
+                stream_id: String::from("r1-s1"),
+            },
+            HarnessTurnEvent::ThinkingDelta {
+                stream_id: String::from("r1-s1"),
+                delta: String::from("step 2"),
+            },
+            HarnessTurnEvent::ThinkingEnd {
+                stream_id: String::from("r1-s1"),
+                content: String::from("step 2"),
+            },
+            HarnessTurnEvent::TurnCompleted { cancelled: false },
+        ],
+    )
+    .await?;
+
+    started.handle.close().await?;
     Ok(())
 }

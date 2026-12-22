@@ -38,6 +38,11 @@ impl TurnEventSink for OutboundTurnSink {
         self.relay
             .update_commands(&self.session_key, self.instance_id, commands);
     }
+
+    fn current_event_seq(&self, turn_id: &str) -> Option<u64> {
+        self.relay
+            .current_turn_event_seq(&self.session_key, self.instance_id, turn_id)
+    }
 }
 
 pub(crate) async fn load_guest_vm_prompt(path: &Path) -> Option<String> {
@@ -407,6 +412,9 @@ impl SessionRegistry {
         };
         let turn_id = request.turn_id.clone();
         let (reply_tx, reply_rx) = oneshot::channel();
+        let ack_id =
+            self.relay
+                .register_steer_ack(request_id.clone(), session_key, turn_id, reply_rx);
         if sender
             .send(SessionCommand::SteerTurn {
                 request,
@@ -414,6 +422,7 @@ impl SessionRegistry {
             })
             .is_err()
         {
+            self.relay.remove_steer_ack(ack_id);
             self.relay.emit_command_error(
                 request_id,
                 AgentErrorCode::SessionNotActive,
@@ -423,17 +432,7 @@ impl SessionRegistry {
         }
         let relay = Arc::clone(&self.relay);
         let handle = self.control_tasks.spawn(async move {
-            let outcome = reply_rx.await.unwrap_or(Err(DriverError::SessionClosed));
-            match outcome {
-                Ok(()) => relay.emit(AgentdToHost::TurnSteered {
-                    request_id,
-                    session_key,
-                    turn_id,
-                }),
-                Err(err) => {
-                    relay.emit_command_error(request_id, err.error_code(), err.to_string());
-                }
-            }
+            relay.await_steer_ack(ack_id).await;
         });
         debug!(?handle, "dispatched turn steer task");
     }

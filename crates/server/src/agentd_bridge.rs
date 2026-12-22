@@ -202,6 +202,11 @@ pub struct RunCommandParams {
     pub reasoning_effort: Option<ReasoningEffortLevel>,
 }
 
+pub struct SteerTurnParams {
+    pub prompt: String,
+    pub attachments: Vec<TurnAttachment>,
+}
+
 pub struct StartedAgentdSession {
     pub session_id: HarnessSessionId,
     pub commands: Vec<SlashCommandDescriptor>,
@@ -224,11 +229,18 @@ enum PendingReply {
     MalformedFrame,
 }
 
+type PendingReplyHook = Box<dyn FnOnce(&AgentdToHost) + Send>;
+
+struct PendingRequest {
+    reply_tx: oneshot::Sender<PendingReply>,
+    on_reply: Option<PendingReplyHook>,
+}
+
 struct PeerHandle {
     owner: PeerOwner,
     capabilities: BTreeSet<AgentCapability>,
     outbound_tx: mpsc::UnboundedSender<HostToAgentd>,
-    pending_requests: HashMap<String, oneshot::Sender<PendingReply>>,
+    pending_requests: HashMap<String, PendingRequest>,
     turn_subscribers: HashMap<(SessionKey, String), mpsc::Sender<SequencedTurnEvent>>,
 }
 
@@ -1171,10 +1183,10 @@ impl AgentdBroker {
         peer_id: Uuid,
         session_key: &SessionKey,
         turn_id: &TurnId,
-        prompt: String,
-        attachments: Vec<TurnAttachment>,
+        params: SteerTurnParams,
         cancel: &CancellationToken,
-    ) -> Result<(), AgentdBridgeError> {
+        on_steered: impl FnOnce(Option<u64>) + Send + 'static,
+    ) -> Result<Option<u64>, AgentdBridgeError> {
         {
             let guard = lock_unpoison(&self.state);
             let Some(peer) = guard.peers.get(&peer_id) else {
@@ -1190,18 +1202,43 @@ impl AgentdBroker {
             request_id: request_id.clone(),
             session_key: session_key.clone(),
             turn_id: turn_id.as_str().to_owned(),
-            prompt,
-            attachments,
+            prompt: params.prompt,
+            attachments: params.attachments,
         };
+        let hook_key = session_key.clone();
+        let hook_turn_id = turn_id.as_str().to_owned();
+        let on_reply: PendingReplyHook = Box::new(move |reply| {
+            if let AgentdToHost::TurnSteered {
+                session_key: reply_key,
+                turn_id: reply_turn_id,
+                flushed_event_seq,
+                ..
+            } = reply
+                && *reply_key == hook_key
+                && reply_turn_id == &hook_turn_id
+            {
+                on_steered(*flushed_event_seq);
+            }
+        });
         match self
-            .send_request(peer_id, request_id, command, cancel)
+            .send_request_with_hook(
+                peer_id,
+                request_id,
+                command,
+                cancel,
+                |_| true,
+                Some(on_reply),
+            )
             .await?
         {
             AgentdToHost::TurnSteered {
                 session_key: reply_key,
                 turn_id: reply_turn_id,
+                flushed_event_seq,
                 ..
-            } if reply_key == *session_key && reply_turn_id == turn_id.as_str() => Ok(()),
+            } if reply_key == *session_key && reply_turn_id == turn_id.as_str() => {
+                Ok(flushed_event_seq)
+            }
             _ => Err(AgentdBridgeError::UnexpectedReply),
         }
     }
@@ -1510,17 +1547,23 @@ impl AgentdBroker {
                 let Some(request_id) = reply_request_id(&reply) else {
                     return;
                 };
-                let mut guard = lock_unpoison(&self.state);
-                let Some(peer) = guard.peers.get_mut(&conn_id) else {
-                    return;
+                let pending = {
+                    let mut guard = lock_unpoison(&self.state);
+                    guard
+                        .peers
+                        .get_mut(&conn_id)
+                        .and_then(|peer| peer.pending_requests.remove(request_id))
                 };
-                if let Some(waiter) = peer.pending_requests.remove(request_id)
-                    && waiter.send(PendingReply::Message(reply)).is_err()
-                {
-                    debug!(
-                        peer = peer_label,
-                        "agentd reply arrived after caller stopped waiting"
-                    );
+                if let Some(pending) = pending {
+                    if let Some(on_reply) = pending.on_reply {
+                        on_reply(&reply);
+                    }
+                    if pending.reply_tx.send(PendingReply::Message(reply)).is_err() {
+                        debug!(
+                            peer = peer_label,
+                            "agentd reply arrived after caller stopped waiting"
+                        );
+                    }
                 }
             }
         }
@@ -1588,8 +1631,8 @@ impl AgentdBroker {
         let Some(peer) = guard.peers.get_mut(&conn_id) else {
             return;
         };
-        if let Some(waiter) = peer.pending_requests.remove(request_id)
-            && waiter.send(PendingReply::MalformedFrame).is_err()
+        if let Some(pending) = peer.pending_requests.remove(request_id)
+            && pending.reply_tx.send(PendingReply::MalformedFrame).is_err()
         {
             debug!(
                 peer = peer_label,
@@ -1618,6 +1661,19 @@ impl AgentdBroker {
         cancel: &CancellationToken,
         owner_matches: impl FnOnce(&PeerOwner) -> bool,
     ) -> Result<AgentdToHost, AgentdBridgeError> {
+        self.send_request_with_hook(conn_id, request_id, command, cancel, owner_matches, None)
+            .await
+    }
+
+    async fn send_request_with_hook(
+        &self,
+        conn_id: Uuid,
+        request_id: String,
+        command: HostToAgentd,
+        cancel: &CancellationToken,
+        owner_matches: impl FnOnce(&PeerOwner) -> bool,
+        on_reply: Option<PendingReplyHook>,
+    ) -> Result<AgentdToHost, AgentdBridgeError> {
         if cancel.is_cancelled() {
             return Err(AgentdBridgeError::Cancelled);
         }
@@ -1638,7 +1694,7 @@ impl AgentdBroker {
             }
             if peer
                 .pending_requests
-                .insert(request_id.clone(), reply_tx)
+                .insert(request_id.clone(), PendingRequest { reply_tx, on_reply })
                 .is_some()
             {
                 warn!(%conn_id, %request_id, "replaced duplicate pending agentd request");
@@ -3115,6 +3171,44 @@ mod tests {
         Ok(())
     }
 
+    fn spawn_steer_round_trip_peer(
+        mut ws_stream: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> tokio::task::JoinHandle<Result<(), BridgeTestError>> {
+        tokio::spawn(async move {
+            let Some(frame) = ws_stream.next().await else {
+                return Err(BridgeTestError::Protocol("missing steer frame"));
+            };
+            let ClientMessage::Text(text) = frame? else {
+                return Err(BridgeTestError::Protocol("expected text frame"));
+            };
+            let HostToAgentd::SteerTurn {
+                request_id,
+                session_key,
+                turn_id,
+                prompt,
+                attachments,
+            } = serde_json::from_str(text.as_str())?
+            else {
+                return Err(BridgeTestError::Protocol("expected steer_turn"));
+            };
+            assert_eq!(turn_id, "turn-2");
+            assert_eq!(prompt, "steer now");
+            assert!(attachments.is_empty());
+            let reply = AgentdToHost::TurnSteered {
+                request_id,
+                session_key,
+                turn_id,
+                flushed_event_seq: Some(4),
+            };
+            ws_stream
+                .send(ClientMessage::Text(serde_json::to_string(&reply)?.into()))
+                .await?;
+            Ok::<_, BridgeTestError>(())
+        })
+    }
+
     #[tokio::test]
     async fn steer_turn_requires_steer_capability_and_round_trips_on_supported_peer()
     -> Result<(), BridgeTestError> {
@@ -3141,9 +3235,12 @@ mod tests {
                 legacy_peer,
                 &SessionKey::primary(),
                 &TurnId::new("turn-1"),
-                String::from("pivot"),
-                Vec::new(),
+                super::SteerTurnParams {
+                    prompt: String::from("pivot"),
+                    attachments: Vec::new(),
+                },
                 &cancel,
+                |_| {},
             )
             .await;
         assert!(matches!(
@@ -3155,7 +3252,7 @@ mod tests {
         let conv_id = ConversationId::new(502);
         let path = broker.provision_conversation(conv_id).await?;
         let cfg: AgentdClientConfig = serde_json::from_slice(&fs::read(path)?)?;
-        let mut ws_stream = connect_ws_with_token(
+        let ws_stream = connect_ws_with_token(
             ws_addr,
             &cfg.token,
             vec![
@@ -3166,47 +3263,31 @@ mod tests {
         .await?;
         let peer_id = broker.wait_for_conversation_peer(conv_id, &cancel).await?;
 
-        let peer_task = tokio::spawn(async move {
-            let Some(frame) = ws_stream.next().await else {
-                return Err(BridgeTestError::Protocol("missing steer frame"));
-            };
-            let ClientMessage::Text(text) = frame? else {
-                return Err(BridgeTestError::Protocol("expected text frame"));
-            };
-            let HostToAgentd::SteerTurn {
-                request_id,
-                session_key,
-                turn_id,
-                prompt,
-                attachments,
-            } = serde_json::from_str(text.as_str())?
-            else {
-                return Err(BridgeTestError::Protocol("expected steer_turn"));
-            };
-            assert_eq!(turn_id, "turn-2");
-            assert_eq!(prompt, "steer now");
-            assert!(attachments.is_empty());
-            let reply = AgentdToHost::TurnSteered {
-                request_id,
-                session_key,
-                turn_id,
-            };
-            ws_stream
-                .send(ClientMessage::Text(serde_json::to_string(&reply)?.into()))
-                .await?;
-            Ok::<_, BridgeTestError>(())
-        });
+        let peer_task = spawn_steer_round_trip_peer(ws_stream);
 
-        broker
+        let (hook_tx, hook_rx) = tokio::sync::oneshot::channel();
+        let flushed_seq = broker
             .steer_turn(
                 peer_id,
                 &SessionKey::primary(),
                 &TurnId::new("turn-2"),
-                String::from("steer now"),
-                Vec::new(),
+                super::SteerTurnParams {
+                    prompt: String::from("steer now"),
+                    attachments: Vec::new(),
+                },
                 &cancel,
+                move |seq| {
+                    assert!(hook_tx.send(seq).is_ok());
+                },
             )
             .await?;
+        assert_eq!(flushed_seq, Some(4));
+        assert_eq!(
+            hook_rx
+                .await
+                .map_err(|_| BridgeTestError::Protocol("missing steer ack hook"))?,
+            Some(4)
+        );
         peer_task.await??;
 
         shutdown.cancel();

@@ -9,6 +9,7 @@ mod prompt;
 mod session;
 
 pub(crate) use error::ManagerRunnerError;
+pub use events::SteerCommitLease;
 pub(crate) use liveness::BackgroundWorkFuture;
 pub use liveness::{BackgroundWorkController, WakeEligibility, WakeEligibilityError};
 pub(crate) use prompt::{format_subagent_notification, resolve_vm_launch_mode};
@@ -46,7 +47,7 @@ use beamshift_ledger::agency::{
     turn_error_batch, unresolved_tool_error_batch, unresumed_interrupt,
 };
 use beamshift_store::{SqliteStore, StoreError};
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -55,6 +56,7 @@ use uuid::Uuid;
 
 use crate::agentd_bridge::{
     AgentdBridgeError, AgentdBroker, RunCommandParams, RunTurnParams, SequencedTurnEvent,
+    SteerTurnParams,
 };
 use crate::board_events_api::pm_flush::{FlushOutcome, flush_board_notifications_for_conversation};
 use crate::bus::{ChangeHub, push_conversation_ledger, spawn_push_conversation_ledger};
@@ -67,7 +69,9 @@ use crate::manager_vm::{
 };
 use crate::title_generator::is_title_gen_session_key;
 
-use events::{CANCELLED_TOOL_ERROR, TurnDispatchKind, TurnStreamState};
+use events::{
+    ActiveSteerCommitGate, CANCELLED_TOOL_ERROR, SteerCommitGate, TurnDispatchKind, TurnStreamState,
+};
 use prompt::{
     DirectSubagentStatus, ResolvedTurnConfig, SessionSeed, TrailingSlashCommand,
     TrailingUserPrompt, TurnTrigger, build_turn_attachments, build_turn_attachments_from_stored,
@@ -95,6 +99,7 @@ struct ActiveTurnHandle {
     cancel: CancellationToken,
     cancel_sent: bool,
     done_rx: watch::Receiver<bool>,
+    steer_gate: Arc<SteerCommitGate>,
 }
 
 struct StartedPeerSession {
@@ -142,6 +147,7 @@ struct ScheduledTurn {
     turn_id: TurnId,
     turn_cancel: CancellationToken,
     done_tx: watch::Sender<bool>,
+    steer_gate: Arc<SteerCommitGate>,
     guard: ActiveTurnGuard,
 }
 
@@ -717,7 +723,7 @@ impl ManagerRunner {
         conv_id: ConversationId,
         prompt: &str,
         attachments: &[StoredAttachment],
-    ) -> Result<(), SteerActiveTurnError> {
+    ) -> Result<SteerCommitLease, SteerActiveTurnError> {
         let target = {
             let turns = lock_unpoison(&self.active_turns);
             let Some(handle) = turns.get(&conv_id) else {
@@ -735,27 +741,38 @@ impl ManagerRunner {
                 return Err(SteerActiveTurnError::SteerUnsupported);
             }
             match (handle.turn_accepted, handle.peer_id, handle.dispatch_kind) {
-                (true, Some(peer_id), Some(TurnDispatchKind::Prompt)) => {
-                    Ok((peer_id, handle.turn_id.clone(), handle.cancel.clone()))
-                }
+                (true, Some(peer_id), Some(TurnDispatchKind::Prompt)) => Ok((
+                    peer_id,
+                    handle.turn_id.clone(),
+                    handle.cancel.clone(),
+                    Arc::clone(&handle.steer_gate),
+                )),
                 _ => Err(SteerActiveTurnError::TurnStarting),
             }
         };
-        let (peer_id, turn_id, cancel) = target?;
+        let (peer_id, turn_id, cancel, steer_gate) = target?;
         let workspace_dir = self.manager_vms.workspace_dir(conv_id);
         let turn_attachments = build_turn_attachments_from_stored(&workspace_dir, attachments)
             .map_err(|err| SteerActiveTurnError::InvalidAttachment(err.to_string()))?;
         if cancel.is_cancelled() {
             return Err(SteerActiveTurnError::Cancelled);
         }
-        self.agentd
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let gate_for_hook = Arc::clone(&steer_gate);
+        let flushed_event_seq = self
+            .agentd
             .steer_turn(
                 peer_id,
                 &SessionKey::primary(),
                 &turn_id,
-                prompt.to_owned(),
-                turn_attachments,
+                SteerTurnParams {
+                    prompt: prompt.to_owned(),
+                    attachments: turn_attachments,
+                },
                 &cancel,
+                move |flushed_seq| {
+                    gate_for_hook.register_barrier(flushed_seq.unwrap_or(0), reached_tx);
+                },
             )
             .await
             .map_err(|err| match err {
@@ -770,7 +787,24 @@ impl ManagerRunner {
                     ..
                 } => SteerActiveTurnError::NoActiveTurn,
                 other => SteerActiveTurnError::Failed(other.to_string()),
-            })
+            })?;
+        let lease = tokio::select! {
+            biased;
+            () = cancel.cancelled() => SteerCommitLease::noop(),
+            reached = reached_rx => match reached {
+                Ok(release_tx) => SteerCommitLease::new(release_tx),
+                Err(err) => {
+                    debug!(
+                        conversation_id = conv_id.as_i64(),
+                        flushed_event_seq,
+                        %err,
+                        "turn stream ended before steer commit barrier was reached"
+                    );
+                    SteerCommitLease::noop()
+                }
+            },
+        };
+        Ok(lease)
     }
 
     pub async fn notify_background_work_changed(&self, conv_id: ConversationId) {
@@ -1159,6 +1193,7 @@ impl ManagerRunner {
         let turn_id = TurnId::new(Uuid::new_v4().to_string());
         let turn_cancel = CancellationToken::new();
         let (done_tx, done_rx) = watch::channel(false);
+        let steer_gate = Arc::new(SteerCommitGate::new());
         {
             let mut guard = lock_unpoison(&self.active_turns);
             if guard
@@ -1176,6 +1211,7 @@ impl ManagerRunner {
                         cancel: turn_cancel.clone(),
                         cancel_sent: false,
                         done_rx,
+                        steer_gate: Arc::clone(&steer_gate),
                     },
                 )
                 .is_some()
@@ -1200,6 +1236,7 @@ impl ManagerRunner {
             turn_id,
             turn_cancel,
             done_tx,
+            steer_gate,
         }
     }
 
@@ -1213,6 +1250,7 @@ impl ManagerRunner {
         let project_id = self.lookup_conversation_project_id(conv_id).await;
         let turn_cancel = CancellationToken::new();
         let (done_tx, done_rx) = watch::channel(false);
+        let steer_gate = Arc::new(SteerCommitGate::new());
         {
             let mut guard = lock_unpoison(&self.active_turns);
             if guard
@@ -1230,6 +1268,7 @@ impl ManagerRunner {
                         cancel: turn_cancel.clone(),
                         cancel_sent: false,
                         done_rx,
+                        steer_gate: Arc::clone(&steer_gate),
                     },
                 )
                 .is_some()
@@ -1254,6 +1293,7 @@ impl ManagerRunner {
             turn_id,
             turn_cancel,
             done_tx,
+            steer_gate,
         }
     }
 
@@ -1767,18 +1807,21 @@ impl ManagerRunner {
     async fn execute_reattached_turn_resume(
         &self,
         conv_id: ConversationId,
-        peer_id: Uuid,
         harness: HarnessId,
         turn_id: &TurnId,
         turn_cancel: &CancellationToken,
         setup: ReattachedTurnSetup,
+        steer_gate: Arc<SteerCommitGate>,
     ) {
+        let active_gate = ActiveSteerCommitGate::new(steer_gate);
         let ReattachedTurnSetup {
             dispatch_kind,
             initial_state,
             after_seq,
             lease,
         } = setup;
+        let peer_id = lease.peer_id;
+        active_gate.gate().advance_processed_seq(after_seq);
         let primary_key = SessionKey::primary();
         let resume_outcome = tokio::select! {
             biased;
@@ -1811,6 +1854,7 @@ impl ManagerRunner {
                         started,
                         initial_state,
                         turn_cancel,
+                        active_gate.shared(),
                     )
                     .await;
                 self.finalize_turn(conv_id, turn_id, peer_id, outcome, turn_cancel)
@@ -1864,6 +1908,26 @@ impl ManagerRunner {
         }
     }
 
+    fn rotate_reattached_turn_handle(
+        &self,
+        conv_id: ConversationId,
+        previous_turn_id: &TurnId,
+        next_turn_id: &TurnId,
+    ) -> Arc<SteerCommitGate> {
+        let next_gate = Arc::new(SteerCommitGate::new());
+        let mut guard = lock_unpoison(&self.active_turns);
+        if let Some(handle) = guard
+            .get_mut(&conv_id)
+            .filter(|handle| handle.turn_id == *previous_turn_id)
+        {
+            handle.turn_id = next_turn_id.clone();
+            handle.dispatch_kind = None;
+            handle.cancel_sent = false;
+            handle.steer_gate = Arc::clone(&next_gate);
+        }
+        next_gate
+    }
+
     async fn run_reattached_turns(
         self: Arc<Self>,
         conv_id: ConversationId,
@@ -1876,27 +1940,25 @@ impl ManagerRunner {
             mut turn_id,
             turn_cancel,
             done_tx,
+            steer_gate,
             guard: mut drop_guard,
         } = scheduled;
+        let mut initial_steer_gate = Some(steer_gate);
 
-        for (index, live_turn) in turns.into_iter().enumerate() {
+        for live_turn in turns {
             if turn_cancel.is_cancelled() || self.detach_signal.is_cancelled() {
                 break;
             }
             let current_turn_id = TurnId::new(live_turn.turn_id);
-            if index > 0 {
-                let mut guard = lock_unpoison(&self.active_turns);
-                if let Some(handle) = guard
-                    .get_mut(&conv_id)
-                    .filter(|handle| handle.turn_id == turn_id)
-                {
-                    handle.turn_id = current_turn_id.clone();
-                    handle.dispatch_kind = None;
-                    handle.cancel_sent = false;
-                }
+            let current_steer_gate = if let Some(gate) = initial_steer_gate.take() {
+                gate
+            } else {
+                let next_gate =
+                    self.rotate_reattached_turn_handle(conv_id, &turn_id, &current_turn_id);
                 drop_guard.turn_id = current_turn_id.clone();
                 turn_id = current_turn_id.clone();
-            }
+                next_gate
+            };
 
             match self
                 .build_reattached_turn_setup(conv_id, peer_id, &current_turn_id)
@@ -1906,15 +1968,16 @@ impl ManagerRunner {
                     self.record_turn_dispatch_kind(conv_id, &current_turn_id, setup.dispatch_kind);
                     self.execute_reattached_turn_resume(
                         conv_id,
-                        peer_id,
                         harness.clone(),
                         &current_turn_id,
                         &turn_cancel,
                         setup,
+                        current_steer_gate,
                     )
                     .await;
                 }
                 Err(err) => {
+                    current_steer_gate.close();
                     warn!(
                         conversation_id = conv_id.as_i64(),
                         error = &err as &dyn Error,
@@ -1941,6 +2004,9 @@ impl ManagerRunner {
             }
         }
 
+        if let Some(unused_gate) = initial_steer_gate {
+            unused_gate.close();
+        }
         drop_guard.disarm();
         if !remove_active_turn_if_matching(&self.active_turns, conv_id, &turn_id) {
             debug!(
@@ -2067,6 +2133,7 @@ impl ManagerRunner {
                 turn_id,
                 turn_cancel,
                 done_tx,
+                steer_gate,
                 guard: mut drop_guard,
             } = current;
 
@@ -2075,7 +2142,12 @@ impl ManagerRunner {
             let turn_cancel_for_task = turn_cancel.clone();
             let panicked = match tokio::spawn(async move {
                 turn_runner
-                    .execute_turn(conv_id, &turn_id_for_task, &turn_cancel_for_task)
+                    .execute_turn(
+                        conv_id,
+                        &turn_id_for_task,
+                        &turn_cancel_for_task,
+                        steer_gate,
+                    )
                     .await;
             })
             .await
@@ -2204,7 +2276,9 @@ impl ManagerRunner {
         conv_id: ConversationId,
         turn_id: &TurnId,
         turn_cancel: &CancellationToken,
+        steer_gate: Arc<SteerCommitGate>,
     ) {
+        let active_gate = ActiveSteerCommitGate::new(steer_gate);
         let started = tokio::select! {
             biased;
             () = turn_cancel.cancelled() => return,
@@ -2229,7 +2303,7 @@ impl ManagerRunner {
         }
 
         let state = self
-            .stream_turn_events(conv_id, turn_id, started, turn_cancel)
+            .stream_turn_events(conv_id, turn_id, started, turn_cancel, active_gate.shared())
             .await;
 
         self.finalize_turn(conv_id, turn_id, peer_id, state, turn_cancel)
@@ -3470,7 +3544,7 @@ mod test_teardown {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Mutex as StdMutex;
+    use std::sync::{Arc, Mutex as StdMutex};
 
     use beamshift_contracts::{
         HarnessId, InvalidHarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto,
@@ -3502,6 +3576,7 @@ mod tests {
                 cancel: CancellationToken::new(),
                 cancel_sent: false,
                 done_rx,
+                steer_gate: Arc::new(super::SteerCommitGate::new()),
             },
             done_tx,
         )
@@ -4529,8 +4604,12 @@ mod tests {
             super::ActiveSteerState::Idle
         );
         assert_eq!(
-            fixture.runner.steer_active_turn(conv.id, "hi", &[]).await,
-            Err(super::SteerActiveTurnError::NoActiveTurn)
+            fixture
+                .runner
+                .steer_active_turn(conv.id, "hi", &[])
+                .await
+                .err(),
+            Some(super::SteerActiveTurnError::NoActiveTurn)
         );
         assert!(lock_unpoison(&fixture.runner.pending_wakes).remove(&conv.id));
 
@@ -4572,6 +4651,7 @@ mod tests {
                     cancel: cancel.clone(),
                     cancel_sent: false,
                     done_rx,
+                    steer_gate: Arc::new(super::SteerCommitGate::new()),
                 },
             )
             .is_none();
@@ -4584,8 +4664,9 @@ mod tests {
             fixture
                 .runner
                 .steer_active_turn(conv.id, "too soon", &[])
-                .await,
-            Err(super::SteerActiveTurnError::TurnStarting)
+                .await
+                .err(),
+            Some(super::SteerActiveTurnError::TurnStarting)
         );
 
         drop(done_tx);
@@ -4636,6 +4717,7 @@ mod tests {
                     cancel: cancel.clone(),
                     cancel_sent: false,
                     done_rx,
+                    steer_gate: Arc::new(super::SteerCommitGate::new()),
                 },
             )
             .is_none();
@@ -4645,8 +4727,9 @@ mod tests {
             fixture
                 .runner
                 .steer_active_turn(conv.id, "no slash steer", &[])
-                .await,
-            Err(super::SteerActiveTurnError::SteerUnsupported)
+                .await
+                .err(),
+            Some(super::SteerActiveTurnError::SteerUnsupported)
         );
 
         {
@@ -4660,11 +4743,244 @@ mod tests {
             fixture
                 .runner
                 .steer_active_turn(conv.id, "after cancel", &[])
-                .await,
-            Err(super::SteerActiveTurnError::Cancelled)
+                .await
+                .err(),
+            Some(super::SteerActiveTurnError::Cancelled)
         );
 
         drop(done_tx);
+        fixture.finish().await;
+        Ok(())
+    }
+
+    fn list_text_blocks(
+        store: &beamshift_store::SqliteStore,
+        conv_id: ConversationId,
+    ) -> Result<Vec<(beamshift_core::ledger::Role, String)>, RunnerTestError> {
+        use beamshift_core::ledger::{BlockPayload, LedgerStore};
+
+        Ok(store
+            .list_blocks(conv_id)?
+            .into_iter()
+            .filter_map(|block| match block.payload {
+                BlockPayload::Text { role, content, .. } => Some((role, content)),
+                _ => None,
+            })
+            .collect())
+    }
+
+    struct SteerGateOrderingCase<'a> {
+        turn_id: &'a str,
+        barrier_after_seq: u64,
+        events: Vec<(u64, beamshift_agent_protocol::HarnessTurnEvent)>,
+        expected_at_barrier: Vec<(beamshift_core::ledger::Role, String)>,
+        steered_text: &'a str,
+        expected_final: Vec<(beamshift_core::ledger::Role, String)>,
+    }
+
+    async fn run_steer_gate_ordering_case(
+        fixture: &RunnerDeleteFixture,
+        project_id: &beamshift_core::project::ProjectId,
+        case: SteerGateOrderingCase<'_>,
+    ) -> Result<Arc<super::SteerCommitGate>, RunnerTestError> {
+        use beamshift_contracts::HarnessId;
+        use beamshift_core::ledger::{BlockPayload, LedgerStore, NewBlock, Role};
+        use beamshift_core::manager_session::{ManagerSessionStore, TurnId};
+        use tokio::sync::{mpsc, oneshot};
+        use tokio_util::sync::CancellationToken;
+
+        use crate::agentd_bridge::SequencedTurnEvent;
+        use crate::manager_vm::ManagerVmLease;
+
+        let harness = HarnessId::parse("pi")?;
+        let (conv, _) = fixture
+            .store
+            .create_conversation_with_blocks(project_id, &[])?;
+        let session = fixture
+            .store
+            .upsert_manager_session(conv.id, &harness, None, None)?;
+        assert_eq!(session.conversation_id, conv.id);
+        let gate = Arc::new(super::SteerCommitGate::new());
+        let (reached_tx, reached_rx) = oneshot::channel();
+        gate.register_barrier(case.barrier_after_seq, reached_tx);
+
+        let (event_tx, event_rx) = mpsc::channel(16);
+        for (seq, event) in case.events {
+            event_tx
+                .send(SequencedTurnEvent {
+                    event_seq: Some(seq),
+                    event,
+                })
+                .await
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
+        }
+        drop(event_tx);
+
+        let cancel = CancellationToken::new();
+        let runner = Arc::clone(&fixture.runner);
+        let gate_for_stream = Arc::clone(&gate);
+        let turn_id = TurnId::new(case.turn_id);
+        let lease = ManagerVmLease {
+            peer_id: uuid::Uuid::new_v4(),
+            vm_id: None,
+            workspace_dir: fixture.temp_dir.path.join(format!("ws-{}", case.turn_id)),
+            session_dir: fixture.temp_dir.path.join(format!("sess-{}", case.turn_id)),
+            mounted_git_dir: None,
+            mounted_project_dir: None,
+        };
+        let stream_task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                runner
+                    .stream_turn_events(
+                        conv.id,
+                        &turn_id,
+                        super::StartedTurn {
+                            harness,
+                            lease,
+                            event_rx,
+                            dispatch_kind: super::TurnDispatchKind::Prompt,
+                        },
+                        &cancel,
+                        &gate_for_stream,
+                    )
+                    .await
+            }
+        });
+
+        let release_tx = reached_rx
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        let commit_lease = super::SteerCommitLease::new(release_tx);
+        assert_eq!(
+            list_text_blocks(&fixture.store, conv.id)?,
+            case.expected_at_barrier
+        );
+        let appended = fixture.store.append_blocks(
+            conv.id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: case.steered_text.to_owned(),
+                queued_from: None,
+            })],
+        )?;
+        assert_eq!(appended.len(), 1);
+        drop(commit_lease);
+
+        let finished = matches!(
+            stream_task
+                .await
+                .map_err(|err| std::io::Error::other(err.to_string()))?,
+            super::events::TurnStreamOutcome::Finished(_)
+        );
+        assert!(finished);
+        assert_eq!(
+            list_text_blocks(&fixture.store, conv.id)?,
+            case.expected_final
+        );
+        Ok(gate)
+    }
+
+    #[tokio::test]
+    async fn steer_commit_gate_holds_post_steer_events_until_lease_drops_and_unblocks_on_close()
+    -> Result<(), RunnerTestError> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_core::ledger::Role;
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+        use tokio::sync::oneshot;
+
+        let fixture = RunnerDeleteFixture::new("beamshift-runner-steer-gate").await?;
+        let project_id = ProjectId::new("proj-steer-gate");
+        let root = fixture.temp_dir.path.join("repo");
+        std::fs::create_dir_all(&root)?;
+        let created = fixture.store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Steer Gate"),
+            root_path: root.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(created.id, project_id);
+
+        let gate = run_steer_gate_ordering_case(
+            &fixture,
+            &project_id,
+            SteerGateOrderingCase {
+                turn_id: "turn-gate-1",
+                barrier_after_seq: 2,
+                events: vec![
+                    (
+                        1,
+                        HarnessTurnEvent::TextStart {
+                            stream_id: String::from("s1"),
+                        },
+                    ),
+                    (
+                        2,
+                        HarnessTurnEvent::TextEnd {
+                            stream_id: String::from("s1"),
+                            content: String::from("pre-steer"),
+                        },
+                    ),
+                    (
+                        3,
+                        HarnessTurnEvent::TextStart {
+                            stream_id: String::from("s2"),
+                        },
+                    ),
+                    (
+                        4,
+                        HarnessTurnEvent::TextEnd {
+                            stream_id: String::from("s2"),
+                            content: String::from("post-steer"),
+                        },
+                    ),
+                    (5, HarnessTurnEvent::TurnCompleted { cancelled: false }),
+                ],
+                expected_at_barrier: vec![(Role::Assistant, String::from("pre-steer"))],
+                steered_text: "steered",
+                expected_final: vec![
+                    (Role::Assistant, String::from("pre-steer")),
+                    (Role::User, String::from("steered")),
+                    (Role::Assistant, String::from("post-steer")),
+                ],
+            },
+        )
+        .await?;
+
+        let (late_tx, late_rx) = oneshot::channel();
+        gate.register_barrier(0, late_tx);
+        assert!(late_rx.await.is_err());
+
+        let zero_gate = run_steer_gate_ordering_case(
+            &fixture,
+            &project_id,
+            SteerGateOrderingCase {
+                turn_id: "turn-gate-zero",
+                barrier_after_seq: 0,
+                events: vec![
+                    (
+                        1,
+                        HarnessTurnEvent::TextEnd {
+                            stream_id: String::from("s0"),
+                            content: String::from("after-zero-barrier"),
+                        },
+                    ),
+                    (2, HarnessTurnEvent::TurnCompleted { cancelled: false }),
+                ],
+                expected_at_barrier: Vec::new(),
+                steered_text: "steered-at-zero",
+                expected_final: vec![
+                    (Role::User, String::from("steered-at-zero")),
+                    (Role::Assistant, String::from("after-zero-barrier")),
+                ],
+            },
+        )
+        .await?;
+        let (late_zero_tx, late_zero_rx) = oneshot::channel();
+        zero_gate.register_barrier(0, late_zero_tx);
+        assert!(late_zero_rx.await.is_err());
+
         fixture.finish().await;
         Ok(())
     }

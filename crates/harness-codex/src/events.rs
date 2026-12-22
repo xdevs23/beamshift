@@ -155,8 +155,12 @@ impl ActiveCodexTurn {
                 if let Some(notif) = decode_params::<AgentMessageDeltaNotification>(method, params)
                     && thread_matches(&notif.thread_id, active_thread_id)
                 {
-                    self.streams
-                        .push_text_delta(&self.turn_id, notif.item_id, notif.delta, events);
+                    self.streams.push_text_delta(
+                        &self.turn_id,
+                        &notif.item_id,
+                        notif.delta,
+                        events,
+                    );
                 }
             }
             "item/reasoning/summaryTextDelta" => {
@@ -166,7 +170,7 @@ impl ActiveCodexTurn {
                 {
                     self.streams.push_thinking_delta(
                         &self.turn_id,
-                        notif.item_id,
+                        &notif.item_id,
                         ReasoningMode::Summary,
                         notif.summary_index,
                         notif.delta,
@@ -180,7 +184,7 @@ impl ActiveCodexTurn {
                 {
                     self.streams.push_thinking_delta(
                         &self.turn_id,
-                        notif.item_id,
+                        &notif.item_id,
                         ReasoningMode::Raw,
                         notif.content_index,
                         notif.delta,
@@ -190,6 +194,21 @@ impl ActiveCodexTurn {
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn finish_steer_rpc(
+        &mut self,
+        id: &crate::protocol::RpcRequestId,
+        outcome: &Result<Value, crate::protocol::RpcErrorPayload>,
+        harness: &beamshift_harness::HarnessId,
+        events: &dyn TurnEventSink,
+    ) -> bool {
+        let turn_id = &self.turn_id;
+        let streams = &mut self.streams;
+        self.steers.finish_steer_rpc(id, outcome, harness, || {
+            streams.flush_for_steer(turn_id, events);
+            events.current_event_seq(turn_id)
+        })
     }
 
     pub(crate) fn fail(&mut self, message: String, closed: bool, events: &dyn TurnEventSink) {
@@ -234,7 +253,7 @@ impl ActiveCodexTurn {
     fn handle_item_completed(&mut self, item: CodexThreadItem, events: &dyn TurnEventSink) {
         match item {
             CodexThreadItem::AgentMessage { id, text } => {
-                self.streams.complete_text(&self.turn_id, id, text, events);
+                self.streams.complete_text(&self.turn_id, &id, text, events);
             }
             CodexThreadItem::Reasoning {
                 id,
@@ -242,7 +261,7 @@ impl ActiveCodexTurn {
                 content,
             } => {
                 self.streams
-                    .complete_thinking(&self.turn_id, id, &summary, &content, events);
+                    .complete_thinking(&self.turn_id, &id, &summary, &content, events);
             }
             CodexThreadItem::ContextCompaction { id } => {
                 self.record_item_compaction(&id, events);

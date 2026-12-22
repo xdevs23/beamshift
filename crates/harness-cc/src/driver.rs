@@ -667,14 +667,43 @@ struct ActiveClaudeTurn {
     cancel_requested: bool,
     open_blocks: BTreeMap<usize, OpenBlock>,
     saw_stream_events: bool,
+    steer_epoch: u64,
 }
 
 impl ActiveClaudeTurn {
+    fn stream_id(&self, kind: &str, index: usize) -> String {
+        if self.steer_epoch == 0 {
+            format!("{}-{kind}-{index}", self.turn_id)
+        } else {
+            format!("{}-{kind}-{index}-s{}", self.turn_id, self.steer_epoch)
+        }
+    }
+
     fn flush_all(&mut self, events: &dyn TurnEventSink) {
         let blocks = std::mem::take(&mut self.open_blocks);
         for (_, block) in blocks {
             emit_block_end(&self.turn_id, block, events);
         }
+    }
+
+    fn flush_streams_for_steer(&mut self, events: &dyn TurnEventSink) {
+        let flush_indices: Vec<usize> = self
+            .open_blocks
+            .iter()
+            .filter_map(|(&index, block)| match block {
+                OpenBlock::Text { content, .. } if !content.is_empty() => Some(index),
+                OpenBlock::Thinking { content, .. } if !content.trim().is_empty() => Some(index),
+                OpenBlock::Text { .. }
+                | OpenBlock::Thinking { .. }
+                | OpenBlock::ToolCall { .. } => None,
+            })
+            .collect();
+        for index in flush_indices {
+            if let Some(block) = self.open_blocks.remove(&index) {
+                emit_block_end(&self.turn_id, block, events);
+            }
+        }
+        self.steer_epoch = self.steer_epoch.saturating_add(1);
     }
 
     fn handle_stream_event(&mut self, event: ClaudeStreamEvent, events: &dyn TurnEventSink) {
@@ -708,7 +737,7 @@ impl ActiveClaudeTurn {
     ) {
         let open = match block.kind.as_str() {
             "text" => {
-                let stream_id = format!("{}-text-{index}", self.turn_id);
+                let stream_id = self.stream_id("text", index);
                 let initial = block.text.unwrap_or_default();
                 emit_turn_event(
                     events,
@@ -733,7 +762,7 @@ impl ActiveClaudeTurn {
                 }
             }
             "thinking" => {
-                let stream_id = format!("{}-thinking-{index}", self.turn_id);
+                let stream_id = self.stream_id("thinking", index);
                 let initial = block.thinking.unwrap_or_default();
                 let open = OpenBlock::Thinking {
                     stream_id,
@@ -790,7 +819,49 @@ impl ActiveClaudeTurn {
     ) {
         if delta.kind == "thinking_delta" {
             if let Some(thinking) = delta.thinking {
+                if !self.open_blocks.contains_key(&index) {
+                    let stream_id = self.stream_id("thinking", index);
+                    let inserted = self.open_blocks.insert(
+                        index,
+                        OpenBlock::Thinking {
+                            stream_id,
+                            content: String::new(),
+                        },
+                    );
+                    debug_assert!(inserted.is_none());
+                }
                 self.append_thinking_delta(index, &thinking, events);
+            }
+            return;
+        }
+        if delta.kind == "text_delta" && !self.open_blocks.contains_key(&index) {
+            if let Some(text) = delta.text
+                && !text.is_empty()
+            {
+                let stream_id = self.stream_id("text", index);
+                emit_turn_event(
+                    events,
+                    &self.turn_id,
+                    HarnessTurnEvent::TextStart {
+                        stream_id: stream_id.clone(),
+                    },
+                );
+                emit_turn_event(
+                    events,
+                    &self.turn_id,
+                    HarnessTurnEvent::TextDelta {
+                        stream_id: stream_id.clone(),
+                        delta: text.clone(),
+                    },
+                );
+                let inserted = self.open_blocks.insert(
+                    index,
+                    OpenBlock::Text {
+                        stream_id,
+                        content: text,
+                    },
+                );
+                debug_assert!(inserted.is_none());
             }
             return;
         }
@@ -1059,11 +1130,12 @@ impl ClaudeSessionActor {
             cancel_requested: false,
             open_blocks: BTreeMap::new(),
             saw_stream_events: false,
+            steer_epoch: 0,
         });
         Ok(())
     }
 
-    async fn steer_turn(&mut self, request: SteerTurnRequest) -> Result<(), DriverError> {
+    async fn steer_turn(&mut self, request: SteerTurnRequest) -> Result<Option<u64>, DriverError> {
         let can_steer = self
             .active_turn
             .as_ref()
@@ -1085,7 +1157,14 @@ impl ClaudeSessionActor {
             return Err(DriverError::NoActiveTurn);
         }
         let user_msg = build_user_message(&request.prompt, prepared);
-        self.child.send_json(&user_msg)
+        self.child.send_json(&user_msg)?;
+        let flushed_seq = if let Some(turn) = self.active_turn.as_mut() {
+            turn.flush_streams_for_steer(self.events.as_ref());
+            self.events.current_event_seq(&turn.turn_id)
+        } else {
+            None
+        };
+        Ok(flushed_seq)
     }
 
     async fn start_command(&mut self, request: SlashCommandRequest) -> Result<(), DriverError> {
@@ -1110,6 +1189,7 @@ impl ClaudeSessionActor {
             cancel_requested: false,
             open_blocks: BTreeMap::new(),
             saw_stream_events: false,
+            steer_epoch: 0,
         });
         Ok(())
     }
@@ -1384,7 +1464,7 @@ impl ClaudeSessionActor {
             if block.kind == "text"
                 && let Some(text) = block.text
             {
-                let stream_id = format!("{}-text-{idx}", turn.turn_id);
+                let stream_id = turn.stream_id("text", idx);
                 emit_turn_event(
                     self.events.as_ref(),
                     &turn.turn_id,
@@ -1644,6 +1724,7 @@ mod tests {
             cancel_requested: false,
             open_blocks: BTreeMap::new(),
             saw_stream_events: false,
+            steer_epoch: 0,
         }
     }
 
@@ -2249,6 +2330,10 @@ done
             HarnessTurnEvent::TextStart { .. }
         ));
         assert!(matches!(
+            rx.recv().await.ok_or("missing text delta")?.event,
+            HarnessTurnEvent::TextDelta { .. }
+        ));
+        assert!(matches!(
             handle
                 .steer_turn(SteerTurnRequest {
                     turn_id: String::from("t-other"),
@@ -2258,14 +2343,79 @@ done
                 .await,
             Err(DriverError::NoActiveTurn)
         ));
-        handle
-            .steer_turn(SteerTurnRequest {
-                turn_id: String::from(turn_id),
-                prompt: String::from(steer_prompt),
-                attachments,
-            })
-            .await?;
+        assert_eq!(
+            handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from(turn_id),
+                    prompt: String::from(steer_prompt),
+                    attachments,
+                })
+                .await?,
+            None
+        );
         Ok(collect_until_completed(rx).await)
+    }
+
+    fn assert_cc_split_text_events(
+        events: &[HarnessTurnEvent],
+        turn_id: &str,
+        pre_text: &str,
+        post_text: &str,
+    ) {
+        let pre_id = format!("{turn_id}-text-0");
+        let post_id = format!("{turn_id}-text-0-s1");
+        assert_eq!(
+            events,
+            &[
+                HarnessTurnEvent::TextEnd {
+                    stream_id: pre_id,
+                    content: pre_text.to_owned(),
+                },
+                HarnessTurnEvent::TextStart {
+                    stream_id: post_id.clone(),
+                },
+                HarnessTurnEvent::TextDelta {
+                    stream_id: post_id.clone(),
+                    delta: post_text.to_owned(),
+                },
+                HarnessTurnEvent::TextEnd {
+                    stream_id: post_id,
+                    content: post_text.to_owned(),
+                },
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ]
+        );
+    }
+
+    fn write_fake_claude_steer_think_script(
+        dir: &std::path::Path,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("fake-claude-steer-think");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '%s\n' '{"type":"control_response","session_id":"cc-think-1","response":{"subtype":"success","request_id":"init-1","response":{"models":[],"commands":[]}}}'
+      ;;
+    *'"text":"start-think"'*)
+      printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}'
+      printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}}}'
+      ;;
+    *'"text":"steer-think"'*)
+      printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 2"}}}'
+      printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"queued_turn_count":0}'
+      ;;
+  esac
+done
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        Ok(script)
     }
 
     #[tokio::test]
@@ -2329,14 +2479,7 @@ done
             }],
         )
         .await?;
-        assert!(events1.contains(&HarnessTurnEvent::TextEnd {
-            stream_id: String::from("t-1-text-0"),
-            content: String::from("part1 part2"),
-        }));
-        assert_eq!(
-            events1.last(),
-            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
-        );
+        assert_cc_split_text_events(&events1, "t-1", "part1 ", "part2");
 
         let events2 = run_cc_turn_and_steer(
             &started.handle,
@@ -2347,17 +2490,7 @@ done
             Vec::new(),
         )
         .await?;
-        assert_eq!(
-            events2
-                .iter()
-                .filter(|ev| matches!(ev, HarnessTurnEvent::TurnCompleted { .. }))
-                .count(),
-            1
-        );
-        assert!(events2.contains(&HarnessTurnEvent::TextEnd {
-            stream_id: String::from("t-2-text-0"),
-            content: String::from("follow-up"),
-        }));
+        assert_cc_split_text_events(&events2, "t-2", "initial", "follow-up");
 
         verify_cc_error_with_queued_and_cancel_blocks_steer(&started.handle, &mut rx).await?;
 
@@ -2432,6 +2565,107 @@ done
             cancel_events.last(),
             Some(&HarnessTurnEvent::TurnCompleted { cancelled: true })
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steer_turn_flushes_open_thinking_and_reopens_with_fresh_stream_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::{SessionStartSpec, SteerTurnRequest, TurnRequest};
+
+        let dir = std::env::temp_dir().join(format!("beamshift-cc-steer-think-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let script = write_fake_claude_steer_think_script(&dir)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("cc")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("claude-sonnet"),
+            reasoning_effort: ReasoningEffortLevel::High,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            disable_subagents: false,
+            disable_tools: false,
+        };
+        let started =
+            super::start_claude_session(spec, script.into_os_string(), sink, true).await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-think"),
+                prompt: String::from("start-think"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        assert_eq!(
+            rx.recv().await.ok_or("missing thinking start")?.event,
+            HarnessTurnEvent::ThinkingStart {
+                stream_id: String::from("t-think-thinking-0"),
+            }
+        );
+        assert_eq!(
+            rx.recv().await.ok_or("missing thinking delta")?.event,
+            HarnessTurnEvent::ThinkingDelta {
+                stream_id: String::from("t-think-thinking-0"),
+                delta: String::from("step 1"),
+            }
+        );
+
+        assert_eq!(
+            started
+                .handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-think"),
+                    prompt: String::from("steer-think"),
+                    attachments: Vec::new(),
+                })
+                .await?,
+            None
+        );
+        let flushed = rx
+            .try_recv()
+            .map_err(|err| format!("expected ThinkingEnd before steer_turn returned: {err}"))?;
+        assert_eq!(
+            flushed.event,
+            HarnessTurnEvent::ThinkingEnd {
+                stream_id: String::from("t-think-thinking-0"),
+                content: String::from("step 1"),
+            }
+        );
+
+        let rest = collect_until_completed(&mut rx).await;
+        assert_eq!(
+            rest,
+            vec![
+                HarnessTurnEvent::ThinkingStart {
+                    stream_id: String::from("t-think-thinking-0-s1"),
+                },
+                HarnessTurnEvent::ThinkingDelta {
+                    stream_id: String::from("t-think-thinking-0-s1"),
+                    delta: String::from("step 2"),
+                },
+                HarnessTurnEvent::ThinkingEnd {
+                    stream_id: String::from("t-think-thinking-0-s1"),
+                    content: String::from("step 2"),
+                },
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ]
+        );
+
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

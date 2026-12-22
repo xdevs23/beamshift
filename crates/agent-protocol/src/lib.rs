@@ -585,6 +585,8 @@ pub enum AgentdToHost {
         #[serde(default = "SessionKey::primary")]
         session_key: SessionKey,
         turn_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flushed_event_seq: Option<u64>,
     },
     TurnEvent {
         #[serde(default = "SessionKey::primary")]
@@ -1208,9 +1210,11 @@ mod tests {
             request_id: String::from("steer-1"),
             session_key: sub,
             turn_id: String::from("turn-5"),
+            flushed_event_seq: Some(7),
         };
-        let decoded_steered: AgentdToHost =
-            serde_json::from_str(&serde_json::to_string(&steered)?)?;
+        let encoded_steered = serde_json::to_string(&steered)?;
+        assert!(encoded_steered.contains(r#""flushed_event_seq":7"#));
+        let decoded_steered: AgentdToHost = serde_json::from_str(&encoded_steered)?;
         assert_eq!(decoded_steered, steered);
 
         let minimal_steered: AgentdToHost = serde_json::from_str(
@@ -1222,8 +1226,11 @@ mod tests {
                 request_id: String::from("steer-2"),
                 session_key: primary,
                 turn_id: String::from("turn-5"),
+                flushed_event_seq: None,
             }
         );
+        let encoded_minimal = serde_json::to_string(&minimal_steered)?;
+        assert!(!encoded_minimal.contains("flushed_event_seq"));
 
         for code in [
             AgentErrorCode::SteerUnsupported,

@@ -266,6 +266,10 @@ pub trait TurnEventSink: Send + Sync {
     fn emit(&self, event: DriverTurnEvent);
 
     fn update_commands(&self, commands: Vec<SlashCommandDescriptor>);
+
+    fn current_event_seq(&self, _turn_id: &str) -> Option<u64> {
+        None
+    }
 }
 
 pub enum SessionCommand {
@@ -283,7 +287,7 @@ pub enum SessionCommand {
     },
     SteerTurn {
         request: SteerTurnRequest,
-        reply: oneshot::Sender<Result<(), DriverError>>,
+        reply: oneshot::Sender<Result<Option<u64>, DriverError>>,
     },
     ForkSession {
         source_session_id: String,
@@ -340,7 +344,7 @@ impl LiveSessionHandle {
         reply_rx.await.map_err(|_| DriverError::SessionClosed)?
     }
 
-    pub async fn steer_turn(&self, request: SteerTurnRequest) -> Result<(), DriverError> {
+    pub async fn steer_turn(&self, request: SteerTurnRequest) -> Result<Option<u64>, DriverError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.commands
             .send(SessionCommand::SteerTurn {

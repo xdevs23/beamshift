@@ -833,7 +833,12 @@ struct ActivePiToolCall {
     name: String,
 }
 
-type PendingPiSteer = (String, oneshot::Sender<Result<(), DriverError>>);
+struct OpenPiStream {
+    stream_id: String,
+    content: String,
+}
+
+type PendingPiSteer = (String, oneshot::Sender<Result<Option<u64>, DriverError>>);
 
 fn fail_pi_steers_closed(steers: &mut Vec<PendingPiSteer>) {
     for (_, reply) in steers.drain(..) {
@@ -841,7 +846,11 @@ fn fail_pi_steers_closed(steers: &mut Vec<PendingPiSteer>) {
     }
 }
 
-fn finish_pi_steer_response(steers: &mut Vec<PendingPiSteer>, incoming: &PiIncoming) -> bool {
+fn finish_pi_steer_response(
+    steers: &mut Vec<PendingPiSteer>,
+    incoming: &PiIncoming,
+    on_accepted: impl FnOnce() -> Option<u64>,
+) -> bool {
     let Some(resp_id) = incoming.id.as_deref() else {
         return false;
     };
@@ -862,18 +871,272 @@ fn finish_pi_steer_response(steers: &mut Vec<PendingPiSteer>, incoming: &PiIncom
         };
         reply_oneshot(reply, Err(err));
     } else {
-        reply_oneshot(reply, Ok(()));
+        let flushed_seq = on_accepted();
+        reply_oneshot(reply, Ok(flushed_seq));
     }
     true
+}
+
+#[derive(Clone, Copy)]
+enum PiStreamKind {
+    Text,
+    Thinking,
+}
+
+impl PiStreamKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Thinking => "thinking",
+        }
+    }
+
+    fn is_non_empty(self, content: &str) -> bool {
+        match self {
+            Self::Text => !content.is_empty(),
+            Self::Thinking => !content.trim().is_empty(),
+        }
+    }
+
+    fn start_event(self, stream_id: String) -> HarnessTurnEvent {
+        match self {
+            Self::Text => HarnessTurnEvent::TextStart { stream_id },
+            Self::Thinking => HarnessTurnEvent::ThinkingStart { stream_id },
+        }
+    }
+
+    fn delta_event(self, stream_id: String, delta: String) -> HarnessTurnEvent {
+        match self {
+            Self::Text => HarnessTurnEvent::TextDelta { stream_id, delta },
+            Self::Thinking => HarnessTurnEvent::ThinkingDelta { stream_id, delta },
+        }
+    }
+
+    fn end_event(self, stream_id: String, content: String) -> HarnessTurnEvent {
+        match self {
+            Self::Text => HarnessTurnEvent::TextEnd { stream_id, content },
+            Self::Thinking => HarnessTurnEvent::ThinkingEnd { stream_id, content },
+        }
+    }
+}
+
+struct PiStreamBucket {
+    open: BTreeMap<usize, OpenPiStream>,
+    flushed_prefixes: BTreeMap<usize, String>,
+}
+
+impl PiStreamBucket {
+    const fn new() -> Self {
+        Self {
+            open: BTreeMap::new(),
+            flushed_prefixes: BTreeMap::new(),
+        }
+    }
+
+    fn flush_for_steer(&mut self, turn_id: &str, kind: PiStreamKind, events: &dyn TurnEventSink) {
+        let indices: Vec<usize> = self
+            .open
+            .iter()
+            .filter(|&(_, open)| kind.is_non_empty(&open.content))
+            .map(|(&idx, _)| idx)
+            .collect();
+        for index in indices {
+            if let Some(open) = self.open.remove(&index) {
+                self.flushed_prefixes
+                    .entry(index)
+                    .or_default()
+                    .push_str(&open.content);
+                emit_turn_event(
+                    events,
+                    turn_id,
+                    kind.end_event(open.stream_id, open.content),
+                );
+            }
+        }
+    }
+
+    fn flush_all(&mut self, turn_id: &str, kind: PiStreamKind, events: &dyn TurnEventSink) {
+        for (_, open) in std::mem::take(&mut self.open) {
+            if kind.is_non_empty(&open.content) {
+                emit_turn_event(
+                    events,
+                    turn_id,
+                    kind.end_event(open.stream_id, open.content),
+                );
+            }
+        }
+        self.flushed_prefixes.clear();
+    }
 }
 
 struct ActivePiTurn {
     turn_id: String,
     prompt_rpc_id: String,
     cancel_requested: bool,
+    text_streams: PiStreamBucket,
+    thinking_streams: PiStreamBucket,
+    steer_epoch: u64,
+    post_steer_stream_seq: u64,
     tool_calls: BTreeMap<usize, ActivePiToolCall>,
     emitted_tool_ends: Vec<String>,
     pending_steers: Vec<PendingPiSteer>,
+}
+
+impl ActivePiTurn {
+    fn new(turn_id: String, prompt_rpc_id: String) -> Self {
+        Self {
+            turn_id,
+            prompt_rpc_id,
+            cancel_requested: false,
+            text_streams: PiStreamBucket::new(),
+            thinking_streams: PiStreamBucket::new(),
+            steer_epoch: 0,
+            post_steer_stream_seq: 0,
+            tool_calls: BTreeMap::new(),
+            emitted_tool_ends: Vec::new(),
+            pending_steers: Vec::new(),
+        }
+    }
+
+    fn alloc_stream_id(&mut self, kind: PiStreamKind, index: usize) -> String {
+        let label = kind.label();
+        if self.steer_epoch == 0 {
+            format!("{}-{label}-{index}", self.turn_id)
+        } else {
+            self.post_steer_stream_seq = self.post_steer_stream_seq.saturating_add(1);
+            format!(
+                "{}-{label}-{index}-s{}",
+                self.turn_id, self.post_steer_stream_seq
+            )
+        }
+    }
+
+    fn bucket_mut(&mut self, kind: PiStreamKind) -> &mut PiStreamBucket {
+        match kind {
+            PiStreamKind::Text => &mut self.text_streams,
+            PiStreamKind::Thinking => &mut self.thinking_streams,
+        }
+    }
+
+    fn on_stream_start(&mut self, kind: PiStreamKind, index: usize, events: &dyn TurnEventSink) {
+        let previous = {
+            let bucket = self.bucket_mut(kind);
+            drop(bucket.flushed_prefixes.remove(&index));
+            bucket.open.remove(&index)
+        };
+        if let Some(prev) = previous
+            && kind.is_non_empty(&prev.content)
+        {
+            emit_turn_event(
+                events,
+                &self.turn_id,
+                kind.end_event(prev.stream_id, prev.content),
+            );
+        }
+        let stream_id = self.alloc_stream_id(kind, index);
+        let replaced = self.bucket_mut(kind).open.insert(
+            index,
+            OpenPiStream {
+                stream_id: stream_id.clone(),
+                content: String::new(),
+            },
+        );
+        debug_assert!(replaced.is_none());
+        emit_turn_event(events, &self.turn_id, kind.start_event(stream_id));
+    }
+
+    fn on_stream_delta(
+        &mut self,
+        kind: PiStreamKind,
+        index: usize,
+        delta: String,
+        events: &dyn TurnEventSink,
+    ) {
+        let existing_stream_id = self.bucket_mut(kind).open.get_mut(&index).map(|open| {
+            open.content.push_str(&delta);
+            open.stream_id.clone()
+        });
+        let stream_id = if let Some(stream_id) = existing_stream_id {
+            stream_id
+        } else {
+            if delta.is_empty() {
+                return;
+            }
+            let stream_id = self.alloc_stream_id(kind, index);
+            emit_turn_event(events, &self.turn_id, kind.start_event(stream_id.clone()));
+            let replaced = self.bucket_mut(kind).open.insert(
+                index,
+                OpenPiStream {
+                    stream_id: stream_id.clone(),
+                    content: delta.clone(),
+                },
+            );
+            debug_assert!(replaced.is_none());
+            stream_id
+        };
+        emit_turn_event(events, &self.turn_id, kind.delta_event(stream_id, delta));
+    }
+
+    fn on_stream_end(
+        &mut self,
+        kind: PiStreamKind,
+        index: usize,
+        content: String,
+        events: &dyn TurnEventSink,
+    ) {
+        let (prior, flushed_prefix) = {
+            let bucket = self.bucket_mut(kind);
+            (
+                bucket.open.remove(&index),
+                bucket.flushed_prefixes.remove(&index),
+            )
+        };
+        if let Some(prefix) = flushed_prefix {
+            let stripped = content.strip_prefix(&prefix);
+            if let Some(open) = prior {
+                let final_content = match stripped {
+                    Some(rem) if kind.is_non_empty(rem) => rem.to_owned(),
+                    _ => open.content,
+                };
+                emit_turn_event(
+                    events,
+                    &self.turn_id,
+                    kind.end_event(open.stream_id, final_content),
+                );
+            } else if let Some(rem) = stripped
+                && kind.is_non_empty(rem)
+            {
+                let stream_id = self.alloc_stream_id(kind, index);
+                emit_turn_event(events, &self.turn_id, kind.start_event(stream_id.clone()));
+                emit_turn_event(
+                    events,
+                    &self.turn_id,
+                    kind.end_event(stream_id, rem.to_owned()),
+                );
+            }
+        } else {
+            let stream_id = match prior {
+                Some(open) => open.stream_id,
+                None => self.alloc_stream_id(kind, index),
+            };
+            emit_turn_event(events, &self.turn_id, kind.end_event(stream_id, content));
+        }
+    }
+
+    fn flush_streams_for_steer(&mut self, events: &dyn TurnEventSink) {
+        self.thinking_streams
+            .flush_for_steer(&self.turn_id, PiStreamKind::Thinking, events);
+        self.text_streams
+            .flush_for_steer(&self.turn_id, PiStreamKind::Text, events);
+        self.steer_epoch = self.steer_epoch.saturating_add(1);
+    }
+
+    fn flush_all_open_streams(&mut self, events: &dyn TurnEventSink) {
+        self.thinking_streams
+            .flush_all(&self.turn_id, PiStreamKind::Thinking, events);
+        self.text_streams
+            .flush_all(&self.turn_id, PiStreamKind::Text, events);
+    }
 }
 
 struct PiSessionActor {
@@ -1035,21 +1298,14 @@ impl PiSessionActor {
         let prompt_rpc_id = self.alloc_rpc_id("prompt");
         let cmd = build_prompt_command(prompt_rpc_id.clone(), &request.prompt, prepared);
         self.child.send_json(&cmd)?;
-        self.active_turn = Some(ActivePiTurn {
-            turn_id: request.turn_id,
-            prompt_rpc_id,
-            cancel_requested: false,
-            tool_calls: BTreeMap::new(),
-            emitted_tool_ends: Vec::new(),
-            pending_steers: Vec::new(),
-        });
+        self.active_turn = Some(ActivePiTurn::new(request.turn_id, prompt_rpc_id));
         Ok(())
     }
 
     async fn steer_turn(
         &mut self,
         request: SteerTurnRequest,
-        reply: oneshot::Sender<Result<(), DriverError>>,
+        reply: oneshot::Sender<Result<Option<u64>, DriverError>>,
     ) {
         let can_steer = self
             .active_turn
@@ -1101,14 +1357,7 @@ impl PiSessionActor {
             images: Vec::new(),
         };
         self.child.send_json(&cmd)?;
-        self.active_turn = Some(ActivePiTurn {
-            turn_id: request.turn_id,
-            prompt_rpc_id,
-            cancel_requested: false,
-            tool_calls: BTreeMap::new(),
-            emitted_tool_ends: Vec::new(),
-            pending_steers: Vec::new(),
-        });
+        self.active_turn = Some(ActivePiTurn::new(request.turn_id, prompt_rpc_id));
         Ok(())
     }
 
@@ -1179,11 +1428,19 @@ impl PiSessionActor {
         };
         match incoming.kind.as_str() {
             "response" => {
-                if finish_pi_steer_response(&mut self.orphaned_steers, &incoming)
-                    || self.active_turn.as_mut().is_some_and(|turn| {
-                        finish_pi_steer_response(&mut turn.pending_steers, &incoming)
-                    })
-                {
+                if finish_pi_steer_response(&mut self.orphaned_steers, &incoming, || None) {
+                    return;
+                }
+                let events = self.events.as_ref();
+                if self.active_turn.as_mut().is_some_and(|turn| {
+                    let mut pending = std::mem::take(&mut turn.pending_steers);
+                    let handled = finish_pi_steer_response(&mut pending, &incoming, || {
+                        turn.flush_streams_for_steer(events);
+                        events.current_event_seq(&turn.turn_id)
+                    });
+                    turn.pending_steers = pending;
+                    handled
+                }) {
                     return;
                 }
                 handle_pi_prompt_response(
@@ -1224,6 +1481,7 @@ impl PiSessionActor {
             }
             "agent_settled" => {
                 if let Some(mut turn) = self.active_turn.take() {
+                    turn.flush_all_open_streams(self.events.as_ref());
                     self.orphaned_steers.append(&mut turn.pending_steers);
                     let cancelled = turn.cancel_requested || incoming.aborted == Some(true);
                     emit_turn_event(
@@ -1274,35 +1532,39 @@ impl PiSessionActor {
     }
 
     fn handle_text_or_thinking_event(&mut self, index: usize, event: PiAssistantEvent) {
-        let Some(turn) = &self.active_turn else {
+        let Some(turn) = &mut self.active_turn else {
             return;
         };
-        let mapped = match event.kind.as_str() {
-            "text_start" => HarnessTurnEvent::TextStart {
-                stream_id: format!("{}-text-{index}", turn.turn_id),
-            },
-            "text_delta" => HarnessTurnEvent::TextDelta {
-                stream_id: format!("{}-text-{index}", turn.turn_id),
-                delta: event.delta.unwrap_or_default(),
-            },
-            "text_end" => HarnessTurnEvent::TextEnd {
-                stream_id: format!("{}-text-{index}", turn.turn_id),
-                content: event.content.unwrap_or_default(),
-            },
-            "thinking_start" => HarnessTurnEvent::ThinkingStart {
-                stream_id: format!("{}-thinking-{index}", turn.turn_id),
-            },
-            "thinking_delta" => HarnessTurnEvent::ThinkingDelta {
-                stream_id: format!("{}-thinking-{index}", turn.turn_id),
-                delta: event.delta.unwrap_or_default(),
-            },
-            "thinking_end" => HarnessTurnEvent::ThinkingEnd {
-                stream_id: format!("{}-thinking-{index}", turn.turn_id),
-                content: event.content.unwrap_or_default(),
-            },
-            _ => return,
-        };
-        emit_turn_event(self.events.as_ref(), &turn.turn_id, mapped);
+        let events = self.events.as_ref();
+        match event.kind.as_str() {
+            "text_start" => turn.on_stream_start(PiStreamKind::Text, index, events),
+            "text_delta" => turn.on_stream_delta(
+                PiStreamKind::Text,
+                index,
+                event.delta.unwrap_or_default(),
+                events,
+            ),
+            "text_end" => turn.on_stream_end(
+                PiStreamKind::Text,
+                index,
+                event.content.unwrap_or_default(),
+                events,
+            ),
+            "thinking_start" => turn.on_stream_start(PiStreamKind::Thinking, index, events),
+            "thinking_delta" => turn.on_stream_delta(
+                PiStreamKind::Thinking,
+                index,
+                event.delta.unwrap_or_default(),
+                events,
+            ),
+            "thinking_end" => turn.on_stream_end(
+                PiStreamKind::Thinking,
+                index,
+                event.content.unwrap_or_default(),
+                events,
+            ),
+            _ => {}
+        }
     }
 
     fn handle_toolcall_event(&mut self, index: usize, event: PiAssistantEvent) {
@@ -1482,6 +1744,7 @@ impl PiSessionActor {
     fn fail_active_turn(&mut self, message: String) {
         fail_pi_steers_closed(&mut self.orphaned_steers);
         if let Some(mut turn) = self.active_turn.take() {
+            turn.flush_all_open_streams(self.events.as_ref());
             fail_pi_steers_closed(&mut turn.pending_steers);
             emit_turn_event(
                 self.events.as_ref(),
@@ -1657,7 +1920,6 @@ fn emit_pi_compaction_event(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::os::unix::fs::symlink;
@@ -1696,14 +1958,7 @@ mod tests {
     }
 
     fn new_turn() -> ActivePiTurn {
-        ActivePiTurn {
-            turn_id: String::from("turn-1"),
-            prompt_rpc_id: String::from("prompt-2"),
-            cancel_requested: false,
-            tool_calls: BTreeMap::new(),
-            emitted_tool_ends: Vec::new(),
-            pending_steers: Vec::new(),
-        }
+        ActivePiTurn::new(String::from("turn-1"), String::from("prompt-2"))
     }
 
     fn drain_turn_events(
@@ -2308,6 +2563,76 @@ done
         Ok(script)
     }
 
+    fn assert_pi_steer_split_events(events: &[HarnessTurnEvent]) {
+        assert_eq!(
+            events,
+            &[
+                HarnessTurnEvent::TextDelta {
+                    stream_id: String::from("t-1-text-0"),
+                    delta: String::from("interleaved "),
+                },
+                HarnessTurnEvent::TextEnd {
+                    stream_id: String::from("t-1-text-0"),
+                    content: String::from("working interleaved "),
+                },
+                HarnessTurnEvent::TextStart {
+                    stream_id: String::from("t-1-text-0-s1"),
+                },
+                HarnessTurnEvent::TextDelta {
+                    stream_id: String::from("t-1-text-0-s1"),
+                    delta: String::from("steered"),
+                },
+                HarnessTurnEvent::TextEnd {
+                    stream_id: String::from("t-1-text-0-s1"),
+                    content: String::from("steered"),
+                },
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ]
+        );
+    }
+
+    fn write_fake_pi_steer_flush_script(
+        dir: &std::path::Path,
+    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("fake-pi-steer-flush");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"sessionId":"pi-flush-1"}}\n' "$id"
+      ;;
+    *'"type":"get_commands"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"commands":[]}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"disposition":"started"}}\n' "$id"
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}'
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"plan A"}}'
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":1}}'
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"draft A"}}'
+      ;;
+    *'"type":"steer"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"disposition":"queued"}}\n' "$id"
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"plan A"}}'
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":1,"content":"draft A"}}'
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":0}}'
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"after steer"}}'
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"after steer"}}'
+      printf '%s\n' '{"type":"agent_settled","aborted":false}'
+      ;;
+  esac
+done
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        Ok(script)
+    }
+
     #[tokio::test]
     async fn steer_turn_sends_pi_steer_rpc_without_ending_turn_and_rejects_idle()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2365,6 +2690,14 @@ done
 
         let start_ev = rx.recv().await.ok_or("missing text start")?;
         assert!(matches!(start_ev.event, HarnessTurnEvent::TextStart { .. }));
+        let delta_ev = rx.recv().await.ok_or("missing initial text delta")?;
+        assert_eq!(
+            delta_ev.event,
+            HarnessTurnEvent::TextDelta {
+                stream_id: String::from("t-1-text-0"),
+                delta: String::from("working "),
+            }
+        );
 
         let wrong_turn = started
             .handle
@@ -2376,19 +2709,22 @@ done
             .await;
         assert!(matches!(wrong_turn, Err(DriverError::NoActiveTurn)));
 
-        started
-            .handle
-            .steer_turn(SteerTurnRequest {
-                turn_id: String::from("t-1"),
-                prompt: String::from("adjust plan"),
-                attachments: vec![TurnAttachment {
-                    path: img_path.display().to_string(),
-                    display_name: String::from("pic.png"),
-                    media_type: String::from("image/png"),
-                    size_bytes: 8,
-                }],
-            })
-            .await?;
+        assert_eq!(
+            started
+                .handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-1"),
+                    prompt: String::from("adjust plan"),
+                    attachments: vec![TurnAttachment {
+                        path: img_path.display().to_string(),
+                        display_name: String::from("pic.png"),
+                        media_type: String::from("image/png"),
+                        size_bytes: 8,
+                    }],
+                })
+                .await?,
+            None
+        );
 
         let mut events = Vec::new();
         while let Some(ev) = rx.recv().await {
@@ -2398,14 +2734,7 @@ done
                 break;
             }
         }
-        assert!(events.contains(&HarnessTurnEvent::TextEnd {
-            stream_id: String::from("t-1-text-0"),
-            content: String::from("working interleaved steered"),
-        }));
-        assert_eq!(
-            events.last(),
-            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
-        );
+        assert_pi_steer_split_events(&events);
 
         verify_pi_late_ack_and_cancel_blocks_steer(&started.handle, &mut rx).await?;
 
@@ -2439,13 +2768,16 @@ done
             rx.recv().await.ok_or("missing late text start")?.event,
             HarnessTurnEvent::TextStart { .. }
         ));
-        handle
-            .steer_turn(SteerTurnRequest {
-                turn_id: String::from("t-late"),
-                prompt: String::from("late-ack"),
-                attachments: Vec::new(),
-            })
-            .await?;
+        assert_eq!(
+            handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-late"),
+                    prompt: String::from("late-ack"),
+                    attachments: Vec::new(),
+                })
+                .await?,
+            None
+        );
         while let Some(ev) = rx.recv().await {
             if matches!(
                 ev.event,
@@ -2493,6 +2825,118 @@ done
                 break;
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steer_turn_flushes_open_text_and_thinking_without_duplicating_pi_end_events()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::{SessionStartSpec, SteerTurnRequest, TurnRequest};
+
+        let dir = std::env::temp_dir().join(format!("beamshift-pi-steer-flush-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let script = write_fake_pi_steer_flush_script(&dir)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("pi")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("demo/m1"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            disable_subagents: false,
+            disable_tools: false,
+        };
+        let started = super::start_pi_session(spec, script.into_os_string(), sink, true).await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-flush"),
+                prompt: String::from("go"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        for expected in [
+            HarnessTurnEvent::ThinkingStart {
+                stream_id: String::from("t-flush-thinking-0"),
+            },
+            HarnessTurnEvent::ThinkingDelta {
+                stream_id: String::from("t-flush-thinking-0"),
+                delta: String::from("plan A"),
+            },
+            HarnessTurnEvent::TextStart {
+                stream_id: String::from("t-flush-text-1"),
+            },
+            HarnessTurnEvent::TextDelta {
+                stream_id: String::from("t-flush-text-1"),
+                delta: String::from("draft A"),
+            },
+        ] {
+            assert_eq!(
+                rx.recv().await.ok_or("missing pre-steer event")?.event,
+                expected
+            );
+        }
+
+        let flushed_seq = started
+            .handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-flush"),
+                prompt: String::from("pivot"),
+                attachments: Vec::new(),
+            })
+            .await?;
+        assert_eq!(flushed_seq, None);
+
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let done = matches!(ev.event, HarnessTurnEvent::TurnCompleted { .. });
+            events.push(ev.event);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(
+            events,
+            vec![
+                HarnessTurnEvent::ThinkingEnd {
+                    stream_id: String::from("t-flush-thinking-0"),
+                    content: String::from("plan A"),
+                },
+                HarnessTurnEvent::TextEnd {
+                    stream_id: String::from("t-flush-text-1"),
+                    content: String::from("draft A"),
+                },
+                HarnessTurnEvent::TextStart {
+                    stream_id: String::from("t-flush-text-0-s1"),
+                },
+                HarnessTurnEvent::TextDelta {
+                    stream_id: String::from("t-flush-text-0-s1"),
+                    delta: String::from("after steer"),
+                },
+                HarnessTurnEvent::TextEnd {
+                    stream_id: String::from("t-flush-text-0-s1"),
+                    content: String::from("after steer"),
+                },
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ]
+        );
+
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

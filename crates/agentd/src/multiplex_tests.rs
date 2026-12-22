@@ -366,6 +366,57 @@ async fn run_mock_session(
     drop(exit_guard);
 }
 
+fn handle_steer_during_turn(
+    turn: &ActiveMockTurn,
+    request: &beamshift_harness::SteerTurnRequest,
+    reply: oneshot::Sender<Result<Option<u64>, DriverError>>,
+    events: &Arc<dyn TurnEventSink>,
+) {
+    if turn.turn_id != request.turn_id {
+        reply_oneshot(reply, Err(DriverError::NoActiveTurn));
+        return;
+    }
+    if request.prompt == "flush-before-ack" {
+        events.emit(DriverTurnEvent {
+            turn_id: turn.turn_id.clone(),
+            event: HarnessTurnEvent::TextEnd {
+                stream_id: String::from("s1"),
+                content: format!("start:{}", turn.prompt),
+            },
+        });
+        let flushed_seq = events.current_event_seq(&turn.turn_id);
+        reply_oneshot(reply, Ok(flushed_seq));
+        for event in [
+            HarnessTurnEvent::TextStart {
+                stream_id: String::from("s2"),
+            },
+            HarnessTurnEvent::TextDelta {
+                stream_id: String::from("s2"),
+                delta: String::from("post-steer"),
+            },
+            HarnessTurnEvent::TextEnd {
+                stream_id: String::from("s2"),
+                content: String::from("post-steer"),
+            },
+        ] {
+            events.emit(DriverTurnEvent {
+                turn_id: turn.turn_id.clone(),
+                event,
+            });
+        }
+    } else {
+        let flushed_seq = events.current_event_seq(&turn.turn_id);
+        reply_oneshot(reply, Ok(flushed_seq));
+        events.emit(DriverTurnEvent {
+            turn_id: turn.turn_id.clone(),
+            event: HarnessTurnEvent::TextDelta {
+                stream_id: String::from("s1"),
+                delta: format!("steer:{}", request.prompt),
+            },
+        });
+    }
+}
+
 async fn handle_command_during_turn(
     session_id: &str,
     state: &Arc<DriverSharedState>,
@@ -398,18 +449,7 @@ async fn handle_command_during_turn(
             false
         }
         SessionCommand::SteerTurn { request, reply } => {
-            if turn.turn_id == request.turn_id {
-                reply_oneshot(reply, Ok(()));
-                events.emit(DriverTurnEvent {
-                    turn_id: turn.turn_id.clone(),
-                    event: HarnessTurnEvent::TextDelta {
-                        stream_id: String::from("s1"),
-                        delta: format!("steer:{}", request.prompt),
-                    },
-                });
-            } else {
-                reply_oneshot(reply, Err(DriverError::NoActiveTurn));
-            }
+            handle_steer_during_turn(turn, &request, reply, events);
             *active_turn = Some(ActiveMockTurn {
                 turn_id: std::mem::take(&mut turn.turn_id),
                 prompt: std::mem::take(&mut turn.prompt),
@@ -1816,10 +1856,12 @@ async fn steer_turn_dispatches_out_of_band_during_active_turn_and_rejects_idle()
                 request_id,
                 session_key,
                 turn_id,
+                flushed_event_seq,
             } => {
                 assert_eq!(request_id, "steer-1");
                 assert_eq!(session_key, primary);
                 assert_eq!(turn_id, "turn-1");
+                assert_eq!(flushed_event_seq, Some(1));
                 saw_steered = true;
             }
             AgentdToHost::TurnEvent {
@@ -1926,6 +1968,155 @@ async fn rapid_back_to_back_steers_preserve_fifo_order() -> Result<(), Multiplex
     assert_eq!(deltas, expected);
 
     harness.driver_state.release_turn("turn-fifo")?;
+    loop {
+        if let AgentdToHost::TurnEvent {
+            event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ..
+        } = harness.recv().await?
+        {
+            break;
+        }
+    }
+
+    let state = harness.shutdown().await?;
+    assert_eq!(state.live_count(), 0);
+    Ok(())
+}
+
+async fn assert_post_steer_events(
+    harness: &mut AgentdHarness,
+    expected_turn_id: &str,
+    text_end_seq: u64,
+) -> Result<(), MultiplexTestError> {
+    for (offset, expected_event) in [
+        (
+            1,
+            HarnessTurnEvent::TextStart {
+                stream_id: String::from("s2"),
+            },
+        ),
+        (
+            2,
+            HarnessTurnEvent::TextDelta {
+                stream_id: String::from("s2"),
+                delta: String::from("post-steer"),
+            },
+        ),
+        (
+            3,
+            HarnessTurnEvent::TextEnd {
+                stream_id: String::from("s2"),
+                content: String::from("post-steer"),
+            },
+        ),
+    ] {
+        match harness.recv().await? {
+            AgentdToHost::TurnEvent {
+                turn_id,
+                event_seq,
+                event,
+                ..
+            } => {
+                assert_eq!(turn_id, expected_turn_id);
+                assert_eq!(event_seq, Some(text_end_seq + offset));
+                assert_eq!(event, expected_event);
+            }
+            _ => {
+                return Err(MultiplexTestError::Protocol(
+                    "expected post-steer TurnEvent strictly after TurnSteered",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn steer_turn_reports_flushed_event_seq_covering_flushed_text_end()
+-> Result<(), MultiplexTestError> {
+    let mut harness = AgentdHarness::start().await?;
+    let primary = SessionKey::primary();
+    let sid = start_session_expect_ready(
+        &mut harness,
+        "start-flush",
+        &primary,
+        test_spec("/work/steer-flush", None, false)?,
+    )
+    .await?;
+    assert!(!sid.is_empty());
+
+    send_run_turn(&mut harness, "run-flush", &primary, "turn-flush", "pre").await?;
+    let (mut saw_accepted, mut saw_initial) = (false, false);
+    while !saw_accepted || !saw_initial {
+        match harness.recv().await? {
+            AgentdToHost::TurnAccepted { .. } => saw_accepted = true,
+            AgentdToHost::TurnEvent {
+                event_seq,
+                event: HarnessTurnEvent::TextDelta { delta, .. },
+                ..
+            } if delta == "start:pre" => {
+                assert_eq!(event_seq, Some(1));
+                saw_initial = true;
+            }
+            _ => {
+                return Err(MultiplexTestError::Protocol(
+                    "unexpected message before flush steer",
+                ));
+            }
+        }
+    }
+
+    send_steer_turn(
+        &mut harness,
+        "steer-flush",
+        &primary,
+        "turn-flush",
+        "flush-before-ack",
+    )
+    .await?;
+
+    let first = harness.recv().await?;
+    let text_end_seq = match first {
+        AgentdToHost::TurnEvent {
+            turn_id,
+            event_seq: Some(seq),
+            event: HarnessTurnEvent::TextEnd { stream_id, content },
+            ..
+        } => {
+            assert_eq!(turn_id, "turn-flush");
+            assert_eq!(stream_id, "s1");
+            assert_eq!(content, "start:pre");
+            seq
+        }
+        _ => {
+            return Err(MultiplexTestError::Protocol(
+                "expected flushed TextEnd TurnEvent before TurnSteered",
+            ));
+        }
+    };
+
+    match harness.recv().await? {
+        AgentdToHost::TurnSteered {
+            request_id,
+            session_key,
+            turn_id,
+            flushed_event_seq,
+        } => {
+            assert_eq!(request_id, "steer-flush");
+            assert_eq!(session_key, primary);
+            assert_eq!(turn_id, "turn-flush");
+            assert_eq!(flushed_event_seq, Some(text_end_seq));
+        }
+        _ => {
+            return Err(MultiplexTestError::Protocol(
+                "expected TurnSteered immediately after flushed TextEnd",
+            ));
+        }
+    }
+
+    assert_post_steer_events(&mut harness, "turn-flush", text_end_seq).await?;
+
+    harness.driver_state.release_turn("turn-flush")?;
     loop {
         if let AgentdToHost::TurnEvent {
             event: HarnessTurnEvent::TurnCompleted { cancelled: false },

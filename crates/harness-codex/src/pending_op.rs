@@ -11,7 +11,7 @@ use crate::protocol::{
 };
 
 type CancelReply = oneshot::Sender<Result<(), DriverError>>;
-type SteerReply = oneshot::Sender<Result<(), DriverError>>;
+type SteerReply = oneshot::Sender<Result<Option<u64>, DriverError>>;
 
 struct DeferredSteer {
     input: Vec<CodexUserInput>,
@@ -50,6 +50,7 @@ impl TurnSteerTracker {
         id: &RpcRequestId,
         outcome: &Result<Value, RpcErrorPayload>,
         harness: &HarnessId,
+        on_accepted: impl FnOnce() -> Option<u64>,
     ) -> bool {
         let Some(position) = self
             .in_flight
@@ -60,7 +61,10 @@ impl TurnSteerTracker {
         };
         let pending = self.in_flight.swap_remove(position);
         match outcome {
-            Ok(_) => reply_oneshot(pending.reply, Ok(())),
+            Ok(_) => {
+                let flushed_seq = on_accepted();
+                reply_oneshot(pending.reply, Ok(flushed_seq));
+            }
             Err(err) => {
                 warn!(
                     code = err.code,

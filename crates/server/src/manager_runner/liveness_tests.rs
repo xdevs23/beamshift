@@ -422,6 +422,7 @@ fn active_turn_handle(turn_id: &TurnId) -> (ActiveTurnHandle, watch::Sender<bool
             cancel: CancellationToken::new(),
             cancel_sent: false,
             done_rx,
+            steer_gate: Arc::new(super::SteerCommitGate::new()),
         },
         done_tx,
     )

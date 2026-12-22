@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
+use std::sync::{Arc, Mutex as StdMutex};
 
+use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, SessionKey};
 use beamshift_contracts::HarnessId;
 use beamshift_core::ledger::{
@@ -11,6 +13,7 @@ use beamshift_core::ledger::{
 };
 use beamshift_core::manager_session::{HarnessSessionId, TurnId, TurnReplayCursor};
 use beamshift_ledger::agency::Agency;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -347,17 +350,273 @@ impl TurnStreamState {
     }
 }
 
+#[derive(Debug)]
+#[must_use = "hold SteerCommitLease until the steered user message is committed"]
+pub struct SteerCommitLease {
+    release_tx: Option<oneshot::Sender<()>>,
+}
+
+impl SteerCommitLease {
+    pub(super) fn new(release_tx: oneshot::Sender<()>) -> Self {
+        Self {
+            release_tx: Some(release_tx),
+        }
+    }
+
+    pub(super) fn noop() -> Self {
+        Self { release_tx: None }
+    }
+}
+
+impl Drop for SteerCommitLease {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release_tx.take()
+            && tx.send(()).is_err()
+        {
+            debug!("turn stream stopped before steer commit lease released");
+        }
+    }
+}
+
+struct PendingSteerBarrier {
+    after_seq: u64,
+    reached_tx: oneshot::Sender<oneshot::Sender<()>>,
+}
+
+struct SteerCommitGateState {
+    processed_event_seq: u64,
+    closed: bool,
+    barriers: Vec<PendingSteerBarrier>,
+}
+
+pub(super) struct SteerCommitGate {
+    state: StdMutex<SteerCommitGateState>,
+    notify: Notify,
+}
+
+impl SteerCommitGate {
+    pub(super) fn new() -> Self {
+        Self {
+            state: StdMutex::new(SteerCommitGateState {
+                processed_event_seq: 0,
+                closed: false,
+                barriers: Vec::new(),
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(super) fn register_barrier(
+        &self,
+        after_seq: u64,
+        reached_tx: oneshot::Sender<oneshot::Sender<()>>,
+    ) {
+        let should_notify = {
+            let mut state = lock_unpoison(&self.state);
+            if state.closed {
+                false
+            } else {
+                let ready = after_seq <= state.processed_event_seq;
+                state.barriers.push(PendingSteerBarrier {
+                    after_seq,
+                    reached_tx,
+                });
+                ready
+            }
+        };
+        if should_notify {
+            self.notify.notify_one();
+        }
+    }
+
+    pub(super) fn advance_processed_seq(&self, seq: u64) {
+        let should_notify = {
+            let mut state = lock_unpoison(&self.state);
+            if seq > state.processed_event_seq {
+                state.processed_event_seq = seq;
+                debug!(event_seq = seq, "advanced processed manager turn event seq");
+                state
+                    .barriers
+                    .iter()
+                    .any(|barrier| barrier.after_seq <= state.processed_event_seq)
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.notify.notify_one();
+        }
+    }
+
+    pub(super) fn close(&self) {
+        let drained = {
+            let mut state = lock_unpoison(&self.state);
+            state.closed = true;
+            std::mem::take(&mut state.barriers)
+        };
+        drop(drained);
+        self.notify.notify_waiters();
+    }
+
+    fn has_reached_barrier(&self) -> bool {
+        let state = lock_unpoison(&self.state);
+        state
+            .barriers
+            .iter()
+            .any(|barrier| barrier.after_seq <= state.processed_event_seq)
+    }
+
+    fn take_ready_barriers(&self, incoming_event_seq: Option<u64>) -> Vec<PendingSteerBarrier> {
+        let mut state = lock_unpoison(&self.state);
+        let processed = state.processed_event_seq;
+        let mut ready = Vec::new();
+        let mut remaining = Vec::new();
+        for barrier in std::mem::take(&mut state.barriers) {
+            let is_ready = barrier.after_seq <= processed
+                || incoming_event_seq.is_some_and(|seq| barrier.after_seq < seq);
+            if is_ready {
+                ready.push(barrier);
+            } else {
+                remaining.push(barrier);
+            }
+        }
+        state.barriers = remaining;
+        ready
+    }
+
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
+
+pub(super) struct ActiveSteerCommitGate {
+    gate: Arc<SteerCommitGate>,
+}
+
+impl ActiveSteerCommitGate {
+    pub(super) fn new(gate: Arc<SteerCommitGate>) -> Self {
+        Self { gate }
+    }
+
+    pub(super) fn gate(&self) -> &SteerCommitGate {
+        &self.gate
+    }
+
+    pub(super) fn shared(&self) -> &Arc<SteerCommitGate> {
+        &self.gate
+    }
+}
+
+impl Drop for ActiveSteerCommitGate {
+    fn drop(&mut self) {
+        self.gate.close();
+    }
+}
+
+enum BarrierWaitOutcome {
+    Continue,
+    Cancelled,
+    Detached,
+}
+
+enum NextTurnEvent {
+    Event(SequencedTurnEvent),
+    Cancelled,
+    Detached,
+    Closed,
+}
+
 impl ManagerRunner {
+    async fn wait_for_steer_barriers(
+        &self,
+        steer_gate: &SteerCommitGate,
+        incoming_event_seq: Option<u64>,
+        turn_cancel: &CancellationToken,
+    ) -> BarrierWaitOutcome {
+        loop {
+            let ready = steer_gate.take_ready_barriers(incoming_event_seq);
+            if ready.is_empty() {
+                return BarrierWaitOutcome::Continue;
+            }
+            for barrier in ready {
+                let (release_tx, release_rx) = oneshot::channel();
+                if barrier.reached_tx.send(release_tx).is_err() {
+                    debug!("steer caller stopped waiting before commit barrier was reached");
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    () = turn_cancel.cancelled() => return BarrierWaitOutcome::Cancelled,
+                    () = self.detach_signal.cancelled() => return BarrierWaitOutcome::Detached,
+                    release_outcome = release_rx => {
+                        if let Err(err) = release_outcome {
+                            debug!(%err, "steer commit lease dropped without sending release");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn next_turn_stream_event(
+        &self,
+        started: &mut StartedTurn,
+        steer_gate: &SteerCommitGate,
+        turn_cancel: &CancellationToken,
+    ) -> NextTurnEvent {
+        loop {
+            match self
+                .wait_for_steer_barriers(steer_gate, None, turn_cancel)
+                .await
+            {
+                BarrierWaitOutcome::Continue => {}
+                BarrierWaitOutcome::Cancelled => return NextTurnEvent::Cancelled,
+                BarrierWaitOutcome::Detached => return NextTurnEvent::Detached,
+            }
+            let notified = steer_gate.notified();
+            tokio::pin!(notified);
+            if notified.as_mut().enable() || steer_gate.has_reached_barrier() {
+                continue;
+            }
+            let next_event = tokio::select! {
+                biased;
+                () = turn_cancel.cancelled() => return NextTurnEvent::Cancelled,
+                () = self.detach_signal.cancelled() => return NextTurnEvent::Detached,
+                () = &mut notified => continue,
+                event = started.event_rx.recv() => event,
+            };
+            let Some(sequenced) = next_event else {
+                return NextTurnEvent::Closed;
+            };
+            match self
+                .wait_for_steer_barriers(steer_gate, sequenced.event_seq, turn_cancel)
+                .await
+            {
+                BarrierWaitOutcome::Continue => return NextTurnEvent::Event(sequenced),
+                BarrierWaitOutcome::Cancelled => return NextTurnEvent::Cancelled,
+                BarrierWaitOutcome::Detached => return NextTurnEvent::Detached,
+            }
+        }
+    }
+
     pub(super) async fn stream_turn_events(
         &self,
         conv_id: ConversationId,
         turn_id: &TurnId,
         started: StartedTurn,
         turn_cancel: &CancellationToken,
+        steer_gate: &Arc<SteerCommitGate>,
     ) -> TurnStreamOutcome {
         let initial_state = TurnStreamState::for_turn(started.dispatch_kind);
-        self.stream_turn_events_with_state(conv_id, turn_id, started, initial_state, turn_cancel)
-            .await
+        self.stream_turn_events_with_state(
+            conv_id,
+            turn_id,
+            started,
+            initial_state,
+            turn_cancel,
+            steer_gate,
+        )
+        .await
     }
 
     pub(super) async fn stream_turn_events_with_state(
@@ -367,32 +626,39 @@ impl ManagerRunner {
         mut started: StartedTurn,
         mut state: TurnStreamState,
         turn_cancel: &CancellationToken,
+        steer_gate: &Arc<SteerCommitGate>,
     ) -> TurnStreamOutcome {
+        let active_gate = ActiveSteerCommitGate::new(Arc::clone(steer_gate));
         loop {
-            let next_event = tokio::select! {
-                biased;
-                () = turn_cancel.cancelled() => {
+            let SequencedTurnEvent { event_seq, event } = match self
+                .next_turn_stream_event(&mut started, active_gate.gate(), turn_cancel)
+                .await
+            {
+                NextTurnEvent::Event(sequenced) => sequenced,
+                NextTurnEvent::Cancelled => {
                     self.abort_cancelled_turn(conv_id, turn_id, started.lease.peer_id);
                     break;
                 }
-                () = self.detach_signal.cancelled() => {
-                    self.agentd
-                        .unsubscribe_turn(started.lease.peer_id, &SessionKey::primary(), turn_id);
+                NextTurnEvent::Detached => {
+                    self.agentd.unsubscribe_turn(
+                        started.lease.peer_id,
+                        &SessionKey::primary(),
+                        turn_id,
+                    );
                     return TurnStreamOutcome::DetachedForShutdown;
                 }
-                event = started.event_rx.recv() => event,
-            };
-            let Some(SequencedTurnEvent { event_seq, event }) = next_event else {
-                if self.detach_signal.is_cancelled() && !turn_cancel.is_cancelled() {
-                    return TurnStreamOutcome::DetachedForShutdown;
+                NextTurnEvent::Closed => {
+                    if self.detach_signal.is_cancelled() && !turn_cancel.is_cancelled() {
+                        return TurnStreamOutcome::DetachedForShutdown;
+                    }
+                    self.forget_peer_session(started.lease.peer_id);
+                    if !turn_cancel.is_cancelled() {
+                        state.stop_reason = TurnStopReason::Failed(String::from(
+                            "Manager agent connection closed before the turn completed.",
+                        ));
+                    }
+                    break;
                 }
-                self.forget_peer_session(started.lease.peer_id);
-                if !turn_cancel.is_cancelled() {
-                    state.stop_reason = TurnStopReason::Failed(String::from(
-                        "Manager agent connection closed before the turn completed.",
-                    ));
-                }
-                break;
             };
             match event {
                 HarnessTurnEvent::TurnCompleted { cancelled } => {
@@ -403,6 +669,7 @@ impl ManagerRunner {
                     };
                     if let Some(seq) = event_seq {
                         state.last_event_seq = state.last_event_seq.max(seq);
+                        active_gate.gate().advance_processed_seq(seq);
                     }
                     state.terminal_event_seq = event_seq;
                     break;
@@ -412,6 +679,7 @@ impl ManagerRunner {
                     state.stop_reason = TurnStopReason::Failed(message);
                     if let Some(seq) = event_seq {
                         state.last_event_seq = state.last_event_seq.max(seq);
+                        active_gate.gate().advance_processed_seq(seq);
                     }
                     state.terminal_event_seq = event_seq;
                     break;
@@ -432,14 +700,17 @@ impl ManagerRunner {
                             turn_cursor,
                         )
                         .await;
-                    if committed && let Some(seq) = event_seq {
-                        state.last_event_seq = state.last_event_seq.max(seq);
-                        self.agentd.ack_turn_events_nowait(
-                            started.lease.peer_id,
-                            &SessionKey::primary(),
-                            turn_id,
-                            seq,
-                        );
+                    if let Some(seq) = event_seq {
+                        if committed {
+                            state.last_event_seq = state.last_event_seq.max(seq);
+                            self.agentd.ack_turn_events_nowait(
+                                started.lease.peer_id,
+                                &SessionKey::primary(),
+                                turn_id,
+                                seq,
+                            );
+                        }
+                        active_gate.gate().advance_processed_seq(seq);
                     }
                 }
             }

@@ -394,7 +394,7 @@ impl CodexSessionActor {
     async fn steer_turn(
         &mut self,
         request: SteerTurnRequest,
-        reply: oneshot::Sender<Result<(), DriverError>>,
+        reply: oneshot::Sender<Result<Option<u64>, DriverError>>,
     ) {
         let can_steer = self
             .active_turn
@@ -615,16 +615,14 @@ impl CodexSessionActor {
 
         if self
             .orphaned_steers
-            .finish_steer_rpc(id, &outcome, &self.spec.harness)
+            .finish_steer_rpc(id, &outcome, &self.spec.harness, || None)
         {
             return;
         }
 
         if let Some(turn) = self.active_turn.as_mut()
             && (turn.cancels.finish_interrupt_rpc(id, &outcome)
-                || turn
-                    .steers
-                    .finish_steer_rpc(id, &outcome, &self.spec.harness))
+                || turn.finish_steer_rpc(id, &outcome, &self.spec.harness, self.events.as_ref()))
         {
             return;
         }

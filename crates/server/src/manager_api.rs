@@ -1276,7 +1276,7 @@ async fn try_send_direct_steer(
             .steer_active_turn(conv_id, &trimmed, &stored_attachments)
             .await
         {
-            Ok(()) => {
+            Ok(commit_lease) => {
                 if let Some(materialized) = prepared {
                     materialized.commit();
                 }
@@ -1292,7 +1292,9 @@ async fn try_send_direct_steer(
                         queued: false,
                     })
                 })
-                .await?;
+                .await;
+                drop(commit_lease);
+                let response = response?;
                 task_context
                     .manager_vms
                     .record_conversation_access_binding(conv_id, role_id, Some(link_id))
@@ -2028,7 +2030,7 @@ async fn steer_queued_message_for_kind(
             .await;
 
         match outcome {
-            Ok(()) => {
+            Ok(commit_lease) => {
                 let project_id_for_cas = project_id.clone();
                 let materialized = run_storage(&context.store, move |store| {
                     materialize_steered_queued_cas(
@@ -2040,6 +2042,7 @@ async fn steer_queued_message_for_kind(
                     )
                 })
                 .await;
+                drop(commit_lease);
                 context
                     .bus
                     .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
@@ -6954,6 +6957,7 @@ mod session_routes_tests {
     use std::error::Error;
     use std::fmt;
     use std::fs;
+    use std::io;
     use std::net::SocketAddr;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -7246,6 +7250,8 @@ mod session_routes_tests {
     struct SessionRouteFixture {
         dir: TempDirGuard,
         store: Arc<SqliteStore>,
+        bus: Arc<ChangeHub>,
+        agentd: Arc<AgentdBroker>,
         manager_runner: Arc<ManagerRunner>,
         guest_credentials: Arc<GuestCredentials>,
         shutdown: CancellationToken,
@@ -7254,11 +7260,13 @@ mod session_routes_tests {
         addr: SocketAddr,
         cookie: String,
         server_task: JoinHandle<()>,
+        change_bridge_task: JoinHandle<()>,
         daemon_task: JoinHandle<()>,
     }
 
     struct TestContextParts {
         context: Arc<ServerContext>,
+        tabs_changed: beamshift_ledger::reactivity::DeferSignal,
         guest_credentials: Arc<GuestCredentials>,
         mem_tx: watch::Sender<Option<crate::dashboard::HostMemorySample>>,
         wake_rx: mpsc::UnboundedReceiver<beamshift_core::ledger::ConversationId>,
@@ -7349,8 +7357,7 @@ mod session_routes_tests {
         shutdown: CancellationToken,
     ) -> Result<TestContextParts, SessionRouteTestError> {
         let harnesses = test_harness_policy()?;
-        let (bus, defer_signal) = ChangeHub::new();
-        drop(defer_signal);
+        let (bus, tabs_changed) = ChangeHub::new();
         let bus = Arc::new(bus);
         let guest_credentials =
             Arc::new(GuestCredentials::start(data_dir.join("guest-credentials")).await?);
@@ -7413,6 +7420,7 @@ mod session_routes_tests {
         });
         Ok(TestContextParts {
             context,
+            tabs_changed,
             guest_credentials,
             mem_tx: runtime.mem_tx,
             wake_rx: runtime.wake_rx,
@@ -7448,7 +7456,28 @@ mod session_routes_tests {
             let parts =
                 build_test_server_context(&dir.path, Arc::clone(&store), daemon, shutdown.clone())
                     .await?;
+            let bus = Arc::clone(&parts.context.bus);
+            let agentd = Arc::clone(&parts.context.agentd);
             let manager_runner = Arc::clone(&parts.context.manager_runner);
+            let committed = store.change_log().consumer();
+            let voice_changes = parts.context.voice.subscribe_model_install_changes();
+            let sockets_for_bridge = Arc::clone(&parts.context.session_sockets);
+            let store_for_bridge = Arc::clone(&store);
+            let bus_for_bridge = Arc::clone(&bus);
+            let bridge_shutdown = shutdown.clone();
+            let tabs_changed = parts.tabs_changed;
+            let change_bridge_task = tokio::spawn(async move {
+                crate::change_bridge::run(
+                    store_for_bridge,
+                    committed,
+                    tabs_changed,
+                    voice_changes,
+                    sockets_for_bridge,
+                    &bus_for_bridge,
+                    bridge_shutdown,
+                )
+                .await;
+            });
             let app = build_router(parts.context);
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
@@ -7462,6 +7491,8 @@ mod session_routes_tests {
             Ok(Self {
                 dir,
                 store,
+                bus,
+                agentd,
                 manager_runner,
                 guest_credentials: parts.guest_credentials,
                 shutdown,
@@ -7470,6 +7501,7 @@ mod session_routes_tests {
                 addr,
                 cookie,
                 server_task,
+                change_bridge_task,
                 daemon_task,
             })
         }
@@ -7567,6 +7599,7 @@ mod session_routes_tests {
             drop(self.mem_tx);
             drop(self.wake_rx);
             assert!(self.server_task.await.is_ok());
+            assert!(self.change_bridge_task.await.is_ok());
             assert!(self.daemon_task.await.is_ok());
             if let Ok(creds) = Arc::try_unwrap(self.guest_credentials) {
                 creds.shutdown().await;
@@ -8371,6 +8404,446 @@ mod session_routes_tests {
             (StatusCode::CONFLICT, "turn_cancelled")
         );
 
+        fx.finish().await;
+        Ok(())
+    }
+
+    async fn connect_fake_steer_agentd_peer(
+        fx: &SessionRouteFixture,
+        conv_id: beamshift_core::ledger::ConversationId,
+        turn_id: &str,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        SessionRouteTestError,
+    > {
+        use axum::http::HeaderValue;
+        use axum::http::header::AUTHORIZATION;
+        use beamshift_agent_protocol::{
+            AGENT_PROTOCOL_VERSION, AgentCapability, AgentdClientConfig, AgentdToHost,
+            LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
+        };
+        use futures_util::SinkExt;
+        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let token_path = fx
+            .agentd
+            .provision_conversation(conv_id)
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let cfg: AgentdClientConfig = serde_json::from_slice(&fs::read(token_path)?)?;
+        let mut ws_req = format!("ws://{}/api/agentd/connect", fx.addr)
+            .into_client_request()
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let auth_header = HeaderValue::from_str(&format!("Bearer {}", cfg.token.as_str()))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        drop(ws_req.headers_mut().insert(AUTHORIZATION, auth_header));
+        let (mut ws, _) = connect_async(ws_req)
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?;
+
+        let hello = AgentdToHost::Hello {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            capabilities: AgentCapability::ALL
+                .into_iter()
+                .map(|cap| cap.as_str().to_owned())
+                .collect(),
+        };
+        ws.send(WsMessage::Text(serde_json::to_string(&hello)?.into()))
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?;
+
+        let snapshot = AgentdToHost::ActiveSessionsSnapshot {
+            sessions: vec![LiveSessionSnapshot {
+                session_key: SessionKey::primary(),
+                session_id: String::from("sess-steer-e2e"),
+                harness: HarnessId::parse("pi")?,
+                commands: Vec::new(),
+                active_turn: Some(LiveTurnSnapshot {
+                    turn_id: turn_id.to_owned(),
+                    completed: false,
+                    first_available_seq: 1,
+                    last_seq: 2,
+                    buffered_count: 2,
+                }),
+                completed_unacked_turns: Vec::new(),
+            }],
+        };
+        ws.send(WsMessage::Text(serde_json::to_string(&snapshot)?.into()))
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        Ok(ws)
+    }
+
+    async fn wait_for_streaming_tail_text(
+        store: &SqliteStore,
+        bus_rx: &mut mpsc::Receiver<
+            beamshift_ledger::bus::PushEnvelope<beamshift_core::change::ChangeSignal>,
+        >,
+        conv_id: beamshift_core::ledger::ConversationId,
+        expected_content: &str,
+    ) -> Result<(), SessionRouteTestError> {
+        use beamshift_core::ledger::LedgerStore;
+
+        loop {
+            let tails = store.list_streaming_tails(conv_id)?;
+            if tails.iter().any(|tail| tail.content == expected_content) {
+                return Ok(());
+            }
+            if bus_rx.recv().await.is_none() {
+                return Err(SessionRouteTestError::Io(io::Error::other(
+                    "change bus closed before streaming tail reached expected content",
+                )));
+            }
+        }
+    }
+
+    async fn wait_for_turn_idle(
+        runner: &ManagerRunner,
+        bus_rx: &mut mpsc::Receiver<
+            beamshift_ledger::bus::PushEnvelope<beamshift_core::change::ChangeSignal>,
+        >,
+        conv_id: beamshift_core::ledger::ConversationId,
+    ) -> Result<(), SessionRouteTestError> {
+        while runner.has_in_flight_turn(conv_id) {
+            if bus_rx.recv().await.is_none() {
+                return Err(SessionRouteTestError::Io(io::Error::other(
+                    "change bus closed before manager turn became idle",
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    type FakeAgentdWs = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn send_agentd_messages(
+        ws: &mut FakeAgentdWs,
+        messages: &[beamshift_agent_protocol::AgentdToHost],
+    ) -> Result<(), io::Error> {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        for msg in messages {
+            let encoded = serde_json::to_string(msg).map_err(io::Error::other)?;
+            ws.send(WsMessage::Text(encoded.into()))
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    async fn next_host_command(
+        ws: &mut FakeAgentdWs,
+        context: &'static str,
+    ) -> Result<beamshift_agent_protocol::HostToAgentd, io::Error> {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        while let Some(frame) = ws.next().await {
+            let WsMessage::Text(text) = frame.map_err(|err| io::Error::other(err.to_string()))?
+            else {
+                continue;
+            };
+            return serde_json::from_str(text.as_str()).map_err(io::Error::other);
+        }
+        Err(io::Error::other(context))
+    }
+
+    async fn send_post_steer_completion(
+        ws: &mut FakeAgentdWs,
+        expected_turn: String,
+    ) -> Result<(), io::Error> {
+        use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, SessionKey};
+
+        send_agentd_messages(
+            ws,
+            &[
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: expected_turn.clone(),
+                    event_seq: Some(4),
+                    event: HarnessTurnEvent::TextStart {
+                        stream_id: String::from("s2"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: expected_turn.clone(),
+                    event_seq: Some(5),
+                    event: HarnessTurnEvent::TextDelta {
+                        stream_id: String::from("s2"),
+                        delta: String::from("post-steer reply"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: expected_turn.clone(),
+                    event_seq: Some(6),
+                    event: HarnessTurnEvent::TextEnd {
+                        stream_id: String::from("s2"),
+                        content: String::from("post-steer reply"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: SessionKey::primary(),
+                    turn_id: expected_turn,
+                    event_seq: Some(7),
+                    event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+                },
+            ],
+        )
+        .await
+    }
+
+    async fn run_fake_steer_peer_script(
+        mut ws: FakeAgentdWs,
+        expected_turn: String,
+        expected_prompt: String,
+    ) -> Result<(), io::Error> {
+        use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, HostToAgentd};
+
+        let (resume_req_id, resume_key) = loop {
+            if let HostToAgentd::ResumeTurnStream {
+                request_id,
+                session_key,
+                turn_id,
+                ..
+            } = next_host_command(&mut ws, "ws closed before resume_turn_stream").await?
+            {
+                assert_eq!(turn_id, expected_turn);
+                break (request_id, session_key);
+            }
+        };
+        send_agentd_messages(
+            &mut ws,
+            &[
+                AgentdToHost::TurnAccepted {
+                    request_id: resume_req_id,
+                    session_key: resume_key.clone(),
+                    turn_id: expected_turn.clone(),
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key.clone(),
+                    turn_id: expected_turn.clone(),
+                    event_seq: Some(1),
+                    event: HarnessTurnEvent::TextStart {
+                        stream_id: String::from("s1"),
+                    },
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key,
+                    turn_id: expected_turn.clone(),
+                    event_seq: Some(2),
+                    event: HarnessTurnEvent::TextDelta {
+                        stream_id: String::from("s1"),
+                        delta: String::from("pre-steer reply"),
+                    },
+                },
+            ],
+        )
+        .await?;
+
+        let (steer_req_id, steer_key) = loop {
+            if let HostToAgentd::SteerTurn {
+                request_id,
+                session_key,
+                turn_id,
+                prompt,
+                ..
+            } = next_host_command(&mut ws, "ws closed before steer_turn").await?
+            {
+                assert_eq!(turn_id, expected_turn);
+                assert_eq!(prompt, expected_prompt);
+                break (request_id, session_key);
+            }
+        };
+        send_agentd_messages(
+            &mut ws,
+            &[
+                AgentdToHost::TurnEvent {
+                    session_key: steer_key.clone(),
+                    turn_id: expected_turn.clone(),
+                    event_seq: Some(3),
+                    event: HarnessTurnEvent::TextEnd {
+                        stream_id: String::from("s1"),
+                        content: String::from("pre-steer reply"),
+                    },
+                },
+                AgentdToHost::TurnSteered {
+                    request_id: steer_req_id,
+                    session_key: steer_key,
+                    turn_id: expected_turn.clone(),
+                    flushed_event_seq: Some(3),
+                },
+            ],
+        )
+        .await?;
+
+        send_post_steer_completion(&mut ws, expected_turn.clone()).await?;
+        loop {
+            if let HostToAgentd::AckTurnEvents {
+                turn_id,
+                through_seq,
+                ..
+            } = next_host_command(&mut ws, "ws closed before final ack_turn_events").await?
+                && turn_id == expected_turn
+                && through_seq >= 7
+            {
+                break;
+            }
+        }
+        if let Err(err) = ws.close(None).await {
+            tracing::debug!(%err, "fake steer peer ws close ended with error");
+        }
+        Ok(())
+    }
+
+    fn visible_text_blocks(
+        store: &SqliteStore,
+        conv_id: beamshift_core::ledger::ConversationId,
+    ) -> Result<Vec<(beamshift_core::ledger::Role, String)>, SessionRouteTestError> {
+        use beamshift_core::ledger::{BlockPayload, LedgerStore};
+
+        Ok(store
+            .list_blocks(conv_id)?
+            .into_iter()
+            .filter(|block| block.frontend_visible)
+            .filter_map(|block| match block.payload {
+                BlockPayload::Text { role, content, .. } => Some((role, content)),
+                _ => None,
+            })
+            .collect())
+    }
+
+    async fn drive_steer_e2e_turn(
+        fx: &SessionRouteFixture,
+        conv_id: beamshift_core::ledger::ConversationId,
+        turn_id: &str,
+        expected_steer_prompt: &str,
+        trigger_steer: impl std::future::Future<Output = Result<(), SessionRouteTestError>>,
+    ) -> Result<(), SessionRouteTestError> {
+        use beamshift_core::ledger::{LedgerStore, Role};
+
+        let (mut bus_rx, attach) = fx.bus.attach(None);
+        assert!(matches!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { .. }
+        ));
+        let ws = connect_fake_steer_agentd_peer(fx, conv_id, turn_id).await?;
+        let peer_task = tokio::spawn(run_fake_steer_peer_script(
+            ws,
+            turn_id.to_owned(),
+            expected_steer_prompt.to_owned(),
+        ));
+
+        wait_for_streaming_tail_text(&fx.store, &mut bus_rx, conv_id, "pre-steer reply").await?;
+        assert_eq!(
+            visible_text_blocks(&fx.store, conv_id)?,
+            vec![(Role::User, String::from("initial question"))]
+        );
+
+        trigger_steer.await?;
+
+        peer_task.await??;
+        wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv_id).await?;
+
+        assert!(fx.store.list_streaming_tails(conv_id)?.is_empty());
+        assert_eq!(
+            visible_text_blocks(&fx.store, conv_id)?,
+            vec![
+                (Role::User, String::from("initial question")),
+                (Role::Assistant, String::from("pre-steer reply")),
+                (Role::User, expected_steer_prompt.to_owned()),
+                (Role::Assistant, String::from("post-steer reply")),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_and_queued_steer_preserve_pre_steer_assistant_order_without_stranded_tails()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_core::ledger::{BlockPayload, ConversationKind, LedgerStore, NewBlock, Role};
+
+        let fx = SessionRouteFixture::new("beamshift-http-steer-order").await?;
+        let (project, _) = fx.create_managed_project("proj-steer-order", "main")?;
+
+        let direct_conv =
+            fx.store
+                .create_conversation_for_kind(&project.id, ConversationKind::Manager, None)?;
+        let direct_ids = fx.store.append_blocks(
+            direct_conv.id,
+            &[NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("initial question"),
+                queued_from: None,
+            })],
+        )?;
+        assert_eq!(direct_ids.len(), 1);
+
+        let direct_path = format!("/api/projects/{}/manager/messages", project.id.as_str());
+        let direct_body = format!(
+            r#"{{"conversation_id":{},"content":"direct steer","delivery_mode":"steer"}}"#,
+            direct_conv.id.as_i64()
+        );
+        drive_steer_e2e_turn(
+            &fx,
+            direct_conv.id,
+            "turn-direct-steer",
+            "direct steer",
+            async {
+                let (status, body) = fx.request("POST", &direct_path, Some(&direct_body)).await?;
+                assert_eq!(status, StatusCode::CREATED, "unexpected body: {body}");
+                Ok(())
+            },
+        )
+        .await?;
+
+        let queued_conv =
+            fx.store
+                .create_conversation_for_kind(&project.id, ConversationKind::Manager, None)?;
+        let queued_ids = fx.store.append_blocks(
+            queued_conv.id,
+            &[
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("initial question"),
+                    queued_from: None,
+                }),
+                NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                    content: String::from("queued steer"),
+                    attachments: Vec::new(),
+                }),
+            ],
+        )?;
+        let queued_block_id = queued_ids[1];
+        let queued_path = format!(
+            "/api/projects/{}/manager/conversations/{}/queue/{}/steer",
+            project.id.as_str(),
+            queued_conv.id.as_i64(),
+            queued_block_id.as_i64()
+        );
+        drive_steer_e2e_turn(
+            &fx,
+            queued_conv.id,
+            "turn-queued-steer",
+            "queued steer",
+            async {
+                let (status, body) = fx.request("POST", &queued_path, None).await?;
+                assert_eq!(status, StatusCode::NO_CONTENT, "unexpected body: {body}");
+                Ok(())
+            },
+        )
+        .await?;
+
+        fx.agentd.shutdown();
+        fx.manager_runner.shutdown().await;
         fx.finish().await;
         Ok(())
     }

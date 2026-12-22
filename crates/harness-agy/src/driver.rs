@@ -1888,7 +1888,7 @@ impl AgySessionActor {
         Ok(())
     }
 
-    async fn steer_turn(&mut self, request: SteerTurnRequest) -> Result<(), DriverError> {
+    async fn steer_turn(&mut self, request: SteerTurnRequest) -> Result<Option<u64>, DriverError> {
         let can_steer = self
             .active_turn
             .as_ref()
@@ -1917,13 +1917,17 @@ impl AgySessionActor {
             prepared,
         );
         self.child.send_json(&prompt_req)?;
-        if let Some(turn) = self.active_turn.as_mut() {
+        let flushed_seq = if let Some(turn) = self.active_turn.as_mut() {
             let inserted = turn.in_flight_prompt_rpc_ids.insert(steer_rpc_id);
             debug_assert!(inserted);
             let inserted_steer = turn.steered_prompt_rpc_ids.insert(steer_rpc_id);
             debug_assert!(inserted_steer);
-        }
-        Ok(())
+            turn.flush_stream(self.events.as_ref());
+            self.events.current_event_seq(&turn.turn_id)
+        } else {
+            None
+        };
+        Ok(flushed_seq)
     }
 
     async fn start_command(&mut self, request: SlashCommandRequest) -> Result<(), DriverError> {
@@ -3793,14 +3797,61 @@ done
                 .await,
             Err(DriverError::NoActiveTurn)
         ));
-        handle
-            .steer_turn(SteerTurnRequest {
-                turn_id: String::from(turn_id),
-                prompt: String::from(steer_prompt),
-                attachments,
-            })
-            .await?;
+        assert_eq!(
+            handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from(turn_id),
+                    prompt: String::from(steer_prompt),
+                    attachments,
+                })
+                .await?,
+            None
+        );
         Ok(collect_agy_turn_events(rx).await)
+    }
+
+    fn assert_agy_steer_split(
+        events: &[beamshift_agent_protocol::HarnessTurnEvent],
+        pre_stream_id: &str,
+        pre_content: &str,
+        post_stream_id: &str,
+        post_content: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+
+        let pre_end = events
+            .iter()
+            .position(|ev| {
+                ev == &HarnessTurnEvent::TextEnd {
+                    stream_id: pre_stream_id.to_owned(),
+                    content: pre_content.to_owned(),
+                }
+            })
+            .ok_or("missing pre-steer TextEnd")?;
+        let post_start = events
+            .iter()
+            .position(|ev| {
+                ev == &HarnessTurnEvent::TextStart {
+                    stream_id: post_stream_id.to_owned(),
+                }
+            })
+            .ok_or("missing post-steer TextStart")?;
+        let post_end = events
+            .iter()
+            .position(|ev| {
+                ev == &HarnessTurnEvent::TextEnd {
+                    stream_id: post_stream_id.to_owned(),
+                    content: post_content.to_owned(),
+                }
+            })
+            .ok_or("missing post-steer TextEnd")?;
+        assert!(pre_end < post_start);
+        assert!(post_start < post_end);
+        assert_eq!(
+            events.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -3808,7 +3859,7 @@ done
     -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::Arc;
 
-        use beamshift_agent_protocol::{HarnessTurnEvent, TurnAttachment};
+        use beamshift_agent_protocol::TurnAttachment;
         use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
         use beamshift_harness::{
             DriverError, ImagePromptSupport, SessionStartSpec, SteerTurnRequest, TurnEventSink,
@@ -3873,14 +3924,13 @@ done
             }],
         )
         .await?;
-        assert!(events1.contains(&HarnessTurnEvent::TextEnd {
-            stream_id: String::from("t-1-text-1"),
-            content: String::from("working steered-1"),
-        }));
-        assert_eq!(
-            events1.last(),
-            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
-        );
+        assert_agy_steer_split(
+            &events1,
+            "t-1-text-1",
+            "working ",
+            "t-1-text-2",
+            "steered-1",
+        )?;
 
         let events2 = run_agy_turn_and_steer(
             &started.handle,
@@ -3891,14 +3941,7 @@ done
             Vec::new(),
         )
         .await?;
-        assert!(events2.contains(&HarnessTurnEvent::TextEnd {
-            stream_id: String::from("t-2-text-1"),
-            content: String::from("phase1 phase2"),
-        }));
-        assert_eq!(
-            events2.last(),
-            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
-        );
+        assert_agy_steer_split(&events2, "t-2-text-1", "phase1 ", "t-2-text-2", "phase2")?;
 
         verify_agy_steer_error_and_cancel_blocks_steer(&started.handle, &mut rx).await?;
 
@@ -3969,6 +4012,239 @@ done
             cancel_events.last(),
             Some(&HarnessTurnEvent::TurnCompleted { cancelled: true })
         );
+        Ok(())
+    }
+
+    fn write_fake_agy_steer_flush_script(
+        dir: &std::path::Path,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("fake-agy-steer-flush");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+first_prompt_id=""
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"agentCapabilities":{"promptCapabilities":{"image":false}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-flush-1","configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"init-text"'*)
+      first_prompt_id="$id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"pre-1 "}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"pre-2"}}}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"steer-text"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$first_prompt_id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"post-text"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"init-think"'*)
+      first_prompt_id="$id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"pre-thought"}}}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"steer-think"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$first_prompt_id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"post-thought"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        Ok(script)
+    }
+
+    struct AgySteerFlushExpectation<'a> {
+        turn_id: &'a str,
+        initial_prompt: &'a str,
+        steer_prompt: &'a str,
+        pre_events: Vec<beamshift_agent_protocol::HarnessTurnEvent>,
+        expected_flushed: beamshift_agent_protocol::HarnessTurnEvent,
+        expected_post: Vec<beamshift_agent_protocol::HarnessTurnEvent>,
+    }
+
+    async fn verify_agy_steer_flush_case(
+        handle: &beamshift_harness::LiveSessionHandle,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<beamshift_harness::DriverTurnEvent>,
+        case: AgySteerFlushExpectation<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_harness::{SteerTurnRequest, TurnRequest};
+
+        handle
+            .run_turn(TurnRequest {
+                turn_id: case.turn_id.to_owned(),
+                prompt: case.initial_prompt.to_owned(),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        for expected in case.pre_events {
+            assert_eq!(
+                rx.recv().await.ok_or("missing pre-steer event")?.event,
+                expected
+            );
+        }
+        assert_eq!(
+            handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: case.turn_id.to_owned(),
+                    prompt: case.steer_prompt.to_owned(),
+                    attachments: Vec::new(),
+                })
+                .await?,
+            None
+        );
+        let flushed = rx.try_recv().map_err(|err| {
+            format!("expected flushed end event before steer_turn returned: {err}")
+        })?;
+        assert_eq!(flushed.event, case.expected_flushed);
+        assert_eq!(collect_agy_turn_events(rx).await, case.expected_post);
+        Ok(())
+    }
+
+    fn agy_steer_test_spec(
+        dir: &std::path::Path,
+    ) -> Result<beamshift_harness::SessionStartSpec, Box<dyn std::error::Error>> {
+        use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
+        use beamshift_harness::SessionStartSpec;
+
+        Ok(SessionStartSpec {
+            harness: HarnessId::parse("agy")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("gemini-test"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            disable_subagents: false,
+            disable_tools: false,
+        })
+    }
+
+    fn agy_text_steer_flush_case() -> AgySteerFlushExpectation<'static> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+
+        let text_s1 = String::from("t-flush-text-text-1");
+        let text_s2 = String::from("t-flush-text-text-2");
+        AgySteerFlushExpectation {
+            turn_id: "t-flush-text",
+            initial_prompt: "init-text",
+            steer_prompt: "steer-text",
+            pre_events: vec![
+                HarnessTurnEvent::TextStart {
+                    stream_id: text_s1.clone(),
+                },
+                HarnessTurnEvent::TextDelta {
+                    stream_id: text_s1.clone(),
+                    delta: String::from("pre-1 "),
+                },
+                HarnessTurnEvent::TextDelta {
+                    stream_id: text_s1.clone(),
+                    delta: String::from("pre-2"),
+                },
+            ],
+            expected_flushed: HarnessTurnEvent::TextEnd {
+                stream_id: text_s1,
+                content: String::from("pre-1 pre-2"),
+            },
+            expected_post: vec![
+                HarnessTurnEvent::TextStart {
+                    stream_id: text_s2.clone(),
+                },
+                HarnessTurnEvent::TextDelta {
+                    stream_id: text_s2.clone(),
+                    delta: String::from("post-text"),
+                },
+                HarnessTurnEvent::TextEnd {
+                    stream_id: text_s2,
+                    content: String::from("post-text"),
+                },
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ],
+        }
+    }
+
+    fn agy_thinking_steer_flush_case() -> AgySteerFlushExpectation<'static> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+
+        let think_s1 = String::from("t-flush-think-thinking-1");
+        let think_s2 = String::from("t-flush-think-thinking-2");
+        AgySteerFlushExpectation {
+            turn_id: "t-flush-think",
+            initial_prompt: "init-think",
+            steer_prompt: "steer-think",
+            pre_events: vec![
+                HarnessTurnEvent::ThinkingStart {
+                    stream_id: think_s1.clone(),
+                },
+                HarnessTurnEvent::ThinkingDelta {
+                    stream_id: think_s1.clone(),
+                    delta: String::from("pre-thought"),
+                },
+            ],
+            expected_flushed: HarnessTurnEvent::ThinkingEnd {
+                stream_id: think_s1,
+                content: String::from("pre-thought"),
+            },
+            expected_post: vec![
+                HarnessTurnEvent::ThinkingStart {
+                    stream_id: think_s2.clone(),
+                },
+                HarnessTurnEvent::ThinkingDelta {
+                    stream_id: think_s2.clone(),
+                    delta: String::from("post-thought"),
+                },
+                HarnessTurnEvent::ThinkingEnd {
+                    stream_id: think_s2,
+                    content: String::from("post-thought"),
+                },
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn steer_turn_flushes_open_text_and_thinking_with_fresh_post_steer_stream_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_harness::{ImagePromptSupport, TurnEventSink};
+        use tokio::sync::mpsc;
+
+        let dir =
+            std::env::temp_dir().join(format!("beamshift-agy-steer-flush-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let script = write_fake_agy_steer_flush_script(&dir)?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let started = super::start_agy_session(
+            agy_steer_test_spec(&dir)?,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+        )
+        .await?;
+
+        verify_agy_steer_flush_case(&started.handle, &mut rx, agy_text_steer_flush_case()).await?;
+        verify_agy_steer_flush_case(&started.handle, &mut rx, agy_thinking_steer_flush_case())
+            .await?;
+
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

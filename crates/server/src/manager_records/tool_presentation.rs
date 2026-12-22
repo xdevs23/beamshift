@@ -643,9 +643,7 @@ fn classify_tool(
         }
         "glob" | "grep" | "grep_search" | "find" | "find_files" | "find_by_name" | "ls"
         | "list_files" | "list_dir" | "search_files" => ManagerToolKind::Search,
-        "bash" | "run_command" | "execute" | "kill_shell" | "bash_output" => {
-            ManagerToolKind::Command
-        }
+        "bash" | "run_command" | "execute" => ManagerToolKind::Command,
         "web_search" | "web_fetch" => ManagerToolKind::Web,
         "edit"
         | "edit_file"
@@ -2211,5 +2209,31 @@ mod tests {
         assert_eq!(wrapped.kind, baseline_wrapped.kind);
         assert_eq!(wrapped.label, baseline_wrapped.label);
         assert_eq!(wrapped.summary, baseline_wrapped.summary);
+    }
+
+    #[test]
+    fn shell_control_tools_do_not_classify_as_command() {
+        for (raw_name, input) in [
+            ("KillShell", json!({ "shell_id": "sh-1" }).to_string()),
+            ("kill_shell", json!({ "shell_id": "sh-1" }).to_string()),
+            ("BashOutput", json!({ "bash_id": "sh-1" }).to_string()),
+            ("bash_output", json!({ "bash_id": "sh-1" }).to_string()),
+            (
+                "manage_task",
+                json!({ "Action": "status", "TaskId": "t-1" }).to_string(),
+            ),
+        ] {
+            let pres = build_tool_presentation(raw_name, &input, None, &[]);
+            assert_ne!(pres.kind, ManagerToolKind::Command, "tool {raw_name}");
+            assert_eq!(pres.kind, ManagerToolKind::Other, "tool {raw_name}");
+        }
+
+        let bash = build_tool_presentation(
+            "Bash",
+            &json!({ "command": "cargo test" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(bash.kind, ManagerToolKind::Command);
     }
 }

@@ -917,7 +917,7 @@ enum ChipSource {
     Text(String),
 }
 
-fn disambiguate_file_paths(paths: &[&str]) -> HashMap<String, String> {
+pub(super) fn disambiguate_file_paths(paths: &[&str]) -> HashMap<String, String> {
     let segmented: Vec<(&str, Vec<&str>)> = paths
         .iter()
         .map(|path| {

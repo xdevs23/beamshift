@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use leptos::prelude::*;
+use percent_encoding::percent_decode_str;
 
 use crate::icons::{
     IconBraces, IconCheck, IconChevronRight, IconColumns, IconExternalLink, IconFileSearch,
@@ -11,18 +13,205 @@ use crate::icons::{
 use crate::manager::chain_summary::{
     ChainDisplayItem, ChainHeader, ChainIconKind, ChainPresentation, CollapsibleTool,
     CollapsibleToolKind, build_activity_chain_presentation, build_standalone_tool_header,
-    build_tool_chain_presentation, resolve_chain_header, schema_batch_summary, step_action_verb,
-    step_target_text,
+    build_tool_chain_presentation, disambiguate_file_paths, resolve_chain_header,
+    schema_batch_summary, step_action_verb, step_target_text,
 };
 use crate::manager::spine_chains::{QuietStep, ThinkingChainStepRow};
 use crate::manager::tool_view::{
-    AbsorbedWorkingMemos, ChainStableId, ExpandKey, InlineWorkingStatus, ReadFileImagePreviewView,
-    ShimmerPace, ToolExecution, ToolStableId, aria_expanded_str, extract_command_with_extra_input,
-    is_expanded, pretty_json, render_absorbed_working_sr_status, resolve_read_file_image_preview,
-    rotating_chevron_class, spine_item_class, spine_status_node, toggle_expand,
-    toggle_standalone_expand,
+    AbsorbedWorkingMemos, ChainStableId, ExpandKey, InlineWorkingStatus, ReadFileImagePreview,
+    ReadFileImagePreviewView, ShimmerPace, ToolExecution, ToolStableId, aria_expanded_str,
+    extract_command_with_extra_input, is_expanded, pretty_json, render_absorbed_working_sr_status,
+    resolve_read_file_image_preview, rotating_chevron_class, spine_item_class, spine_status_node,
+    toggle_expand, toggle_standalone_expand,
 };
 use crate::markdown::MarkdownFileScope;
+
+const MAX_COLLAPSED_IMAGE_THUMBS: usize = 3;
+const OVERFLOW_BADGE_CLASS: &str = "h-5 px-1.5 rounded-[5px] bg-well shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[11px] text-text-muted inline-flex items-center whitespace-nowrap flex-none";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CollapsedImageThumbItem {
+    href: String,
+    title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CollapsedImageThumbs {
+    visible: Vec<CollapsedImageThumbItem>,
+    overflow_count: usize,
+    overflow_tooltip: String,
+}
+
+fn preview_relative_path(preview: &ReadFileImagePreview) -> String {
+    let without_fragment = preview.href.split('#').next().unwrap_or(&preview.href);
+    let Some((_, encoded_rel)) = without_fragment.split_once("/files/") else {
+        return preview.alt.clone();
+    };
+    let decoded = encoded_rel
+        .split('/')
+        .map(|segment| {
+            percent_decode_str(segment)
+                .decode_utf8()
+                .map_or_else(|_| segment.to_owned(), Cow::into_owned)
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if decoded.is_empty() {
+        preview.alt.clone()
+    } else {
+        decoded
+    }
+}
+
+fn push_unique_image_preview(
+    tool: &ToolExecution,
+    scope: MarkdownFileScope<'_>,
+    seen_hrefs: &mut HashSet<String>,
+    out: &mut Vec<ReadFileImagePreview>,
+) {
+    if let Some(preview) = resolve_read_file_image_preview(tool, scope)
+        && seen_hrefs.insert(preview.href.clone())
+    {
+        out.push(preview);
+    }
+}
+
+fn collect_chain_image_previews(
+    items: &[ChainDisplayItem],
+    scope: MarkdownFileScope<'_>,
+) -> Vec<ReadFileImagePreview> {
+    let mut seen_hrefs = HashSet::new();
+    let mut previews = Vec::new();
+    for item in items {
+        match item {
+            ChainDisplayItem::Tool(tool) => {
+                push_unique_image_preview(&tool.tool, scope, &mut seen_hrefs, &mut previews);
+            }
+            ChainDisplayItem::SchemaBatch { tools, .. } => {
+                for tool in tools {
+                    push_unique_image_preview(&tool.tool, scope, &mut seen_hrefs, &mut previews);
+                }
+            }
+            ChainDisplayItem::Thinking(_) => {}
+        }
+    }
+    previews
+}
+
+fn build_collapsed_image_thumbs(
+    previews: &[ReadFileImagePreview],
+    failed_hrefs: &HashSet<String>,
+) -> Option<CollapsedImageThumbs> {
+    let rel_paths: Vec<String> = previews.iter().map(preview_relative_path).collect();
+    let path_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
+    let labels = disambiguate_file_paths(&path_refs);
+
+    let mut visible = Vec::with_capacity(MAX_COLLAPSED_IMAGE_THUMBS);
+    let mut overflow_names = Vec::new();
+    for (preview, rel_path) in previews.iter().zip(rel_paths.iter()) {
+        if failed_hrefs.contains(&preview.href) {
+            continue;
+        }
+        let title = labels
+            .get(rel_path)
+            .cloned()
+            .unwrap_or_else(|| preview.alt.clone());
+        if visible.len() < MAX_COLLAPSED_IMAGE_THUMBS {
+            visible.push(CollapsedImageThumbItem {
+                href: preview.href.clone(),
+                title,
+            });
+        } else {
+            overflow_names.push(title);
+        }
+    }
+    if visible.is_empty() {
+        return None;
+    }
+    let overflow_count = overflow_names.len();
+    let overflow_tooltip = overflow_names.join(", ");
+    Some(CollapsedImageThumbs {
+        visible,
+        overflow_count,
+        overflow_tooltip,
+    })
+}
+
+#[component]
+fn CollapsedImageThumbsStrip(
+    is_row_expanded: Memo<bool>,
+    collapsed_thumbs: Memo<Option<CollapsedImageThumbs>>,
+    has_thumbs: Memo<bool>,
+    failed_hrefs: RwSignal<HashSet<String>>,
+    push_right: bool,
+) -> impl IntoView {
+    let container_cls = if push_right {
+        "ml-auto -my-[3px] h-[26px] self-center inline-flex items-center gap-1 flex-none"
+    } else {
+        "-my-[3px] h-[26px] self-center inline-flex items-center gap-1 flex-none"
+    };
+    let visible_thumbs = Memo::new(move |_| {
+        collapsed_thumbs.with(|thumbs| {
+            thumbs
+                .as_ref()
+                .map(|items| items.visible.clone())
+                .unwrap_or_default()
+        })
+    });
+    let overflow_badge = Memo::new(move |_| {
+        collapsed_thumbs.with(|thumbs| {
+            thumbs
+                .as_ref()
+                .filter(|items| items.overflow_count > 0)
+                .map(|items| (items.overflow_count, items.overflow_tooltip.clone()))
+        })
+    });
+
+    view! {
+        <Show when=move || !is_row_expanded.get() && has_thumbs.get()>
+            <span
+                data-chain-image-thumbs="true"
+                aria-hidden="true"
+                class=container_cls
+            >
+                <For
+                    each=move || visible_thumbs.get()
+                    key=|item| item.href.clone()
+                    children=move |item| {
+                        let href = item.href;
+                        let err_href = href.clone();
+                        let title = item.title;
+                        view! {
+                            <span
+                                class="h-[26px] w-[28px] sm:w-[32px] rounded-[5px] overflow-hidden bg-well shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong)] flex-none block"
+                                title=title
+                            >
+                                <img
+                                    src=href
+                                    alt=""
+                                    loading="lazy"
+                                    class="w-full h-full object-cover block"
+                                    on:error=move |_| {
+                                        failed_hrefs.maybe_update(|set| set.insert(err_href.clone()));
+                                    }
+                                />
+                            </span>
+                        }
+                    }
+                />
+                {move || {
+                    overflow_badge.get().map(|(count, tooltip)| {
+                        view! {
+                            <span class=OVERFLOW_BADGE_CLASS title=tooltip>
+                                {format!("+{count}")}
+                            </span>
+                        }
+                    })
+                }}
+            </span>
+        </Show>
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct ExplorationFileScope {
@@ -40,6 +229,38 @@ fn render_running_dot_status() -> AnyView {
             ></span>
             <span class="sr-only">"Running"</span>
         </span>
+    }
+    .into_any()
+}
+
+fn render_standalone_header_content(
+    header: ChainHeader,
+    running_pace: Option<ShimmerPace>,
+) -> AnyView {
+    let title_tooltip = header.title.clone();
+    let title_cls = if let Some(pace) = running_pace {
+        format!(
+            "text-[13px] font-medium tabular-nums whitespace-nowrap min-w-0 truncate flex-[0_1_auto] {}",
+            pace.text_class()
+        )
+    } else {
+        String::from("text-[13px] font-medium text-text tabular-nums min-w-0 flex-1 truncate")
+    };
+    view! {
+        <span class=title_cls title=title_tooltip>
+            {header.title}
+        </span>
+        {header.live_target.map(|target| {
+            let target_tooltip = target.clone();
+            view! {
+                <span
+                    class="font-mono text-[12px] text-text-muted truncate flex-1 min-w-0"
+                    title=target_tooltip
+                >
+                    {target}
+                </span>
+            }
+        })}
     }
     .into_any()
 }
@@ -67,6 +288,28 @@ pub(super) fn StandaloneToolRow(
         base_header
             .with_value(|header| resolve_chain_header(header, base_running_pace, working.as_ref()))
     });
+    let image_preview = Memo::new(move |_| {
+        let pid = file_scope.project_id.get();
+        let root = file_scope.project_root.get();
+        let wt_id = file_scope.worktree_id.get();
+        stored_exec.with_value(|exec| {
+            resolve_read_file_image_preview(
+                exec,
+                MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
+            )
+        })
+    });
+    let is_row_expanded = Memo::new(move |_| item_key.with_value(|k| is_expanded(expanded, k)));
+    let failed_hrefs = RwSignal::new(HashSet::<String>::new());
+    let collapsed_thumbs = Memo::new(move |_| {
+        if is_row_expanded.get() {
+            return None;
+        }
+        let preview = image_preview.get()?;
+        failed_hrefs
+            .with(|failed| build_collapsed_image_thumbs(std::slice::from_ref(&preview), failed))
+    });
+    let has_thumbs = Memo::new(move |_| collapsed_thumbs.with(Option::is_some));
 
     view! {
         <div class=move || spine_item_class(has_next.get())>
@@ -75,9 +318,7 @@ pub(super) fn StandaloneToolRow(
             <div class="min-w-0 flex flex-col">
                 <button
                     type="button"
-                    aria-expanded=move || {
-                        aria_expanded_str(item_key.with_value(|k| is_expanded(expanded, k)))
-                    }
+                    aria-expanded=move || aria_expanded_str(is_row_expanded.get())
                     class="w-full min-h-[34px] px-2 pl-1.5 py-1 rounded-[9px] flex items-center gap-2 min-w-0 overflow-hidden hover:bg-hover cursor-pointer transition-colors text-left"
                     on:click=move |_| {
                         item_key.with_value(|ik| {
@@ -87,46 +328,29 @@ pub(super) fn StandaloneToolRow(
                 >
                     {move || {
                         let (header, running_pace) = resolved.get();
-                        let title_tooltip = header.title.clone();
-                        let title_cls = if let Some(pace) = running_pace {
-                            format!(
-                                "text-[13px] font-medium tabular-nums whitespace-nowrap min-w-0 truncate flex-[0_1_auto] {}",
-                                pace.text_class()
-                            )
-                        } else {
-                            String::from(
-                                "text-[13px] font-medium text-text tabular-nums min-w-0 flex-1 truncate",
-                            )
-                        };
-                        view! {
-                            <span class=title_cls title=title_tooltip>
-                                {header.title}
-                            </span>
-                            {header.live_target.map(|target| {
-                                let target_tooltip = target.clone();
-                                view! {
-                                    <span
-                                        class="font-mono text-[12px] text-text-muted truncate flex-1 min-w-0"
-                                        title=target_tooltip
-                                    >
-                                        {target}
-                                    </span>
-                                }
-                            })}
-                        }
+                        render_standalone_header_content(header, running_pace)
                     }}
+                    <CollapsedImageThumbsStrip
+                        is_row_expanded=is_row_expanded
+                        collapsed_thumbs=collapsed_thumbs
+                        has_thumbs=has_thumbs
+                        failed_hrefs=failed_hrefs
+                        push_right=true
+                    />
                     <span class=move || {
-                        let base = rotating_chevron_class(
-                            item_key.with_value(|k| is_expanded(expanded, k)),
-                        );
-                        format!("ml-auto {base}")
+                        let base = rotating_chevron_class(is_row_expanded.get());
+                        if !is_row_expanded.get() && has_thumbs.get() {
+                            String::from(base)
+                        } else {
+                            format!("ml-auto {base}")
+                        }
                     }>
                         <IconChevronRight class="!w-3 !h-3" />
                     </span>
                 </button>
                 {render_absorbed_working_sr_status(working_memos.sr_label)}
 
-                <Show when=move || item_key.with_value(|k| is_expanded(expanded, k))>
+                <Show when=move || is_row_expanded.get()>
                     <div class="mt-1 mb-0.5 rounded-[11px] bg-surface/65 shadow-[inset_0_0_0_1px_var(--border)] px-3 py-2.5 flex flex-col gap-2 min-w-0">
                         <StepDetailsView
                             kind=kind
@@ -268,6 +492,24 @@ fn ChainRow(
         let working = inline_working.and_then(|signal| signal.get());
         base_header.with_value(|hdr| resolve_chain_header(hdr, base_running_pace, working.as_ref()))
     });
+    let chain_image_previews = Memo::new(move |_| {
+        let pid = file_scope.project_id.get();
+        let root = file_scope.project_root.get();
+        let wt_id = file_scope.worktree_id.get();
+        let scope = MarkdownFileScope::chat(&pid, &root, wt_id.as_deref());
+        stored_items.with_value(|items| collect_chain_image_previews(items, scope))
+    });
+    let is_row_expanded = Memo::new(move |_| key.with_value(|k| is_expanded(expanded, k)));
+    let failed_hrefs = RwSignal::new(HashSet::<String>::new());
+    let collapsed_thumbs = Memo::new(move |_| {
+        if is_row_expanded.get() {
+            return None;
+        }
+        chain_image_previews.with(|previews| {
+            failed_hrefs.with(|failed| build_collapsed_image_thumbs(previews, failed))
+        })
+    });
+    let has_thumbs = Memo::new(move |_| collapsed_thumbs.with(Option::is_some));
 
     view! {
         <div class=move || spine_item_class(has_next.get())>
@@ -276,9 +518,7 @@ fn ChainRow(
             <div class="min-w-0 flex flex-col">
                 <button
                     type="button"
-                    aria-expanded=move || {
-                        aria_expanded_str(key.with_value(|k| is_expanded(expanded, k)))
-                    }
+                    aria-expanded=move || aria_expanded_str(is_row_expanded.get())
                     class=move || {
                         if resolved.with(|(_, pace)| pace.is_some()) {
                             "w-full min-h-[34px] px-2 pl-1.5 py-[7px] rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
@@ -292,9 +532,15 @@ fn ChainRow(
                         let (header, running_pace) = resolved.get();
                         render_chain_header_content(header, running_pace)
                     }}
+                    <CollapsedImageThumbsStrip
+                        is_row_expanded=is_row_expanded
+                        collapsed_thumbs=collapsed_thumbs
+                        has_thumbs=has_thumbs
+                        failed_hrefs=failed_hrefs
+                        push_right=false
+                    />
                     <span class=move || {
-                        let base =
-                            rotating_chevron_class(key.with_value(|k| is_expanded(expanded, k)));
+                        let base = rotating_chevron_class(is_row_expanded.get());
                         if resolved.with(|(_, pace)| pace.is_some()) {
                             String::from(base)
                         } else {
@@ -306,7 +552,7 @@ fn ChainRow(
                 </button>
                 {render_absorbed_working_sr_status(working_memos.sr_label)}
 
-                <Show when=move || key.with_value(|k| is_expanded(expanded, k))>
+                <Show when=move || is_row_expanded.get()>
                     <div class="mt-1 mb-0.5 rounded-[11px] bg-surface/65 shadow-[inset_0_0_0_1px_var(--border)] divide-y divide-border/60 overflow-hidden min-w-0">
                         {stored_items
                             .get_value()
@@ -366,7 +612,7 @@ fn render_preview_chips(chips: Vec<String>, overflow: usize) -> impl IntoView {
                 .collect_view()}
             {(overflow > 0).then(|| {
                 view! {
-                    <span class="h-5 px-1.5 rounded-[5px] bg-well shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[11px] text-text-muted inline-flex items-center whitespace-nowrap flex-none">
+                    <span class=OVERFLOW_BADGE_CLASS>
                         {format!("+{overflow}")}
                     </span>
                 }
@@ -664,5 +910,257 @@ fn format_step_input(raw: &str) -> Option<String> {
         None
     } else {
         Some(pretty_json(trimmed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use beamshift_contracts::ManagerToolKind;
+
+    use crate::manager::chain_summary::{ChainDisplayItem, CollapsibleTool, CollapsibleToolKind};
+    use crate::manager::spine_chains::ThinkingStep;
+    use crate::manager::tool_view::tests::sample_tool;
+    use crate::manager::tool_view::{
+        ReadFileImagePreview, ThinkingStableId, ToolRunStatus, ToolStableId,
+    };
+    use crate::markdown::MarkdownFileScope;
+
+    use super::{
+        CollapsedImageThumbItem, CollapsedImageThumbs, build_collapsed_image_thumbs,
+        collect_chain_image_previews,
+    };
+
+    fn read_tool_item(block_id: i64, path: &str, status: ToolRunStatus) -> ChainDisplayItem {
+        let mut exec = sample_tool(
+            block_id,
+            ManagerToolKind::FileRead,
+            path,
+            path,
+            status,
+            Some("image data"),
+        );
+        exec.name = String::from("read_file");
+        exec.input = format!(r#"{{"path":"{path}"}}"#);
+        ChainDisplayItem::Tool(Box::new(CollapsibleTool {
+            kind: CollapsibleToolKind::FileRead,
+            tool: exec,
+        }))
+    }
+
+    fn non_read_tool_item(
+        block_id: i64,
+        kind: CollapsibleToolKind,
+        name: &str,
+        path: &str,
+    ) -> ChainDisplayItem {
+        let mut exec = sample_tool(
+            block_id,
+            kind.as_manager_tool_kind(),
+            path,
+            path,
+            ToolRunStatus::Done,
+            Some("ok"),
+        );
+        exec.name = name.to_owned();
+        exec.input = format!(r#"{{"path":"{path}"}}"#);
+        ChainDisplayItem::Tool(Box::new(CollapsibleTool { kind, tool: exec }))
+    }
+
+    #[test]
+    fn collects_deduplicated_image_previews_in_first_seen_order() {
+        let scope = MarkdownFileScope::chat("proj-1", "/workspace/beamshift", None);
+        let items = vec![
+            read_tool_item(1, "shots/first.png", ToolRunStatus::Done),
+            read_tool_item(2, "shots/second.webp", ToolRunStatus::Done),
+            read_tool_item(
+                3,
+                "/workspace/beamshift/shots/first.png",
+                ToolRunStatus::Done,
+            ),
+            read_tool_item(4, "shots/third.jpg", ToolRunStatus::Done),
+            read_tool_item(5, "shots/second.webp", ToolRunStatus::Done),
+        ];
+
+        let previews = collect_chain_image_previews(&items, scope);
+        assert_eq!(
+            previews,
+            vec![
+                ReadFileImagePreview {
+                    href: String::from("/api/projects/proj-1/files/shots/first.png"),
+                    alt: String::from("first.png"),
+                },
+                ReadFileImagePreview {
+                    href: String::from("/api/projects/proj-1/files/shots/second.webp"),
+                    alt: String::from("second.webp"),
+                },
+                ReadFileImagePreview {
+                    href: String::from("/api/projects/proj-1/files/shots/third.jpg"),
+                    alt: String::from("third.jpg"),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_non_images_non_done_outside_root_and_non_read_tools() {
+        let scope = MarkdownFileScope::chat("proj-1", "/workspace/beamshift", None);
+        let mut schema_exec = sample_tool(
+            9,
+            ManagerToolKind::Schema,
+            "beamshift/board",
+            "beamshift/board",
+            ToolRunStatus::Done,
+            Some("{}"),
+        );
+        schema_exec.name = String::from("load_schema");
+        let items = vec![
+            read_tool_item(1, "crates/web/style.css", ToolRunStatus::Done),
+            read_tool_item(2, "assets/icon.svg", ToolRunStatus::Done),
+            read_tool_item(3, "shots/loading.png", ToolRunStatus::Running),
+            read_tool_item(4, "shots/errored.png", ToolRunStatus::Error),
+            read_tool_item(5, "/etc/secret.png", ToolRunStatus::Done),
+            read_tool_item(6, "../outside.png", ToolRunStatus::Done),
+            non_read_tool_item(
+                7,
+                CollapsibleToolKind::Edit,
+                "edit_file",
+                "shots/edited.png",
+            ),
+            non_read_tool_item(
+                8,
+                CollapsibleToolKind::Command,
+                "run_command",
+                "shots/cmd.png",
+            ),
+            ChainDisplayItem::SchemaBatch {
+                id: ToolStableId::Block(9),
+                tools: vec![CollapsibleTool {
+                    kind: CollapsibleToolKind::Schema,
+                    tool: schema_exec,
+                }],
+            },
+            ChainDisplayItem::Thinking(ThinkingStep {
+                id: ThinkingStableId::TurnSlot {
+                    turn_anchor: 10,
+                    ordinal: 0,
+                },
+                content: String::from("Reviewing screenshots"),
+                streaming: false,
+                measured_duration_ms: Some(1_200),
+            }),
+            read_tool_item(11, "shots/valid.gif", ToolRunStatus::Done),
+        ];
+
+        let previews = collect_chain_image_previews(&items, scope);
+        assert_eq!(
+            previews,
+            vec![ReadFileImagePreview {
+                href: String::from("/api/projects/proj-1/files/shots/valid.gif"),
+                alt: String::from("valid.gif"),
+            }]
+        );
+    }
+
+    #[test]
+    fn caps_visible_thumbnails_at_three_and_promotes_on_load_failure() {
+        let scope = MarkdownFileScope::chat("proj-1", "/workspace/beamshift/wt-2", Some("wt-2"));
+        let items = vec![
+            read_tool_item(1, "shots/one.png", ToolRunStatus::Done),
+            read_tool_item(2, "shots/two.png", ToolRunStatus::Done),
+            read_tool_item(3, "shots/three.png", ToolRunStatus::Done),
+            read_tool_item(4, "shots/four.png", ToolRunStatus::Done),
+            read_tool_item(5, "shots/five.png", ToolRunStatus::Done),
+        ];
+        let previews = collect_chain_image_previews(&items, scope);
+        assert_eq!(previews.len(), 5);
+
+        let thumb = |preview: &ReadFileImagePreview, title: &str| CollapsedImageThumbItem {
+            href: preview.href.clone(),
+            title: title.to_owned(),
+        };
+
+        let none_failed = HashSet::new();
+        assert_eq!(
+            build_collapsed_image_thumbs(&previews, &none_failed),
+            Some(CollapsedImageThumbs {
+                visible: vec![
+                    thumb(&previews[0], "one.png"),
+                    thumb(&previews[1], "two.png"),
+                    thumb(&previews[2], "three.png"),
+                ],
+                overflow_count: 2,
+                overflow_tooltip: String::from("four.png, five.png"),
+            })
+        );
+
+        let mut one_failed = HashSet::new();
+        assert!(one_failed.insert(previews[0].href.clone()));
+        assert_eq!(
+            build_collapsed_image_thumbs(&previews, &one_failed),
+            Some(CollapsedImageThumbs {
+                visible: vec![
+                    thumb(&previews[1], "two.png"),
+                    thumb(&previews[2], "three.png"),
+                    thumb(&previews[3], "four.png"),
+                ],
+                overflow_count: 1,
+                overflow_tooltip: String::from("five.png"),
+            })
+        );
+
+        let mut two_failed = one_failed;
+        assert!(two_failed.insert(previews[2].href.clone()));
+        assert_eq!(
+            build_collapsed_image_thumbs(&previews, &two_failed),
+            Some(CollapsedImageThumbs {
+                visible: vec![
+                    thumb(&previews[1], "two.png"),
+                    thumb(&previews[3], "four.png"),
+                    thumb(&previews[4], "five.png"),
+                ],
+                overflow_count: 0,
+                overflow_tooltip: String::new(),
+            })
+        );
+
+        let all_failed: HashSet<String> = previews.iter().map(|p| p.href.clone()).collect();
+        assert_eq!(build_collapsed_image_thumbs(&previews, &all_failed), None);
+    }
+
+    #[test]
+    fn disambiguates_duplicate_thumbnail_basenames_in_visible_and_overflow_tooltips() {
+        let scope = MarkdownFileScope::chat("proj-1", "/workspace/beamshift", None);
+        let items = vec![
+            read_tool_item(1, "dark/shot.png", ToolRunStatus::Done),
+            read_tool_item(2, "light/shot.png", ToolRunStatus::Done),
+            read_tool_item(3, "shots/my banner.png", ToolRunStatus::Done),
+            read_tool_item(4, "mobile/dark/shot.png", ToolRunStatus::Done),
+        ];
+        let previews = collect_chain_image_previews(&items, scope);
+        let none_failed = HashSet::new();
+
+        assert_eq!(
+            build_collapsed_image_thumbs(&previews, &none_failed),
+            Some(CollapsedImageThumbs {
+                visible: vec![
+                    CollapsedImageThumbItem {
+                        href: previews[0].href.clone(),
+                        title: String::from("dark/shot.png"),
+                    },
+                    CollapsedImageThumbItem {
+                        href: previews[1].href.clone(),
+                        title: String::from("light/shot.png"),
+                    },
+                    CollapsedImageThumbItem {
+                        href: previews[2].href.clone(),
+                        title: String::from("my banner.png"),
+                    },
+                ],
+                overflow_count: 1,
+                overflow_tooltip: String::from("mobile/dark/shot.png"),
+            })
+        );
     }
 }

@@ -12,6 +12,7 @@ use std::fmt;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError, resolve_existing_path};
 use beamshift_contracts::{
@@ -28,14 +29,15 @@ use parse::{
 };
 use process::{
     CappedGitOutput, MAX_DIFF_BYTES, MAX_SMALL_OUTPUT_BYTES, MAX_STATUS_BYTES,
-    extract_concise_git_error, run_git_network_checked, run_git_readonly_checked,
-    run_git_readonly_raw, run_git_readonly_stdout_capped,
+    extract_concise_git_error, is_dubious_ownership_error, run_git_network_checked,
+    run_git_readonly_checked, run_git_readonly_raw, run_git_readonly_stdout_capped,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionGitOperation {
     RevParse,
     RevList,
+    Config,
     Status,
     DiffNumstat,
     Diff,
@@ -51,6 +53,7 @@ impl SessionGitOperation {
         match self {
             Self::RevParse => "rev-parse",
             Self::RevList => "rev-list",
+            Self::Config => "config",
             Self::Status => "status",
             Self::DiffNumstat => "diff --numstat",
             Self::Diff => "diff",
@@ -71,6 +74,7 @@ impl fmt::Display for SessionGitOperation {
 #[derive(Debug)]
 pub enum SessionGitError {
     NotAGitRepo,
+    DubiousOwnership,
     NoRemote,
     NoUpstream {
         action: GitSyncAction,
@@ -88,6 +92,10 @@ pub enum SessionGitError {
     NotRegularFile,
     OutputTooLarge {
         operation: SessionGitOperation,
+    },
+    TimedOut {
+        operation: SessionGitOperation,
+        timeout: Duration,
     },
     ReadFile(io::Error),
     SpawnGit {
@@ -109,6 +117,9 @@ impl fmt::Display for SessionGitError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAGitRepo => formatter.write_str("This directory is not a Git repository."),
+            Self::DubiousOwnership => formatter.write_str(
+                "Git refused to inspect this repository because its directory ownership does not match the current user (safe.directory).",
+            ),
             Self::NoRemote => {
                 formatter.write_str("No Git remote is configured for this repository.")
             }
@@ -152,6 +163,18 @@ impl fmt::Display for SessionGitError {
             Self::OutputTooLarge { operation } => {
                 write!(formatter, "git {operation} exceeded output size limit.")
             }
+            Self::TimedOut { operation, timeout } => {
+                let secs = timeout.as_secs();
+                if secs > 0 {
+                    write!(formatter, "git {operation} timed out after {secs} seconds.")
+                } else {
+                    write!(
+                        formatter,
+                        "git {operation} timed out after {} ms.",
+                        timeout.as_millis()
+                    )
+                }
+            }
             Self::ReadFile(source) => write!(formatter, "Failed to read repository file: {source}"),
             Self::SpawnGit { operation, .. } => {
                 write!(formatter, "Failed to invoke git {operation}.")
@@ -186,6 +209,7 @@ impl Error for SessionGitError {
             | Self::SpawnGit { source, .. }
             | Self::ReadGitOutput { source, .. } => Some(source),
             Self::NotAGitRepo
+            | Self::DubiousOwnership
             | Self::NoRemote
             | Self::NoUpstream { .. }
             | Self::DetachedHead { .. }
@@ -198,6 +222,7 @@ impl Error for SessionGitError {
             | Self::SymlinkRejected
             | Self::NotRegularFile
             | Self::OutputTooLarge { .. }
+            | Self::TimedOut { .. }
             | Self::GitCommandFailed { .. } => None,
         }
     }
@@ -219,7 +244,7 @@ impl SessionGitSyncLocks {
         self: &Arc<Self>,
         repo_dir: &Path,
     ) -> Result<SessionGitSyncGuard, SessionGitError> {
-        let canonical_path = resolve_existing_path(repo_dir).map_err(SessionGitError::ReadFile)?;
+        let canonical_path = resolve_sync_lock_key(repo_dir)?;
         let mut guard = self
             .in_flight
             .lock()
@@ -244,6 +269,34 @@ impl SessionGitSyncLocks {
         guard.release();
         result
     }
+}
+
+pub(crate) fn resolve_sync_lock_key(repo_dir: &Path) -> Result<PathBuf, SessionGitError> {
+    let canonical_repo = resolve_existing_path(repo_dir).map_err(SessionGitError::ReadFile)?;
+    let output = run_git_readonly_raw(
+        &canonical_repo,
+        SessionGitOperation::RevParse,
+        MAX_SMALL_OUTPUT_BYTES,
+        |cmd| cmd.args(["rev-parse", "--git-common-dir"]),
+    )?;
+    if output.status.success() {
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !raw.is_empty() {
+            let common_path = Path::new(&raw);
+            let joined = if common_path.is_absolute() {
+                common_path.to_path_buf()
+            } else {
+                canonical_repo.join(common_path)
+            };
+            return resolve_existing_path(&joined).map_err(SessionGitError::ReadFile);
+        }
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.code() == Some(128) && is_dubious_ownership_error(&stderr) {
+            return Err(SessionGitError::DubiousOwnership);
+        }
+    }
+    Ok(canonical_repo)
 }
 
 impl SessionGitSyncGuard {
@@ -340,7 +393,13 @@ pub fn read_file_diff(
     old_path: Option<&str>,
     group: GitFileGroupWire,
 ) -> Result<GitFileDiffResponse, SessionGitError> {
-    let segments = validate_relative_path(rel_path)?;
+    let is_untracked_dir = group == GitFileGroupWire::Untracked && rel_path.ends_with('/');
+    let path_to_validate = if is_untracked_dir {
+        rel_path.strip_suffix('/').unwrap_or(rel_path)
+    } else {
+        rel_path
+    };
+    let segments = validate_relative_path(path_to_validate)?;
     let validated_old = match old_path {
         Some(raw_old) => {
             let old_segments = validate_relative_path(raw_old)?;
@@ -356,7 +415,9 @@ pub fn read_file_diff(
     }
 
     match group {
-        GitFileGroupWire::Untracked => read_untracked_file_diff(repo_dir, rel_path, &segments),
+        GitFileGroupWire::Untracked => {
+            read_untracked_file_diff(repo_dir, rel_path, &segments, is_untracked_dir)
+        }
         GitFileGroupWire::Staged => {
             read_tracked_file_diff(repo_dir, rel_path, validated_old, group, true)
         }
@@ -411,7 +472,7 @@ pub fn run_sync(
             })?
         }
         GitSyncAction::Push => {
-            match &before.head {
+            let branch_name = match &before.head {
                 GitHeadState::Detached { .. } => {
                     return Err(SessionGitError::DetachedHead { action });
                 }
@@ -422,10 +483,15 @@ pub fn run_sync(
                     return Err(SessionGitError::NoUpstream { action });
                 }
                 GitHeadState::Branch {
-                    upstream: Some(_), ..
-                } => {}
-            }
-            run_git_network_checked(repo_dir, SessionGitOperation::Push, |cmd| cmd.arg("push"))?
+                    name,
+                    upstream: Some(_),
+                    ..
+                } => name.as_str(),
+            };
+            let (remote, refspec) = resolve_push_target(repo_dir, branch_name)?;
+            run_git_network_checked(repo_dir, SessionGitOperation::Push, |cmd| {
+                cmd.args(["push", "--"]).arg(&remote).arg(&refspec)
+            })?
         }
     };
 
@@ -602,6 +668,50 @@ fn count_commits_between(repo_dir: &Path, from_oid: &str, to_oid: &str) -> Optio
         .ok()
 }
 
+fn read_git_local_config(repo_dir: &Path, key: &str) -> Result<Option<String>, SessionGitError> {
+    let output = run_git_readonly_raw(
+        repo_dir,
+        SessionGitOperation::Config,
+        MAX_SMALL_OUTPUT_BYTES,
+        |cmd| cmd.args(["config", "--get", "--", key]),
+    )?;
+    if output.status.success() {
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        return Ok((!value.is_empty()).then_some(value));
+    }
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() == Some(128) && is_dubious_ownership_error(&stderr) {
+        return Err(SessionGitError::DubiousOwnership);
+    }
+    Err(SessionGitError::GitCommandFailed {
+        operation: SessionGitOperation::Config,
+        status: output.status.code(),
+        stderr: extract_concise_git_error(&output),
+    })
+}
+
+fn resolve_push_target(repo_dir: &Path, branch: &str) -> Result<(String, String), SessionGitError> {
+    let remote_key = format!("branch.{branch}.remote");
+    let merge_key = format!("branch.{branch}.merge");
+    let remote =
+        read_git_local_config(repo_dir, &remote_key)?.ok_or(SessionGitError::NoUpstream {
+            action: GitSyncAction::Push,
+        })?;
+    let merge_ref =
+        read_git_local_config(repo_dir, &merge_key)?.ok_or(SessionGitError::NoUpstream {
+            action: GitSyncAction::Push,
+        })?;
+    let dest_ref = if merge_ref.starts_with("refs/") {
+        merge_ref
+    } else {
+        format!("refs/heads/{merge_ref}")
+    };
+    Ok((remote, format!("HEAD:{dest_ref}")))
+}
+
 fn is_git_worktree_root(repo_dir: &Path) -> Result<bool, SessionGitError> {
     let output = run_git_readonly_raw(
         repo_dir,
@@ -611,10 +721,16 @@ fn is_git_worktree_root(repo_dir: &Path) -> Result<bool, SessionGitError> {
     )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if output.status.code() == Some(128)
-            && stderr.to_ascii_lowercase().contains("not a git repository")
-        {
-            return Ok(false);
+        if output.status.code() == Some(128) {
+            if is_dubious_ownership_error(&stderr) {
+                return Err(SessionGitError::DubiousOwnership);
+            }
+            let stderr_lower = stderr.to_ascii_lowercase();
+            if stderr_lower.contains("not a git repository")
+                || stderr_lower.contains("must be run in a work tree")
+            {
+                return Ok(false);
+            }
         }
         return Err(SessionGitError::GitCommandFailed {
             operation: SessionGitOperation::RevParse,
@@ -753,6 +869,7 @@ fn read_untracked_file_diff(
     repo_dir: &Path,
     rel_path: &str,
     segments: &[&str],
+    is_untracked_dir: bool,
 ) -> Result<GitFileDiffResponse, SessionGitError> {
     verify_path_is_untracked(repo_dir, rel_path)?;
 
@@ -762,6 +879,23 @@ fn read_untracked_file_diff(
         current_dir = current_dir
             .open_subdir_nofollow(OsStr::new(segment))
             .map_err(map_confined_path_error)?;
+    }
+
+    if is_untracked_dir {
+        let nested_dir = current_dir
+            .open_subdir_nofollow(OsStr::new(leaf))
+            .map_err(map_confined_path_error)?;
+        drop(nested_dir);
+        return Ok(GitFileDiffResponse {
+            path: rel_path.to_owned(),
+            group: GitFileGroupWire::Untracked,
+            is_binary: false,
+            truncated: false,
+            additions: 0,
+            deletions: 0,
+            hunks: Vec::new(),
+            raw_diff: String::new(),
+        });
     }
 
     current_dir

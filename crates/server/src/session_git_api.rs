@@ -261,6 +261,9 @@ pub(crate) fn resolve_target_repo_dir(
 pub(crate) fn map_session_git_error(err: &SessionGitError) -> ApiError {
     match err {
         SessionGitError::NotAGitRepo => ApiError::bad_request("not_a_git_repo", err.to_string()),
+        SessionGitError::DubiousOwnership => {
+            ApiError::forbidden("git_dubious_ownership", err.to_string())
+        }
         SessionGitError::NoRemote => ApiError::conflict("no_git_remote", err.to_string()),
         SessionGitError::NoUpstream { .. } => {
             ApiError::conflict("no_git_upstream", err.to_string())
@@ -289,6 +292,14 @@ pub(crate) fn map_session_git_error(err: &SessionGitError) -> ApiError {
         SessionGitError::OutputTooLarge { .. } => {
             ApiError::conflict("git_output_too_large", err.to_string())
         }
+        SessionGitError::TimedOut { operation, timeout } => {
+            warn!(
+                %operation,
+                timeout_ms = timeout.as_millis(),
+                "session git command timed out"
+            );
+            ApiError::gateway_timeout("git_command_timed_out", err.to_string())
+        }
         SessionGitError::GitCommandFailed {
             operation,
             status,
@@ -303,6 +314,7 @@ pub(crate) fn map_session_git_error(err: &SessionGitError) -> ApiError {
                 SessionGitOperation::Push => ApiError::conflict("git_push_failed", err.to_string()),
                 SessionGitOperation::RevParse
                 | SessionGitOperation::RevList
+                | SessionGitOperation::Config
                 | SessionGitOperation::Status
                 | SessionGitOperation::DiffNumstat
                 | SessionGitOperation::Diff

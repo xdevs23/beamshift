@@ -400,111 +400,184 @@ pub(super) fn parse_unified_diff(
     byte_truncated: bool,
 ) -> GitFileDiffResponse {
     let raw_text = String::from_utf8_lossy(raw_bytes);
-    let mut is_binary = false;
-    let mut hunks: Vec<GitDiffHunkDto> = Vec::new();
-    let mut current_hunk: Option<GitDiffHunkDto> = None;
-    let mut old_line = 0_u32;
-    let mut new_line = 0_u32;
-    let mut combined_hunk = false;
-    let mut additions = 0_u64;
-    let mut deletions = 0_u64;
-    let mut total_lines = 0_usize;
-    let mut line_truncated = false;
-    let mut kept_raw = String::new();
+    let mut parser = UnifiedDiffParser::default();
 
     for raw_line in raw_text.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if current_hunk.is_none() {
-            if line.starts_with("Binary files ") || line == "GIT binary patch" {
-                is_binary = true;
-            }
-            if let Some((parsed_old, parsed_new, is_combined)) = parse_hunk_header(line) {
-                old_line = parsed_old;
-                new_line = parsed_new;
-                combined_hunk = is_combined;
-                current_hunk = Some(GitDiffHunkDto {
-                    header: line.to_owned(),
-                    lines: Vec::new(),
-                });
-                kept_raw.push_str(line);
-                kept_raw.push('\n');
-                continue;
-            }
-            kept_raw.push_str(line);
-            kept_raw.push('\n');
-            continue;
-        }
-
-        if let Some((parsed_old, parsed_new, is_combined)) = parse_hunk_header(line) {
-            if let Some(finished) = current_hunk.take() {
-                hunks.push(finished);
-            }
-            old_line = parsed_old;
-            new_line = parsed_new;
-            combined_hunk = is_combined;
-            current_hunk = Some(GitDiffHunkDto {
-                header: line.to_owned(),
-                lines: Vec::new(),
-            });
-            kept_raw.push_str(line);
-            kept_raw.push('\n');
-            continue;
-        }
-
-        if total_lines >= MAX_DIFF_LINES {
-            line_truncated = true;
+        if !parser.push_line(line) {
             break;
+        }
+    }
+
+    parser.finish(rel_path, group, byte_truncated)
+}
+
+#[derive(Default)]
+struct UnifiedDiffParser {
+    is_binary: bool,
+    hunks: Vec<GitDiffHunkDto>,
+    current_hunk: Option<GitDiffHunkDto>,
+    old_line: u32,
+    new_line: u32,
+    hunk_remaining: Option<(u32, u32)>,
+    combined_hunk: bool,
+    additions: u64,
+    deletions: u64,
+    total_lines: usize,
+    line_truncated: bool,
+    kept_raw: String,
+}
+
+impl UnifiedDiffParser {
+    fn flush_current_hunk(&mut self) {
+        if let Some(finished) = self.current_hunk.take() {
+            self.hunks.push(finished);
+        }
+        self.hunk_remaining = None;
+        self.combined_hunk = false;
+    }
+
+    fn begin_hunk(&mut self, line: &str, parsed: ParsedHunkHeader) {
+        self.flush_current_hunk();
+        self.old_line = parsed.old_start;
+        self.new_line = parsed.new_start;
+        self.hunk_remaining = parsed.remaining;
+        self.combined_hunk = parsed.combined;
+        self.current_hunk = Some(GitDiffHunkDto {
+            header: line.to_owned(),
+            lines: Vec::new(),
+        });
+        self.kept_raw.push_str(line);
+        self.kept_raw.push('\n');
+    }
+
+    fn push_line(&mut self, line: &str) -> bool {
+        if self.current_hunk.is_some()
+            && (is_patch_boundary_header(line)
+                || (self.hunk_remaining == Some((0, 0)) && !line.starts_with('\\')))
+        {
+            self.flush_current_hunk();
+        }
+
+        if self.current_hunk.is_none() {
+            if is_binary_diff_marker(line) {
+                self.is_binary = true;
+            }
+            if let Some(parsed) = parse_hunk_header(line) {
+                self.begin_hunk(line, parsed);
+                return true;
+            }
+            self.kept_raw.push_str(line);
+            self.kept_raw.push('\n');
+            return true;
+        }
+
+        if let Some(parsed) = parse_hunk_header(line) {
+            self.begin_hunk(line, parsed);
+            return true;
+        }
+
+        if self.total_lines >= MAX_DIFF_LINES {
+            self.line_truncated = true;
+            return false;
         }
 
         let Some(diff_line) = parse_hunk_body_line(
             line,
-            combined_hunk,
-            &mut old_line,
-            &mut new_line,
-            &mut additions,
-            &mut deletions,
+            self.combined_hunk,
+            &mut self.old_line,
+            &mut self.new_line,
+            &mut self.additions,
+            &mut self.deletions,
         ) else {
-            continue;
+            return true;
         };
 
-        total_lines += 1;
-        kept_raw.push_str(line);
-        kept_raw.push('\n');
-        if let Some(hunk) = current_hunk.as_mut() {
+        decrement_hunk_remaining(&mut self.hunk_remaining, diff_line.kind);
+        self.total_lines += 1;
+        self.kept_raw.push_str(line);
+        self.kept_raw.push('\n');
+        if let Some(hunk) = self.current_hunk.as_mut() {
             hunk.lines.push(diff_line);
         }
+        true
     }
 
-    if let Some(finished) = current_hunk {
-        hunks.push(finished);
-    }
+    fn finish(
+        mut self,
+        rel_path: &str,
+        group: GitFileGroupWire,
+        byte_truncated: bool,
+    ) -> GitFileDiffResponse {
+        self.flush_current_hunk();
+        if self.is_binary && self.hunks.is_empty() {
+            return GitFileDiffResponse {
+                path: rel_path.to_owned(),
+                group,
+                is_binary: true,
+                truncated: byte_truncated,
+                additions: 0,
+                deletions: 0,
+                hunks: Vec::new(),
+                raw_diff: self.kept_raw,
+            };
+        }
 
-    if is_binary && hunks.is_empty() {
-        return GitFileDiffResponse {
+        GitFileDiffResponse {
             path: rel_path.to_owned(),
             group,
-            is_binary: true,
-            truncated: byte_truncated,
-            additions: 0,
-            deletions: 0,
-            hunks: Vec::new(),
-            raw_diff: kept_raw,
-        };
-    }
-
-    GitFileDiffResponse {
-        path: rel_path.to_owned(),
-        group,
-        is_binary: false,
-        truncated: byte_truncated || line_truncated,
-        additions,
-        deletions,
-        hunks,
-        raw_diff: kept_raw,
+            is_binary: self.is_binary,
+            truncated: byte_truncated || self.line_truncated,
+            additions: self.additions,
+            deletions: self.deletions,
+            hunks: self.hunks,
+            raw_diff: self.kept_raw,
+        }
     }
 }
 
-fn parse_hunk_header(line: &str) -> Option<(u32, u32, bool)> {
+fn decrement_hunk_remaining(remaining: &mut Option<(u32, u32)>, kind: GitDiffLineKindWire) {
+    if let Some((old_rem, new_rem)) = remaining.as_mut() {
+        match kind {
+            GitDiffLineKindWire::Context => {
+                *old_rem = old_rem.saturating_sub(1);
+                *new_rem = new_rem.saturating_sub(1);
+            }
+            GitDiffLineKindWire::Deletion => {
+                *old_rem = old_rem.saturating_sub(1);
+            }
+            GitDiffLineKindWire::Addition => {
+                *new_rem = new_rem.saturating_sub(1);
+            }
+            GitDiffLineKindWire::Meta | GitDiffLineKindWire::Unknown => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ParsedHunkHeader {
+    old_start: u32,
+    new_start: u32,
+    remaining: Option<(u32, u32)>,
+    combined: bool,
+}
+
+fn is_binary_diff_marker(line: &str) -> bool {
+    line.starts_with("Binary files ") || line == "GIT binary patch"
+}
+
+fn is_patch_boundary_header(line: &str) -> bool {
+    line.starts_with("diff --git ")
+        || line.starts_with("diff --cc ")
+        || line.starts_with("diff --combined ")
+        || is_binary_diff_marker(line)
+        || line.starts_with("old mode ")
+        || line.starts_with("new mode ")
+        || line.starts_with("deleted file mode ")
+        || line.starts_with("new file mode ")
+}
+
+fn parse_hunk_header(line: &str) -> Option<ParsedHunkHeader> {
     if let Some(rest) = line.strip_prefix("@@@ ") {
         let mut new_start = 1_u32;
         for token in rest.split_whitespace() {
@@ -512,23 +585,40 @@ fn parse_hunk_header(line: &str) -> Option<(u32, u32, bool)> {
                 break;
             }
             if let Some(after_plus) = token.strip_prefix('+') {
-                new_start = parse_hunk_start(after_plus).unwrap_or(1);
+                new_start = parse_hunk_range(after_plus).map_or(1, |(start, _)| start);
             }
         }
-        return Some((1, new_start, true));
+        return Some(ParsedHunkHeader {
+            old_start: 1,
+            new_start,
+            remaining: None,
+            combined: true,
+        });
     }
     let rest = line.strip_prefix("@@ ")?;
     let mut parts = rest.split_whitespace();
     let old_token = parts.next()?.strip_prefix('-')?;
     let new_token = parts.next()?.strip_prefix('+')?;
-    let old_start = parse_hunk_start(old_token)?;
-    let new_start = parse_hunk_start(new_token)?;
-    Some((old_start, new_start, false))
+    let (old_start, old_count) = parse_hunk_range(old_token)?;
+    let (new_start, new_count) = parse_hunk_range(new_token)?;
+    Some(ParsedHunkHeader {
+        old_start,
+        new_start,
+        remaining: Some((old_count, new_count)),
+        combined: false,
+    })
 }
 
-fn parse_hunk_start(token: &str) -> Option<u32> {
-    let start_str = token.split(',').next()?;
-    start_str.parse::<u32>().ok()
+fn parse_hunk_range(token: &str) -> Option<(u32, u32)> {
+    if let Some((start_raw, count_raw)) = token.split_once(',') {
+        let start = start_raw.parse::<u32>().ok()?;
+        let count = count_raw.parse::<u32>().ok()?;
+        Some((start, count))
+    } else {
+        let start = token.parse::<u32>().ok()?;
+        let count = u32::from(start > 0);
+        Some((start, count))
+    }
 }
 
 fn parse_hunk_body_line(

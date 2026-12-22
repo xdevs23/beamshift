@@ -5,7 +5,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::Element;
 
-use crate::icons::{IconArrowDown, IconGitFork, IconPanelLeftOpen, IconPlus};
+use crate::icons::{IconAlertCircle, IconArrowDown, IconGitFork, IconPanelLeftOpen, IconPlus};
 use crate::manager::railbar::tree::{
     GroupedTree, LocalCalendarBounds, TreeEntry, conversation_preview, conversation_timestamp_ms,
     conversation_title, format_chat_age,
@@ -23,10 +23,13 @@ struct RailPreviewTarget {
 #[derive(Clone, Copy)]
 pub(super) struct SlimRailProps {
     pub(super) grouped_tree: Memo<Vec<GroupedTree>>,
+    pub(super) is_loading_chats: Memo<bool>,
+    pub(super) chats_load_error: Memo<Option<String>>,
     pub(super) active_conversation_id: Memo<Option<i64>>,
     pub(super) any_busy: Memo<bool>,
     pub(super) calendar_bounds: ReadSignal<Option<LocalCalendarBounds>>,
     pub(super) on_select: Callback<i64>,
+    pub(super) on_retry: Callback<()>,
     pub(super) on_new_chat: Callback<()>,
     pub(super) can_import_session: Memo<bool>,
     pub(super) on_import_session: Option<Callback<()>>,
@@ -83,6 +86,16 @@ pub(super) fn SlimRailView(props: SlimRailProps) -> impl IntoView {
             >
                 {move || {
                     let groups = props.grouped_tree.get();
+                    if groups.is_empty() {
+                        return view! {
+                            <SlimRailEmptyState
+                                is_loading_chats=props.is_loading_chats
+                                chats_load_error=props.chats_load_error
+                                on_retry=props.on_retry
+                            />
+                        }
+                        .into_any();
+                    }
                     groups
                         .into_iter()
                         .enumerate()
@@ -115,6 +128,7 @@ pub(super) fn SlimRailView(props: SlimRailProps) -> impl IntoView {
                             }
                         })
                         .collect_view()
+                        .into_any()
                 }}
             </div>
 
@@ -123,6 +137,48 @@ pub(super) fn SlimRailView(props: SlimRailProps) -> impl IntoView {
                 calendar_bounds=props.calendar_bounds
             />
         </div>
+    }
+}
+
+#[component]
+fn SlimRailEmptyState(
+    is_loading_chats: Memo<bool>,
+    chats_load_error: Memo<Option<String>>,
+    on_retry: Callback<()>,
+) -> impl IntoView {
+    view! {
+        <Show
+            when=move || is_loading_chats.get()
+            fallback=move || {
+                view! {
+                    <Show when=move || chats_load_error.with(Option::is_some)>
+                        <button
+                            type="button"
+                            class="w-[38px] h-[34px] my-0.5 rounded-[9px] text-danger-text hover:bg-dock-hover grid place-items-center flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                            aria-label="Could not load chats — retry"
+                            title="Could not load chats — click to retry"
+                            on:click=move |_| on_retry.run(())
+                        >
+                            <IconAlertCircle class="!w-[14px] !h-[14px]" />
+                        </button>
+                    </Show>
+                }
+            }
+        >
+            <span class="sr-only" role="status" aria-live="polite">
+                "Loading chats…"
+            </span>
+            {(0..4)
+                .map(|_| {
+                    view! {
+                        <span
+                            class="w-[38px] h-[34px] my-0.5 rounded-[9px] bg-hover motion-safe:animate-pulse flex-none"
+                            aria-hidden="true"
+                        ></span>
+                    }
+                })
+                .collect_view()}
+        </Show>
     }
 }
 

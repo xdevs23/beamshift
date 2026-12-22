@@ -278,6 +278,50 @@ pub(super) fn append_conversation_to_snapshot(
     }
 }
 
+pub(super) fn seed_optimistic_sent_conversation(
+    snapshot: &mut Option<ManagerConversationResponse>,
+    project_id: &str,
+    origin_thread: ThreadTarget,
+    conversation_id: i64,
+    created: Option<ManagerConversationDto>,
+) {
+    let already_active = snapshot.as_ref().is_some_and(|resp| {
+        resp.active_conversation
+            .as_ref()
+            .is_some_and(|conv| conv.id == conversation_id && conv.project_id == project_id)
+    });
+    if already_active {
+        return;
+    }
+    let should_seed = origin_thread == ThreadTarget::NewChat
+        || created.is_some()
+        || snapshot
+            .as_ref()
+            .is_none_or(|resp| resp.active_conversation.is_none());
+    if !should_seed {
+        return;
+    }
+    let dto = created
+        .filter(|conv| conv.id == conversation_id)
+        .unwrap_or_else(|| ManagerConversationDto {
+            id: conversation_id,
+            project_id: project_id.to_owned(),
+            parent_id: None,
+            inherited_block_count: 0,
+            last_processed_block_id: 0,
+            created_at: 0,
+            board_notifications_enabled: false,
+            title: None,
+            preview: String::new(),
+            last_activity_at: None,
+            is_running: true,
+            worktree_id: None,
+            worktree_branch: None,
+            imported_origin: None,
+        });
+    apply_materialized_conversation_to_snapshot(snapshot, dto, None);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum MaterializationOwner {
     #[default]

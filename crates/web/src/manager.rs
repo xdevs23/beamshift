@@ -7,6 +7,7 @@ mod chain_summary;
 mod composer;
 mod dictate;
 mod exploration;
+mod loading_state;
 mod model_selection;
 mod new_chat;
 mod owning_vm;
@@ -55,7 +56,8 @@ use crate::client_state::{
 use crate::git_panel::{GitPanelCtx, bind_coding_session_git_context};
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
-    IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote, IconTerminal, IconZap,
+    IconAlertCircle, IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote,
+    IconRefreshCw, IconTerminal, IconZap,
 };
 pub(crate) use crate::manager::activity::scroll_fade;
 use crate::manager::activity::{ActivityViewer, ActivityViewerCtx};
@@ -64,6 +66,10 @@ use crate::manager::composer::{
     ComposerActions, ComposerActivity, ComposerPopover, ComposerSignals, ManagerComposer,
 };
 use crate::manager::dictate::ManagerDictation;
+use crate::manager::loading_state::{
+    ConversationLoadContext, ConversationLoadController, ConversationLoadState,
+    derive_loading_signals, snapshot_for_active_target, snapshot_for_project,
+};
 use crate::manager::model_selection::{
     pick_allowed_catalog_fallback, plan_snapshot_selection, reconcile_catalog_selection,
     resolve_candidate_selection, resolve_new_chat_selection, snapshot_fallback_for_project,
@@ -75,7 +81,7 @@ use crate::manager::new_chat::{
     OriginDraftSnapshot, append_conversation_to_snapshot,
     apply_materialized_conversation_to_snapshot, merge_draft_quotes, merge_failed_send_draft,
     migrate_new_chat_draft_storage, plan_materialization_completion,
-    plan_unmounted_send_persistence, should_materialize_on_blur,
+    plan_unmounted_send_persistence, seed_optimistic_sent_conversation, should_materialize_on_blur,
 };
 use crate::manager::owning_vm::OwningVmControlCtx;
 pub(crate) use crate::manager::railbar::focus_composer_input;
@@ -223,6 +229,7 @@ struct ManagerModelState {
 struct ThreadSignals {
     project_id: Memo<String>,
     active_conversation: Memo<Option<ManagerConversationDto>>,
+    selected_conversation_id: Memo<Option<i64>>,
     conversations: Memo<Vec<ManagerConversationDto>>,
     blocks: Memo<Vec<ManagerBlockDto>>,
     streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
@@ -235,6 +242,10 @@ struct ThreadSignals {
     owning_vm: Memo<Option<ManagerOwningVmDto>>,
     active_working: Memo<bool>,
     has_messages: Memo<bool>,
+    is_loading_chats: Memo<bool>,
+    is_loading_active_chat: Memo<bool>,
+    chats_load_error: Memo<Option<String>>,
+    active_chat_load_error: Memo<Option<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -289,6 +300,7 @@ impl ChatSurfaceProps {
 #[derive(Clone, Copy)]
 struct ResetTargets {
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+    load_controller: ConversationLoadController,
     set_stopping: WriteSignal<bool>,
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     attachments: StagedAttachmentController,
@@ -322,6 +334,8 @@ struct ActionCtx {
     spine_ui: SpineUiState,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+    load_controller: ConversationLoadController,
+    retry_load_seq: RwSignal<u64>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
     schedules_menu_open: RwSignal<bool>,
@@ -347,7 +361,6 @@ struct ActionCtx {
     renaming_targets: RwSignal<HashSet<(String, i64)>>,
     regenerating_title_targets: RwSignal<HashSet<(String, i64)>>,
     deleted_conversations: RwSignal<HashSet<(String, i64)>>,
-    loader_state: StoredValue<LoaderState>,
     materializer: ManagerMaterializerCtx,
     set_stopping: WriteSignal<bool>,
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
@@ -380,7 +393,10 @@ struct ComposerSignalsInit {
     role: ChatSurfaceRole,
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
+    thread_epoch: RwSignal<u64>,
+    selected_conversation_id: Memo<Option<i64>>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+    load_state: RwSignal<ConversationLoadState>,
     catalog: ReadSignal<Option<ManagerCatalogResponse>>,
     catalog_refreshing: ReadSignal<bool>,
     model: ManagerModelState,
@@ -394,18 +410,20 @@ struct ComposerSignalsInit {
     show_toast: Callback<(String, bool)>,
 }
 
-fn build_composer_signals(init: ComposerSignalsInit) -> ComposerSignals {
+fn build_composer_signals(init: &ComposerSignalsInit) -> ComposerSignals {
     let attachments = new_chat_attachments(init.role, init.project_id, init.show_toast);
     let available_commands = derive_available_commands(
+        init.project_id,
         init.thread_target,
+        init.thread_epoch,
         init.snapshot,
+        init.load_state,
         init.catalog,
         init.model.harness,
     );
     let deleting_active = derive_conversation_busy(
         init.project_id,
-        init.thread_target,
-        init.snapshot,
+        init.selected_conversation_id,
         init.deleting_targets,
         init.transferring_targets,
     );
@@ -451,9 +469,10 @@ struct ActionCtxParts {
     thread: ThreadSignals,
     model: ManagerModelState,
     composer: ComposerSignals,
-    draft_key: Memo<Option<DraftKey>>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+    load_controller: ConversationLoadController,
+    retry_load_seq: RwSignal<u64>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
     initial_worktree: WorktreeChoice,
@@ -535,6 +554,9 @@ impl ActionCtx {
         let (catalog_load_seq, set_catalog_load_seq) = signal(0_u64);
         let (catalog_refreshing, set_catalog_refreshing) = signal(false);
         let (snapshot, set_snapshot) = signal(Option::<ManagerConversationResponse>::None);
+        let load_controller = ConversationLoadController::new();
+        let load_state = load_controller.state_signal();
+        let retry_load_seq = RwSignal::new(0_u64);
         let (local_refresh, set_local_refresh) = signal(0_u64);
         let sending_targets = RwSignal::new(HashMap::new());
         let awaiting_run_snapshot = RwSignal::new(HashSet::new());
@@ -564,15 +586,20 @@ impl ActionCtx {
         let thread = derive_thread_signals(
             project_id,
             thread_target,
+            thread_epoch,
             snapshot,
+            load_state,
             sending,
             awaiting_run_snapshot,
         );
-        let composer = build_composer_signals(ComposerSignalsInit {
+        let composer = build_composer_signals(&ComposerSignalsInit {
             role: init.role,
             project_id,
             thread_target,
+            thread_epoch,
+            selected_conversation_id: thread.selected_conversation_id,
             snapshot,
+            load_state,
             catalog,
             catalog_refreshing,
             model,
@@ -592,9 +619,10 @@ impl ActionCtx {
             thread,
             model,
             composer,
-            draft_key: derive_draft_key(project_id, thread_target, snapshot),
             snapshot,
             set_snapshot,
+            load_controller,
+            retry_load_seq,
             thread_target,
             thread_epoch,
             initial_worktree,
@@ -630,6 +658,13 @@ impl ActionCtx {
             parts.thread.active_conversation,
             parts.session_props,
         );
+        let draft_key = derive_draft_key(
+            parts.thread.project_id,
+            parts.thread_target,
+            parts.thread_epoch,
+            parts.snapshot,
+            parts.load_controller.state_signal(),
+        );
         let updating_worktree_projects = RwSignal::new(HashMap::<String, usize>::new());
         let updating_worktree =
             derive_project_counter_active(parts.thread.project_id, updating_worktree_projects);
@@ -641,10 +676,12 @@ impl ActionCtx {
             thread: parts.thread,
             model: parts.model,
             composer: parts.composer,
-            draft_key: parts.draft_key,
+            draft_key,
             spine_ui: SpineUiState::new(),
             snapshot: parts.snapshot,
             set_snapshot: parts.set_snapshot,
+            load_controller: parts.load_controller,
+            retry_load_seq: parts.retry_load_seq,
             thread_target: parts.thread_target,
             thread_epoch: parts.thread_epoch,
             schedules_menu_open: RwSignal::new(false),
@@ -670,7 +707,6 @@ impl ActionCtx {
             renaming_targets: RwSignal::new(HashSet::new()),
             regenerating_title_targets: RwSignal::new(HashSet::new()),
             deleted_conversations: RwSignal::new(HashSet::new()),
-            loader_state: StoredValue::new(LoaderState::new()),
             materializer: parts.materializer,
             set_stopping: parts.set_stopping,
             set_catalog: parts.set_catalog,
@@ -694,6 +730,7 @@ impl ActionCtx {
     ) {
         let reset_targets = ResetTargets {
             set_snapshot: self.set_snapshot,
+            load_controller: self.load_controller,
             set_stopping: self.set_stopping,
             awaiting_run_snapshot: self.awaiting_run_snapshot,
             attachments: self.composer.attachments,
@@ -718,14 +755,15 @@ impl ActionCtx {
             project_id: self.thread.project_id,
             thread_target: self.thread_target,
             thread_epoch: self.thread_epoch,
+            snapshot: self.snapshot,
             set_snapshot: self.set_snapshot,
+            controller: self.load_controller,
             awaiting_run_snapshot: self.awaiting_run_snapshot,
             deleted_conversations: self.deleted_conversations,
             catalog: self.composer.catalog,
             consent: self.consent,
             model_state: self.model,
             show_toast: self.show_toast,
-            state: self.loader_state,
         };
         setup_catalog_loader(self, catalog_rev);
         setup_pending_harness_selection(self);
@@ -737,7 +775,7 @@ impl ActionCtx {
             self.composer.open_popover,
             dictation,
         );
-        setup_conversation_loader(loader, ledger_rev, self.local_refresh);
+        setup_conversation_loader(loader, ledger_rev, self.local_refresh, self.retry_load_seq);
         setup_draft_sync(
             self.role,
             self.draft_key,
@@ -1014,9 +1052,15 @@ impl ActionCtx {
             on_rename: self.build_rename_conversation_callback(),
             on_regenerate_title: self.build_regenerate_title_callback(),
         });
+        let on_retry_load = Callback::new(move |()| {
+            if !ctx.retry_load_seq.is_disposed() {
+                ctx.retry_load_seq.update(|seq| *seq = seq.wrapping_add(1));
+            }
+        });
         let actions = StoredValue::new(RailbarActions {
             on_select: self.build_select_conversation_callback(),
             on_new_chat: self.build_new_chat_callback(),
+            on_retry_load,
             on_toggle_board_notifications: self.build_toggle_board_notifications_callback(),
             on_transfer: Callback::new(move |cid: i64| {
                 ctx.transfer_modal_conv_id.set(Some(cid));
@@ -1038,6 +1082,11 @@ impl ActionCtx {
             project_id: self.thread.project_id,
             conversations: self.thread.conversations,
             active_conversation: self.thread.active_conversation,
+            selected_conversation_id: self.thread.selected_conversation_id,
+            is_loading_chats: self.thread.is_loading_chats,
+            is_loading_active_chat: self.thread.is_loading_active_chat,
+            chats_load_error: self.thread.chats_load_error,
+            active_chat_load_error: self.thread.active_chat_load_error,
             schedules: schedules_rev.map(|rev| self.build_schedules_ctx(rev)),
             session_controls: StoredValue::new(self.build_session_controls_ctx()),
             composer_popover: self.composer.open_popover,
@@ -1239,6 +1288,11 @@ fn ChatSessionView(
         )
     });
     let on_edit_project = manager_props.map(|props| props.on_edit_project);
+    let on_retry_load = Callback::new(move |()| {
+        if !ctx.retry_load_seq.is_disposed() {
+            ctx.retry_load_seq.update(|seq| *seq = seq.wrapping_add(1));
+        }
+    });
 
     let stage_cls = move || manager_stage_class(railbar_state.collapsed.get());
 
@@ -1274,6 +1328,7 @@ fn ChatSessionView(
                 spine_callbacks=spine_callbacks
                 recovering_mode=recovering_mode
                 subagent_spine_ctx=subagent_spine_ctx
+                on_retry=on_retry_load
                 on_edit_project=on_edit_project
             />
             <div class="flex-[0_1_auto] min-h-0 flex flex-col px-6 max-md:px-3 pt-2 pb-4 max-md:pb-3 relative z-[30]">
@@ -1936,6 +1991,7 @@ fn setup_project_reset_and_launch(
         if project_changed {
             dictation.cancel();
             targets.set_snapshot.set(None);
+            targets.load_controller.reset_for_project_switch();
             targets.set_stopping.set(false);
             targets.awaiting_run_snapshot.maybe_update(|pending| {
                 let had_entries = !pending.is_empty();
@@ -2132,22 +2188,13 @@ fn setup_conversation_busy_composer_reset(
 
 fn derive_conversation_busy(
     project_id: Memo<String>,
-    thread_target: RwSignal<ThreadTarget>,
-    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+    selected_conversation_id: Memo<Option<i64>>,
     deleting_targets: RwSignal<HashSet<(String, i64)>>,
     transferring_targets: RwSignal<HashSet<(String, i64)>>,
 ) -> Memo<bool> {
     Memo::new(move |_| {
         let current_project = project_id.get();
-        let active_cid = match thread_target.get() {
-            ThreadTarget::Selected(id) => Some(id),
-            ThreadTarget::Latest => snapshot.with(|snap| {
-                snap.as_ref()
-                    .and_then(|resp| resp.active_conversation.as_ref().map(|c| c.id))
-            }),
-            ThreadTarget::NewChat => None,
-        };
-        active_cid.is_some_and(|cid| {
+        selected_conversation_id.get().is_some_and(|cid| {
             let key = (current_project, cid);
             deleting_targets.with(|pending| pending.contains(&key))
                 || transferring_targets.with(|pending| pending.contains(&key))
@@ -2233,11 +2280,12 @@ fn setup_consent_model_fallback(
 }
 
 fn apply_conversation_snapshot(
-    pid: &str,
-    target: ThreadTarget,
+    context: &ConversationLoadContext,
     mut resp: ManagerConversationResponse,
     ctx: ConversationLoaderCtx,
 ) -> bool {
+    let pid = context.project_id.as_str();
+    let target = context.target;
     let deleted_ids: Vec<i64> = ctx
         .deleted_conversations
         .try_with_untracked(|deleted| {
@@ -2297,86 +2345,25 @@ fn apply_conversation_snapshot(
         return false;
     }
     ctx.set_snapshot.set(Some(resp));
+    ctx.controller.record_snapshot_loaded(context.clone());
     clear_awaiting_snapshot(ctx.awaiting_run_snapshot, pid, target, active_id);
     true
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LoaderStatus {
-    Idle,
-    InFlight { dirty: bool },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LoaderState {
-    generation: u64,
-    status: LoaderStatus,
-}
-
-impl LoaderState {
-    const fn new() -> Self {
-        Self {
-            generation: 0,
-            status: LoaderStatus::Idle,
-        }
-    }
-
-    fn reset_context(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.status = LoaderStatus::Idle;
-    }
-
-    fn begin_or_mark_dirty(&mut self, context_changed: bool) -> Option<u64> {
-        if !context_changed && matches!(self.status, LoaderStatus::InFlight { .. }) {
-            self.status = LoaderStatus::InFlight { dirty: true };
-            return None;
-        }
-        if context_changed {
-            self.generation = self.generation.wrapping_add(1);
-        }
-        self.status = LoaderStatus::InFlight { dirty: false };
-        Some(self.generation)
-    }
-
-    fn take_dirty_or_idle(&mut self, generation: u64) -> bool {
-        if self.generation != generation {
-            return false;
-        }
-        match self.status {
-            LoaderStatus::InFlight { dirty: true } => {
-                self.status = LoaderStatus::InFlight { dirty: false };
-                true
-            }
-            LoaderStatus::InFlight { dirty: false } | LoaderStatus::Idle => {
-                self.status = LoaderStatus::Idle;
-                false
-            }
-        }
-    }
-
-    fn mark_idle_if_generation(&mut self, generation: u64) {
-        if self.generation == generation {
-            self.status = LoaderStatus::Idle;
-        }
-    }
-}
-
-fn update_loader_state(state: StoredValue<LoaderState>, update: impl FnOnce(&mut LoaderState)) {
-    if state.try_update_value(update).is_none() {
-        web_sys::console::debug_1(&JsValue::from_str("manager loader state disposed"));
-    }
-}
-
 struct FetchInFlightGuard {
-    state: StoredValue<LoaderState>,
+    controller: ConversationLoadController,
     generation: u64,
+    context: ConversationLoadContext,
 }
 
 impl Drop for FetchInFlightGuard {
     fn drop(&mut self) {
-        update_loader_state(self.state, |slot| {
-            slot.mark_idle_if_generation(self.generation);
-        });
+        if self
+            .controller
+            .finish_if_generation(self.generation, &self.context)
+        {
+            web_sys::console::debug_1(&JsValue::from_str("settled aborted conversation fetch"));
+        }
     }
 }
 
@@ -2386,69 +2373,100 @@ struct ConversationLoaderCtx {
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
+    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+    controller: ConversationLoadController,
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     deleted_conversations: RwSignal<HashSet<(String, i64)>>,
     catalog: ReadSignal<Option<ManagerCatalogResponse>>,
     consent: Option<HarnessConsentCtx>,
     model_state: ManagerModelState,
     show_toast: Callback<(String, bool)>,
-    state: StoredValue<LoaderState>,
 }
 
 fn spawn_conversation_fetch_loop(
     ctx: ConversationLoaderCtx,
-    pid: String,
-    target: ThreadTarget,
+    context: ConversationLoadContext,
     generation: u64,
 ) {
-    let requested_id = match target {
+    let requested_id = match context.target {
         ThreadTarget::Selected(id) => Some(id),
         ThreadTarget::Latest | ThreadTarget::NewChat => None,
     };
     spawn_local(async move {
         let in_flight_guard = FetchInFlightGuard {
-            state: ctx.state,
+            controller: ctx.controller,
             generation,
+            context: context.clone(),
         };
         loop {
-            let outcome = api::fetch_conversation(ctx.role, &pid, requested_id).await;
-            let same_generation = ctx
-                .state
-                .try_get_value()
-                .is_some_and(|slot| slot.generation == generation);
-            if !same_generation
-                || ctx.project_id.try_get_untracked().as_deref() != Some(pid.as_str())
+            let outcome =
+                api::fetch_conversation(ctx.role, &context.project_id, requested_id).await;
+            if !ctx.controller.is_current_generation(generation)
+                || ctx.project_id.try_get_untracked().as_deref()
+                    != Some(context.project_id.as_str())
             {
                 break;
             }
             match outcome {
                 Ok(resp) => {
-                    if !apply_conversation_snapshot(&pid, target, resp, ctx) {
+                    if !apply_conversation_snapshot(&context, resp, ctx) {
                         break;
                     }
                 }
                 Err(ClientApiError::Server { status: 404, .. }) if requested_id.is_some() => {
-                    clear_awaiting_snapshot(ctx.awaiting_run_snapshot, &pid, target, requested_id);
-                    ProjectUiState::update(&pid, |state| {
+                    clear_awaiting_snapshot(
+                        ctx.awaiting_run_snapshot,
+                        &context.project_id,
+                        context.target,
+                        requested_id,
+                    );
+                    ProjectUiState::update(&context.project_id, |state| {
                         state.set_chat_conversation_id(ctx.role, None);
                     });
-                    update_loader_state(ctx.state, |slot| slot.mark_idle_if_generation(generation));
-                    switch_thread_target(ctx.thread_target, ctx.thread_epoch, ThreadTarget::Latest);
+                    if ctx.controller.finish_if_generation(generation, &context) {
+                        switch_thread_target(
+                            ctx.thread_target,
+                            ctx.thread_epoch,
+                            ThreadTarget::Latest,
+                        );
+                    }
                     break;
                 }
                 Err(err) => {
-                    clear_awaiting_snapshot(ctx.awaiting_run_snapshot, &pid, target, requested_id);
-                    if !ctx.set_snapshot.is_disposed() {
-                        ctx.show_toast.run((err.to_string(), true));
+                    clear_awaiting_snapshot(
+                        ctx.awaiting_run_snapshot,
+                        &context.project_id,
+                        context.target,
+                        requested_id,
+                    );
+                    let message = err.to_string();
+                    ctx.controller
+                        .record_fetch_error(generation, context.clone(), message.clone());
+                    let has_matching_snapshot = ctx
+                        .snapshot
+                        .try_with_untracked(|snap| {
+                            ctx.controller.state_signal().with_untracked(|state| {
+                                snapshot_for_project(&context.project_id, snap.as_ref(), state)
+                                    .is_some()
+                                    && (context.target == ThreadTarget::NewChat
+                                        || snapshot_for_active_target(
+                                            &context.project_id,
+                                            context.target,
+                                            context.epoch,
+                                            snap.as_ref(),
+                                            state,
+                                        )
+                                        .is_some())
+                            })
+                        })
+                        .unwrap_or(false);
+                    if has_matching_snapshot && !ctx.set_snapshot.is_disposed() {
+                        ctx.show_toast.run((message, true));
                     }
                 }
             }
-            let should_continue = ctx
-                .state
-                .try_update_value(|slot| slot.take_dirty_or_idle(generation))
-                .unwrap_or(false);
-            if !should_continue {
+            if !ctx.controller.take_dirty_or_finish(generation, &context) {
                 break;
             }
         }
@@ -2460,12 +2478,14 @@ fn setup_conversation_loader(
     loader: ConversationLoaderCtx,
     ledger_rev: ReadSignal<u64>,
     local_refresh: ReadSignal<u64>,
+    retry_load_seq: RwSignal<u64>,
 ) {
     let load_conversation = Effect::new(
-        move |prev_context: Option<Option<(String, ThreadTarget)>>| {
+        move |prev: Option<Option<(ConversationLoadContext, u64)>>| {
             let pid = loader.project_id.get();
+            let retry_seq = retry_load_seq.get();
             if pid.is_empty() {
-                update_loader_state(loader.state, LoaderState::reset_context);
+                loader.controller.reset_for_empty_project();
                 loader.set_snapshot.set(None);
                 loader.awaiting_run_snapshot.maybe_update(|pending| {
                     let had_entries = !pending.is_empty();
@@ -2475,21 +2495,28 @@ fn setup_conversation_loader(
                 return None;
             }
             let target = loader.thread_target.get();
+            let epoch = loader.thread_epoch.get();
             ledger_rev.track();
             local_refresh.track();
 
-            let current_context = (pid.clone(), target);
-            let context_changed = prev_context.flatten().as_ref() != Some(&current_context);
+            let current_context = ConversationLoadContext::new(pid, target, epoch);
+            let prev_state = prev.flatten();
+            let context_changed = prev_state
+                .as_ref()
+                .is_none_or(|(prev_ctx, _)| prev_ctx != &current_context);
+            let retry_changed = prev_state
+                .as_ref()
+                .is_some_and(|(_, prev_retry)| *prev_retry != retry_seq);
+            let foreground = context_changed || retry_changed;
             let Some(generation) = loader
-                .state
-                .try_update_value(|slot| slot.begin_or_mark_dirty(context_changed))
-                .flatten()
+                .controller
+                .begin_fetch(current_context.clone(), foreground)
             else {
-                return Some(current_context);
+                return Some((current_context, retry_seq));
             };
-            spawn_conversation_fetch_loop(loader, pid, target, generation);
+            spawn_conversation_fetch_loop(loader, current_context.clone(), generation);
 
-            Some(current_context)
+            Some((current_context, retry_seq))
         },
     );
     on_cleanup(move || load_conversation.stop());
@@ -2498,14 +2525,18 @@ fn setup_conversation_loader(
 fn derive_draft_key(
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
+    thread_epoch: RwSignal<u64>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+    load_state: RwSignal<ConversationLoadState>,
 ) -> Memo<Option<DraftKey>> {
     Memo::new(move |_| {
         let pid = project_id.get();
         if pid.is_empty() {
             return None;
         }
-        match thread_target.get() {
+        let target = thread_target.get();
+        let epoch = thread_epoch.get();
+        match target {
             ThreadTarget::NewChat => Some(DraftKey {
                 project_id: pid,
                 conversation_id: None,
@@ -2515,17 +2546,13 @@ fn derive_draft_key(
                 conversation_id: Some(id),
             }),
             ThreadTarget::Latest => snapshot.with(|snap| {
-                let resp = snap.as_ref()?;
-                if resp
-                    .active_conversation
-                    .as_ref()
-                    .is_some_and(|conv| conv.project_id != pid)
-                {
-                    return None;
-                }
-                Some(DraftKey {
-                    project_id: pid.clone(),
-                    conversation_id: resp.active_conversation.as_ref().map(|conv| conv.id),
+                load_state.with(|state| {
+                    let resp =
+                        snapshot_for_active_target(&pid, target, epoch, snap.as_ref(), state)?;
+                    Some(DraftKey {
+                        project_id: pid.clone(),
+                        conversation_id: resp.active_conversation.as_ref().map(|conv| conv.id),
+                    })
                 })
             }),
         }
@@ -2634,58 +2661,6 @@ fn apply_stop_vm_snapshot_outcome(
     false
 }
 
-fn derive_composer_activity(
-    thread_target: RwSignal<ThreadTarget>,
-    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
-) -> Memo<ComposerActivity> {
-    Memo::new(move |_| {
-        if thread_target.get() == ThreadTarget::NewChat {
-            return ComposerActivity::default();
-        }
-        snapshot.with(|snap| {
-            snap.as_ref()
-                .map_or_else(ComposerActivity::default, |resp| ComposerActivity {
-                    turn_running: resp.is_running,
-                    background_work: resp.has_background_work,
-                })
-        })
-    })
-}
-
-fn derive_run_status_and_subagents(
-    thread_target: RwSignal<ThreadTarget>,
-    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
-) -> (
-    Memo<Option<ManagerRunStatusDto>>,
-    Memo<Vec<ManagerSubagentDto>>,
-) {
-    let run_status = Memo::new(move |_| {
-        let target = thread_target.get();
-        if target == ThreadTarget::NewChat {
-            return None;
-        }
-        snapshot.with(|snap| {
-            let resp = snap.as_ref()?;
-            if let ThreadTarget::Selected(cid) = target
-                && resp.active_conversation.as_ref().map(|c| c.id) != Some(cid)
-            {
-                return None;
-            }
-            resp.is_running.then(|| resp.run_status.clone()).flatten()
-        })
-    });
-    let subagents = Memo::new(move |_| {
-        if thread_target.get() == ThreadTarget::NewChat {
-            return Vec::new();
-        }
-        snapshot.with(|snap| {
-            snap.as_ref()
-                .map_or_else(Vec::new, |resp| resp.subagents.clone())
-        })
-    });
-    (run_status, subagents)
-}
-
 const BRANCH_DRAFT_DROPPED_ATTACHMENTS_TOAST: &str =
     "Branched text into draft — attachments from the original message were not copied.";
 
@@ -2718,76 +2693,95 @@ fn resolve_snapshot_recovery(
     resp.recovery
 }
 
+#[derive(Clone, Copy)]
+struct ActiveSnapshotInputs {
+    project_id: Memo<String>,
+    thread_target: RwSignal<ThreadTarget>,
+    thread_epoch: RwSignal<u64>,
+    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+    load_state: RwSignal<ConversationLoadState>,
+}
+
+impl ActiveSnapshotInputs {
+    fn memo<T>(
+        self,
+        extract: impl Fn(ThreadTarget, Option<&ManagerConversationResponse>) -> T
+        + Send
+        + Sync
+        + 'static,
+    ) -> Memo<T>
+    where
+        T: PartialEq + Send + Sync + 'static,
+    {
+        Memo::new(move |_| {
+            let pid = self.project_id.get();
+            let target = self.thread_target.get();
+            let epoch = self.thread_epoch.get();
+            self.snapshot.with(|snap| {
+                self.load_state.with(|state| {
+                    let matching =
+                        snapshot_for_active_target(&pid, target, epoch, snap.as_ref(), state);
+                    extract(target, matching)
+                })
+            })
+        })
+    }
+}
+
 fn derive_thread_signals(
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
+    thread_epoch: RwSignal<u64>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+    load_state: RwSignal<ConversationLoadState>,
     sending: Memo<bool>,
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
 ) -> ThreadSignals {
-    let active_conversation = Memo::new(move |_| {
-        if thread_target.get() == ThreadTarget::NewChat {
-            return None;
-        }
-        snapshot.with(|snap| {
-            snap.as_ref()
-                .and_then(|resp| resp.active_conversation.clone())
-        })
+    let inputs = ActiveSnapshotInputs {
+        project_id,
+        thread_target,
+        thread_epoch,
+        snapshot,
+        load_state,
+    };
+    let active_conversation =
+        inputs.memo(|_, resp| resp.and_then(|item| item.active_conversation.clone()));
+    let selected_conversation_id = Memo::new(move |_| match thread_target.get() {
+        ThreadTarget::Selected(id) => Some(id),
+        ThreadTarget::NewChat => None,
+        ThreadTarget::Latest => active_conversation.with(|conv| conv.as_ref().map(|item| item.id)),
     });
     let conversations = Memo::new(move |_| {
+        let pid = project_id.get();
         snapshot.with(|snap| {
-            snap.as_ref()
-                .map_or_else(Vec::new, |resp| resp.conversations.clone())
+            load_state.with(|state| {
+                snapshot_for_project(&pid, snap.as_ref(), state)
+                    .map_or_else(Vec::new, |resp| resp.conversations.clone())
+            })
         })
     });
-    let blocks = Memo::new(move |_| {
-        if thread_target.get() == ThreadTarget::NewChat {
-            return Vec::new();
-        }
-        snapshot.with(|snap| {
-            snap.as_ref()
-                .map_or_else(Vec::new, |resp| resp.blocks.clone())
+    let blocks = inputs.memo(|_, resp| resp.map_or_else(Vec::new, |item| item.blocks.clone()));
+    let streaming_tails =
+        inputs.memo(|_, resp| resp.map_or_else(Vec::new, |item| item.streaming_tails.clone()));
+    let queued_messages =
+        inputs.memo(|_, resp| resp.map_or_else(Vec::new, |item| item.queued_messages.clone()));
+    let queued_parked_by_stop =
+        inputs.memo(|_, resp| resp.is_some_and(|item| item.queued_parked_by_stop));
+    let activity = inputs.memo(|_, resp| {
+        resp.map_or_else(ComposerActivity::default, |item| ComposerActivity {
+            turn_running: item.is_running,
+            background_work: item.has_background_work,
         })
     });
-    let streaming_tails = Memo::new(move |_| {
-        if thread_target.get() == ThreadTarget::NewChat {
-            return Vec::new();
-        }
-        snapshot.with(|snap| {
-            snap.as_ref()
-                .map_or_else(Vec::new, |resp| resp.streaming_tails.clone())
-        })
+    let run_status = inputs.memo(|_, resp| {
+        resp.and_then(|item| item.is_running.then(|| item.run_status.clone()).flatten())
     });
-    let queued_messages = Memo::new(move |_| {
-        if thread_target.get() == ThreadTarget::NewChat {
-            return Vec::new();
-        }
-        snapshot.with(|snap| {
-            snap.as_ref()
-                .map_or_else(Vec::new, |resp| resp.queued_messages.clone())
-        })
-    });
-    let queued_parked_by_stop = Memo::new(move |_| {
-        thread_target.get() != ThreadTarget::NewChat
-            && snapshot.with(|snap| snap.as_ref().is_some_and(|resp| resp.queued_parked_by_stop))
-    });
-    let activity = derive_composer_activity(thread_target, snapshot);
-    let (run_status, subagents) = derive_run_status_and_subagents(thread_target, snapshot);
-    let recovery = Memo::new(move |_| {
-        let target = thread_target.get();
-        snapshot.with(|snap| resolve_snapshot_recovery(target, snap.as_ref()))
-    });
-    let owning_vm = Memo::new(move |_| {
-        let target = thread_target.get();
-        snapshot.with(|snap| resolve_owning_vm(target, snap.as_ref()))
-    });
+    let subagents =
+        inputs.memo(|_, resp| resp.map_or_else(Vec::new, |item| item.subagents.clone()));
+    let recovery = inputs.memo(resolve_snapshot_recovery);
+    let owning_vm = inputs.memo(resolve_owning_vm);
     let awaiting_snapshot = Memo::new(move |_| {
-        let target_conv_id = match thread_target.get() {
-            ThreadTarget::Selected(id) => Some(id),
-            ThreadTarget::Latest => active_conversation.with(|conv| conv.as_ref().map(|c| c.id)),
-            ThreadTarget::NewChat => None,
-        };
-        target_conv_id.is_some_and(|conv_id| {
+        selected_conversation_id.get().is_some_and(|conv_id| {
             let current_project = project_id.get();
             awaiting_run_snapshot.with(|pending| pending.contains(&(current_project, conv_id)))
         })
@@ -2797,9 +2791,17 @@ fn derive_thread_signals(
     });
     let has_messages =
         Memo::new(move |_| !blocks.with(Vec::is_empty) || !streaming_tails.with(Vec::is_empty));
+    let loading = derive_loading_signals(
+        project_id,
+        thread_target,
+        thread_epoch,
+        snapshot,
+        load_state,
+    );
     ThreadSignals {
         project_id,
         active_conversation,
+        selected_conversation_id,
         conversations,
         blocks,
         streaming_tails,
@@ -2812,6 +2814,10 @@ fn derive_thread_signals(
         owning_vm,
         active_working,
         has_messages,
+        is_loading_chats: loading.is_loading_chats,
+        is_loading_active_chat: loading.is_loading_active_chat,
+        chats_load_error: loading.chats_load_error,
+        active_chat_load_error: loading.active_chat_load_error,
     }
 }
 
@@ -3830,6 +3836,20 @@ const fn plan_delete_failure_recovery(same_project: bool) -> DeleteFailureRecove
     }
 }
 
+fn reset_deleted_active_conversation_ui(ctx: &ActionCtx, dictation: ManagerDictation) {
+    dictation.cancel();
+    ctx.composer.draft_text.set(String::new());
+    ctx.composer.quotes.set(Vec::new());
+    ctx.composer.open_popover.set(ComposerPopover::None);
+    ctx.composer.command_error.set(None);
+    ctx.quote_popover.set(None);
+    ctx.pinned_to_bottom.set(true);
+    ctx.set_stopping.set(false);
+    ctx.spine_ui.reset();
+    ctx.inspected_subagent_id.set(None);
+    ctx.inspected_subagent_detail.set(None);
+}
+
 fn apply_deleted_conversation(
     ctx: &ActionCtx,
     dictation: ManagerDictation,
@@ -3871,7 +3891,15 @@ fn apply_deleted_conversation(
         return;
     }
 
-    update_loader_state(ctx.loader_state, LoaderState::reset_context);
+    let current_context = ctx.thread_target.try_get_untracked().map(|target| {
+        ConversationLoadContext::new(
+            pid.to_owned(),
+            target,
+            ctx.thread_epoch.try_get_untracked().unwrap_or(0),
+        )
+    });
+    ctx.load_controller
+        .cancel_in_flight_for_delete(current_context);
 
     let is_deleting_current_target = match ctx.thread_target.try_get_untracked() {
         Some(ThreadTarget::Selected(selected_id)) => selected_id == cid,
@@ -3885,17 +3913,7 @@ fn apply_deleted_conversation(
     };
 
     if is_deleting_current_target {
-        dictation.cancel();
-        ctx.composer.draft_text.set(String::new());
-        ctx.composer.quotes.set(Vec::new());
-        ctx.composer.open_popover.set(ComposerPopover::None);
-        ctx.composer.command_error.set(None);
-        ctx.quote_popover.set(None);
-        ctx.pinned_to_bottom.set(true);
-        ctx.set_stopping.set(false);
-        ctx.spine_ui.reset();
-        ctx.inspected_subagent_id.set(None);
-        ctx.inspected_subagent_detail.set(None);
+        reset_deleted_active_conversation_ui(ctx, dictation);
 
         let next_conv_id = ctx
             .thread
@@ -4395,27 +4413,29 @@ struct SessionWorktreeCreateArgs {
 }
 
 fn derive_available_commands(
+    project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
+    thread_epoch: RwSignal<u64>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+    load_state: RwSignal<ConversationLoadState>,
     catalog: ReadSignal<Option<ManagerCatalogResponse>>,
     selected_harness: ReadSignal<Option<HarnessId>>,
 ) -> Memo<Vec<SlashCommandDescriptor>> {
     Memo::new(move |_| {
+        let pid = project_id.get();
         let target = thread_target.get();
+        let epoch = thread_epoch.get();
         let harness = selected_harness.get();
         catalog.with(|cat| {
             if target == ThreadTarget::NewChat {
                 resolve_available_commands(None, cat.as_ref(), harness.as_ref())
             } else {
                 snapshot.with(|snap| {
-                    let matching_snap = snap.as_ref().filter(|resp| {
-                        !matches!(
-                            target,
-                            ThreadTarget::Selected(cid)
-                                if resp.active_conversation.as_ref().map(|c| c.id) != Some(cid)
-                        )
-                    });
-                    resolve_available_commands(matching_snap, cat.as_ref(), harness.as_ref())
+                    load_state.with(|state| {
+                        let matching_snap =
+                            snapshot_for_active_target(&pid, target, epoch, snap.as_ref(), state);
+                        resolve_available_commands(matching_snap, cat.as_ref(), harness.as_ref())
+                    })
                 })
             }
         })
@@ -4534,7 +4554,7 @@ fn dispatch_message_from_composer(
             &ctx,
             origin,
             saved,
-            outcome.map(|resp| resp.conversation_id),
+            outcome.map(|resp| (resp.conversation_id, None)),
             SendErrorDisplay::Toast,
         );
     });
@@ -4611,7 +4631,7 @@ fn dispatch_slash_command_from_composer(
             &ctx,
             origin,
             saved,
-            outcome.map(|resp| resp.conversation.id),
+            outcome.map(|resp| (resp.conversation.id, Some(resp.conversation))),
             SendErrorDisplay::InlineCommandError,
         );
     });
@@ -4822,9 +4842,9 @@ async fn dispatch_slash_command_send(
 
 fn handle_send_outcome(
     ctx: &ActionCtx,
-    origin: SendOrigin<'_>,
+    mut origin: SendOrigin<'_>,
     saved: SavedComposerInput,
-    outcome: Result<i64, ClientApiError>,
+    outcome: Result<(i64, Option<ManagerConversationDto>), ClientApiError>,
     error_display: SendErrorDisplay,
 ) {
     let pid = origin.project_id;
@@ -4837,7 +4857,7 @@ fn handle_send_outcome(
             .maybe_update(|pending| pending.remove(&send_key).is_some());
     }
     match outcome {
-        Ok(conversation_id) => {
+        Ok((conversation_id, outcome_dto)) => {
             drop(saved);
             let resp_deleted = is_conversation_deleting_or_deleted(
                 ctx.deleting_targets,
@@ -4871,6 +4891,18 @@ fn handle_send_outcome(
                 ProjectUiState::update(pid, |state| {
                     state.set_chat_conversation_id(ctx.role, Some(conversation_id));
                 });
+                let created_dto = outcome_dto.or_else(|| origin.materialized.take());
+                if !ctx.set_snapshot.is_disposed() {
+                    ctx.set_snapshot.update(|snap| {
+                        seed_optimistic_sent_conversation(
+                            snap,
+                            pid,
+                            origin_thread,
+                            conversation_id,
+                            created_dto,
+                        );
+                    });
+                }
                 if !try_switch_thread_target(
                     ctx.thread_target,
                     ctx.thread_epoch,
@@ -5294,6 +5326,7 @@ fn ScrollableThreadPane(
     spine_callbacks: SpineCallbacks,
     recovering_mode: Memo<Option<RecoverManagerTurnMode>>,
     subagent_spine_ctx: SubagentSpineContext,
+    on_retry: Callback<()>,
     on_edit_project: Option<Callback<ProjectRecord>>,
 ) -> impl IntoView {
     let scroll_ref = NodeRef::<Div>::new();
@@ -5391,18 +5424,41 @@ fn ScrollableThreadPane(
                 <div class="min-w-0 w-full min-h-full flex-none flex flex-col">
                     <Show
                         when=move || {
-                            thread.has_messages.get()
-                                || thread.active_conversation.with(|conv| {
-                                    conv.as_ref().is_some_and(|c| c.imported_origin.is_some())
-                                })
+                            !thread.is_loading_active_chat.get()
+                                && thread.active_chat_load_error.with(Option::is_none)
+                                && (thread.has_messages.get()
+                                    || thread.active_conversation.with(|conv| {
+                                        conv.as_ref().is_some_and(|c| c.imported_origin.is_some())
+                                    }))
                         }
                         fallback=move || {
                             view! {
-                                <ChatEmptyState
-                                    role=role
-                                    active_project=active_project
-                                    on_edit_project=on_edit_project
-                                />
+                                <Show
+                                    when=move || thread.is_loading_active_chat.get()
+                                    fallback=move || {
+                                        view! {
+                                            {move || match thread.active_chat_load_error.get() {
+                                                Some(error) => view! {
+                                                    <ChatLoadErrorState
+                                                        error=error
+                                                        on_retry=on_retry
+                                                    />
+                                                }
+                                                .into_any(),
+                                                None => view! {
+                                                    <ChatEmptyState
+                                                        role=role
+                                                        active_project=active_project
+                                                        on_edit_project=on_edit_project
+                                                    />
+                                                }
+                                                .into_any(),
+                                            }}
+                                        }
+                                    }
+                                >
+                                    <ChatLoadingState />
+                                </Show>
                             }
                         }
                     >
@@ -5455,7 +5511,12 @@ fn ScrollableThreadPane(
             </div>
 
             <ScrollToLatestButton
-                visible=Signal::derive(move || thread.has_messages.get() && !pinned_to_bottom.get())
+                visible=Signal::derive(move || {
+                    !thread.is_loading_active_chat.get()
+                        && thread.active_chat_load_error.with(Option::is_none)
+                        && thread.has_messages.get()
+                        && !pinned_to_bottom.get()
+                })
                 on_click=Callback::new(move |()| scroll_to_bottom())
             />
 
@@ -5494,6 +5555,63 @@ fn ScrollableThreadPane(
                     })
                 }}
             </Show>
+        </div>
+    }
+}
+
+#[component]
+fn ChatLoadingState() -> impl IntoView {
+    view! {
+        <div
+            class="flex-1 w-[min(680px,calc(100%-48px))] max-sm:w-[calc(100%-24px)] mx-auto flex flex-col items-center justify-center py-10"
+            role="status"
+            aria-live="polite"
+        >
+            <div class="w-full max-w-[340px] flex flex-col items-center gap-3.5">
+                <div class="w-full flex flex-col gap-2" aria-hidden="true">
+                    <span class="self-end w-[52%] h-3 rounded-full bg-active motion-safe:animate-pulse"></span>
+                    <span class="w-[86%] h-2.5 rounded-full bg-hover motion-safe:animate-pulse"></span>
+                    <span class="w-[68%] h-2.5 rounded-full bg-hover motion-safe:animate-pulse"></span>
+                </div>
+                <div class="bs-progress-rail is-indeterminate rounded-full" aria-hidden="true"></div>
+                <span class="bs-shimmer-live text-[12.5px] font-medium">"Loading chat…"</span>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn ChatLoadErrorState(error: String, on_retry: Callback<()>) -> impl IntoView {
+    view! {
+        <div
+            class="flex-1 w-[min(520px,calc(100%-48px))] max-sm:w-[calc(100%-24px)] mx-auto flex flex-col items-center justify-center py-10"
+            role="alert"
+        >
+            <div
+                class="bs-rim-left w-full p-4 flex flex-col gap-3 text-[12.5px]"
+                data-tone="failed"
+                on:pointermove=move |event| crate::dom_events::update_rim_pointer(&event)
+            >
+                <div class="flex items-start gap-2.5">
+                    <IconAlertCircle class="!w-4 !h-4 text-danger-text flex-none mt-0.5" />
+                    <div class="min-w-0 flex-1 flex flex-col gap-1">
+                        <span class="font-semibold text-text-strong">"Could not load chat"</span>
+                        <span class="font-mono text-[11.5px] text-text-muted [overflow-wrap:anywhere]">
+                            {error}
+                        </span>
+                    </div>
+                </div>
+                <div class="pl-[26px]">
+                    <button
+                        type="button"
+                        class=BTN
+                        on:click=move |_| on_retry.run(())
+                    >
+                        <IconRefreshCw class="!w-3.5 !h-3.5" />
+                        <span>"Retry"</span>
+                    </button>
+                </div>
+            </div>
         </div>
     }
 }
@@ -6113,15 +6231,25 @@ mod tests {
 
     #[test]
     fn derive_draft_key_scopes_composer_state_per_project_and_conversation() {
-        use super::{DraftKey, derive_draft_key};
+        use super::{
+            ConversationLoadContext, ConversationLoadController, DraftKey, derive_draft_key,
+        };
 
         let root_owner = Owner::new();
         root_owner.with(|| {
             let pid = RwSignal::new(String::from("proj-1"));
             let project_id = Memo::new(move |_| pid.get());
             let thread_target = RwSignal::new(ThreadTarget::Selected(10));
+            let thread_epoch = RwSignal::new(0_u64);
             let (snapshot, set_snapshot) = signal(Option::<ManagerConversationResponse>::None);
-            let draft_key = derive_draft_key(project_id, thread_target, snapshot);
+            let controller = ConversationLoadController::new();
+            let draft_key = derive_draft_key(
+                project_id,
+                thread_target,
+                thread_epoch,
+                snapshot,
+                controller.state_signal(),
+            );
 
             assert_eq!(
                 draft_key.get_untracked(),
@@ -6153,6 +6281,11 @@ mod tests {
             assert_eq!(draft_key.get_untracked(), None);
 
             set_snapshot.set(Some(sample_snapshot(42, None)));
+            controller.record_snapshot_loaded(ConversationLoadContext::new(
+                String::from("proj-1"),
+                ThreadTarget::Latest,
+                0,
+            ));
             assert_eq!(
                 draft_key.get_untracked(),
                 Some(DraftKey {
@@ -6231,10 +6364,12 @@ mod tests {
             let pid = RwSignal::new(String::from("proj-1"));
             let project_id = Memo::new(move |_| pid.get());
             let thread_target = RwSignal::new(ThreadTarget::Selected(10));
+            let thread_epoch = RwSignal::new(0_u64);
             let mut snap = sample_snapshot(10, None);
             snap.is_running = false;
             snap.has_background_work = true;
             let (snapshot, set_snapshot) = signal(Some(snap));
+            let load_state = RwSignal::new(super::ConversationLoadState::new());
             let sending_raw = RwSignal::new(false);
             let sending = Memo::new(move |_| sending_raw.get());
             let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
@@ -6242,7 +6377,9 @@ mod tests {
             let signals = derive_thread_signals(
                 project_id,
                 thread_target,
+                thread_epoch,
                 snapshot,
+                load_state,
                 sending,
                 awaiting_run_snapshot,
             );

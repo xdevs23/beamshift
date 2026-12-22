@@ -8,7 +8,10 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlInputElement, KeyboardEvent, MouseEvent};
 
-use crate::icons::{IconArrowUpRight, IconCheck, IconClose, IconPencil, IconTrash};
+use crate::dom_events::update_rim_pointer;
+use crate::icons::{
+    IconAlertCircle, IconArrowUpRight, IconCheck, IconClose, IconPencil, IconRefreshCw, IconTrash,
+};
 use crate::manager::railbar::delete_flow::RailbarDeleteController;
 use crate::manager::railbar::rename_flow::{
     RailbarRenameController, RenameCommit, RenameSurface, format_title_rejection,
@@ -22,8 +25,20 @@ use crate::project_display::{BranchPill, BranchPillStyle};
 use crate::spinner::Spinner;
 
 #[derive(Clone, Copy)]
+pub(super) struct ChatListActions {
+    pub(super) on_select: Callback<i64>,
+    pub(super) on_retry: Callback<()>,
+    pub(super) on_rename: Callback<(i64, String)>,
+    pub(super) on_transfer: Callback<i64>,
+    pub(super) on_confirm_delete: Callback<i64>,
+    pub(super) show_toast: Callback<(String, bool)>,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct ChatListProps {
     pub(super) grouped_tree: Memo<Vec<GroupedTree>>,
+    pub(super) is_loading_chats: Memo<bool>,
+    pub(super) chats_load_error: Memo<Option<String>>,
     pub(super) active_conversation_id: Memo<Option<i64>>,
     pub(super) transferring_conversation_id: Memo<Option<i64>>,
     pub(super) renaming_conversation_ids: Memo<HashSet<i64>>,
@@ -34,11 +49,13 @@ pub(super) struct ChatListProps {
     pub(super) rename_flow: RailbarRenameController,
     pub(super) is_mobile: bool,
     pub(super) mobile_edit_mode: RwSignal<bool>,
-    pub(super) on_select: Callback<i64>,
-    pub(super) on_rename: Callback<(i64, String)>,
-    pub(super) on_transfer: Callback<i64>,
-    pub(super) on_confirm_delete: Callback<i64>,
-    pub(super) show_toast: Callback<(String, bool)>,
+    pub(super) actions: StoredValue<ChatListActions>,
+}
+
+impl ChatListProps {
+    fn actions(self) -> ChatListActions {
+        self.actions.get_value()
+    }
 }
 
 #[component]
@@ -49,11 +66,32 @@ pub(super) fn ChatListView(props: ChatListProps) -> impl IntoView {
         <div class="pm-dock-list flex-1 min-h-0 overflow-y-auto px-2 pt-0.5 pb-[26px]" role="list">
             <Show
                 when=move || !is_empty.get()
-                fallback=|| {
+                fallback=move || {
                     view! {
-                        <div class="py-6 px-3 text-center text-[12.5px] text-text-muted">
-                            "No matching chats"
-                        </div>
+                        <Show
+                            when=move || props.is_loading_chats.get()
+                            fallback=move || {
+                                view! {
+                                    {move || match props.chats_load_error.get() {
+                                        Some(error) => view! {
+                                            <ChatListErrorState
+                                                error=error
+                                                on_retry=props.actions().on_retry
+                                            />
+                                        }
+                                        .into_any(),
+                                        None => view! {
+                                            <div class="py-6 px-3 text-center text-[12.5px] text-text-muted">
+                                                "No matching chats"
+                                            </div>
+                                        }
+                                        .into_any(),
+                                    }}
+                                }
+                            }
+                        >
+                            <ChatListLoadingSkeleton is_mobile=props.is_mobile />
+                        </Show>
                     }
                 }
             >
@@ -86,6 +124,77 @@ pub(super) fn ChatListView(props: ChatListProps) -> impl IntoView {
                     </For>
                 </For>
             </Show>
+        </div>
+    }
+}
+
+#[component]
+fn ChatListLoadingSkeleton(is_mobile: bool) -> impl IntoView {
+    let pad_cls = if is_mobile {
+        "min-h-[50px] px-2.5 py-2"
+    } else {
+        "min-h-[46px] px-2 py-1.5"
+    };
+    let rows = [
+        ("w-[66%]", "w-[82%]"),
+        ("w-[54%]", "w-[70%]"),
+        ("w-[74%]", "w-[78%]"),
+        ("w-[60%]", "w-[64%]"),
+    ];
+
+    view! {
+        <div class="flex flex-col gap-0.5" role="status" aria-live="polite">
+            <div class="pt-0.5 px-2 pb-1 text-[11px] font-semibold tracking-[0.01em]">
+                <span class="bs-shimmer-live">"Loading chats…"</span>
+            </div>
+            {rows
+                .into_iter()
+                .map(|(title_w, preview_w)| {
+                    view! {
+                        <div
+                            class=format!("{pad_cls} my-[1px] rounded-[9px] flex flex-col justify-center gap-1.5")
+                            aria-hidden="true"
+                        >
+                            <div class="flex items-center gap-2">
+                                <span class=format!("h-3 {title_w} rounded bg-active motion-safe:animate-pulse")></span>
+                                <span class="h-2.5 w-7 rounded bg-hover motion-safe:animate-pulse ml-auto flex-none"></span>
+                            </div>
+                            <span class=format!("h-2.5 {preview_w} rounded bg-hover motion-safe:animate-pulse")></span>
+                        </div>
+                    }
+                })
+                .collect_view()}
+        </div>
+    }
+}
+
+#[component]
+fn ChatListErrorState(error: String, on_retry: Callback<()>) -> impl IntoView {
+    view! {
+        <div class="px-1 py-2" role="alert">
+            <div
+                class="bs-rim-left p-2.5 flex flex-col gap-2 text-[12px]"
+                data-tone="failed"
+                on:pointermove=move |event| update_rim_pointer(&event)
+            >
+                <div class="flex items-start gap-2">
+                    <IconAlertCircle class="!w-3.5 !h-3.5 text-danger-text flex-none mt-0.5" />
+                    <div class="min-w-0 flex-1 flex flex-col gap-0.5">
+                        <span class="font-semibold text-text-strong">"Could not load chats"</span>
+                        <span class="font-mono text-[11px] text-text-muted [overflow-wrap:anywhere]">
+                            {error}
+                        </span>
+                    </div>
+                </div>
+                <button
+                    type="button"
+                    class="self-start h-[26px] px-2.5 rounded-[7px] bg-dock-hover hover:bg-dock-active text-text-strong shadow-[inset_0_0_0_1px_var(--dock-border-strong)] inline-flex items-center gap-1.5 text-[11.8px] font-medium transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                    on:click=move |_| on_retry.run(())
+                >
+                    <IconRefreshCw class="!w-3 !h-3" />
+                    <span>"Retry"</span>
+                </button>
+            </div>
         </div>
     }
 }
@@ -267,13 +376,14 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
         "w-[26px] h-[26px]"
     };
 
+    let actions = props.actions();
     let submit_rename = move |outcome: Option<RenameCommit>| match outcome {
         Some(RenameCommit::Submit {
             conversation_id,
             title,
-        }) => props.on_rename.run((conversation_id, title)),
+        }) => actions.on_rename.run((conversation_id, title)),
         Some(RenameCommit::Invalid(rejection)) => {
-            props
+            actions
                 .show_toast
                 .run((format_title_rejection(rejection), true));
         }
@@ -288,7 +398,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
             return;
         }
         props.delete_flow.clear_confirm_without_focus();
-        props.on_select.run(conv_id);
+        actions.on_select.run(conv_id);
     };
 
     view! {
@@ -512,7 +622,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                                     on:click=move |event: MouseEvent| {
                                                         event.stop_propagation();
                                                         props.delete_flow.clear_confirm_without_focus();
-                                                        props.on_transfer.run(conv_id);
+                                                        actions.on_transfer.run(conv_id);
                                                     }
                                                 >
                                                     <Show
@@ -555,7 +665,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                 disabled=move || props.any_busy.get()
                                 on:click=move |event: MouseEvent| {
                                     event.stop_propagation();
-                                    props.on_confirm_delete.run(conv_id);
+                                    actions.on_confirm_delete.run(conv_id);
                                 }
                             >
                                 "Delete"

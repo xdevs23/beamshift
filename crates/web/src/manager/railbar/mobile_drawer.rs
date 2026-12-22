@@ -6,13 +6,15 @@ use leptos::prelude::*;
 use crate::icons::{IconArrowDown, IconClose, IconPlus};
 use crate::manager::railbar::chat_list::{ChatListProps, ChatListView};
 use crate::manager::railbar::dock::UndoToastBar;
-use crate::manager::railbar::focus_html_element;
+use crate::manager::railbar::{ChatsHeaderCount, focus_html_element};
 
 #[derive(Clone, Copy)]
 pub(super) struct MobileDrawerProps {
     pub(super) open: RwSignal<bool>,
     pub(super) restore_trigger_focus: RwSignal<bool>,
     pub(super) total_count: Memo<usize>,
+    pub(super) is_loading_chats: Memo<bool>,
+    pub(super) chats_load_error: Memo<Option<String>>,
     pub(super) edit_mode: RwSignal<bool>,
     pub(super) trigger_ref: NodeRef<Button>,
     pub(super) on_new_chat: Callback<()>,
@@ -131,27 +133,27 @@ fn MobileDrawerHeader(
 ) -> impl IntoView {
     let edit_btn_cls = move || {
         if props.edit_mode.get() {
-            "h-8 px-2.5 rounded-[8px] text-[12.5px] font-[560] bg-dock-active text-text-strong transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+            "h-8 px-2.5 rounded-[8px] text-[12.5px] font-[560] bg-dock-active text-text-strong transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
         } else {
-            "h-8 px-2.5 rounded-[8px] text-[12.5px] font-[560] text-text-muted hover:bg-dock-hover hover:text-text-strong transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+            "h-8 px-2.5 rounded-[8px] text-[12.5px] font-[560] text-text-muted hover:bg-dock-hover hover:text-text-strong transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
         }
     };
 
     view! {
         <div class="h-[46px] pl-[14px] pr-[10px] flex items-center gap-1.5 flex-none">
-            <div class="flex items-center gap-[7px] min-w-0 flex-1">
-                <span class="font-display text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong">
-                    "Chats"
-                </span>
-                <span class="text-[11.5px] font-medium text-text-muted tabular-nums">
-                    {move || props.total_count.get()}
-                </span>
-            </div>
+            <ChatsHeaderCount
+                total_count=props.total_count
+                is_loading_chats=props.is_loading_chats
+                chats_load_error=props.chats_load_error
+            />
 
             <button
                 type="button"
                 class=edit_btn_cls
                 aria-pressed=move || if props.edit_mode.get() { "true" } else { "false" }
+                disabled=move || {
+                    props.is_loading_chats.get() || props.chats_load_error.with(Option::is_some)
+                }
                 on:click=move |_| {
                     list.delete_flow.clear_confirm_without_focus();
                     props.edit_mode.update(|editing| *editing = !*editing);

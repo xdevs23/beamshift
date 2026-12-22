@@ -22,8 +22,9 @@ use web_sys::{HtmlElement, HtmlInputElement};
 
 use crate::access::AccessCtx;
 use crate::chat_role::ChatSurfaceRole;
+use crate::icons::IconAlertCircle;
 use crate::manager::composer::ComposerPopover;
-use crate::manager::railbar::chat_list::ChatListProps;
+use crate::manager::railbar::chat_list::{ChatListActions, ChatListProps};
 use crate::manager::railbar::delete_flow::ConfirmDeleteInput;
 use crate::manager::railbar::dock::{DockExpandedProps, DockExpandedView};
 use crate::manager::railbar::mobile_drawer::{MobileChatDrawer, MobileDrawerProps};
@@ -79,6 +80,7 @@ pub(super) struct RailbarTitleCtx {
 pub(super) struct RailbarActions {
     pub(super) on_select: Callback<i64>,
     pub(super) on_new_chat: Callback<()>,
+    pub(super) on_retry_load: Callback<()>,
     pub(super) on_toggle_board_notifications: Callback<(i64, bool)>,
     pub(super) on_transfer: Callback<i64>,
     pub(super) on_commit_delete: Callback<(String, i64)>,
@@ -93,6 +95,11 @@ pub(super) struct RailbarCtx {
     pub(super) project_id: Memo<String>,
     pub(super) conversations: Memo<Vec<ManagerConversationDto>>,
     pub(super) active_conversation: Memo<Option<ManagerConversationDto>>,
+    pub(super) selected_conversation_id: Memo<Option<i64>>,
+    pub(super) is_loading_chats: Memo<bool>,
+    pub(super) is_loading_active_chat: Memo<bool>,
+    pub(super) chats_load_error: Memo<Option<String>>,
+    pub(super) active_chat_load_error: Memo<Option<String>>,
     pub(super) schedules: Option<SchedulesControlCtx>,
     pub(super) session_controls: StoredValue<Option<CodingSessionControlsCtx>>,
     pub(super) composer_popover: RwSignal<ComposerPopover>,
@@ -101,6 +108,52 @@ pub(super) struct RailbarCtx {
     pub(super) transferring_conversation_id: Memo<Option<i64>>,
     pub(super) title: StoredValue<RailbarTitleCtx>,
     pub(super) actions: StoredValue<RailbarActions>,
+}
+
+#[component]
+pub(super) fn ChatsHeaderCount(
+    total_count: Memo<usize>,
+    is_loading_chats: Memo<bool>,
+    chats_load_error: Memo<Option<String>>,
+) -> impl IntoView {
+    view! {
+        <div class="flex items-center gap-[7px] min-w-0 flex-1">
+            <span class="font-display text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong">
+                "Chats"
+            </span>
+            <Show
+                when=move || is_loading_chats.get()
+                fallback=move || {
+                    view! {
+                        <Show
+                            when=move || chats_load_error.with(Option::is_some)
+                            fallback=move || {
+                                view! {
+                                    <span class="text-[11.5px] font-medium text-text-muted tabular-nums">
+                                        {move || total_count.get()}
+                                    </span>
+                                }
+                            }
+                        >
+                            <span
+                                class="inline-flex items-center text-danger-text"
+                                title="Could not load chats"
+                                aria-label="Could not load chats"
+                            >
+                                <IconAlertCircle class="!w-3.5 !h-3.5" />
+                            </span>
+                        </Show>
+                    }
+                }
+            >
+                <span
+                    class="inline-block h-[14px] w-[22px] rounded-full bg-active motion-safe:animate-pulse"
+                    role="status"
+                    aria-label="Loading chats"
+                ></span>
+            </Show>
+        </div>
+    }
 }
 
 impl RailbarCtx {
@@ -205,10 +258,7 @@ fn derive_railbar_view(ctx: RailbarCtx, state: RailbarState) -> RailbarDerivedVi
         )
     });
 
-    let active_conversation_id = Memo::new(move |_| {
-        ctx.active_conversation
-            .with(|conv| conv.as_ref().map(|item| item.id))
-    });
+    let active_conversation_id = ctx.selected_conversation_id;
 
     let any_busy = Memo::new(move |_| {
         ctx.transferring_conversation_id.get().is_some()
@@ -263,8 +313,18 @@ fn derive_railbar_view(ctx: RailbarCtx, state: RailbarState) -> RailbarDerivedVi
     let callbacks = build_railbar_callbacks(ctx, state, hidden_ids, active_conversation_id);
     let title_ctx = ctx.title();
 
+    let list_actions = StoredValue::new(ChatListActions {
+        on_select: callbacks.select,
+        on_retry: ctx.actions().on_retry_load,
+        on_rename: title_ctx.on_rename,
+        on_transfer: callbacks.transfer,
+        on_confirm_delete: callbacks.confirm_delete,
+        show_toast: ctx.actions().show_toast,
+    });
     let desktop_list = ChatListProps {
         grouped_tree: filtered_grouped_tree,
+        is_loading_chats: ctx.is_loading_chats,
+        chats_load_error: ctx.chats_load_error,
         active_conversation_id,
         transferring_conversation_id: ctx.transferring_conversation_id,
         renaming_conversation_ids: title_ctx.renaming_conversation_ids,
@@ -275,11 +335,7 @@ fn derive_railbar_view(ctx: RailbarCtx, state: RailbarState) -> RailbarDerivedVi
         rename_flow: state.rename_flow,
         is_mobile: false,
         mobile_edit_mode: state.mobile_edit_mode,
-        on_select: callbacks.select,
-        on_rename: title_ctx.on_rename,
-        on_transfer: callbacks.transfer,
-        on_confirm_delete: callbacks.confirm_delete,
-        show_toast: ctx.actions().show_toast,
+        actions: list_actions,
     };
 
     let mobile_list = ChatListProps {
@@ -379,6 +435,8 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
                             props=DockExpandedProps {
                                 total_count: derived.total_count,
                                 active_count: derived.active_count,
+                                is_loading_chats: ctx.is_loading_chats,
+                                chats_load_error: ctx.chats_load_error,
                                 filter_mode: state.filter_mode,
                                 search_open: state.search_open,
                                 search_query: state.search_query,
@@ -396,10 +454,13 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
                 <SlimRailView
                     props=SlimRailProps {
                         grouped_tree: derived.unfiltered_grouped_tree,
+                        is_loading_chats: ctx.is_loading_chats,
+                        chats_load_error: ctx.chats_load_error,
                         active_conversation_id: derived.active_conversation_id,
                         any_busy: derived.any_busy,
                         calendar_bounds: state.calendar_bounds.read_only(),
                         on_select: derived.on_select,
+                        on_retry: ctx.actions().on_retry_load,
                         on_new_chat: derived.on_new_chat,
                         can_import_session,
                         on_import_session,
@@ -414,6 +475,8 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
                 open: state.mobile_drawer_open,
                 restore_trigger_focus: state.restore_mobile_trigger_focus,
                 total_count: derived.total_count,
+                is_loading_chats: ctx.is_loading_chats,
+                chats_load_error: ctx.chats_load_error,
                 edit_mode: state.mobile_edit_mode,
                 trigger_ref: state.mobile_trigger_ref,
                 on_new_chat: derived.on_new_chat,

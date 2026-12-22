@@ -10,8 +10,8 @@ use web_sys::{HtmlInputElement, KeyboardEvent, MouseEvent};
 use crate::access::AccessCtx;
 use crate::git_panel::GitStatusTrigger;
 use crate::icons::{
-    IconBell, IconBellOff, IconCheck, IconChevronDown, IconClose, IconGitFork, IconMessageSquare,
-    IconPencil, IconSparkles,
+    IconAlertCircle, IconBell, IconBellOff, IconCheck, IconChevronDown, IconClose, IconGitFork,
+    IconMessageSquare, IconPencil, IconSparkles,
 };
 use crate::manager::composer::ComposerPopover;
 use crate::manager::owning_vm::{OwningVmControl, OwningVmControlCtx, close_siblings_for_stop_vm};
@@ -150,11 +150,13 @@ fn StageTitleHeader(
     let actions = ctx.actions();
 
     let is_editing = Memo::new(move |_| {
-        active_conv_id.get().is_some_and(|cid| {
-            state
-                .rename_flow
-                .is_editing(RenameSurface::StageHeader, cid)
-        })
+        !ctx.is_loading_active_chat.get()
+            && ctx.active_chat_load_error.with(Option::is_none)
+            && active_conv_id.get().is_some_and(|cid| {
+                state
+                    .rename_flow
+                    .is_editing(RenameSurface::StageHeader, cid)
+            })
     });
 
     let is_busy = Memo::new(move |_| {
@@ -209,7 +211,10 @@ fn StageTitleHeader(
     });
 
     let start_edit = move || {
-        if is_busy.get_untracked() {
+        if is_busy.get_untracked()
+            || ctx.is_loading_active_chat.get_untracked()
+            || ctx.active_chat_load_error.with_untracked(Option::is_some)
+        {
             return;
         }
         let Some(cid) = active_conv_id.get_untracked() else {
@@ -244,41 +249,74 @@ fn StageTitleHeader(
                 fallback=move || {
                     view! {
                         <div class="hidden md:inline-flex items-center gap-[7px] min-w-0 flex-1">
-                            <span
-                                class="font-semibold text-text-strong truncate cursor-text"
-                                title=move || {
-                                    active_conv_id
-                                        .get()
-                                        .map(|_| "Double-click to rename")
-                                        .unwrap_or_default()
-                                }
-                                on:dblclick=move |_| start_edit()
-                            >
-                                {move || active_title.get()}
-                            </span>
-                            <Show when=move || active_conv_id.with(Option::is_some)>
-                                <button
-                                    node_ref=desktop_rename_trigger_ref
-                                    type="button"
-                                    class="w-[22px] h-[22px] rounded-[6px] grid place-items-center text-text-faint hover:bg-hover hover:text-text-strong flex-none transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
-                                    aria-label="Rename chat"
-                                    title="Rename chat"
-                                    disabled=move || is_busy.get()
-                                    on:click=move |_| start_edit()
-                                >
-                                    <IconPencil class="!w-3 !h-3" />
-                                </button>
-                            </Show>
-                            {move || {
-                                active_fork_parent.get().map(|parent_id| {
+                            <Show
+                                when=move || !ctx.is_loading_active_chat.get()
+                                fallback=|| {
                                     view! {
-                                        <span class="h-[19px] px-1.5 rounded-[5px] bg-hover font-mono text-[11px] text-text-muted inline-flex items-center gap-1 flex-none">
-                                            <IconGitFork class="!w-3 !h-3" />
-                                            <span>{format!("#{parent_id}")}</span>
+                                        <span
+                                            class="inline-flex items-center gap-2 min-w-0"
+                                            role="status"
+                                            aria-live="polite"
+                                        >
+                                            <span
+                                                class="inline-block h-3.5 w-28 rounded-full bg-active motion-safe:animate-pulse flex-none"
+                                                aria-hidden="true"
+                                            ></span>
+                                            <span class="bs-shimmer-live text-[12px] font-medium truncate">
+                                                "Loading chat…"
+                                            </span>
                                         </span>
                                     }
-                                })
-                            }}
+                                }
+                            >
+                                <Show
+                                    when=move || ctx.active_chat_load_error.with(Option::is_none)
+                                    fallback=|| {
+                                        view! {
+                                            <span class="inline-flex items-center gap-1.5 font-medium text-danger-text truncate">
+                                                <IconAlertCircle class="!w-3.5 !h-3.5 flex-none" />
+                                                <span class="truncate">"Could not load chat"</span>
+                                            </span>
+                                        }
+                                    }
+                                >
+                                    <span
+                                        class="font-semibold text-text-strong truncate cursor-text"
+                                        title=move || {
+                                            active_conv_id
+                                                .get()
+                                                .map(|_| "Double-click to rename")
+                                                .unwrap_or_default()
+                                        }
+                                        on:dblclick=move |_| start_edit()
+                                    >
+                                        {move || active_title.get()}
+                                    </span>
+                                    <Show when=move || active_conv_id.with(Option::is_some)>
+                                        <button
+                                            node_ref=desktop_rename_trigger_ref
+                                            type="button"
+                                            class="w-[22px] h-[22px] rounded-[6px] grid place-items-center text-text-faint hover:bg-hover hover:text-text-strong flex-none transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                            aria-label="Rename chat"
+                                            title="Rename chat"
+                                            disabled=move || is_busy.get()
+                                            on:click=move |_| start_edit()
+                                        >
+                                            <IconPencil class="!w-3 !h-3" />
+                                        </button>
+                                    </Show>
+                                    {move || {
+                                        active_fork_parent.get().map(|parent_id| {
+                                            view! {
+                                                <span class="h-[19px] px-1.5 rounded-[5px] bg-hover font-mono text-[11px] text-text-muted inline-flex items-center gap-1 flex-none">
+                                                    <IconGitFork class="!w-3 !h-3" />
+                                                    <span>{format!("#{parent_id}")}</span>
+                                                </span>
+                                            }
+                                        })
+                                    }}
+                                </Show>
+                            </Show>
                         </div>
 
                         <div class="inline-flex md:hidden items-center gap-1.5 min-w-0 flex-1">
@@ -287,6 +325,7 @@ fn StageTitleHeader(
                                 type="button"
                                 class="inline-flex h-[38px] px-[11px] rounded-[10px] bg-dock-fill shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong)] items-center gap-2 min-w-0 flex-1 text-[13px] font-semibold text-text-strong cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
                                 aria-expanded=move || if state.mobile_drawer_open.get() { "true" } else { "false" }
+                                aria-busy=move || if ctx.is_loading_active_chat.get() { "true" } else { "false" }
                                 aria-label="Open chats"
                                 on:click=move |_| {
                                     if let Some(schedules) = ctx.schedules {
@@ -300,14 +339,36 @@ fn StageTitleHeader(
                                     state.mobile_drawer_open.update(|open| *open = !*open);
                                 }
                             >
-                                <IconMessageSquare class="!w-[14px] !h-[14px] text-text-muted flex-none" />
-                                <span class="truncate">{move || active_title.get()}</span>
+                                <Show
+                                    when=move || ctx.is_loading_active_chat.get()
+                                    fallback=move || {
+                                        view! {
+                                            <Show
+                                                when=move || ctx.active_chat_load_error.with(Option::is_none)
+                                                fallback=|| {
+                                                    view! {
+                                                        <IconAlertCircle class="!w-[14px] !h-[14px] text-danger-text flex-none" />
+                                                        <span class="truncate font-medium text-danger-text">
+                                                            "Could not load chat"
+                                                        </span>
+                                                    }
+                                                }
+                                            >
+                                                <IconMessageSquare class="!w-[14px] !h-[14px] text-text-muted flex-none" />
+                                                <span class="truncate">{move || active_title.get()}</span>
+                                            </Show>
+                                        }
+                                    }
+                                >
+                                    <IconMessageSquare class="!w-[14px] !h-[14px] text-text-muted flex-none" />
+                                    <span class="bs-shimmer-live truncate font-medium">"Loading chat…"</span>
+                                </Show>
                                 <Show when=move || has_unread.get()>
                                     <span class="w-1.5 h-1.5 rounded-full bg-info flex-none" aria-hidden="true"></span>
                                 </Show>
                                 <IconChevronDown class="!w-[13px] !h-[13px] text-text-muted ml-auto flex-none" />
                             </button>
-                            <Show when=move || active_conv_id.with(Option::is_some)>
+                            <Show when=move || !ctx.is_loading_active_chat.get() && active_conv_id.with(Option::is_some)>
                                 <button
                                     node_ref=mobile_rename_trigger_ref
                                     type="button"
@@ -399,7 +460,9 @@ fn RegenerateTitleButton(
     let title_ctx = ctx.title();
     let actions = ctx.actions();
     let is_visible = Memo::new(move |_| {
-        active_conv_id.with(Option::is_some) && title_ctx.has_active_messages.get()
+        !ctx.is_loading_active_chat.get()
+            && active_conv_id.with(Option::is_some)
+            && title_ctx.has_active_messages.get()
     });
 
     let is_regenerating = Memo::new(move |_| {
@@ -498,7 +561,7 @@ fn BoardNotificationsToggle(
     };
 
     view! {
-        <Show when=move || active_state.with(Option::is_some)>
+        <Show when=move || !ctx.is_loading_active_chat.get() && active_state.with(Option::is_some)>
             <button
                 type="button"
                 aria-label="Board notifications"

@@ -10,13 +10,15 @@ use crate::icons::{
 };
 use crate::manager::railbar::chat_list::{ChatListProps, ChatListView};
 use crate::manager::railbar::delete_flow::RailbarDeleteController;
-use crate::manager::railbar::focus_html_element;
 use crate::manager::railbar::tree::FilterMode;
+use crate::manager::railbar::{ChatsHeaderCount, focus_html_element};
 
 #[derive(Clone, Copy)]
 pub(super) struct DockExpandedProps {
     pub(super) total_count: Memo<usize>,
     pub(super) active_count: Memo<usize>,
+    pub(super) is_loading_chats: Memo<bool>,
+    pub(super) chats_load_error: Memo<Option<String>>,
     pub(super) filter_mode: RwSignal<FilterMode>,
     pub(super) search_open: RwSignal<bool>,
     pub(super) search_query: RwSignal<String>,
@@ -60,14 +62,11 @@ fn DockHeader(props: DockExpandedProps) -> impl IntoView {
                 when=move || props.search_open.get()
                 fallback=move || {
                     view! {
-                        <div class="flex items-center gap-[7px] min-w-0 flex-1">
-                            <span class="font-display text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong">
-                                "Chats"
-                            </span>
-                            <span class="text-[11.5px] font-medium text-text-muted tabular-nums">
-                                {move || props.total_count.get()}
-                            </span>
-                        </div>
+                        <ChatsHeaderCount
+                            total_count=props.total_count
+                            is_loading_chats=props.is_loading_chats
+                            chats_load_error=props.chats_load_error
+                        />
                         <button
                             type="button"
                             class="w-[30px] h-[30px] rounded-[8px] grid place-items-center text-text-muted hover:bg-dock-hover hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"

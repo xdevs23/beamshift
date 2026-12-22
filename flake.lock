@@ -6,11 +6,11 @@
         "ultra-vm": "ultra-vm"
       },
       "locked": {
-        "lastModified": 1797882531,
-        "narHash": "sha256-O+YVZYhk0emzuHdw2RJHgKUx7+O1D5ZYfhzlUWrpac0=",
+        "lastModified": 1797946595,
+        "narHash": "sha256-cIKU+9gL5u+zFzKbCzyh/i1Zb4HyyZFLKLoY54VHusA=",
         "owner": "xdevs23",
         "repo": "agentic-vm",
-        "rev": "92a7dda31faee1f9221b67c1badfc229d59696fb",
+        "rev": "aeeebf3f62d0e1348b0f2770f686643065eb4223",
         "type": "github"
       },
       "original": {
@@ -29,11 +29,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797808745,
-        "narHash": "sha256-mpLufxEHyniKx30jJ7mEGQ0cGFNozn2dHKpAwMsSJUI=",
+        "lastModified": 1797937637,
+        "narHash": "sha256-KJEVqTS9dN5WiGhqBTbAJ5wuD7npOJhX37AXTcoxha4=",
         "owner": "xdevs23",
         "repo": "claude-code-10x",
-        "rev": "f52d649510a96b655384ae5cee08ab0c6c63b180",
+        "rev": "5641cfcc6d92eb263f58d01e30dd6522c43d8467",
         "type": "gitlab"
       },
       "original": {

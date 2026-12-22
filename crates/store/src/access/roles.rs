@@ -68,6 +68,7 @@ pub(super) fn query_all_roles(connection: &Connection) -> Result<Vec<RoleRecord>
         .prepare(
             "SELECT id, name, immutable, created_at, updated_at
              FROM roles
+             WHERE deleted_at IS NULL
              ORDER BY id ASC;",
         )
         .map_err(|source| StoreError::Query {
@@ -99,7 +100,7 @@ pub(super) fn query_role_by_id(
         .query_row(
             "SELECT id, name, immutable, created_at, updated_at
              FROM roles
-             WHERE id = ?1;",
+             WHERE id = ?1 AND deleted_at IS NULL;",
             params![id.as_i64()],
             read_raw_role_row,
         )
@@ -119,7 +120,7 @@ pub(super) fn query_role_by_name(
         .query_row(
             "SELECT id, name, immutable, created_at, updated_at
              FROM roles
-             WHERE name = ?1;",
+             WHERE name = ?1 AND deleted_at IS NULL;",
             params![name],
             read_raw_role_row,
         )
@@ -176,7 +177,7 @@ pub(super) fn rename_role_in_tx(
 
     let rows = tx
         .execute(
-            "UPDATE roles SET name = ?2, updated_at = ?3 WHERE id = ?1;",
+            "UPDATE roles SET name = ?2, updated_at = ?3 WHERE id = ?1 AND deleted_at IS NULL;",
             params![id.as_i64(), valid_name, now],
         )
         .map_err(|source| map_role_write_error("rename_role", valid_name, source))?;
@@ -194,13 +195,27 @@ pub(super) fn rename_role_in_tx(
     })
 }
 
-pub(super) fn delete_role_in_tx(tx: &Transaction<'_>, id: RoleId) -> Result<(), StoreError> {
+pub(super) fn delete_role_in_tx(
+    tx: &Transaction<'_>,
+    id: RoleId,
+    now: i64,
+) -> Result<(), StoreError> {
     let role = query_role_by_id(tx, id)?.ok_or(AccessStoreError::RoleNotFound { id })?;
     if role.immutable {
         return Err(StoreError::from(AccessStoreError::RoleImmutable { id }));
     }
 
-    let raw_link_count: i64 = tx
+    let active_link_count = query_active_link_count_for_role(tx, id, now)?;
+    let active_session_count = query_active_session_count_for_role(tx, id, now)?;
+    if active_link_count > 0 || active_session_count > 0 {
+        return Err(StoreError::from(AccessStoreError::RoleInUse {
+            id,
+            active_link_count,
+            active_session_count,
+        }));
+    }
+
+    let raw_total_link_count: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM access_links WHERE role_id = ?1;",
             params![id.as_i64()],
@@ -210,32 +225,93 @@ pub(super) fn delete_role_in_tx(tx: &Transaction<'_>, id: RoleId) -> Result<(), 
             operation: "count role access_links",
             source,
         })?;
-    let link_count =
-        u64::try_from(raw_link_count).map_err(|_| AccessStoreError::InvalidStoredCount {
+    let total_link_count =
+        u64::try_from(raw_total_link_count).map_err(|_| AccessStoreError::InvalidStoredCount {
             operation: "count role access_links",
-            raw: raw_link_count,
+            raw: raw_total_link_count,
         })?;
-    if link_count > 0 {
-        return Err(StoreError::from(AccessStoreError::RoleInUse {
-            id,
-            link_count,
-        }));
+
+    if total_link_count == 0 {
+        let rows = tx
+            .execute(
+                "DELETE FROM roles WHERE id = ?1 AND deleted_at IS NULL;",
+                params![id.as_i64()],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "delete_role",
+                source,
+            })?;
+        if rows != 1 {
+            return Err(StoreError::UnexpectedRowCount {
+                operation: "delete_role",
+                expected: 1,
+                actual: rows,
+            });
+        }
+        return Ok(());
     }
 
-    let rows = tx
-        .execute("DELETE FROM roles WHERE id = ?1;", params![id.as_i64()])
+    let deleted_bindings = tx
+        .execute(
+            "DELETE FROM mcp_subject_bindings WHERE role_id = ?1;",
+            params![id.as_i64()],
+        )
         .map_err(|source| StoreError::Query {
-            operation: "delete_role",
+            operation: "delete mcp_subject_bindings for archived role",
+            source,
+        })?;
+    tracing::debug!(
+        role_id = id.as_i64(),
+        deleted_bindings,
+        "cleared MCP subject bindings for archived role"
+    );
+
+    let rows = tx
+        .execute(
+            "UPDATE roles SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL;",
+            params![id.as_i64(), now],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "archive_role",
             source,
         })?;
     if rows != 1 {
         return Err(StoreError::UnexpectedRowCount {
-            operation: "delete_role",
+            operation: "archive_role",
             expected: 1,
             actual: rows,
         });
     }
     Ok(())
+}
+
+fn query_active_session_count_for_role(
+    connection: &Connection,
+    role_id: RoleId,
+    now: i64,
+) -> Result<u64, StoreError> {
+    let raw_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*)
+             FROM auth_sessions AS s
+             JOIN access_links AS l ON l.id = s.link_id
+             WHERE l.role_id = ?1
+               AND s.expires_at > ?2
+               AND l.revoked_at IS NULL
+               AND (l.single_use = 1 OR l.expires_at IS NULL OR l.expires_at > ?2);",
+            params![role_id.as_i64(), now],
+            |row| row.get(0),
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "count active role auth_sessions",
+            source,
+        })?;
+    u64::try_from(raw_count).map_err(|_| {
+        StoreError::from(AccessStoreError::InvalidStoredCount {
+            operation: "count active role auth_sessions",
+            raw: raw_count,
+        })
+    })
 }
 
 pub(super) fn query_active_link_counts_by_role(

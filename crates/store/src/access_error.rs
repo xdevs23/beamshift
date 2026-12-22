@@ -23,7 +23,8 @@ pub enum AccessStoreError {
     },
     RoleInUse {
         id: RoleId,
-        link_count: u64,
+        active_link_count: u64,
+        active_session_count: u64,
     },
     AccessLinkNotFound {
         id: AccessLinkId,
@@ -86,9 +87,13 @@ impl fmt::Display for AccessStoreError {
             Self::RoleImmutable { id } => {
                 write!(formatter, "role {id} is immutable and cannot be modified")
             }
-            Self::RoleInUse { id, link_count } => write!(
+            Self::RoleInUse {
+                id,
+                active_link_count,
+                active_session_count,
+            } => write!(
                 formatter,
-                "role {id} cannot be deleted while referenced by {link_count} access link(s)"
+                "role {id} cannot be deleted while it has {active_link_count} active access link(s) and {active_session_count} active session(s)"
             ),
             Self::AccessLinkNotFound { id } => write!(formatter, "access link {id} not found"),
             Self::InvalidTtl { ttl_secs } => {

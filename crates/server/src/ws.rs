@@ -16,7 +16,6 @@ use beamshift_core::store::Database;
 use beamshift_ledger::bus::AttachOutcome;
 use beamshift_store::SqliteStore;
 use futures_util::{SinkExt, StreamExt};
-use tokio::task;
 use tracing::{debug, warn};
 
 use crate::auth::AuthenticatedSession;
@@ -171,20 +170,12 @@ enum LivePermissionLookup {
     Error,
 }
 
-async fn load_live_permissions(store: &Arc<SqliteStore>, role_id: RoleId) -> LivePermissionLookup {
-    if let Some(perms) = store.effective_role_permissions_cached(role_id) {
-        return LivePermissionLookup::Allowed(perms);
-    }
-    let store = Arc::clone(store);
-    match task::spawn_blocking(move || store.effective_role_permissions(role_id)).await {
-        Ok(Ok(Some(perms))) => LivePermissionLookup::Allowed(perms),
-        Ok(Ok(None)) => LivePermissionLookup::RoleMissing,
-        Ok(Err(err)) => {
-            warn!(%err, role_id = role_id.as_i64(), "failed to resolve live role permissions for WebSocket");
-            LivePermissionLookup::Error
-        }
+async fn load_live_permissions(store: &SqliteStore, role_id: RoleId) -> LivePermissionLookup {
+    match store.effective_role_permissions_async(role_id).await {
+        Ok(Some(perms)) => LivePermissionLookup::Allowed(perms),
+        Ok(None) => LivePermissionLookup::RoleMissing,
         Err(err) => {
-            warn!(%err, role_id = role_id.as_i64(), "live role permission task failed for WebSocket");
+            warn!(%err, role_id = role_id.as_i64(), "failed to resolve live role permissions for WebSocket");
             LivePermissionLookup::Error
         }
     }

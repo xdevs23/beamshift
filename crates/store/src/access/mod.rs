@@ -21,7 +21,10 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use crate::access_error::AccessStoreError;
 use crate::{SqliteStore, StoreError, unix_millis_now};
 
-pub(crate) use ledger::{fold_role_permissions_in_conn, list_roles_referencing_project_in_tx};
+pub(crate) use ledger::{
+    fold_role_permissions_in_conn, fold_role_permissions_including_archived_in_conn,
+    list_roles_referencing_project_in_tx,
+};
 pub(crate) use sync::{seed_access_control_v39_in_tx, sync_access_registry};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +100,22 @@ impl SqliteStore {
             roles::query_active_link_count_for_role(connection, role_id, now)
         })
     }
+
+    pub fn effective_role_permissions_including_archived(
+        &self,
+        role_id: RoleId,
+    ) -> Result<Option<Arc<EffectiveRolePermissions>>, StoreError> {
+        if let Some(active) = self.effective_role_permissions(role_id)? {
+            return Ok(Some(active));
+        }
+        let registry = Arc::clone(&self.permission_registry);
+        self.transact(move |tx| {
+            Ok(
+                fold_role_permissions_including_archived_in_conn(tx, &registry, role_id)?
+                    .map(Arc::new),
+            )
+        })
+    }
 }
 
 impl AccessStore for SqliteStore {
@@ -128,7 +147,8 @@ impl AccessStore for SqliteStore {
     }
 
     fn delete_role(&self, id: RoleId) -> Result<(), Self::Error> {
-        self.transact_immediate(move |tx| roles::delete_role_in_tx(tx, id))?;
+        let now = unix_millis_now()?;
+        self.transact_immediate(move |tx| roles::delete_role_in_tx(tx, id, now))?;
         self.permission_cache.invalidate_role(id);
         Ok(())
     }

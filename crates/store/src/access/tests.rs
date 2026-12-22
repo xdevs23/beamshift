@@ -260,7 +260,19 @@ fn migration_v39_upgrades_v38_and_backfills_legacy_sessions_with_not_null()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(43));
+    assert_eq!(status.schema_version, SchemaVersion::new(44));
+    let auth_tokens_exists: i64 = store.with_connection(|c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'auth_tokens';",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "verify auth_tokens dropped",
+            source,
+        })
+    })?;
+    assert_eq!(auth_tokens_exists, 0);
     assert!(status.foreign_keys_enabled);
     assert!(status.wal_enabled);
     assert_eq!(
@@ -333,7 +345,7 @@ fn migration_v39_upgrades_v38_and_backfills_legacy_sessions_with_not_null()
 
     drop(store);
     let reopened = SqliteStore::open(&dir.path)?;
-    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(43));
+    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(44));
     assert!(reopened.is_valid_session(&fixtures.live_session)?);
     assert!(reopened.is_valid_session(&session_grant.session)?);
     drop(reopened);
@@ -684,7 +696,11 @@ fn role_delete_rejects_in_use_role_and_cascades_unused_role_ledger()
     assert!(!temp_token.expose_secret().is_empty());
     assert!(matches!(
         store.delete_role(in_use.id),
-        Err(StoreError::Access(AccessStoreError::RoleInUse { id, link_count: 1 })) if id == in_use.id
+        Err(StoreError::Access(AccessStoreError::RoleInUse {
+            id,
+            active_link_count: 1,
+            active_session_count: 0,
+        })) if id == in_use.id
     ));
 
     let unused_role = store.create_role("disposable")?;
@@ -1413,6 +1429,147 @@ fn access_table_changes_resolve_tight_role_and_link_scopes()
             ChangeScope::AccessLink(link.id)
         )]
     );
+
+    drop(dir);
+    Ok(())
+}
+
+fn assert_archived_role_rejects_mutations(
+    store: &SqliteStore,
+    role_id: beamshift_core::access::RoleId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(store.get_role(role_id)?, None);
+    assert!(store.list_roles()?.iter().all(|item| item.id != role_id));
+    assert!(
+        store
+            .list_role_summaries()?
+            .iter()
+            .all(|summary| summary.role.id != role_id)
+    );
+    assert_eq!(store.effective_role_permissions(role_id)?, None);
+    assert!(matches!(
+        store.rename_role(role_id, "renamed"),
+        Err(StoreError::Access(AccessStoreError::RoleNotFound { id })) if id == role_id
+    ));
+    assert!(matches!(
+        store.delete_role(role_id),
+        Err(StoreError::Access(AccessStoreError::RoleNotFound { id })) if id == role_id
+    ));
+    assert!(matches!(
+        store.append_permission_event(&AppendPermissionEventSpec {
+            role_id,
+            scope: PermissionScope::Global,
+            permission: Permission::HostDashboardRead,
+            event_type: LedgerEventType::Revoked,
+            actor_link_id: None,
+        }),
+        Err(StoreError::Access(AccessStoreError::RoleNotFound { id })) if id == role_id
+    ));
+    assert!(matches!(
+        store.create_access_link(&CreateAccessLinkSpec {
+            role_id,
+            label: None,
+            single_use: true,
+            ttl_secs: Some(600),
+            created_by_link_id: None,
+        }),
+        Err(StoreError::Access(AccessStoreError::RoleNotFound { id })) if id == role_id
+    ));
+    Ok(())
+}
+
+#[test]
+fn role_delete_archives_roles_with_only_inactive_links_and_allows_name_reuse()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("beamshift-store-v44-archive-role")?;
+    let store = SqliteStore::open(&dir.path)?;
+
+    let role = store.create_role("contractor")?;
+    let grant = store.append_permission_event(&AppendPermissionEventSpec {
+        role_id: role.id,
+        scope: PermissionScope::Global,
+        permission: Permission::HostDashboardRead,
+        event_type: LedgerEventType::Granted,
+        actor_link_id: None,
+    })?;
+    assert_eq!(grant.role_id, role.id);
+
+    let (link, secret) = store.create_access_link(&CreateAccessLinkSpec {
+        role_id: role.id,
+        label: Some(String::from("Contractor invite")),
+        single_use: true,
+        ttl_secs: Some(600),
+        created_by_link_id: None,
+    })?;
+
+    assert!(matches!(
+        store.delete_role(role.id),
+        Err(StoreError::Access(AccessStoreError::RoleInUse {
+            id,
+            active_link_count: 1,
+            active_session_count: 0,
+        })) if id == role.id
+    ));
+
+    let (_grant, resolved) = store
+        .redeem_access_link(&secret, 3600)?
+        .ok_or("expected contractor link redeem")?;
+    assert!(matches!(
+        store.delete_role(role.id),
+        Err(StoreError::Access(AccessStoreError::RoleInUse {
+            id,
+            active_link_count: 1,
+            active_session_count: 1,
+        })) if id == role.id
+    ));
+
+    let revoked = store.revoke_access_link(link.id)?;
+    assert_eq!(revoked.link.status, AccessLinkStatus::Revoked);
+    assert_eq!(revoked.revoked_session_ids, vec![resolved.session_id]);
+
+    store.delete_role(role.id)?;
+    assert_eq!(store.get_role_by_name("contractor")?, None);
+    assert_archived_role_rejects_mutations(&store, role.id)?;
+
+    let historical_link = store
+        .get_access_link(link.id)?
+        .ok_or("expected historical access link to remain readable")?;
+    assert_eq!(historical_link.role_id, role.id);
+    assert_eq!(historical_link.role_name, "contractor");
+    assert_eq!(historical_link.status, AccessLinkStatus::Revoked);
+    assert!(
+        store
+            .list_access_links()?
+            .iter()
+            .any(|item| item.id == link.id && item.role_name == "contractor")
+    );
+
+    let audit_perms = store
+        .effective_role_permissions_including_archived(role.id)?
+        .ok_or("expected archived role permissions for audit")?;
+    assert!(audit_perms.allows_untargeted(Permission::HostDashboardRead));
+
+    let reused = store.create_role("contractor")?;
+    assert_ne!(reused.id, role.id);
+    assert_eq!(reused.name, "contractor");
+
+    let (expired_link, _) = store.create_access_link(&CreateAccessLinkSpec {
+        role_id: reused.id,
+        label: Some(String::from("Expired invite")),
+        single_use: true,
+        ttl_secs: Some(600),
+        created_by_link_id: None,
+    })?;
+    let past_ms = unix_millis_now()? - 60_000;
+    set_link_expires_at(&store, expired_link.id, past_ms)?;
+    store.delete_role(reused.id)?;
+    assert_eq!(store.get_role(reused.id)?, None);
+
+    let expired_audit = store
+        .get_access_link(expired_link.id)?
+        .ok_or("expected expired historical link to remain readable")?;
+    assert_eq!(expired_audit.role_name, "contractor");
+    assert_eq!(expired_audit.status, AccessLinkStatus::Expired);
 
     drop(dir);
     Ok(())

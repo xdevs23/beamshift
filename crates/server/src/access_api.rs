@@ -139,8 +139,16 @@ pub async fn update_role(
 ) -> Result<Json<RoleSummaryDto>, ApiError> {
     session.require_untargeted(Permission::AccessRolesWrite)?;
     let role_id = parse_role_id(id)?;
+    let caller_permissions = Arc::clone(&session.permissions);
     let store = Arc::clone(&context.store);
     let summary = task::spawn_blocking(move || {
+        require_role_superset(
+            &store,
+            &caller_permissions,
+            role_id,
+            false,
+            "Cannot modify a role with permissions you do not hold.",
+        )?;
         let updated = store
             .rename_role(role_id, &payload.name)
             .map_err(|err| map_store_error(&err))?;
@@ -166,11 +174,22 @@ pub async fn delete_role(
 ) -> Result<StatusCode, ApiError> {
     session.require_untargeted(Permission::AccessRolesWrite)?;
     let role_id = parse_role_id(id)?;
+    let caller_permissions = Arc::clone(&session.permissions);
     let store = Arc::clone(&context.store);
-    task::spawn_blocking(move || store.delete_role(role_id))
-        .await
-        .map_err(|err| storage_task_failed(&err))?
-        .map_err(|err| map_store_error(&err))?;
+    task::spawn_blocking(move || {
+        require_role_superset(
+            &store,
+            &caller_permissions,
+            role_id,
+            false,
+            "Cannot delete a role with permissions you do not hold.",
+        )?;
+        store
+            .delete_role(role_id)
+            .map_err(|err| map_store_error(&err))
+    })
+    .await
+    .map_err(|err| storage_task_failed(&err))??;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -203,6 +222,7 @@ pub async fn mutate_role_permission(
     }
 
     let caller_role_id = session.session.role_id;
+    let caller_permissions = Arc::clone(&session.permissions);
     let spec = AppendPermissionEventSpec {
         role_id,
         scope,
@@ -212,6 +232,13 @@ pub async fn mutate_role_permission(
     };
     let store = Arc::clone(&context.store);
     let (summary, effective) = task::spawn_blocking(move || {
+        require_role_superset(
+            &store,
+            &caller_permissions,
+            role_id,
+            false,
+            "Cannot modify permissions on a role with permissions you do not hold.",
+        )?;
         if event_type == LedgerEventType::Revoked
             && role_id == caller_role_id
             && permission == Permission::AccessRolesWrite
@@ -290,16 +317,13 @@ pub async fn create_access_link(
     };
     let store = Arc::clone(&context.store);
     let (link, secret) = task::spawn_blocking(move || {
-        let target_perms = store
-            .effective_role_permissions(role_id)
-            .map_err(|err| map_store_error(&err))?
-            .ok_or_else(|| role_not_found_error(role_id))?;
-        if !caller_permissions.is_superset_of(&target_perms) {
-            return Err(ApiError::forbidden(
-                "forbidden",
-                "Cannot create an access link for a role with permissions you do not hold.",
-            ));
-        }
+        require_role_superset(
+            &store,
+            &caller_permissions,
+            role_id,
+            false,
+            "Cannot create an access link for a role with permissions you do not hold.",
+        )?;
         store
             .create_access_link(&spec)
             .map_err(|err| map_store_error(&err))
@@ -332,13 +356,26 @@ pub async fn update_access_link(
 ) -> Result<Json<AccessLinkDto>, ApiError> {
     session.require_untargeted(Permission::AccessLinksWrite)?;
     let link_id = parse_access_link_id(id)?;
+    let caller_permissions = Arc::clone(&session.permissions);
     let store = Arc::clone(&context.store);
     let updated = task::spawn_blocking(move || {
-        store.update_access_link_label(link_id, payload.label.as_deref())
+        let link = store
+            .get_access_link(link_id)
+            .map_err(|err| map_store_error(&err))?
+            .ok_or_else(|| access_link_not_found_error(link_id))?;
+        require_role_superset(
+            &store,
+            &caller_permissions,
+            link.role_id,
+            true,
+            "Cannot modify an access link for a role with permissions you do not hold.",
+        )?;
+        store
+            .update_access_link_label(link_id, payload.label.as_deref())
+            .map_err(|err| map_store_error(&err))
     })
     .await
-    .map_err(|err| storage_task_failed(&err))?
-    .map_err(|err| map_store_error(&err))?;
+    .map_err(|err| storage_task_failed(&err))??;
 
     Ok(Json(access_link_to_dto(updated)))
 }
@@ -356,11 +393,26 @@ pub async fn revoke_access_link(
             "Cannot revoke the access link for your current session.",
         ));
     }
+    let caller_permissions = Arc::clone(&session.permissions);
     let store = Arc::clone(&context.store);
-    let result = task::spawn_blocking(move || store.revoke_access_link(link_id))
-        .await
-        .map_err(|err| storage_task_failed(&err))?
-        .map_err(|err| map_store_error(&err))?;
+    let result = task::spawn_blocking(move || {
+        let link = store
+            .get_access_link(link_id)
+            .map_err(|err| map_store_error(&err))?
+            .ok_or_else(|| access_link_not_found_error(link_id))?;
+        require_role_superset(
+            &store,
+            &caller_permissions,
+            link.role_id,
+            true,
+            "Cannot revoke an access link for a role with permissions you do not hold.",
+        )?;
+        store
+            .revoke_access_link(link_id)
+            .map_err(|err| map_store_error(&err))
+    })
+    .await
+    .map_err(|err| storage_task_failed(&err))??;
 
     let cancelled_sockets = context.session_sockets.cancel_link(link_id);
     let disconnected_sessions = u64::try_from(result.revoked_session_count()).map_err(|err| {
@@ -505,8 +557,35 @@ fn validate_access_link_ttl(
     }
 }
 
+fn require_role_superset(
+    store: &SqliteStore,
+    caller_permissions: &EffectiveRolePermissions,
+    role_id: RoleId,
+    include_archived: bool,
+    denied_message: &str,
+) -> Result<(), ApiError> {
+    let target_perms = if include_archived {
+        store.effective_role_permissions_including_archived(role_id)
+    } else {
+        store.effective_role_permissions(role_id)
+    }
+    .map_err(|err| map_store_error(&err))?
+    .ok_or_else(|| role_not_found_error(role_id))?;
+    if !caller_permissions.is_superset_of(&target_perms) {
+        return Err(ApiError::forbidden("forbidden", denied_message));
+    }
+    Ok(())
+}
+
 fn role_not_found_error(role_id: RoleId) -> ApiError {
     ApiError::not_found("role_not_found", format!("Role {role_id} not found."))
+}
+
+fn access_link_not_found_error(link_id: AccessLinkId) -> ApiError {
+    ApiError::not_found(
+        "access_link_not_found",
+        AccessStoreError::AccessLinkNotFound { id: link_id }.to_string(),
+    )
 }
 
 fn map_store_error(err: &StoreError) -> ApiError {
@@ -523,9 +602,16 @@ fn map_store_error(err: &StoreError) -> ApiError {
         StoreError::Access(AccessStoreError::RoleImmutable { .. }) => {
             ApiError::forbidden("role_immutable", err.to_string())
         }
-        StoreError::Access(AccessStoreError::RoleInUse { .. }) => {
-            ApiError::conflict("role_in_use", err.to_string())
-        }
+        StoreError::Access(AccessStoreError::RoleInUse {
+            active_link_count,
+            active_session_count,
+            ..
+        }) => ApiError::conflict(
+            "role_in_use",
+            format!(
+                "Cannot delete a role while it still has active access links ({active_link_count}) or active sessions ({active_session_count})."
+            ),
+        ),
         StoreError::Access(AccessStoreError::AccessLinkNotFound { .. }) => {
             ApiError::not_found("access_link_not_found", err.to_string())
         }

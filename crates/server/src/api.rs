@@ -758,6 +758,10 @@ pub async fn list_vms(
     let catalog = task::spawn_blocking(move || -> Result<VmCatalogResponse, ApiError> {
         let projects = store.list_projects().map_err(ApiError::from_store)?;
         let worktrees = store.list_all_worktrees().map_err(ApiError::from_store)?;
+        let allow_host_shell = match requested_project.as_ref() {
+            Some(pid) => permissions.allows_project(Permission::ProjectShellLocal, pid),
+            None => permissions.allows_any_project(Permission::ProjectShellLocal),
+        };
         let allowed_paths = match requested_project {
             Some(pid) => match projects.iter().find(|project| project.id == pid) {
                 Some(project) if project.source_kind == ProjectSourceKind::ManagedGit => Some(
@@ -777,6 +781,9 @@ pub async fn list_vms(
         );
         let mut catalog =
             vms::discover_catalog(allowed_paths.as_deref(), &project_roots, &harnesses);
+        if !allow_host_shell {
+            catalog.host_shell = None;
+        }
         vms::exclude_managed_vms(&mut catalog.running, &owned_vm_ids, &workspaces_root);
         let can_use_scratch = permissions.allows_untargeted(Permission::HostScratchUse);
         catalog.running.retain(|vm| {
@@ -1174,7 +1181,8 @@ pub async fn close_tab(
 enum VmOwnerResolution {
     Project(ProjectId),
     Scratch(Option<PathBuf>),
-    Unknown,
+    Unassigned,
+    NotRunning,
 }
 
 fn find_vm_owner_project_id(
@@ -1264,7 +1272,13 @@ pub async fn stop_vm(
             }
             (ChangeScope::Scratch, dir)
         }
-        VmOwnerResolution::Unknown => {
+        VmOwnerResolution::Unassigned => {
+            if !session.allows_untargeted(Permission::HostVmsStop) {
+                return Err(ApiError::not_found("vm_not_found", "VM is not running."));
+            }
+            (ChangeScope::HostDashboard, None)
+        }
+        VmOwnerResolution::NotRunning => {
             return Err(ApiError::not_found("vm_not_found", "VM is not running."));
         }
     };
@@ -1323,7 +1337,7 @@ async fn resolve_daemon_vm_owner(
             return Ok(VmOwnerResolution::Scratch(Some(scratch_dir)));
         }
         let Some(running_vm) = vms::find_running_vm(&lookup_id, &project_roots) else {
-            return Ok(VmOwnerResolution::Unknown);
+            return Ok(VmOwnerResolution::NotRunning);
         };
         if let Some(scratch) = running_vm.scratch {
             return Ok(VmOwnerResolution::Scratch(Some(PathBuf::from(
@@ -1332,7 +1346,7 @@ async fn resolve_daemon_vm_owner(
         }
         match find_vm_owner_project_id(running_vm.project_path.as_deref(), &projects, &worktrees) {
             Some(project_id) => Ok(VmOwnerResolution::Project(project_id)),
-            None => Ok(VmOwnerResolution::Unknown),
+            None => Ok(VmOwnerResolution::Unassigned),
         }
     })
     .await

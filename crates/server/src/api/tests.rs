@@ -402,7 +402,7 @@ pub(crate) async fn connect_ping_only_daemon(
                 Ok(Some(ClientHello::Rpc(RpcRequest::Ping))) => Some(RpcResponse::Pong {
                     protocol_version: Some(beamshift_contracts::PROTOCOL_VERSION),
                     daemon_pid: std::process::id(),
-                    capabilities: Some(vec![DaemonCapability::Tabs]),
+                    capabilities: Some(vec![DaemonCapability::Tabs, DaemonCapability::StopVm]),
                 }),
                 Ok(Some(ClientHello::Rpc(RpcRequest::ListTabs { .. }))) => {
                     Some(RpcResponse::Tabs(Vec::new()))
@@ -410,6 +410,7 @@ pub(crate) async fn connect_ping_only_daemon(
                 Ok(Some(ClientHello::Rpc(RpcRequest::GetTab { .. }))) => {
                     Some(RpcResponse::Tab(None))
                 }
+                Ok(Some(ClientHello::Rpc(RpcRequest::StopVm { .. }))) => Some(RpcResponse::Unit),
                 _ => None,
             };
             if let Some(resp) = response

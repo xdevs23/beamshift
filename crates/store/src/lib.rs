@@ -146,14 +146,6 @@ impl SqliteStore {
         &self.permission_cache
     }
 
-    #[must_use]
-    pub fn effective_role_permissions_cached(
-        &self,
-        role_id: RoleId,
-    ) -> Option<Arc<EffectiveRolePermissions>> {
-        self.permission_cache.get_cached(role_id)
-    }
-
     pub fn effective_role_permissions(
         &self,
         role_id: RoleId,
@@ -161,8 +153,21 @@ impl SqliteStore {
         self.permission_cache.get_or_load(self, role_id)
     }
 
+    pub async fn effective_role_permissions_async(
+        &self,
+        role_id: RoleId,
+    ) -> Result<Option<Arc<EffectiveRolePermissions>>, StoreError> {
+        self.permission_cache.get_or_load_async(self, role_id).await
+    }
+
     pub fn data_version(&self) -> Result<i64, StoreError> {
         self.with_connection(|connection| query_data_version(connection))
+    }
+
+    pub async fn data_version_async(&self) -> Result<i64, StoreError> {
+        self.writer
+            .run_async(|connection| query_data_version(connection))
+            .await
     }
 
     pub(crate) fn fold_role_permissions_with_data_version(
@@ -175,6 +180,19 @@ impl SqliteStore {
             let effective = access::fold_role_permissions_in_conn(tx, &registry, role_id)?;
             Ok((version, effective))
         })
+    }
+
+    pub(crate) async fn fold_role_permissions_with_data_version_async(
+        &self,
+        role_id: RoleId,
+    ) -> Result<(i64, Option<EffectiveRolePermissions>), StoreError> {
+        let registry = Arc::clone(&self.permission_registry);
+        self.transact_async(move |tx| {
+            let version = query_data_version(tx)?;
+            let effective = access::fold_role_permissions_in_conn(tx, &registry, role_id)?;
+            Ok((version, effective))
+        })
+        .await
     }
 
     pub fn transact<T, F>(&self, work: F) -> Result<T, StoreError>

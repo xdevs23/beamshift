@@ -428,7 +428,8 @@ pub(super) fn redeem_access_link_in_tx(
                  l.revoked_at
              FROM access_links AS l
              JOIN roles AS r ON r.id = l.role_id
-             WHERE l.token_hash = ?1;",
+             WHERE l.token_hash = ?1
+               AND r.deleted_at IS NULL;",
             params![token_hash.as_str()],
             |row| {
                 Ok((
@@ -592,6 +593,7 @@ pub(super) fn resolve_auth_session_in_conn(
              WHERE s.token_hash = ?1
                AND s.expires_at > ?2
                AND l.revoked_at IS NULL
+               AND r.deleted_at IS NULL
                AND (l.single_use = 1 OR l.expires_at IS NULL OR l.expires_at > ?2);",
             params![session_hash.as_str(), now],
             |row| {
@@ -661,6 +663,7 @@ pub(super) fn is_auth_session_active_in_conn(
              WHERE s.id = ?1
                AND s.expires_at > ?2
                AND l.revoked_at IS NULL
+               AND r.deleted_at IS NULL
                AND (l.single_use = 1 OR l.expires_at IS NULL OR l.expires_at > ?2);",
             params![session_id.as_i64(), now],
             |row| row.get(0),
@@ -685,6 +688,7 @@ pub(super) fn is_access_link_active_in_conn(
              JOIN roles AS r ON r.id = l.role_id
              WHERE l.id = ?1
                AND l.revoked_at IS NULL
+               AND r.deleted_at IS NULL
                AND (l.single_use = 1 OR l.expires_at IS NULL OR l.expires_at > ?2);",
             params![link_id.as_i64(), now],
             |row| row.get(0),

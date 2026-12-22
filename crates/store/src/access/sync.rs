@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
 use beamshift_core::access::{
-    LedgerEventType, PERMISSION_NAMESPACE_DECLS, PermissionId, PermissionRegistry,
-    PermissionTargetKind, RoleId, SEEDED_OWNER_ROLE_NAME,
+    EffectiveRolePermissions, LedgerEventType, PERMISSION_NAMESPACE_DECLS, PermissionId,
+    PermissionRegistry, PermissionTargetKind, RoleId, SEEDED_OWNER_ROLE_NAME,
 };
 use beamshift_core::namespace::{NamespaceDecl, NamespaceId};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -77,6 +77,16 @@ fn sync_seeded_owner_grants_in_tx(
             name: SEEDED_OWNER_ROLE_NAME,
         },
     )?;
+    insert_missing_owner_root_grants_in_tx(tx, owner.id, registry, &effective, now)
+}
+
+fn insert_missing_owner_root_grants_in_tx(
+    tx: &Transaction<'_>,
+    owner_role_id: RoleId,
+    registry: &PermissionRegistry,
+    effective: &EffectiveRolePermissions,
+    now: i64,
+) -> Result<(), StoreError> {
     for &permission in registry.root_permissions() {
         if effective
             .effective_global_permissions()
@@ -90,7 +100,7 @@ fn sync_seeded_owner_grants_in_tx(
                      role_id, permission_id, event_type, actor_link_id, created_at
                  ) VALUES (?1, ?2, ?3, NULL, ?4);",
                 params![
-                    owner.id.as_i64(),
+                    owner_role_id.as_i64(),
                     permission.id().as_i64(),
                     LedgerEventType::Granted.as_str(),
                     now,
@@ -138,7 +148,8 @@ pub(crate) fn seed_access_control_v39_in_tx(
     let owner_role_id = RoleId::new(tx.last_insert_rowid())
         .map_err(|source| AccessStoreError::InvalidStoredId { source })?;
 
-    sync_seeded_owner_grants_in_tx(tx, registry, now)?;
+    let empty = EffectiveRolePermissions::default();
+    insert_missing_owner_root_grants_in_tx(tx, owner_role_id, registry, &empty, now)?;
     migrate_unredeemed_auth_tokens_in_tx(tx, owner_role_id, now)?;
     migrate_auth_sessions_in_tx(tx, owner_role_id, now)
 }

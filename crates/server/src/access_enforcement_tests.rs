@@ -2135,3 +2135,542 @@ fn make_tailscale_test_cert(
     let bundle_pem = format!("{}\n{}", cert.pem(), key.serialize_pem());
     Ok((cert.der().clone(), bundle_pem))
 }
+
+struct LiveVmRegistryEntryGuard {
+    path: std::path::PathBuf,
+}
+
+impl LiveVmRegistryEntryGuard {
+    fn create(vm_id: &str, project_path: &std::path::Path) -> Result<Self, Box<dyn Error>> {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|value| !value.is_empty())
+                    .map(|home| std::path::PathBuf::from(home).join(".local/share"))
+            })
+            .ok_or("cannot resolve isolated-vm registry base directory")?;
+        let registry_dir = base.join("isolated-vm/vms");
+        fs::create_dir_all(&registry_dir)?;
+        let path = registry_dir.join(format!("{vm_id}.json"));
+        let payload = serde_json::json!({
+            "id": vm_id,
+            "pid": std::process::id(),
+            "project_path": project_path.to_string_lossy(),
+            "entrypoint": "bash"
+        });
+        fs::write(&path, payload.to_string())?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for LiveVmRegistryEntryGuard {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_file(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("failed to remove test VM registry file: {err}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unassigned_vm_stop_requires_host_vms_stop_with_oracle_parity() -> Result<(), Box<dyn Error>>
+{
+    let server = LiveTestServer::start("beamshift-unassigned-vm-stop").await?;
+    let p1 = server.create_project("proj-unassigned-check", "Unassigned Check")?;
+    let unassigned_dir = server.fixture.dir.path.join("untracked-external-workdir");
+    fs::create_dir_all(&unassigned_dir)?;
+
+    let vm_id = format!("vm-unassigned-{}", Uuid::new_v4().simple());
+    let _entry_guard = LiveVmRegistryEntryGuard::create(&vm_id, &unassigned_dir)?;
+
+    let restricted_role = server.store().create_role("no-host-vms-stop")?;
+    server.grant(
+        restricted_role.id,
+        Permission::HostDashboardRead,
+        PermissionScope::Global,
+    )?;
+    server.grant(
+        restricted_role.id,
+        Permission::ProjectVmStop,
+        PermissionScope::Project(p1),
+    )?;
+    let (_, restricted_cookie) = server.redeem_role_cookie(restricted_role.id).await?;
+
+    let denied_unassigned = http_request(
+        server.addr,
+        "POST",
+        &format!("/api/vms/{vm_id}/stop"),
+        Some(&restricted_cookie),
+        None,
+    )
+    .await?;
+    let denied_missing = http_request(
+        server.addr,
+        "POST",
+        "/api/vms/vm-not-running-at-all/stop",
+        Some(&restricted_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(denied_unassigned.status, StatusCode::NOT_FOUND);
+    assert_eq!(denied_missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(denied_unassigned.body, denied_missing.body);
+
+    let host_stop_role = server.store().create_role("host-vms-stopper")?;
+    server.grant(
+        host_stop_role.id,
+        Permission::HostVmsStop,
+        PermissionScope::Global,
+    )?;
+    let (_, host_stop_cookie) = server.redeem_role_cookie(host_stop_role.id).await?;
+
+    let missing_with_perm = http_request(
+        server.addr,
+        "POST",
+        "/api/vms/vm-not-running-at-all/stop",
+        Some(&host_stop_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(missing_with_perm.status, StatusCode::NOT_FOUND);
+
+    let (mut bus_rx, _) = server.fixture.context.bus.attach(None);
+    let stopped = http_request(
+        server.addr,
+        "POST",
+        &format!("/api/vms/{vm_id}/stop"),
+        Some(&host_stop_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(stopped.status, StatusCode::OK);
+
+    let mut saw_host_dashboard_tabs = false;
+    while let Ok(envelope) = bus_rx.try_recv() {
+        if envelope.event == ChangeSignal::scoped(ChangeTopic::Tabs, ChangeScope::HostDashboard) {
+            saw_host_dashboard_tabs = true;
+        }
+    }
+    assert!(saw_host_dashboard_tabs);
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn board_top_level_gatekeeping_transitions_require_project_board_decide()
+-> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-board-decide-gates").await?;
+    let p1 = server.create_project("proj-board-decide", "Board Decide Project")?;
+
+    let writer_role = server.store().create_role("p1-board-write-only")?;
+    server.grant(
+        writer_role.id,
+        Permission::ProjectBoardWrite,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, writer_cookie) = server.redeem_role_cookie(writer_role.id).await?;
+
+    let (recorded_id, ready_id, done_id) =
+        assert_board_writer_gatekeeping_rules(&server, &p1, &writer_cookie).await?;
+    assert_board_decider_gatekeeping_rules(&server, &p1, recorded_id, ready_id, done_id).await?;
+
+    server.finish().await
+}
+
+async fn assert_board_writer_gatekeeping_rules(
+    server: &LiveTestServer,
+    p1: &ProjectId,
+    writer_cookie: &str,
+) -> Result<(i64, i64, i64), Box<dyn Error>> {
+    let tasks_url = format!("/api/projects/{}/tasks", p1.as_str());
+    let create_recorded = http_request(
+        server.addr,
+        "POST",
+        &tasks_url,
+        Some(writer_cookie),
+        Some(r#"{"title":"Recorded Top Level"}"#),
+    )
+    .await?;
+    assert_eq!(create_recorded.status, StatusCode::CREATED);
+    let recorded: beamshift_contracts::TaskRecord = serde_json::from_str(&create_recorded.body)?;
+
+    for status in ["ready", "in_progress", "in_review", "done"] {
+        let denied = http_request(
+            server.addr,
+            "POST",
+            &tasks_url,
+            Some(writer_cookie),
+            Some(&format!(r#"{{"title":"Skip Gate","status":"{status}"}}"#)),
+        )
+        .await?;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    }
+
+    assert_task_patch_status(
+        server.addr,
+        writer_cookie,
+        recorded.id,
+        r#"{"status":"ready"}"#,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+
+    let ready_task = seed_top_level_task(server.store(), p1, "Approved Ready", TaskStatus::Ready)?;
+    let ready_id = ready_task.id.as_i64();
+    assert_task_patch_status(
+        server.addr,
+        writer_cookie,
+        ready_id,
+        r#"{"status":"in_progress"}"#,
+        StatusCode::OK,
+    )
+    .await?;
+
+    assert_subtask_promotion_rules(server.addr, &tasks_url, writer_cookie, ready_id).await?;
+
+    assert_task_patch_status(
+        server.addr,
+        writer_cookie,
+        ready_id,
+        r#"{"status":"in_review"}"#,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_task_patch_status(
+        server.addr,
+        writer_cookie,
+        ready_id,
+        r#"{"status":"recorded"}"#,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    assert_task_patch_status(
+        server.addr,
+        writer_cookie,
+        ready_id,
+        r#"{"status":"done"}"#,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+
+    let done_task = seed_top_level_task(server.store(), p1, "Already Done", TaskStatus::Done)?;
+    let done_id = done_task.id.as_i64();
+    assert_task_patch_status(
+        server.addr,
+        writer_cookie,
+        done_id,
+        r#"{"status":"ready"}"#,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+
+    Ok((recorded.id, ready_id, done_id))
+}
+
+async fn assert_subtask_promotion_rules(
+    addr: SocketAddr,
+    tasks_url: &str,
+    writer_cookie: &str,
+    parent_id: i64,
+) -> Result<(), Box<dyn Error>> {
+    let create_active = http_request(
+        addr,
+        "POST",
+        tasks_url,
+        Some(writer_cookie),
+        Some(&format!(
+            r#"{{"title":"Active Subtask","parent_task_id":{parent_id}}}"#
+        )),
+    )
+    .await?;
+    assert_eq!(create_active.status, StatusCode::CREATED);
+    let active: beamshift_contracts::TaskRecord = serde_json::from_str(&create_active.body)?;
+    assert_task_patch_status(
+        addr,
+        writer_cookie,
+        active.id,
+        r#"{"status":"in_progress"}"#,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_task_patch_status(
+        addr,
+        writer_cookie,
+        active.id,
+        r#"{"parent_task_id":null}"#,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    assert_task_patch_status(
+        addr,
+        writer_cookie,
+        active.id,
+        r#"{"status":"done"}"#,
+        StatusCode::OK,
+    )
+    .await?;
+
+    let create_unstarted = http_request(
+        addr,
+        "POST",
+        tasks_url,
+        Some(writer_cookie),
+        Some(&format!(
+            r#"{{"title":"Unstarted Subtask","parent_task_id":{parent_id}}}"#
+        )),
+    )
+    .await?;
+    assert_eq!(create_unstarted.status, StatusCode::CREATED);
+    let unstarted: beamshift_contracts::TaskRecord = serde_json::from_str(&create_unstarted.body)?;
+    assert_task_patch_status(
+        addr,
+        writer_cookie,
+        unstarted.id,
+        r#"{"parent_task_id":null,"status":"ready"}"#,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    assert_task_patch_status(
+        addr,
+        writer_cookie,
+        unstarted.id,
+        r#"{"parent_task_id":null}"#,
+        StatusCode::OK,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn assert_board_decider_gatekeeping_rules(
+    server: &LiveTestServer,
+    p1: &ProjectId,
+    recorded_id: i64,
+    ready_id: i64,
+    done_id: i64,
+) -> Result<(), Box<dyn Error>> {
+    let decider_role = server.store().create_role("p1-board-decider-only")?;
+    server.grant(
+        decider_role.id,
+        Permission::ProjectBoardDecide,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, decider_cookie) = server.redeem_role_cookie(decider_role.id).await?;
+
+    let created = http_request(
+        server.addr,
+        "POST",
+        &format!("/api/projects/{}/tasks", p1.as_str()),
+        Some(&decider_cookie),
+        Some(r#"{"title":"Decider Created Ready","status":"ready"}"#),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+
+    for (task_id, body) in [
+        (recorded_id, r#"{"status":"ready"}"#),
+        (ready_id, r#"{"status":"done"}"#),
+        (done_id, r#"{"status":"in_progress"}"#),
+        (recorded_id, r#"{"status":"recorded"}"#),
+    ] {
+        assert_task_patch_status(server.addr, &decider_cookie, task_id, body, StatusCode::OK)
+            .await?;
+    }
+    Ok(())
+}
+
+fn seed_top_level_task(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    title: &str,
+    status: TaskStatus,
+) -> Result<beamshift_core::board::Task, Box<dyn Error>> {
+    Ok(store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            milestone_id: None,
+            parent_task_id: None,
+            title: title.to_owned(),
+            description: String::new(),
+            status: Some(status),
+            track: None,
+            task_type: None,
+        },
+        None,
+    )?)
+}
+
+async fn assert_task_patch_status(
+    addr: SocketAddr,
+    cookie: &str,
+    task_id: i64,
+    body: &str,
+    expected: StatusCode,
+) -> Result<(), Box<dyn Error>> {
+    let resp = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/tasks/{task_id}"),
+        Some(cookie),
+        Some(body),
+    )
+    .await?;
+    assert_eq!(resp.status, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_observes_external_sqlite_permission_mutations_without_http_requests()
+-> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-ws-data-version").await?;
+    let p1 = server.create_project("proj-ws-ext", "WS External Mutation")?;
+
+    let role = server.store().create_role("ws-ext-reader")?;
+    server.grant(
+        role.id,
+        Permission::ProjectBoardRead,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, cookie) = server.redeem_role_cookie(role.id).await?;
+    let mut ws = connect_ws_and_expect_hello(server.addr, &cookie).await?;
+
+    server
+        .fixture
+        .context
+        .bus
+        .push(ChangeSignal::for_project(ChangeTopic::Board, p1.clone()));
+    assert_eq!(
+        recv_server_message(&mut ws).await?,
+        ServerMessage::Changed {
+            topic: WireTopic::Board,
+        }
+    );
+
+    let external_store = SqliteStore::open(&server.fixture.dir.path)?;
+    let revoke_entry = external_store.append_permission_event(&AppendPermissionEventSpec {
+        role_id: role.id,
+        scope: PermissionScope::Project(p1.clone()),
+        permission: Permission::ProjectBoardRead,
+        event_type: LedgerEventType::Revoked,
+        actor_link_id: None,
+    })?;
+    assert_eq!(revoke_entry.event_type, LedgerEventType::Revoked);
+
+    server
+        .fixture
+        .context
+        .bus
+        .push(ChangeSignal::for_project(ChangeTopic::Board, p1.clone()));
+    let ping_after_revoke = serde_json::to_string(&ClientMessage::Ping { seq: 77 })?;
+    ws.send(WsMessage::Text(ping_after_revoke.into())).await?;
+    assert_eq!(
+        recv_server_message(&mut ws).await?,
+        ServerMessage::Pong { seq: 77 }
+    );
+
+    let grant_entry = external_store.append_permission_event(&AppendPermissionEventSpec {
+        role_id: role.id,
+        scope: PermissionScope::Project(p1.clone()),
+        permission: Permission::ProjectBoardRead,
+        event_type: LedgerEventType::Granted,
+        actor_link_id: None,
+    })?;
+    assert_eq!(grant_entry.event_type, LedgerEventType::Granted);
+
+    server
+        .fixture
+        .context
+        .bus
+        .push(ChangeSignal::for_project(ChangeTopic::Board, p1));
+    assert_eq!(
+        recv_server_message(&mut ws).await?,
+        ServerMessage::Changed {
+            topic: WireTopic::Board,
+        }
+    );
+
+    drop(external_store);
+    server.finish().await
+}
+
+#[tokio::test]
+async fn list_vms_omits_host_shell_without_project_shell_local() -> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-vms-host-shell").await?;
+    let p1 = server.create_project("proj-vms-sh-1", "VM Shell 1")?;
+    let p2 = server.create_project("proj-vms-sh-2", "VM Shell 2")?;
+
+    let role = server.store().create_role("vm-reader-no-shell")?;
+    server.grant(
+        role.id,
+        Permission::ProjectVmRead,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, cookie) = server.redeem_role_cookie(role.id).await?;
+
+    let all_without_shell =
+        http_request(server.addr, "GET", "/api/vms", Some(&cookie), None).await?;
+    assert_eq!(all_without_shell.status, StatusCode::OK);
+    let catalog: beamshift_contracts::VmCatalogResponse =
+        serde_json::from_str(&all_without_shell.body)?;
+    assert_eq!(catalog.host_shell, None);
+
+    let p1_without_shell = http_request(
+        server.addr,
+        "GET",
+        &format!("/api/vms?project_id={}", p1.as_str()),
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(p1_without_shell.status, StatusCode::OK);
+    let p1_catalog: beamshift_contracts::VmCatalogResponse =
+        serde_json::from_str(&p1_without_shell.body)?;
+    assert_eq!(p1_catalog.host_shell, None);
+
+    server.grant(
+        role.id,
+        Permission::ProjectShellLocal,
+        PermissionScope::Project(p2),
+    )?;
+    let p1_still_no_shell = http_request(
+        server.addr,
+        "GET",
+        &format!("/api/vms?project_id={}", p1.as_str()),
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(p1_still_no_shell.status, StatusCode::OK);
+    let p1_catalog_after_p2: beamshift_contracts::VmCatalogResponse =
+        serde_json::from_str(&p1_still_no_shell.body)?;
+    assert_eq!(p1_catalog_after_p2.host_shell, None);
+
+    let all_with_p2_shell =
+        http_request(server.addr, "GET", "/api/vms", Some(&cookie), None).await?;
+    assert_eq!(all_with_p2_shell.status, StatusCode::OK);
+    let all_catalog_after_p2: beamshift_contracts::VmCatalogResponse =
+        serde_json::from_str(&all_with_p2_shell.body)?;
+    assert!(all_catalog_after_p2.host_shell.is_some());
+
+    server.grant(
+        role.id,
+        Permission::ProjectShellLocal,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let p1_with_shell = http_request(
+        server.addr,
+        "GET",
+        &format!("/api/vms?project_id={}", p1.as_str()),
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(p1_with_shell.status, StatusCode::OK);
+    let p1_catalog_with_shell: beamshift_contracts::VmCatalogResponse =
+        serde_json::from_str(&p1_with_shell.body)?;
+    assert!(p1_catalog_with_shell.host_shell.is_some());
+
+    server.finish().await
+}

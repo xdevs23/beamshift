@@ -1779,3 +1779,391 @@ async fn exercise_snippet_and_draft_attribution(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn subordinate_admins_cannot_mutate_or_revoke_superior_links_or_roles()
+-> Result<(), Box<dyn Error>> {
+    let server = AccessApiTestServer::start("bs-acc-superset").await?;
+    let owner_role_id = server.owner_role_id()?;
+    let (owner_link_id, _) = server
+        .redeem_role_cookie(owner_role_id, Some("Owner Session"))
+        .await?;
+
+    let superior_role = server.store().create_role("Superior Custom Role")?;
+    server.grant(
+        superior_role.id,
+        Permission::HostDashboardRead,
+        PermissionScope::Global,
+    )?;
+    server.grant(
+        superior_role.id,
+        Permission::AccessRolesRead,
+        PermissionScope::Global,
+    )?;
+    let (superior_link_id, _) = server
+        .redeem_role_cookie(superior_role.id, Some("Superior Session"))
+        .await?;
+
+    let subset_role = server.store().create_role("Subset Role")?;
+    server.grant(
+        subset_role.id,
+        Permission::AccessRolesRead,
+        PermissionScope::Global,
+    )?;
+    let (subset_link_id, _) = server
+        .redeem_role_cookie(subset_role.id, Some("Subset Session"))
+        .await?;
+
+    assert_subordinate_link_superset_bounds(
+        &server,
+        [owner_link_id, superior_link_id],
+        subset_link_id,
+    )
+    .await?;
+    assert_subordinate_role_superset_bounds(
+        &server,
+        [owner_role_id, superior_role.id],
+        subset_role.id,
+    )
+    .await?;
+
+    server.finish().await
+}
+
+async fn assert_subordinate_link_superset_bounds(
+    server: &AccessApiTestServer,
+    forbidden_links: [AccessLinkId; 2],
+    subset_link_id: AccessLinkId,
+) -> Result<(), Box<dyn Error>> {
+    let links_writer = server.store().create_role("Subordinate Links Admin")?;
+    server.grant(
+        links_writer.id,
+        Permission::AccessLinksWrite,
+        PermissionScope::Global,
+    )?;
+    let (_, links_cookie) = server
+        .redeem_role_cookie(links_writer.id, Some("Sub Links Session"))
+        .await?;
+
+    for forbidden_link_id in forbidden_links {
+        let patch_resp = server
+            .req_json(
+                "PATCH",
+                &format!("/api/access/links/{}", forbidden_link_id.as_i64()),
+                Some(&links_cookie),
+                &UpdateAccessLinkRequest {
+                    label: Some(String::from("Tampered")),
+                },
+            )
+            .await?;
+        assert_eq!(patch_resp.status, StatusCode::FORBIDDEN);
+
+        let revoke_resp = server
+            .req(
+                "POST",
+                &format!("/api/access/links/{}/revoke", forbidden_link_id.as_i64()),
+                Some(&links_cookie),
+            )
+            .await?;
+        assert_eq!(revoke_resp.status, StatusCode::FORBIDDEN);
+    }
+
+    let subset_patch = server
+        .req_json(
+            "PATCH",
+            &format!("/api/access/links/{}", subset_link_id.as_i64()),
+            Some(&links_cookie),
+            &UpdateAccessLinkRequest {
+                label: Some(String::from("Renamed Subset")),
+            },
+        )
+        .await?;
+    assert_eq!(subset_patch.status, StatusCode::OK);
+
+    let subset_revoke = server
+        .req(
+            "POST",
+            &format!("/api/access/links/{}/revoke", subset_link_id.as_i64()),
+            Some(&links_cookie),
+        )
+        .await?;
+    assert_eq!(subset_revoke.status, StatusCode::OK);
+    Ok(())
+}
+
+async fn assert_subordinate_role_superset_bounds(
+    server: &AccessApiTestServer,
+    forbidden_roles: [RoleId; 2],
+    subset_role_id: RoleId,
+) -> Result<(), Box<dyn Error>> {
+    let roles_writer = server.store().create_role("Subordinate Roles Admin")?;
+    server.grant(
+        roles_writer.id,
+        Permission::AccessRolesWrite,
+        PermissionScope::Global,
+    )?;
+    let (_, roles_cookie) = server
+        .redeem_role_cookie(roles_writer.id, Some("Sub Roles Session"))
+        .await?;
+
+    for forbidden_role_id in forbidden_roles {
+        let rename_resp = server
+            .req_json(
+                "PATCH",
+                &format!("/api/access/roles/{}", forbidden_role_id.as_i64()),
+                Some(&roles_cookie),
+                &UpdateRoleRequest {
+                    name: String::from("Hijacked Name"),
+                },
+            )
+            .await?;
+        assert_eq!(rename_resp.status, StatusCode::FORBIDDEN);
+
+        let delete_resp = server
+            .req(
+                "DELETE",
+                &format!("/api/access/roles/{}", forbidden_role_id.as_i64()),
+                Some(&roles_cookie),
+            )
+            .await?;
+        assert_eq!(delete_resp.status, StatusCode::FORBIDDEN);
+
+        for event_type in [LedgerEventTypeWire::Granted, LedgerEventTypeWire::Revoked] {
+            let mutate_resp = server
+                .req_json(
+                    "POST",
+                    &format!(
+                        "/api/access/roles/{}/permissions",
+                        forbidden_role_id.as_i64()
+                    ),
+                    Some(&roles_cookie),
+                    &MutateRolePermissionRequest {
+                        permission_id: Permission::AccessRolesRead.id().as_i64(),
+                        project_id: None,
+                        event_type,
+                    },
+                )
+                .await?;
+            assert_eq!(mutate_resp.status, StatusCode::FORBIDDEN);
+        }
+    }
+
+    let allowed_rename = server
+        .req_json(
+            "PATCH",
+            &format!("/api/access/roles/{}", subset_role_id.as_i64()),
+            Some(&roles_cookie),
+            &UpdateRoleRequest {
+                name: String::from("Renamed Subset Role"),
+            },
+        )
+        .await?;
+    assert_eq!(allowed_rename.status, StatusCode::OK);
+
+    let allowed_revoke_perm = server
+        .req_json(
+            "POST",
+            &format!("/api/access/roles/{}/permissions", subset_role_id.as_i64()),
+            Some(&roles_cookie),
+            &MutateRolePermissionRequest {
+                permission_id: Permission::AccessRolesRead.id().as_i64(),
+                project_id: None,
+                event_type: LedgerEventTypeWire::Revoked,
+            },
+        )
+        .await?;
+    assert_eq!(allowed_revoke_perm.status, StatusCode::OK);
+
+    let allowed_delete = server
+        .req(
+            "DELETE",
+            &format!("/api/access/roles/{}", subset_role_id.as_i64()),
+            Some(&roles_cookie),
+        )
+        .await?;
+    assert_eq!(allowed_delete.status, StatusCode::NO_CONTENT);
+    Ok(())
+}
+
+#[tokio::test]
+async fn access_links_write_implies_access_roles_read_on_http_routes() -> Result<(), Box<dyn Error>>
+{
+    let server = AccessApiTestServer::start("bs-acc-links-roles-read").await?;
+    let owner_role_id = server.owner_role_id()?;
+
+    let links_writer = server.store().create_role("Links Only Writer")?;
+    server.grant(
+        links_writer.id,
+        Permission::AccessLinksWrite,
+        PermissionScope::Global,
+    )?;
+    let (_, cookie) = server
+        .redeem_role_cookie(links_writer.id, Some("Links Writer Session"))
+        .await?;
+
+    let list_roles_resp = server
+        .req("GET", "/api/access/roles", Some(&cookie))
+        .await?;
+    assert_eq!(list_roles_resp.status, StatusCode::OK);
+    let roles: Vec<RoleSummaryDto> = list_roles_resp.json()?;
+    assert!(roles.iter().any(|r| r.id == owner_role_id.as_i64()));
+
+    let get_role_resp = server
+        .req(
+            "GET",
+            &format!("/api/access/roles/{}", owner_role_id.as_i64()),
+            Some(&cookie),
+        )
+        .await?;
+    assert_eq!(get_role_resp.status, StatusCode::OK);
+
+    let create_role_resp = server
+        .req_json(
+            "POST",
+            "/api/access/roles",
+            Some(&cookie),
+            &CreateRoleRequest {
+                name: String::from("Should Fail"),
+            },
+        )
+        .await?;
+    assert_eq!(create_role_resp.status, StatusCode::FORBIDDEN);
+
+    server.finish().await
+}
+
+#[tokio::test]
+async fn delete_role_archives_when_only_inactive_links_exist_and_preserves_audit()
+-> Result<(), Box<dyn Error>> {
+    let server = AccessApiTestServer::start("bs-acc-role-archive").await?;
+    let owner_role_id = server.owner_role_id()?;
+    let (_, owner_cookie) = server
+        .redeem_role_cookie(owner_role_id, Some("Owner Session"))
+        .await?;
+
+    let created_role: RoleSummaryDto = server
+        .req_json(
+            "POST",
+            "/api/access/roles",
+            Some(&owner_cookie),
+            &CreateRoleRequest {
+                name: String::from("Ephemeral Role"),
+            },
+        )
+        .await?
+        .json()?;
+    let created_link: CreateAccessLinkResponse = server
+        .req_json(
+            "POST",
+            "/api/access/links",
+            Some(&owner_cookie),
+            &CreateAccessLinkRequest {
+                role_id: created_role.id,
+                label: Some(String::from("Temp Invite")),
+                single_use: true,
+                ttl_mins: Some(10),
+            },
+        )
+        .await?
+        .json()?;
+
+    let delete_in_use = server
+        .req(
+            "DELETE",
+            &format!("/api/access/roles/{}", created_role.id),
+            Some(&owner_cookie),
+        )
+        .await?;
+    assert_eq!(delete_in_use.status, StatusCode::CONFLICT);
+    let conflict_err: ApiErrorResponse = delete_in_use.json()?;
+    assert_eq!(conflict_err.code, "role_in_use");
+    assert!(conflict_err.message.contains("active access links"));
+    assert!(conflict_err.message.contains("active sessions"));
+
+    assert_eq!(
+        server
+            .req(
+                "POST",
+                &format!("/api/access/links/{}/revoke", created_link.link.id),
+                Some(&owner_cookie),
+            )
+            .await?
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        server
+            .req(
+                "DELETE",
+                &format!("/api/access/roles/{}", created_role.id),
+                Some(&owner_cookie),
+            )
+            .await?
+            .status,
+        StatusCode::NO_CONTENT
+    );
+
+    assert_archived_role_audit_and_name_reuse(
+        &server,
+        &owner_cookie,
+        created_role.id,
+        created_link.link.id,
+    )
+    .await?;
+
+    server.finish().await
+}
+
+async fn assert_archived_role_audit_and_name_reuse(
+    server: &AccessApiTestServer,
+    owner_cookie: &str,
+    archived_role_id: i64,
+    historical_link_id: i64,
+) -> Result<(), Box<dyn Error>> {
+    let remaining_roles: Vec<RoleSummaryDto> = server
+        .req("GET", "/api/access/roles", Some(owner_cookie))
+        .await?
+        .json()?;
+    assert!(remaining_roles.iter().all(|r| r.id != archived_role_id));
+
+    let links: Vec<AccessLinkDto> = server
+        .req("GET", "/api/access/links", Some(owner_cookie))
+        .await?
+        .json()?;
+    let historical = links
+        .iter()
+        .find(|item| item.id == historical_link_id)
+        .ok_or("expected historical revoked link to remain listed")?;
+    assert_eq!(historical.role_name, "Ephemeral Role");
+    assert_eq!(historical.status, AccessLinkStatusWire::Revoked);
+
+    assert_eq!(
+        server
+            .req_json(
+                "PATCH",
+                &format!("/api/access/links/{historical_link_id}"),
+                Some(owner_cookie),
+                &UpdateAccessLinkRequest {
+                    label: Some(String::from("Archived Invite")),
+                },
+            )
+            .await?
+            .status,
+        StatusCode::OK
+    );
+
+    let recreated_resp = server
+        .req_json(
+            "POST",
+            "/api/access/roles",
+            Some(owner_cookie),
+            &CreateRoleRequest {
+                name: String::from("Ephemeral Role"),
+            },
+        )
+        .await?;
+    assert_eq!(recreated_resp.status, StatusCode::CREATED);
+    let recreated: RoleSummaryDto = recreated_resp.json()?;
+    assert_ne!(recreated.id, archived_role_id);
+    Ok(())
+}

@@ -17,18 +17,27 @@ use super::{
 fn builtin_permission_registry_is_complete_unique_and_consistent()
 -> Result<(), Box<dyn std::error::Error>> {
     let registry = PermissionRegistry::build_builtin()?;
-    assert_eq!(registry.namespaces().len(), 18);
-    assert_eq!(registry.specs().len(), 30);
-    assert_eq!(Permission::ALL.len(), 30);
-    assert_eq!(registry.implications().len(), 20);
+    assert_eq!(registry.namespaces().len(), 19);
+    assert_eq!(registry.specs().len(), 31);
+    assert_eq!(Permission::ALL.len(), 31);
+    assert_eq!(registry.implications().len(), 21);
     assert_eq!(
         registry.canonical_name(Permission::HostNetworkRead),
         Some("host.network.read")
+    );
+    assert_eq!(
+        registry.canonical_name(Permission::HostVmsStop),
+        Some("host.vms.stop")
     );
     assert!(
         registry
             .root_permissions()
             .contains(&Permission::HostNetworkRead)
+    );
+    assert!(
+        registry
+            .root_permissions()
+            .contains(&Permission::HostVmsStop)
     );
     assert_eq!(
         ALL_PERMISSION_LEDGERS,
@@ -62,6 +71,22 @@ fn builtin_permission_registry_is_complete_unique_and_consistent()
     assert_eq!(
         registry.direct_implications(Permission::ProjectBoardWrite),
         &[Permission::ProjectBoardRead]
+    );
+    assert_eq!(
+        registry.direct_implications(Permission::ProjectBoardDecide),
+        &[Permission::ProjectBoardWrite]
+    );
+    assert_eq!(
+        registry.transitive_implications(Permission::ProjectBoardDecide),
+        &[
+            Permission::ProjectRead,
+            Permission::ProjectBoardRead,
+            Permission::ProjectBoardWrite,
+        ]
+    );
+    assert_eq!(
+        registry.direct_implications(Permission::AccessLinksWrite),
+        &[Permission::AccessRolesRead, Permission::AccessLinksRead]
     );
     assert_eq!(
         registry.transitive_implications(Permission::ProjectBoardWrite),
@@ -503,7 +528,8 @@ fn effective_permissions_superset_and_scope_checks_prevent_escalation()
     assert!(!p1_board_writer.is_superset_of(&p2_board_reader));
 
     assert!(links_admin.allows_scope(Permission::AccessLinksRead, &PermissionScope::Global));
-    assert!(!links_admin.allows_scope(Permission::AccessRolesRead, &PermissionScope::Global));
+    assert!(links_admin.allows_scope(Permission::AccessRolesRead, &PermissionScope::Global));
+    assert!(!links_admin.allows_scope(Permission::AccessRolesWrite, &PermissionScope::Global));
     assert!(
         global_board_writer.allows_scope(Permission::ProjectBoardRead, &PermissionScope::Global)
     );

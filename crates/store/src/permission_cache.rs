@@ -55,7 +55,61 @@ impl PermissionCache {
         }
 
         let current_version = store.data_version()?;
-        let lookup = with_locked(&self.state, |state| match state.last_data_version {
+        let start_generation = match self.lookup_for_version(role_id, current_version) {
+            CacheLookup::Hit(entry) => return Ok(Some(entry)),
+            CacheLookup::Miss { generation } => generation,
+        };
+
+        let (loaded_version, effective) = store.fold_role_permissions_with_data_version(role_id)?;
+        let Some(effective) = effective else {
+            return Ok(None);
+        };
+        let entry = Arc::new(effective);
+        self.insert_loaded(
+            role_id,
+            start_generation,
+            loaded_version,
+            Arc::clone(&entry),
+        );
+        Ok(Some(entry))
+    }
+
+    pub(crate) async fn get_or_load_async(
+        &self,
+        store: &SqliteStore,
+        role_id: RoleId,
+    ) -> Result<Option<Arc<EffectiveRolePermissions>>, StoreError> {
+        if self.mode == PermissionCacheMode::Disabled {
+            let (_, effective) = store
+                .fold_role_permissions_with_data_version_async(role_id)
+                .await?;
+            return Ok(effective.map(Arc::new));
+        }
+
+        let current_version = store.data_version_async().await?;
+        let start_generation = match self.lookup_for_version(role_id, current_version) {
+            CacheLookup::Hit(entry) => return Ok(Some(entry)),
+            CacheLookup::Miss { generation } => generation,
+        };
+
+        let (loaded_version, effective) = store
+            .fold_role_permissions_with_data_version_async(role_id)
+            .await?;
+        let Some(effective) = effective else {
+            return Ok(None);
+        };
+        let entry = Arc::new(effective);
+        self.insert_loaded(
+            role_id,
+            start_generation,
+            loaded_version,
+            Arc::clone(&entry),
+        );
+        Ok(Some(entry))
+    }
+
+    fn lookup_for_version(&self, role_id: RoleId, current_version: i64) -> CacheLookup {
+        with_locked(&self.state, |state| match state.last_data_version {
             None => {
                 state.last_data_version = Some(current_version);
                 state.generation = state.generation.wrapping_add(1);
@@ -80,51 +134,38 @@ impl PermissionCache {
             Some(_) => CacheLookup::Miss {
                 generation: state.generation,
             },
-        });
+        })
+    }
 
-        let start_generation = match lookup {
-            CacheLookup::Hit(entry) => return Ok(Some(entry)),
-            CacheLookup::Miss { generation } => generation,
-        };
-
-        let (loaded_version, effective) = store.fold_role_permissions_with_data_version(role_id)?;
-        let Some(effective) = effective else {
-            return Ok(None);
-        };
-        let entry = Arc::new(effective);
-
+    fn insert_loaded(
+        &self,
+        role_id: RoleId,
+        start_generation: u64,
+        loaded_version: i64,
+        entry: Arc<EffectiveRolePermissions>,
+    ) {
         with_locked(&self.state, |state| {
             if state.generation != start_generation {
                 return;
             }
             match state.last_data_version {
                 Some(prev) if loaded_version == prev => {
-                    state.entries.extend([(role_id, Arc::clone(&entry))]);
+                    state.entries.extend([(role_id, entry)]);
                 }
                 None => {
                     state.last_data_version = Some(loaded_version);
                     state.generation = state.generation.wrapping_add(1);
-                    state.entries.extend([(role_id, Arc::clone(&entry))]);
+                    state.entries.extend([(role_id, entry)]);
                 }
                 Some(prev) if loaded_version > prev => {
                     state.entries.clear();
                     state.last_data_version = Some(loaded_version);
                     state.generation = state.generation.wrapping_add(1);
-                    state.entries.extend([(role_id, Arc::clone(&entry))]);
+                    state.entries.extend([(role_id, entry)]);
                 }
                 Some(_) => {}
             }
         });
-
-        Ok(Some(entry))
-    }
-
-    #[must_use]
-    pub(crate) fn get_cached(&self, role_id: RoleId) -> Option<Arc<EffectiveRolePermissions>> {
-        if self.mode == PermissionCacheMode::Disabled {
-            return None;
-        }
-        with_locked(&self.state, |state| state.entries.get(&role_id).cloned())
     }
 
     pub(crate) fn invalidate_role(&self, role_id: RoleId) {

@@ -17,7 +17,8 @@ use beamshift_core::access::Permission;
 use beamshift_core::board::{
     AuthorKind, BoardStore, BoardTextRejection, FieldPatch, Milestone, MilestoneId, MilestonePatch,
     NewMilestone, NewTask, ProjectBoard, Task, TaskId, TaskPatch, TaskStatus, TaskTrack, TaskType,
-    TitlePolicy, validate_board_description, validate_board_title_with_policy,
+    TitlePolicy, derive_effective_status, validate_board_description,
+    validate_board_title_with_policy,
 };
 use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
@@ -65,6 +66,14 @@ impl BoardApiError {
     pub(crate) fn not_found(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
             code,
             message: message.into(),
         }
@@ -339,6 +348,15 @@ pub async fn create_task(
         .require_project(Permission::ProjectBoardWrite, &pid)
         .map_err(BoardApiError::from)?;
     let input = prepare_new_task(project_id, &payload)?;
+    if input.parent_task_id.is_none()
+        && input.status.unwrap_or(TaskStatus::Recorded) != TaskStatus::Recorded
+        && !session.allows_project(Permission::ProjectBoardDecide, &pid)
+    {
+        return Err(BoardApiError::forbidden(
+            "forbidden",
+            "Creating a top-level task outside recorded requires project.board.decide.",
+        ));
+    }
     let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
     let (created, rank) = task::spawn_blocking(move || {
@@ -373,20 +391,55 @@ pub async fn update_task(
     .await?;
     let patch = prepare_task_patch(&payload)?;
     let actor = BoardEventActor::user_with_link(session.session.link_id);
+    let permissions = Arc::clone(&session.permissions);
     let store = Arc::clone(&context.store);
     let (updated, rank) = task::spawn_blocking(move || {
-        let task = store.update_task_as(task_id, &patch, &actor)?;
+        let existing = store
+            .get_task(task_id)
+            .map_err(|err| BoardApiError::from_store(&err))?
+            .ok_or_else(|| {
+                BoardApiError::not_found("task_not_found", format!("Task #{id} not found."))
+            })?;
+        if requires_board_decide(&existing, &patch)
+            && !permissions.allows_project(Permission::ProjectBoardDecide, &existing.project_id)
+        {
+            return Err(BoardApiError::forbidden(
+                "forbidden",
+                "This task status transition requires project.board.decide.",
+            ));
+        }
+        let task = store
+            .update_task_as(task_id, &patch, &actor)
+            .map_err(|err| BoardApiError::from_store(&err))?;
         let rank = match task.parent_task_id {
-            Some(parent_id) => store.subtask_rank(parent_id, task.id)?,
+            Some(parent_id) => store
+                .subtask_rank(parent_id, task.id)
+                .map_err(|err| BoardApiError::from_store(&err))?,
             None => None,
         };
-        Ok::<_, StoreError>((task, rank))
+        Ok::<_, BoardApiError>((task, rank))
     })
     .await
-    .map_err(|_| BoardApiError::internal("Storage task failed."))?
-    .map_err(|err| BoardApiError::from_store(&err))?;
+    .map_err(|_| BoardApiError::internal("Storage task failed."))??;
 
     Ok(Json(task_to_record(updated, rank)))
+}
+
+fn requires_board_decide(existing: &Task, patch: &TaskPatch) -> bool {
+    if existing.parent_task_id.is_none() {
+        return patch.status.is_some_and(|next_status| {
+            next_status != existing.status
+                && (matches!(existing.status, TaskStatus::Recorded | TaskStatus::Done)
+                    || matches!(next_status, TaskStatus::Recorded | TaskStatus::Done))
+        });
+    }
+    if matches!(patch.parent_task_id, FieldPatch::Clear) {
+        let resulting_status = patch
+            .status
+            .unwrap_or_else(|| derive_effective_status(existing.stored_status, None));
+        return resulting_status != TaskStatus::Recorded;
+    }
+    false
 }
 
 fn prepare_new_task(

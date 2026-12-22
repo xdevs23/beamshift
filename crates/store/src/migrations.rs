@@ -1385,4 +1385,50 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(44),
+        name: "archive_deleted_roles_and_drop_auth_tokens",
+        sql: "CREATE TABLE _roles_seq_backup (
+            seq INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO _roles_seq_backup (seq)
+        SELECT MAX(seq) FROM (
+            SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'roles'), 0) AS seq
+            UNION ALL
+            SELECT COALESCE((SELECT MAX(id) FROM roles), 0) AS seq
+        );
+        CREATE TABLE roles_next (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL CHECK (length(trim(name)) > 0 AND name = trim(name)),
+            immutable INTEGER NOT NULL DEFAULT 0 CHECK (immutable IN (0, 1)),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            deleted_at INTEGER
+        ) STRICT;
+        INSERT INTO roles_next (id, name, immutable, created_at, updated_at, deleted_at)
+        SELECT id, name, immutable, created_at, updated_at, NULL
+        FROM roles;
+        DROP TABLE roles;
+        ALTER TABLE roles_next RENAME TO roles;
+        DELETE FROM sqlite_sequence WHERE name = 'roles';
+        INSERT INTO sqlite_sequence (name, seq)
+        SELECT 'roles', seq FROM _roles_seq_backup WHERE seq > 0;
+        DROP TABLE _roles_seq_backup;
+        CREATE UNIQUE INDEX idx_roles_active_name
+            ON roles(name) WHERE deleted_at IS NULL;
+        CREATE TRIGGER trg_roles_prevent_immutable_update
+        BEFORE UPDATE ON roles
+        WHEN OLD.immutable = 1
+        BEGIN
+            SELECT RAISE(ABORT, 'immutable role cannot be modified');
+        END;
+        CREATE TRIGGER trg_roles_prevent_immutable_delete
+        BEFORE DELETE ON roles
+        WHEN OLD.immutable = 1
+        BEGIN
+            SELECT RAISE(ABORT, 'immutable role cannot be deleted');
+        END;
+        DROP TABLE IF EXISTS auth_tokens;",
+        disables_foreign_keys: true,
+    },
 ];

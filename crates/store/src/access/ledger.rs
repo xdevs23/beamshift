@@ -162,12 +162,35 @@ pub(crate) fn fold_role_permissions_in_conn(
     registry: &PermissionRegistry,
     role_id: RoleId,
 ) -> Result<Option<EffectiveRolePermissions>, StoreError> {
+    fold_role_permissions_with_filter(
+        connection,
+        registry,
+        role_id,
+        "SELECT 1 FROM roles WHERE id = ?1 AND deleted_at IS NULL;",
+    )
+}
+
+pub(crate) fn fold_role_permissions_including_archived_in_conn(
+    connection: &Connection,
+    registry: &PermissionRegistry,
+    role_id: RoleId,
+) -> Result<Option<EffectiveRolePermissions>, StoreError> {
+    fold_role_permissions_with_filter(
+        connection,
+        registry,
+        role_id,
+        "SELECT 1 FROM roles WHERE id = ?1;",
+    )
+}
+
+fn fold_role_permissions_with_filter(
+    connection: &Connection,
+    registry: &PermissionRegistry,
+    role_id: RoleId,
+    role_exists_sql: &str,
+) -> Result<Option<EffectiveRolePermissions>, StoreError> {
     let exists: Option<i64> = connection
-        .query_row(
-            "SELECT 1 FROM roles WHERE id = ?1;",
-            params![role_id.as_i64()],
-            |row| row.get(0),
-        )
+        .query_row(role_exists_sql, params![role_id.as_i64()], |row| row.get(0))
         .optional()
         .map_err(|source| StoreError::Query {
             operation: "check role existence for fold",

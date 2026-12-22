@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use crate::namespace::{
     NamespaceDecl, NamespaceId, NamespaceParseError, NamespaceResolver, NamespaceSegment,
@@ -28,6 +29,7 @@ pub const NS_ACCESS: NamespaceId = NamespaceId::constant::<15>();
 pub const NS_ACCESS_ROLES: NamespaceId = NamespaceId::constant::<16>();
 pub const NS_ACCESS_LINKS: NamespaceId = NamespaceId::constant::<17>();
 pub const NS_HOST_NETWORK: NamespaceId = NamespaceId::constant::<18>();
+pub const NS_HOST_VMS: NamespaceId = NamespaceId::constant::<19>();
 
 pub const PERMISSION_NAMESPACE_DECLS: &[NamespaceDecl] = &[
     NamespaceDecl::root(NS_PROJECTS, "projects"),
@@ -45,6 +47,7 @@ pub const PERMISSION_NAMESPACE_DECLS: &[NamespaceDecl] = &[
     NamespaceDecl::child(NS_HOST_SCRATCH, NS_HOST, "scratch"),
     NamespaceDecl::child(NS_HOST_HARNESSES, NS_HOST, "harnesses"),
     NamespaceDecl::child(NS_HOST_NETWORK, NS_HOST, "network"),
+    NamespaceDecl::child(NS_HOST_VMS, NS_HOST, "vms"),
     NamespaceDecl::root(NS_ACCESS, "access"),
     NamespaceDecl::child(NS_ACCESS_ROLES, NS_ACCESS, "roles"),
     NamespaceDecl::child(NS_ACCESS_LINKS, NS_ACCESS, "links"),
@@ -409,11 +412,24 @@ define_permissions! {
         name: "read",
         target_kind: None,
     },
+    HostVmsStop => {
+        id: 31,
+        namespace: NS_HOST_VMS,
+        name: "stop",
+        target_kind: None,
+    },
+}
+
+fn builtin_namespace_resolver() -> Option<&'static NamespaceResolver> {
+    static RESOLVER: OnceLock<Option<NamespaceResolver>> = OnceLock::new();
+    RESOLVER
+        .get_or_init(|| NamespaceResolver::from_decls(PERMISSION_NAMESPACE_DECLS).ok())
+        .as_ref()
 }
 
 impl fmt::Display for Permission {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Ok(resolver) = NamespaceResolver::from_decls(PERMISSION_NAMESPACE_DECLS)
+        if let Some(resolver) = builtin_namespace_resolver()
             && let Some(path) = resolver.canonical_path(self.namespace_id())
         {
             return write!(formatter, "{path}.{}", self.name());
@@ -427,7 +443,10 @@ pub const PERMISSION_IMPLICATIONS: &[(Permission, Permission)] = &[
     (Permission::ProjectUpdate, Permission::ProjectRead),
     (Permission::ProjectDelete, Permission::ProjectRead),
     (Permission::ProjectBoardWrite, Permission::ProjectBoardRead),
-    (Permission::ProjectBoardDecide, Permission::ProjectBoardRead),
+    (
+        Permission::ProjectBoardDecide,
+        Permission::ProjectBoardWrite,
+    ),
     (Permission::ProjectBoardRead, Permission::ProjectRead),
     (Permission::ProjectFilesShare, Permission::ProjectFilesRead),
     (Permission::ProjectFilesRead, Permission::ProjectRead),
@@ -449,6 +468,7 @@ pub const PERMISSION_IMPLICATIONS: &[(Permission, Permission)] = &[
     (Permission::HostFsMkdir, Permission::HostFsBrowse),
     (Permission::AccessRolesWrite, Permission::AccessRolesRead),
     (Permission::AccessLinksWrite, Permission::AccessLinksRead),
+    (Permission::AccessLinksWrite, Permission::AccessRolesRead),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

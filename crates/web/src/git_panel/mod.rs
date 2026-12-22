@@ -18,6 +18,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::access::AccessCtx;
 use crate::api;
+use crate::live_clock::current_unix_ms;
 use crate::project_display::{default_project_worktree, find_tab_worktree};
 use crate::url_state::{Stage, UrlState};
 
@@ -49,7 +50,9 @@ pub struct GitPanelActions {
     pub refresh: Callback<()>,
     pub sync: Callback<GitSyncAction>,
     pub select_file: Callback<Option<GitFileKey>>,
+    pub retry_diff: Callback<()>,
     pub dismiss_banner: Callback<()>,
+    pub dismiss_status_error: Callback<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,7 +63,7 @@ pub struct GitPanelCtx {
     pub status_loading: RwSignal<bool>,
     pub status_error: RwSignal<Option<String>>,
     pub sync_in_flight: RwSignal<Option<GitSyncAction>>,
-    pub last_sync: RwSignal<Option<(GitSyncAction, f64)>>,
+    pub last_sync: RwSignal<Option<(GitSyncAction, i64)>>,
     pub banner: RwSignal<Option<GitBanner>>,
     pub selected_file: RwSignal<Option<GitFileKey>>,
     pub diff: RwSignal<Option<GitFileDiffResponse>>,
@@ -96,7 +99,7 @@ struct PanelSignals {
     status_loading: RwSignal<bool>,
     status_error: RwSignal<Option<String>>,
     sync_in_flight: RwSignal<Option<GitSyncAction>>,
-    last_sync: RwSignal<Option<(GitSyncAction, f64)>>,
+    last_sync: RwSignal<Option<(GitSyncAction, i64)>>,
     banner: RwSignal<Option<GitBanner>>,
     selected_file: RwSignal<Option<GitFileKey>>,
     diff: RwSignal<Option<GitFileDiffResponse>>,
@@ -108,6 +111,7 @@ struct PanelSignals {
     diff_req_seq: StoredValue<u64>,
     sync_req_seq: StoredValue<u64>,
     suppress_next_worktrees_rev: StoredValue<bool>,
+    status_is_stale_target: StoredValue<bool>,
 }
 
 impl PanelSignals {
@@ -133,10 +137,11 @@ impl PanelSignals {
             diff_req_seq: StoredValue::new(0),
             sync_req_seq: StoredValue::new(0),
             suppress_next_worktrees_rev: StoredValue::new(false),
+            status_is_stale_target: StoredValue::new(false),
         }
     }
 
-    fn reset_for_target(self) {
+    fn reset_transient_target_state(self) {
         self.status_req_seq
             .set_value(self.status_req_seq.get_value().wrapping_add(1));
         self.diff_req_seq
@@ -144,19 +149,51 @@ impl PanelSignals {
         self.sync_req_seq
             .set_value(self.sync_req_seq.get_value().wrapping_add(1));
         self.suppress_next_worktrees_rev.set_value(false);
-        self.status.set(None);
-        self.status_error.set(None);
-        self.status_loading.set(false);
-        self.sync_in_flight.set(None);
-        self.last_sync.set(None);
-        self.banner.set(None);
-        self.selected_file.set(None);
-        self.mobile_showing_diff.set(false);
-        self.diff.set(None);
-        self.diff_error.set(None);
-        self.diff_loading.set(false);
-        self.search_query.set(String::new());
-        self.collapsed_groups.set(HashSet::new());
+        self.status_error
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
+        self.status_loading
+            .maybe_update(|cur| model::replace_if_changed(cur, false));
+        self.sync_in_flight
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
+        self.last_sync
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
+        self.banner
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
+        self.selected_file
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
+        self.mobile_showing_diff
+            .maybe_update(|cur| model::replace_if_changed(cur, false));
+        self.diff
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
+        self.diff_error
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
+        self.diff_loading
+            .maybe_update(|cur| model::replace_if_changed(cur, false));
+        self.search_query
+            .maybe_update(|cur| model::replace_if_changed(cur, String::new()));
+        self.collapsed_groups
+            .maybe_update(|cur| model::replace_if_changed(cur, HashSet::new()));
+    }
+
+    fn reset_for_target(self) {
+        self.reset_transient_target_state();
+        self.status_is_stale_target.set_value(false);
+        self.status
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
+    }
+
+    fn reset_for_worktree_switch(self) {
+        self.reset_transient_target_state();
+        let keep_repo_status = self
+            .status
+            .with_untracked(|cur| cur.as_ref().is_some_and(GitStatusResponse::is_git_repo));
+        if keep_repo_status {
+            self.status_is_stale_target.set_value(true);
+        } else {
+            self.status_is_stale_target.set_value(false);
+            self.status
+                .maybe_update(|cur| model::replace_if_changed(cur, None));
+        }
     }
 }
 
@@ -205,47 +242,7 @@ pub fn setup_git_panel(deps: GitPanelDeps) -> GitPanelCtx {
     let on_sync = build_sync_callback(deps, worktree_id, signals, load_status, load_diff);
 
     wire_panel_effects(deps, in_sessions_stage, worktree_id, signals, load_status);
-
-    let on_select_file = Callback::new(move |key: Option<GitFileKey>| {
-        if key.is_some() {
-            signals.mobile_showing_diff.set(true);
-        } else {
-            signals.mobile_showing_diff.set(false);
-        }
-        let same = signals.selected_file.with_untracked(|cur| *cur == key);
-        if same && key.is_some() && signals.diff.with_untracked(Option::is_some) {
-            return;
-        }
-        signals.selected_file.set(key.clone());
-        load_diff.run(DiffLoadRequest { key, silent: false });
-    });
-
-    let actions = StoredValue::new(GitPanelActions {
-        toggle_drawer: Callback::new(move |()| {
-            let can_open = signals
-                .status
-                .with_untracked(|s| s.as_ref().is_some_and(GitStatusResponse::is_git_repo));
-            signals.drawer_open.update(|open| {
-                if *open {
-                    *open = false;
-                } else if can_open {
-                    *open = true;
-                    signals.mobile_showing_diff.set(false);
-                }
-            });
-        }),
-        close_drawer: Callback::new(move |()| {
-            signals.drawer_open.set(false);
-            signals.mobile_showing_diff.set(false);
-        }),
-        mobile_back_to_files: Callback::new(move |()| {
-            signals.mobile_showing_diff.set(false);
-        }),
-        refresh: Callback::new(move |()| load_status.run(true)),
-        sync: on_sync,
-        select_file: on_select_file,
-        dismiss_banner: Callback::new(move |()| signals.banner.set(None)),
-    });
+    let actions = build_panel_actions(signals, load_status, load_diff, on_sync);
 
     GitPanelCtx {
         drawer_open: signals.drawer_open,
@@ -266,6 +263,85 @@ pub fn setup_git_panel(deps: GitPanelDeps) -> GitPanelCtx {
         chat_turn_running: signals.chat_turn_running,
         actions,
     }
+}
+
+fn build_panel_actions(
+    signals: PanelSignals,
+    load_status: Callback<bool>,
+    load_diff: Callback<DiffLoadRequest>,
+    on_sync: Callback<GitSyncAction>,
+) -> StoredValue<GitPanelActions> {
+    let on_select_file = Callback::new(move |key: Option<GitFileKey>| {
+        signals
+            .mobile_showing_diff
+            .maybe_update(|cur| model::replace_if_changed(cur, key.is_some()));
+        let same = signals.selected_file.with_untracked(|cur| *cur == key);
+        if same
+            && key.is_some()
+            && signals.diff.with_untracked(Option::is_some)
+            && signals.diff_error.with_untracked(Option::is_none)
+        {
+            return;
+        }
+        signals
+            .selected_file
+            .maybe_update(|cur| model::replace_if_changed(cur, key.clone()));
+        load_diff.run(DiffLoadRequest { key, silent: false });
+    });
+
+    StoredValue::new(GitPanelActions {
+        toggle_drawer: Callback::new(move |()| {
+            let can_open = signals.status.with_untracked(|s| {
+                signals
+                    .status_error
+                    .with_untracked(|err| model::can_open_git_drawer(s.as_ref(), err.as_deref()))
+            });
+            signals.drawer_open.maybe_update(|open| {
+                if *open {
+                    *open = false;
+                    true
+                } else if can_open {
+                    *open = true;
+                    signals
+                        .mobile_showing_diff
+                        .maybe_update(|cur| model::replace_if_changed(cur, false));
+                    true
+                } else {
+                    false
+                }
+            });
+        }),
+        close_drawer: Callback::new(move |()| {
+            signals
+                .drawer_open
+                .maybe_update(|cur| model::replace_if_changed(cur, false));
+            signals
+                .mobile_showing_diff
+                .maybe_update(|cur| model::replace_if_changed(cur, false));
+        }),
+        mobile_back_to_files: Callback::new(move |()| {
+            signals
+                .mobile_showing_diff
+                .maybe_update(|cur| model::replace_if_changed(cur, false));
+        }),
+        refresh: Callback::new(move |()| load_status.run(true)),
+        sync: on_sync,
+        select_file: on_select_file,
+        retry_diff: Callback::new(move |()| {
+            let key = signals.selected_file.get_untracked();
+            load_diff.run(DiffLoadRequest { key, silent: false });
+        }),
+        dismiss_banner: Callback::new(move |()| {
+            signals
+                .banner
+                .maybe_update(|cur| model::replace_if_changed(cur, None));
+        }),
+        dismiss_status_error: Callback::new(move |()| {
+            signals
+                .status_error
+                .maybe_update(|cur| model::replace_if_changed(cur, None));
+        }),
+    })
 }
 
 fn derive_active_worktree_id(
@@ -309,32 +385,56 @@ fn build_load_diff_callback(
         let req = signals.diff_req_seq.get_value().wrapping_add(1);
         signals.diff_req_seq.set_value(req);
         let Some(target) = request.key else {
-            signals.diff.set(None);
-            signals.diff_error.set(None);
-            signals.diff_loading.set(false);
+            signals
+                .diff
+                .maybe_update(|cur| model::replace_if_changed(cur, None));
+            signals
+                .diff_error
+                .maybe_update(|cur| model::replace_if_changed(cur, None));
+            signals
+                .diff_loading
+                .maybe_update(|cur| model::replace_if_changed(cur, false));
             return;
         };
         let Some(pid) = active_project_id.get_untracked() else {
-            signals.diff.set(None);
-            signals.diff_error.set(None);
-            signals.diff_loading.set(false);
+            signals
+                .diff
+                .maybe_update(|cur| model::replace_if_changed(cur, None));
+            signals
+                .diff_error
+                .maybe_update(|cur| model::replace_if_changed(cur, None));
+            signals
+                .diff_loading
+                .maybe_update(|cur| model::replace_if_changed(cur, false));
             return;
         };
         if !access
             .with_resolved_untracked(|resolved| resolved.can_project_files_read(&pid))
             .unwrap_or(false)
         {
-            signals.diff.set(None);
-            signals.diff_error.set(None);
-            signals.diff_loading.set(false);
+            signals
+                .diff
+                .maybe_update(|cur| model::replace_if_changed(cur, None));
+            signals
+                .diff_error
+                .maybe_update(|cur| model::replace_if_changed(cur, None));
+            signals
+                .diff_loading
+                .maybe_update(|cur| model::replace_if_changed(cur, false));
             return;
         }
         let wt_id = worktree_id.get_untracked();
         let silent = request.silent;
         if !silent {
-            signals.diff.set(None);
-            signals.diff_error.set(None);
-            signals.diff_loading.set(true);
+            signals
+                .diff
+                .maybe_update(|cur| model::replace_if_changed(cur, None));
+            signals
+                .diff_error
+                .maybe_update(|cur| model::replace_if_changed(cur, None));
+            signals
+                .diff_loading
+                .maybe_update(|cur| model::replace_if_changed(cur, true));
         }
         spawn_local(async move {
             let result = api::fetch_project_git_diff(
@@ -344,30 +444,34 @@ fn build_load_diff_callback(
                 target.old_path.as_deref(),
                 target.group,
             )
-            .await;
-            if signals.diff_req_seq.get_value() != req {
+            .await
+            .map_err(|err| err.to_string());
+            let Some(update) =
+                model::resolve_diff_response(signals.diff_req_seq.get_value(), req, silent, result)
+            else {
                 return;
+            };
+            if update.clear_loading {
+                signals
+                    .diff_loading
+                    .maybe_update(|cur| model::replace_if_changed(cur, false));
             }
-            if !silent {
-                signals.diff_loading.set(false);
-            }
-            match result {
-                Ok(loaded) => {
-                    let unchanged = signals
+            match update.payload {
+                model::DiffPayloadUpdate::Keep => {}
+                model::DiffPayloadUpdate::Clear => {
+                    signals
                         .diff
-                        .with_untracked(|current| current.as_ref() == Some(&loaded));
-                    if !unchanged {
-                        signals.diff.set(Some(loaded));
-                    }
-                    signals.diff_error.set(None);
+                        .maybe_update(|cur| model::replace_if_changed(cur, None));
                 }
-                Err(err) => {
-                    if !silent {
-                        signals.diff.set(None);
-                    }
-                    signals.diff_error.set(Some(err.to_string()));
+                model::DiffPayloadUpdate::Set(loaded) => {
+                    signals
+                        .diff
+                        .maybe_update(|cur| model::replace_if_changed(cur, Some(loaded)));
                 }
             }
+            signals
+                .diff_error
+                .maybe_update(|cur| model::replace_if_changed(cur, update.next_error));
         });
     })
 }
@@ -392,25 +496,46 @@ fn build_load_status_callback(
         let wt_id = worktree_id.get_untracked();
         let req = signals.status_req_seq.get_value().wrapping_add(1);
         signals.status_req_seq.set_value(req);
-        signals.status_loading.set(true);
+        signals
+            .status_loading
+            .maybe_update(|cur| model::replace_if_changed(cur, true));
         spawn_local(async move {
             let result = api::fetch_project_git_status(&pid, wt_id.as_deref()).await;
             if signals.status_req_seq.get_value() != req {
                 return;
             }
-            signals.status_loading.set(false);
+            signals
+                .status_loading
+                .maybe_update(|cur| model::replace_if_changed(cur, false));
             match result {
                 Ok(fresh) => {
+                    signals.status_is_stale_target.set_value(false);
                     if !fresh.is_git_repo() {
-                        signals.drawer_open.set(false);
-                        signals.mobile_showing_diff.set(false);
+                        signals
+                            .drawer_open
+                            .maybe_update(|cur| model::replace_if_changed(cur, false));
+                        signals
+                            .mobile_showing_diff
+                            .maybe_update(|cur| model::replace_if_changed(cur, false));
                     }
                     reconcile_selected_file(signals, &fresh, refresh_open_diff, load_diff);
-                    signals.status.set(Some(fresh));
-                    signals.status_error.set(None);
+                    signals
+                        .status
+                        .maybe_update(|cur| model::replace_if_changed(cur, Some(fresh)));
+                    signals
+                        .status_error
+                        .maybe_update(|cur| model::replace_if_changed(cur, None));
                 }
                 Err(err) => {
-                    signals.status_error.set(Some(err.to_string()));
+                    if signals.status_is_stale_target.get_value() {
+                        signals.status_is_stale_target.set_value(false);
+                        signals
+                            .status
+                            .maybe_update(|cur| model::replace_if_changed(cur, None));
+                    }
+                    signals
+                        .status_error
+                        .maybe_update(|cur| model::replace_if_changed(cur, Some(err.to_string())));
                 }
             }
         });
@@ -443,10 +568,18 @@ fn reconcile_selected_file(
                 });
             }
         } else {
-            signals.mobile_showing_diff.set(false);
-            signals.diff.set(None);
-            signals.diff_error.set(None);
-            signals.diff_loading.set(false);
+            signals
+                .mobile_showing_diff
+                .maybe_update(|cur| model::replace_if_changed(cur, false));
+            signals
+                .diff
+                .maybe_update(|cur| model::replace_if_changed(cur, None));
+            signals
+                .diff_error
+                .maybe_update(|cur| model::replace_if_changed(cur, None));
+            signals
+                .diff_loading
+                .maybe_update(|cur| model::replace_if_changed(cur, false));
         }
     } else if refresh_open_diff
         && signals.drawer_open.get_untracked()
@@ -491,15 +624,26 @@ fn build_sync_callback(
                     signals
                         .status_req_seq
                         .set_value(signals.status_req_seq.get_value().wrapping_add(1));
-                    signals.status_loading.set(false);
-                    signals.last_sync.set(Some((action, js_sys::Date::now())));
+                    signals.status_is_stale_target.set_value(false);
+                    signals
+                        .status_loading
+                        .maybe_update(|cur| model::replace_if_changed(cur, false));
+                    signals.last_sync.set(Some((action, current_unix_ms())));
                     if !response.status.is_git_repo() {
-                        signals.drawer_open.set(false);
-                        signals.mobile_showing_diff.set(false);
+                        signals
+                            .drawer_open
+                            .maybe_update(|cur| model::replace_if_changed(cur, false));
+                        signals
+                            .mobile_showing_diff
+                            .maybe_update(|cur| model::replace_if_changed(cur, false));
                     }
                     reconcile_selected_file(signals, &response.status, true, load_diff);
-                    signals.status.set(Some(response.status));
-                    signals.status_error.set(None);
+                    signals
+                        .status
+                        .maybe_update(|cur| model::replace_if_changed(cur, Some(response.status)));
+                    signals
+                        .status_error
+                        .maybe_update(|cur| model::replace_if_changed(cur, None));
                     signals.banner.set(Some(GitBanner {
                         tone: GitBannerTone::Done,
                         title: response.message,
@@ -543,26 +687,32 @@ fn wire_panel_effects(
                 in_sessions_stage.get(),
             );
             let (pid, wt, in_sessions) = &current;
-            let project_changed = prev
-                .as_ref()
-                .is_some_and(|(prev_pid, _, _)| prev_pid != pid);
-            let target_changed = prev
-                .as_ref()
-                .is_none_or(|(prev_pid, prev_wt, _)| prev_pid != pid || prev_wt != wt);
-            if !in_sessions || pid.is_none() || project_changed {
-                signals.drawer_open.set(false);
-                signals.mobile_showing_diff.set(false);
-                if !in_sessions {
+            let prev_ref = prev.as_ref().map(|(prev_pid, prev_wt, prev_in)| {
+                (prev_pid.as_deref(), prev_wt.as_deref(), *prev_in)
+            });
+            match model::classify_target_change(
+                prev_ref,
+                pid.as_deref(),
+                wt.as_deref(),
+                *in_sessions,
+            ) {
+                model::TargetChangeKind::ProjectOrStage => {
+                    signals
+                        .drawer_open
+                        .maybe_update(|cur| model::replace_if_changed(cur, false));
+                    signals
+                        .mobile_showing_diff
+                        .maybe_update(|cur| model::replace_if_changed(cur, false));
                     signals.reset_for_target();
+                    if *in_sessions && pid.is_some() {
+                        load_status.run(false);
+                    }
                 }
-            }
-            if target_changed {
-                signals.reset_for_target();
-                if *in_sessions && pid.is_some() {
+                model::TargetChangeKind::WorktreeOnly => {
+                    signals.reset_for_worktree_switch();
                     load_status.run(false);
                 }
-            } else if *in_sessions && prev.as_ref().is_some_and(|(_, _, was_in)| !was_in) {
-                load_status.run(false);
+                model::TargetChangeKind::None => {}
             }
             current
         },

@@ -1202,6 +1202,15 @@ body[data-dragging-project] * {
     .bs-aux-capsule .bs-git-trigger-caret {
       display: none;
     }
+    .bs-aux-capsule .bs-git-trigger:has(.bs-git-trigger-sync-status) .bs-git-trigger-branch,
+    .bs-aux-capsule .bs-git-trigger:has(.bs-git-trigger-sync-status) .bs-git-trigger-sync {
+      display: none;
+    }
+    .bs-aux-capsule .bs-git-trigger-sync-status {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
   }
 
   @container top-aux (min-width: 125px) and (max-width: 159px) {

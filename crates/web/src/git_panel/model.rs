@@ -1,13 +1,120 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    GitChangedFileDto, GitFileChangeKindWire, GitFileGroupWire, GitHeadState, GitRepoSnapshot,
-    GitStatusResponse, GitSyncAction,
+    GitChangedFileDto, GitFileChangeKindWire, GitFileDiffResponse, GitFileGroupWire, GitHeadState,
+    GitRepoSnapshot, GitStatusResponse, GitSyncAction,
 };
 
 use crate::styles::RimTone;
 
 pub const FILE_FILTER_MIN_COUNT: usize = 4;
+const MS_PER_MINUTE: i64 = 60_000;
+const MS_PER_HOUR: i64 = 3_600_000;
+const MS_PER_DAY: i64 = 86_400_000;
+
+#[must_use]
+pub fn replace_if_changed<T: PartialEq>(slot: &mut T, next: T) -> bool {
+    if *slot == next {
+        return false;
+    }
+    *slot = next;
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffPayloadUpdate {
+    Keep,
+    Clear,
+    Set(GitFileDiffResponse),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffResponseUpdate {
+    pub clear_loading: bool,
+    pub payload: DiffPayloadUpdate,
+    pub next_error: Option<String>,
+}
+
+#[must_use]
+pub fn resolve_diff_response(
+    active_seq: u64,
+    request_seq: u64,
+    silent: bool,
+    result: Result<GitFileDiffResponse, String>,
+) -> Option<DiffResponseUpdate> {
+    if active_seq != request_seq {
+        return None;
+    }
+    match result {
+        Ok(loaded) => Some(DiffResponseUpdate {
+            clear_loading: true,
+            payload: DiffPayloadUpdate::Set(loaded),
+            next_error: None,
+        }),
+        Err(err) => Some(DiffResponseUpdate {
+            clear_loading: true,
+            payload: if silent {
+                DiffPayloadUpdate::Keep
+            } else {
+                DiffPayloadUpdate::Clear
+            },
+            next_error: Some(err),
+        }),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitTriggerVisibility {
+    Hidden,
+    Repo,
+    Error,
+}
+
+#[must_use]
+pub fn trigger_visibility(
+    status: Option<&GitStatusResponse>,
+    status_error: Option<&str>,
+) -> GitTriggerVisibility {
+    match status {
+        Some(response) if response.is_git_repo() => GitTriggerVisibility::Repo,
+        None if status_error.is_some() => GitTriggerVisibility::Error,
+        Some(_) | None => GitTriggerVisibility::Hidden,
+    }
+}
+
+#[must_use]
+pub fn can_open_git_drawer(status: Option<&GitStatusResponse>, status_error: Option<&str>) -> bool {
+    trigger_visibility(status, status_error) != GitTriggerVisibility::Hidden
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetChangeKind {
+    None,
+    WorktreeOnly,
+    ProjectOrStage,
+}
+
+#[must_use]
+pub fn classify_target_change(
+    prev: Option<(Option<&str>, Option<&str>, bool)>,
+    curr_pid: Option<&str>,
+    curr_wt: Option<&str>,
+    curr_in_sessions: bool,
+) -> TargetChangeKind {
+    if !curr_in_sessions || curr_pid.is_none() {
+        return TargetChangeKind::ProjectOrStage;
+    }
+    let Some((prev_pid, prev_wt, prev_in_sessions)) = prev else {
+        return TargetChangeKind::ProjectOrStage;
+    };
+    if !prev_in_sessions || prev_pid != curr_pid {
+        return TargetChangeKind::ProjectOrStage;
+    }
+    if prev_wt != curr_wt {
+        return TargetChangeKind::WorktreeOnly;
+    }
+    TargetChangeKind::None
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GitFileKey {
@@ -47,6 +154,14 @@ impl GitBannerTone {
     #[must_use]
     pub const fn data_tone(self) -> &'static str {
         self.rim_tone().as_data_tone()
+    }
+
+    #[must_use]
+    pub const fn aria_role(self) -> &'static str {
+        match self {
+            Self::Failed => "alert",
+            Self::Done | Self::Warn => "status",
+        }
     }
 }
 
@@ -166,7 +281,12 @@ pub fn dirty_summary_label(repo: &GitRepoSnapshot) -> String {
         return String::from("Clean");
     }
     if matches!(repo.head, GitHeadState::Unborn { .. }) {
-        return format!("{total} untracked");
+        if repo.staged.is_empty() && repo.unstaged.is_empty() {
+            return format!("{total} untracked");
+        }
+        if repo.unstaged.is_empty() && repo.untracked.is_empty() {
+            return format!("{} staged", repo.staged.len());
+        }
     }
     format!("{total} changed")
 }
@@ -270,11 +390,24 @@ pub const fn sync_action_label(action: GitSyncAction, in_flight: bool) -> &'stat
 }
 
 #[must_use]
-pub const fn last_sync_label(action: GitSyncAction) -> &'static str {
-    match action {
-        GitSyncAction::Fetch => "Fetched just now",
-        GitSyncAction::Pull => "Pulled just now",
-        GitSyncAction::Push => "Pushed just now",
+pub fn last_sync_label(action: GitSyncAction, synced_at_ms: i64, now_ms: i64) -> String {
+    let verb = match action {
+        GitSyncAction::Fetch => "Fetched",
+        GitSyncAction::Pull => "Pulled",
+        GitSyncAction::Push => "Pushed",
+    };
+    let elapsed_ms = now_ms.saturating_sub(synced_at_ms).max(0);
+    if elapsed_ms < MS_PER_MINUTE {
+        format!("{verb} just now")
+    } else if elapsed_ms < MS_PER_HOUR {
+        let minutes = elapsed_ms / MS_PER_MINUTE;
+        format!("{verb} {minutes}m ago")
+    } else if elapsed_ms < MS_PER_DAY {
+        let hours = elapsed_ms / MS_PER_HOUR;
+        format!("{verb} {hours}h ago")
+    } else {
+        let days = elapsed_ms / MS_PER_DAY;
+        format!("{verb} {days}d ago")
     }
 }
 
@@ -320,6 +453,7 @@ pub const fn should_show_file_filter(total_files: usize) -> bool {
 #[must_use]
 pub fn compute_sync_controls(
     status: Option<&GitStatusResponse>,
+    status_loading: bool,
     in_flight: Option<GitSyncAction>,
 ) -> SyncControlsState {
     if let Some(active) = in_flight {
@@ -332,7 +466,12 @@ pub fn compute_sync_controls(
     }
 
     let Some(status) = status else {
-        return SyncControlsState::all_disabled("Loading Git status");
+        let reason = if status_loading {
+            "Loading Git status"
+        } else {
+            "Git status unavailable"
+        };
+        return SyncControlsState::all_disabled(reason);
     };
     let Some(repo) = status.as_repo() else {
         return SyncControlsState::all_disabled("Directory is not a Git repository");

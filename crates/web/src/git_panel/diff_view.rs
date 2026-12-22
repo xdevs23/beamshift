@@ -3,11 +3,14 @@
 use beamshift_contracts::{
     GitDiffHunkDto, GitDiffLineKindWire, GitFileDiffResponse, GitFileGroupWire,
 };
+use leptos::html;
 use leptos::prelude::*;
 
 use crate::dom_events::update_rim_pointer;
 use crate::drawer_shell::trigger_copy_with_feedback;
-use crate::icons::{IconAlertCircle, IconArrowLeft, IconCheck, IconClose, IconCopy, IconFile};
+use crate::icons::{
+    IconAlertCircle, IconArrowLeft, IconCheck, IconClose, IconCopy, IconFile, IconRotateCcw,
+};
 use crate::styles::RimTone;
 
 use super::GitPanelCtx;
@@ -16,58 +19,78 @@ use super::model::{GitFileKey, diff_group_label, should_highlight_conflict_marke
 #[component]
 pub(super) fn GitDiffPane(ctx: GitPanelCtx) -> impl IntoView {
     let copied = RwSignal::new(false);
+    let scroll_ref = NodeRef::<html::Div>::new();
 
-    let reset_copied = Effect::new(move |_| {
-        ctx.selected_file.track();
-        copied.set(false);
+    let on_file_change = Effect::new(move |prev: Option<Option<GitFileKey>>| {
+        let current = ctx.selected_file.get();
+        if prev.as_ref().is_some_and(|old| old != &current) {
+            copied.set(false);
+            if let Some(scroller) = scroll_ref.try_get_untracked().flatten() {
+                scroller.set_scroll_top(0);
+                scroller.set_scroll_left(0);
+            }
+        }
+        current
     });
-    on_cleanup(move || reset_copied.stop());
+    on_cleanup(move || on_file_change.stop());
+
+    let retry_diff = ctx.actions().retry_diff;
 
     view! {
         <section
             class="bs-git-diff-pane flex-1 min-w-0 flex flex-col bg-well"
             aria-label="Unified diff viewer"
         >
-            {move || {
-                ctx.selected_file.get().map(|selected| {
-                    let loaded = ctx.diff.get();
+            <GitDiffHeader
+                ctx=ctx
+                copied=copied
+                on_mobile_back=ctx.actions().mobile_back_to_files
+                on_close_desktop=ctx.actions().select_file
+            />
+            <div
+                node_ref=scroll_ref
+                class="flex-1 min-h-0 overflow-auto overscroll-contain [scrollbar-width:thin]"
+            >
+                {move || {
                     let loading = ctx.diff_loading.get();
                     let err_msg = ctx.diff_error.get();
-                    view! {
-                        <GitDiffHeader
-                            selected=selected
-                            loaded=loaded.clone()
-                            copied=copied
-                            on_mobile_back=ctx.actions().mobile_back_to_files
-                            on_close_desktop=ctx.actions().select_file
-                        />
-                        <div class="flex-1 min-h-0 overflow-auto overscroll-contain [scrollbar-width:thin]">
-                            {render_diff_state(loading, err_msg, loaded)}
-                        </div>
-                    }
-                })
-            }}
+                    let loaded = ctx.diff.get();
+                    render_diff_state(loading, err_msg, loaded, retry_diff)
+                }}
+            </div>
         </section>
     }
 }
 
 #[component]
 fn GitDiffHeader(
-    selected: GitFileKey,
-    loaded: Option<GitFileDiffResponse>,
+    ctx: GitPanelCtx,
     copied: RwSignal<bool>,
     on_mobile_back: Callback<()>,
     on_close_desktop: Callback<Option<GitFileKey>>,
 ) -> impl IntoView {
-    let group_cls = match selected.group {
-        GitFileGroupWire::Staged => "text-done",
-        GitFileGroupWire::Conflict => "text-danger-text",
-        GitFileGroupWire::Unstaged | GitFileGroupWire::Untracked | GitFileGroupWire::Unknown => {
-            "text-text-muted"
-        }
-    };
-    let path_title = selected.path.clone();
-    let path_to_copy = selected.path.clone();
+    let selected_path = Memo::new(move |_| {
+        ctx.selected_file.with(|selected| {
+            selected
+                .as_ref()
+                .map_or_else(String::new, |k| k.path.clone())
+        })
+    });
+    let selected_group = Memo::new(move |_| {
+        ctx.selected_file.with(|selected| {
+            selected
+                .as_ref()
+                .map_or(GitFileGroupWire::Unknown, |k| k.group)
+        })
+    });
+    let diff_stats = Memo::new(move |_| {
+        ctx.diff.with(|loaded| {
+            loaded
+                .as_ref()
+                .filter(|d| !d.is_binary)
+                .map(|d| (d.additions, d.deletions))
+        })
+    });
 
     view! {
         <div class="min-h-[40px] px-3 py-1.5 border-b border-divider bg-dock-fill flex items-center gap-2 flex-none min-w-0">
@@ -83,22 +106,31 @@ fn GitDiffHeader(
 
             <span
                 class="font-mono text-[12px] font-medium text-text-strong truncate min-w-0 flex-1"
-                title=path_title
+                title=move || selected_path.get()
             >
-                {selected.path}
+                {move || selected_path.get()}
             </span>
 
-            <span class=format!("max-sm:hidden text-[11.2px] font-medium whitespace-nowrap flex-none {group_cls}")>
-                {diff_group_label(selected.group)}
+            <span class=move || {
+                let group_cls = match selected_group.get() {
+                    GitFileGroupWire::Staged => "text-done",
+                    GitFileGroupWire::Conflict => "text-danger-text",
+                    GitFileGroupWire::Unstaged
+                    | GitFileGroupWire::Untracked
+                    | GitFileGroupWire::Unknown => "text-text-muted",
+                };
+                format!("max-sm:hidden text-[11.2px] font-medium whitespace-nowrap flex-none {group_cls}")
+            }>
+                {move || diff_group_label(selected_group.get())}
             </span>
 
-            {loaded.as_ref().filter(|d| !d.is_binary).map(|d| view! {
+            {move || diff_stats.get().map(|(additions, deletions)| view! {
                 <span class="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium tabular-nums flex-none">
-                    {(d.additions > 0).then(|| view! {
-                        <span class="text-diff-add-sign">{format!("+{}", d.additions)}</span>
+                    {(additions > 0).then(|| view! {
+                        <span class="text-diff-add-sign">{format!("+{additions}")}</span>
                     })}
-                    {(d.deletions > 0).then(|| view! {
-                        <span class="text-diff-del-sign">{format!("-{}", d.deletions)}</span>
+                    {(deletions > 0).then(|| view! {
+                        <span class="text-diff-del-sign">{format!("-{deletions}")}</span>
                     })}
                 </span>
             })}
@@ -108,7 +140,12 @@ fn GitDiffHeader(
                 aria-label="Copy file path"
                 title="Copy file path"
                 class="h-[26px] px-2 rounded-[6.5px] inline-flex items-center gap-1 text-[11.4px] font-medium text-text-muted hover:bg-dock-hover hover:text-text-strong flex-none cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
-                on:click=move |_| trigger_copy_with_feedback(copied, path_to_copy.clone())
+                on:click=move |_| {
+                    let path = selected_path.get_untracked();
+                    if !path.is_empty() {
+                        trigger_copy_with_feedback(copied, path);
+                    }
+                }
             >
                 <Show
                     when=move || copied.get()
@@ -139,6 +176,7 @@ fn render_diff_state(
     loading: bool,
     err_msg: Option<String>,
     loaded: Option<GitFileDiffResponse>,
+    on_retry: Callback<()>,
 ) -> AnyView {
     if loading {
         return view! {
@@ -154,6 +192,7 @@ fn render_diff_state(
                 <div
                     class="bs-rim-left p-3 flex items-start gap-2.5 text-[12.2px]"
                     data-tone=RimTone::Failed.as_data_tone()
+                    role="alert"
                     on:pointermove=move |event| update_rim_pointer(&event)
                 >
                     <IconAlertCircle class="!w-4 !h-4 text-danger-text flex-none mt-0.5" />
@@ -161,6 +200,14 @@ fn render_diff_state(
                         <span class="font-semibold text-text-strong">"Could not load diff"</span>
                         <span class="font-mono text-[11.2px] text-text-muted [overflow-wrap:anywhere]">{msg}</span>
                     </div>
+                    <button
+                        type="button"
+                        class="h-[26px] px-2.5 rounded-[6.5px] bg-hover hover:bg-active text-[11.6px] font-medium text-text-strong inline-flex items-center gap-1.5 flex-none cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                        on:click=move |_| on_retry.run(())
+                    >
+                        <IconRotateCcw class="!w-3 !h-3" />
+                        <span>"Retry"</span>
+                    </button>
                 </div>
             </div>
         }

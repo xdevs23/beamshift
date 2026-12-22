@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    GitChangedFileDto, GitFileChangeKindWire, GitFileGroupWire, GitHeadState, GitRepoSnapshot,
-    GitRepoStatus, GitStatusResponse, GitSyncAction,
+    GitChangedFileDto, GitDiffHunkDto, GitDiffLineDto, GitDiffLineKindWire, GitFileChangeKindWire,
+    GitFileDiffResponse, GitFileGroupWire, GitHeadState, GitRepoSnapshot, GitRepoStatus,
+    GitStatusResponse, GitSyncAction,
 };
 
 use super::model::{
-    GitFileKey, GitTriggerTone, branch_display_label, change_kind_code, compute_sync_controls,
-    dirty_summary_label, filter_files, format_changed_files_summary, group_label, group_row_tone,
-    last_sync_label, should_highlight_conflict_marker, should_show_file_filter, split_dir_and_name,
-    status_find_file, sync_action_label, trigger_tone,
+    DiffPayloadUpdate, DiffResponseUpdate, GitBannerTone, GitFileKey, GitTriggerTone,
+    GitTriggerVisibility, TargetChangeKind, branch_display_label, can_open_git_drawer,
+    change_kind_code, classify_target_change, compute_sync_controls, dirty_summary_label,
+    filter_files, format_changed_files_summary, group_label, group_row_tone, last_sync_label,
+    replace_if_changed, resolve_diff_response, should_highlight_conflict_marker,
+    should_show_file_filter, split_dir_and_name, status_find_file, sync_action_label, trigger_tone,
+    trigger_visibility,
 };
 use crate::api::{project_git_diff_url, project_git_sync_url};
 use crate::styles::RimTone;
@@ -140,9 +144,18 @@ fn formats_branch_and_dirty_summaries_for_normal_detached_unborn_and_non_git() {
     );
     assert_eq!(format_changed_files_summary(1), "1 changed file");
     assert_eq!(format_changed_files_summary(3), "3 changed files");
-    assert_eq!(last_sync_label(GitSyncAction::Fetch), "Fetched just now");
-    assert_eq!(last_sync_label(GitSyncAction::Pull), "Pulled just now");
-    assert_eq!(last_sync_label(GitSyncAction::Push), "Pushed just now");
+    assert_eq!(
+        last_sync_label(GitSyncAction::Fetch, 10_000, 10_000),
+        "Fetched just now"
+    );
+    assert_eq!(
+        last_sync_label(GitSyncAction::Pull, 10_000, 10_000),
+        "Pulled just now"
+    );
+    assert_eq!(
+        last_sync_label(GitSyncAction::Push, 10_000, 10_000),
+        "Pushed just now"
+    );
 }
 
 #[test]
@@ -226,18 +239,32 @@ fn filters_and_locates_files_across_groups_and_renames() {
 #[test]
 fn sync_button_enablement_enforces_in_flight_upstream_and_remote_rules() {
     let normal = clean_git_status();
-    let ready = compute_sync_controls(Some(&normal), None);
+    let ready = compute_sync_controls(Some(&normal), false, None);
     assert!(ready.fetch.enabled);
     assert!(ready.pull.enabled);
     assert!(ready.push.enabled);
 
-    let syncing = compute_sync_controls(Some(&normal), Some(GitSyncAction::Fetch));
+    let syncing = compute_sync_controls(Some(&normal), false, Some(GitSyncAction::Fetch));
     assert!(!syncing.fetch.enabled);
     assert!(!syncing.pull.enabled);
     assert!(!syncing.push.enabled);
     assert_eq!(sync_action_label(GitSyncAction::Fetch, true), "Fetching…");
     assert_eq!(sync_action_label(GitSyncAction::Pull, true), "Pulling…");
     assert_eq!(sync_action_label(GitSyncAction::Push, true), "Pushing…");
+
+    let loading_state = compute_sync_controls(None, true, None);
+    assert!(!loading_state.fetch.enabled);
+    assert_eq!(
+        loading_state.fetch.disabled_reason,
+        Some("Loading Git status")
+    );
+
+    let unavailable_state = compute_sync_controls(None, false, None);
+    assert!(!unavailable_state.fetch.enabled);
+    assert_eq!(
+        unavailable_state.fetch.disabled_reason,
+        Some("Git status unavailable")
+    );
 
     let no_upstream = GitStatusResponse {
         repo_path_display: String::from("/home/user/repo"),
@@ -258,7 +285,7 @@ fn sync_button_enablement_enforces_in_flight_upstream_and_remote_rules() {
             total_deletions: 0,
         }),
     };
-    let no_upstream_state = compute_sync_controls(Some(&no_upstream), None);
+    let no_upstream_state = compute_sync_controls(Some(&no_upstream), false, None);
     assert!(no_upstream_state.fetch.enabled);
     assert!(!no_upstream_state.pull.enabled);
     assert_eq!(
@@ -281,7 +308,7 @@ fn sync_button_enablement_enforces_in_flight_upstream_and_remote_rules() {
             behind: 0,
         };
     }
-    let no_remote_state = compute_sync_controls(Some(&no_remote), None);
+    let no_remote_state = compute_sync_controls(Some(&no_remote), false, None);
     assert!(!no_remote_state.fetch.enabled);
     assert!(!no_remote_state.pull.enabled);
     assert!(!no_remote_state.push.enabled);
@@ -295,7 +322,7 @@ fn sync_button_enablement_enforces_detached_unborn_conflict_and_non_git_rules() 
             short_sha: String::from("7a9c12e"),
         };
     }
-    let detached_state = compute_sync_controls(Some(&detached), None);
+    let detached_state = compute_sync_controls(Some(&detached), false, None);
     assert!(detached_state.fetch.enabled);
     assert!(!detached_state.pull.enabled);
     assert!(!detached_state.push.enabled);
@@ -306,7 +333,7 @@ fn sync_button_enablement_enforces_detached_unborn_conflict_and_non_git_rules() 
             branch: Some(String::from("main")),
         };
     }
-    let unborn_state = compute_sync_controls(Some(&unborn), None);
+    let unborn_state = compute_sync_controls(Some(&unborn), false, None);
     assert!(unborn_state.fetch.enabled);
     assert!(!unborn_state.pull.enabled);
     assert_eq!(
@@ -323,13 +350,13 @@ fn sync_button_enablement_enforces_detached_unborn_conflict_and_non_git_rules() 
             GitFileChangeKindWire::Conflict,
         ));
     }
-    let conflicted_state = compute_sync_controls(Some(&conflicted), None);
+    let conflicted_state = compute_sync_controls(Some(&conflicted), false, None);
     assert!(conflicted_state.fetch.enabled);
     assert!(!conflicted_state.pull.enabled);
     assert!(!conflicted_state.push.enabled);
 
     let non_git = GitStatusResponse::not_a_git_repo(String::from("/tmp/plain"), false);
-    let non_git_state = compute_sync_controls(Some(&non_git), None);
+    let non_git_state = compute_sync_controls(Some(&non_git), false, None);
     assert!(!non_git_state.fetch.enabled);
     assert!(!non_git_state.pull.enabled);
     assert!(!non_git_state.push.enabled);
@@ -365,4 +392,278 @@ fn conflict_marker_highlighting_applies_only_to_conflict_group() {
         GitFileGroupWire::Untracked,
         ">>>>>>> branch"
     ));
+}
+
+fn sample_diff(path: &str, line: &str) -> GitFileDiffResponse {
+    GitFileDiffResponse {
+        path: path.to_owned(),
+        group: GitFileGroupWire::Unstaged,
+        is_binary: false,
+        truncated: false,
+        additions: 1,
+        deletions: 0,
+        hunks: vec![GitDiffHunkDto {
+            header: String::from("@@ -1,1 +1,2 @@"),
+            lines: vec![GitDiffLineDto {
+                kind: GitDiffLineKindWire::Addition,
+                old_line: None,
+                new_line: Some(2),
+                content: line.to_owned(),
+            }],
+        }],
+        raw_diff: format!("+{line}\n"),
+    }
+}
+
+#[test]
+fn silent_diff_refresh_superseding_initial_load_clears_loading_state() {
+    let mut diff_loading = true;
+    let mut diff: Option<GitFileDiffResponse> = None;
+    let mut diff_error: Option<String> = None;
+    let stale_payload = sample_diff("src/lib.rs", "let old = 1;");
+    let fresh_payload = sample_diff("src/lib.rs", "let fresh = 2;");
+
+    assert_eq!(resolve_diff_response(2, 1, false, Ok(stale_payload)), None);
+
+    let update = resolve_diff_response(2, 2, true, Ok(fresh_payload.clone()));
+    assert_eq!(
+        update,
+        Some(DiffResponseUpdate {
+            clear_loading: true,
+            payload: DiffPayloadUpdate::Set(fresh_payload.clone()),
+            next_error: None,
+        })
+    );
+    if let Some(applied) = update {
+        if applied.clear_loading {
+            assert!(replace_if_changed(&mut diff_loading, false));
+        }
+        if let DiffPayloadUpdate::Set(loaded) = applied.payload {
+            assert!(replace_if_changed(&mut diff, Some(loaded)));
+        }
+        assert!(!replace_if_changed(&mut diff_error, applied.next_error));
+    }
+    assert!(!diff_loading);
+    assert_eq!(diff.as_ref(), Some(&fresh_payload));
+    assert_eq!(diff_error, None);
+
+    let mut error_loading = true;
+    let failed_silent = resolve_diff_response(4, 4, true, Err(String::from("git diff timed out")));
+    assert_eq!(
+        failed_silent,
+        Some(DiffResponseUpdate {
+            clear_loading: true,
+            payload: DiffPayloadUpdate::Keep,
+            next_error: Some(String::from("git diff timed out")),
+        })
+    );
+    if let Some(applied) = failed_silent
+        && applied.clear_loading
+    {
+        assert!(replace_if_changed(&mut error_loading, false));
+    }
+    assert!(!error_loading);
+}
+
+#[test]
+fn equality_guarded_updates_skip_unchanged_status_and_diff_payloads() {
+    let mut status = Some(clean_git_status());
+    assert!(!replace_if_changed(&mut status, Some(clean_git_status())));
+
+    let mut modified_status = clean_git_status();
+    if let GitRepoStatus::Repo(repo) = &mut modified_status.repo {
+        repo.unstaged.push(sample_file(
+            "src/lib.rs",
+            GitFileGroupWire::Unstaged,
+            GitFileChangeKindWire::Modified,
+        ));
+    }
+    assert!(replace_if_changed(
+        &mut status,
+        Some(modified_status.clone())
+    ));
+    assert!(!replace_if_changed(&mut status, Some(modified_status)));
+
+    let payload = sample_diff("src/lib.rs", "let unchanged = true;");
+    let mut diff = Some(payload.clone());
+    let mut diff_error: Option<String> = None;
+    let mut diff_loading = false;
+
+    let refresh = resolve_diff_response(3, 3, true, Ok(payload));
+    assert!(refresh.is_some());
+    if let Some(applied) = refresh {
+        assert!(!replace_if_changed(
+            &mut diff_loading,
+            !applied.clear_loading
+        ));
+        if let DiffPayloadUpdate::Set(loaded) = applied.payload {
+            assert!(!replace_if_changed(&mut diff, Some(loaded)));
+        }
+        assert!(!replace_if_changed(&mut diff_error, applied.next_error));
+    }
+
+    let changed_payload = sample_diff("src/lib.rs", "let updated = true;");
+    assert!(replace_if_changed(&mut diff, Some(changed_payload)));
+}
+
+#[test]
+fn dirty_summary_distinguishes_unborn_staged_mixed_and_untracked_files() {
+    let staged_only = GitRepoSnapshot {
+        head: GitHeadState::Unborn {
+            branch: Some(String::from("main")),
+        },
+        has_remote: false,
+        conflicts: Vec::new(),
+        staged: vec![
+            sample_file(
+                "Cargo.toml",
+                GitFileGroupWire::Staged,
+                GitFileChangeKindWire::Added,
+            ),
+            sample_file(
+                "src/main.rs",
+                GitFileGroupWire::Staged,
+                GitFileChangeKindWire::Added,
+            ),
+        ],
+        unstaged: Vec::new(),
+        untracked: Vec::new(),
+        total_additions: 12,
+        total_deletions: 0,
+    };
+    assert_eq!(dirty_summary_label(&staged_only), "2 staged");
+
+    let mixed_unborn = GitRepoSnapshot {
+        head: GitHeadState::Unborn {
+            branch: Some(String::from("main")),
+        },
+        has_remote: false,
+        conflicts: Vec::new(),
+        staged: vec![sample_file(
+            "Cargo.toml",
+            GitFileGroupWire::Staged,
+            GitFileChangeKindWire::Added,
+        )],
+        unstaged: Vec::new(),
+        untracked: vec![sample_file(
+            "README.md",
+            GitFileGroupWire::Untracked,
+            GitFileChangeKindWire::Untracked,
+        )],
+        total_additions: 4,
+        total_deletions: 0,
+    };
+    assert_eq!(dirty_summary_label(&mixed_unborn), "2 changed");
+
+    let untracked_only = GitRepoSnapshot {
+        head: GitHeadState::Unborn {
+            branch: Some(String::from("main")),
+        },
+        has_remote: false,
+        conflicts: Vec::new(),
+        staged: Vec::new(),
+        unstaged: Vec::new(),
+        untracked: vec![sample_file(
+            "README.md",
+            GitFileGroupWire::Untracked,
+            GitFileChangeKindWire::Untracked,
+        )],
+        total_additions: 0,
+        total_deletions: 0,
+    };
+    assert_eq!(dirty_summary_label(&untracked_only), "1 untracked");
+}
+
+#[test]
+fn trigger_visibility_handles_non_git_initial_errors_and_worktree_switches() {
+    assert_eq!(trigger_visibility(None, None), GitTriggerVisibility::Hidden);
+    assert!(!can_open_git_drawer(None, None));
+
+    let non_git = GitStatusResponse::not_a_git_repo(String::from("/tmp/plain"), false);
+    assert_eq!(
+        trigger_visibility(Some(&non_git), None),
+        GitTriggerVisibility::Hidden
+    );
+    assert!(!can_open_git_drawer(Some(&non_git), None));
+
+    assert_eq!(
+        trigger_visibility(None, Some("HTTP 502 Bad Gateway")),
+        GitTriggerVisibility::Error
+    );
+    assert!(can_open_git_drawer(None, Some("HTTP 502 Bad Gateway")));
+
+    let repo = clean_git_status();
+    assert_eq!(
+        trigger_visibility(Some(&repo), None),
+        GitTriggerVisibility::Repo
+    );
+    assert!(can_open_git_drawer(Some(&repo), None));
+    assert_eq!(
+        trigger_visibility(Some(&repo), Some("refresh failed")),
+        GitTriggerVisibility::Repo
+    );
+    assert!(can_open_git_drawer(Some(&repo), Some("refresh failed")));
+
+    let p1 = Some("proj-1");
+    let p2 = Some("proj-2");
+    let wt1 = Some("wt-1");
+    let wt2 = Some("wt-2");
+
+    assert_eq!(
+        classify_target_change(None, p1, wt1, true),
+        TargetChangeKind::ProjectOrStage
+    );
+    assert_eq!(
+        classify_target_change(Some((p1, wt1, true)), p1, wt1, true),
+        TargetChangeKind::None
+    );
+    assert_eq!(
+        classify_target_change(Some((p1, wt1, true)), p1, wt2, true),
+        TargetChangeKind::WorktreeOnly
+    );
+    assert_eq!(
+        classify_target_change(Some((p1, wt1, true)), p2, wt2, true),
+        TargetChangeKind::ProjectOrStage
+    );
+    assert_eq!(
+        classify_target_change(Some((p1, wt1, true)), p1, wt1, false),
+        TargetChangeKind::ProjectOrStage
+    );
+    assert_eq!(
+        classify_target_change(Some((p1, wt1, false)), p1, wt1, true),
+        TargetChangeKind::ProjectOrStage
+    );
+}
+
+#[test]
+fn formats_relative_last_sync_elapsed_and_banner_aria_roles() {
+    let base = 1_700_000_000_000_i64;
+    assert_eq!(
+        last_sync_label(GitSyncAction::Fetch, base, base - 5_000),
+        "Fetched just now"
+    );
+    assert_eq!(
+        last_sync_label(GitSyncAction::Fetch, base, base + 59_999),
+        "Fetched just now"
+    );
+    assert_eq!(
+        last_sync_label(GitSyncAction::Fetch, base, base + 60_000),
+        "Fetched 1m ago"
+    );
+    assert_eq!(
+        last_sync_label(GitSyncAction::Pull, base, base + 2 * 60_000),
+        "Pulled 2m ago"
+    );
+    assert_eq!(
+        last_sync_label(GitSyncAction::Push, base, base + 3 * 3_600_000),
+        "Pushed 3h ago"
+    );
+    assert_eq!(
+        last_sync_label(GitSyncAction::Fetch, base, base + 2 * 86_400_000),
+        "Fetched 2d ago"
+    );
+
+    assert_eq!(GitBannerTone::Failed.aria_role(), "alert");
+    assert_eq!(GitBannerTone::Warn.aria_role(), "status");
+    assert_eq!(GitBannerTone::Done.aria_role(), "status");
 }

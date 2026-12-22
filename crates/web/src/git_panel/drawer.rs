@@ -10,8 +10,10 @@ use crate::dom_events::update_rim_pointer;
 use crate::drawer_shell::setup_modal_drawer_focus_and_keys_with_escape;
 use crate::icons::{
     IconAlertCircle, IconArrowDown, IconArrowUp, IconChevronDown, IconCircleCheck, IconClose,
-    IconGitBranch, IconGitCommitHorizontal, IconRefreshCw, IconSearch,
+    IconDownload, IconGitBranch, IconGitCommitHorizontal, IconRefreshCw, IconRotateCcw, IconSearch,
 };
+use crate::live_clock::use_live_clock;
+use crate::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
 use crate::styles::RimTone;
 
 use super::GitPanelCtx;
@@ -117,8 +119,9 @@ fn render_header_icon(status: Option<&GitStatusResponse>, icon_cls: &'static str
 fn GitDrawerHeader(ctx: GitPanelCtx, close_btn_ref: NodeRef<html::Button>) -> impl IntoView {
     let controls = Memo::new(move |_| {
         ctx.status.with(|status| {
+            let loading = ctx.status_loading.get();
             let in_flight = ctx.sync_in_flight.get();
-            compute_sync_controls(status.as_ref(), in_flight)
+            compute_sync_controls(status.as_ref(), loading, in_flight)
         })
     });
 
@@ -192,15 +195,21 @@ fn GitDrawerHeader(ctx: GitPanelCtx, close_btn_ref: NodeRef<html::Button>) -> im
 
 #[component]
 fn GitDrawerHeaderIdentity(ctx: GitPanelCtx) -> impl IntoView {
+    let clock_active =
+        Memo::new(move |_| ctx.drawer_open.get() && ctx.last_sync.with(Option::is_some));
+    let now_ms = use_live_clock(clock_active);
+    let last_sync_text = Memo::new(move |_| {
+        ctx.last_sync
+            .get()
+            .map(|(action, synced_at_ms)| last_sync_label(action, synced_at_ms, now_ms.get()))
+    });
+
     view! {
         <div class="bs-git-head-left flex flex-col gap-0.5 min-w-0 flex-1">
             {move || {
                 let status = ctx.status.get();
                 let in_flight = ctx.sync_in_flight.get();
-                let last_sync_text = ctx
-                    .last_sync
-                    .get()
-                    .map(|entry| last_sync_label(entry.0));
+                let has_status_error = ctx.status_error.with(Option::is_some);
                 let icon_cls = match status.as_ref().and_then(GitStatusResponse::as_repo) {
                     Some(repo) => match trigger_tone(repo, in_flight) {
                         GitTriggerTone::Info => "!w-4 !h-4 flex-none text-info",
@@ -208,6 +217,7 @@ fn GitDrawerHeaderIdentity(ctx: GitPanelCtx) -> impl IntoView {
                         GitTriggerTone::Warn => "!w-4 !h-4 flex-none text-warn",
                         GitTriggerTone::Failed => "!w-4 !h-4 flex-none text-danger-text",
                     },
+                    None if has_status_error => "!w-4 !h-4 flex-none text-danger-text",
                     None => "!w-4 !h-4 flex-none text-text-muted",
                 };
                 let heading = status
@@ -216,7 +226,7 @@ fn GitDrawerHeaderIdentity(ctx: GitPanelCtx) -> impl IntoView {
                     .map_or_else(|| String::from("Git"), |repo| branch_display_label(repo, false));
                 let is_primary = status.as_ref().is_some_and(|s| s.is_primary_worktree);
                 let icon_view = render_header_icon(status.as_ref(), icon_cls);
-                let sub_view = render_header_sub_row(status.as_ref(), last_sync_text);
+                let sub_view = render_header_sub_row(status.as_ref());
 
                 view! {
                     <div class="flex items-center gap-2 min-w-0">
@@ -225,13 +235,16 @@ fn GitDrawerHeaderIdentity(ctx: GitPanelCtx) -> impl IntoView {
                             {heading}
                         </h2>
                         {is_primary.then(|| view! {
-                            <span class="h-[19px] px-1.5 rounded-[5px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] text-[10.6px] font-medium text-text-muted inline-flex items-center flex-none">
-                                "Primary"
+                            <span class="text-[11px] font-normal text-text-faint whitespace-nowrap flex-none">
+                                "· Primary"
                             </span>
                         })}
                     </div>
                     <div class="pl-6 flex items-center gap-2.5 text-[11.5px] text-text-muted min-w-0 flex-wrap">
                         {sub_view}
+                        {move || last_sync_text.get().map(|label| view! {
+                            <span class="text-[11px] text-text-faint whitespace-nowrap">{label}</span>
+                        })}
                     </div>
                 }
             }}
@@ -239,10 +252,7 @@ fn GitDrawerHeaderIdentity(ctx: GitPanelCtx) -> impl IntoView {
     }
 }
 
-fn render_header_sub_row(
-    status: Option<&GitStatusResponse>,
-    last_sync_text: Option<&'static str>,
-) -> AnyView {
+fn render_header_sub_row(status: Option<&GitStatusResponse>) -> AnyView {
     let Some(repo) = status.and_then(GitStatusResponse::as_repo) else {
         return ().into_any();
     };
@@ -283,9 +293,6 @@ fn render_header_sub_row(
             }
             .into_any(),
         }}
-        {last_sync_text.map(|label| view! {
-            <span class="text-[11px] text-text-faint whitespace-nowrap">{label}</span>
-        })}
     }
     .into_any()
 }
@@ -330,7 +337,7 @@ fn SyncActionButton(
             on:click=move |_| on_sync.run(action)
         >
             {match action {
-                GitSyncAction::Fetch => view! { <IconRefreshCw class="!w-3.5 !h-3.5 text-text-muted flex-none" /> }.into_any(),
+                GitSyncAction::Fetch => view! { <IconDownload class="!w-3.5 !h-3.5 text-info flex-none" /> }.into_any(),
                 GitSyncAction::Pull => view! { <IconArrowDown class="!w-3.5 !h-3.5 text-warn flex-none" /> }.into_any(),
                 GitSyncAction::Push => view! { <IconArrowUp class="!w-3.5 !h-3.5 text-done flex-none" /> }.into_any(),
             }}
@@ -385,6 +392,9 @@ fn GitDrawerBanners(ctx: GitPanelCtx) -> impl IntoView {
             }}
             {move || {
                 ctx.status_error.get().map(|msg| {
+                    let retry_disabled = Signal::derive(move || {
+                        ctx.status_loading.get() || ctx.sync_in_flight.with(Option::is_some)
+                    });
                     view! {
                         <InlineBanner
                             banner=GitBanner {
@@ -392,7 +402,10 @@ fn GitDrawerBanners(ctx: GitPanelCtx) -> impl IntoView {
                                 title: String::from("Could not load Git status"),
                                 detail: Some(msg),
                             }
-                            on_dismiss=None
+                            on_dismiss=Some(ctx.actions().dismiss_status_error)
+                            action_label="Retry"
+                            on_action=ctx.actions().refresh
+                            action_disabled=retry_disabled
                         />
                     }
                 })
@@ -429,7 +442,13 @@ fn GitDrawerBanners(ctx: GitPanelCtx) -> impl IntoView {
 }
 
 #[component]
-fn InlineBanner(banner: GitBanner, on_dismiss: Option<Callback<()>>) -> impl IntoView {
+fn InlineBanner(
+    banner: GitBanner,
+    on_dismiss: Option<Callback<()>>,
+    #[prop(optional)] action_label: Option<&'static str>,
+    #[prop(optional)] on_action: Option<Callback<()>>,
+    #[prop(optional)] action_disabled: Option<Signal<bool>>,
+) -> impl IntoView {
     let icon_cls = match banner.tone {
         GitBannerTone::Done => "!w-4 !h-4 text-done flex-none mt-0.5",
         GitBannerTone::Warn => "!w-4 !h-4 text-warn flex-none mt-0.5",
@@ -440,7 +459,7 @@ fn InlineBanner(banner: GitBanner, on_dismiss: Option<Callback<()>>) -> impl Int
         <div
             class="bs-rim-left px-3 py-2.5 flex items-start gap-2.5 text-[12px] leading-[1.45]"
             data-tone=banner.tone.data_tone()
-            role="status"
+            role=banner.tone.aria_role()
             on:pointermove=move |event| update_rim_pointer(&event)
         >
             {match banner.tone {
@@ -457,6 +476,19 @@ fn InlineBanner(banner: GitBanner, on_dismiss: Option<Callback<()>>) -> impl Int
                     </span>
                 })}
             </div>
+            {action_label.zip(on_action).map(|(label, action)| {
+                view! {
+                    <button
+                        type="button"
+                        disabled=move || action_disabled.is_some_and(|sig| sig.get())
+                        class="h-6 px-2 rounded-[6px] bg-hover hover:bg-active disabled:opacity-45 text-[11.2px] font-medium text-text-strong inline-flex items-center gap-1 flex-none cursor-pointer disabled:cursor-default transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                        on:click=move |_| action.run(())
+                    >
+                        <IconRotateCcw class="!w-3 !h-3" />
+                        <span>{label}</span>
+                    </button>
+                }
+            })}
             {on_dismiss.map(|dismiss| view! {
                 <button
                     type="button"
@@ -488,6 +520,28 @@ fn GitDrawerBody(ctx: GitPanelCtx) -> impl IntoView {
             <Show when=move || !has_status.get() && ctx.status_loading.get()>
                 <div class="flex-1 py-10 px-4 flex items-center justify-center">
                     <span class="bs-shimmer-live text-[12.2px]">"Loading Git status…"</span>
+                </div>
+            </Show>
+
+            <Show when=move || !has_status.get() && !ctx.status_loading.get()>
+                <div class="flex-1 py-12 px-6 flex flex-col items-center justify-center text-center gap-2.5">
+                    <div class="w-11 h-11 rounded-[12px] bg-surface shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] grid place-items-center text-danger-text">
+                        <IconAlertCircle class="!w-5 !h-5" />
+                    </div>
+                    <p class="font-display text-[14.5px] font-semibold text-text-strong">
+                        "Git status unavailable"
+                    </p>
+                    <p class="text-[12.4px] text-text-muted max-w-[34ch]">
+                        "Reload Git status to check this workspace."
+                    </p>
+                    <button
+                        type="button"
+                        class="mt-1 h-[30px] px-3 rounded-[8px] bg-hover hover:bg-active text-[12px] font-medium text-text-strong inline-flex items-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                        on:click=move |_| ctx.actions().refresh.run(())
+                    >
+                        <IconRotateCcw class="!w-3.5 !h-3.5" />
+                        <span>"Retry"</span>
+                    </button>
                 </div>
             </Show>
 
@@ -531,9 +585,19 @@ fn CleanRepoEmptyState(ctx: GitPanelCtx) -> impl IntoView {
 
 #[component]
 fn GitFileRail(ctx: GitPanelCtx) -> impl IntoView {
+    let well_ref = NodeRef::<html::Div>::new();
+    let scroller_ref = NodeRef::<html::Div>::new();
     let total_files = Memo::new(move |_| {
         ctx.status
             .with(|s| s.as_ref().map_or(0, GitStatusResponse::total_changed_files))
+    });
+
+    install_scroll_fade_observer(well_ref, scroller_ref, move || {
+        ctx.status.track();
+        ctx.search_query.track();
+        ctx.collapsed_groups.track();
+        ctx.selected_file.track();
+        ctx.mobile_showing_diff.track();
     });
 
     view! {
@@ -587,10 +651,19 @@ fn GitFileRail(ctx: GitPanelCtx) -> impl IntoView {
                 </Show>
             </div>
 
-            <div class="bs-scroll-well flex-1 min-h-0">
-                <div class="bs-scroll-inner flex-1 px-2 pb-3 flex flex-col gap-2">
+            <div
+                node_ref=well_ref
+                class="bs-scroll-well flex-1 min-h-0"
+                data-scroll-fade="false"
+            >
+                <div
+                    node_ref=scroller_ref
+                    class="bs-scroll-inner flex-1 px-2 pb-3 flex flex-col gap-2"
+                    on:scroll=move |_| sync_scroll_fade_refs(well_ref, scroller_ref)
+                >
                     <GitFileRailContent ctx=ctx />
                 </div>
+                <div class="bs-scroll-fade" aria-hidden="true"></div>
             </div>
         </div>
     }

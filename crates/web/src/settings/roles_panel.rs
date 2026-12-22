@@ -6,6 +6,7 @@ use beamshift_contracts::{
     AccessPermissionDto, CreateRoleRequest, LedgerEventTypeWire, MutateRolePermissionRequest,
     PermissionTargetKindWire, ProjectRecord, UpdateRoleRequest,
 };
+use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
@@ -22,6 +23,10 @@ use crate::icons::{
 use crate::settings::logic::{
     PermTreeFilter, count_role_effective, format_implied_by, namespace_display_label,
     permission_display_labels,
+};
+use crate::settings::popover_placement::{
+    DEFAULT_POPOVER_MAX_HEIGHT_PX, DEFAULT_POPOVER_MAX_WIDTH_PX, PopoverHorizontalAlign,
+    PopoverPlacementConfig, use_popover_placement,
 };
 use crate::settings::{
     ConfirmAction, SettingsCtx, SettingsErrorBanner, SettingsPopover, SettingsProgressRail,
@@ -989,6 +994,7 @@ fn ScopedPermissionRow(
 
     let picker_open =
         Memo::new(move |_| state.ctx.open_popover().get() == SettingsPopover::ScopePicker(perm_id));
+    let scope_anchor_ref = NodeRef::<html::Div>::new();
     let entry_stored = StoredValue::new(entry);
     let project_tag_ids: BTreeSet<String> = entry_stored.with_value(|e| {
         if has_global {
@@ -1148,7 +1154,7 @@ fn ScopedPermissionRow(
                     .collect_view()}
 
                 <Show when=move || editable.get()>
-                    <div class="relative">
+                    <div node_ref=scope_anchor_ref class="relative">
                         <button
                             type="button"
                             class="bs-scope-add-btn"
@@ -1177,6 +1183,7 @@ fn ScopedPermissionRow(
                                 role_id=role_id
                                 perm_id=perm_id
                                 entry=entry_stored
+                                anchor_ref=scope_anchor_ref
                             />
                         </Show>
                     </div>
@@ -1192,14 +1199,30 @@ fn ScopePickerMenu(
     role_id: i64,
     perm_id: i64,
     entry: StoredValue<ResolvedPermissionScopes>,
+    anchor_ref: NodeRef<html::Div>,
 ) -> impl IntoView {
     let has_all_direct = entry.with_value(|e| e.direct_global);
     let has_all_implied = entry.with_value(|e| !e.implied_global_by.is_empty());
     let all_locked = !has_all_direct && has_all_implied;
+    let popover_ref = NodeRef::<html::Div>::new();
+    let placement = use_popover_placement(
+        anchor_ref,
+        popover_ref,
+        PopoverPlacementConfig {
+            preferred_align: PopoverHorizontalAlign::Left,
+            min_width_px: 196.0,
+            max_width_px: DEFAULT_POPOVER_MAX_WIDTH_PX,
+            max_height_px: DEFAULT_POPOVER_MAX_HEIGHT_PX,
+        },
+    );
 
     view! {
         <div
-            class="bs-settings-popover right-0 top-[calc(100%+6px)]"
+            node_ref=popover_ref
+            class=move || placement.get().popover_class()
+            style:min-width=move || placement.get().min_width_css()
+            style:max-width=move || placement.get().max_width_css()
+            style:max-height=move || placement.get().max_height_css()
             role="menu"
             on:click=move |event| event.stop_propagation()
         >

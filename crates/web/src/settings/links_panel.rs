@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{AccessLinkStatusWire, CreateAccessLinkRequest, UpdateAccessLinkRequest};
+use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
@@ -17,6 +18,10 @@ use crate::settings::logic::{
     AccessLinkStatusFilter, TtlPreset, build_redeem_url, filter_access_links, format_session_count,
     format_timestamp_relative, link_display_label, link_expiry_summary, link_status_class,
     link_status_dot_class, link_status_label, window_origin,
+};
+use crate::settings::popover_placement::{
+    DEFAULT_POPOVER_MAX_HEIGHT_PX, DEFAULT_POPOVER_MAX_WIDTH_PX, PopoverHorizontalAlign,
+    PopoverPlacementConfig, use_popover_placement,
 };
 use crate::settings::{
     ConfirmAction, MintedLinkSecret, SettingsCtx, SettingsErrorBanner, SettingsPopover,
@@ -442,6 +447,11 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
         });
     };
 
+    let selected_role_id =
+        Memo::new(move |_| selected_role.with(|r| r.as_ref().map(|role| role.id)));
+    let role_anchor_ref = NodeRef::<html::Div>::new();
+    let ttl_anchor_ref = NodeRef::<html::Div>::new();
+
     view! {
         <div class="bs-settings-inspector-head">
             <h2 class="font-display m-0 text-[15.5px] font-[650] text-text-strong">
@@ -459,81 +469,55 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
                 <SettingsErrorBanner error=state.error class="max-w-[480px]" />
 
                 <div class="flex flex-col gap-3.5 max-w-[480px]">
-                    <div class="flex flex-col gap-[5px] relative">
+                    <div class="flex flex-col gap-[5px]">
                         <span class="text-[12px] font-[560] text-text-muted">"Role"</span>
-                        <button
-                            type="button"
-                            class="bs-settings-picker-trigger"
-                            aria-haspopup="menu"
-                            aria-expanded=move || if state.ctx.open_popover().get() == SettingsPopover::RolePicker { "true" } else { "false" }
-                            disabled=move || state.mutating.get()
-                            on:click=move |event| {
-                                event.stop_propagation();
-                                state.ctx.confirm_action().set(None);
-                                state.ctx.open_popover().update(|p| {
-                                    *p = if *p == SettingsPopover::RolePicker {
-                                        SettingsPopover::None
-                                    } else {
-                                        SettingsPopover::RolePicker
-                                    };
-                                });
-                            }
-                        >
-                            <span class="inline-flex items-center gap-[7px] min-w-0">
-                                {move || match selected_role.get() {
-                                    Some(role) => view! {
-                                        {if role.immutable {
-                                            view! { <IconLock class="!w-3.5 !h-3.5" /> }.into_any()
+                        <div node_ref=role_anchor_ref class="relative">
+                            <button
+                                type="button"
+                                class="bs-settings-picker-trigger"
+                                aria-haspopup="menu"
+                                aria-expanded=move || if state.ctx.open_popover().get() == SettingsPopover::RolePicker { "true" } else { "false" }
+                                disabled=move || state.mutating.get()
+                                on:click=move |event| {
+                                    event.stop_propagation();
+                                    state.ctx.confirm_action().set(None);
+                                    state.ctx.open_popover().update(|p| {
+                                        *p = if *p == SettingsPopover::RolePicker {
+                                            SettingsPopover::None
                                         } else {
-                                            view! { <IconShield class="!w-3.5 !h-3.5" /> }.into_any()
-                                        }}
-                                        <span class="truncate">{role.name}</span>
-                                    }
-                                    .into_any(),
-                                    None => view! {
-                                        <span class="text-text-muted">"Select a role"</span>
-                                    }
-                                    .into_any(),
-                                }}
-                            </span>
-                            <IconChevronDown class="!w-3 !h-3" />
-                        </button>
-
-                        <Show when=move || state.ctx.open_popover().get() == SettingsPopover::RolePicker>
-                            <div
-                                class="bs-settings-popover left-0 right-0 top-[calc(100%+6px)]"
-                                role="menu"
-                                on:click=move |event| event.stop_propagation()
+                                            SettingsPopover::RolePicker
+                                        };
+                                    });
+                                }
                             >
-                                {move || {
-                                    let current_id = selected_role.with(|r| r.as_ref().map(|role| role.id));
-                                    state.ctx.roles.get().into_iter().map(|role| {
-                                        let is_cur = current_id == Some(role.id);
-                                        let role_id = role.id;
-                                        view! {
-                                            <button
-                                                type="button"
-                                                role="menuitem"
-                                                class="bs-settings-menu-opt"
-                                                aria-selected=if is_cur { "true" } else { "false" }
-                                                on:click=move |_| {
-                                                    state.draft_role_id.set(Some(role_id));
-                                                    state.ctx.open_popover().set(SettingsPopover::None);
-                                                }
-                                            >
-                                                {if role.immutable {
-                                                    view! { <IconLock class="!w-3.5 !h-3.5" /> }.into_any()
-                                                } else {
-                                                    view! { <IconShield class="!w-3.5 !h-3.5" /> }.into_any()
-                                                }}
-                                                <span class="flex-1 truncate">{role.name}</span>
-                                                {is_cur.then(|| view! { <IconCheck class="!w-3 !h-3" /> })}
-                                            </button>
+                                <span class="inline-flex items-center gap-[7px] min-w-0">
+                                    {move || match selected_role.get() {
+                                        Some(role) => view! {
+                                            {if role.immutable {
+                                                view! { <IconLock class="!w-3.5 !h-3.5" /> }.into_any()
+                                            } else {
+                                                view! { <IconShield class="!w-3.5 !h-3.5" /> }.into_any()
+                                            }}
+                                            <span class="truncate">{role.name}</span>
                                         }
-                                    }).collect_view()
-                                }}
-                            </div>
-                        </Show>
+                                        .into_any(),
+                                        None => view! {
+                                            <span class="text-text-muted">"Select a role"</span>
+                                        }
+                                        .into_any(),
+                                    }}
+                                </span>
+                                <IconChevronDown class="!w-3 !h-3" />
+                            </button>
+
+                            <Show when=move || state.ctx.open_popover().get() == SettingsPopover::RolePicker>
+                                <LinkRoleMenu
+                                    state=state
+                                    selected_role_id=selected_role_id
+                                    anchor_ref=role_anchor_ref
+                                />
+                            </Show>
+                        </div>
                     </div>
 
                     <div class="flex flex-col gap-[5px]">
@@ -584,61 +568,38 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
                     </div>
 
                     <Show when=move || state.draft_short_lived.get()>
-                        <div class="flex flex-col gap-[5px] max-w-[210px] relative">
+                        <div class="flex flex-col gap-[5px] max-w-[210px]">
                             <span class="text-[12px] font-[560] text-text-muted">"Expires after"</span>
-                            <button
-                                type="button"
-                                class="bs-settings-picker-trigger"
-                                aria-haspopup="menu"
-                                aria-expanded=move || if state.ctx.open_popover().get() == SettingsPopover::TtlPicker { "true" } else { "false" }
-                                disabled=move || state.mutating.get()
-                                on:click=move |event| {
-                                    event.stop_propagation();
-                                    state.ctx.confirm_action().set(None);
-                                    state.ctx.open_popover().update(|p| {
-                                        *p = if *p == SettingsPopover::TtlPicker {
-                                            SettingsPopover::None
-                                        } else {
-                                            SettingsPopover::TtlPicker
-                                        };
-                                    });
-                                }
-                            >
-                                <span class="inline-flex items-center gap-1.5">
-                                    <IconClock class="!w-3.5 !h-3.5" />
-                                    <span>{move || state.draft_ttl.get().label()}</span>
-                                </span>
-                                <IconChevronDown class="!w-3 !h-3" />
-                            </button>
-
-                            <Show when=move || state.ctx.open_popover().get() == SettingsPopover::TtlPicker>
-                                <div
-                                    class="bs-settings-popover left-0 right-0 top-[calc(100%+6px)] !min-w-[164px]"
-                                    role="menu"
-                                    on:click=move |event| event.stop_propagation()
+                            <div node_ref=ttl_anchor_ref class="relative">
+                                <button
+                                    type="button"
+                                    class="bs-settings-picker-trigger"
+                                    aria-haspopup="menu"
+                                    aria-expanded=move || if state.ctx.open_popover().get() == SettingsPopover::TtlPicker { "true" } else { "false" }
+                                    disabled=move || state.mutating.get()
+                                    on:click=move |event| {
+                                        event.stop_propagation();
+                                        state.ctx.confirm_action().set(None);
+                                        state.ctx.open_popover().update(|p| {
+                                            *p = if *p == SettingsPopover::TtlPicker {
+                                                SettingsPopover::None
+                                            } else {
+                                                SettingsPopover::TtlPicker
+                                            };
+                                        });
+                                    }
                                 >
-                                    {TtlPreset::ALL.into_iter().map(|preset| {
-                                        view! {
-                                            <button
-                                                type="button"
-                                                role="menuitem"
-                                                class="bs-settings-menu-opt"
-                                                aria-selected=move || if state.draft_ttl.get() == preset { "true" } else { "false" }
-                                                on:click=move |_| {
-                                                    state.draft_ttl.set(preset);
-                                                    state.ctx.open_popover().set(SettingsPopover::None);
-                                                }
-                                            >
-                                                <IconClock class="!w-3.5 !h-3.5" />
-                                                <span class="flex-1">{preset.label()}</span>
-                                                <Show when=move || state.draft_ttl.get() == preset>
-                                                    <IconCheck class="!w-3 !h-3" />
-                                                </Show>
-                                            </button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                            </Show>
+                                    <span class="inline-flex items-center gap-1.5">
+                                        <IconClock class="!w-3.5 !h-3.5" />
+                                        <span>{move || state.draft_ttl.get().label()}</span>
+                                    </span>
+                                    <IconChevronDown class="!w-3 !h-3" />
+                                </button>
+
+                                <Show when=move || state.ctx.open_popover().get() == SettingsPopover::TtlPicker>
+                                    <LinkTtlMenu state=state anchor_ref=ttl_anchor_ref />
+                                </Show>
+                            </div>
                         </div>
                     </Show>
 
@@ -669,6 +630,113 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
                     </div>
                 </div>
             </div>
+        </div>
+    }
+}
+
+#[component]
+fn LinkRoleMenu(
+    state: LinksPanelState,
+    selected_role_id: Memo<Option<i64>>,
+    anchor_ref: NodeRef<html::Div>,
+) -> impl IntoView {
+    let popover_ref = NodeRef::<html::Div>::new();
+    let placement = use_popover_placement(
+        anchor_ref,
+        popover_ref,
+        PopoverPlacementConfig {
+            preferred_align: PopoverHorizontalAlign::Left,
+            min_width_px: 220.0,
+            max_width_px: DEFAULT_POPOVER_MAX_WIDTH_PX,
+            max_height_px: DEFAULT_POPOVER_MAX_HEIGHT_PX,
+        },
+    );
+
+    view! {
+        <div
+            node_ref=popover_ref
+            class=move || placement.get().popover_class()
+            style:min-width=move || placement.get().min_width_css()
+            style:max-width=move || placement.get().max_width_css()
+            style:max-height=move || placement.get().max_height_css()
+            role="menu"
+            on:click=move |event| event.stop_propagation()
+        >
+            {move || {
+                let current_id = selected_role_id.get();
+                state.ctx.roles.get().into_iter().map(|role| {
+                    let is_cur = current_id == Some(role.id);
+                    let role_id = role.id;
+                    view! {
+                        <button
+                            type="button"
+                            role="menuitem"
+                            class="bs-settings-menu-opt"
+                            aria-selected=if is_cur { "true" } else { "false" }
+                            on:click=move |_| {
+                                state.draft_role_id.set(Some(role_id));
+                                state.ctx.open_popover().set(SettingsPopover::None);
+                            }
+                        >
+                            {if role.immutable {
+                                view! { <IconLock class="!w-3.5 !h-3.5" /> }.into_any()
+                            } else {
+                                view! { <IconShield class="!w-3.5 !h-3.5" /> }.into_any()
+                            }}
+                            <span class="flex-1 truncate">{role.name}</span>
+                            {is_cur.then(|| view! { <IconCheck class="!w-3 !h-3" /> })}
+                        </button>
+                    }
+                }).collect_view()
+            }}
+        </div>
+    }
+}
+
+#[component]
+fn LinkTtlMenu(state: LinksPanelState, anchor_ref: NodeRef<html::Div>) -> impl IntoView {
+    let popover_ref = NodeRef::<html::Div>::new();
+    let placement = use_popover_placement(
+        anchor_ref,
+        popover_ref,
+        PopoverPlacementConfig {
+            preferred_align: PopoverHorizontalAlign::Left,
+            min_width_px: 164.0,
+            max_width_px: DEFAULT_POPOVER_MAX_WIDTH_PX,
+            max_height_px: DEFAULT_POPOVER_MAX_HEIGHT_PX,
+        },
+    );
+
+    view! {
+        <div
+            node_ref=popover_ref
+            class=move || placement.get().popover_class()
+            style:min-width=move || placement.get().min_width_css()
+            style:max-width=move || placement.get().max_width_css()
+            style:max-height=move || placement.get().max_height_css()
+            role="menu"
+            on:click=move |event| event.stop_propagation()
+        >
+            {TtlPreset::ALL.into_iter().map(|preset| {
+                view! {
+                    <button
+                        type="button"
+                        role="menuitem"
+                        class="bs-settings-menu-opt"
+                        aria-selected=move || if state.draft_ttl.get() == preset { "true" } else { "false" }
+                        on:click=move |_| {
+                            state.draft_ttl.set(preset);
+                            state.ctx.open_popover().set(SettingsPopover::None);
+                        }
+                    >
+                        <IconClock class="!w-3.5 !h-3.5" />
+                        <span class="flex-1">{preset.label()}</span>
+                        <Show when=move || state.draft_ttl.get() == preset>
+                            <IconCheck class="!w-3 !h-3" />
+                        </Show>
+                    </button>
+                }
+            }).collect_view()}
         </div>
     }
 }

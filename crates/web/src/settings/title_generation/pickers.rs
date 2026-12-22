@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{HarnessConsentEntryDto, ManagerModelDto};
+use leptos::html;
 use leptos::prelude::*;
 use web_sys::KeyboardEvent;
 
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{IconCheck, IconChevronDown};
 use crate::settings::SettingsPopover;
+use crate::settings::popover_placement::{
+    DEFAULT_POPOVER_MAX_HEIGHT_PX, DEFAULT_POPOVER_MAX_WIDTH_PX, PopoverHorizontalAlign,
+    PopoverPlacementConfig, use_popover_placement,
+};
 
 use super::logic::{TitleGenDraft, models_for_harness};
 use super::state::TitleGenState;
@@ -42,6 +47,8 @@ pub(super) fn TitleHarnessPickerRow(
         })
     });
 
+    let anchor_ref = NodeRef::<html::Div>::new();
+
     view! {
         <div
             class="bs-rim-row bs-settings-row flex-wrap"
@@ -59,7 +66,7 @@ pub(super) fn TitleHarnessPickerRow(
                 </span>
             </div>
 
-            <div class="relative w-[220px] max-w-full">
+            <div node_ref=anchor_ref class="relative w-[220px] max-w-full">
                 <button
                     type="button"
                     class="bs-settings-picker-trigger"
@@ -82,7 +89,11 @@ pub(super) fn TitleHarnessPickerRow(
                 </button>
 
                 <Show when=move || state.ctx().open_popover().get() == SettingsPopover::TitleHarnessPicker>
-                    <TitleHarnessMenu state=state allowed_entries=allowed_entries />
+                    <TitleHarnessMenu
+                        state=state
+                        allowed_entries=allowed_entries
+                        anchor_ref=anchor_ref
+                    />
                 </Show>
             </div>
         </div>
@@ -93,10 +104,27 @@ pub(super) fn TitleHarnessPickerRow(
 fn TitleHarnessMenu(
     state: TitleGenState,
     allowed_entries: Memo<Vec<HarnessConsentEntryDto>>,
+    anchor_ref: NodeRef<html::Div>,
 ) -> impl IntoView {
+    let popover_ref = NodeRef::<html::Div>::new();
+    let placement = use_popover_placement(
+        anchor_ref,
+        popover_ref,
+        PopoverPlacementConfig {
+            preferred_align: PopoverHorizontalAlign::Right,
+            min_width_px: 220.0,
+            max_width_px: DEFAULT_POPOVER_MAX_WIDTH_PX,
+            max_height_px: DEFAULT_POPOVER_MAX_HEIGHT_PX,
+        },
+    );
+
     view! {
         <div
-            class="bs-settings-popover right-0 left-auto top-[calc(100%+6px)] min-w-[220px] max-h-[240px] overflow-y-auto"
+            node_ref=popover_ref
+            class=move || placement.get().popover_class()
+            style:min-width=move || placement.get().min_width_css()
+            style:max-width=move || placement.get().max_width_css()
+            style:max-height=move || placement.get().max_height_css()
             role="menu"
             on:click=move |event| event.stop_propagation()
         >
@@ -172,6 +200,8 @@ pub(super) fn TitleModelPickerRows(
         }
     });
 
+    let anchor_ref = NodeRef::<html::Div>::new();
+
     view! {
         <div
             class="bs-rim-row bs-settings-row flex-wrap"
@@ -185,7 +215,7 @@ pub(super) fn TitleModelPickerRows(
                 </span>
             </div>
 
-            <div class="relative w-[220px] max-w-full">
+            <div node_ref=anchor_ref class="relative w-[220px] max-w-full">
                 <button
                     type="button"
                     class="bs-settings-picker-trigger"
@@ -212,6 +242,7 @@ pub(super) fn TitleModelPickerRows(
                         state=state
                         harness_models=harness_models
                         use_custom=use_custom
+                        anchor_ref=anchor_ref
                     />
                 </Show>
             </div>
@@ -228,10 +259,27 @@ fn TitleModelMenu(
     state: TitleGenState,
     harness_models: Memo<Vec<ManagerModelDto>>,
     use_custom: Memo<bool>,
+    anchor_ref: NodeRef<html::Div>,
 ) -> impl IntoView {
+    let popover_ref = NodeRef::<html::Div>::new();
+    let placement = use_popover_placement(
+        anchor_ref,
+        popover_ref,
+        PopoverPlacementConfig {
+            preferred_align: PopoverHorizontalAlign::Right,
+            min_width_px: 240.0,
+            max_width_px: DEFAULT_POPOVER_MAX_WIDTH_PX,
+            max_height_px: DEFAULT_POPOVER_MAX_HEIGHT_PX,
+        },
+    );
+
     view! {
         <div
-            class="bs-settings-popover right-0 left-auto top-[calc(100%+6px)] min-w-[240px] max-h-[240px] overflow-y-auto"
+            node_ref=popover_ref
+            class=move || placement.get().popover_class()
+            style:min-width=move || placement.get().min_width_css()
+            style:max-width=move || placement.get().max_width_css()
+            style:max-height=move || placement.get().max_height_css()
             role="menu"
             on:click=move |event| event.stop_propagation()
         >

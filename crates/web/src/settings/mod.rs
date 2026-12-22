@@ -3,6 +3,7 @@
 mod general_panels;
 mod links_panel;
 mod logic;
+mod popover_placement;
 mod roles_panel;
 mod title_generation;
 

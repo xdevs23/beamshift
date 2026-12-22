@@ -195,6 +195,10 @@
   --dock-seg-active: color-mix(in oklch, var(--base-185) 92%, transparent);
   --dock-tree-line: var(--base-280);
   --dock-scrim: color-mix(in oklch, var(--base-000) 74%, transparent);
+  --media-scrim-strong: color-mix(in oklch, var(--base-000) 76%, transparent);
+  --media-scrim-mid: color-mix(in oklch, var(--base-000) 36%, transparent);
+  --media-scrim-text: color-mix(in oklch, var(--base-994) 95%, transparent);
+  --media-scrim-muted: color-mix(in oklch, var(--base-994) 76%, transparent);
   --dock-tile: color-mix(in oklch, var(--base-110) 90%, transparent);
   --rail-bg: color-mix(in oklch, var(--base-085) 58%, transparent);
   --mobile-top-bar-h: calc(49px + env(safe-area-inset-top, 0px));
@@ -339,6 +343,10 @@
     --dock-seg-active: var(--base-996);
     --dock-tree-line: var(--base-840);
     --dock-scrim: color-mix(in oklch, var(--base-085) 36%, transparent);
+    --media-scrim-strong: color-mix(in oklch, var(--base-000) 72%, transparent);
+    --media-scrim-mid: color-mix(in oklch, var(--base-000) 32%, transparent);
+    --media-scrim-text: color-mix(in oklch, var(--base-994) 96%, transparent);
+    --media-scrim-muted: color-mix(in oklch, var(--base-994) 78%, transparent);
     --dock-tile: var(--base-956);
     --rail-bg: color-mix(in oklch, var(--base-950) 64%, transparent);
   }
@@ -455,6 +463,10 @@
   --dock-seg-active: var(--base-996);
   --dock-tree-line: var(--base-840);
   --dock-scrim: color-mix(in oklch, var(--base-085) 36%, transparent);
+  --media-scrim-strong: color-mix(in oklch, var(--base-000) 72%, transparent);
+  --media-scrim-mid: color-mix(in oklch, var(--base-000) 32%, transparent);
+  --media-scrim-text: color-mix(in oklch, var(--base-994) 96%, transparent);
+  --media-scrim-muted: color-mix(in oklch, var(--base-994) 78%, transparent);
   --dock-tile: var(--base-956);
   --rail-bg: color-mix(in oklch, var(--base-950) 64%, transparent);
 }
@@ -574,6 +586,10 @@
   --color-dock-seg-active: var(--dock-seg-active);
   --color-dock-tree-line: var(--dock-tree-line);
   --color-dock-scrim: var(--dock-scrim);
+  --color-media-scrim-strong: var(--media-scrim-strong);
+  --color-media-scrim-mid: var(--media-scrim-mid);
+  --color-media-scrim-text: var(--media-scrim-text);
+  --color-media-scrim-muted: var(--media-scrim-muted);
   --color-dock-tile: var(--dock-tile);
 
   --container-top-islands: 64rem;
@@ -1237,6 +1253,10 @@ body[data-dragging-project] * {
   }
   .bs-rim-row:hover {
     background-color: var(--row-bg-hover);
+  }
+  .bs-rim-row:has(.bs-settings-popover) {
+    overflow: visible;
+    z-index: 30;
   }
 
   :is(.bs-rim-card, .bs-rim-row)[data-tone="info"],
@@ -2946,11 +2966,12 @@ body[data-dragging-project] * {
 
   .bs-settings-popover {
     position: absolute;
-    top: calc(100% + 5px);
+    top: calc(100% + 6px);
     left: 0;
     z-index: 30;
-    min-width: 196px;
-    max-width: min(290px, calc(100vw - 48px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
     padding: 4px;
     border-radius: 10px;
     background: var(--dock-popover);
@@ -2963,6 +2984,18 @@ body[data-dragging-project] * {
     display: flex;
     flex-direction: column;
     gap: 1px;
+  }
+  .bs-settings-popover.is-upward {
+    top: auto;
+    bottom: calc(100% + 6px);
+  }
+  .bs-settings-popover.is-align-left {
+    left: 0;
+    right: auto;
+  }
+  .bs-settings-popover.is-align-right {
+    right: 0;
+    left: auto;
   }
 
   .bs-settings-menu-opt {
@@ -3001,11 +3034,17 @@ body[data-dragging-project] * {
     box-shadow: inset 0 0 0 1px var(--border);
     overflow: hidden;
   }
+  .bs-ns-root:has(.bs-settings-popover) {
+    overflow: visible;
+    position: relative;
+    z-index: 30;
+  }
 
   .bs-ns-root-head {
     width: 100%;
     min-height: 36px;
     padding: 6px 10px;
+    border-radius: 10px 10px 0 0;
     display: flex;
     align-items: center;
     gap: 7px;
@@ -3019,6 +3058,7 @@ body[data-dragging-project] * {
     background: var(--dock-hover);
   }
   .bs-ns-root-head[aria-expanded="false"] {
+    border-radius: 10px;
     border-bottom-color: transparent;
   }
 
@@ -3033,6 +3073,10 @@ body[data-dragging-project] * {
     border-radius: 8px;
     background: color-mix(in oklch, var(--surface) 44%, transparent);
     box-shadow: inset 0 0 0 1px var(--border);
+  }
+  .bs-ns-child:has(.bs-settings-popover) {
+    position: relative;
+    z-index: 30;
   }
 
   .bs-ns-child-head {

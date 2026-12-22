@@ -14,6 +14,169 @@ use crate::staged_attachments_ui::render_file_kind_icon;
 
 const LIGHTBOX_TABBABLE_SELECTOR: &str = "a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]";
 
+const BENTO_TILE_BASE_CLASS: &str = "group relative block w-full min-w-0 min-h-0 overflow-hidden rounded-[12px] bg-well shadow-[0_6px_18px_-12px_var(--shade)] hover:shadow-[0_10px_24px_-12px_var(--shade)] cursor-pointer text-left motion-safe:transition-shadow focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BentoColumns {
+    One,
+    Two,
+    Six,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BentoGridKind {
+    Single,
+    Pair,
+    FeaturedTrio,
+    Quad,
+    FiveTile,
+    MultiRow { count: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BentoTileHeight {
+    Fill,
+    Px108,
+    Px112,
+    Px120,
+    Px140,
+    Px172,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BentoTileSpec {
+    col_span: usize,
+    row_span: usize,
+    height: BentoTileHeight,
+}
+
+impl BentoTileSpec {
+    const fn class(self) -> &'static str {
+        match (self.col_span, self.row_span, self.height) {
+            (1, 2, BentoTileHeight::Fill) => "row-span-2 h-full",
+            (1, 1, BentoTileHeight::Px172) => "h-[172px]",
+            (3, 1, BentoTileHeight::Px140) => "col-span-3 h-[140px]",
+            (2, 1, BentoTileHeight::Px108) => "col-span-2 h-[108px]",
+            (6, 1, BentoTileHeight::Px120) => "col-span-6 h-[120px]",
+            (3, 1, BentoTileHeight::Px120) => "col-span-3 h-[120px]",
+            (2, 1, BentoTileHeight::Px112) => "col-span-2 h-[112px]",
+            _ => "h-full",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BentoLayout {
+    columns: BentoColumns,
+    kind: BentoGridKind,
+}
+
+impl BentoLayout {
+    const fn for_count(image_count: usize) -> Self {
+        match image_count {
+            0 | 1 => Self {
+                columns: BentoColumns::One,
+                kind: BentoGridKind::Single,
+            },
+            2 => Self {
+                columns: BentoColumns::Two,
+                kind: BentoGridKind::Pair,
+            },
+            3 => Self {
+                columns: BentoColumns::Two,
+                kind: BentoGridKind::FeaturedTrio,
+            },
+            4 => Self {
+                columns: BentoColumns::Two,
+                kind: BentoGridKind::Quad,
+            },
+            5 => Self {
+                columns: BentoColumns::Six,
+                kind: BentoGridKind::FiveTile,
+            },
+            count => Self {
+                columns: BentoColumns::Six,
+                kind: BentoGridKind::MultiRow { count },
+            },
+        }
+    }
+
+    const fn grid_class(self) -> &'static str {
+        match (self.columns, self.kind) {
+            (BentoColumns::One, _) => "grid grid-cols-1 w-[360px] max-w-full h-[220px]",
+            (BentoColumns::Two, BentoGridKind::Pair) => {
+                "grid grid-cols-2 gap-1.5 w-[440px] max-w-full"
+            }
+            (BentoColumns::Two, _) => {
+                "grid grid-cols-2 grid-rows-2 gap-1.5 w-[460px] max-w-full h-[244px]"
+            }
+            (BentoColumns::Six, _) => "grid grid-cols-6 gap-1.5 w-[460px] max-w-full",
+        }
+    }
+
+    const fn tile(self, index: usize) -> BentoTileSpec {
+        match self.kind {
+            BentoGridKind::Single | BentoGridKind::Quad => BentoTileSpec {
+                col_span: 1,
+                row_span: 1,
+                height: BentoTileHeight::Fill,
+            },
+            BentoGridKind::Pair => BentoTileSpec {
+                col_span: 1,
+                row_span: 1,
+                height: BentoTileHeight::Px172,
+            },
+            BentoGridKind::FeaturedTrio => {
+                if index == 0 {
+                    BentoTileSpec {
+                        col_span: 1,
+                        row_span: 2,
+                        height: BentoTileHeight::Fill,
+                    }
+                } else {
+                    BentoTileSpec {
+                        col_span: 1,
+                        row_span: 1,
+                        height: BentoTileHeight::Fill,
+                    }
+                }
+            }
+            BentoGridKind::FiveTile => {
+                if index < 2 {
+                    BentoTileSpec {
+                        col_span: 3,
+                        row_span: 1,
+                        height: BentoTileHeight::Px140,
+                    }
+                } else {
+                    BentoTileSpec {
+                        col_span: 2,
+                        row_span: 1,
+                        height: BentoTileHeight::Px108,
+                    }
+                }
+            }
+            BentoGridKind::MultiRow { count } => match count % 3 {
+                1 if index + 1 == count => BentoTileSpec {
+                    col_span: 6,
+                    row_span: 1,
+                    height: BentoTileHeight::Px120,
+                },
+                2 if index + 2 >= count => BentoTileSpec {
+                    col_span: 3,
+                    row_span: 1,
+                    height: BentoTileHeight::Px120,
+                },
+                _ => BentoTileSpec {
+                    col_span: 2,
+                    row_span: 1,
+                    height: BentoTileHeight::Px112,
+                },
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentBlockItem {
     pub url_segment: String,
@@ -72,37 +235,62 @@ pub fn AttachmentBlockList(
     #[prop(optional)] align_end: bool,
 ) -> impl IntoView {
     let lightbox = RwSignal::new(Option::<LightboxTarget>::None);
-    let list_class = if align_end {
+    let (images, files): (Vec<_>, Vec<_>) = attachments.into_iter().partition(|item| item.is_image);
+    let image_count = images.len();
+    let has_images = image_count > 0;
+    let has_files = !files.is_empty();
+    let wrapper_class = if align_end {
+        "flex flex-col items-end gap-2 max-w-full min-w-0"
+    } else {
+        "flex flex-col items-start gap-2 max-w-full min-w-0"
+    };
+    let file_list_class = if align_end {
         "flex flex-wrap justify-end gap-2 max-w-full min-w-0"
     } else {
         "flex flex-wrap justify-start gap-2 max-w-full min-w-0"
     };
 
     view! {
-        <div class=list_class>
-            {attachments
-                .into_iter()
-                .map(|attachment| {
-                    if attachment.is_image {
-                        view! {
-                            <ImageAttachmentBlockCard
-                                attachment=attachment
-                                base_url=base_url
-                                lightbox=lightbox
-                            />
-                        }
-                        .into_any()
-                    } else {
-                        view! {
-                            <FileAttachmentBlockCard
-                                attachment=attachment
-                                base_url=base_url
-                            />
-                        }
-                        .into_any()
-                    }
-                })
-                .collect_view()}
+        <div class=wrapper_class>
+            {has_images.then(|| {
+                let layout = BentoLayout::for_count(image_count);
+                view! {
+                    <div class=layout.grid_class()>
+                        {images
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, attachment)| {
+                                let tile_class = layout.tile(index).class();
+                                view! {
+                                    <ImageAttachmentBlockCard
+                                        attachment=attachment
+                                        base_url=base_url
+                                        lightbox=lightbox
+                                        tile_class=tile_class
+                                    />
+                                }
+                            })
+                            .collect_view()}
+                    </div>
+                }
+            })}
+            {has_files.then(|| {
+                view! {
+                    <div class=file_list_class>
+                        {files
+                            .into_iter()
+                            .map(|attachment| {
+                                view! {
+                                    <FileAttachmentBlockCard
+                                        attachment=attachment
+                                        base_url=base_url
+                                    />
+                                }
+                            })
+                            .collect_view()}
+                    </div>
+                }
+            })}
         </div>
         <AttachmentImageLightbox target=lightbox />
     }
@@ -113,6 +301,7 @@ fn ImageAttachmentBlockCard(
     attachment: AttachmentBlockItem,
     base_url: Memo<Option<String>>,
     lightbox: RwSignal<Option<LightboxTarget>>,
+    tile_class: &'static str,
 ) -> impl IntoView {
     let url_segment = StoredValue::new(attachment.url_segment);
     let display_name = StoredValue::new(attachment.display_name);
@@ -129,11 +318,13 @@ fn ImageAttachmentBlockCard(
                 .map(|prefix| url_segment.with_value(|name| attachment_download_url(prefix, name)))
         })
     });
+    let button_class = format!("{BENTO_TILE_BASE_CLASS} {tile_class}");
 
     view! {
         <button
             type="button"
-            class="group relative flex flex-col overflow-hidden rounded-[14px] bg-surface shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong),0_6px_18px_-12px_var(--shade)] hover:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--focus),0_10px_24px_-12px_var(--shade)] max-w-[260px] min-w-[140px] cursor-pointer text-left transition-shadow"
+            class=button_class
+            title=move || display_name.get_value()
             aria-label=move || format!("Preview {}", display_name.get_value())
             on:click=move |event| {
                 event.stop_propagation();
@@ -149,28 +340,27 @@ fn ImageAttachmentBlockCard(
                 }
             }
         >
-            <div class="w-full max-h-[220px] min-h-[104px] bg-well overflow-hidden flex items-center justify-center">
-                {move || {
-                    inline_url.get().map(|src| {
-                        view! {
-                            <img
-                                src=src
-                                alt=display_name.get_value()
-                                loading="lazy"
-                                class="w-full max-h-[220px] object-cover block group-hover:scale-[1.015] transition-transform duration-150"
-                            />
-                        }
-                    })
-                }}
-            </div>
-            <div class="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 bg-surface/95 border-t border-divider">
-                <span
-                    class="text-[11.5px] font-medium text-text-strong truncate min-w-0"
-                    title=move || display_name.get_value()
-                >
+            {move || {
+                inline_url.get().map(|src| {
+                    view! {
+                        <img
+                            src=src
+                            alt=display_name.get_value()
+                            loading="lazy"
+                            class="w-full h-full object-cover block motion-safe:group-hover:scale-[1.02] motion-safe:transition-transform motion-safe:duration-150"
+                        />
+                    }
+                })
+            }}
+            <span
+                aria-hidden="true"
+                class="pointer-events-none absolute inset-0 rounded-[inherit] shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong)] group-hover:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--focus)] motion-safe:transition-shadow"
+            ></span>
+            <div class="pointer-events-none absolute inset-x-0 bottom-0 px-2.5 pt-5 pb-1.5 flex items-end justify-between gap-2 bg-gradient-to-t from-media-scrim-strong via-media-scrim-mid to-transparent">
+                <span class="text-[11px] font-medium text-media-scrim-text truncate min-w-0 drop-shadow-sm">
                     {move || display_name.get_value()}
                 </span>
-                <span class="text-[10.5px] text-text-muted tabular-nums whitespace-nowrap flex-none">
+                <span class="text-[10px] text-media-scrim-muted tabular-nums whitespace-nowrap flex-none">
                     {move || size_label.get_value()}
                 </span>
             </div>
@@ -481,5 +671,100 @@ pub fn QueuedAttachmentBadges(attachments: Vec<AttachmentBlockDto>) -> impl Into
                 })
                 .collect_view()}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn columns_count(columns: BentoColumns) -> usize {
+        match columns {
+            BentoColumns::One => 1,
+            BentoColumns::Two => 2,
+            BentoColumns::Six => 6,
+        }
+    }
+
+    fn simulate_css_grid_rows(layout: BentoLayout, count: usize) -> Vec<Vec<bool>> {
+        let cols = columns_count(layout.columns);
+        let mut grid: Vec<Vec<bool>> = Vec::new();
+        for index in 0..count {
+            let tile = layout.tile(index);
+            assert!(tile.col_span >= 1 && tile.col_span <= cols);
+            assert!(tile.row_span >= 1);
+
+            let mut placed = false;
+            let mut row = 0;
+            while !placed {
+                while grid.len() < row + tile.row_span {
+                    grid.push(vec![false; cols]);
+                }
+                for col in 0..=cols - tile.col_span {
+                    let fits = (row..row + tile.row_span)
+                        .all(|r| (col..col + tile.col_span).all(|c| !grid[r][c]));
+                    if fits {
+                        for grid_row in grid.iter_mut().skip(row).take(tile.row_span) {
+                            for cell in grid_row.iter_mut().skip(col).take(tile.col_span) {
+                                *cell = true;
+                            }
+                        }
+                        placed = true;
+                        break;
+                    }
+                }
+                row += 1;
+            }
+        }
+        grid
+    }
+
+    #[test]
+    fn bento_layout_fills_every_row_without_orphan_gaps_for_1_through_12() {
+        for count in 1..=12 {
+            let layout = BentoLayout::for_count(count);
+            let cols = columns_count(layout.columns);
+            let grid_class = layout.grid_class();
+
+            assert!(
+                grid_class
+                    .split_whitespace()
+                    .any(|tok| tok == format!("grid-cols-{cols}")),
+                "count={count} grid_class={grid_class:?} missing grid-cols-{cols}"
+            );
+            assert!(
+                !grid_class.split_whitespace().any(|tok| tok == "ml-auto"),
+                "count={count} grid_class={grid_class:?} should not contain ml-auto"
+            );
+
+            for index in 0..count {
+                let tile = layout.tile(index);
+                let tile_class = tile.class();
+                if tile.col_span > 1 {
+                    let expected = format!("col-span-{}", tile.col_span);
+                    assert!(
+                        tile_class.split_whitespace().any(|tok| tok == expected),
+                        "count={count} index={index} class={tile_class:?} missing {expected}"
+                    );
+                }
+                if tile.row_span > 1 {
+                    let expected = format!("row-span-{}", tile.row_span);
+                    assert!(
+                        tile_class.split_whitespace().any(|tok| tok == expected),
+                        "count={count} index={index} class={tile_class:?} missing {expected}"
+                    );
+                }
+            }
+
+            let rows = simulate_css_grid_rows(layout, count);
+            assert!(!rows.is_empty(), "count={count} produced no rows");
+            for (row_idx, row) in rows.iter().enumerate() {
+                let filled = row.iter().filter(|occupied| **occupied).count();
+                assert_eq!(
+                    filled, cols,
+                    "count={count} row={row_idx} has orphan gap: {filled}/{cols} filled"
+                );
+            }
+        }
     }
 }

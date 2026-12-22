@@ -2981,3 +2981,148 @@ async fn orphaned_child_subagent_falls_back_to_parent_conversation_notification(
 
     fx.finish().await
 }
+
+async fn assert_surviving_subagent_completion_buffered_until_resume(
+    fx: &mut SubagentFixture,
+    sub_id: SubagentId,
+    session_key: &SessionKey,
+    ws: &mut MockWsStream,
+) -> Result<(), SubagentTestError> {
+    let completed = fx
+        .runtime
+        .subagents
+        .submit_result(
+            sub_id,
+            &fx.project_id,
+            "Completed while orchestrator stopped",
+            "Full deliverable preserved",
+        )
+        .await?;
+    assert_eq!(completed.status, SubagentStatus::Completed);
+    assert_close_session_sent(ws, session_key).await?;
+
+    fx.runtime
+        .subagents
+        .flush_pending_parent_notifications_for_conversation(fx.conv_id)
+        .await;
+    assert!(!fx.runtime.manager_runner.has_background_work(fx.conv_id));
+    assert_eq!(
+        crate::manager_vm::test_support::is_vm_busy(&fx.runtime.manager_vms, fx.conv_id).await,
+        Some(false)
+    );
+    let stored = fx
+        .store
+        .get_subagent(sub_id)?
+        .ok_or(SubagentTestError::Unexpected("missing completed subagent"))?;
+    assert_eq!(stored.status, SubagentStatus::Completed);
+    let result = stored
+        .result
+        .as_ref()
+        .ok_or(SubagentTestError::Unexpected("missing subagent result"))?;
+    assert_eq!(result.summary, "Completed while orchestrator stopped");
+    assert_eq!(result.content, "Full deliverable preserved");
+    assert!(stored.parent_notification_pending);
+    assert!(
+        !fx.store
+            .list_blocks(fx.conv_id)?
+            .iter()
+            .any(|b| matches!(b.payload, BlockPayload::SubagentNotification { .. }))
+    );
+    assert!(fx.runtime.wake_rx.try_recv().is_err());
+
+    let resumed = fx.store.append_blocks(
+        fx.conv_id,
+        &[NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: String::from("Resume orchestrator after subagent finished"),
+            queued_from: None,
+        })],
+    )?;
+    assert_eq!(resumed.len(), 1);
+    fx.runtime.subagents.on_conversation_idle(fx.conv_id);
+    assert_delivered_subagent_notification(
+        fx,
+        fx.conv_id,
+        sub_id,
+        "surviving-worker",
+        "Completed while orchestrator stopped",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn stop_turn_and_commit_preserves_running_subagent_and_buffers_completion_until_resume()
+-> Result<(), SubagentTestError> {
+    let mut fx = SubagentFixture::new("beamshift-subagent-stop-turn-preserve").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+    insert_tracked_vm(&fx.runtime.manager_vms, fx.conv_id, true).await;
+
+    let spawned: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "surviving-worker", "prompt": "Finish work after parent turn stops" }),
+        )
+        .await?;
+    let sub_id = SubagentId::new(spawned.subagent_id);
+    let started = accept_started_session(&fx, &mut ws, "sess-survive-stop").await?;
+    let (_turn_id, _) = accept_turn(&mut ws, &started.session_key).await?;
+    assert!(fx.runtime.manager_runner.has_background_work(fx.conv_id));
+
+    let tail = fx.store.upsert_streaming_tail(
+        fx.conv_id,
+        &StreamingDelta {
+            stream_id: StreamId::new("stop-turn-only-stream"),
+            kind: StreamingKind::Text,
+            delta: String::from("orchestrator partial"),
+        },
+    )?;
+    assert_eq!(tail.conversation_id, fx.conv_id);
+
+    let store_for_stop = Arc::clone(&fx.store);
+    let conv_id = fx.conv_id;
+    let appended = fx
+        .runtime
+        .manager_runner
+        .stop_turn_and_commit(conv_id, || async move {
+            store_for_stop.append_blocks(
+                conv_id,
+                &[NewBlock::visible(BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                })],
+            )
+        })
+        .await?;
+    assert_eq!(appended.len(), 1);
+
+    assert!(fx.store.list_streaming_tails(fx.conv_id)?.is_empty());
+    assert!(!fx.runtime.manager_runner.is_turn_running(fx.conv_id));
+    assert!(fx.runtime.manager_runner.has_background_work(fx.conv_id));
+    assert!(fx.runtime.manager_runner.is_busy(fx.conv_id));
+    assert_eq!(
+        crate::manager_vm::test_support::is_vm_busy(&fx.runtime.manager_vms, fx.conv_id).await,
+        Some(true)
+    );
+    assert_eq!(
+        fx.store.get_subagent(sub_id)?.map(|run| run.status),
+        Some(SubagentStatus::Running)
+    );
+    assert_eq!(
+        fx.runtime
+            .manager_runner
+            .can_deliver_subagent_notification(fx.conv_id)
+            .await?,
+        WakeEligibility::StoppedByUser
+    );
+
+    assert_surviving_subagent_completion_buffered_until_resume(
+        &mut fx,
+        sub_id,
+        &started.session_key,
+        &mut ws,
+    )
+    .await?;
+
+    fx.finish().await
+}

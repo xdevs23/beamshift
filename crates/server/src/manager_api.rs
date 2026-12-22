@@ -2664,7 +2664,7 @@ async fn stop_conversation_for_kind(
     let stop_project_id = project_id.clone();
     let demoted = context
         .manager_runner
-        .stop_and_commit(validated_conv_id, || async move {
+        .stop_turn_and_commit(validated_conv_id, || async move {
             run_storage(&store, move |store| {
                 ensure_project_exists(store, &stop_project_id)?;
                 stop_conversation_cas(store, &stop_project_id, kind, validated_conv_id)
@@ -2673,6 +2673,10 @@ async fn stop_conversation_for_kind(
         })
         .await?;
 
+    context.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Ledger,
+        project_id.clone(),
+    ));
     context.schedule_notify.notify_one();
 
     let workspace_dir = context.manager_vms.workspace_dir(validated_conv_id);
@@ -7383,6 +7387,7 @@ mod session_routes_tests {
         store: Arc<SqliteStore>,
         bus: Arc<ChangeHub>,
         agentd: Arc<AgentdBroker>,
+        manager_vms: Arc<ManagerVmPool>,
         manager_runner: Arc<ManagerRunner>,
         guest_credentials: Arc<GuestCredentials>,
         shutdown: CancellationToken,
@@ -7589,6 +7594,7 @@ mod session_routes_tests {
                     .await?;
             let bus = Arc::clone(&parts.context.bus);
             let agentd = Arc::clone(&parts.context.agentd);
+            let manager_vms = Arc::clone(&parts.context.manager_vms);
             let manager_runner = Arc::clone(&parts.context.manager_runner);
             let committed = store.change_log().consumer();
             let voice_changes = parts.context.voice.subscribe_model_install_changes();
@@ -7624,6 +7630,7 @@ mod session_routes_tests {
                 store,
                 bus,
                 agentd,
+                manager_vms,
                 manager_runner,
                 guest_credentials: parts.guest_credentials,
                 shutdown,
@@ -9411,6 +9418,8 @@ mod session_routes_tests {
         peer_turn_id: String,
     ) -> Result<(), io::Error> {
         use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, HostToAgentd};
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
 
         let (resume_req_id, resume_key) = loop {
             if let HostToAgentd::ResumeTurnStream {
@@ -9441,7 +9450,7 @@ mod session_routes_tests {
                     },
                 },
                 AgentdToHost::TurnEvent {
-                    session_key: resume_key,
+                    session_key: resume_key.clone(),
                     turn_id: peer_turn_id.clone(),
                     event_seq: Some(2),
                     event: HarnessTurnEvent::TextDelta {
@@ -9454,8 +9463,8 @@ mod session_routes_tests {
         .await?;
 
         let (mut saw_cancel, mut saw_close) = (false, false);
-        while !saw_cancel || !saw_close {
-            match next_host_command(&mut ws, "ws closed before cancel and close").await? {
+        while !saw_cancel {
+            match next_host_command(&mut ws, "ws closed before cancel").await? {
                 HostToAgentd::CancelTurn {
                     turn_id,
                     session_key,
@@ -9465,21 +9474,37 @@ mod session_routes_tests {
                     assert!(session_key.is_primary());
                     saw_cancel = true;
                 }
-                HostToAgentd::CloseSession { session_key, .. } => {
-                    assert!(session_key.is_primary());
+                HostToAgentd::CloseSession { .. } => {
                     saw_close = true;
                 }
                 _ => {}
             }
         }
-        if let Err(err) = ws.close(None).await {
-            tracing::debug!(%err, "fake agy cancel peer close ended with error");
+        send_agentd_messages(
+            &mut ws,
+            &[AgentdToHost::TurnEvent {
+                session_key: resume_key,
+                turn_id: peer_turn_id.clone(),
+                event_seq: Some(3),
+                event: HarnessTurnEvent::TurnCompleted { cancelled: true },
+            }],
+        )
+        .await?;
+        while let Some(Ok(frame)) = ws.next().await {
+            if let WsMessage::Text(text) = frame
+                && let Ok(HostToAgentd::CloseSession { .. }) =
+                    serde_json::from_str::<HostToAgentd>(text.as_str())
+            {
+                saw_close = true;
+            }
         }
+        assert!(saw_cancel);
+        assert!(!saw_close);
         Ok(())
     }
 
     #[tokio::test]
-    async fn explicit_cancel_on_agy_recycles_peer_session_via_close_session()
+    async fn explicit_cancel_on_agy_keeps_peer_session_alive_without_close_session()
     -> Result<(), SessionRouteTestError> {
         use beamshift_agent_protocol::{LiveTurnSnapshot, TurnOrigin};
         use beamshift_core::ledger::{BlockPayload, ConversationKind, LedgerStore, NewBlock, Role};
@@ -9532,10 +9557,10 @@ mod session_routes_tests {
         let (stop_status, stop_body) = fx.request("POST", &stop_path, None).await?;
         assert_eq!(stop_status, StatusCode::OK, "unexpected body: {stop_body}");
 
-        peer_task.await??;
         wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv.id).await?;
 
         fx.agentd.shutdown();
+        peer_task.await??;
         fx.manager_runner.shutdown().await;
         fx.finish().await;
         Ok(())
@@ -10863,6 +10888,256 @@ mod session_routes_tests {
             received_acks.is_empty(),
             "unexpected acks: {received_acks:?}"
         );
+        fx.finish().await;
+        Ok(())
+    }
+
+    async fn start_reattached_agy_turn_for_stop_test(
+        fx: &SessionRouteFixture,
+        conv_id: beamshift_core::ledger::ConversationId,
+        turn_id: &str,
+    ) -> Result<(FakeAgentdWs, beamshift_agent_protocol::SessionKey), SessionRouteTestError> {
+        use beamshift_agent_protocol::{
+            AgentdToHost, HarnessTurnEvent, HostToAgentd, LiveTurnSnapshot, TurnOrigin,
+        };
+
+        let mut ws = connect_fake_agentd_peer_with_snapshot(
+            fx,
+            conv_id,
+            "agy",
+            Some(LiveTurnSnapshot {
+                turn_id: turn_id.to_owned(),
+                origin: TurnOrigin::Prompt,
+                completed: false,
+                first_available_seq: 1,
+                last_seq: 1,
+                buffered_count: 1,
+            }),
+        )
+        .await?;
+        let (resume_req_id, resume_key) = loop {
+            if let HostToAgentd::ResumeTurnStream {
+                request_id,
+                session_key,
+                turn_id: req_turn_id,
+                ..
+            } = next_host_command(&mut ws, "ws closed before resume").await?
+            {
+                assert_eq!(req_turn_id, turn_id);
+                break (request_id, session_key);
+            }
+        };
+        send_agentd_messages(
+            &mut ws,
+            &[
+                AgentdToHost::TurnAccepted {
+                    request_id: resume_req_id,
+                    session_key: resume_key.clone(),
+                    turn_id: turn_id.to_owned(),
+                },
+                AgentdToHost::TurnEvent {
+                    session_key: resume_key.clone(),
+                    turn_id: turn_id.to_owned(),
+                    event_seq: Some(1),
+                    event: HarnessTurnEvent::TextStart {
+                        stream_id: String::from("s-agy-stop"),
+                    },
+                },
+            ],
+        )
+        .await?;
+        let (mut bus_rx, _) = fx.bus.attach(None);
+        wait_for_condition(
+            &mut bus_rx,
+            || fx.manager_runner.is_turn_running(conv_id),
+            "turn did not become running",
+        )
+        .await?;
+        Ok((ws, resume_key))
+    }
+
+    async fn complete_cancelled_agy_turn_and_check_no_close(
+        ws: &mut FakeAgentdWs,
+        resume_key: beamshift_agent_protocol::SessionKey,
+        turn_id: &str,
+    ) -> Result<bool, SessionRouteTestError> {
+        use beamshift_agent_protocol::{AgentdToHost, HarnessTurnEvent, HostToAgentd, SessionKey};
+
+        let mut saw_cancel_turn = false;
+        let mut saw_close_session = false;
+        while !saw_cancel_turn {
+            match next_host_command(ws, "ws closed before cancel_turn").await? {
+                HostToAgentd::CancelTurn {
+                    session_key,
+                    turn_id: cancelled_id,
+                    ..
+                } => {
+                    assert_eq!(session_key, SessionKey::primary());
+                    assert_eq!(cancelled_id, turn_id);
+                    saw_cancel_turn = true;
+                }
+                HostToAgentd::CloseSession { .. } => {
+                    saw_close_session = true;
+                }
+                _ => {}
+            }
+        }
+        send_agentd_messages(
+            ws,
+            &[AgentdToHost::TurnEvent {
+                session_key: resume_key,
+                turn_id: turn_id.to_owned(),
+                event_seq: Some(2),
+                event: HarnessTurnEvent::TurnCompleted { cancelled: true },
+            }],
+        )
+        .await?;
+        Ok(saw_close_session)
+    }
+
+    async fn assert_stopped_conversation_preserves_subagent_and_agy_session(
+        fx: &SessionRouteFixture,
+        project_id: &ProjectId,
+        conv_id: beamshift_core::ledger::ConversationId,
+        running_sub_id: i64,
+        ws: &mut FakeAgentdWs,
+        mut saw_close_session: bool,
+    ) -> Result<(), SessionRouteTestError> {
+        use beamshift_agent_protocol::HostToAgentd;
+        use beamshift_contracts::{
+            ManagerConversationResponse, ManagerRecoveryTargetKind, ManagerSubagentStatus,
+        };
+        use beamshift_core::ledger::{BlockPayload, LedgerStore, StatusKind};
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let get_path = format!(
+            "/api/projects/{}/manager?conversation_id={}",
+            project_id.as_str(),
+            conv_id.as_i64()
+        );
+        let (get_status, get_body) = fx.request("GET", &get_path, None).await?;
+        assert_eq!(get_status, StatusCode::OK);
+        let loaded: ManagerConversationResponse = serde_json::from_str(&get_body)?;
+        assert!(!loaded.is_running);
+        assert!(loaded.has_background_work);
+        assert!(matches!(
+            loaded.recovery.as_ref().map(|r| r.kind),
+            Some(ManagerRecoveryTargetKind::Interrupted)
+        ));
+        assert!(loaded.subagents.iter().any(|sub| {
+            sub.id == running_sub_id
+                && sub.role == "survivor-worker"
+                && sub.status == ManagerSubagentStatus::Running
+        }));
+        assert!(fx.store.list_blocks(conv_id)?.iter().any(|block| matches!(
+            block.payload,
+            BlockPayload::Status {
+                kind: StatusKind::Interrupted { .. }
+            }
+        )));
+
+        fx.agentd.shutdown();
+        while let Some(Ok(frame)) = ws.next().await {
+            if let WsMessage::Text(text) = frame
+                && let Ok(HostToAgentd::CloseSession { .. }) =
+                    serde_json::from_str::<HostToAgentd>(text.as_str())
+            {
+                saw_close_session = true;
+            }
+        }
+        assert!(!saw_close_session);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_endpoint_cancels_only_turn_preserves_subagents_vm_busy_and_agy_session()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_core::ledger::{BlockPayload, LedgerStore, NewBlock, ReasoningEffort, Role};
+        use beamshift_core::subagent::{NewSubagentRun, SubagentStore};
+
+        use crate::manager_runner::liveness_tests::FakeBackgroundWork;
+
+        let fx = SessionRouteFixture::new("bs-http-stop-turn-only").await?;
+        let background = Arc::new(FakeBackgroundWork::default());
+        fx.manager_runner.register_background_work(
+            Arc::clone(&background) as Arc<dyn crate::manager_runner::BackgroundWorkController>
+        );
+
+        let (project, _) = fx.create_managed_project("proj-http-stop-turn-only", "main")?;
+        let agy = HarnessId::parse("agy")?;
+        let (conv, _) = fx.store.create_conversation_with_blocks(
+            &project.id,
+            &[
+                NewBlock::hidden(BlockPayload::ConversationConfig {
+                    harness: agy.as_str().to_owned(),
+                    model: String::from("agy-default"),
+                    reasoning_effort: ReasoningEffort::Medium,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("run background subagent"),
+                    queued_from: None,
+                }),
+            ],
+        )?;
+        let running_sub = fx.store.create_subagent(&NewSubagentRun {
+            parent_conversation_id: conv.id,
+            parent_subagent_id: None,
+            project_id: project.id.clone(),
+            role: String::from("survivor-worker"),
+            task_prompt: String::from("keep working after stop"),
+            workspace_subdir: String::new(),
+            harness: agy,
+            model: String::from("agy-default"),
+            reasoning_effort: ReasoningEffort::Medium,
+            depth: 1,
+        })?;
+        background.set_active(conv.id, true);
+        crate::manager_vm::test_support::insert_tracked_vm(&fx.manager_vms, conv.id, true).await;
+
+        let turn_id = "turn-agy-stop-only-1";
+        let (mut ws, resume_key) =
+            start_reattached_agy_turn_for_stop_test(&fx, conv.id, turn_id).await?;
+
+        let stop_path = format!(
+            "/api/projects/{}/manager/conversations/{}/stop",
+            project.id.as_str(),
+            conv.id.as_i64()
+        );
+        let stop_addr = fx.addr;
+        let stop_cookie = fx.cookie.clone();
+        let stop_handle = tokio::spawn(async move {
+            send_http(stop_addr, &stop_cookie, "POST", &stop_path, None).await
+        });
+
+        let saw_close_session =
+            complete_cancelled_agy_turn_and_check_no_close(&mut ws, resume_key, turn_id).await?;
+        let (stop_status, _) = stop_handle
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))??;
+        assert_eq!(stop_status, StatusCode::OK);
+
+        assert!(background.stopped_conversations().is_empty());
+        assert!(background.discarded_notifications().is_empty());
+        assert!(!fx.manager_runner.is_turn_running(conv.id));
+        assert!(fx.manager_runner.has_background_work(conv.id));
+        assert!(fx.manager_runner.is_busy(conv.id));
+        assert_eq!(
+            crate::manager_vm::test_support::is_vm_busy(&fx.manager_vms, conv.id).await,
+            Some(true)
+        );
+
+        assert_stopped_conversation_preserves_subagent_and_agy_session(
+            &fx,
+            &project.id,
+            conv.id,
+            running_sub.id.as_i64(),
+            &mut ws,
+            saw_close_session,
+        )
+        .await?;
+
         fx.finish().await;
         Ok(())
     }

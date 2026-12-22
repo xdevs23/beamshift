@@ -547,7 +547,7 @@ pub(crate) mod test_support {
             image_prompt_support: ImagePromptSupport::Negotiated,
             loads_guest_vm_prompt_natively: true,
             supports_mid_turn_steer: true,
-            cancel_session_policy: CancelSessionPolicy::RecycleSession,
+            cancel_session_policy: CancelSessionPolicy::KeepSession,
         },
     };
 
@@ -791,6 +791,87 @@ mod tests {
                 .find(|entry| entry.harness == agy)
                 .is_some_and(|entry| !entry.nonfree && entry.allowed)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_session_policy_keeps_agy_and_recycles_only_opt_in_harnesses()
+    -> Result<(), PolicyTestError> {
+        use std::sync::Arc;
+
+        use beamshift_harness::{
+            BoxFuture, CancelSessionPolicy, CompactSupport, DriverError, ForkSupport,
+            HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessLayer,
+            ImagePromptSupport, SessionStartSpec, StartedSession, TurnEventSink,
+        };
+        use beamshift_registry::Registry;
+
+        const RECYCLING_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
+            id: "recycler",
+            display_name: "Recycler",
+            short_label: "REC",
+            vendor: None,
+            package_name: "recycler-pkg",
+            binary_name: "recycler",
+            mcp_config_env_var: None,
+            mcp_schema_path_prefix: None,
+            terminal_entrypoints: &[],
+            accent_css_var: "--info",
+            sort_order: 99,
+            capabilities: HarnessCapabilities {
+                fork: ForkSupport::Unsupported,
+                compact: CompactSupport::Unsupported,
+                native_session_resume: false,
+                image_prompt_support: ImagePromptSupport::Unsupported,
+                loads_guest_vm_prompt_natively: false,
+                supports_mid_turn_steer: false,
+                cancel_session_policy: CancelSessionPolicy::RecycleSession,
+            },
+        };
+
+        struct RecyclingDriver;
+
+        impl HarnessDriver for RecyclingDriver {
+            fn descriptor(&self) -> &'static HarnessDescriptor {
+                &RECYCLING_DESCRIPTOR
+            }
+
+            fn discover(
+                &self,
+                manifest: &HarnessManifest,
+            ) -> BoxFuture<'_, Result<HarnessDiscovery, DriverError>> {
+                assert_eq!(manifest.binary_for(self.descriptor()), None);
+                Box::pin(async { Ok(HarnessDiscovery::default()) })
+            }
+
+            fn start_session(
+                &self,
+                spec: SessionStartSpec,
+                manifest: &HarnessManifest,
+                events: Arc<dyn TurnEventSink>,
+            ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+                assert_eq!(manifest.binary_for(self.descriptor()), None);
+                drop(spec);
+                drop(events);
+                Box::pin(async { Err(DriverError::SessionClosed) })
+            }
+        }
+
+        let policy = super::test_support::test_harness_policy()?;
+        for id_str in ["pi", "cc", "agy"] {
+            let id = HarnessId::parse(id_str)?;
+            assert!(!policy.recycle_session_after_cancel(&id));
+        }
+
+        let mut registry = Registry::new();
+        registry.push::<dyn HarnessDriver>(Arc::new(RecyclingDriver));
+        let custom_layer = Arc::new(HarnessLayer::from_registry(
+            &registry,
+            HarnessManifest::default(),
+        )?);
+        let custom_policy = HarnessPolicy::new(custom_layer);
+        let recycler = HarnessId::parse("recycler")?;
+        assert!(custom_policy.recycle_session_after_cancel(&recycler));
         Ok(())
     }
 }

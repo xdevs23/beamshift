@@ -455,6 +455,12 @@ enum BusyCheckMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelScope {
+    TurnOnly,
+    TurnAndBackgroundWork,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopOwningVmOutcome {
     Stopped,
     NotOwned,
@@ -1238,6 +1244,26 @@ impl ManagerRunner {
         result
     }
 
+    pub async fn stop_turn_and_commit<T, Fut>(
+        &self,
+        conv_id: ConversationId,
+        commit: impl FnOnce() -> Fut,
+    ) -> T
+    where
+        Fut: Future<Output = T>,
+    {
+        let stop_lock = self.conversation_stop_lock(conv_id);
+        let guard = stop_lock.lock().await;
+        self.cancel_turn_locked(conv_id, CancelScope::TurnOnly)
+            .await;
+        let result = commit().await;
+        self.sync_vm_busy_state(conv_id).await;
+        drop(guard);
+        drop(stop_lock);
+        self.prune_stop_lock(conv_id);
+        result
+    }
+
     pub async fn stop_and_commit<T, Fut>(
         &self,
         conv_id: ConversationId,
@@ -1292,7 +1318,8 @@ impl ManagerRunner {
     async fn stop_active_work_for_vm_eviction(&self, conv_id: ConversationId) -> bool {
         let had_active_work = self.is_turn_running(conv_id) || self.has_background_work(conv_id);
         if had_active_work {
-            self.cancel_turn_locked(conv_id).await;
+            self.cancel_turn_locked(conv_id, CancelScope::TurnAndBackgroundWork)
+                .await;
             if let Some(recovered) = self
                 .run_store_op(conv_id, "recover conversation on VM stop", move |store| {
                     recover_conversation_blocks(store, conv_id, CANCELLED_TOOL_ERROR, true)
@@ -1366,7 +1393,8 @@ impl ManagerRunner {
             guards.push(stop_lock.lock_owned().await);
         }
         for &conv_id in &sorted_ids {
-            self.cancel_turn_locked(conv_id).await;
+            self.cancel_turn_locked(conv_id, CancelScope::TurnAndBackgroundWork)
+                .await;
             self.discard_pending_background_notifications(conv_id).await;
         }
         let result = commit().await;
@@ -1378,7 +1406,7 @@ impl ManagerRunner {
         result
     }
 
-    async fn cancel_turn_locked(&self, conv_id: ConversationId) {
+    async fn cancel_turn_locked(&self, conv_id: ConversationId, scope: CancelScope) {
         if lock_unpoison(&self.pending_wakes).remove(&conv_id) {
             debug!(
                 conversation_id = conv_id.as_i64(),
@@ -1440,7 +1468,12 @@ impl ManagerRunner {
             }
         }
 
-        self.stop_background_work(conv_id).await;
+        match scope {
+            CancelScope::TurnOnly => {}
+            CancelScope::TurnAndBackgroundWork => {
+                self.stop_background_work(conv_id).await;
+            }
+        }
         self.clear_streaming_tails(conv_id).await;
         self.notify_background_work_changed(conv_id).await;
     }
@@ -1688,7 +1721,8 @@ impl ManagerRunner {
                     .is_some_and(&matches_harness)
             };
             if active_matches {
-                self.cancel_turn_locked(conv_id).await;
+                self.cancel_turn_locked(conv_id, CancelScope::TurnAndBackgroundWork)
+                    .await;
             }
 
             let has_other_active_turn = lock_unpoison(&self.active_turns).contains_key(&conv_id);

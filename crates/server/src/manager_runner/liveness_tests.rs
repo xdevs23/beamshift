@@ -619,6 +619,76 @@ async fn stop_and_commit_tears_down_background_work_and_unpins_vm() -> Result<()
 }
 
 #[tokio::test]
+async fn stop_turn_and_commit_stops_only_turn_preserving_background_work_and_vm_pin()
+-> Result<(), LivenessTestError> {
+    let fixture = LivenessFixture::new("beamshift-liveness-stop-turn-only").await?;
+    let project_id = fixture.create_project("proj-stop-turn-only")?;
+    let conv = fixture.store.create_conversation(&project_id)?;
+
+    crate::manager_vm::test_support::insert_tracked_vm(&fixture.pool, conv.id, true).await;
+    fixture.background.set_active(conv.id, true);
+
+    let turn_id = TurnId::new(String::from("turn-stop-only"));
+    let (handle, done_tx) = active_turn_handle(&turn_id);
+    let turn_cancel = handle.cancel.clone();
+    assert!(
+        lock_unpoison(&fixture.runner.active_turns)
+            .insert(conv.id, handle)
+            .is_none()
+    );
+    assert!(fixture.runner.is_turn_running(conv.id));
+    assert!(fixture.runner.has_background_work(conv.id));
+    assert!(fixture.runner.is_busy(conv.id));
+
+    let active_turns_task = Arc::clone(&fixture.runner.active_turns);
+    let conv_id = conv.id;
+    let fake_turn = tokio::spawn(async move {
+        turn_cancel.cancelled().await;
+        assert!(lock_unpoison(&active_turns_task).remove(&conv_id).is_some());
+        assert!(done_tx.send(true).is_ok());
+    });
+
+    let bg_inside = Arc::clone(&fixture.background);
+    let runner_inside = Arc::clone(&fixture.runner);
+    fixture
+        .runner
+        .stop_turn_and_commit(conv_id, || async move {
+            assert!(!runner_inside.is_turn_running(conv_id));
+            assert!(!runner_inside.has_in_flight_turn(conv_id));
+            assert!(runner_inside.has_background_work(conv_id));
+            assert!(runner_inside.is_busy(conv_id));
+            assert!(bg_inside.stopped_conversations().is_empty());
+            assert!(bg_inside.discarded_notifications().is_empty());
+        })
+        .await;
+    assert!(fake_turn.await.is_ok());
+
+    assert!(!fixture.runner.is_turn_running(conv.id));
+    assert!(fixture.runner.has_background_work(conv.id));
+    assert!(fixture.runner.is_busy(conv.id));
+    assert!(fixture.background.stopped_conversations().is_empty());
+    assert!(fixture.background.discarded_notifications().is_empty());
+    assert_eq!(
+        crate::manager_vm::test_support::is_vm_busy(&fixture.pool, conv.id).await,
+        Some(true)
+    );
+    assert!(!fixture.pool.evict_if_idle(conv.id).await);
+
+    fixture.runner.stop_and_commit(conv.id, || async {}).await;
+    assert!(!fixture.runner.has_background_work(conv.id));
+    assert_eq!(fixture.background.stopped_conversations(), vec![conv.id]);
+    assert_eq!(fixture.background.discarded_notifications(), vec![conv.id]);
+    assert_eq!(
+        crate::manager_vm::test_support::is_vm_busy(&fixture.pool, conv.id).await,
+        Some(false)
+    );
+    assert!(fixture.pool.evict_if_idle(conv.id).await);
+
+    fixture.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn shutdown_tears_down_registered_background_work() -> Result<(), LivenessTestError> {
     let fixture = LivenessFixture::new("beamshift-liveness-shutdown").await?;
     let project_id = fixture.create_project("proj-shut")?;

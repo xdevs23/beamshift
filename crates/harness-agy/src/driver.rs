@@ -62,7 +62,7 @@ pub const AGY_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         image_prompt_support: ImagePromptSupport::Negotiated,
         loads_guest_vm_prompt_natively: true,
         supports_mid_turn_steer: true,
-        cancel_session_policy: CancelSessionPolicy::RecycleSession,
+        cancel_session_policy: CancelSessionPolicy::KeepSession,
     },
 };
 
@@ -6543,6 +6543,135 @@ done
                 HarnessTurnEvent::TurnWaitingForBackground,
                 HarnessTurnEvent::TurnCompleted { cancelled: false },
             ]
+        );
+
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    fn write_fake_agy_cancel_keep_script(
+        dir: &std::path::Path,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let script = dir.join("fake-agy-cancel-keep");
+        write_executable_test_script(
+            &script,
+            r#"#!/bin/sh
+active_prompt_id=""
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"agentCapabilities":{"promptCapabilities":{"image":false}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-keep-1","configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"first-turn"'*)
+      active_prompt_id="$id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"working"}}}}'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$active_prompt_id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"second-turn"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"still alive"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )?;
+        Ok(script)
+    }
+
+    #[tokio::test]
+    async fn agy_cancel_turn_keeps_session_alive_for_subsequent_turn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{CancelSessionPolicy, SessionCommand, TurnEventSink, TurnRequest};
+        use tokio::sync::{mpsc, oneshot};
+
+        assert_eq!(
+            super::AGY_DESCRIPTOR.capabilities.cancel_session_policy,
+            CancelSessionPolicy::KeepSession
+        );
+        assert!(
+            !super::AGY_DESCRIPTOR
+                .capabilities
+                .recycle_session_after_cancel()
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("beamshift-agy-cancel-keep-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let script = write_fake_agy_cancel_keep_script(&dir)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let started = super::start_agy_session_with_brain_dir(
+            agy_steer_test_spec(&dir)?,
+            script.into_os_string(),
+            sink,
+            super::AGY_DESCRIPTOR.capabilities.image_prompt_support,
+            None,
+        )
+        .await?;
+        assert_eq!(started.session_id, "agy-keep-1");
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("turn-cancel-1"),
+                prompt: String::from("first-turn"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        assert!(matches!(
+            rx.recv().await.ok_or("missing text start")?.event,
+            HarnessTurnEvent::TextStart { .. }
+        ));
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        started
+            .handle
+            .commands_sender()
+            .send(SessionCommand::CancelTurn {
+                turn_id: String::from("turn-cancel-1"),
+                reply: cancel_tx,
+            })
+            .map_err(|_| "cancel command send failed")?;
+        cancel_rx.await??;
+        assert_eq!(
+            collect_agy_turn_events(&mut rx).await.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: true })
+        );
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("turn-after-cancel-2"),
+                prompt: String::from("second-turn"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        let follow_up_events = collect_agy_turn_events(&mut rx).await;
+        assert!(follow_up_events.iter().any(|ev| matches!(
+            ev,
+            HarnessTurnEvent::TextDelta { delta, .. } if delta == "still alive"
+        )));
+        assert_eq!(
+            follow_up_events.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
         );
 
         started.handle.close().await?;

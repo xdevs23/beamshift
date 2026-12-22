@@ -87,10 +87,12 @@ mod worktrees_api;
 mod ws;
 
 use std::env;
+use std::ffi::OsString;
 use std::future::Future;
+use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -105,6 +107,10 @@ use beamshift_guest_wire::{CLIPBOARD_API_PREFIX, MCP_API_PATH};
 use beamshift_harness::HarnessManifest;
 use beamshift_isolated_vm::VmToolchain;
 use beamshift_ledger::reactivity::DeferSignal;
+use beamshift_server::control::{
+    ControlRuntime, ControlRuntimeConfig, ControlServer, ServerLock, ServerRunDirectory,
+    format_startup_summary, spawn_detached_server, write_readiness_announcement,
+};
 use beamshift_server::{private_files, tls};
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
@@ -180,13 +186,51 @@ struct Args {
     tls: bool,
     #[arg(long, requires = "tls")]
     tailscale_socket: Option<PathBuf>,
+    #[arg(long)]
+    foreground: bool,
+    #[arg(long, hide = true, conflicts_with = "foreground")]
+    daemon_child: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    DetachedLauncher,
+    DaemonChild,
+    Foreground,
+}
+
+impl Args {
+    const fn launch_mode(&self) -> LaunchMode {
+        if self.foreground {
+            LaunchMode::Foreground
+        } else if self.daemon_child {
+            LaunchMode::DaemonChild
+        } else {
+            LaunchMode::DetachedLauncher
+        }
+    }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_tracing();
     let args = Args::parse();
-    match run(args).await {
+    let launch_mode = args.launch_mode();
+    if launch_mode == LaunchMode::DetachedLauncher {
+        let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+        let forwarded_args: Vec<OsString> = env::args_os().skip(1).collect();
+        return match spawn_detached_server(&data_dir, &forwarded_args).await {
+            Ok(ready) => {
+                print!("{}", format_startup_summary(&ready));
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("beamshift-server: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    init_tracing();
+    match run(args, launch_mode).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!(%err, "beamshift-server exited with error");
@@ -215,8 +259,13 @@ fn resolve_runtime_paths(args: &Args) -> RuntimePaths {
     }
 }
 
-async fn run(args: Args) -> Result<(), ServerError> {
+async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
     let paths = resolve_runtime_paths(&args);
+    let run_dir = ServerRunDirectory::new(&paths.data_dir);
+    let server_lock = ServerLock::acquire(&run_dir).map_err(ServerError::ControlSocket)?;
+    let control_socket = server_lock
+        .bind_control_socket()
+        .map_err(ServerError::ControlSocket)?;
     let tailscale_socket = tls::resolve_tailscale_socket(args.tailscale_socket.as_deref());
     let (listener, local_addr) = bind_tcp_listener(args.bind).await?;
     let tls_config = args
@@ -240,16 +289,21 @@ async fn run(args: Args) -> Result<(), ServerError> {
 
     let brokers =
         init_vm_brokers(local_addr, tls_config.is_some(), &paths.data_dir, &store).await?;
+    let vm_bridge_addr = brokers.listener.as_ref().map(VmBridgeListener::address);
+    let started_at_ms = clock::current_unix_millis();
     let shutdown = CancellationToken::new();
     let shutdown_runner = Arc::new(OnceLock::<Arc<ManagerRunner>>::new());
-    let shutdown_watcher =
-        match watch_shutdown_signal(shutdown.clone(), Arc::clone(&shutdown_runner)) {
-            Ok(fut) => tokio::spawn(fut),
-            Err(err) => {
-                brokers.guest_credentials.shutdown().await;
-                return Err(err);
-            }
-        };
+    let shutdown_watcher = match watch_shutdown_signal(
+        shutdown.clone(),
+        Arc::clone(&shutdown_runner),
+        launch_mode == LaunchMode::DaemonChild,
+    ) {
+        Ok(fut) => tokio::spawn(fut),
+        Err(err) => {
+            brokers.guest_credentials.shutdown().await;
+            return Err(err);
+        }
+    };
     let Some((context, tasks)) = initialize_runtime(StartupRuntimeInputs {
         paths,
         store,
@@ -266,6 +320,28 @@ async fn run(args: Args) -> Result<(), ServerError> {
     else {
         return Ok(());
     };
+    let manager_runner_for_stop = Arc::clone(&context.manager_runner);
+    let control_runtime = Arc::new(ControlRuntime::new(ControlRuntimeConfig {
+        pid: process::id(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        web_assets_hash: assets::web_assets_hash(),
+        boot_id: context.boot_id.clone(),
+        started_at_ms,
+        bind_addr: args.bind,
+        bound_addr: local_addr,
+        vm_bridge_addr,
+        tls_enabled: tls_config.is_some(),
+        tailscale_socket: tailscale_socket.path.clone(),
+        data_dir: context.data_dir.clone(),
+        control_socket_path: control_socket.path().to_path_buf(),
+        log_path: run_dir.log_path(),
+        store: Arc::clone(&context.store),
+        shutdown: context.shutdown.clone(),
+        on_stop: Some(Arc::new(move || {
+            manager_runner_for_stop.begin_detach_for_shutdown();
+        })),
+    }));
+    let control_server = ControlServer::spawn(control_socket, Arc::clone(&control_runtime));
     serve_and_shutdown(
         listener,
         local_addr,
@@ -273,7 +349,13 @@ async fn run(args: Args) -> Result<(), ServerError> {
         tailscale_socket,
         &context,
         status,
-        tasks,
+        ServeLifecycle {
+            launch_mode,
+            control_runtime,
+            control_server,
+            server_lock,
+            tasks,
+        },
     )
     .await
 }
@@ -861,6 +943,14 @@ fn wire_dead_adopted_vm_listener(
     }));
 }
 
+struct ServeLifecycle {
+    launch_mode: LaunchMode,
+    control_runtime: Arc<ControlRuntime>,
+    control_server: task::JoinHandle<()>,
+    server_lock: ServerLock,
+    tasks: BackgroundTasks,
+}
+
 async fn serve_and_shutdown(
     listener: TcpListener,
     local_addr: SocketAddr,
@@ -868,10 +958,27 @@ async fn serve_and_shutdown(
     tailscale_socket: tls::TailscaleSocketConfig,
     context: &Arc<ServerContext>,
     status: StoreStatus,
-    tasks: BackgroundTasks,
+    lifecycle: ServeLifecycle,
 ) -> Result<(), ServerError> {
+    let ServeLifecycle {
+        launch_mode,
+        control_runtime,
+        control_server,
+        server_lock,
+        tasks,
+    } = lifecycle;
     let router = build_router(Arc::clone(context));
     log_server_listening(local_addr, tls_config.is_some(), &context.store, status);
+    if launch_mode == LaunchMode::DaemonChild {
+        let ready = control_runtime.build_ready().await;
+        if let Err(err) = write_readiness_announcement(&ready) {
+            context.manager_runner.begin_detach_for_shutdown();
+            context.shutdown.cancel();
+            shutdown_background_tasks(context, tasks, control_server).await;
+            drop(server_lock);
+            return Err(ServerError::DaemonLaunch(err));
+        }
+    }
     let serve_result = serve_router(
         listener,
         tls_config,
@@ -883,7 +990,8 @@ async fn serve_and_shutdown(
     .await;
     context.manager_runner.begin_detach_for_shutdown();
     context.shutdown.cancel();
-    shutdown_background_tasks(context, tasks).await;
+    shutdown_background_tasks(context, tasks, control_server).await;
+    drop(server_lock);
     serve_result
 }
 
@@ -905,7 +1013,12 @@ struct BackgroundTasks {
     host_command_tasks: TaskTracker,
 }
 
-async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTasks) {
+async fn shutdown_background_tasks(
+    context: &ServerContext,
+    tasks: BackgroundTasks,
+    control_server: task::JoinHandle<()>,
+) {
+    join_background_task(control_server, "control socket server").await;
     context.clipboard.clear_pending();
     join_background_task(tasks.scheduler_loop, "scheduler loop").await;
     join_background_task(tasks.board_notifier_loop, "board notifier loop").await;
@@ -1217,25 +1330,43 @@ fn resolve_toolchain(args: &Args) -> VmToolchain {
 fn watch_shutdown_signal(
     shutdown: CancellationToken,
     shutdown_runner: Arc<OnceLock<Arc<ManagerRunner>>>,
+    ignore_hangup: bool,
 ) -> Result<impl Future<Output = ()>, ServerError> {
     #[cfg(unix)]
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
+        .map_err(|source| ServerError::SignalHandler { source })?;
+    #[cfg(unix)]
+    let mut sighup = ignore_hangup
+        .then(|| signal::unix::signal(signal::unix::SignalKind::hangup()))
+        .transpose()
         .map_err(|source| ServerError::SignalHandler { source })?;
 
     let received = async move {
         #[cfg(unix)]
         {
-            tokio::select! {
-                ctrl_c = signal::ctrl_c() => {
-                    if let Err(err) = ctrl_c {
-                        error!(%err, "ctrl-c handler failed");
+            loop {
+                tokio::select! {
+                    ctrl_c = signal::ctrl_c() => {
+                        if let Err(err) = ctrl_c {
+                            error!(%err, "ctrl-c handler failed");
+                        }
+                        break;
+                    }
+                    _ = sigterm.recv() => break,
+                    Some(()) = async {
+                        match sighup.as_mut() {
+                            Some(handler) => handler.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        info!("ignoring SIGHUP in background daemon mode");
                     }
                 }
-                _ = sigterm.recv() => {}
             }
         }
         #[cfg(not(unix))]
         {
+            drop(ignore_hangup);
             if let Err(err) = signal::ctrl_c().await {
                 error!(%err, "ctrl-c handler failed");
             }
@@ -1282,5 +1413,51 @@ fn env_path(name: &str) -> Option<PathBuf> {
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(io::stderr().is_terminal())
+        .with_writer(io::stderr)
+        .init();
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use std::error::Error;
+
+    use clap::Parser;
+
+    use super::{Args, LaunchMode};
+
+    #[test]
+    fn defaults_to_detached_daemon_launch_mode() -> Result<(), Box<dyn Error>> {
+        let args = Args::try_parse_from(["beamshift-server"])?;
+        assert!(!args.foreground);
+        assert!(!args.daemon_child);
+        assert_eq!(args.launch_mode(), LaunchMode::DetachedLauncher);
+        Ok(())
+    }
+
+    #[test]
+    fn foreground_flag_selects_foreground_mode() -> Result<(), Box<dyn Error>> {
+        let args = Args::try_parse_from(["beamshift-server", "--foreground"])?;
+        assert!(args.foreground);
+        assert!(!args.daemon_child);
+        assert_eq!(args.launch_mode(), LaunchMode::Foreground);
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_daemon_child_flag_selects_daemon_child_mode() -> Result<(), Box<dyn Error>> {
+        let args = Args::try_parse_from(["beamshift-server", "--daemon-child"])?;
+        assert!(!args.foreground);
+        assert!(args.daemon_child);
+        assert_eq!(args.launch_mode(), LaunchMode::DaemonChild);
+        Ok(())
+    }
+
+    #[test]
+    fn foreground_and_daemon_child_conflict() {
+        let parsed = Args::try_parse_from(["beamshift-server", "--foreground", "--daemon-child"]);
+        assert!(parsed.is_err());
+    }
 }

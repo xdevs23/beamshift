@@ -118,6 +118,10 @@ impl VmBridgeListener {
         self.address.port()
     }
 
+    pub const fn address(&self) -> SocketAddr {
+        self.address
+    }
+
     pub fn spawn(self, context: Arc<ServerContext>, shutdown: CancellationToken) -> JoinHandle<()> {
         info!(address = %self.address, "VM bridge listening over plain HTTP");
         let server = axum::serve(self.listener, build_vm_bridge_router(context))

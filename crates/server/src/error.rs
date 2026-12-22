@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 
 use beamshift_daemon_protocol::client::DaemonClientError;
 use beamshift_harness::{HarnessLayerError, HarnessManifestError};
+use beamshift_server::control::{ControlSocketError, DaemonLaunchError};
 use beamshift_store::StoreError;
 
 use crate::board_attachments::BoardAttachmentOpenError;
@@ -32,6 +33,8 @@ pub enum ServerError {
     BoardAttachments(BoardAttachmentOpenError),
     VmBridge(VmBridgeError),
     Daemon(DaemonClientError),
+    ControlSocket(ControlSocketError),
+    DaemonLaunch(DaemonLaunchError),
     Bind {
         address: SocketAddr,
         source: io::Error,
@@ -80,6 +83,8 @@ impl fmt::Display for ServerError {
             }
             Self::VmBridge(error) => write!(formatter, "VM bridge setup failed: {error}"),
             Self::Daemon(error) => write!(formatter, "terminal daemon unavailable: {error}"),
+            Self::ControlSocket(error) => write!(formatter, "control socket setup failed: {error}"),
+            Self::DaemonLaunch(error) => write!(formatter, "{error}"),
             Self::Bind { address, .. } => {
                 write!(formatter, "failed to bind HTTP listener on {address}")
             }
@@ -105,6 +110,8 @@ impl Error for ServerError {
             Self::ManagerAttachments(source) | Self::BoardAttachments(source) => Some(source),
             Self::VmBridge(source) => Some(source),
             Self::Daemon(source) => Some(source),
+            Self::ControlSocket(source) => Some(source),
+            Self::DaemonLaunch(source) => Some(source),
             Self::Bind { source, .. } | Self::Serve { source } | Self::SignalHandler { source } => {
                 Some(source)
             }

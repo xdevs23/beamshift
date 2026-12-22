@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+pub mod access_links;
+pub mod control;
 pub mod private_files;
+pub mod server_urls;
 pub mod tls;
 
-// Product choice: default listen port shared by the server and authorize CLI.
 pub const DEFAULT_SERVER_PORT: u16 = 8787;

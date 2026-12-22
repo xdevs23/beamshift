@@ -1,35 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
 use std::env;
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
-use beamshift_core::access::{
-    AccessLinkRecord, AccessStore, CreateAccessLinkSpec, RoleId, RoleRecord, SEEDED_OWNER_ROLE_NAME,
-};
-use beamshift_core::auth::{DEFAULT_TOKEN_TTL_SECS, SecretToken};
+use beamshift_core::access::SEEDED_OWNER_ROLE_NAME;
 use beamshift_server::DEFAULT_SERVER_PORT;
-use beamshift_server::tls::{
-    SubjectNameLookupError, TailscaleLocalApiError, discover_local_host_addresses,
-    query_tailscale_cert_domains, resolve_tailscale_socket,
+use beamshift_server::access_links::{
+    MAX_TTL_MINS, MIN_TTL_MINS, format_authorize_output, mint_access_link, resolve_lifetime,
 };
-use beamshift_store::{SqliteStore, StoreError};
+use beamshift_server::server_urls::{
+    TailscaleDiscoveryError as SharedTailscaleDiscoveryError, UrlScheme, discover_server_urls,
+    format_base_url,
+};
+use beamshift_server::tls::{SubjectNameLookupError, resolve_tailscale_socket};
+use beamshift_store::SqliteStore;
 use clap::Parser;
 
 const URL_ENV_VAR: &str = "BEAMSHIFT_URL";
-const DEFAULT_TTL_MINS: i64 = 10;
-const MIN_TTL_MINS: i64 = 1;
-const MAX_TTL_MINS: i64 = 1_440;
-// External limit: tailscaled may be unreachable or hung; bound the LocalAPI probe so the CLI
-// still prints local URLs promptly.
-const TAILSCALE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Parser)]
 #[command(name = "beamshift-authorize", version)]
@@ -58,49 +51,17 @@ struct Args {
     tailscale_socket: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UrlScheme {
-    Http,
-    Https,
-}
-
-impl UrlScheme {
-    const fn from_tls(tls: bool) -> Self {
-        if tls { Self::Https } else { Self::Http }
-    }
-
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Http => "http",
-            Self::Https => "https",
-        }
-    }
-
-    const fn default_port(self) -> u16 {
-        match self {
-            Self::Http => 80,
-            Self::Https => 443,
-        }
-    }
-}
-
 #[derive(Debug)]
 enum TailscaleDiscoveryError {
     Runtime(io::Error),
-    TimedOut,
-    LocalApi(TailscaleLocalApiError),
+    Discovery(SharedTailscaleDiscoveryError),
 }
 
 impl fmt::Display for TailscaleDiscoveryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Runtime(err) => write!(formatter, "failed to start async runtime: {err}"),
-            Self::TimedOut => write!(
-                formatter,
-                "timed out after {}s waiting for tailscaled",
-                TAILSCALE_DISCOVERY_TIMEOUT.as_secs()
-            ),
-            Self::LocalApi(err) => write!(formatter, "{err}"),
+            Self::Discovery(err) => write!(formatter, "{err}"),
         }
     }
 }
@@ -109,8 +70,7 @@ impl Error for TailscaleDiscoveryError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Runtime(source) => Some(source),
-            Self::LocalApi(source) => Some(source),
-            Self::TimedOut => None,
+            Self::Discovery(source) => Some(source),
         }
     }
 }
@@ -120,32 +80,6 @@ struct ResolvedBaseUrls {
     urls: Vec<String>,
     tailscale_notice: Option<TailscaleDiscoveryError>,
     local_notice: Option<SubjectNameLookupError>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LinkLifetime {
-    OneTimeMinutes(i64),
-    Permanent,
-}
-
-#[derive(Debug)]
-enum AuthorizeError {
-    InvalidTtlMinutes(i64),
-    RoleNotFound(String),
-    Store(StoreError),
-}
-
-impl std::fmt::Display for AuthorizeError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidTtlMinutes(value) => write!(
-                formatter,
-                "--ttl-mins must be between {MIN_TTL_MINS} and {MAX_TTL_MINS}, got {value}"
-            ),
-            Self::RoleNotFound(selector) => write!(formatter, "role '{selector}' was not found"),
-            Self::Store(err) => write!(formatter, "{err}"),
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -215,7 +149,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let (header, redeem_urls) = format_output(&resolved.urls, &link, &secret, lifetime);
+    let (header, redeem_urls) = format_authorize_output(&resolved.urls, &link, &secret, lifetime);
     println!("{header}");
     for url in redeem_urls {
         println!("{url}");
@@ -262,196 +196,31 @@ fn resolve_base_urls(
     }
 
     let socket = resolve_tailscale_socket(tailscale_socket);
-    let (tailscale_domains, tailscale_notice) = match discover_tailscale_domains(&socket.path) {
-        Ok(domains) => (domains, None),
-        Err(err) => (Vec::new(), Some(err)),
-    };
-    let (hostname, private_ips, local_notice) = match discover_local_host_addresses() {
-        Ok(local) => (local.hostname, local.private_ips, None),
-        Err(err) => (None, Vec::new(), Some(err)),
-    };
-    Ok(ResolvedBaseUrls {
-        urls: build_discovered_base_urls(
-            scheme,
-            target_port,
-            &tailscale_domains,
-            hostname.as_deref(),
-            &private_ips,
-        ),
-        tailscale_notice,
-        local_notice,
-    })
-}
-
-fn discover_tailscale_domains(socket_path: &Path) -> Result<Vec<String>, TailscaleDiscoveryError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(TailscaleDiscoveryError::Runtime)?;
-    runtime.block_on(async {
-        match tokio::time::timeout(
-            TAILSCALE_DISCOVERY_TIMEOUT,
-            query_tailscale_cert_domains(socket_path),
-        )
-        .await
-        {
-            Ok(Ok(domains)) => Ok(domains),
-            Ok(Err(err)) => Err(TailscaleDiscoveryError::LocalApi(err)),
-            Err(_) => Err(TailscaleDiscoveryError::TimedOut),
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            return Ok(ResolvedBaseUrls {
+                urls: vec![format_base_url(scheme, "127.0.0.1", target_port)],
+                tailscale_notice: Some(TailscaleDiscoveryError::Runtime(err)),
+                local_notice: None,
+            });
         }
+    };
+    let discovered = runtime.block_on(discover_server_urls(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), target_port),
+        tls,
+        &socket.path,
+    ));
+    Ok(ResolvedBaseUrls {
+        urls: discovered.urls,
+        tailscale_notice: discovered
+            .tailscale_error
+            .map(TailscaleDiscoveryError::Discovery),
+        local_notice: discovered.local_error,
     })
-}
-
-fn build_discovered_base_urls(
-    scheme: UrlScheme,
-    port: u16,
-    tailscale_domains: &[String],
-    hostname: Option<&str>,
-    interface_ips: &[IpAddr],
-) -> Vec<String> {
-    let mut urls = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push_host = |host: &str| {
-        let url = format_base_url(scheme, host, port);
-        if seen.insert(url.to_ascii_lowercase()) {
-            urls.push(url);
-        }
-    };
-
-    for domain in tailscale_domains {
-        push_host(domain);
-    }
-
-    push_host("127.0.0.1");
-    push_host("localhost");
-
-    if let Some(name) = hostname {
-        push_host(name);
-    }
-
-    let mut ipv4 = Vec::new();
-    let mut ipv6 = Vec::new();
-    for &ip in interface_ips {
-        match ip {
-            IpAddr::V4(v4) => ipv4.push(v4),
-            IpAddr::V6(v6) => ipv6.push(v6),
-        }
-    }
-    ipv4.sort_unstable();
-    ipv4.dedup();
-    ipv6.sort_unstable();
-    ipv6.dedup();
-
-    for ip in ipv4 {
-        push_host(&ip.to_string());
-    }
-    for ip in ipv6 {
-        push_host(&format!("[{ip}]"));
-    }
-
-    urls
-}
-
-fn format_base_url(scheme: UrlScheme, host: &str, port: u16) -> String {
-    let scheme_name = scheme.as_str();
-    if port == scheme.default_port() {
-        format!("{scheme_name}://{host}")
-    } else {
-        format!("{scheme_name}://{host}:{port}")
-    }
-}
-
-fn resolve_lifetime(
-    permanent: bool,
-    ttl_mins: Option<i64>,
-) -> Result<LinkLifetime, AuthorizeError> {
-    if permanent {
-        return Ok(LinkLifetime::Permanent);
-    }
-    let minutes = ttl_mins.unwrap_or(DEFAULT_TTL_MINS);
-    if !(MIN_TTL_MINS..=MAX_TTL_MINS).contains(&minutes) {
-        return Err(AuthorizeError::InvalidTtlMinutes(minutes));
-    }
-    Ok(LinkLifetime::OneTimeMinutes(minutes))
-}
-
-fn resolve_role(store: &SqliteStore, selector: &str) -> Result<RoleRecord, AuthorizeError> {
-    let trimmed = selector.trim();
-    if let Some(role) = store
-        .get_role_by_name(trimmed)
-        .map_err(AuthorizeError::Store)?
-    {
-        return Ok(role);
-    }
-    if let Ok(raw_id) = trimmed.parse::<i64>()
-        && let Ok(role_id) = RoleId::new(raw_id)
-        && let Some(role) = store.get_role(role_id).map_err(AuthorizeError::Store)?
-    {
-        return Ok(role);
-    }
-    Err(AuthorizeError::RoleNotFound(trimmed.to_owned()))
-}
-
-fn mint_access_link(
-    store: &SqliteStore,
-    role_selector: &str,
-    label: Option<String>,
-    lifetime: LinkLifetime,
-) -> Result<(AccessLinkRecord, SecretToken), AuthorizeError> {
-    let role = resolve_role(store, role_selector)?;
-    let (single_use, ttl_secs) = match lifetime {
-        LinkLifetime::Permanent => (false, None),
-        LinkLifetime::OneTimeMinutes(minutes) => {
-            let secs = u64::try_from(minutes)
-                .ok()
-                .and_then(|value| value.checked_mul(60))
-                .unwrap_or_else(|| DEFAULT_TOKEN_TTL_SECS.max(1).cast_unsigned());
-            (true, Some(secs))
-        }
-    };
-    let spec = CreateAccessLinkSpec {
-        role_id: role.id,
-        label,
-        single_use,
-        ttl_secs,
-        created_by_link_id: None,
-    };
-    store
-        .create_access_link(&spec)
-        .map_err(AuthorizeError::Store)
-}
-
-fn format_output(
-    base_urls: &[String],
-    link: &AccessLinkRecord,
-    secret: &SecretToken,
-    lifetime: LinkLifetime,
-) -> (String, Vec<String>) {
-    let mut details = vec![format!("role: {}", link.role_name)];
-    if let Some(label) = link.label.as_deref() {
-        details.push(format!("label: {label}"));
-    }
-    if let LinkLifetime::OneTimeMinutes(minutes) = lifetime {
-        let unit = if minutes == 1 { "minute" } else { "minutes" };
-        details.push(format!("expires in {minutes} {unit}"));
-    }
-    let lead = match (lifetime, base_urls.len() > 1) {
-        (LinkLifetime::Permanent, false) => "Open this reusable permanent link in your browser",
-        (LinkLifetime::Permanent, true) => {
-            "Open one of these reusable permanent links in your browser"
-        }
-        (LinkLifetime::OneTimeMinutes(_), false) => "Open this one-time link in your browser",
-        (LinkLifetime::OneTimeMinutes(_), true) => {
-            "Open one of these one-time links in your browser"
-        }
-    };
-    let header = format!("{lead} ({}):", details.join(", "));
-    let token = secret.expose_secret();
-    let redeem_urls = base_urls
-        .iter()
-        .map(|base_url| format!("{base_url}/auth/redeem?token={token}"))
-        .collect();
-    (header, redeem_urls)
 }
 
 fn default_data_dir() -> PathBuf {
@@ -487,9 +256,12 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
+    use beamshift_core::access::AccessStore;
+    use beamshift_server::access_links::{LinkLifetime, MintAccessLinkError, resolve_role};
+    use beamshift_server::server_urls::build_discovered_base_urls;
+
     use super::*;
 
-    impl Error for AuthorizeError {}
     impl Error for UrlConfigError {}
 
     struct TestStore {
@@ -538,11 +310,11 @@ mod tests {
         assert!(Args::try_parse_from(["beamshift-authorize", "--ttl-mins", "1441"]).is_err());
         assert!(matches!(
             resolve_lifetime(false, Some(0)),
-            Err(AuthorizeError::InvalidTtlMinutes(0))
+            Err(MintAccessLinkError::InvalidTtlMinutes(0))
         ));
         assert!(matches!(
             resolve_lifetime(false, Some(1_441)),
-            Err(AuthorizeError::InvalidTtlMinutes(1_441))
+            Err(MintAccessLinkError::InvalidTtlMinutes(1_441))
         ));
     }
 
@@ -797,7 +569,7 @@ mod tests {
         assert_eq!(owner_link.label.as_deref(), Some("Laptop"));
         assert!(owner_link.single_use);
         assert!(owner_link.expires_at.is_some());
-        let (header, urls) = format_output(
+        let (header, urls) = format_authorize_output(
             &[String::from("http://127.0.0.1:8787")],
             &owner_link,
             &owner_secret,
@@ -809,7 +581,7 @@ mod tests {
         assert_eq!(urls.len(), 1);
         assert!(urls[0].starts_with("http://127.0.0.1:8787/auth/redeem?token="));
 
-        let (multi_header, multi_urls) = format_output(
+        let (multi_header, multi_urls) = format_authorize_output(
             &[
                 String::from("https://box.tailnet.ts.net:8787"),
                 String::from("https://127.0.0.1:8787"),
@@ -839,7 +611,7 @@ mod tests {
         assert_eq!(by_id.role_id, custom.id);
         assert_eq!(by_id.label.as_deref(), Some("Phone"));
         assert!(!by_id.single_use);
-        let (perm_header, _) = format_output(
+        let (perm_header, _) = format_authorize_output(
             &[String::from("https://beam.example")],
             &by_id,
             &by_id_secret,
@@ -859,7 +631,7 @@ mod tests {
             None,
             LinkLifetime::OneTimeMinutes(10),
         );
-        assert!(matches!(outcome, Err(AuthorizeError::RoleNotFound(_))));
+        assert!(matches!(outcome, Err(MintAccessLinkError::RoleNotFound(_))));
         Ok(())
     }
 }

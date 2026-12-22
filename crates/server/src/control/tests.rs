@@ -1,0 +1,575 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::env;
+use std::error::Error;
+use std::fs::{self, Permissions};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use beamshift_core::access::{AccessStore, SEEDED_OWNER_ROLE_NAME};
+use beamshift_store::SqliteStore;
+use tokio::io::{AsyncWriteExt, duplex};
+use tokio::net::{UnixListener, UnixStream};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::{
+    AuthorizeRequest, ControlClient, ControlClientError, ControlErrorWire, ControlFrameError,
+    ControlFrameReader, ControlFrameWriter, ControlResponse, ControlRuntime, ControlRuntimeConfig,
+    ControlServer, ControlSocketError, HandoffRequest, MAX_CONTROL_FRAME_BYTES, ServerLock,
+    ServerReady, ServerRunDirectory, TlsMode, UnauthorizedPeerError, format_startup_summary,
+    verify_peer_uid,
+};
+
+struct TempDataDir {
+    path: PathBuf,
+}
+
+impl TempDataDir {
+    fn new(label: &str) -> Result<Self, Box<dyn Error>> {
+        let path = env::temp_dir().join(format!("beamshift-ctrl-{label}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDataDir {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("cleanup failed for {}: {err}", self.path.display());
+        }
+    }
+}
+
+fn build_test_runtime(
+    data_dir: &Path,
+    run_dir: &ServerRunDirectory,
+    store: Arc<SqliteStore>,
+    shutdown: CancellationToken,
+    on_stop_called: Arc<AtomicBool>,
+) -> Arc<ControlRuntime> {
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let bound_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18_787);
+    let vm_bridge_addr = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19_001));
+    Arc::new(ControlRuntime::new(ControlRuntimeConfig {
+        pid: process::id(),
+        version: String::from("0.1.0-test"),
+        web_assets_hash: String::from("0123456789abcdef"),
+        boot_id: String::from("boot-test-1"),
+        started_at_ms: 1_700_000_000_000,
+        bind_addr,
+        bound_addr,
+        vm_bridge_addr,
+        tls_enabled: false,
+        tailscale_socket: data_dir.join("missing-tailscaled.sock"),
+        data_dir: data_dir.to_path_buf(),
+        control_socket_path: run_dir.control_socket_path(),
+        log_path: run_dir.log_path(),
+        store,
+        shutdown,
+        on_stop: Some(Arc::new(move || {
+            on_stop_called.store(true, Ordering::SeqCst);
+        })),
+    }))
+}
+
+#[tokio::test]
+async fn owner_only_permissions_and_peer_uid_authentication() -> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("perms")?;
+    let run_dir = ServerRunDirectory::new(&temp.path);
+    fs::create_dir_all(run_dir.path())?;
+    fs::set_permissions(run_dir.path(), Permissions::from_mode(0o755))?;
+
+    let lock = ServerLock::acquire(&run_dir)?;
+    let log_file = run_dir.open_log()?;
+    drop(log_file);
+    let socket = lock.bind_control_socket()?;
+
+    assert_eq!(
+        fs::metadata(run_dir.path())?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(run_dir.lock_path())?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(run_dir.log_path())?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(socket.path())?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    let expected_uid = socket.expected_uid();
+    assert!(verify_peer_uid(expected_uid, expected_uid).is_ok());
+    assert_eq!(
+        verify_peer_uid(expected_uid.wrapping_add(1), expected_uid),
+        Err(UnauthorizedPeerError {
+            peer_uid: expected_uid.wrapping_add(1),
+            expected_uid,
+        })
+    );
+
+    let socket_path = socket.path().to_path_buf();
+    let (client_res, accept_res) = tokio::join!(
+        UnixStream::connect(&socket_path),
+        socket.accept_authenticated()
+    );
+    let client_stream = client_res?;
+    let accepted_stream = accept_res?;
+    assert_eq!(accepted_stream.peer_cred()?.uid(), expected_uid);
+    drop((client_stream, accepted_stream));
+
+    drop(socket);
+    assert!(!socket_path.exists());
+    drop(lock);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_replaced_socket_does_not_unlink_newer_socket() -> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("inode-guard")?;
+    let run_dir = ServerRunDirectory::new(&temp.path);
+    let lock = ServerLock::acquire(&run_dir)?;
+    let old_socket = lock.bind_control_socket()?;
+    let socket_path = old_socket.path().to_path_buf();
+
+    fs::remove_file(&socket_path)?;
+    let replacement = UnixListener::bind(&socket_path)?;
+
+    drop(old_socket);
+    assert!(socket_path.exists());
+
+    drop(replacement);
+    fs::remove_file(&socket_path)?;
+    drop(lock);
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_lock_detects_contention_and_releases_cleanly() -> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("lock")?;
+    let run_dir = ServerRunDirectory::new(&temp.path);
+
+    let first = ServerLock::acquire(&run_dir)?;
+    let contended = ServerLock::acquire(&run_dir);
+    assert!(matches!(
+        contended,
+        Err(ControlSocketError::AlreadyRunning { .. })
+    ));
+
+    drop(first);
+
+    let reacquired = ServerLock::acquire(&run_dir)?;
+    drop(reacquired);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bind_refuses_non_socket_file_at_control_socket_path() -> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("not-socket")?;
+    let run_dir = ServerRunDirectory::new(&temp.path);
+    let lock = ServerLock::acquire(&run_dir)?;
+    fs::write(run_dir.control_socket_path(), b"regular-file")?;
+
+    let err = lock.bind_control_socket();
+    assert!(matches!(
+        err,
+        Err(ControlSocketError::StaleSocketNotASocket { .. })
+    ));
+    drop(lock);
+    Ok(())
+}
+
+#[tokio::test]
+async fn control_status_and_stop_round_trip() -> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("status-stop")?;
+    let run_dir = ServerRunDirectory::new(&temp.path);
+    let lock = ServerLock::acquire(&run_dir)?;
+    let socket = lock.bind_control_socket()?;
+    let store = Arc::new(SqliteStore::open(&temp.path)?);
+    let shutdown = CancellationToken::new();
+    let on_stop_called = Arc::new(AtomicBool::new(false));
+    let runtime = build_test_runtime(
+        &temp.path,
+        &run_dir,
+        store,
+        shutdown.clone(),
+        Arc::clone(&on_stop_called),
+    );
+    let server_task = ControlServer::spawn(socket, runtime);
+    let client = ControlClient::for_data_dir(&temp.path);
+
+    let status = client.status().await?;
+    assert_eq!(status.pid, process::id());
+    assert_eq!(status.version, "0.1.0-test");
+    assert_eq!(status.web_assets_hash, "0123456789abcdef");
+    assert_eq!(status.boot_id, "boot-test-1");
+    assert_eq!(status.started_at_ms, 1_700_000_000_000);
+    assert_eq!(
+        status.bound_addr,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18_787)
+    );
+    assert_eq!(
+        status.vm_bridge_addr,
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19_001))
+    );
+    assert_eq!(status.tls_mode, TlsMode::Disabled);
+    assert_eq!(
+        status.discovered_urls,
+        vec![String::from("http://127.0.0.1:18787")]
+    );
+    assert_eq!(status.data_dir, temp.path);
+    assert_eq!(status.control_socket_path, run_dir.control_socket_path());
+    assert_eq!(status.log_path, run_dir.log_path());
+
+    client.stop().await?;
+    assert!(on_stop_called.load(Ordering::SeqCst));
+    assert!(shutdown.is_cancelled());
+
+    server_task.await?;
+    assert!(!run_dir.control_socket_path().exists());
+
+    let after_stop = client.status().await;
+    assert!(matches!(after_stop, Err(ref err) if err.is_server_absent()));
+
+    drop(lock);
+    Ok(())
+}
+
+#[tokio::test]
+async fn control_authorize_mints_through_server_store_and_validates_inputs()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("authorize")?;
+    let run_dir = ServerRunDirectory::new(&temp.path);
+    let lock = ServerLock::acquire(&run_dir)?;
+    let socket = lock.bind_control_socket()?;
+    let store = Arc::new(SqliteStore::open(&temp.path)?);
+    let shutdown = CancellationToken::new();
+    let runtime = build_test_runtime(
+        &temp.path,
+        &run_dir,
+        Arc::clone(&store),
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let server_task = ControlServer::spawn(socket, runtime);
+    let client = ControlClient::for_data_dir(&temp.path);
+
+    let authorized = client
+        .authorize(AuthorizeRequest {
+            role: String::from(SEEDED_OWNER_ROLE_NAME),
+            label: Some(String::from("Phone")),
+            ttl_mins: Some(15),
+            permanent: false,
+            url_override: None,
+        })
+        .await?;
+    assert_eq!(authorized.role_name, SEEDED_OWNER_ROLE_NAME);
+    assert_eq!(authorized.label.as_deref(), Some("Phone"));
+    assert!(authorized.single_use);
+    assert_eq!(authorized.ttl_mins, Some(15));
+    assert!(authorized.expires_at.is_some());
+    assert!(!authorized.token.is_empty());
+    assert_eq!(
+        authorized.base_urls,
+        vec![String::from("http://127.0.0.1:18787")]
+    );
+    assert_eq!(
+        authorized.redeem_urls,
+        vec![format!(
+            "http://127.0.0.1:18787/auth/redeem?token={}",
+            authorized.token
+        )]
+    );
+    assert!(!format!("{authorized:?}").contains(&authorized.token));
+
+    let persisted_links = store.list_access_links()?;
+    assert!(
+        persisted_links
+            .iter()
+            .any(|link| link.id.as_i64() == authorized.link_id)
+    );
+
+    let permanent = client
+        .authorize(AuthorizeRequest {
+            role: String::from(SEEDED_OWNER_ROLE_NAME),
+            label: None,
+            ttl_mins: None,
+            permanent: true,
+            url_override: Some(String::from("https://beam.example/")),
+        })
+        .await?;
+    assert!(!permanent.single_use);
+    assert_eq!(permanent.expires_at, None);
+    assert_eq!(permanent.ttl_mins, None);
+    assert_eq!(
+        permanent.base_urls,
+        vec![String::from("https://beam.example")]
+    );
+    assert_eq!(
+        permanent.redeem_urls,
+        vec![format!(
+            "https://beam.example/auth/redeem?token={}",
+            permanent.token
+        )]
+    );
+
+    client.stop().await?;
+    server_task.await?;
+    drop(lock);
+    Ok(())
+}
+
+#[tokio::test]
+async fn control_authorize_rejects_invalid_requests() -> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("authorize-errors")?;
+    let run_dir = ServerRunDirectory::new(&temp.path);
+    let lock = ServerLock::acquire(&run_dir)?;
+    let socket = lock.bind_control_socket()?;
+    let store = Arc::new(SqliteStore::open(&temp.path)?);
+    let shutdown = CancellationToken::new();
+    let runtime = build_test_runtime(
+        &temp.path,
+        &run_dir,
+        store,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let server_task = ControlServer::spawn(socket, runtime);
+    let client = ControlClient::for_data_dir(&temp.path);
+
+    let conflict = client
+        .authorize(AuthorizeRequest {
+            role: String::from(SEEDED_OWNER_ROLE_NAME),
+            label: None,
+            ttl_mins: Some(5),
+            permanent: true,
+            url_override: None,
+        })
+        .await;
+    assert!(matches!(
+        conflict,
+        Err(ControlClientError::Server(
+            ControlErrorWire::ConflictingLifetime
+        ))
+    ));
+
+    let bad_ttl = client
+        .authorize(AuthorizeRequest {
+            role: String::from(SEEDED_OWNER_ROLE_NAME),
+            label: None,
+            ttl_mins: Some(0),
+            permanent: false,
+            url_override: None,
+        })
+        .await;
+    assert!(matches!(
+        bad_ttl,
+        Err(ControlClientError::Server(
+            ControlErrorWire::InvalidTtlMinutes { ttl_mins: 0 }
+        ))
+    ));
+
+    let missing_role = client
+        .authorize(AuthorizeRequest {
+            role: String::from("nonexistent-role"),
+            label: None,
+            ttl_mins: None,
+            permanent: false,
+            url_override: None,
+        })
+        .await;
+    assert!(matches!(
+        missing_role,
+        Err(ControlClientError::Server(
+            ControlErrorWire::RoleNotFound { .. }
+        ))
+    ));
+
+    client.stop().await?;
+    server_task.await?;
+    drop(lock);
+    Ok(())
+}
+
+#[tokio::test]
+async fn control_handoff_validates_path_and_returns_not_implemented() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempDataDir::new("handoff")?;
+    let run_dir = ServerRunDirectory::new(&temp.path);
+    let lock = ServerLock::acquire(&run_dir)?;
+    let socket = lock.bind_control_socket()?;
+    let store = Arc::new(SqliteStore::open(&temp.path)?);
+    let shutdown = CancellationToken::new();
+    let runtime = build_test_runtime(
+        &temp.path,
+        &run_dir,
+        store,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let server_task = ControlServer::spawn(socket, runtime);
+    let client = ControlClient::for_data_dir(&temp.path);
+
+    let invalid_handoff = client
+        .handoff(HandoffRequest {
+            binary_path: PathBuf::from("relative/beamshift-server"),
+            args: Vec::new(),
+        })
+        .await;
+    assert!(matches!(
+        invalid_handoff,
+        Err(ControlClientError::Server(
+            ControlErrorWire::InvalidBinaryPath { .. }
+        ))
+    ));
+
+    let unsupported_handoff = client
+        .handoff(HandoffRequest {
+            binary_path: PathBuf::from("/usr/bin/beamshift-server"),
+            args: vec![String::from("--tls")],
+        })
+        .await;
+    assert!(matches!(
+        unsupported_handoff,
+        Err(ControlClientError::Server(ControlErrorWire::NotImplemented { ref operation }))
+            if operation == "handoff"
+    ));
+
+    client.stop().await?;
+    server_task.await?;
+    drop(lock);
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_rejects_oversized_frames_and_malformed_json_without_crashing()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("framing")?;
+    let run_dir = ServerRunDirectory::new(&temp.path);
+    let lock = ServerLock::acquire(&run_dir)?;
+    let socket = lock.bind_control_socket()?;
+    let store = Arc::new(SqliteStore::open(&temp.path)?);
+    let shutdown = CancellationToken::new();
+    let runtime = build_test_runtime(
+        &temp.path,
+        &run_dir,
+        store,
+        shutdown.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let server_task = ControlServer::spawn(socket, runtime);
+
+    let mut oversized_stream = UnixStream::connect(run_dir.control_socket_path()).await?;
+    let too_big_len = u32::try_from(MAX_CONTROL_FRAME_BYTES + 1)?;
+    oversized_stream
+        .write_all(&too_big_len.to_be_bytes())
+        .await?;
+    oversized_stream.flush().await?;
+    let oversized_reply = ControlFrameReader::new(&mut oversized_stream)
+        .read::<ControlResponse>()
+        .await?;
+    assert!(matches!(
+        oversized_reply,
+        Some(ControlResponse::Error(
+            ControlErrorWire::InvalidRequest { .. }
+        ))
+    ));
+    drop(oversized_stream);
+
+    let mut malformed_stream = UnixStream::connect(run_dir.control_socket_path()).await?;
+    let bad_json = b"{not-valid-json";
+    let bad_len = u32::try_from(bad_json.len())?;
+    malformed_stream.write_all(&bad_len.to_be_bytes()).await?;
+    malformed_stream.write_all(bad_json).await?;
+    malformed_stream.flush().await?;
+    let malformed_reply = ControlFrameReader::new(&mut malformed_stream)
+        .read::<ControlResponse>()
+        .await?;
+    assert!(matches!(
+        malformed_reply,
+        Some(ControlResponse::Error(
+            ControlErrorWire::InvalidRequest { .. }
+        ))
+    ));
+    drop(malformed_stream);
+
+    let client = ControlClient::for_data_dir(&temp.path);
+    let status = client.status().await?;
+    assert_eq!(status.boot_id, "boot-test-1");
+
+    client.stop().await?;
+    server_task.await?;
+    drop(lock);
+    Ok(())
+}
+
+#[tokio::test]
+async fn frame_codec_enforces_size_cap_and_truncation() -> Result<(), Box<dyn Error>> {
+    let (mut writer_end, reader_end) = duplex(1024);
+    let oversized_payload = "a".repeat(MAX_CONTROL_FRAME_BYTES + 1);
+    let write_err = ControlFrameWriter::new(&mut writer_end)
+        .write(&oversized_payload)
+        .await;
+    assert!(matches!(write_err, Err(ControlFrameError::TooLarge { .. })));
+
+    writer_end.write_all(&[0, 0, 0, 10, b'{', b'"']).await?;
+    drop(writer_end);
+    let read_err = ControlFrameReader::new(reader_end)
+        .read::<ControlResponse>()
+        .await;
+    assert!(matches!(
+        read_err,
+        Err(ControlFrameError::Truncated { buffered_bytes: 6 })
+    ));
+    Ok(())
+}
+
+#[test]
+fn startup_summary_formats_single_and_multiple_urls() -> Result<(), Box<dyn Error>> {
+    let single = ServerReady {
+        pid: 4242,
+        version: String::from("0.1.0"),
+        boot_id: String::from("boot-1"),
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787),
+        bound_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787),
+        vm_bridge_addr: None,
+        tls_mode: TlsMode::Disabled,
+        discovered_urls: vec![String::from("http://127.0.0.1:8787")],
+        data_dir: PathBuf::from("/tmp/beamshift"),
+        control_socket_path: PathBuf::from("/tmp/beamshift/run/control.sock"),
+        log_path: PathBuf::from("/tmp/beamshift/run/server.log"),
+    };
+    let encoded = serde_json::to_string(&single)?;
+    let decoded: ServerReady = serde_json::from_str(&encoded)?;
+    assert_eq!(decoded, single);
+
+    let single_summary = format_startup_summary(&single);
+    assert!(single_summary.contains("pid 4242"));
+    assert!(single_summary.contains("URL: http://127.0.0.1:8787"));
+    assert!(single_summary.contains("Control socket: /tmp/beamshift/run/control.sock"));
+    assert!(single_summary.contains("Log file: /tmp/beamshift/run/server.log"));
+    assert!(!single_summary.contains("TLS:"));
+
+    let mut multi = single;
+    multi.tls_mode = TlsMode::Tailscale;
+    multi.discovered_urls = vec![
+        String::from("https://box.tailnet.ts.net:8787"),
+        String::from("https://127.0.0.1:8787"),
+    ];
+    let multi_summary = format_startup_summary(&multi);
+    assert!(multi_summary.contains("URLs:"));
+    assert!(multi_summary.contains("https://box.tailnet.ts.net:8787"));
+    assert!(multi_summary.contains("https://127.0.0.1:8787"));
+    assert!(multi_summary.contains("TLS: tailscale"));
+    Ok(())
+}

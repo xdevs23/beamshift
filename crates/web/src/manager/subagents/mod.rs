@@ -55,22 +55,6 @@ pub fn find_subagent_by_id(
     subagents.iter().find(|item| item.id == subagent_id)
 }
 
-#[must_use]
-pub fn unlinked_running_subagents(
-    subagents: &[ManagerSubagentDto],
-    linked_ids: &HashSet<i64>,
-) -> Vec<ManagerSubagentDto> {
-    subagents
-        .iter()
-        .filter(|item| {
-            item.status == ManagerSubagentStatus::Running
-                && item.parent_subagent_id.is_none()
-                && !linked_ids.contains(&item.id)
-        })
-        .cloned()
-        .collect()
-}
-
 pub const FALLBACK_SUBAGENT_ROLE: &str = "Subagent";
 
 #[must_use]

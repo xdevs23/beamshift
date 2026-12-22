@@ -185,14 +185,6 @@ pub fn ActivityViewer(ctx: ActivityViewerCtx) -> impl IntoView {
                 }
                 aria-label="Live activity"
             >
-                <ActivityLiveStrip
-                    concerns=derived.concerns
-                    standalone_subagents=derived.standalone_subagents
-                    workflows=derived.workflows
-                    background_tasks=derived.background_tasks
-                    open_concern=open_concern
-                    on_toggle=on_toggle
-                />
                 <ActivityTray
                     open_concern=open_concern
                     drawer_open=drawer_open
@@ -205,6 +197,14 @@ pub fn ActivityViewer(ctx: ActivityViewerCtx) -> impl IntoView {
                     on_stop_subagent=ctx.on_stop_subagent
                     on_inspect_background=on_inspect_background
                     on_close=on_close_tray
+                />
+                <ActivityLiveStrip
+                    concerns=derived.concerns
+                    standalone_subagents=derived.standalone_subagents
+                    workflows=derived.workflows
+                    background_tasks=derived.background_tasks
+                    open_concern=open_concern
+                    on_toggle=on_toggle
                 />
             </section>
         </Show>

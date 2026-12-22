@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashSet;
-
 use beamshift_contracts::{
     HarnessId, InvalidHarnessId, ManagerSubagentDetailResponse, ManagerSubagentDto,
     ManagerSubagentStatus, ManagerToolKind, ReasoningEffortLevel,
@@ -13,7 +11,6 @@ use super::drawer_state::{DrawerLoaderState, DrawerLoaderStatus, should_refetch_
 use super::{
     extract_spawned_subagent_id, find_subagent_by_id, format_subagent_model_badge,
     format_subagent_status_label, format_subagent_subtitle, subagent_status_text_class,
-    unlinked_running_subagents,
 };
 
 fn sample_subagent(
@@ -153,46 +150,6 @@ fn includes_unlinked_top_level_running_subagents_and_skips_linked_or_terminal()
 
     assert_eq!(find_subagent_by_id(&list, 2).map(|item| item.id), Some(2));
     assert!(find_subagent_by_id(&list, 99).is_none());
-
-    let mut linked = HashSet::new();
-    assert!(linked.insert(1));
-    let unlinked = unlinked_running_subagents(&list, &linked);
-    assert_eq!(unlinked.len(), 1);
-    assert_eq!(unlinked[0].id, 2);
-    assert_eq!(unlinked[0].parent_subagent_id, None);
-    assert_eq!(unlinked[0].depth, 1);
-    Ok(())
-}
-
-#[test]
-fn excludes_nested_child_subagents_from_unlinked_running_strip() -> Result<(), InvalidHarnessId> {
-    let parent = sample_subagent(
-        1,
-        ManagerSubagentStatus::Running,
-        Some("Coordinating"),
-        None,
-        None,
-    )?;
-    let mut nested_child = sample_subagent(
-        2,
-        ManagerSubagentStatus::Running,
-        Some("Checking files"),
-        None,
-        None,
-    )?;
-    nested_child.parent_subagent_id = Some(parent.id);
-    nested_child.depth = 2;
-
-    let list = vec![parent, nested_child];
-    let mut linked = HashSet::new();
-    assert!(linked.insert(1));
-
-    let unlinked = unlinked_running_subagents(&list, &linked);
-    assert!(unlinked.is_empty());
-
-    let unlinked_none_linked = unlinked_running_subagents(&list, &HashSet::new());
-    assert_eq!(unlinked_none_linked.len(), 1);
-    assert_eq!(unlinked_none_linked[0].id, 1);
     Ok(())
 }
 

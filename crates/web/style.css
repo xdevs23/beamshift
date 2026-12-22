@@ -1483,7 +1483,7 @@ body[data-dragging-project] * {
     --rail-tone: var(--review);
   }
   .bs-progress-rail.is-strip {
-    @apply absolute left-2.5 right-2.5 bottom-[1.5px] w-auto rounded-full pointer-events-none;
+    @apply absolute left-2.5 right-2.5 bottom-[1.5px] h-[1px] w-auto rounded-full pointer-events-none;
     background-color: color-mix(in oklch, var(--rail-tone) 16%, transparent);
   }
   .bs-progress-rail:empty::after {

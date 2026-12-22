@@ -96,7 +96,7 @@ pub fn ActivityTray(
             open_concern.get().map(|concern| {
                 view! {
                     <div
-                        class="border-t border-divider flex-[0_1_auto] min-h-0 flex flex-col overflow-hidden"
+                        class="border-b border-divider flex-[0_1_auto] min-h-0 flex flex-col overflow-hidden"
                         role="region"
                         aria-label=format!("{} tray", concern.label())
                     >

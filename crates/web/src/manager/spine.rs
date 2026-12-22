@@ -33,9 +33,8 @@ use crate::manager::spine_chains::{
     ThinkingStep, group_trace_entries,
 };
 use crate::manager::subagents::{
-    CompactSubagentCard, CompactSubagentDisplay, InlineSubagentCard, SubagentSpineContext,
-    extract_spawned_subagent_id, find_subagent_by_id, format_subagent_status_label,
-    unlinked_running_subagents,
+    InlineSubagentCard, SubagentSpineContext, extract_spawned_subagent_id, find_subagent_by_id,
+    format_subagent_status_label,
 };
 use crate::manager::time_format::{UtcSecondsFormat, format_timestamp_utc};
 use crate::manager::tool_view::{
@@ -358,47 +357,6 @@ enum AssistantSegment {
 }
 
 #[component]
-fn UnlinkedSubagentsList(
-    unlinked_active: Memo<Vec<beamshift_contracts::ManagerSubagentDto>>,
-    sub_ctx: SubagentSpineContext,
-) -> impl IntoView {
-    let consent = use_context::<HarnessConsentCtx>();
-    let unlinked_ids = Memo::new(move |_| {
-        unlinked_active.with(|list| list.iter().map(|s| s.id).collect::<Vec<_>>())
-    });
-
-    view! {
-        <Show when=move || !unlinked_active.with(Vec::is_empty)>
-            <div class="flex flex-col gap-2 min-w-0">
-                <span class="text-[11.5px] font-medium text-text-muted px-0.5">
-                    "Active subagents"
-                </span>
-                <For each=move || unlinked_ids.get() key=|id| *id let:sub_id>
-                    {
-                        let display = Memo::new(move |_| {
-                            unlinked_active.with(|list| {
-                                list.iter()
-                                    .find(|s| s.id == sub_id)
-                                    .map(|s| CompactSubagentDisplay::from_dto(s, consent))
-                            })
-                        });
-                        view! {
-                            <CompactSubagentCard
-                                subagent_id=sub_id
-                                item=display
-                                stopping_ids=sub_ctx.stopping_ids
-                                on_inspect=sub_ctx.on_inspect
-                                on_stop=sub_ctx.on_stop
-                            />
-                        }
-                    }
-                </For>
-            </div>
-        </Show>
-    }
-}
-
-#[component]
 pub fn ManagerThreadView(
     role: ChatSurfaceRole,
     blocks: Memo<Vec<ManagerBlockDto>>,
@@ -437,14 +395,6 @@ pub fn ManagerThreadView(
     let turn_keys = Memo::new(move |_| {
         turns.with(|list| list.iter().map(|t| t.key().to_owned()).collect::<Vec<_>>())
     });
-    let unlinked_active = Memo::new(move |_| {
-        let Some(ctx) = subagents else {
-            return Vec::new();
-        };
-        let linked = turns.with(|list| collect_linked_subagent_ids(list));
-        ctx.subagents
-            .with(|list| unlinked_running_subagents(list, &linked))
-    });
     let show_standalone_working = Memo::new(move |_| {
         turns.with(|list| show_standalone_working_row(list, active_working.get()))
     });
@@ -474,14 +424,6 @@ pub fn ManagerThreadView(
                     read_only=read_only
                 />
             </For>
-            {subagents.map(|sub_ctx| {
-                view! {
-                    <UnlinkedSubagentsList
-                        unlinked_active=unlinked_active
-                        sub_ctx=sub_ctx
-                    />
-                }
-            })}
             <Show when=move || show_standalone_working.get()>
                 <div class="min-w-0">
                     <WorkingSpineRow run_status=run_status />
@@ -534,28 +476,6 @@ fn TrailingFallbackRecoveryRow(
             })
         }}
     }
-}
-
-fn collect_linked_subagent_ids(turns: &[TurnItem]) -> HashSet<i64> {
-    let mut ids = HashSet::new();
-    for turn in turns {
-        let TurnItem::Assistant { segments, .. } = turn else {
-            continue;
-        };
-        for segment in segments {
-            let AssistantSegment::Spine(nodes) = segment else {
-                continue;
-            };
-            for node in nodes {
-                if let SpineNode::Milestone(tool) = node
-                    && let Some(subagent_id) = extract_spawned_subagent_id(tool)
-                {
-                    ids.extend(std::iter::once(subagent_id));
-                }
-            }
-        }
-    }
-    ids
 }
 
 fn resolve_harness_name(consent: Option<HarnessConsentCtx>, id: &HarnessId) -> String {

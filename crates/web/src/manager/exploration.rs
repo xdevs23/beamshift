@@ -706,10 +706,20 @@ fn chain_step_shimmer_parts(
     } else {
         ShimmerMode::None
     };
-    let segments = vec![
-        ShimmerSegment::new(verb, "text-[12px] font-semibold", "text-text-muted"),
-        ShimmerSegment::new(target, "font-mono text-[12px]", "text-text-strong"),
-    ];
+    let omit_verb = kind == CollapsibleToolKind::Command && !is_running && !target.is_empty();
+    let mut segments = Vec::with_capacity(2);
+    if !omit_verb {
+        segments.push(ShimmerSegment::new(
+            verb,
+            "text-[12px] font-semibold",
+            "text-text-muted",
+        ));
+    }
+    segments.push(ShimmerSegment::new(
+        target,
+        "font-mono text-[12px]",
+        "text-text-strong",
+    ));
     (mode, segments)
 }
 
@@ -1208,6 +1218,28 @@ mod tests {
         let cmd_layout =
             build_shimmer_line_layout(cmd_segments, cmd_mode, DEFAULT_SHIMMER_LINE_CONTAINER_CLASS);
         assert_single_active_shimmer_sweep(&cmd_layout, ShimmerMode::Calm);
+
+        let (cmd_idle_mode, cmd_idle_segments) = chain_step_shimmer_parts(
+            CollapsibleToolKind::Command,
+            false,
+            "Ran",
+            String::from("$ cargo test -p beamshift-web"),
+        );
+        let cmd_idle_layout = build_shimmer_line_layout(
+            cmd_idle_segments,
+            cmd_idle_mode,
+            DEFAULT_SHIMMER_LINE_CONTAINER_CLASS,
+        );
+        assert_idle_shimmer_layout(&cmd_idle_layout);
+        assert_eq!(cmd_idle_layout.segments.len(), 1);
+        assert_eq!(
+            cmd_idle_layout.segments[0].text,
+            "$ cargo test -p beamshift-web"
+        );
+        assert_eq!(
+            cmd_idle_layout.segments[0].class,
+            "font-mono text-[12px] text-text-strong"
+        );
 
         let (idle_mode, idle_segments) = chain_step_shimmer_parts(
             CollapsibleToolKind::FileRead,

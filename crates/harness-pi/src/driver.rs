@@ -1923,9 +1923,10 @@ fn emit_pi_compaction_event(
 #[cfg(test)]
 mod tests {
     use std::fs::{self, OpenOptions};
-    use std::io::Write;
+    use std::io::{self, Write};
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
 
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
@@ -1943,6 +1944,33 @@ mod tests {
         ActivePiTurn, PiIncoming, PiRpcIdAllocator, build_prompt_command, emit_pi_compaction_event,
         emit_pi_extension_notify, handle_pi_prompt_response, parse_pi_commands,
     };
+
+    fn write_executable_test_script(path: &Path, content: &str) -> io::Result<()> {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"cat > "$1" && chmod 0755 "$1""#)
+            .arg("_")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let write_result = if let Some(mut stdin) = child.stdin.take() {
+            let res = stdin.write_all(content.as_bytes());
+            drop(stdin);
+            res
+        } else {
+            Err(io::Error::other(
+                "missing piped stdin for test script writer",
+            ))
+        };
+        let status = child.wait()?;
+        write_result?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "test script writer failed with status {status}"
+            )));
+        }
+        Ok(())
+    }
 
     struct ChannelSink(mpsc::UnboundedSender<DriverTurnEvent>);
 
@@ -2229,12 +2257,10 @@ mod tests {
     #[tokio::test]
     async fn pi_discovery_cancels_startup_extension_ui_and_preserves_none_on_command_failure()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!("beamshift-pi-disc-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir)?;
         let script = dir.join("fake-pi");
-        fs::write(
+        write_executable_test_script(
             &script,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -2255,7 +2281,6 @@ while IFS= read -r line; do
 done
 "#,
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
 
         let discovery = super::discover_pi(script.into_os_string()).await?;
         assert_eq!(discovery.models.len(), 1);
@@ -2268,7 +2293,6 @@ done
     #[tokio::test]
     async fn pi_active_turn_interactive_extension_ui_emits_error_command_output()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
 
         use beamshift_contracts::ReasoningEffortLevel;
@@ -2277,7 +2301,7 @@ done
         let dir = std::env::temp_dir().join(format!("beamshift-pi-ui-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir)?;
         let script = dir.join("fake-pi");
-        fs::write(
+        write_executable_test_script(
             &script,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -2301,7 +2325,6 @@ while IFS= read -r line; do
 done
 "#,
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
@@ -2360,7 +2383,6 @@ done
     #[tokio::test]
     async fn start_pi_session_forbids_native_subagents_and_propagates_beamshift_mcp_env()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
 
         use beamshift_contracts::ReasoningEffortLevel;
@@ -2377,9 +2399,9 @@ done
         )?;
 
         let script = dir.join("fake-pi");
-        fs::write(
+        write_executable_test_script(
             &script,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 printf '%s\n' "$@" > '{}'
 printf '%s' "$BEAMSHIFT_MCP_CONFIG" > '{}'
@@ -2398,7 +2420,6 @@ done
                 env_log.display()
             ),
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
@@ -2435,7 +2456,6 @@ done
     #[tokio::test]
     async fn start_pi_session_clones_on_fork_on_resume_and_fails_if_no_new_session_id()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
 
         use beamshift_contracts::ReasoningEffortLevel;
@@ -2445,7 +2465,7 @@ done
         fs::create_dir_all(&dir)?;
 
         let ok_script = dir.join("fake-pi-clone-ok");
-        fs::write(
+        write_executable_test_script(
             &ok_script,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -2463,7 +2483,6 @@ while IFS= read -r line; do
 done
 "#,
         )?;
-        fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755))?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
@@ -2488,7 +2507,7 @@ done
         assert!(rx.try_recv().is_err());
 
         let stale_script = dir.join("fake-pi-clone-stale");
-        fs::write(
+        write_executable_test_script(
             &stale_script,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -2504,7 +2523,6 @@ while IFS= read -r line; do
 done
 "#,
         )?;
-        fs::set_permissions(&stale_script, fs::Permissions::from_mode(0o755))?;
 
         let (tx2, mut rx2) = mpsc::unbounded_channel();
         let sink2: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx2));
@@ -2519,12 +2537,10 @@ done
         dir: &std::path::Path,
         wire_log: &std::path::Path,
     ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         let script = dir.join("fake-pi-steer");
-        fs::write(
+        write_executable_test_script(
             &script,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '{}'
@@ -2561,7 +2577,6 @@ done
                 wire_log.display()
             ),
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
         Ok(script)
     }
 
@@ -2596,10 +2611,8 @@ done
     fn write_fake_pi_steer_flush_script(
         dir: &std::path::Path,
     ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         let script = dir.join("fake-pi-steer-flush");
-        fs::write(
+        write_executable_test_script(
             &script,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -2631,7 +2644,6 @@ while IFS= read -r line; do
 done
 "#,
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
         Ok(script)
     }
 

@@ -1683,9 +1683,10 @@ fn emit_claude_compaction_event(
 mod tests {
     use std::collections::BTreeMap;
     use std::fs::{self, OpenOptions};
-    use std::io::Write;
+    use std::io::{self, Write};
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
 
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
@@ -1703,6 +1704,33 @@ mod tests {
         ControlResponsePayload, build_user_message, emit_claude_compaction_event,
         emit_claude_user_message_events, parse_claude_commands,
     };
+
+    fn write_executable_test_script(path: &Path, content: &str) -> io::Result<()> {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"cat > "$1" && chmod 0755 "$1""#)
+            .arg("_")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let write_result = if let Some(mut stdin) = child.stdin.take() {
+            let res = stdin.write_all(content.as_bytes());
+            drop(stdin);
+            res
+        } else {
+            Err(io::Error::other(
+                "missing piped stdin for test script writer",
+            ))
+        };
+        let status = child.wait()?;
+        write_result?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "test script writer failed with status {status}"
+            )));
+        }
+        Ok(())
+    }
 
     struct ChannelSink(mpsc::UnboundedSender<DriverTurnEvent>);
 
@@ -2136,7 +2164,6 @@ mod tests {
     #[tokio::test]
     async fn start_claude_session_disables_native_subagents_and_propagates_beamshift_mcp_env()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
 
         use beamshift_contracts::ReasoningEffortLevel;
@@ -2158,9 +2185,9 @@ mod tests {
         )?;
 
         let script = dir.join("fake-claude");
-        fs::write(
+        write_executable_test_script(
             &script,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 printf '%s\n' "$@" > '{}'
 printf '%s' "$BEAMSHIFT_MCP_CONFIG" > '{}'
@@ -2176,7 +2203,6 @@ done
                 env_log.display()
             ),
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
@@ -2236,12 +2262,10 @@ done
         dir: &std::path::Path,
         wire_log: &std::path::Path,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         let script = dir.join("fake-claude-steer");
-        fs::write(
+        write_executable_test_script(
             &script,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '{}'
@@ -2286,7 +2310,6 @@ done
                 wire_log.display()
             ),
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
         Ok(script)
     }
 
@@ -2391,10 +2414,8 @@ done
     fn write_fake_claude_steer_think_script(
         dir: &std::path::Path,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         let script = dir.join("fake-claude-steer-think");
-        fs::write(
+        write_executable_test_script(
             &script,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -2415,7 +2436,6 @@ while IFS= read -r line; do
 done
 "#,
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
         Ok(script)
     }
 

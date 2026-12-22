@@ -3556,9 +3556,10 @@ fn extract_tool_output(content: Option<&Value>, raw_output: Option<&Value>) -> S
 #[cfg(test)]
 mod tests {
     use std::fs::{self, OpenOptions};
-    use std::io::Write;
+    use std::io::{self, Write};
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
 
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
@@ -3574,6 +3575,33 @@ mod tests {
         build_session_prompt_request, extract_available_commands_update, extract_tool_output,
         normalize_acp_tool_call, parse_init_capabilities,
     };
+
+    fn write_executable_test_script(path: &Path, content: &str) -> io::Result<()> {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"cat > "$1" && chmod 0755 "$1""#)
+            .arg("_")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let write_result = if let Some(mut stdin) = child.stdin.take() {
+            let res = stdin.write_all(content.as_bytes());
+            drop(stdin);
+            res
+        } else {
+            Err(io::Error::other(
+                "missing piped stdin for test script writer",
+            ))
+        };
+        let status = child.wait()?;
+        write_result?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "test script writer failed with status {status}"
+            )));
+        }
+        Ok(())
+    }
 
     struct WireTestWorkspace {
         cwd: PathBuf,
@@ -4032,7 +4060,6 @@ mod tests {
     #[tokio::test]
     async fn start_agy_session_forbids_native_subagents_and_propagates_beamshift_mcp_config()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
 
         use beamshift_contracts::ReasoningEffortLevel;
@@ -4071,9 +4098,9 @@ mod tests {
         )?;
 
         let script = dir.join("fake-agy");
-        fs::write(
+        write_executable_test_script(
             &script,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 printf '%s' "$BEAMSHIFT_MCP_CONFIG" > '{}'
 while IFS= read -r line; do
@@ -4096,7 +4123,6 @@ done
                 wire_log.display()
             ),
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink: Arc<dyn TurnEventSink> = Arc::new(AgyTestSink(tx));
@@ -4269,7 +4295,6 @@ done
     #[tokio::test]
     async fn start_agy_session_forks_resumed_session_when_fork_on_resume_is_set()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
 
         use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
@@ -4297,9 +4322,9 @@ done
         fs::create_dir_all(&dir)?;
         let wire_log = dir.join("wire.log");
         let script = dir.join("fake-agy");
-        fs::write(
+        write_executable_test_script(
             &script,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '{}'
@@ -4325,7 +4350,6 @@ done
                 wire_log.display()
             ),
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink: Arc<dyn TurnEventSink> = Arc::new(AgyForkTestSink(tx));
@@ -4637,12 +4661,10 @@ done
         dir: &std::path::Path,
         wire_log: &std::path::Path,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         let script = dir.join("fake-agy-steer");
-        fs::write(
+        write_executable_test_script(
             &script,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 first_prompt_id=""
 while IFS= read -r line; do
@@ -4697,7 +4719,6 @@ done
                 wire_log.display()
             ),
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
         Ok(script)
     }
 
@@ -4973,10 +4994,8 @@ done
     fn write_fake_agy_steer_flush_script(
         dir: &std::path::Path,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         let script = dir.join("fake-agy-steer-flush");
-        fs::write(
+        write_executable_test_script(
             &script,
             r#"#!/bin/sh
 first_prompt_id=""
@@ -5015,7 +5034,6 @@ while IFS= read -r line; do
 done
 "#,
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
         Ok(script)
     }
 
@@ -5245,7 +5263,6 @@ done
         creds: Option<String>,
         tag: &str,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
 
         use beamshift_contracts::ReasoningEffortLevel;
@@ -5254,9 +5271,9 @@ done
 
         let wire_log = dir.join(format!("wire-{tag}.log"));
         let script = dir.join(format!("fake-agy-{tag}"));
-        fs::write(
+        write_executable_test_script(
             &script,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '{}'
@@ -5281,7 +5298,6 @@ done
                 version
             ),
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
         let (tx, _rx) = mpsc::unbounded_channel();
         let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
         let spec = SessionStartSpec {
@@ -5370,10 +5386,8 @@ done
     fn write_fake_agy_bg_wait_script(
         dir: &std::path::Path,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         let script = dir.join("fake-agy-bg");
-        fs::write(
+        write_executable_test_script(
             &script,
             r#"#!/bin/sh
 first_prompt_id=""
@@ -5420,7 +5434,6 @@ while IFS= read -r line; do
 done
 "#,
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
         Ok(script)
     }
 
@@ -5583,7 +5596,6 @@ done
     #[tokio::test]
     async fn out_of_turn_session_updates_emit_and_complete_continuation_turn()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
 
         use beamshift_agent_protocol::HarnessTurnEvent;
@@ -5599,7 +5611,7 @@ done
             "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[]}\n",
         )?);
         let script = dir.join("fake-agy-oob");
-        fs::write(
+        write_executable_test_script(
             &script,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -5624,7 +5636,6 @@ while IFS= read -r line; do
 done
 "#,
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
@@ -5777,7 +5788,6 @@ done
     #[tokio::test]
     async fn missing_or_tool_call_transcript_fails_closed_without_emitting_waiting()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
 
         use beamshift_agent_protocol::HarnessTurnEvent;
@@ -5789,7 +5799,7 @@ done
         let brain_dir = dir.join("brain");
         fs::create_dir_all(&brain_dir)?;
         let script = dir.join("fake-agy-fc");
-        fs::write(
+        write_executable_test_script(
             &script,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -5820,7 +5830,6 @@ while IFS= read -r line; do
 done
 "#,
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
@@ -5887,10 +5896,8 @@ done
     fn write_fake_agy_oob_edge_script(
         dir: &std::path::Path,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         let script = dir.join("fake-agy-oob-edge");
-        fs::write(
+        write_executable_test_script(
             &script,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -5925,7 +5932,6 @@ while IFS= read -r line; do
 done
 "#,
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
         Ok(script)
     }
 
@@ -6041,10 +6047,8 @@ done
     fn write_fake_agy_wait_err_script(
         dir: &std::path::Path,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         let script = dir.join("fake-agy-wait-err");
-        fs::write(
+        write_executable_test_script(
             &script,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -6071,7 +6075,6 @@ while IFS= read -r line; do
 done
 "#,
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
         Ok(script)
     }
 
@@ -6313,10 +6316,8 @@ done
     fn write_fake_agy_polish_script(
         dir: &std::path::Path,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         let script = dir.join("fake-agy-polish");
-        fs::write(
+        write_executable_test_script(
             &script,
             r#"#!/bin/sh
 first_prompt_id=""
@@ -6365,7 +6366,6 @@ while IFS= read -r line; do
 done
 "#,
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
         Ok(script)
     }
 

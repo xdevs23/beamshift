@@ -15,8 +15,8 @@ use beamshift_contracts::{
 use beamshift_harness::{
     CompactSupport, DriverError, DriverTurnEvent, ForkSupport, HarnessDriver, HarnessLayer,
     HarnessLayerError, HarnessManifest, HarnessManifestEntry, HarnessManifestError,
-    ImagePromptSupport, SessionCommand, SessionStartSpec, SlashCommandRequest, TurnEventSink,
-    TurnRequest, compact_command_descriptor, prepare_turn_local_images,
+    ImagePromptSupport, SessionCommand, SessionStartSpec, SlashCommandRequest, SteerTurnRequest,
+    TurnEventSink, TurnRequest, compact_command_descriptor, prepare_turn_local_images,
 };
 use beamshift_registry::Registry;
 use serde_json::{Value, json};
@@ -1606,5 +1606,425 @@ done
     let wire = fs::read_to_string(&wire_log)?;
     assert!(wire.contains(r#""method":"thread/fork""#));
     assert!(!wire.contains(r#""method":"thread/resume""#));
+    Ok(())
+}
+
+fn create_fifo(path: &std::path::Path) -> std::io::Result<()> {
+    let status = std::process::Command::new("mkfifo").arg(path).status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "mkfifo failed with status {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn write_fake_codex_steer_script(
+    ws: &TempWorkspace,
+    wire_log: &std::path::Path,
+    delayed_gate: &std::path::Path,
+    cancel_gate: &std::path::Path,
+    fail_gate: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    ws.write_script(
+        "fake-codex",
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"id":%s,"result":{{"userAgent":"fake-codex"}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"id":%s,"result":{{"thread":{{"id":"th-steer"}}}}}}\n' "$id"
+      ;;
+    *'"method":"skills/list"'*)
+      printf '{{"id":%s,"result":{{"data":[]}}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*'"text":"first"'*)
+      printf '{{"id":%s,"result":{{"turn":{{"id":"ct-1"}}}}}}\n' "$id"
+      printf '%s\n' '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-steer","turnId":"ct-1","itemId":"m1","delta":"working "}}}}'
+      ;;
+    *'"method":"turn/steer"'*'"expectedTurnId":"ct-1"'*)
+      printf '{{"id":%s,"result":{{"turnId":"ct-1"}}}}\n' "$id"
+      printf '%s\n' '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-steer","turnId":"ct-1","itemId":"m1","delta":"steered!"}}}}'
+      printf '%s\n' '{{"method":"item/completed","params":{{"threadId":"th-steer","turnId":"ct-1","item":{{"type":"agentMessage","id":"m1","text":"working steered!"}}}}}}'
+      printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"th-steer","turnId":"ct-1","turn":{{"id":"ct-1","status":"completed"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*'"text":"delayed-id"'*)
+      IFS= read -r _ < '{}'
+      printf '{{"id":%s,"result":{{"turn":{{"id":"ct-2"}}}}}}\n' "$id"
+      ;;
+    *'"method":"turn/steer"'*'"expectedTurnId":"ct-2"'*)
+      printf '{{"id":%s,"result":{{"turnId":"ct-2"}}}}\n' "$id"
+      printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"th-steer","turnId":"ct-2","turn":{{"id":"ct-2","status":"completed"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*'"text":"cancel-race"'*)
+      IFS= read -r _ < '{}'
+      printf '{{"id":%s,"result":{{"turn":{{"id":"ct-cancel"}}}}}}\n' "$id"
+      ;;
+    *'"method":"turn/interrupt"'*'"turnId":"ct-cancel"'*)
+      printf '{{"id":%s,"result":{{}}}}\n' "$id"
+      printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"th-steer","turnId":"ct-cancel","turn":{{"id":"ct-cancel","status":"interrupted"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*'"text":"start-fails"'*)
+      IFS= read -r _ < '{}'
+      printf '{{"id":%s,"error":{{"code":-32000,"message":"start rejected"}}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*'"text":"error-mapping"'*)
+      printf '{{"id":%s,"result":{{"turn":{{"id":"ct-err"}}}}}}\n' "$id"
+      printf '%s\n' '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-steer","turnId":"ct-err","itemId":"me","delta":"hi"}}}}'
+      ;;
+    *'"method":"turn/steer"'*'"text":"mismatch-err"'*)
+      printf '{{"id":%s,"error":{{"code":-32600,"message":"expected active turn id ct-err but found ct-other"}}}}\n' "$id"
+      ;;
+    *'"method":"turn/steer"'*'"text":"review-err"'*)
+      printf '{{"id":%s,"error":{{"code":-32600,"message":"Cannot steer a non_steerable_review turn"}}}}\n' "$id"
+      ;;
+    *'"method":"turn/steer"'*'"text":"late-ack"'*)
+      printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"th-steer","turnId":"ct-err","turn":{{"id":"ct-err","status":"completed"}}}}}}'
+      printf '{{"id":%s,"result":{{"turnId":"ct-err"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            wire_log.display(),
+            delayed_gate.display(),
+            cancel_gate.display(),
+            fail_gate.display(),
+        ),
+    )
+}
+
+async fn collect_codex_turn_events(
+    rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>,
+) -> Vec<HarnessTurnEvent> {
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        let done = matches!(
+            ev.event,
+            HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. }
+        );
+        events.push(ev.event);
+        if done {
+            break;
+        }
+    }
+    events
+}
+
+#[tokio::test]
+async fn steer_turn_dispatches_immediate_and_deferred_rpc_and_rejects_idle() -> Result<(), TestError>
+{
+    let ws = TempWorkspace::new("beamshift-codex-steer")?;
+    let wire_log = ws.root.join("wire.log");
+    let delayed_gate = ws.root.join("delayed.fifo");
+    let cancel_gate = ws.root.join("cancel.fifo");
+    let fail_gate = ws.root.join("fail.fifo");
+    create_fifo(&delayed_gate)?;
+    create_fifo(&cancel_gate)?;
+    create_fifo(&fail_gate)?;
+    let att_dir = ws.root.join("attachments");
+    fs::create_dir_all(&att_dir)?;
+    let img_path = att_dir.join("shot.png");
+    fs::write(&img_path, b"\x89PNG\r\n\x1a\npayload")?;
+    let script =
+        write_fake_codex_steer_script(&ws, &wire_log, &delayed_gate, &cancel_gate, &fail_gate)?;
+
+    let manifest = manifest_for_binary(&script)?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+    let started = CodexDriver::new()
+        .start_session(default_session_spec(&ws, None)?, &manifest, sink)
+        .await?;
+
+    assert!(matches!(
+        started
+            .handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-none"),
+                prompt: String::from("nope"),
+                attachments: Vec::new(),
+            })
+            .await,
+        Err(DriverError::NoActiveTurn)
+    ));
+
+    started
+        .handle
+        .run_turn(TurnRequest {
+            turn_id: String::from("t-1"),
+            prompt: String::from("first"),
+            attachments: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+
+    let first_ev = rx.recv().await.ok_or(TestError::ChannelClosed)?;
+    assert!(matches!(first_ev.event, HarnessTurnEvent::TextStart { .. }));
+
+    assert!(matches!(
+        started
+            .handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-other"),
+                prompt: String::from("wrong"),
+                attachments: Vec::new(),
+            })
+            .await,
+        Err(DriverError::NoActiveTurn)
+    ));
+
+    started
+        .handle
+        .steer_turn(SteerTurnRequest {
+            turn_id: String::from("t-1"),
+            prompt: String::from("change course"),
+            attachments: vec![TurnAttachment {
+                path: img_path.display().to_string(),
+                display_name: String::from("shot.png"),
+                media_type: String::from("image/png"),
+                size_bytes: 8,
+            }],
+        })
+        .await?;
+
+    let events = collect_codex_turn_events(&mut rx).await;
+    assert!(events.contains(&HarnessTurnEvent::TextEnd {
+        stream_id: String::from("m1"),
+        content: String::from("working steered!"),
+    }));
+    assert_eq!(
+        events.last(),
+        Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+    );
+
+    verify_codex_deferred_steer(&started.handle, &mut rx, &delayed_gate).await?;
+    verify_codex_cancel_beats_deferred_steer(&started.handle, &mut rx, &cancel_gate).await?;
+    verify_codex_start_failure_fails_deferred_steer(&started.handle, &mut rx, &fail_gate).await?;
+    verify_codex_steer_error_mapping_and_late_ack(&started.handle, &mut rx).await?;
+
+    started.handle.close().await?;
+    let wire = fs::read_to_string(&wire_log)?;
+    assert!(wire.contains(r#""method":"turn/steer""#));
+    assert!(wire.contains(r#""expectedTurnId":"ct-1""#));
+    assert!(wire.contains(r#""type":"localImage""#));
+    assert!(wire.contains(r#""expectedTurnId":"ct-2""#));
+    assert!(wire.contains(r#""method":"turn/interrupt""#));
+    assert!(!wire.contains("never-send-after-cancel"));
+    assert!(!wire.contains("post-cancel-steer"));
+    Ok(())
+}
+
+async fn verify_codex_deferred_steer(
+    handle: &beamshift_harness::LiveSessionHandle,
+    rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>,
+    delayed_gate: &std::path::Path,
+) -> Result<(), TestError> {
+    handle
+        .run_turn(TurnRequest {
+            turn_id: String::from("t-2"),
+            prompt: String::from("delayed-id"),
+            attachments: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+    let (deferred_tx, deferred_rx) = oneshot::channel();
+    handle
+        .commands_sender()
+        .send(SessionCommand::SteerTurn {
+            request: SteerTurnRequest {
+                turn_id: String::from("t-2"),
+                prompt: String::from("early steer"),
+                attachments: Vec::new(),
+            },
+            reply: deferred_tx,
+        })
+        .map_err(|_| TestError::ChannelClosed)?;
+    assert!(matches!(
+        handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-sync-barrier"),
+                prompt: String::from("barrier"),
+                attachments: Vec::new(),
+            })
+            .await,
+        Err(DriverError::NoActiveTurn)
+    ));
+    tokio::fs::write(delayed_gate, b"go\n").await?;
+    deferred_rx.await.map_err(|_| TestError::ChannelClosed)??;
+
+    let done2 = rx.recv().await.ok_or(TestError::ChannelClosed)?;
+    assert_eq!(
+        done2.event,
+        HarnessTurnEvent::TurnCompleted { cancelled: false }
+    );
+    Ok(())
+}
+
+async fn verify_codex_cancel_beats_deferred_steer(
+    handle: &beamshift_harness::LiveSessionHandle,
+    rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>,
+    cancel_gate: &std::path::Path,
+) -> Result<(), TestError> {
+    handle
+        .run_turn(TurnRequest {
+            turn_id: String::from("t-cancel-race"),
+            prompt: String::from("cancel-race"),
+            attachments: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+    let (race_steer_tx, race_steer_rx) = oneshot::channel();
+    handle
+        .commands_sender()
+        .send(SessionCommand::SteerTurn {
+            request: SteerTurnRequest {
+                turn_id: String::from("t-cancel-race"),
+                prompt: String::from("never-send-after-cancel"),
+                attachments: Vec::new(),
+            },
+            reply: race_steer_tx,
+        })
+        .map_err(|_| TestError::ChannelClosed)?;
+    let (race_cancel_tx, race_cancel_rx) = oneshot::channel();
+    handle
+        .commands_sender()
+        .send(SessionCommand::CancelTurn {
+            turn_id: String::from("t-cancel-race"),
+            reply: race_cancel_tx,
+        })
+        .map_err(|_| TestError::ChannelClosed)?;
+    assert!(matches!(
+        race_steer_rx.await.map_err(|_| TestError::ChannelClosed)?,
+        Err(DriverError::NoActiveTurn)
+    ));
+    assert!(matches!(
+        handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-cancel-race"),
+                prompt: String::from("post-cancel-steer"),
+                attachments: Vec::new(),
+            })
+            .await,
+        Err(DriverError::NoActiveTurn)
+    ));
+    tokio::fs::write(cancel_gate, b"go\n").await?;
+    race_cancel_rx
+        .await
+        .map_err(|_| TestError::ChannelClosed)??;
+    let cancelled_ev = rx.recv().await.ok_or(TestError::ChannelClosed)?;
+    assert_eq!(
+        cancelled_ev.event,
+        HarnessTurnEvent::TurnCompleted { cancelled: true }
+    );
+    Ok(())
+}
+
+async fn verify_codex_start_failure_fails_deferred_steer(
+    handle: &beamshift_harness::LiveSessionHandle,
+    rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>,
+    fail_gate: &std::path::Path,
+) -> Result<(), TestError> {
+    handle
+        .run_turn(TurnRequest {
+            turn_id: String::from("t-fail-start"),
+            prompt: String::from("start-fails"),
+            attachments: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+    let (fail_steer_tx, fail_steer_rx) = oneshot::channel();
+    handle
+        .commands_sender()
+        .send(SessionCommand::SteerTurn {
+            request: SteerTurnRequest {
+                turn_id: String::from("t-fail-start"),
+                prompt: String::from("deferred-on-fail"),
+                attachments: Vec::new(),
+            },
+            reply: fail_steer_tx,
+        })
+        .map_err(|_| TestError::ChannelClosed)?;
+    assert!(matches!(
+        handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-sync-barrier-2"),
+                prompt: String::from("barrier"),
+                attachments: Vec::new(),
+            })
+            .await,
+        Err(DriverError::NoActiveTurn)
+    ));
+    tokio::fs::write(fail_gate, b"go\n").await?;
+    assert!(matches!(
+        fail_steer_rx.await.map_err(|_| TestError::ChannelClosed)?,
+        Err(DriverError::NoActiveTurn)
+    ));
+    let fail_events = collect_codex_turn_events(rx).await;
+    assert!(matches!(
+        fail_events.last(),
+        Some(HarnessTurnEvent::TurnFailed { message }) if message.contains("start rejected")
+    ));
+    Ok(())
+}
+
+async fn verify_codex_steer_error_mapping_and_late_ack(
+    handle: &beamshift_harness::LiveSessionHandle,
+    rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>,
+) -> Result<(), TestError> {
+    handle
+        .run_turn(TurnRequest {
+            turn_id: String::from("t-err-map"),
+            prompt: String::from("error-mapping"),
+            attachments: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+    let err_start_ev = rx.recv().await.ok_or(TestError::ChannelClosed)?;
+    assert!(matches!(
+        err_start_ev.event,
+        HarnessTurnEvent::TextStart { .. }
+    ));
+
+    assert!(matches!(
+        handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-err-map"),
+                prompt: String::from("mismatch-err"),
+                attachments: Vec::new(),
+            })
+            .await,
+        Err(DriverError::NoActiveTurn)
+    ));
+    assert!(matches!(
+        handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-err-map"),
+                prompt: String::from("review-err"),
+                attachments: Vec::new(),
+            })
+            .await,
+        Err(DriverError::SteerUnsupported { .. })
+    ));
+    handle
+        .steer_turn(SteerTurnRequest {
+            turn_id: String::from("t-err-map"),
+            prompt: String::from("late-ack"),
+            attachments: Vec::new(),
+        })
+        .await?;
+    let err_turn_events = collect_codex_turn_events(rx).await;
+    assert_eq!(
+        err_turn_events.last(),
+        Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+    );
     Ok(())
 }

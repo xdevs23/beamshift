@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,12 +14,13 @@ use beamshift_harness::{
     HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
     HarnessId, HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle,
     PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
-    TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text,
-    format_slash_command_prompt, inject_beamshift_mcp_config_env, is_beamshift_mcp_server_entry,
-    is_beamshift_mcp_server_name, is_scoped_beamshift_mcp_server_name, normalize_slash_commands,
-    parse_effort_token, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
-    resolve_harness_program, resolve_mcp_config_path, scoped_beamshift_mcp_server_name,
-    sort_and_dedup_efforts, validate_advertised_command, validate_beamshift_mcp_config_path,
+    SteerTurnRequest, TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env,
+    compose_turn_text, format_slash_command_prompt, inject_beamshift_mcp_config_env,
+    is_beamshift_mcp_server_entry, is_beamshift_mcp_server_name,
+    is_scoped_beamshift_mcp_server_name, normalize_slash_commands, parse_effort_token,
+    pick_preferred_effort, prepare_turn_attachments, reply_oneshot, resolve_harness_program,
+    resolve_mcp_config_path, scoped_beamshift_mcp_server_name, sort_and_dedup_efforts,
+    validate_advertised_command, validate_beamshift_mcp_config_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -58,6 +59,7 @@ pub const AGY_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         native_session_resume: true,
         image_prompt_support: ImagePromptSupport::Negotiated,
         loads_guest_vm_prompt_natively: true,
+        supports_mid_turn_steer: true,
     },
 };
 
@@ -1470,7 +1472,8 @@ struct OpenStream {
 
 struct ActiveAgyTurn {
     turn_id: String,
-    prompt_rpc_id: u64,
+    in_flight_prompt_rpc_ids: BTreeSet<u64>,
+    steered_prompt_rpc_ids: BTreeSet<u64>,
     cancel_requested: bool,
     open_stream: Option<OpenStream>,
     stream_seq: u64,
@@ -1482,7 +1485,8 @@ impl ActiveAgyTurn {
     fn new(turn_id: String, prompt_rpc_id: u64) -> Self {
         Self {
             turn_id,
-            prompt_rpc_id,
+            in_flight_prompt_rpc_ids: BTreeSet::from([prompt_rpc_id]),
+            steered_prompt_rpc_ids: BTreeSet::new(),
             cancel_requested: false,
             open_stream: None,
             stream_seq: 0,
@@ -1761,6 +1765,11 @@ impl AgySessionActor {
                 reply_oneshot(reply, outcome);
                 false
             }
+            SessionCommand::SteerTurn { request, reply } => {
+                let outcome = self.steer_turn(request).await;
+                reply_oneshot(reply, outcome);
+                false
+            }
             SessionCommand::ForkSession {
                 source_session_id,
                 target_entry_id,
@@ -1876,6 +1885,44 @@ impl AgySessionActor {
         );
         self.child.send_json(&prompt_req)?;
         self.active_turn = Some(ActiveAgyTurn::new(request.turn_id, prompt_rpc_id));
+        Ok(())
+    }
+
+    async fn steer_turn(&mut self, request: SteerTurnRequest) -> Result<(), DriverError> {
+        let can_steer = self
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.turn_id == request.turn_id && !turn.cancel_requested);
+        if !can_steer {
+            return Err(DriverError::NoActiveTurn);
+        }
+        let prepared = prepare_turn_attachments(
+            Path::new(&self.cwd),
+            &request.attachments,
+            self.supports_image_prompt,
+        )
+        .await;
+        if self
+            .active_turn
+            .as_ref()
+            .is_none_or(|turn| turn.turn_id != request.turn_id || turn.cancel_requested)
+        {
+            return Err(DriverError::NoActiveTurn);
+        }
+        let steer_rpc_id = self.alloc_rpc_id();
+        let prompt_req = build_session_prompt_request(
+            steer_rpc_id,
+            self.session_id.clone(),
+            &request.prompt,
+            prepared,
+        );
+        self.child.send_json(&prompt_req)?;
+        if let Some(turn) = self.active_turn.as_mut() {
+            let inserted = turn.in_flight_prompt_rpc_ids.insert(steer_rpc_id);
+            debug_assert!(inserted);
+            let inserted_steer = turn.steered_prompt_rpc_ids.insert(steer_rpc_id);
+            debug_assert!(inserted_steer);
+        }
         Ok(())
     }
 
@@ -2126,13 +2173,68 @@ impl AgySessionActor {
         }
 
         let response_id = incoming.id.as_ref().and_then(Value::as_u64);
-        let matches_turn = self
+        let Some(response_id) = response_id else {
+            return;
+        };
+        self.handle_prompt_rpc_response(response_id, incoming.result, incoming.error);
+    }
+
+    fn handle_prompt_rpc_response(
+        &mut self,
+        response_id: u64,
+        result: Option<Value>,
+        error: Option<JsonRpcErrorBody>,
+    ) {
+        let (removed_from_turn, was_steered) =
+            self.active_turn.as_mut().map_or((false, false), |turn| {
+                let removed = turn.in_flight_prompt_rpc_ids.remove(&response_id);
+                let steered = turn.steered_prompt_rpc_ids.remove(&response_id);
+                (removed, steered)
+            });
+        if !removed_from_turn {
+            return;
+        }
+        let turn_still_in_flight = self
             .active_turn
             .as_ref()
-            .is_some_and(|turn| response_id == Some(turn.prompt_rpc_id));
-        if matches_turn && let Some(mut turn) = self.active_turn.take() {
+            .is_some_and(|turn| !turn.in_flight_prompt_rpc_ids.is_empty());
+        if turn_still_in_flight {
+            if let Some(error) = error {
+                warn!(
+                    rpc_id = response_id,
+                    code = error.code,
+                    message = %error.message,
+                    was_steered,
+                    "agy session/prompt rpc returned error while another prompt remains active"
+                );
+                if was_steered
+                    && let Some(turn) = self.active_turn.as_mut()
+                    && !turn.cancel_requested
+                {
+                    turn.flush_stream(self.events.as_ref());
+                    emit_turn_event(
+                        self.events.as_ref(),
+                        &turn.turn_id,
+                        HarnessTurnEvent::CommandOutput {
+                            content: format!(
+                                "Steer request failed ({}): {}",
+                                error.code, error.message
+                            ),
+                            is_error: true,
+                        },
+                    );
+                }
+            } else {
+                debug!(
+                    rpc_id = response_id,
+                    "superseded agy session/prompt rpc yielded while steered turn remains active"
+                );
+            }
+            return;
+        }
+        if let Some(mut turn) = self.active_turn.take() {
             turn.flush_stream(self.events.as_ref());
-            let event = if let Some(error) = incoming.error {
+            let event = if let Some(error) = error {
                 if turn.cancel_requested {
                     turn.flush_open_tool_calls(Some("Tool call cancelled"), self.events.as_ref());
                     HarnessTurnEvent::TurnCompleted { cancelled: true }
@@ -2143,8 +2245,7 @@ impl AgySessionActor {
                     }
                 }
             } else {
-                let stop_reason = incoming
-                    .result
+                let stop_reason = result
                     .and_then(|value| serde_json::from_value::<SessionPromptResult>(value).ok())
                     .and_then(|res| res.stop_reason);
                 let cancelled = turn.cancel_requested
@@ -3569,6 +3670,304 @@ done
         assert_eq!(
             errors,
             vec![("call-max-tokens", "Tool call interrupted (max_tokens)")]
+        );
+        Ok(())
+    }
+
+    fn write_fake_agy_steer_script(
+        dir: &std::path::Path,
+        wire_log: &std::path::Path,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("fake-agy-steer");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+first_prompt_id=""
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"agentCapabilities":{{"promptCapabilities":{{"image":true}}}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-steer-1","configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"initial-1"'*)
+      first_prompt_id="$id"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"working "}}}}}}}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"steer-1"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled"}}}}\n' "$first_prompt_id"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"steered-1"}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"initial-2"'*)
+      first_prompt_id="$id"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"phase1 "}}}}}}}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"steer-2"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"phase2"}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$first_prompt_id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"initial-err"'*)
+      first_prompt_id="$id"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"running"}}}}}}}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"steer-err"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32001,"message":"steer rejected"}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$first_prompt_id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"initial-cancel"'*)
+      first_prompt_id="$id"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"cancelling"}}}}}}}}'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled"}}}}\n' "$first_prompt_id"
+      ;;
+  esac
+done
+"#,
+                wire_log.display()
+            ),
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        Ok(script)
+    }
+
+    async fn collect_agy_turn_events(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<beamshift_harness::DriverTurnEvent>,
+    ) -> Vec<beamshift_agent_protocol::HarnessTurnEvent> {
+        let mut out = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let done = matches!(
+                ev.event,
+                beamshift_agent_protocol::HarnessTurnEvent::TurnCompleted { .. }
+            );
+            out.push(ev.event);
+            if done {
+                break;
+            }
+        }
+        out
+    }
+
+    async fn run_agy_turn_and_steer(
+        handle: &beamshift_harness::LiveSessionHandle,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<beamshift_harness::DriverTurnEvent>,
+        turn_id: &str,
+        prompt: &str,
+        steer_prompt: &str,
+        attachments: Vec<beamshift_agent_protocol::TurnAttachment>,
+    ) -> Result<Vec<beamshift_agent_protocol::HarnessTurnEvent>, Box<dyn std::error::Error>> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{DriverError, SteerTurnRequest, TurnRequest};
+
+        handle
+            .run_turn(TurnRequest {
+                turn_id: String::from(turn_id),
+                prompt: String::from(prompt),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        assert!(matches!(
+            rx.recv().await.ok_or("missing text start")?.event,
+            HarnessTurnEvent::TextStart { .. }
+        ));
+        assert!(matches!(
+            handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-other"),
+                    prompt: String::from("wrong"),
+                    attachments: Vec::new(),
+                })
+                .await,
+            Err(DriverError::NoActiveTurn)
+        ));
+        handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from(turn_id),
+                prompt: String::from(steer_prompt),
+                attachments,
+            })
+            .await?;
+        Ok(collect_agy_turn_events(rx).await)
+    }
+
+    #[tokio::test]
+    async fn steer_turn_keeps_turn_open_across_superseded_rpc_responses_and_rejects_idle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::{HarnessTurnEvent, TurnAttachment};
+        use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
+        use beamshift_harness::{
+            DriverError, ImagePromptSupport, SessionStartSpec, SteerTurnRequest, TurnEventSink,
+        };
+        use tokio::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-agy-steer-{}", Uuid::new_v4()));
+        let att_dir = dir.join("attachments");
+        fs::create_dir_all(&att_dir)?;
+        let wire_log = dir.join("wire.log");
+        let img_path = att_dir.join("frame.png");
+        fs::write(&img_path, b"\x89PNG\r\n\x1a\npayload")?;
+        let script = write_fake_agy_steer_script(&dir, &wire_log)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("agy")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("gemini-test"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            disable_subagents: false,
+            disable_tools: false,
+        };
+        let started = super::start_agy_session(
+            spec,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+        )
+        .await?;
+
+        assert!(matches!(
+            started
+                .handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-1"),
+                    prompt: String::from("idle"),
+                    attachments: Vec::new(),
+                })
+                .await,
+            Err(DriverError::NoActiveTurn)
+        ));
+
+        let events1 = run_agy_turn_and_steer(
+            &started.handle,
+            &mut rx,
+            "t-1",
+            "initial-1",
+            "steer-1",
+            vec![TurnAttachment {
+                path: img_path.display().to_string(),
+                display_name: String::from("frame.png"),
+                media_type: String::from("image/png"),
+                size_bytes: 15,
+            }],
+        )
+        .await?;
+        assert!(events1.contains(&HarnessTurnEvent::TextEnd {
+            stream_id: String::from("t-1-text-1"),
+            content: String::from("working steered-1"),
+        }));
+        assert_eq!(
+            events1.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+
+        let events2 = run_agy_turn_and_steer(
+            &started.handle,
+            &mut rx,
+            "t-2",
+            "initial-2",
+            "steer-2",
+            Vec::new(),
+        )
+        .await?;
+        assert!(events2.contains(&HarnessTurnEvent::TextEnd {
+            stream_id: String::from("t-2-text-1"),
+            content: String::from("phase1 phase2"),
+        }));
+        assert_eq!(
+            events2.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+
+        verify_agy_steer_error_and_cancel_blocks_steer(&started.handle, &mut rx).await?;
+
+        started.handle.close().await?;
+        let wire = fs::read_to_string(&wire_log)?;
+        fs::remove_dir_all(&dir)?;
+        assert!(wire.contains(r#""text":"steer-1""#));
+        assert!(wire.contains(r#""mimeType":"image/png""#));
+        assert!(wire.contains(r#""text":"steer-2""#));
+        assert!(!wire.contains("must-not-steer-after-cancel"));
+        Ok(())
+    }
+
+    async fn verify_agy_steer_error_and_cancel_blocks_steer(
+        handle: &beamshift_harness::LiveSessionHandle,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<beamshift_harness::DriverTurnEvent>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{DriverError, SessionCommand, SteerTurnRequest, TurnRequest};
+        use tokio::sync::oneshot;
+
+        let events_err =
+            run_agy_turn_and_steer(handle, rx, "t-err", "initial-err", "steer-err", Vec::new())
+                .await?;
+        assert!(events_err.contains(&HarnessTurnEvent::CommandOutput {
+            content: String::from("Steer request failed (-32001): steer rejected"),
+            is_error: true,
+        }));
+        assert_eq!(
+            events_err.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+
+        handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-cancel"),
+                prompt: String::from("initial-cancel"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        assert!(matches!(
+            rx.recv().await.ok_or("missing cancel start")?.event,
+            HarnessTurnEvent::TextStart { .. }
+        ));
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        handle
+            .commands_sender()
+            .send(SessionCommand::CancelTurn {
+                turn_id: String::from("t-cancel"),
+                reply: cancel_tx,
+            })
+            .map_err(|_| "cancel send failed")?;
+        cancel_rx.await??;
+        assert!(matches!(
+            handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-cancel"),
+                    prompt: String::from("must-not-steer-after-cancel"),
+                    attachments: Vec::new(),
+                })
+                .await,
+            Err(DriverError::NoActiveTurn)
+        ));
+        let cancel_events = collect_agy_turn_events(rx).await;
+        assert_eq!(
+            cancel_events.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: true })
         );
         Ok(())
     }

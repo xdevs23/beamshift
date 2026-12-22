@@ -77,31 +77,114 @@ pub(super) struct TurnStreamState {
     terminal_event_seq: Option<u64>,
 }
 
-fn current_turn_slice(blocks: &[Block]) -> &[Block] {
-    let mut start_idx = blocks.len();
-    for (idx, block) in blocks.iter().enumerate().rev() {
-        if block.frontier_transparent() {
-            start_idx = idx;
-            continue;
+fn is_user_input_block(payload: &BlockPayload) -> bool {
+    matches!(
+        payload,
+        BlockPayload::Text {
+            role: Role::User,
+            ..
+        } | BlockPayload::Attachment {
+            role: Role::User,
+            ..
         }
-        match &block.payload {
-            BlockPayload::Text {
-                role: Role::Assistant,
-                ..
-            }
+    )
+}
+
+fn is_turn_output_block(payload: &BlockPayload) -> bool {
+    matches!(
+        payload,
+        BlockPayload::Text {
+            role: Role::Assistant,
+            ..
+        } | BlockPayload::Attachment {
+            role: Role::Assistant,
+            ..
+        } | BlockPayload::Thinking { .. }
             | BlockPayload::ToolCall { .. }
             | BlockPayload::ToolResult { .. }
             | BlockPayload::ToolError { .. }
             | BlockPayload::CommandOutput { .. }
             | BlockPayload::Status {
                 kind: StatusKind::Compacted { .. },
-            } => {
-                start_idx = idx;
             }
-            _ => break,
+    )
+}
+
+fn is_in_progress_turn_bridge(payload: &BlockPayload) -> bool {
+    matches!(
+        payload,
+        BlockPayload::Thinking { .. }
+            | BlockPayload::ToolCall { .. }
+            | BlockPayload::ToolResult { .. }
+            | BlockPayload::ToolError { .. }
+            | BlockPayload::Status {
+                kind: StatusKind::Compacted { .. },
+            }
+    )
+}
+
+pub(super) fn current_turn_start_index(blocks: &[Block], turn_has_committed_events: bool) -> usize {
+    let mut cursor = blocks.len();
+    let mut seen_output = false;
+    while cursor > 0 {
+        let block = &blocks[cursor - 1];
+        if is_turn_output_block(&block.payload) {
+            seen_output = true;
+            cursor -= 1;
+            continue;
         }
+        if block.frontier_transparent() {
+            cursor -= 1;
+            continue;
+        }
+        if is_user_input_block(&block.payload) {
+            let mut before_user = cursor - 1;
+            while before_user > 0 {
+                let prev = &blocks[before_user - 1];
+                if is_user_input_block(&prev.payload)
+                    || (prev.frontier_transparent() && !is_turn_output_block(&prev.payload))
+                {
+                    before_user -= 1;
+                } else {
+                    break;
+                }
+            }
+            let preceding = blocks[..before_user].iter().rev().find(|candidate| {
+                !candidate.frontier_transparent() || is_turn_output_block(&candidate.payload)
+            });
+            let crosses_mid_turn_steer = match preceding {
+                Some(prev) if is_in_progress_turn_bridge(&prev.payload) => true,
+                Some(prev)
+                    if turn_has_committed_events
+                        && !seen_output
+                        && matches!(
+                            prev.payload,
+                            BlockPayload::Text {
+                                role: Role::Assistant,
+                                ..
+                            } | BlockPayload::Attachment {
+                                role: Role::Assistant,
+                                ..
+                            }
+                        ) =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if crosses_mid_turn_steer {
+                cursor = before_user;
+                continue;
+            }
+            break;
+        }
+        break;
     }
-    &blocks[start_idx..]
+    cursor
+}
+
+fn current_turn_slice(blocks: &[Block], turn_has_committed_events: bool) -> &[Block] {
+    &blocks[current_turn_start_index(blocks, turn_has_committed_events)..]
 }
 
 impl TurnStreamState {
@@ -119,7 +202,7 @@ impl TurnStreamState {
     ) -> Self {
         let mut state = Self::for_turn(dispatch_kind);
         state.last_event_seq = after_seq;
-        let turn_blocks = current_turn_slice(blocks);
+        let turn_blocks = current_turn_slice(blocks, after_seq > 0);
         let mut resolved_ids = std::collections::HashSet::new();
         for block in turn_blocks {
             match &block.payload {
@@ -159,8 +242,17 @@ impl TurnStreamState {
 
         let mut seen_tool_after_tail = false;
         for block in turn_blocks.iter().rev() {
+            if is_user_input_block(&block.payload) {
+                continue;
+            }
             if block.frontier_transparent() {
-                if matches!(block.payload, BlockPayload::Thinking { .. }) {
+                if matches!(
+                    block.payload,
+                    BlockPayload::Thinking { .. }
+                        | BlockPayload::Status {
+                            kind: StatusKind::Compacted { .. },
+                        }
+                ) {
                     state.appended_any_block = true;
                 }
                 continue;
@@ -182,6 +274,10 @@ impl TurnStreamState {
                     seen_tool_after_tail = true;
                 }
                 BlockPayload::CommandOutput { .. }
+                | BlockPayload::Attachment {
+                    role: Role::Assistant,
+                    ..
+                }
                 | BlockPayload::Status {
                     kind: StatusKind::Compacted { .. },
                 } => {
@@ -1188,5 +1284,206 @@ mod tests {
         drop(store);
         drop(temp_dir);
         Ok(())
+    }
+
+    #[test]
+    fn from_existing_blocks_tracks_unresolved_tool_calls_across_mid_turn_steered_user_block() {
+        use beamshift_core::ledger::{Block, BlockId, Role};
+
+        use super::TurnDispatchKind;
+
+        let blocks = vec![
+            Block {
+                id: BlockId::new(1),
+                created_at: 1,
+                frontend_visible: true,
+                payload: BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("start"),
+                    queued_from: None,
+                },
+            },
+            Block {
+                id: BlockId::new(2),
+                created_at: 2,
+                frontend_visible: true,
+                payload: BlockPayload::ToolCall {
+                    call_id: String::from("call-mid"),
+                    name: String::from("shell"),
+                    input: String::from("{}"),
+                    interactive: false,
+                },
+            },
+            Block {
+                id: BlockId::new(3),
+                created_at: 3,
+                frontend_visible: true,
+                payload: BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("mid-turn steer"),
+                    queued_from: None,
+                },
+            },
+        ];
+        let resumed = TurnStreamState::from_existing_blocks(TurnDispatchKind::Prompt, &blocks, 5);
+        assert_eq!(
+            resumed.committed_tool_calls.get("call-mid"),
+            Some(&BlockId::new(2))
+        );
+        assert_eq!(
+            resumed.unresolved_tool_calls.get(&BlockId::new(2)),
+            Some(&String::from("call-mid"))
+        );
+        assert!(resumed.appended_any_block);
+        assert!(!resumed.emitted_assistant_text_since_tool);
+    }
+
+    #[test]
+    fn from_existing_blocks_excludes_earlier_failed_turn_and_preserves_mid_turn_steer_state() {
+        use beamshift_core::ledger::{Block, BlockId, Role};
+
+        use super::TurnDispatchKind;
+
+        let make = |id: i64, payload: BlockPayload| Block {
+            id: BlockId::new(id),
+            created_at: id,
+            frontend_visible: true,
+            payload,
+        };
+
+        let blocks = vec![
+            make(
+                1,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("turn 1"),
+                    queued_from: None,
+                },
+            ),
+            make(
+                2,
+                BlockPayload::ToolCall {
+                    call_id: String::from("call-old-failed"),
+                    name: String::from("shell"),
+                    input: String::from("{}"),
+                    interactive: false,
+                },
+            ),
+            make(
+                3,
+                BlockPayload::TurnError {
+                    message: String::from("earlier turn crashed"),
+                },
+            ),
+            make(
+                4,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("turn 2"),
+                    queued_from: None,
+                },
+            ),
+            make(
+                5,
+                BlockPayload::ToolCall {
+                    call_id: String::from("call-current"),
+                    name: String::from("shell"),
+                    input: String::from("{}"),
+                    interactive: false,
+                },
+            ),
+            make(
+                6,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("mid-turn steer"),
+                    queued_from: None,
+                },
+            ),
+        ];
+
+        let resumed = TurnStreamState::from_existing_blocks(TurnDispatchKind::Prompt, &blocks, 2);
+        assert!(!resumed.committed_tool_calls.contains_key("call-old-failed"));
+        assert!(!resumed.unresolved_tool_calls.contains_key(&BlockId::new(2)));
+        assert_eq!(
+            resumed.committed_tool_calls.get("call-current"),
+            Some(&BlockId::new(5))
+        );
+        assert_eq!(
+            resumed.unresolved_tool_calls.get(&BlockId::new(5)),
+            Some(&String::from("call-current"))
+        );
+        assert!(resumed.appended_any_block);
+        assert!(!resumed.emitted_assistant_text_since_tool);
+    }
+
+    #[test]
+    fn from_existing_blocks_preserves_appended_flag_after_assistant_steer_only_when_committed() {
+        use beamshift_core::ledger::{Block, BlockId, Role};
+
+        use super::TurnDispatchKind;
+
+        let make = |id: i64, payload: BlockPayload| Block {
+            id: BlockId::new(id),
+            created_at: id,
+            frontend_visible: true,
+            payload,
+        };
+
+        let after_assistant_steer = vec![
+            make(
+                10,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("turn 1"),
+                    queued_from: None,
+                },
+            ),
+            make(
+                11,
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("done 1"),
+                    queued_from: None,
+                },
+            ),
+            make(
+                12,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("turn 2"),
+                    queued_from: None,
+                },
+            ),
+            make(
+                13,
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("partial 2"),
+                    queued_from: None,
+                },
+            ),
+            make(
+                14,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("steer 2"),
+                    queued_from: None,
+                },
+            ),
+        ];
+        let resumed_after_text = TurnStreamState::from_existing_blocks(
+            TurnDispatchKind::Prompt,
+            &after_assistant_steer,
+            3,
+        );
+        assert!(resumed_after_text.appended_any_block);
+        assert!(resumed_after_text.emitted_assistant_text_since_tool);
+
+        let brand_new_turn = &after_assistant_steer[..3];
+        let resumed_brand_new =
+            TurnStreamState::from_existing_blocks(TurnDispatchKind::Prompt, brand_new_turn, 0);
+        assert!(!resumed_brand_new.appended_any_block);
+        assert!(!resumed_brand_new.emitted_assistant_text_since_tool);
     }
 }

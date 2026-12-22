@@ -9,7 +9,8 @@ use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{AgentErrorCode, AgentdToHost, SessionKey, StartSessionSpec};
 use beamshift_harness::{
     DriverError, DriverTurnEvent, HarnessLayer, LiveSessionHandle, SessionCommand,
-    SessionStartSpec, SlashCommandDescriptor, SlashCommandRequest, TurnEventSink, TurnRequest,
+    SessionStartSpec, SlashCommandDescriptor, SlashCommandRequest, SteerTurnRequest, TurnEventSink,
+    TurnRequest,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{Id as TaskId, JoinError, JoinSet};
@@ -349,15 +350,92 @@ impl SessionRegistry {
         session_key: &SessionKey,
         turn_id: String,
     ) {
-        let sender = self
+        let Some(sender) = self
             .slots
             .get(session_key)
-            .and_then(|slot| lock_unpoison(&slot.active_sender).clone());
+            .and_then(|slot| lock_unpoison(&slot.active_sender).clone())
+        else {
+            self.relay.emit_command_error(
+                request_id,
+                AgentErrorCode::SessionNotActive,
+                "no active session".to_owned(),
+            );
+            return;
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if sender
+            .send(SessionCommand::CancelTurn {
+                turn_id,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            self.relay.emit_command_error(
+                request_id,
+                AgentErrorCode::SessionNotActive,
+                DriverError::SessionClosed.to_string(),
+            );
+            return;
+        }
         let relay = Arc::clone(&self.relay);
         let handle = self.control_tasks.spawn(async move {
-            handle_cancel_turn(request_id, turn_id, &relay, sender).await;
+            let outcome = reply_rx.await.unwrap_or(Err(DriverError::SessionClosed));
+            if let Err(err) = outcome {
+                relay.emit_command_error(request_id, err.error_code(), err.to_string());
+            }
         });
         debug!(?handle, "dispatched turn cancel task");
+    }
+
+    pub(crate) fn dispatch_steer(
+        &mut self,
+        request_id: String,
+        session_key: SessionKey,
+        request: SteerTurnRequest,
+    ) {
+        let Some(sender) = self
+            .slots
+            .get(&session_key)
+            .and_then(|slot| lock_unpoison(&slot.active_sender).clone())
+        else {
+            self.relay.emit_command_error(
+                request_id,
+                AgentErrorCode::SessionNotActive,
+                "no active session".to_owned(),
+            );
+            return;
+        };
+        let turn_id = request.turn_id.clone();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if sender
+            .send(SessionCommand::SteerTurn {
+                request,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            self.relay.emit_command_error(
+                request_id,
+                AgentErrorCode::SessionNotActive,
+                DriverError::SessionClosed.to_string(),
+            );
+            return;
+        }
+        let relay = Arc::clone(&self.relay);
+        let handle = self.control_tasks.spawn(async move {
+            let outcome = reply_rx.await.unwrap_or(Err(DriverError::SessionClosed));
+            match outcome {
+                Ok(()) => relay.emit(AgentdToHost::TurnSteered {
+                    request_id,
+                    session_key,
+                    turn_id,
+                }),
+                Err(err) => {
+                    relay.emit_command_error(request_id, err.error_code(), err.to_string());
+                }
+            }
+        });
+        debug!(?handle, "dispatched turn steer task");
     }
 
     pub(crate) fn dispatch_close(&mut self, request_id: String, session_key: SessionKey) {
@@ -1134,41 +1212,6 @@ async fn handle_run_command(
             );
         }
         Err(err) => relay.emit_command_error(request_id, err.error_code(), err.to_string()),
-    }
-}
-
-async fn handle_cancel_turn(
-    request_id: String,
-    turn_id: String,
-    relay: &OutboundRelay,
-    sender: Option<mpsc::UnboundedSender<SessionCommand>>,
-) {
-    let Some(sender) = sender else {
-        relay.emit_command_error(
-            request_id,
-            AgentErrorCode::SessionNotActive,
-            "no active session".to_owned(),
-        );
-        return;
-    };
-    let (reply_tx, reply_rx) = oneshot::channel();
-    if sender
-        .send(SessionCommand::CancelTurn {
-            turn_id,
-            reply: reply_tx,
-        })
-        .is_err()
-    {
-        relay.emit_command_error(
-            request_id,
-            AgentErrorCode::SessionNotActive,
-            DriverError::SessionClosed.to_string(),
-        );
-        return;
-    }
-    let outcome = reply_rx.await.unwrap_or(Err(DriverError::SessionClosed));
-    if let Err(err) = outcome {
-        relay.emit_command_error(request_id, err.error_code(), err.to_string());
     }
 }
 

@@ -29,12 +29,12 @@ use beamshift_contracts::{
     CreateManagerConversationRequest, CreateWorktreeRequest, ForkManagerContinuationKind,
     ForkManagerContinuationRequest, HarnessId, ManagerBlockDto, ManagerCatalogResponse,
     ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
-    ManagerModelDto, ManagerOwningVmDto, ManagerQueuedMessageDto, ManagerRunStatusDto,
-    ManagerStreamingTailDto, ManagerSubagentDetailResponse, ManagerSubagentDto,
-    ManagerTurnRecoveryDto, ProjectRecord, ProjectWorktreeRecord, ReasoningEffortLevel,
-    RecoverManagerTurnMode, RecoverManagerTurnRequest, SendManagerMessageRequest,
-    SendSlashCommandRequest, SlashCommandDescriptor, UpdateManagerSettingsRequest,
-    UpdateSessionWorktreeRequest,
+    ManagerModelDto, ManagerOwningVmDto, ManagerQueuedMessageDto, ManagerRunStage,
+    ManagerRunStatusDto, ManagerStreamingTailDto, ManagerSubagentDetailResponse,
+    ManagerSubagentDto, ManagerTurnRecoveryDto, MessageDeliveryMode, ProjectRecord,
+    ProjectWorktreeRecord, ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
+    SendManagerMessageRequest, SendSlashCommandRequest, SlashCommandDescriptor,
+    UpdateManagerSettingsRequest, UpdateSessionWorktreeRequest,
 };
 use leptos::html::Div;
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
@@ -55,7 +55,7 @@ use crate::client_state::{
 use crate::git_panel::{GitPanelCtx, bind_coding_session_git_context};
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
-    IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote, IconTerminal,
+    IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote, IconTerminal, IconZap,
 };
 pub(crate) use crate::manager::activity::scroll_fade;
 use crate::manager::activity::{ActivityViewer, ActivityViewerCtx};
@@ -341,7 +341,7 @@ struct ActionCtx {
     stopping_vm_ids: RwSignal<HashSet<String>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
-    sending_targets: RwSignal<HashSet<(String, ThreadTarget)>>,
+    sending_targets: RwSignal<HashMap<(String, ThreadTarget), MessageDeliveryMode>>,
     recovering_targets: RwSignal<HashMap<(String, i64), RecoverManagerTurnMode>>,
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     deleting_targets: RwSignal<HashSet<(String, i64)>>,
@@ -382,20 +382,36 @@ fn derive_project_memos(
 struct ComposerSignalsInit {
     role: ChatSurfaceRole,
     project_id: Memo<String>,
+    thread_target: RwSignal<ThreadTarget>,
+    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
     catalog: ReadSignal<Option<ManagerCatalogResponse>>,
     catalog_refreshing: ReadSignal<bool>,
     model: ManagerModelState,
     draft_text: RwSignal<String>,
-    available_commands: Memo<Vec<SlashCommandDescriptor>>,
     activity: Memo<ComposerActivity>,
     sending: Memo<bool>,
+    sending_mode: Memo<Option<MessageDeliveryMode>>,
     stopping: ReadSignal<bool>,
-    deleting_active: Memo<bool>,
+    deleting_targets: RwSignal<HashSet<(String, i64)>>,
+    transferring_targets: RwSignal<HashSet<(String, i64)>>,
     show_toast: Callback<(String, bool)>,
 }
 
 fn build_composer_signals(init: ComposerSignalsInit) -> ComposerSignals {
     let attachments = new_chat_attachments(init.role, init.project_id, init.show_toast);
+    let available_commands = derive_available_commands(
+        init.thread_target,
+        init.snapshot,
+        init.catalog,
+        init.model.harness,
+    );
+    let deleting_active = derive_conversation_busy(
+        init.project_id,
+        init.thread_target,
+        init.snapshot,
+        init.deleting_targets,
+        init.transferring_targets,
+    );
     ComposerSignals {
         catalog: init.catalog,
         catalog_refreshing: init.catalog_refreshing,
@@ -408,13 +424,14 @@ fn build_composer_signals(init: ComposerSignalsInit) -> ComposerSignals {
         quotes: RwSignal::new(Vec::new()),
         attachments,
         open_popover: RwSignal::new(ComposerPopover::None),
-        available_commands: init.available_commands,
+        available_commands,
         command_error: RwSignal::new(None),
         dismissed_slash_draft: RwSignal::new(None),
         activity: init.activity,
         sending: init.sending,
+        sending_mode: init.sending_mode,
         stopping: init.stopping,
-        deleting_active: init.deleting_active,
+        deleting_active,
     }
 }
 
@@ -433,8 +450,7 @@ struct ActionCtxInit {
 struct ActionCtxParts {
     role: ChatSurfaceRole,
     session_props: Option<CodingSessionViewProps>,
-    project_root: Memo<String>,
-    worktree_id: Memo<Option<String>>,
+    base_project_root: Memo<String>,
     thread: ThreadSignals,
     model: ManagerModelState,
     composer: ComposerSignals,
@@ -445,7 +461,7 @@ struct ActionCtxParts {
     thread_epoch: RwSignal<u64>,
     initial_worktree: WorktreeChoice,
     materializer: ManagerMaterializerCtx,
-    sending_targets: RwSignal<HashSet<(String, ThreadTarget)>>,
+    sending_targets: RwSignal<HashMap<(String, ThreadTarget), MessageDeliveryMode>>,
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     deleting_targets: RwSignal<HashSet<(String, i64)>>,
     transferring_targets: RwSignal<HashSet<(String, i64)>>,
@@ -523,10 +539,10 @@ impl ActionCtx {
         let (catalog_refreshing, set_catalog_refreshing) = signal(false);
         let (snapshot, set_snapshot) = signal(Option::<ManagerConversationResponse>::None);
         let (local_refresh, set_local_refresh) = signal(0_u64);
-        let sending_targets = RwSignal::new(HashSet::<(String, ThreadTarget)>::new());
-        let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
-        let deleting_targets = RwSignal::new(HashSet::<(String, i64)>::new());
-        let transferring_targets = RwSignal::new(HashSet::<(String, i64)>::new());
+        let sending_targets = RwSignal::new(HashMap::new());
+        let awaiting_run_snapshot = RwSignal::new(HashSet::new());
+        let deleting_targets = RwSignal::new(HashSet::new());
+        let transferring_targets = RwSignal::new(HashSet::new());
         let (stopping, set_stopping) = signal(false);
 
         let consent = use_context::<HarnessConsentCtx>();
@@ -543,14 +559,8 @@ impl ActionCtx {
         );
         let thread_target = RwSignal::new(initial_target);
         let thread_epoch = RwSignal::new(0_u64);
-        let sending = derive_sending_memo(project_id, thread_target, sending_targets);
-        let conversation_busy = derive_conversation_busy(
-            project_id,
-            thread_target,
-            snapshot,
-            deleting_targets,
-            transferring_targets,
-        );
+        let (sending, sending_mode) =
+            derive_sending_signals(project_id, thread_target, sending_targets);
         let model = ManagerModelState::new(initial_ui.chat_selection(init.role), consent);
         let draft_text = RwSignal::new(String::new());
         let dictation = ManagerDictation::new(init.voice_model, draft_text, init.show_toast);
@@ -561,30 +571,27 @@ impl ActionCtx {
             sending,
             awaiting_run_snapshot,
         );
-        let worktree_id = derive_session_worktree_id(init.role, thread.active_conversation);
-        let project_root =
-            derive_effective_project_root(base_project_root, worktree_id, init.session_props);
-        let available_commands =
-            derive_available_commands(thread_target, snapshot, catalog, model.harness);
         let composer = build_composer_signals(ComposerSignalsInit {
             role: init.role,
             project_id,
+            thread_target,
+            snapshot,
             catalog,
             catalog_refreshing,
             model,
             draft_text,
-            available_commands,
             activity: thread.activity,
             sending,
+            sending_mode,
             stopping,
-            deleting_active: conversation_busy,
+            deleting_targets,
+            transferring_targets,
             show_toast: init.show_toast,
         });
         let ctx = Self::assemble(&ActionCtxParts {
             role: init.role,
             session_props: init.session_props,
-            project_root,
-            worktree_id,
+            base_project_root,
             thread,
             model,
             composer,
@@ -620,14 +627,20 @@ impl ActionCtx {
     }
 
     fn assemble(parts: &ActionCtxParts) -> Self {
+        let (worktree_id, project_root) = derive_worktree_and_root(
+            parts.role,
+            parts.base_project_root,
+            parts.thread.active_conversation,
+            parts.session_props,
+        );
         let updating_worktree_projects = RwSignal::new(HashMap::<String, usize>::new());
         let updating_worktree =
             derive_project_counter_active(parts.thread.project_id, updating_worktree_projects);
         Self {
             role: parts.role,
             session_props: parts.session_props,
-            project_root: parts.project_root,
-            worktree_id: parts.worktree_id,
+            project_root,
+            worktree_id,
             thread: parts.thread,
             model: parts.model,
             composer: parts.composer,
@@ -1198,8 +1211,23 @@ fn ChatSessionView(
         on_inspect_subagent,
         on_stop_subagent,
     };
-    let on_withdraw_queued =
-        build_withdraw_callback(role, ctx.thread, ctx.set_local_refresh, ctx.show_toast);
+    let busy_queued_blocks = RwSignal::new(HashSet::<i64>::new());
+    let on_withdraw_queued = build_queued_action_callback(
+        QueuedAction::Withdraw,
+        role,
+        ctx.thread,
+        busy_queued_blocks,
+        ctx.set_local_refresh,
+        ctx.show_toast,
+    );
+    let on_steer_queued = build_queued_action_callback(
+        QueuedAction::Steer,
+        role,
+        ctx.thread,
+        busy_queued_blocks,
+        ctx.set_local_refresh,
+        ctx.show_toast,
+    );
     let railbar_ctx =
         ctx.build_railbar_ctx(dictation, manager_props.map(|props| props.schedules_rev));
     let owning_vm_ctx = ctx.build_owning_vm_ctx();
@@ -1257,6 +1285,14 @@ fn ChatSessionView(
                         <WaitingQueueStrip
                             messages=ctx.thread.queued_messages
                             parked_by_stop=ctx.thread.queued_parked_by_stop
+                            turn_running=is_turn_running
+                            turn_starting=Memo::new(move |_| {
+                                ctx.thread
+                                    .run_status
+                                    .with(|status| is_turn_starting(status.as_ref()))
+                            })
+                            busy_block_ids=busy_queued_blocks
+                            on_steer=on_steer_queued
                             on_withdraw=on_withdraw_queued
                         />
                     </Show>
@@ -1312,16 +1348,29 @@ fn end_worktree_update(counts: RwSignal<HashMap<String, usize>>, pid: &str) {
     });
 }
 
-fn derive_sending_memo(
+fn derive_worktree_and_root(
+    role: ChatSurfaceRole,
+    base_project_root: Memo<String>,
+    active_conversation: Memo<Option<ManagerConversationDto>>,
+    session_props: Option<CodingSessionViewProps>,
+) -> (Memo<Option<String>>, Memo<String>) {
+    let worktree_id = derive_session_worktree_id(role, active_conversation);
+    let project_root = derive_effective_project_root(base_project_root, worktree_id, session_props);
+    (worktree_id, project_root)
+}
+
+fn derive_sending_signals(
     project_id: Memo<String>,
     thread_target: RwSignal<ThreadTarget>,
-    sending_targets: RwSignal<HashSet<(String, ThreadTarget)>>,
-) -> Memo<bool> {
-    Memo::new(move |_| {
+    sending_targets: RwSignal<HashMap<(String, ThreadTarget), MessageDeliveryMode>>,
+) -> (Memo<bool>, Memo<Option<MessageDeliveryMode>>) {
+    let sending_mode = Memo::new(move |_| {
         let current_project = project_id.get();
         let current_target = thread_target.get();
-        sending_targets.with(|pending| pending.contains(&(current_project, current_target)))
-    })
+        sending_targets.with(|pending| pending.get(&(current_project, current_target)).copied())
+    });
+    let sending = Memo::new(move |_| sending_mode.get().is_some());
+    (sending, sending_mode)
 }
 
 fn apply_conversation_title_locally(
@@ -2928,9 +2977,9 @@ impl ActionCtx {
         })
     }
 
-    fn build_send_callback(&self) -> Callback<()> {
+    fn build_send_callback(&self) -> Callback<MessageDeliveryMode> {
         let ctx = *self;
-        Callback::new(move |()| {
+        Callback::new(move |delivery_mode: MessageDeliveryMode| {
             if ctx.composer.sending.get_untracked()
                 || ctx.composer.deleting_active.get_untracked()
                 || ctx.updating_worktree.get_untracked()
@@ -2997,8 +3046,11 @@ impl ActionCtx {
                 origin_thread,
                 origin_epoch,
                 target_conv_id,
-                draft,
-                quotes,
+                ComposerMessageInput {
+                    draft,
+                    quotes,
+                    delivery_mode,
+                },
             );
         })
     }
@@ -3801,8 +3853,11 @@ fn apply_deleted_conversation(
             .maybe_update(|pending| pending.remove(&(pid.to_owned(), cid)));
     }
     if !ctx.sending_targets.is_disposed() {
-        ctx.sending_targets
-            .maybe_update(|pending| pending.remove(&(pid.to_owned(), ThreadTarget::Selected(cid))));
+        ctx.sending_targets.maybe_update(|pending| {
+            pending
+                .remove(&(pid.to_owned(), ThreadTarget::Selected(cid)))
+                .is_some()
+        });
     }
     if !ctx.recovering_targets.is_disposed() {
         ctx.recovering_targets
@@ -4373,6 +4428,7 @@ fn build_send_request(
     target_conv_id: Option<i64>,
     content: String,
     attachment_ids: Vec<String>,
+    delivery_mode: MessageDeliveryMode,
 ) -> SendManagerMessageRequest {
     let harness = ctx.model.harness.get_untracked();
     let model = ctx.model.model_id.get_untracked();
@@ -4384,6 +4440,7 @@ fn build_send_request(
         model: (!model.is_empty()).then_some(model),
         reasoning_effort: (effort != ReasoningEffortLevel::Unknown).then_some(effort),
         attachment_ids,
+        delivery_mode,
     }
 }
 
@@ -4405,16 +4462,26 @@ fn build_slash_command_request(
     }
 }
 
+struct ComposerMessageInput {
+    draft: String,
+    quotes: Vec<String>,
+    delivery_mode: MessageDeliveryMode,
+}
+
 fn dispatch_message_from_composer(
     ctx: &ActionCtx,
     pid: String,
     origin_thread: ThreadTarget,
     origin_epoch: u64,
     target_conv_id: Option<i64>,
-    draft: String,
-    quotes: Vec<String>,
+    input: ComposerMessageInput,
 ) {
     let ctx = *ctx;
+    let ComposerMessageInput {
+        draft,
+        quotes,
+        delivery_mode,
+    } = input;
     let content = compose_message_content(&quotes, &draft);
     if content.trim().is_empty() && !ctx.composer.attachments.has_ready_untracked() {
         return;
@@ -4431,7 +4498,7 @@ fn dispatch_message_from_composer(
         .is_none()
         .then(|| ctx.materializer.claim_for_send(ctx.role, &pid))
         .flatten();
-    let req = build_send_request(&ctx, target_conv_id, content, attachment_ids);
+    let req = build_send_request(&ctx, target_conv_id, content, attachment_ids, delivery_mode);
     let session_worktree_fields = capture_session_worktree_fields(&ctx, target_conv_id);
     ctx.composer.draft_text.set(String::new());
     ctx.composer.quotes.set(Vec::new());
@@ -4441,8 +4508,9 @@ fn dispatch_message_from_composer(
             extras.quotes.clear();
         });
     }
-    ctx.sending_targets
-        .maybe_update(|pending| pending.insert((pid.clone(), origin_thread)));
+    ctx.sending_targets.maybe_update(|pending| {
+        pending.insert((pid.clone(), origin_thread), delivery_mode) != Some(delivery_mode)
+    });
     ctx.composer.open_popover.set(ComposerPopover::None);
     ctx.worktree_menu_open.set(false);
     spawn_local(async move {
@@ -4516,8 +4584,10 @@ fn dispatch_slash_command_from_composer(
     if let Some(key) = &origin_draft_key {
         save_chat_draft(ctx.role, &key.project_id, key.conversation_id, "");
     }
-    ctx.sending_targets
-        .maybe_update(|pending| pending.insert((pid.clone(), origin_thread)));
+    ctx.sending_targets.maybe_update(|pending| {
+        pending.insert((pid.clone(), origin_thread), MessageDeliveryMode::Queue)
+            != Some(MessageDeliveryMode::Queue)
+    });
     ctx.composer.open_popover.set(ComposerPopover::None);
     ctx.worktree_menu_open.set(false);
     spawn_local(async move {
@@ -4765,7 +4835,7 @@ fn handle_send_outcome(
     let send_key = (pid.to_owned(), origin_thread);
     if !ctx.sending_targets.is_disposed() {
         ctx.sending_targets
-            .maybe_update(|pending| pending.remove(&send_key));
+            .maybe_update(|pending| pending.remove(&send_key).is_some());
     }
     match outcome {
         Ok(conversation_id) => {
@@ -5124,20 +5194,41 @@ fn restore_failed_send_draft(
     None
 }
 
-fn build_withdraw_callback(
+#[derive(Clone, Copy)]
+enum QueuedAction {
+    Withdraw,
+    Steer,
+}
+
+fn build_queued_action_callback(
+    action: QueuedAction,
     role: ChatSurfaceRole,
     thread: ThreadSignals,
+    busy_blocks: RwSignal<HashSet<i64>>,
     set_local_refresh: WriteSignal<u64>,
     show_toast: Callback<(String, bool)>,
 ) -> Callback<i64> {
     Callback::new(move |block_id: i64| {
+        if busy_blocks.with_untracked(|set| set.contains(&block_id)) {
+            return;
+        }
         let Some(conv) = thread.active_conversation.get_untracked() else {
             return;
         };
         let pid = thread.project_id.get_untracked();
+        busy_blocks.maybe_update(|set| set.insert(block_id));
         spawn_local(async move {
-            let outcome =
-                api::withdraw_conversation_queued_message(role, &pid, conv.id, block_id).await;
+            let outcome = match action {
+                QueuedAction::Withdraw => {
+                    api::withdraw_conversation_queued_message(role, &pid, conv.id, block_id).await
+                }
+                QueuedAction::Steer => {
+                    api::steer_conversation_queued_message(role, &pid, conv.id, block_id).await
+                }
+            };
+            if !busy_blocks.is_disposed() {
+                busy_blocks.maybe_update(|set| set.remove(&block_id));
+            }
             if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
                 return;
             }
@@ -5147,6 +5238,16 @@ fn build_withdraw_callback(
                         return;
                     }
                     set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                }
+                Err(err)
+                    if matches!(action, QueuedAction::Steer)
+                        && (err.is_server_code(409, "no_active_turn")
+                            || err.is_server_code(409, "turn_starting")) =>
+                {
+                    if !set_local_refresh.is_disposed() {
+                        set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                    }
+                    show_toast.run((err.to_string(), false));
                 }
                 Err(err) => show_toast.run((err.to_string(), true)),
             }
@@ -5459,12 +5560,29 @@ fn ChatEmptyState(
     }
 }
 
+fn is_turn_starting(run_status: Option<&ManagerRunStatusDto>) -> bool {
+    run_status.is_some_and(|status| status.stage != ManagerRunStage::Working)
+}
+
 #[component]
 fn WaitingQueueStrip(
     messages: Memo<Vec<ManagerQueuedMessageDto>>,
     parked_by_stop: Memo<bool>,
+    turn_running: Memo<bool>,
+    turn_starting: Memo<bool>,
+    busy_block_ids: RwSignal<HashSet<i64>>,
+    on_steer: Callback<i64>,
     on_withdraw: Callback<i64>,
 ) -> impl IntoView {
+    let can_steer = Memo::new(move |_| turn_running.get() && !parked_by_stop.get());
+    let steer_title = move || {
+        if turn_starting.get() {
+            "Wait for turn to start"
+        } else {
+            "Steer active turn"
+        }
+    };
+
     view! {
         <div
             class="rounded-[12px] bg-surface/85 shadow-[inset_0_0_0_1px_var(--border)] px-3 py-2 flex flex-col gap-1.5"
@@ -5487,8 +5605,11 @@ fn WaitingQueueStrip(
                         let block_id = item.block_id;
                         let has_text = !item.content.trim().is_empty();
                         let has_attachments = !item.attachments.is_empty();
+                        let row_busy = Memo::new(move |_| {
+                            busy_block_ids.with(|set| set.contains(&block_id))
+                        });
                         view! {
-                            <div class="flex items-center gap-2 pl-2.5 pr-1 py-1 rounded-[8px] bg-hover text-[12.5px] text-text min-w-0">
+                            <div class="flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-[8px] bg-hover text-[12.5px] text-text min-w-0">
                                 <div class="flex-1 min-w-0 flex flex-col gap-1">
                                     {has_attachments.then(|| view! {
                                         <QueuedAttachmentBadges attachments=item.attachments />
@@ -5497,11 +5618,25 @@ fn WaitingQueueStrip(
                                         <span class="truncate">{item.content}</span>
                                     })}
                                 </div>
+                                <Show when=move || can_steer.get()>
+                                    <button
+                                        type="button"
+                                        disabled=move || row_busy.get() || turn_starting.get()
+                                        aria-label=steer_title
+                                        title=steer_title
+                                        class="h-7 px-2.5 rounded-[6px] inline-flex items-center gap-1 text-[11.5px] font-medium text-text-muted hover:bg-active hover:text-text-strong hover:shadow-[inset_0_0_0_1px_var(--border)] disabled:opacity-45 disabled:cursor-default flex-none cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                                        on:click=move |_| on_steer.run(block_id)
+                                    >
+                                        <IconZap class="!w-3 !h-3 flex-none" />
+                                        <span>"Steer"</span>
+                                    </button>
+                                </Show>
                                 <button
                                     type="button"
+                                    disabled=move || row_busy.get()
                                     aria-label="Withdraw queued message"
                                     title="Withdraw queued message"
-                                    class="w-6 h-6 rounded-[6px] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text flex-none cursor-pointer transition-colors"
+                                    class="w-7 h-7 rounded-[6px] grid place-items-center text-text-muted hover:bg-danger-bg hover:text-danger-text disabled:opacity-45 disabled:cursor-default flex-none cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                                     on:click=move |_| on_withdraw.run(block_id)
                                 >
                                     <IconClose class="!w-3 !h-3 [stroke-width:2]" />
@@ -6041,5 +6176,28 @@ mod tests {
         assert!(!is_scroll_pinned_to_bottom(-(SCROLL_PIN_THRESHOLD_PX + 1)));
         assert!(!is_scroll_pinned_to_bottom(SCROLL_PIN_THRESHOLD_PX + 1));
         assert!(!is_scroll_pinned_to_bottom(i32::MIN));
+    }
+
+    #[test]
+    fn is_turn_starting_distinguishes_startup_stages_from_working() {
+        use beamshift_contracts::{ManagerRunStage, ManagerRunStatusDto};
+
+        use super::is_turn_starting;
+
+        let preparing = ManagerRunStatusDto {
+            stage: ManagerRunStage::Preparing,
+            harness: None,
+            progress_bps: None,
+            nix: None,
+        };
+        let working = ManagerRunStatusDto {
+            stage: ManagerRunStage::Working,
+            harness: None,
+            progress_bps: None,
+            nix: None,
+        };
+        assert!(!is_turn_starting(None));
+        assert!(is_turn_starting(Some(&preparing)));
+        assert!(!is_turn_starting(Some(&working)));
     }
 }

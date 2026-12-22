@@ -872,6 +872,14 @@ pub struct UpdateSessionWorktreeResponse {
     pub conversation: ManagerConversationDto,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDeliveryMode {
+    #[default]
+    Queue,
+    Steer,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendManagerMessageRequest {
     #[serde(default)]
@@ -885,6 +893,8 @@ pub struct SendManagerMessageRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffortLevel>,
+    #[serde(default)]
+    pub delivery_mode: MessageDeliveryMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1021,10 +1031,11 @@ mod tests {
         CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, MAX_CONVERSATION_TITLE_CHARS,
         MAX_CUSTOM_MODEL_SLUG_LEN, ManagerBlockPayloadDto, ManagerConversationDto,
         ManagerConversationResponse, ManagerOwningVmDto, ManagerOwningVmState,
-        ManagerRecoveryTargetKind, ManagerTurnRecoveryDto, ReasoningEffortLevel,
-        RecoverManagerTurnMode, RecoverManagerTurnRequest, RecoverManagerTurnResponse,
-        RegenerateManagerTitleResponse, RenameManagerConversationRequest,
-        RenameManagerConversationResponse, SendSlashCommandRequest, SendSlashCommandResponse,
+        ManagerRecoveryTargetKind, ManagerTurnRecoveryDto, MessageDeliveryMode,
+        ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
+        RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
+        RenameManagerConversationRequest, RenameManagerConversationResponse,
+        SendManagerMessageRequest, SendSlashCommandRequest, SendSlashCommandResponse,
         SlashCommandDescriptor, TitleRejection, is_valid_custom_model_slug,
         normalize_auto_conversation_title, normalize_custom_model_slug,
         normalize_manual_conversation_title, normalize_slash_command_name,
@@ -1374,6 +1385,29 @@ mod tests {
         let decoded_resp: SendSlashCommandResponse =
             serde_json::from_str(&serde_json::to_string(&resp)?)?;
         assert_eq!(decoded_resp, resp);
+        Ok(())
+    }
+
+    #[test]
+    fn send_message_request_defaults_delivery_mode_to_queue_and_round_trips_steer()
+    -> Result<(), serde_json::Error> {
+        let legacy: SendManagerMessageRequest =
+            serde_json::from_str(r#"{"conversation_id":4,"content":"hello"}"#)?;
+        assert_eq!(legacy.delivery_mode, MessageDeliveryMode::Queue);
+
+        let steer_req = SendManagerMessageRequest {
+            conversation_id: Some(4),
+            content: String::from("steer now"),
+            attachment_ids: Vec::new(),
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+            delivery_mode: MessageDeliveryMode::Steer,
+        };
+        let encoded = serde_json::to_string(&steer_req)?;
+        assert!(encoded.contains(r#""delivery_mode":"steer""#));
+        let decoded: SendManagerMessageRequest = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, steer_req);
         Ok(())
     }
 }

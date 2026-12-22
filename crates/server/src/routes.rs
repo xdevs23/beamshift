@@ -464,6 +464,10 @@ fn manager_routes() -> Router<Arc<ServerContext>> {
             delete(manager_api::withdraw_queued_message),
         )
         .route(
+            "/api/projects/{id}/manager/conversations/{conv_id}/queue/{block_id}/steer",
+            post(manager_api::steer_queued_message),
+        )
+        .route(
             "/api/projects/{id}/manager/conversations/{conv_id}/board-notifications",
             put(manager_api::set_board_notifications),
         )
@@ -514,6 +518,10 @@ fn session_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/projects/{id}/sessions/conversations/{conv_id}/queue/{block_id}",
             delete(manager_api::withdraw_session_queued_message),
+        )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/queue/{block_id}/steer",
+            post(manager_api::steer_session_queued_message),
         )
         .route(
             "/api/projects/{id}/sessions/attachments",

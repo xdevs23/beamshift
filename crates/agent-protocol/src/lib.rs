@@ -44,10 +44,11 @@ pub enum AgentCapability {
     Multiplex,
     SlashCommands,
     ReconnectResume,
+    Steer,
 }
 
 impl AgentCapability {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Discover,
         Self::Session,
         Self::Fork,
@@ -55,6 +56,7 @@ impl AgentCapability {
         Self::Multiplex,
         Self::SlashCommands,
         Self::ReconnectResume,
+        Self::Steer,
     ];
 
     #[must_use]
@@ -67,6 +69,7 @@ impl AgentCapability {
             Self::Multiplex => "multiplex",
             Self::SlashCommands => "slash_commands",
             Self::ReconnectResume => "reconnect_resume",
+            Self::Steer => "steer",
         }
     }
 }
@@ -89,6 +92,7 @@ impl FromStr for AgentCapability {
             "multiplex" => Ok(Self::Multiplex),
             "slash_commands" => Ok(Self::SlashCommands),
             "reconnect_resume" => Ok(Self::ReconnectResume),
+            "steer" => Ok(Self::Steer),
             other => Err(UnknownAgentCapability {
                 raw: other.to_owned(),
             }),
@@ -257,6 +261,8 @@ pub enum AgentErrorCode {
     ForkUnsupported,
     CompactUnsupported,
     CommandUnsupported,
+    SteerUnsupported,
+    NoActiveTurn,
     Internal,
     #[serde(other)]
     Unknown,
@@ -475,6 +481,15 @@ pub enum HostToAgentd {
         session_key: SessionKey,
         turn_id: String,
     },
+    SteerTurn {
+        request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
+        turn_id: String,
+        prompt: String,
+        #[serde(default)]
+        attachments: Vec<TurnAttachment>,
+    },
     ForkSession {
         request_id: String,
         #[serde(default = "SessionKey::primary")]
@@ -520,6 +535,7 @@ impl HostToAgentd {
             | Self::RunTurn { session_key, .. }
             | Self::RunCommand { session_key, .. }
             | Self::CancelTurn { session_key, .. }
+            | Self::SteerTurn { session_key, .. }
             | Self::ForkSession { session_key, .. }
             | Self::CompactSession { session_key, .. }
             | Self::CloseSession { session_key, .. }
@@ -559,6 +575,12 @@ pub enum AgentdToHost {
         commands: Vec<SlashCommandDescriptor>,
     },
     TurnAccepted {
+        request_id: String,
+        #[serde(default = "SessionKey::primary")]
+        session_key: SessionKey,
+        turn_id: String,
+    },
+    TurnSteered {
         request_id: String,
         #[serde(default = "SessionKey::primary")]
         session_key: SessionKey,
@@ -1141,6 +1163,80 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn round_trips_steer_protocol_messages_and_capability() -> Result<(), ProtocolTestError> {
+        let primary = SessionKey::primary();
+        let sub = SessionKey::parse("subagent-9")?;
+
+        assert_eq!("steer".parse::<AgentCapability>()?, AgentCapability::Steer);
+        assert!(AgentCapability::ALL.contains(&AgentCapability::Steer));
+
+        let steer = HostToAgentd::SteerTurn {
+            request_id: String::from("steer-1"),
+            session_key: sub.clone(),
+            turn_id: String::from("turn-5"),
+            prompt: String::from("focus on tests first"),
+            attachments: vec![TurnAttachment {
+                path: String::from("/workspace/a.png"),
+                display_name: String::from("a.png"),
+                media_type: String::from("image/png"),
+                size_bytes: 128,
+            }],
+        };
+        assert_eq!(steer.session_key(), Some(&sub));
+        let decoded_steer: HostToAgentd = serde_json::from_str(&serde_json::to_string(&steer)?)?;
+        assert_eq!(decoded_steer, steer);
+
+        let minimal_steer: HostToAgentd = serde_json::from_str(
+            r#"{"type":"steer_turn","request_id":"steer-2","turn_id":"turn-5","prompt":"hi"}"#,
+        )?;
+        assert_eq!(
+            minimal_steer,
+            HostToAgentd::SteerTurn {
+                request_id: String::from("steer-2"),
+                session_key: primary.clone(),
+                turn_id: String::from("turn-5"),
+                prompt: String::from("hi"),
+                attachments: Vec::new(),
+            }
+        );
+
+        let steered = AgentdToHost::TurnSteered {
+            request_id: String::from("steer-1"),
+            session_key: sub,
+            turn_id: String::from("turn-5"),
+        };
+        let decoded_steered: AgentdToHost =
+            serde_json::from_str(&serde_json::to_string(&steered)?)?;
+        assert_eq!(decoded_steered, steered);
+
+        let minimal_steered: AgentdToHost = serde_json::from_str(
+            r#"{"type":"turn_steered","request_id":"steer-2","turn_id":"turn-5"}"#,
+        )?;
+        assert_eq!(
+            minimal_steered,
+            AgentdToHost::TurnSteered {
+                request_id: String::from("steer-2"),
+                session_key: primary,
+                turn_id: String::from("turn-5"),
+            }
+        );
+
+        for code in [
+            AgentErrorCode::SteerUnsupported,
+            AgentErrorCode::NoActiveTurn,
+        ] {
+            let err = AgentdToHost::CommandError {
+                request_id: String::from("steer-err"),
+                code,
+                message: String::from("failed"),
+            };
+            let decoded: AgentdToHost = serde_json::from_str(&serde_json::to_string(&err)?)?;
+            assert_eq!(decoded, err);
+        }
         Ok(())
     }
 }

@@ -63,7 +63,7 @@ pub use manager::{
     ManagerStreamingTailDto, ManagerSubagentDetailResponse, ManagerSubagentDto,
     ManagerSubagentListResponse, ManagerSubagentStatus, ManagerToolCategory, ManagerToolKind,
     ManagerToolPresentationDto, ManagerTransferModeWire, ManagerTurnRecoveryDto,
-    ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
+    MessageDeliveryMode, ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
     RecoverManagerTurnResponse, RegenerateManagerTitleResponse, RenameManagerConversationRequest,
     RenameManagerConversationResponse, SendManagerMessageRequest, SendManagerMessageResponse,
     SendSlashCommandRequest, SendSlashCommandResponse, SetManagerBoardNotificationsRequest,

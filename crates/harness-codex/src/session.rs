@@ -8,8 +8,8 @@ use std::sync::Arc;
 use beamshift_contracts::SlashCommandDescriptor;
 use beamshift_harness::{
     ChildProcess, DriverError, LiveSessionHandle, SessionCommand, SessionStartSpec,
-    SlashCommandRequest, StartedSession, TurnEventSink, TurnRequest, normalize_slash_command_name,
-    prepare_turn_local_images, reply_oneshot,
+    SlashCommandRequest, StartedSession, SteerTurnRequest, TurnEventSink, TurnRequest,
+    normalize_slash_command_name, prepare_turn_local_images, reply_oneshot,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -19,16 +19,16 @@ use crate::approvals::reply_to_server_request;
 use crate::compact::{CompactOperation, parse_turn_start_id};
 use crate::events::{ActiveCodexTurn, TurnNotificationOutcome};
 use crate::mcp::{CodexThreadConfig, build_thread_config};
-use crate::pending_op::PendingOperation;
+use crate::pending_op::{PendingOperation, TurnSteerTracker};
 use crate::protocol::{
     APPROVAL_POLICY_NEVER, CODEX_COMPACT_PREFIX, CodexUserInput, IncomingMessage,
     JsonRpcRequestOut, REASONING_SUMMARY_AUTO, REVIEW_COMMAND_NAME, RpcErrorPayload, RpcRequestId,
     SANDBOX_MODE_DANGER_FULL_ACCESS, SANDBOX_POLICY_DANGER_FULL_ACCESS, SANDBOX_POLICY_READ_ONLY,
     SandboxPolicyOut, SkillsListParams, ThreadCompactStartParams, ThreadForkParams,
-    TurnInterruptParams, TurnStartParams, build_review_start_params, build_skill_turn_input,
-    build_turn_input, codex_builtin_commands, format_effort, non_empty_trimmed,
-    open_initial_thread, parse_codex_skills, parse_incoming_message, query_codex_skills,
-    spawn_codex_app_server,
+    TurnInterruptParams, TurnStartParams, TurnSteerParams, build_review_start_params,
+    build_skill_turn_input, build_turn_input, codex_builtin_commands, format_effort,
+    non_empty_trimmed, open_initial_thread, parse_codex_skills, parse_incoming_message,
+    query_codex_skills, spawn_codex_app_server,
 };
 
 pub(crate) async fn start_codex_session(
@@ -78,6 +78,7 @@ pub(crate) async fn start_codex_session(
         skills_refresh_queued: false,
         next_rpc_id,
         active_turn: None,
+        orphaned_steers: TurnSteerTracker::default(),
         pending_op: None,
     };
     let task = tokio::spawn(actor.run(commands_rx));
@@ -101,6 +102,7 @@ struct CodexSessionActor {
     skills_refresh_queued: bool,
     next_rpc_id: u64,
     active_turn: Option<ActiveCodexTurn>,
+    orphaned_steers: TurnSteerTracker,
     pending_op: Option<PendingOperation>,
 }
 
@@ -193,6 +195,10 @@ impl CodexSessionActor {
                 self.cancel_turn(&turn_id, reply);
                 false
             }
+            SessionCommand::SteerTurn { request, reply } => {
+                self.steer_turn(request, reply).await;
+                false
+            }
             SessionCommand::ForkSession {
                 source_session_id,
                 target_entry_id,
@@ -210,6 +216,7 @@ impl CodexSessionActor {
             }
             SessionCommand::Close { reply } => {
                 self.fail_pending_op(DriverError::SessionClosed);
+                self.orphaned_steers.fail_all_closed();
                 if let Some(mut turn) = self.active_turn.take() {
                     turn.cancel_on_close(self.events.as_ref());
                 }
@@ -333,6 +340,9 @@ impl CodexSessionActor {
         };
 
         if let Some(codex_turn_id) = codex_turn_id {
+            if let Some(turn) = self.active_turn.as_mut() {
+                turn.steers.fail_deferred_no_active_turn();
+            }
             match self.send_turn_interrupt(codex_turn_id) {
                 Ok(rpc_id) => {
                     if let Some(turn) = self.active_turn.as_mut() {
@@ -346,6 +356,7 @@ impl CodexSessionActor {
             }
         } else if let Some(turn) = self.active_turn.as_mut() {
             turn.cancels.queue_deferred(reply);
+            turn.steers.fail_deferred_no_active_turn();
         }
     }
 
@@ -360,6 +371,102 @@ impl CodexSessionActor {
             },
         })?;
         Ok(rpc_id)
+    }
+
+    fn send_turn_steer(
+        &mut self,
+        expected_turn_id: String,
+        input: Vec<CodexUserInput>,
+    ) -> Result<u64, DriverError> {
+        let rpc_id = self.alloc_rpc_id();
+        self.child.send_json(&JsonRpcRequestOut {
+            id: rpc_id,
+            method: "turn/steer",
+            params: TurnSteerParams {
+                thread_id: self.thread_id.clone(),
+                expected_turn_id,
+                input,
+            },
+        })?;
+        Ok(rpc_id)
+    }
+
+    async fn steer_turn(
+        &mut self,
+        request: SteerTurnRequest,
+        reply: oneshot::Sender<Result<(), DriverError>>,
+    ) {
+        let can_steer = self
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.turn_id == request.turn_id && !turn.cancels.requested);
+        if !can_steer {
+            reply_oneshot(reply, Err(DriverError::NoActiveTurn));
+            return;
+        }
+        let prepared =
+            prepare_turn_local_images(Path::new(&self.spec.cwd), &request.attachments).await;
+        let input = build_turn_input(&request.prompt, prepared);
+        let Some((true, false, codex_turn_id)) = self.active_turn.as_ref().map(|turn| {
+            (
+                turn.turn_id == request.turn_id,
+                turn.cancels.requested,
+                turn.codex_turn_id.clone(),
+            )
+        }) else {
+            reply_oneshot(reply, Err(DriverError::NoActiveTurn));
+            return;
+        };
+        if let Some(expected_turn_id) = codex_turn_id {
+            match self.send_turn_steer(expected_turn_id, input) {
+                Ok(rpc_id) => {
+                    if let Some(turn) = self.active_turn.as_mut() {
+                        turn.steers.register_in_flight(rpc_id, reply);
+                    }
+                }
+                Err(err) => reply_oneshot(reply, Err(err)),
+            }
+        } else if let Some(turn) = self.active_turn.as_mut() {
+            turn.steers.queue_deferred(input, reply);
+        }
+    }
+
+    fn on_codex_turn_id_discovered(&mut self, codex_turn_id: &str) {
+        let (cancel_requested, cancel_pending) =
+            self.active_turn.as_ref().map_or((false, false), |turn| {
+                (turn.cancels.requested, turn.cancels.pending)
+            });
+        if cancel_pending {
+            self.dispatch_deferred_cancel(codex_turn_id.to_owned());
+        }
+        if cancel_requested {
+            if let Some(turn) = self.active_turn.as_mut() {
+                turn.steers.fail_deferred_no_active_turn();
+            }
+            return;
+        }
+        self.dispatch_deferred_steers(codex_turn_id);
+    }
+
+    fn dispatch_deferred_steers(&mut self, codex_turn_id: &str) {
+        let deferred = self
+            .active_turn
+            .as_mut()
+            .map(|turn| turn.steers.take_deferred())
+            .unwrap_or_default();
+        for (input, reply) in deferred {
+            match self.send_turn_steer(codex_turn_id.to_owned(), input) {
+                Ok(rpc_id) => {
+                    if let Some(turn) = self.active_turn.as_mut() {
+                        turn.steers.register_in_flight(rpc_id, reply);
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to send deferred codex turn/steer");
+                    reply_oneshot(reply, Err(err));
+                }
+            }
+        }
     }
 
     fn dispatch_deferred_cancel(&mut self, codex_turn_id: String) {
@@ -506,8 +613,18 @@ impl CodexSessionActor {
             return;
         }
 
+        if self
+            .orphaned_steers
+            .finish_steer_rpc(id, &outcome, &self.spec.harness)
+        {
+            return;
+        }
+
         if let Some(turn) = self.active_turn.as_mut()
-            && turn.cancels.finish_interrupt_rpc(id, &outcome)
+            && (turn.cancels.finish_interrupt_rpc(id, &outcome)
+                || turn
+                    .steers
+                    .finish_steer_rpc(id, &outcome, &self.spec.harness))
         {
             return;
         }
@@ -533,28 +650,26 @@ impl CodexSessionActor {
         match outcome {
             Ok(value) => {
                 let parsed_turn_id = parse_turn_start_id(&value);
-                let interrupt_id = if let Some(turn) = self.active_turn.as_mut() {
+                let discovered_id = if let Some(turn) = self.active_turn.as_mut() {
                     if turn.codex_turn_id.is_none() {
                         turn.codex_turn_id = parsed_turn_id;
                     }
-                    if turn.cancels.pending {
-                        turn.codex_turn_id.clone()
-                    } else {
-                        None
-                    }
+                    turn.codex_turn_id.clone()
                 } else {
                     None
                 };
-                if let Some(codex_turn_id) = interrupt_id {
-                    self.dispatch_deferred_cancel(codex_turn_id);
+                if let Some(codex_turn_id) = discovered_id {
+                    self.on_codex_turn_id_discovered(&codex_turn_id);
                 }
             }
             Err(err) => {
                 if let Some(mut turn) = self.active_turn.take() {
                     turn.fail(
                         format!("Codex turn failed ({}): {}", err.code, err.message),
+                        false,
                         self.events.as_ref(),
                     );
+                    turn.steers.drain_in_flight_into(&mut self.orphaned_steers);
                 }
             }
         }
@@ -628,12 +743,12 @@ impl CodexSessionActor {
         match turn.handle_notification(method, params, &self.thread_id, self.events.as_ref()) {
             TurnNotificationOutcome::Continue => {}
             TurnNotificationOutcome::TurnIdDiscovered(codex_turn_id) => {
-                if turn.cancels.pending {
-                    self.dispatch_deferred_cancel(codex_turn_id);
-                }
+                self.on_codex_turn_id_discovered(&codex_turn_id);
             }
             TurnNotificationOutcome::TurnEnded => {
-                self.active_turn = None;
+                if let Some(mut turn) = self.active_turn.take() {
+                    turn.steers.drain_in_flight_into(&mut self.orphaned_steers);
+                }
             }
         }
     }
@@ -646,8 +761,9 @@ impl CodexSessionActor {
 
     fn fail_on_process_exit(&mut self, message: String) {
         self.fail_pending_op(DriverError::SessionClosed);
+        self.orphaned_steers.fail_all_closed();
         if let Some(mut turn) = self.active_turn.take() {
-            turn.fail(message, self.events.as_ref());
+            turn.fail(message, true, self.events.as_ref());
         }
     }
 }

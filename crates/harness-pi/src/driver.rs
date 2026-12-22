@@ -13,15 +13,15 @@ use beamshift_harness::{
     BoxFuture, ChildProcess, CompactSupport, DriverError, DriverTurnEvent, ForkSupport,
     HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
     HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments,
-    SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession, TurnEventSink,
-    TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text, format_slash_command_prompt,
-    normalize_slash_commands, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
-    resolve_harness_program, validate_advertised_command,
+    SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession, SteerTurnRequest,
+    TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text,
+    format_slash_command_prompt, normalize_slash_commands, pick_preferred_effort,
+    prepare_turn_attachments, reply_oneshot, resolve_harness_program, validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
 #[cfg(feature = "terminal-session-import")]
@@ -56,6 +56,7 @@ pub const PI_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         native_session_resume: true,
         image_prompt_support: ImagePromptSupport::Always,
         loads_guest_vm_prompt_natively: false,
+        supports_mid_turn_steer: true,
     },
 };
 
@@ -156,7 +157,8 @@ struct PiImageContent {
     mime_type: String,
 }
 
-fn build_prompt_command(
+fn build_message_command(
+    kind: &'static str,
     id: String,
     prompt: &str,
     prepared: PreparedTurnAttachments,
@@ -173,10 +175,26 @@ fn build_prompt_command(
         .collect();
     PromptCommand {
         id,
-        kind: "prompt",
+        kind,
         message,
         images,
     }
+}
+
+fn build_prompt_command(
+    id: String,
+    prompt: &str,
+    prepared: PreparedTurnAttachments,
+) -> PromptCommand {
+    build_message_command("prompt", id, prompt, prepared)
+}
+
+fn build_steer_command(
+    id: String,
+    prompt: &str,
+    prepared: PreparedTurnAttachments,
+) -> PromptCommand {
+    build_message_command("steer", id, prompt, prepared)
 }
 
 #[derive(Serialize)]
@@ -746,6 +764,7 @@ async fn start_pi_session(
         current_effort: spec.reasoning_effort,
         rpc_ids,
         active_turn: None,
+        orphaned_steers: Vec::new(),
     };
     let task = tokio::spawn(actor.run(cmd_rx));
     Ok(StartedSession {
@@ -814,12 +833,47 @@ struct ActivePiToolCall {
     name: String,
 }
 
+type PendingPiSteer = (String, oneshot::Sender<Result<(), DriverError>>);
+
+fn fail_pi_steers_closed(steers: &mut Vec<PendingPiSteer>) {
+    for (_, reply) in steers.drain(..) {
+        reply_oneshot(reply, Err(DriverError::SessionClosed));
+    }
+}
+
+fn finish_pi_steer_response(steers: &mut Vec<PendingPiSteer>, incoming: &PiIncoming) -> bool {
+    let Some(resp_id) = incoming.id.as_deref() else {
+        return false;
+    };
+    let Some(pos) = steers.iter().position(|(rpc_id, _)| rpc_id == resp_id) else {
+        return false;
+    };
+    let (_, reply) = steers.swap_remove(pos);
+    if incoming.success == Some(false) {
+        let message = incoming
+            .error
+            .clone()
+            .unwrap_or_else(|| "pi steer command failed".to_owned());
+        let lower = message.to_ascii_lowercase();
+        let err = if lower.contains("not streaming") || lower.contains("no active") {
+            DriverError::NoActiveTurn
+        } else {
+            DriverError::Protocol { message }
+        };
+        reply_oneshot(reply, Err(err));
+    } else {
+        reply_oneshot(reply, Ok(()));
+    }
+    true
+}
+
 struct ActivePiTurn {
     turn_id: String,
     prompt_rpc_id: String,
     cancel_requested: bool,
     tool_calls: BTreeMap<usize, ActivePiToolCall>,
     emitted_tool_ends: Vec<String>,
+    pending_steers: Vec<PendingPiSteer>,
 }
 
 struct PiSessionActor {
@@ -834,6 +888,7 @@ struct PiSessionActor {
     current_effort: ReasoningEffortLevel,
     rpc_ids: PiRpcIdAllocator,
     active_turn: Option<ActivePiTurn>,
+    orphaned_steers: Vec<PendingPiSteer>,
 }
 
 impl PiSessionActor {
@@ -842,6 +897,10 @@ impl PiSessionActor {
             tokio::select! {
                 cmd = commands.recv() => {
                     let Some(cmd) = cmd else {
+                        fail_pi_steers_closed(&mut self.orphaned_steers);
+                        if let Some(mut turn) = self.active_turn.take() {
+                            fail_pi_steers_closed(&mut turn.pending_steers);
+                        }
                         self.child.terminate().await;
                         break;
                     };
@@ -888,6 +947,10 @@ impl PiSessionActor {
                 reply_oneshot(reply, outcome);
                 false
             }
+            SessionCommand::SteerTurn { request, reply } => {
+                self.steer_turn(request, reply).await;
+                false
+            }
             SessionCommand::ForkSession {
                 target_entry_id,
                 reply,
@@ -906,6 +969,10 @@ impl PiSessionActor {
                 false
             }
             SessionCommand::Close { reply } => {
+                fail_pi_steers_closed(&mut self.orphaned_steers);
+                if let Some(mut turn) = self.active_turn.take() {
+                    fail_pi_steers_closed(&mut turn.pending_steers);
+                }
                 self.child.terminate().await;
                 reply_oneshot(reply, Ok(()));
                 true
@@ -974,8 +1041,47 @@ impl PiSessionActor {
             cancel_requested: false,
             tool_calls: BTreeMap::new(),
             emitted_tool_ends: Vec::new(),
+            pending_steers: Vec::new(),
         });
         Ok(())
+    }
+
+    async fn steer_turn(
+        &mut self,
+        request: SteerTurnRequest,
+        reply: oneshot::Sender<Result<(), DriverError>>,
+    ) {
+        let can_steer = self
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.turn_id == request.turn_id && !turn.cancel_requested);
+        if !can_steer {
+            reply_oneshot(reply, Err(DriverError::NoActiveTurn));
+            return;
+        }
+        let prepared = prepare_turn_attachments(
+            Path::new(&self.cwd),
+            &request.attachments,
+            self.allow_inline_images,
+        )
+        .await;
+        let still_steerable = self
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.turn_id == request.turn_id && !turn.cancel_requested);
+        if !still_steerable {
+            reply_oneshot(reply, Err(DriverError::NoActiveTurn));
+            return;
+        }
+        let steer_rpc_id = self.alloc_rpc_id("steer");
+        let cmd = build_steer_command(steer_rpc_id.clone(), &request.prompt, prepared);
+        if let Err(err) = self.child.send_json(&cmd) {
+            reply_oneshot(reply, Err(err));
+            return;
+        }
+        if let Some(turn) = self.active_turn.as_mut() {
+            turn.pending_steers.push((steer_rpc_id, reply));
+        }
     }
 
     async fn start_command(&mut self, request: SlashCommandRequest) -> Result<(), DriverError> {
@@ -1001,6 +1107,7 @@ impl PiSessionActor {
             cancel_requested: false,
             tool_calls: BTreeMap::new(),
             emitted_tool_ends: Vec::new(),
+            pending_steers: Vec::new(),
         });
         Ok(())
     }
@@ -1072,7 +1179,19 @@ impl PiSessionActor {
         };
         match incoming.kind.as_str() {
             "response" => {
-                handle_pi_prompt_response(&incoming, &mut self.active_turn, self.events.as_ref());
+                if finish_pi_steer_response(&mut self.orphaned_steers, &incoming)
+                    || self.active_turn.as_mut().is_some_and(|turn| {
+                        finish_pi_steer_response(&mut turn.pending_steers, &incoming)
+                    })
+                {
+                    return;
+                }
+                handle_pi_prompt_response(
+                    &incoming,
+                    &mut self.active_turn,
+                    &mut self.orphaned_steers,
+                    self.events.as_ref(),
+                );
             }
             "extension_ui_request" => {
                 self.handle_extension_ui_request(&incoming);
@@ -1104,7 +1223,8 @@ impl PiSessionActor {
                 );
             }
             "agent_settled" => {
-                if let Some(turn) = self.active_turn.take() {
+                if let Some(mut turn) = self.active_turn.take() {
+                    self.orphaned_steers.append(&mut turn.pending_steers);
                     let cancelled = turn.cancel_requested || incoming.aborted == Some(true);
                     emit_turn_event(
                         self.events.as_ref(),
@@ -1360,7 +1480,9 @@ impl PiSessionActor {
     }
 
     fn fail_active_turn(&mut self, message: String) {
-        if let Some(turn) = self.active_turn.take() {
+        fail_pi_steers_closed(&mut self.orphaned_steers);
+        if let Some(mut turn) = self.active_turn.take() {
+            fail_pi_steers_closed(&mut turn.pending_steers);
             emit_turn_event(
                 self.events.as_ref(),
                 &turn.turn_id,
@@ -1377,6 +1499,7 @@ impl PiSessionActor {
 fn handle_pi_prompt_response(
     incoming: &PiIncoming,
     active_turn: &mut Option<ActivePiTurn>,
+    orphaned_steers: &mut Vec<PendingPiSteer>,
     events: &dyn TurnEventSink,
 ) {
     let matches_prompt = active_turn
@@ -1386,7 +1509,8 @@ fn handle_pi_prompt_response(
         return;
     }
     if incoming.success == Some(false) {
-        if let Some(turn) = active_turn.take() {
+        if let Some(mut turn) = active_turn.take() {
+            orphaned_steers.append(&mut turn.pending_steers);
             let message = incoming
                 .error
                 .clone()
@@ -1406,7 +1530,8 @@ fn handle_pi_prompt_response(
         .and_then(|data| data.disposition)
         .as_deref()
         == Some("handled");
-    if handled_immediately && let Some(turn) = active_turn.take() {
+    if handled_immediately && let Some(mut turn) = active_turn.take() {
+        orphaned_steers.append(&mut turn.pending_steers);
         emit_turn_event(
             events,
             &turn.turn_id,
@@ -1577,6 +1702,7 @@ mod tests {
             cancel_requested: false,
             tool_calls: BTreeMap::new(),
             emitted_tool_ends: Vec::new(),
+            pending_steers: Vec::new(),
         }
     }
 
@@ -1826,7 +1952,8 @@ mod tests {
         let response: PiIncoming = serde_json::from_str(
             r#"{"type":"response","id":"prompt-2","command":"prompt","success":true,"data":{"disposition":"handled"}}"#,
         )?;
-        handle_pi_prompt_response(&response, &mut active_turn, &sink);
+        let mut orphaned_steers = Vec::new();
+        handle_pi_prompt_response(&response, &mut active_turn, &mut orphaned_steers, &sink);
 
         assert!(active_turn.is_none());
         assert_eq!(
@@ -2128,6 +2255,244 @@ done
         assert!(rx2.try_recv().is_err());
         fs::remove_dir_all(&dir)?;
         assert!(matches!(err, Err(DriverError::Protocol { .. })));
+        Ok(())
+    }
+
+    fn write_fake_pi_steer_script(
+        dir: &std::path::Path,
+        wire_log: &std::path::Path,
+    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("fake-pi-steer");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"sessionId":"pi-steer-1"}}}}\n' "$id"
+      ;;
+    *'"type":"get_commands"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"commands":[]}}}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"disposition":"started"}}}}\n' "$id"
+      printf '%s\n' '{{"type":"message_update","assistantMessageEvent":{{"type":"text_start","contentIndex":0}}}}'
+      printf '%s\n' '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","contentIndex":0,"delta":"working "}}}}'
+      ;;
+    *'"type":"steer"'*'"message":"late-ack"'*)
+      printf '%s\n' '{{"type":"agent_settled","aborted":false}}'
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"disposition":"queued"}}}}\n' "$id"
+      ;;
+    *'"type":"steer"'*)
+      printf '%s\n' '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","contentIndex":0,"delta":"interleaved "}}}}'
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"disposition":"queued"}}}}\n' "$id"
+      printf '%s\n' '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","contentIndex":0,"delta":"steered"}}}}'
+      printf '%s\n' '{{"type":"message_update","assistantMessageEvent":{{"type":"text_end","contentIndex":0,"content":"working interleaved steered"}}}}'
+      printf '%s\n' '{{"type":"agent_settled","aborted":false}}'
+      ;;
+    *'"type":"abort"'*)
+      printf '%s\n' '{{"type":"agent_settled","aborted":true}}'
+      ;;
+  esac
+done
+"#,
+                wire_log.display()
+            ),
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        Ok(script)
+    }
+
+    #[tokio::test]
+    async fn steer_turn_sends_pi_steer_rpc_without_ending_turn_and_rejects_idle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::{SessionStartSpec, SteerTurnRequest, TurnRequest};
+
+        let dir = std::env::temp_dir().join(format!("beamshift-pi-steer-{}", Uuid::new_v4()));
+        let att_dir = dir.join("attachments");
+        fs::create_dir_all(&att_dir)?;
+        let wire_log = dir.join("wire.log");
+        let img_path = att_dir.join("pic.png");
+        fs::write(&img_path, b"\x89PNG\r\n\x1a\npayload")?;
+        let script = write_fake_pi_steer_script(&dir, &wire_log)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("pi")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("demo/m1"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            disable_subagents: false,
+            disable_tools: false,
+        };
+        let started = super::start_pi_session(spec, script.into_os_string(), sink, true).await?;
+
+        let idle_err = started
+            .handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-1"),
+                prompt: String::from("too early"),
+                attachments: Vec::new(),
+            })
+            .await;
+        assert!(matches!(idle_err, Err(DriverError::NoActiveTurn)));
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-1"),
+                prompt: String::from("go"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let start_ev = rx.recv().await.ok_or("missing text start")?;
+        assert!(matches!(start_ev.event, HarnessTurnEvent::TextStart { .. }));
+
+        let wrong_turn = started
+            .handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-wrong"),
+                prompt: String::from("nope"),
+                attachments: Vec::new(),
+            })
+            .await;
+        assert!(matches!(wrong_turn, Err(DriverError::NoActiveTurn)));
+
+        started
+            .handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-1"),
+                prompt: String::from("adjust plan"),
+                attachments: vec![TurnAttachment {
+                    path: img_path.display().to_string(),
+                    display_name: String::from("pic.png"),
+                    media_type: String::from("image/png"),
+                    size_bytes: 8,
+                }],
+            })
+            .await?;
+
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let done = matches!(ev.event, HarnessTurnEvent::TurnCompleted { .. });
+            events.push(ev.event);
+            if done {
+                break;
+            }
+        }
+        assert!(events.contains(&HarnessTurnEvent::TextEnd {
+            stream_id: String::from("t-1-text-0"),
+            content: String::from("working interleaved steered"),
+        }));
+        assert_eq!(
+            events.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+
+        verify_pi_late_ack_and_cancel_blocks_steer(&started.handle, &mut rx).await?;
+
+        started.handle.close().await?;
+        let wire = fs::read_to_string(&wire_log)?;
+        fs::remove_dir_all(&dir)?;
+        assert!(wire.contains(r#""type":"steer""#));
+        assert!(wire.contains(r#""message":"adjust plan""#));
+        assert!(wire.contains(r#""mimeType":"image/png""#));
+        assert!(!wire.contains("must-not-steer-after-cancel"));
+        Ok(())
+    }
+
+    async fn verify_pi_late_ack_and_cancel_blocks_steer(
+        handle: &beamshift_harness::LiveSessionHandle,
+        rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_harness::{SessionCommand, SteerTurnRequest, TurnRequest};
+        use tokio::sync::oneshot;
+
+        handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-late"),
+                prompt: String::from("go"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        assert!(matches!(
+            rx.recv().await.ok_or("missing late text start")?.event,
+            HarnessTurnEvent::TextStart { .. }
+        ));
+        handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-late"),
+                prompt: String::from("late-ack"),
+                attachments: Vec::new(),
+            })
+            .await?;
+        while let Some(ev) = rx.recv().await {
+            if matches!(
+                ev.event,
+                HarnessTurnEvent::TurnCompleted { cancelled: false }
+            ) {
+                break;
+            }
+        }
+
+        handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-cancel"),
+                prompt: String::from("go"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        assert!(matches!(
+            rx.recv().await.ok_or("missing cancel text start")?.event,
+            HarnessTurnEvent::TextStart { .. }
+        ));
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        handle
+            .commands_sender()
+            .send(SessionCommand::CancelTurn {
+                turn_id: String::from("t-cancel"),
+                reply: cancel_tx,
+            })
+            .map_err(|_| "cancel send failed")?;
+        cancel_rx.await??;
+        let blocked = handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from("t-cancel"),
+                prompt: String::from("must-not-steer-after-cancel"),
+                attachments: Vec::new(),
+            })
+            .await;
+        assert!(matches!(blocked, Err(DriverError::NoActiveTurn)));
+        while let Some(ev) = rx.recv().await {
+            if matches!(
+                ev.event,
+                HarnessTurnEvent::TurnCompleted { cancelled: true }
+            ) {
+                break;
+            }
+        }
         Ok(())
     }
 }

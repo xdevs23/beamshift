@@ -25,6 +25,7 @@ use beamshift_contracts::{
     HarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto, RecoverManagerTurnMode,
     SlashCommandDescriptor,
 };
+use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::imported_terminal_session::{
     ImportedTerminalSessionRecord, ImportedTerminalSessionStore,
@@ -69,9 +70,10 @@ use crate::title_generator::is_title_gen_session_key;
 use events::{CANCELLED_TOOL_ERROR, TurnDispatchKind, TurnStreamState};
 use prompt::{
     DirectSubagentStatus, ResolvedTurnConfig, SessionSeed, TrailingSlashCommand,
-    TrailingUserPrompt, TurnTrigger, build_turn_attachments, build_turn_prompt_for_mode,
-    detect_in_progress_turn_dispatch_kind, extract_trailing_turn_trigger,
-    extract_trailing_user_prompt, resolve_turn_config, should_use_resume_continuation,
+    TrailingUserPrompt, TurnTrigger, build_turn_attachments, build_turn_attachments_from_stored,
+    build_turn_prompt_for_mode, detect_in_progress_turn_dispatch_kind,
+    extract_trailing_turn_trigger, extract_trailing_user_prompt, resolve_turn_config,
+    should_use_resume_continuation,
 };
 use session::{
     PeerSessionOptions, PreparedPeerSession, last_substantive_block_id, native_fork_source,
@@ -86,6 +88,7 @@ struct ActiveTurnHandle {
     project_id: Option<ProjectId>,
     harness: Option<HarnessId>,
     peer_id: Option<Uuid>,
+    dispatch_kind: Option<TurnDispatchKind>,
     turn_accepted: bool,
     did_cold_boot: bool,
     run_status: Option<ManagerRunStatusDto>,
@@ -291,6 +294,12 @@ impl LiveSessionCommandsCache {
     }
 }
 
+#[derive(Default)]
+struct QueuedSteerTracker {
+    in_flight: HashSet<(ConversationId, BlockId)>,
+    deferred_wakes: HashSet<ConversationId>,
+}
+
 pub struct ManagerRunner {
     store: Arc<SqliteStore>,
     harnesses: Arc<HarnessPolicy>,
@@ -301,13 +310,14 @@ pub struct ManagerRunner {
     board_notify: Arc<Notify>,
     session: Arc<SessionActor<SqliteStore>>,
     active_turns: Arc<StdMutex<HashMap<ConversationId, ActiveTurnHandle>>>,
-    pending_wakes: StdMutex<HashSet<ConversationId>>,
+    pending_wakes: Arc<StdMutex<HashSet<ConversationId>>>,
     pending_recoveries: StdMutex<HashMap<ConversationId, PendingRecovery>>,
     background_work: StdMutex<Vec<Arc<dyn BackgroundWorkController>>>,
     vm_liveness_lock: AsyncMutex<()>,
     stop_locks: StdMutex<HashMap<ConversationId, Arc<AsyncMutex<()>>>>,
     peer_sessions: Arc<StdMutex<HashMap<Uuid, StartedPeerSession>>>,
     live_session_commands: Arc<StdMutex<LiveSessionCommandsCache>>,
+    queued_steers: Arc<StdMutex<QueuedSteerTracker>>,
     waker_tx: mpsc::UnboundedSender<ConversationId>,
     tasks: TaskTracker,
     detach_signal: CancellationToken,
@@ -325,6 +335,65 @@ pub enum StopOwningVmOutcome {
     Stopped,
     NotOwned,
     EvictionFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveSteerState {
+    Idle,
+    Starting,
+    Ready,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerActiveTurnError {
+    NoActiveTurn,
+    TurnStarting,
+    Cancelled,
+    SteerUnsupported,
+    InvalidAttachment(String),
+    Failed(String),
+}
+
+pub struct QueuedSteerGuard {
+    tracker: Arc<StdMutex<QueuedSteerTracker>>,
+    pending_wakes: Arc<StdMutex<HashSet<ConversationId>>>,
+    waker_tx: mpsc::UnboundedSender<ConversationId>,
+    key: (ConversationId, BlockId),
+}
+
+impl Drop for QueuedSteerGuard {
+    fn drop(&mut self) {
+        let should_wake = {
+            let mut tracker = lock_unpoison(&self.tracker);
+            if !tracker.in_flight.remove(&self.key) {
+                debug!(
+                    conversation_id = self.key.0.as_i64(),
+                    block_id = self.key.1.as_i64(),
+                    "queued steer in-flight key already removed"
+                );
+            }
+            let any_remaining = tracker
+                .in_flight
+                .iter()
+                .any(|(conv_id, _)| *conv_id == self.key.0);
+            !any_remaining && tracker.deferred_wakes.remove(&self.key.0)
+        };
+        if should_wake {
+            if !lock_unpoison(&self.pending_wakes).insert(self.key.0) {
+                debug!(
+                    conversation_id = self.key.0.as_i64(),
+                    "deferred wake after queued steer already pending"
+                );
+            }
+            if self.waker_tx.send(self.key.0).is_err() {
+                let removed = lock_unpoison(&self.pending_wakes).remove(&self.key.0);
+                debug!(
+                    conversation_id = self.key.0.as_i64(),
+                    removed, "manager runner wake channel closed after queued steer"
+                );
+            }
+        }
+    }
 }
 
 impl ManagerRunner {
@@ -376,13 +445,14 @@ impl ManagerRunner {
             board_notify: config.board_notify,
             session,
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
-            pending_wakes: StdMutex::new(HashSet::new()),
+            pending_wakes: Arc::new(StdMutex::new(HashSet::new())),
             pending_recoveries: StdMutex::new(HashMap::new()),
             background_work: StdMutex::new(Vec::new()),
             vm_liveness_lock: AsyncMutex::new(()),
             stop_locks: StdMutex::new(HashMap::new()),
             peer_sessions,
             live_session_commands,
+            queued_steers: Arc::new(StdMutex::new(QueuedSteerTracker::default())),
             waker_tx,
             tasks: TaskTracker::new(),
             detach_signal: CancellationToken::new(),
@@ -595,6 +665,112 @@ impl ManagerRunner {
             lock_unpoison(&self.active_turns).keys().copied().collect();
         ids.extend(lock_unpoison(&self.pending_wakes).iter().copied());
         ids.into_iter().collect()
+    }
+
+    #[must_use]
+    pub fn active_steer_state(&self, conv_id: ConversationId) -> ActiveSteerState {
+        let turns = lock_unpoison(&self.active_turns);
+        if let Some(handle) = turns.get(&conv_id) {
+            if handle.turn_accepted && handle.peer_id.is_some() && handle.dispatch_kind.is_some() {
+                ActiveSteerState::Ready
+            } else {
+                ActiveSteerState::Starting
+            }
+        } else {
+            ActiveSteerState::Idle
+        }
+    }
+
+    #[must_use]
+    pub fn try_begin_queued_steer(
+        &self,
+        conv_id: ConversationId,
+        block_id: BlockId,
+    ) -> Option<QueuedSteerGuard> {
+        let key = (conv_id, block_id);
+        let inserted = lock_unpoison(&self.queued_steers).in_flight.insert(key);
+        inserted.then(|| QueuedSteerGuard {
+            tracker: Arc::clone(&self.queued_steers),
+            pending_wakes: Arc::clone(&self.pending_wakes),
+            waker_tx: self.waker_tx.clone(),
+            key,
+        })
+    }
+
+    fn defer_if_queued_steer_in_flight(&self, conv_id: ConversationId) -> bool {
+        let mut tracker = lock_unpoison(&self.queued_steers);
+        let in_flight = tracker
+            .in_flight
+            .iter()
+            .any(|(candidate, _)| *candidate == conv_id);
+        if in_flight && !tracker.deferred_wakes.insert(conv_id) {
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                "deferred queue drain already recorded for conversation"
+            );
+        }
+        in_flight
+    }
+
+    pub async fn steer_active_turn(
+        &self,
+        conv_id: ConversationId,
+        prompt: &str,
+        attachments: &[StoredAttachment],
+    ) -> Result<(), SteerActiveTurnError> {
+        let target = {
+            let turns = lock_unpoison(&self.active_turns);
+            let Some(handle) = turns.get(&conv_id) else {
+                return Err(SteerActiveTurnError::NoActiveTurn);
+            };
+            if handle.cancel.is_cancelled() {
+                return Err(SteerActiveTurnError::Cancelled);
+            }
+            if handle.dispatch_kind == Some(TurnDispatchKind::SlashCommand) {
+                return Err(SteerActiveTurnError::SteerUnsupported);
+            }
+            if let Some(harness) = handle.harness.as_ref()
+                && !self.harnesses.supports_mid_turn_steer(harness)
+            {
+                return Err(SteerActiveTurnError::SteerUnsupported);
+            }
+            match (handle.turn_accepted, handle.peer_id, handle.dispatch_kind) {
+                (true, Some(peer_id), Some(TurnDispatchKind::Prompt)) => {
+                    Ok((peer_id, handle.turn_id.clone(), handle.cancel.clone()))
+                }
+                _ => Err(SteerActiveTurnError::TurnStarting),
+            }
+        };
+        let (peer_id, turn_id, cancel) = target?;
+        let workspace_dir = self.manager_vms.workspace_dir(conv_id);
+        let turn_attachments = build_turn_attachments_from_stored(&workspace_dir, attachments)
+            .map_err(|err| SteerActiveTurnError::InvalidAttachment(err.to_string()))?;
+        if cancel.is_cancelled() {
+            return Err(SteerActiveTurnError::Cancelled);
+        }
+        self.agentd
+            .steer_turn(
+                peer_id,
+                &SessionKey::primary(),
+                &turn_id,
+                prompt.to_owned(),
+                turn_attachments,
+                &cancel,
+            )
+            .await
+            .map_err(|err| match err {
+                AgentdBridgeError::SteerUnsupported
+                | AgentdBridgeError::CommandFailed {
+                    code: AgentErrorCode::SteerUnsupported,
+                    ..
+                } => SteerActiveTurnError::SteerUnsupported,
+                AgentdBridgeError::Cancelled => SteerActiveTurnError::Cancelled,
+                AgentdBridgeError::CommandFailed {
+                    code: AgentErrorCode::NoActiveTurn | AgentErrorCode::SessionNotActive,
+                    ..
+                } => SteerActiveTurnError::NoActiveTurn,
+                other => SteerActiveTurnError::Failed(other.to_string()),
+            })
     }
 
     pub async fn notify_background_work_changed(&self, conv_id: ConversationId) {
@@ -993,6 +1169,7 @@ impl ManagerRunner {
                         project_id: project_id.clone(),
                         harness: None,
                         peer_id: None,
+                        dispatch_kind: None,
                         turn_accepted: false,
                         did_cold_boot: false,
                         run_status: Some(preparing_session_status()),
@@ -1046,6 +1223,7 @@ impl ManagerRunner {
                         project_id: project_id.clone(),
                         harness: Some(harness),
                         peer_id: Some(peer_id),
+                        dispatch_kind: None,
                         turn_accepted: true,
                         did_cold_boot: false,
                         run_status: None,
@@ -1557,11 +1735,11 @@ impl ManagerRunner {
             source,
         })??;
 
-        let dispatch_kind = detect_in_progress_turn_dispatch_kind(&blocks);
         let after_seq = match persisted_cursor {
             Some(cursor) if cursor.turn_id == *turn_id => cursor.event_seq,
             _ => 0,
         };
+        let dispatch_kind = detect_in_progress_turn_dispatch_kind(&blocks, after_seq > 0);
         let initial_state =
             TurnStreamState::from_existing_blocks(dispatch_kind, &blocks, after_seq);
         let vm_paths = self
@@ -1713,6 +1891,7 @@ impl ManagerRunner {
                     .filter(|handle| handle.turn_id == turn_id)
                 {
                     handle.turn_id = current_turn_id.clone();
+                    handle.dispatch_kind = None;
                     handle.cancel_sent = false;
                 }
                 drop_guard.turn_id = current_turn_id.clone();
@@ -1724,6 +1903,7 @@ impl ManagerRunner {
                 .await
             {
                 Ok(setup) => {
+                    self.record_turn_dispatch_kind(conv_id, &current_turn_id, setup.dispatch_kind);
                     self.execute_reattached_turn_resume(
                         conv_id,
                         peer_id,
@@ -1802,6 +1982,17 @@ impl ManagerRunner {
                 debug!(
                     conversation_id = conv_id.as_i64(),
                     "deferring manager wake while adopted VM awaits agentd reconnect"
+                );
+                drop(stop_guard);
+                drop(stop_lock);
+                self.prune_stop_lock(conv_id);
+                return;
+            }
+            if self.defer_if_queued_steer_in_flight(conv_id) {
+                let cleared = lock_unpoison(&self.pending_wakes).remove(&conv_id);
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    cleared, "deferring manager wake while queued steer is in flight"
                 );
                 drop(stop_guard);
                 drop(stop_lock);
@@ -1928,29 +2119,30 @@ impl ManagerRunner {
 
             let stop_lock = self.conversation_stop_lock(conv_id);
             let stop_guard = stop_lock.lock().await;
-            let next_turn = if self.shutdown.is_cancelled() {
-                None
-            } else {
-                match self.session.tick_after_turn(conv_id).await {
-                    Ok(outcome) if outcome.dispatch.contains(&WorkRequest::ModelTurn) => {
-                        if self.shutdown.is_cancelled() {
-                            self.session.mark_turn_finished(conv_id).await;
+            let next_turn =
+                if self.shutdown.is_cancelled() || self.defer_if_queued_steer_in_flight(conv_id) {
+                    None
+                } else {
+                    match self.session.tick_after_turn(conv_id).await {
+                        Ok(outcome) if outcome.dispatch.contains(&WorkRequest::ModelTurn) => {
+                            if self.shutdown.is_cancelled() {
+                                self.session.mark_turn_finished(conv_id).await;
+                                None
+                            } else {
+                                Some(self.register_active_turn(conv_id).await)
+                            }
+                        }
+                        Ok(_) => None,
+                        Err(err) => {
+                            warn!(
+                                conversation_id = conv_id.as_i64(),
+                                error = &err as &dyn Error,
+                                "manager session post-turn tick failed"
+                            );
                             None
-                        } else {
-                            Some(self.register_active_turn(conv_id).await)
                         }
                     }
-                    Ok(_) => None,
-                    Err(err) => {
-                        warn!(
-                            conversation_id = conv_id.as_i64(),
-                            error = &err as &dyn Error,
-                            "manager session post-turn tick failed"
-                        );
-                        None
-                    }
-                }
-            };
+                };
             drop(stop_guard);
             drop(stop_lock);
             self.prune_stop_lock(conv_id);
@@ -2030,7 +2222,8 @@ impl ManagerRunner {
         };
 
         let peer_id = started.lease.peer_id;
-        let status_changed = mark_turn_accepted(&self.active_turns, conv_id, turn_id);
+        let status_changed =
+            mark_turn_accepted(&self.active_turns, conv_id, turn_id, started.dispatch_kind);
         if status_changed {
             push_conversation_ledger(&self.store, &self.bus, conv_id).await;
         }
@@ -2050,6 +2243,21 @@ impl ManagerRunner {
             .filter(|handle| handle.turn_id == *turn_id)
         {
             handle.harness = Some(harness);
+        }
+    }
+
+    fn record_turn_dispatch_kind(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        dispatch_kind: TurnDispatchKind,
+    ) {
+        let mut guard = lock_unpoison(&self.active_turns);
+        if let Some(handle) = guard
+            .get_mut(&conv_id)
+            .filter(|handle| handle.turn_id == *turn_id)
+        {
+            handle.dispatch_kind = Some(dispatch_kind);
         }
     }
 
@@ -3086,6 +3294,7 @@ fn mark_turn_accepted(
     active_turns: &StdMutex<HashMap<ConversationId, ActiveTurnHandle>>,
     conv_id: ConversationId,
     turn_id: &TurnId,
+    dispatch_kind: TurnDispatchKind,
 ) -> bool {
     let mut guard = lock_unpoison(active_turns);
     let Some(handle) = guard
@@ -3095,6 +3304,7 @@ fn mark_turn_accepted(
         return false;
     };
     handle.turn_accepted = true;
+    handle.dispatch_kind = Some(dispatch_kind);
     let next_status = handle.did_cold_boot.then(working_after_cold_boot_status);
     let changed = handle.run_status != next_status;
     handle.run_status = next_status;
@@ -3285,6 +3495,7 @@ mod tests {
                 project_id: Some(beamshift_core::project::ProjectId::new("proj-test")),
                 harness: None,
                 peer_id: None,
+                dispatch_kind: None,
                 turn_accepted: false,
                 did_cold_boot: false,
                 run_status: Some(preparing_session_status()),
@@ -3440,7 +3651,12 @@ mod tests {
             );
         }
 
-        assert!(mark_turn_accepted(&turns, conv_id, &turn_id));
+        assert!(mark_turn_accepted(
+            &turns,
+            conv_id,
+            &turn_id,
+            super::TurnDispatchKind::Prompt,
+        ));
         {
             let guard = beamshift_actor::lock_unpoison(&turns);
             let stored = guard
@@ -3493,7 +3709,12 @@ mod tests {
             );
         }
 
-        assert!(mark_turn_accepted(&turns, conv_id, &turn_id));
+        assert!(mark_turn_accepted(
+            &turns,
+            conv_id,
+            &turn_id,
+            super::TurnDispatchKind::Prompt,
+        ));
         {
             let guard = beamshift_actor::lock_unpoison(&turns);
             let stored = guard
@@ -4264,6 +4485,186 @@ mod tests {
         assert_eq!(fixture.store.get_manager_session(conv.id)?, None);
         assert_eq!(fixture.runner.live_session_commands(conv.id, &pi), None);
 
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steer_active_turn_tracks_lifecycle_states_and_guards_queued_promotion()
+    -> Result<(), RunnerTestError> {
+        use beamshift_actor::lock_unpoison;
+        use beamshift_core::ledger::{BlockId, LedgerStore};
+        use beamshift_core::manager_session::TurnId;
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+        use tokio::sync::watch;
+        use tokio_util::sync::CancellationToken;
+
+        let fixture = RunnerDeleteFixture::new("beamshift-runner-steer-state").await?;
+        let project_id = ProjectId::new("proj-steer-state");
+        let root = fixture.temp_dir.path.join("repo");
+        std::fs::create_dir_all(&root)?;
+        let created = fixture.store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Steer State"),
+            root_path: root.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(created.id, project_id);
+        let (conv, _) = fixture
+            .store
+            .create_conversation_with_blocks(&project_id, &[])?;
+
+        assert_eq!(
+            fixture.runner.active_steer_state(conv.id),
+            super::ActiveSteerState::Idle
+        );
+        assert_eq!(
+            fixture.runner.active_steer_state(conv.id),
+            super::ActiveSteerState::Idle
+        );
+        assert!(lock_unpoison(&fixture.runner.pending_wakes).insert(conv.id));
+        assert_eq!(
+            fixture.runner.active_steer_state(conv.id),
+            super::ActiveSteerState::Idle
+        );
+        assert_eq!(
+            fixture.runner.steer_active_turn(conv.id, "hi", &[]).await,
+            Err(super::SteerActiveTurnError::NoActiveTurn)
+        );
+        assert!(lock_unpoison(&fixture.runner.pending_wakes).remove(&conv.id));
+
+        let guard1 = fixture
+            .runner
+            .try_begin_queued_steer(conv.id, BlockId::new(10));
+        assert!(guard1.is_some());
+        assert!(
+            fixture
+                .runner
+                .try_begin_queued_steer(conv.id, BlockId::new(10))
+                .is_none()
+        );
+        assert!(fixture.runner.defer_if_queued_steer_in_flight(conv.id));
+        drop(guard1);
+        assert!(lock_unpoison(&fixture.runner.pending_wakes).remove(&conv.id));
+        assert!(
+            fixture
+                .runner
+                .try_begin_queued_steer(conv.id, BlockId::new(10))
+                .is_some()
+        );
+
+        let cancel = CancellationToken::new();
+        let (done_tx, done_rx) = watch::channel(false);
+        let turn_id = TurnId::new("turn-steer-1");
+        let inserted = lock_unpoison(&fixture.runner.active_turns)
+            .insert(
+                conv.id,
+                ActiveTurnHandle {
+                    turn_id: turn_id.clone(),
+                    project_id: Some(project_id.clone()),
+                    harness: None,
+                    peer_id: None,
+                    dispatch_kind: None,
+                    turn_accepted: false,
+                    did_cold_boot: false,
+                    run_status: None,
+                    cancel: cancel.clone(),
+                    cancel_sent: false,
+                    done_rx,
+                },
+            )
+            .is_none();
+        assert!(inserted);
+        assert_eq!(
+            fixture.runner.active_steer_state(conv.id),
+            super::ActiveSteerState::Starting
+        );
+        assert_eq!(
+            fixture
+                .runner
+                .steer_active_turn(conv.id, "too soon", &[])
+                .await,
+            Err(super::SteerActiveTurnError::TurnStarting)
+        );
+
+        drop(done_tx);
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steer_active_turn_rejects_slash_commands_and_cancelled_turns()
+    -> Result<(), RunnerTestError> {
+        use beamshift_actor::lock_unpoison;
+        use beamshift_core::ledger::LedgerStore;
+        use beamshift_core::manager_session::TurnId;
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+        use tokio::sync::watch;
+        use tokio_util::sync::CancellationToken;
+
+        let fixture = RunnerDeleteFixture::new("beamshift-runner-steer-guards").await?;
+        let project_id = ProjectId::new("proj-steer-guards");
+        let root = fixture.temp_dir.path.join("repo");
+        std::fs::create_dir_all(&root)?;
+        let created = fixture.store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Steer Guards"),
+            root_path: root.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(created.id, project_id);
+        let (conv, _) = fixture
+            .store
+            .create_conversation_with_blocks(&project_id, &[])?;
+
+        let cancel = CancellationToken::new();
+        let (done_tx, done_rx) = watch::channel(false);
+        let inserted = lock_unpoison(&fixture.runner.active_turns)
+            .insert(
+                conv.id,
+                ActiveTurnHandle {
+                    turn_id: TurnId::new("turn-steer-guard"),
+                    project_id: Some(project_id),
+                    harness: None,
+                    peer_id: Some(uuid::Uuid::new_v4()),
+                    dispatch_kind: Some(super::TurnDispatchKind::SlashCommand),
+                    turn_accepted: true,
+                    did_cold_boot: false,
+                    run_status: None,
+                    cancel: cancel.clone(),
+                    cancel_sent: false,
+                    done_rx,
+                },
+            )
+            .is_none();
+        assert!(inserted);
+
+        assert_eq!(
+            fixture
+                .runner
+                .steer_active_turn(conv.id, "no slash steer", &[])
+                .await,
+            Err(super::SteerActiveTurnError::SteerUnsupported)
+        );
+
+        {
+            let mut turns = lock_unpoison(&fixture.runner.active_turns);
+            if let Some(handle) = turns.get_mut(&conv.id) {
+                handle.dispatch_kind = Some(super::TurnDispatchKind::Prompt);
+            }
+        }
+        cancel.cancel();
+        assert_eq!(
+            fixture
+                .runner
+                .steer_active_turn(conv.id, "after cancel", &[])
+                .await,
+            Err(super::SteerActiveTurnError::Cancelled)
+        );
+
+        drop(done_tx);
         fixture.finish().await;
         Ok(())
     }

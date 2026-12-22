@@ -7,7 +7,7 @@ use beamshift_harness::TurnEventSink;
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::pending_op::TurnCancelTracker;
+use crate::pending_op::{TurnCancelTracker, TurnSteerTracker};
 use crate::protocol::non_empty_trimmed;
 use crate::streams::{OpenStreams, ReasoningMode, emit_turn_event};
 use crate::tools::{describe_tool_call, extract_tool_outcome};
@@ -29,6 +29,7 @@ pub(crate) struct ActiveCodexTurn {
     pub(crate) start_rpc_id: u64,
     pub(crate) codex_turn_id: Option<String>,
     pub(crate) cancels: TurnCancelTracker,
+    pub(crate) steers: TurnSteerTracker,
     streams: OpenStreams,
     open_tool_calls: BTreeSet<String>,
     compacted_item_ids: BTreeSet<String>,
@@ -45,6 +46,7 @@ impl ActiveCodexTurn {
             start_rpc_id,
             codex_turn_id: None,
             cancels: TurnCancelTracker::default(),
+            steers: TurnSteerTracker::default(),
             streams: OpenStreams::default(),
             open_tool_calls: BTreeSet::new(),
             compacted_item_ids: BTreeSet::new(),
@@ -190,8 +192,13 @@ impl ActiveCodexTurn {
         }
     }
 
-    pub(crate) fn fail(&mut self, message: String, events: &dyn TurnEventSink) {
-        self.cancels.finish_all(true);
+    pub(crate) fn fail(&mut self, message: String, closed: bool, events: &dyn TurnEventSink) {
+        self.cancels.finish_all(closed);
+        if closed {
+            self.steers.fail_all_closed();
+        } else {
+            self.steers.fail_deferred_no_active_turn();
+        }
         self.streams.close_all(&self.turn_id, events);
         self.close_open_tool_calls("Tool call did not complete before turn ended.", events);
         emit_turn_event(
@@ -203,6 +210,7 @@ impl ActiveCodexTurn {
 
     pub(crate) fn cancel_on_close(&mut self, events: &dyn TurnEventSink) {
         self.cancels.finish_all(false);
+        self.steers.fail_all_closed();
         self.streams.close_all(&self.turn_id, events);
         self.close_open_tool_calls("Cancelled.", events);
         emit_turn_event(
@@ -358,6 +366,7 @@ impl ActiveCodexTurn {
 
     fn finish_turn(&mut self, notif: &TurnCompletedNotification, events: &dyn TurnEventSink) {
         self.cancels.finish_all(false);
+        self.steers.fail_deferred_no_active_turn();
         self.streams.close_all(&self.turn_id, events);
         let interrupted = notif.turn.status == CodexTurnStatus::Interrupted
             || (self.cancels.requested

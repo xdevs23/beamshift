@@ -1124,4 +1124,73 @@ mod tests {
         assert!(!ratchet::evaluate(&done_conv, &after_output).fires_model_turn());
         assert!(send_admissible(&done_conv, &after_output));
     }
+
+    #[test]
+    fn mid_turn_steered_user_blocks_settle_after_reply_and_resolve_promoted_queued_records() {
+        let mut blocks = vec![
+            make_block(
+                1,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("initial prompt"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::QueuedUserMessage {
+                    content: String::from("queued-first"),
+                    attachments: Vec::new(),
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::QueuedUserMessage {
+                    content: String::from("queued-second"),
+                    attachments: Vec::new(),
+                },
+            ),
+            make_block(
+                4,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("queued-first"),
+                    queued_from: Some(BlockId::new(2)),
+                },
+            ),
+        ];
+
+        let mid_turn_conv = make_conversation(4);
+        assert!(matches!(
+            queued_state(&mid_turn_conv, &blocks),
+            QueuedState::Deliverable(records)
+                if records.len() == 1 && records[0].block_id == BlockId::new(3)
+        ));
+        assert!(ratchet::evaluate(&mid_turn_conv, &blocks).fires_model_turn());
+        assert!(!send_admissible(&mid_turn_conv, &blocks));
+
+        blocks.push(make_block(
+            5,
+            BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("incorporated steer"),
+                queued_from: None,
+            },
+        ));
+        let settled_conv = make_conversation(5);
+        let plan = ratchet::evaluate(&settled_conv, &blocks);
+        assert_eq!(
+            plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::User),
+            }
+        );
+        assert!(!plan.fires_model_turn());
+        assert!(send_admissible(&settled_conv, &blocks));
+        assert!(matches!(
+            queued_state(&settled_conv, &blocks),
+            QueuedState::Deliverable(records)
+                if records.len() == 1 && records[0].block_id == BlockId::new(3)
+        ));
+    }
 }

@@ -32,7 +32,7 @@ pub use descriptor::{
 pub use driver::{
     BoxFuture, DriverError, DriverTurnEvent, HarnessDiscovery, HarnessDriver, HarnessModel,
     LiveSessionHandle, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
-    TurnEventSink, TurnRequest, reply_oneshot,
+    SteerTurnRequest, TurnEventSink, TurnRequest, reply_oneshot,
 };
 pub use effort::{parse_effort_token, pick_preferred_effort, sort_and_dedup_efforts};
 pub use layer::{DiscoveredHarnessModels, HarnessLayer, HarnessLayerError, HarnessProbeError};

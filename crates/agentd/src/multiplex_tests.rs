@@ -132,6 +132,7 @@ const TEST_CAPS: HarnessCapabilities = HarnessCapabilities {
     native_session_resume: false,
     image_prompt_support: ImagePromptSupport::Unsupported,
     loads_guest_vm_prompt_natively: false,
+    supports_mid_turn_steer: true,
 };
 
 const MOCK_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
@@ -396,6 +397,26 @@ async fn handle_command_during_turn(
             }
             false
         }
+        SessionCommand::SteerTurn { request, reply } => {
+            if turn.turn_id == request.turn_id {
+                reply_oneshot(reply, Ok(()));
+                events.emit(DriverTurnEvent {
+                    turn_id: turn.turn_id.clone(),
+                    event: HarnessTurnEvent::TextDelta {
+                        stream_id: String::from("s1"),
+                        delta: format!("steer:{}", request.prompt),
+                    },
+                });
+            } else {
+                reply_oneshot(reply, Err(DriverError::NoActiveTurn));
+            }
+            *active_turn = Some(ActiveMockTurn {
+                turn_id: std::mem::take(&mut turn.turn_id),
+                prompt: std::mem::take(&mut turn.prompt),
+                release_rx: std::mem::replace(&mut turn.release_rx, oneshot::channel().1),
+            });
+            false
+        }
         SessionCommand::Close { reply } => {
             assert!(
                 lock_unpoison(&state.turn_releases)
@@ -474,6 +495,10 @@ async fn handle_idle_command(
         }
         SessionCommand::CancelTurn { reply, .. } => {
             reply_oneshot(reply, Ok(()));
+            false
+        }
+        SessionCommand::SteerTurn { reply, .. } => {
+            reply_oneshot(reply, Err(DriverError::NoActiveTurn));
             false
         }
         SessionCommand::ForkSession { reply, .. } => {
@@ -1709,6 +1734,207 @@ async fn starting_new_turn_preserves_unacked_completed_turn_for_resume_and_snaps
             .iter()
             .all(|entry| entry.active_turn.is_none() && entry.completed_unacked_turns.is_empty())
     );
+
+    let state = harness.shutdown().await?;
+    assert_eq!(state.live_count(), 0);
+    Ok(())
+}
+
+async fn send_steer_turn(
+    harness: &mut AgentdHarness,
+    request_id: &str,
+    session_key: &SessionKey,
+    turn_id: &str,
+    prompt: &str,
+) -> Result<(), MultiplexTestError> {
+    harness
+        .send(&HostToAgentd::SteerTurn {
+            request_id: String::from(request_id),
+            session_key: session_key.clone(),
+            turn_id: String::from(turn_id),
+            prompt: String::from(prompt),
+            attachments: Vec::new(),
+        })
+        .await
+}
+
+#[tokio::test]
+async fn steer_turn_dispatches_out_of_band_during_active_turn_and_rejects_idle()
+-> Result<(), MultiplexTestError> {
+    let mut harness = AgentdHarness::start().await?;
+    let primary = SessionKey::primary();
+    let sid = start_session_expect_ready(
+        &mut harness,
+        "start-1",
+        &primary,
+        test_spec("/work/steer", None, false)?,
+    )
+    .await?;
+    assert!(!sid.is_empty());
+
+    send_steer_turn(&mut harness, "steer-idle", &primary, "turn-1", "idle").await?;
+    recv_command_error(&mut harness, "steer-idle", AgentErrorCode::NoActiveTurn).await?;
+
+    send_run_turn(&mut harness, "run-1", &primary, "turn-1", "initial").await?;
+
+    let (mut saw_accepted, mut saw_initial_delta) = (false, false);
+    while !saw_accepted || !saw_initial_delta {
+        match harness.recv().await? {
+            AgentdToHost::TurnAccepted {
+                request_id,
+                turn_id,
+                ..
+            } => {
+                assert_eq!((request_id.as_str(), turn_id.as_str()), ("run-1", "turn-1"));
+                saw_accepted = true;
+            }
+            AgentdToHost::TurnEvent {
+                turn_id,
+                event: HarnessTurnEvent::TextDelta { delta, .. },
+                ..
+            } => {
+                assert_eq!(
+                    (turn_id.as_str(), delta.as_str()),
+                    ("turn-1", "start:initial")
+                );
+                saw_initial_delta = true;
+            }
+            _ => {
+                return Err(MultiplexTestError::Protocol(
+                    "unexpected message before steer",
+                ));
+            }
+        }
+    }
+
+    send_steer_turn(&mut harness, "steer-1", &primary, "turn-1", "pivot").await?;
+
+    let (mut saw_steered, mut saw_steer_delta) = (false, false);
+    while !saw_steered || !saw_steer_delta {
+        match harness.recv().await? {
+            AgentdToHost::TurnSteered {
+                request_id,
+                session_key,
+                turn_id,
+            } => {
+                assert_eq!(request_id, "steer-1");
+                assert_eq!(session_key, primary);
+                assert_eq!(turn_id, "turn-1");
+                saw_steered = true;
+            }
+            AgentdToHost::TurnEvent {
+                turn_id,
+                event: HarnessTurnEvent::TextDelta { delta, .. },
+                ..
+            } => {
+                assert_eq!(
+                    (turn_id.as_str(), delta.as_str()),
+                    ("turn-1", "steer:pivot")
+                );
+                saw_steer_delta = true;
+            }
+            _ => {
+                return Err(MultiplexTestError::Protocol(
+                    "unexpected message during steer",
+                ));
+            }
+        }
+    }
+
+    harness.driver_state.release_turn("turn-1")?;
+    loop {
+        if let AgentdToHost::TurnEvent {
+            event: HarnessTurnEvent::TurnCompleted { cancelled },
+            ..
+        } = harness.recv().await?
+        {
+            assert!(!cancelled);
+            break;
+        }
+    }
+
+    let state = harness.shutdown().await?;
+    assert_eq!(state.live_count(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rapid_back_to_back_steers_preserve_fifo_order() -> Result<(), MultiplexTestError> {
+    let mut harness = AgentdHarness::start().await?;
+    let primary = SessionKey::primary();
+    let sid = start_session_expect_ready(
+        &mut harness,
+        "start-fifo",
+        &primary,
+        test_spec("/work/fifo", None, false)?,
+    )
+    .await?;
+    assert!(!sid.is_empty());
+
+    send_run_turn(&mut harness, "run-fifo", &primary, "turn-fifo", "initial").await?;
+    let (mut saw_accepted, mut saw_initial) = (false, false);
+    while !saw_accepted || !saw_initial {
+        match harness.recv().await? {
+            AgentdToHost::TurnAccepted { .. } => saw_accepted = true,
+            AgentdToHost::TurnEvent {
+                event: HarnessTurnEvent::TextDelta { delta, .. },
+                ..
+            } if delta == "start:initial" => saw_initial = true,
+            _ => {
+                return Err(MultiplexTestError::Protocol(
+                    "unexpected message while starting fifo steer turn",
+                ));
+            }
+        }
+    }
+
+    let count = 12_u32;
+    for idx in 1..=count {
+        send_steer_turn(
+            &mut harness,
+            &format!("steer-{idx}"),
+            &primary,
+            "turn-fifo",
+            &format!("step-{idx}"),
+        )
+        .await?;
+    }
+
+    let mut deltas = Vec::new();
+    let mut acks = 0_u32;
+    while deltas.len() < count as usize || acks < count {
+        match harness.recv().await? {
+            AgentdToHost::TurnSteered { turn_id, .. } => {
+                assert_eq!(turn_id, "turn-fifo");
+                acks += 1;
+            }
+            AgentdToHost::TurnEvent {
+                event: HarnessTurnEvent::TextDelta { delta, .. },
+                ..
+            } => {
+                deltas.push(delta);
+            }
+            _ => {
+                return Err(MultiplexTestError::Protocol(
+                    "unexpected message during fifo steer burst",
+                ));
+            }
+        }
+    }
+
+    let expected: Vec<String> = (1..=count).map(|idx| format!("steer:step-{idx}")).collect();
+    assert_eq!(deltas, expected);
+
+    harness.driver_state.release_turn("turn-fifo")?;
+    loop {
+        if let AgentdToHost::TurnEvent {
+            event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ..
+        } = harness.recv().await?
+        {
+            break;
+        }
+    }
 
     let state = harness.shutdown().await?;
     assert_eq!(state.live_count(), 0);

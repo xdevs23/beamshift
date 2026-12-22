@@ -86,6 +86,7 @@ pub struct HarnessCapabilities {
     pub native_session_resume: bool,
     pub image_prompt_support: ImagePromptSupport,
     pub loads_guest_vm_prompt_natively: bool,
+    pub supports_mid_turn_steer: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]

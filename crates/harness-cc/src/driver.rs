@@ -13,11 +13,11 @@ use beamshift_harness::{
     BoxFuture, ChildProcess, CompactSupport, DriverError, DriverTurnEvent, ForkSupport,
     HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint,
     HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments,
-    SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession, TurnEventSink,
-    TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text, format_slash_command_prompt,
-    normalize_slash_commands, parse_effort_token, pick_preferred_effort, prepare_turn_attachments,
-    reply_oneshot, resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
-    validate_advertised_command,
+    SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession, SteerTurnRequest,
+    TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text,
+    format_slash_command_prompt, normalize_slash_commands, parse_effort_token,
+    pick_preferred_effort, prepare_turn_attachments, reply_oneshot, resolve_harness_program,
+    resolve_mcp_config_path, sort_and_dedup_efforts, validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,6 +66,7 @@ pub const CC_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
         native_session_resume: true,
         image_prompt_support: ImagePromptSupport::Always,
         loads_guest_vm_prompt_natively: false,
+        supports_mid_turn_steer: true,
     },
 };
 
@@ -217,6 +218,8 @@ struct ClaudeIncoming {
     result: Option<String>,
     #[serde(default)]
     errors: Vec<String>,
+    #[serde(default)]
+    queued_turn_count: Option<u64>,
     #[serde(default)]
     compact_metadata: Option<ClaudeCompactMetadata>,
 }
@@ -968,6 +971,11 @@ impl ClaudeSessionActor {
                 reply_oneshot(reply, outcome);
                 false
             }
+            SessionCommand::SteerTurn { request, reply } => {
+                let outcome = self.steer_turn(request).await;
+                reply_oneshot(reply, outcome);
+                false
+            }
             SessionCommand::ForkSession {
                 source_session_id,
                 target_entry_id,
@@ -1053,6 +1061,31 @@ impl ClaudeSessionActor {
             saw_stream_events: false,
         });
         Ok(())
+    }
+
+    async fn steer_turn(&mut self, request: SteerTurnRequest) -> Result<(), DriverError> {
+        let can_steer = self
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.turn_id == request.turn_id && !turn.cancel_requested);
+        if !can_steer {
+            return Err(DriverError::NoActiveTurn);
+        }
+        let prepared = prepare_turn_attachments(
+            Path::new(&self.spec.cwd),
+            &request.attachments,
+            self.allow_inline_images,
+        )
+        .await;
+        if self
+            .active_turn
+            .as_ref()
+            .is_none_or(|turn| turn.turn_id != request.turn_id || turn.cancel_requested)
+        {
+            return Err(DriverError::NoActiveTurn);
+        }
+        let user_msg = build_user_message(&request.prompt, prepared);
+        self.child.send_json(&user_msg)
     }
 
     async fn start_command(&mut self, request: SlashCommandRequest) -> Result<(), DriverError> {
@@ -1320,6 +1353,7 @@ impl ClaudeSessionActor {
                     incoming.is_error,
                     incoming.result,
                     &incoming.errors,
+                    incoming.queued_turn_count,
                 );
             }
             _ => {}
@@ -1384,12 +1418,21 @@ impl ClaudeSessionActor {
         is_error: Option<bool>,
         result: Option<String>,
         errors: &[String],
+        queued_turn_count: Option<u64>,
     ) {
+        let Some(turn) = self.active_turn.as_mut() else {
+            return;
+        };
+        let cancelled = turn.cancel_requested || subtype == Some("interrupted");
+        if is_error != Some(true) && !cancelled && queued_turn_count.unwrap_or(0) > 0 {
+            turn.flush_all(self.events.as_ref());
+            turn.saw_stream_events = false;
+            return;
+        }
         let Some(mut turn) = self.active_turn.take() else {
             return;
         };
         turn.flush_all(self.events.as_ref());
-        let cancelled = turn.cancel_requested || subtype == Some("interrupted");
         let event = if is_error == Some(true) && !cancelled {
             let message = result
                 .filter(|msg| !msg.is_empty())
@@ -2104,6 +2147,291 @@ done
             mcp_servers_file.to_str()
         );
         assert_eq!(recorded_env.as_str(), subagent_creds.to_string_lossy());
+        Ok(())
+    }
+
+    fn write_fake_claude_steer_script(
+        dir: &std::path::Path,
+        wire_log: &std::path::Path,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("fake-claude-steer");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '%s\n' '{{"type":"control_response","session_id":"cc-steer-1","response":{{"subtype":"success","request_id":"init-1","response":{{"models":[],"commands":[]}}}}}}'
+      ;;
+    *'"text":"turn-fold"'*)
+      printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":""}}}}}}'
+      printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"part1 "}}}}}}'
+      ;;
+    *'"text":"steer-fold"'*)
+      printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"part2"}}}}}}'
+      printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_stop","index":0}}}}'
+      printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"queued_turn_count":0}}'
+      ;;
+    *'"text":"turn-two-results"'*)
+      printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":""}}}}}}'
+      printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"initial"}}}}}}'
+      ;;
+    *'"text":"steer-late"'*)
+      printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_stop","index":0}}}}'
+      printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"queued_turn_count":1}}'
+      printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":""}}}}}}'
+      printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"follow-up"}}}}}}'
+      printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_stop","index":0}}}}'
+      printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"queued_turn_count":0}}'
+      ;;
+    *'"text":"turn-error-with-queued"'*)
+      printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":""}}}}}}'
+      printf '%s\n' '{{"type":"result","subtype":"error","is_error":true,"result":"api rate limit","queued_turn_count":2}}'
+      ;;
+    *'"text":"turn-cancel-check"'*)
+      printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":""}}}}}}'
+      ;;
+    *'"subtype":"interrupt"'*)
+      printf '%s\n' '{{"type":"result","subtype":"interrupted","is_error":false,"queued_turn_count":0}}'
+      ;;
+  esac
+done
+"#,
+                wire_log.display()
+            ),
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        Ok(script)
+    }
+
+    async fn collect_until_completed(
+        rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>,
+    ) -> Vec<HarnessTurnEvent> {
+        let mut out = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let done = matches!(
+                ev.event,
+                HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. }
+            );
+            out.push(ev.event);
+            if done {
+                break;
+            }
+        }
+        out
+    }
+
+    async fn run_cc_turn_and_steer(
+        handle: &beamshift_harness::LiveSessionHandle,
+        rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>,
+        turn_id: &str,
+        prompt: &str,
+        steer_prompt: &str,
+        attachments: Vec<TurnAttachment>,
+    ) -> Result<Vec<HarnessTurnEvent>, Box<dyn std::error::Error>> {
+        use beamshift_harness::{SteerTurnRequest, TurnRequest};
+
+        handle
+            .run_turn(TurnRequest {
+                turn_id: String::from(turn_id),
+                prompt: String::from(prompt),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        assert!(matches!(
+            rx.recv().await.ok_or("missing text start")?.event,
+            HarnessTurnEvent::TextStart { .. }
+        ));
+        assert!(matches!(
+            handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-other"),
+                    prompt: String::from("wrong"),
+                    attachments: Vec::new(),
+                })
+                .await,
+            Err(DriverError::NoActiveTurn)
+        ));
+        handle
+            .steer_turn(SteerTurnRequest {
+                turn_id: String::from(turn_id),
+                prompt: String::from(steer_prompt),
+                attachments,
+            })
+            .await?;
+        Ok(collect_until_completed(rx).await)
+    }
+
+    #[tokio::test]
+    async fn steer_turn_writes_user_message_handles_queued_turn_count_and_rejects_idle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::{SessionStartSpec, SteerTurnRequest};
+
+        let dir = std::env::temp_dir().join(format!("beamshift-cc-steer-{}", Uuid::new_v4()));
+        let att_dir = dir.join("attachments");
+        fs::create_dir_all(&att_dir)?;
+        let wire_log = dir.join("wire.log");
+        let img_path = att_dir.join("snap.png");
+        fs::write(&img_path, b"\x89PNG\r\n\x1a\npayload")?;
+        let script = write_fake_claude_steer_script(&dir, &wire_log)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("cc")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("claude-sonnet"),
+            reasoning_effort: ReasoningEffortLevel::High,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            disable_subagents: false,
+            disable_tools: false,
+        };
+        let started =
+            super::start_claude_session(spec, script.into_os_string(), sink, true).await?;
+
+        assert!(matches!(
+            started
+                .handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-1"),
+                    prompt: String::from("idle"),
+                    attachments: Vec::new(),
+                })
+                .await,
+            Err(DriverError::NoActiveTurn)
+        ));
+
+        let events1 = run_cc_turn_and_steer(
+            &started.handle,
+            &mut rx,
+            "t-1",
+            "turn-fold",
+            "steer-fold",
+            vec![TurnAttachment {
+                path: img_path.display().to_string(),
+                display_name: String::from("snap.png"),
+                media_type: String::from("image/png"),
+                size_bytes: 15,
+            }],
+        )
+        .await?;
+        assert!(events1.contains(&HarnessTurnEvent::TextEnd {
+            stream_id: String::from("t-1-text-0"),
+            content: String::from("part1 part2"),
+        }));
+        assert_eq!(
+            events1.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+
+        let events2 = run_cc_turn_and_steer(
+            &started.handle,
+            &mut rx,
+            "t-2",
+            "turn-two-results",
+            "steer-late",
+            Vec::new(),
+        )
+        .await?;
+        assert_eq!(
+            events2
+                .iter()
+                .filter(|ev| matches!(ev, HarnessTurnEvent::TurnCompleted { .. }))
+                .count(),
+            1
+        );
+        assert!(events2.contains(&HarnessTurnEvent::TextEnd {
+            stream_id: String::from("t-2-text-0"),
+            content: String::from("follow-up"),
+        }));
+
+        verify_cc_error_with_queued_and_cancel_blocks_steer(&started.handle, &mut rx).await?;
+
+        started.handle.close().await?;
+        let wire = fs::read_to_string(&wire_log)?;
+        fs::remove_dir_all(&dir)?;
+        assert!(wire.contains(r#""text":"steer-fold""#));
+        assert!(wire.contains(r#""media_type":"image/png""#));
+        assert!(wire.contains(r#""text":"steer-late""#));
+        assert!(!wire.contains("must-not-write-after-cancel"));
+        Ok(())
+    }
+
+    async fn verify_cc_error_with_queued_and_cancel_blocks_steer(
+        handle: &beamshift_harness::LiveSessionHandle,
+        rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_harness::{SessionCommand, SteerTurnRequest, TurnRequest};
+        use tokio::sync::oneshot;
+
+        handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-err-queued"),
+                prompt: String::from("turn-error-with-queued"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        let err_events = collect_until_completed(rx).await;
+        assert_eq!(
+            err_events.last(),
+            Some(&HarnessTurnEvent::TurnFailed {
+                message: String::from("api rate limit"),
+            })
+        );
+
+        handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-cancel"),
+                prompt: String::from("turn-cancel-check"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        assert!(matches!(
+            rx.recv().await.ok_or("missing cancel start")?.event,
+            HarnessTurnEvent::TextStart { .. }
+        ));
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        handle
+            .commands_sender()
+            .send(SessionCommand::CancelTurn {
+                turn_id: String::from("t-cancel"),
+                reply: cancel_tx,
+            })
+            .map_err(|_| "cancel send failed")?;
+        cancel_rx.await??;
+        assert!(matches!(
+            handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-cancel"),
+                    prompt: String::from("must-not-write-after-cancel"),
+                    attachments: Vec::new(),
+                })
+                .await,
+            Err(DriverError::NoActiveTurn)
+        ));
+        let cancel_events = collect_until_completed(rx).await;
+        assert_eq!(
+            cancel_events.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: true })
+        );
         Ok(())
     }
 }

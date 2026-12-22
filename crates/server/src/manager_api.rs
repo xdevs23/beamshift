@@ -17,11 +17,11 @@ use beamshift_contracts::{
     ApiErrorResponse, CreateManagerConversationRequest, CreateManagerConversationResponse,
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
     HarnessId, ImportedSessionOriginDto, ManagerCatalogResponse, ManagerConversationDto,
-    ManagerConversationResponse, ManagerConversationSettingsDto, SendManagerMessageRequest,
-    SendManagerMessageResponse, SendSlashCommandRequest, SendSlashCommandResponse,
-    SetManagerBoardNotificationsRequest, SlashCommandDescriptor, StopManagerConversationResponse,
-    TerminalSessionImportModeWire, UpdateManagerSettingsRequest, UpdateSessionWorktreeRequest,
-    UpdateSessionWorktreeResponse, normalize_slash_command_name,
+    ManagerConversationResponse, ManagerConversationSettingsDto, MessageDeliveryMode,
+    SendManagerMessageRequest, SendManagerMessageResponse, SendSlashCommandRequest,
+    SendSlashCommandResponse, SetManagerBoardNotificationsRequest, SlashCommandDescriptor,
+    StopManagerConversationResponse, TerminalSessionImportModeWire, UpdateManagerSettingsRequest,
+    UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse, normalize_slash_command_name,
 };
 use beamshift_core::access::Permission;
 use beamshift_core::attachment::StoredAttachment;
@@ -40,7 +40,7 @@ use beamshift_core::project::{Project, ProjectId, ProjectSourceKind, ProjectStor
 use beamshift_core::worktree::{WorktreeId, WorktreeStore};
 use beamshift_harness::{COMPACT_COMMAND_NAME, normalize_slash_commands};
 use beamshift_ledger::agency::ratchet::{CursorPosition, evaluate as evaluate_ratchet};
-use beamshift_ledger::agency::{queued_state, send_admissible};
+use beamshift_ledger::agency::{QueuedRecord, queued_state, send_admissible};
 use beamshift_store::{LedgerError, SqliteStore, StoreError};
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -60,7 +60,7 @@ use crate::bus::ChangeHub;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_attachments::{
     ClaimedBatch, ManagerAttachmentMaterializeError, ManagerAttachmentResolveError,
-    ManagerAttachmentStore, StagedAttachmentSurface,
+    ManagerAttachmentStore, MaterializedBatch, StagedAttachmentSurface,
 };
 use crate::manager_catalog::{
     CatalogSelectionError, catalog_response, config_block, resolve_config,
@@ -74,7 +74,7 @@ use crate::manager_records::{
     conversation_to_dto_full, conversation_to_dto_with_details, conversation_to_dto_with_worktree,
     queued_record_to_dto, stored_config_to_conversation_config, streaming_tail_to_dto,
 };
-use crate::manager_runner::ManagerRunner;
+use crate::manager_runner::{ActiveSteerState, ManagerRunner, SteerActiveTurnError};
 use crate::manager_vm::{CatalogRefreshError, ConversationDirScope, ManagerVmPool};
 use crate::routes::ServerContext;
 use crate::subagent_api::load_conversation_subagent_dtos;
@@ -139,6 +139,14 @@ pub enum ManagerApiError {
     },
     TurnAlreadyRunning {
         id: i64,
+    },
+    TurnStarting,
+    NoActiveTurn,
+    TurnCancelled,
+    SteerUnsupported,
+    SteerConfigChangeNotSupported,
+    SteerFailed {
+        message: String,
     },
     TurnNotRecoverable {
         id: i64,
@@ -283,6 +291,14 @@ impl ManagerApiError {
             Self::CommandBusy | Self::TurnAlreadyRunning { .. } => {
                 (StatusCode::CONFLICT, "turn_already_running")
             }
+            Self::TurnStarting => (StatusCode::CONFLICT, "turn_starting"),
+            Self::NoActiveTurn => (StatusCode::CONFLICT, "no_active_turn"),
+            Self::TurnCancelled => (StatusCode::CONFLICT, "turn_cancelled"),
+            Self::SteerUnsupported => (StatusCode::UNPROCESSABLE_ENTITY, "steer_unsupported"),
+            Self::SteerConfigChangeNotSupported => {
+                (StatusCode::CONFLICT, "steer_config_change_not_supported")
+            }
+            Self::SteerFailed { .. } => (StatusCode::BAD_GATEWAY, "steer_failed"),
             Self::UnknownSlashCommand { .. } => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "unknown_slash_command")
             }
@@ -436,6 +452,20 @@ impl ManagerApiError {
             Self::TurnAlreadyRunning { id } => {
                 format!("Conversation {id} already has a turn running.")
             }
+            Self::TurnStarting => String::from(
+                "The turn is still starting. Wait a moment to steer, or queue the message instead.",
+            ),
+            Self::NoActiveTurn => {
+                String::from("No active turn is running; queued message will run next.")
+            }
+            Self::TurnCancelled => String::from("The active turn was cancelled while steering."),
+            Self::SteerUnsupported => {
+                String::from("The active VM agent does not support mid-turn steering.")
+            }
+            Self::SteerConfigChangeNotSupported => String::from(
+                "Cannot change harness, model, or reasoning effort while steering an active turn. Queue the message instead.",
+            ),
+            Self::SteerFailed { message } => message.clone(),
             Self::TurnNotRecoverable { id } => format!(
                 "Conversation {id} has no failed, interrupted, or unanswered turn to recover."
             ),
@@ -1112,6 +1142,7 @@ async fn send_message_for_kind(
     conversation_id: Option<i64>,
     payload: SendManagerMessageRequest,
 ) -> Result<(StatusCode, Json<SendManagerMessageResponse>), ManagerApiError> {
+    let delivery_mode = payload.delivery_mode;
     let message_text = payload.content;
     let attachment_ids = payload.attachment_ids;
     let selection = SelectionOverride {
@@ -1119,6 +1150,32 @@ async fn send_message_for_kind(
         model: payload.model,
         reasoning_effort: payload.reasoning_effort,
     };
+
+    if delivery_mode == MessageDeliveryMode::Steer
+        && let Some(raw_conv_id) = conversation_id
+    {
+        let conv_id = ConversationId::new(raw_conv_id);
+        let steer_state = context.manager_runner.active_steer_state(conv_id);
+        if steer_state != ActiveSteerState::Idle
+            && let Some(steered_response) = try_send_direct_steer(
+                &session,
+                &context,
+                DirectSteerInput {
+                    project_id: &project_id,
+                    kind,
+                    conv_id,
+                    steer_state,
+                    message_text: &message_text,
+                    attachment_ids: &attachment_ids,
+                    selection: &selection,
+                },
+            )
+            .await?
+        {
+            return Ok((StatusCode::CREATED, Json(steered_response)));
+        }
+    }
+
     let harnesses = Arc::clone(&context.harnesses);
     let manager_attachments = Arc::clone(&context.manager_attachments);
     let manager_vms = Arc::clone(&context.manager_vms);
@@ -1153,6 +1210,129 @@ async fn send_message_for_kind(
     context.manager_runner.wake(conv_id);
 
     Ok((StatusCode::CREATED, Json(response)))
+}
+
+struct DirectSteerInput<'a> {
+    project_id: &'a ProjectId,
+    kind: ConversationKind,
+    conv_id: ConversationId,
+    steer_state: ActiveSteerState,
+    message_text: &'a str,
+    attachment_ids: &'a [String],
+    selection: &'a SelectionOverride,
+}
+
+async fn try_send_direct_steer(
+    session: &AuthenticatedSession,
+    context: &Arc<ServerContext>,
+    input: DirectSteerInput<'_>,
+) -> Result<Option<SendManagerMessageResponse>, ManagerApiError> {
+    let harnesses = Arc::clone(&context.harnesses);
+    let manager_attachments = Arc::clone(&context.manager_attachments);
+    let manager_vms = Arc::clone(&context.manager_vms);
+    let project_id_for_prep = input.project_id.clone();
+    let trimmed = input.message_text.trim().to_owned();
+    let trimmed_for_prep = trimmed.clone();
+    let attachment_ids_for_prep = input.attachment_ids.to_vec();
+    let selection_for_prep = SelectionOverride {
+        harness: input.selection.harness.clone(),
+        model: input.selection.model.clone(),
+        reasoning_effort: input.selection.reasoning_effort,
+    };
+    let conv_id = input.conv_id;
+    let kind = input.kind;
+    let steer_state = input.steer_state;
+
+    let prepared = run_storage(&context.store, move |store| {
+        prepare_direct_steer(
+            store,
+            &harnesses,
+            &manager_attachments,
+            |cid| manager_vms.workspace_dir(cid),
+            &DirectSteerInput {
+                project_id: &project_id_for_prep,
+                kind,
+                conv_id,
+                steer_state,
+                message_text: &trimmed_for_prep,
+                attachment_ids: &attachment_ids_for_prep,
+                selection: &selection_for_prep,
+            },
+        )
+    })
+    .await?;
+
+    let stored_attachments = prepared
+        .as_ref()
+        .map_or_else(Vec::new, MaterializedBatch::attachments);
+    let task_context = Arc::clone(context);
+    let task_project_id = input.project_id.clone();
+    let role_id = session.session.role_id;
+    let link_id = session.session.link_id;
+
+    tokio::spawn(async move {
+        match task_context
+            .manager_runner
+            .steer_active_turn(conv_id, &trimmed, &stored_attachments)
+            .await
+        {
+            Ok(()) => {
+                if let Some(materialized) = prepared {
+                    materialized.commit();
+                }
+                let blocks = build_user_turn_blocks(&trimmed, &stored_attachments);
+                let response = run_storage(&task_context.store, move |store| {
+                    let ids = store
+                        .append_blocks(conv_id, &blocks)
+                        .map_err(|err| ManagerApiError::from_store(&err))?;
+                    let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
+                    Ok(SendManagerMessageResponse {
+                        conversation_id: conv_id.as_i64(),
+                        block_id: block_id.as_i64(),
+                        queued: false,
+                    })
+                })
+                .await?;
+                task_context
+                    .manager_vms
+                    .record_conversation_access_binding(conv_id, role_id, Some(link_id))
+                    .await;
+                task_context.bus.push(ChangeSignal::for_project(
+                    ChangeTopic::Ledger,
+                    task_project_id,
+                ));
+                if !task_context.manager_runner.has_in_flight_turn(conv_id) {
+                    task_context.manager_runner.wake(conv_id);
+                }
+                Ok(Some(response))
+            }
+            Err(SteerActiveTurnError::NoActiveTurn) => {
+                if let Some(materialized) = prepared {
+                    materialized.rollback();
+                }
+                Ok(None)
+            }
+            Err(other) => {
+                if let Some(materialized) = prepared {
+                    materialized.rollback();
+                }
+                Err(map_steer_active_turn_error(other))
+            }
+        }
+    })
+    .await
+    .map_err(|_| ManagerApiError::Storage)?
+}
+
+fn map_steer_active_turn_error(err: SteerActiveTurnError) -> ManagerApiError {
+    match err {
+        SteerActiveTurnError::NoActiveTurn => ManagerApiError::NoActiveTurn,
+        SteerActiveTurnError::Cancelled => ManagerApiError::TurnCancelled,
+        SteerActiveTurnError::TurnStarting => ManagerApiError::TurnStarting,
+        SteerActiveTurnError::SteerUnsupported => ManagerApiError::SteerUnsupported,
+        SteerActiveTurnError::InvalidAttachment(_) => ManagerApiError::AttachmentMaterialize,
+        SteerActiveTurnError::Failed(message) => ManagerApiError::SteerFailed { message },
+    }
 }
 
 pub async fn send_command(
@@ -1756,13 +1936,133 @@ async fn withdraw_queued_message_for_kind(
     conv_id: ConversationId,
     target_block_id: BlockId,
 ) -> Result<StatusCode, ManagerApiError> {
-    run_storage(&context.store, move |store| {
+    let Some(queued_guard) = context
+        .manager_runner
+        .try_begin_queued_steer(conv_id, target_block_id)
+    else {
+        return Err(ManagerApiError::Conflict);
+    };
+    let outcome = run_storage(&context.store, move |store| {
         ensure_project_exists(store, &project_id)?;
         withdraw_queued_cas(store, &project_id, kind, conv_id, target_block_id)
     })
-    .await?;
+    .await;
+    drop(queued_guard);
+    outcome?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn steer_queued_message(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path((project_id, raw_conv_id, raw_block_id)): Path<(String, i64, i64)>,
+) -> Result<StatusCode, ManagerApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectManagerWrite, &pid)
+        .map_err(ManagerApiError::Auth)?;
+    steer_queued_message_for_kind(
+        context,
+        pid,
+        ConversationKind::Manager,
+        ConversationId::new(raw_conv_id),
+        BlockId::new(raw_block_id),
+    )
+    .await
+}
+
+pub async fn steer_session_queued_message(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path((project_id, raw_conv_id, raw_block_id)): Path<(String, i64, i64)>,
+) -> Result<StatusCode, ManagerApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectVmUse, &pid)
+        .map_err(ManagerApiError::Auth)?;
+    steer_queued_message_for_kind(
+        context,
+        pid,
+        ConversationKind::Coding,
+        ConversationId::new(raw_conv_id),
+        BlockId::new(raw_block_id),
+    )
+    .await
+}
+
+async fn steer_queued_message_for_kind(
+    context: Arc<ServerContext>,
+    project_id: ProjectId,
+    kind: ConversationKind,
+    conv_id: ConversationId,
+    target_block_id: BlockId,
+) -> Result<StatusCode, ManagerApiError> {
+    let Some(steer_guard) = context
+        .manager_runner
+        .try_begin_queued_steer(conv_id, target_block_id)
+    else {
+        return Err(ManagerApiError::QueuedNotWaiting {
+            block_id: target_block_id.as_i64(),
+        });
+    };
+
+    let harnesses = Arc::clone(&context.harnesses);
+    let project_id_for_load = project_id.clone();
+    let record = run_storage(&context.store, move |store| {
+        load_waiting_queued_record(
+            store,
+            &harnesses,
+            &project_id_for_load,
+            kind,
+            conv_id,
+            target_block_id,
+        )
+    })
+    .await?;
+
+    tokio::spawn(async move {
+        let outcome = context
+            .manager_runner
+            .steer_active_turn(conv_id, &record.content, &record.attachments)
+            .await;
+
+        match outcome {
+            Ok(()) => {
+                let project_id_for_cas = project_id.clone();
+                let materialized = run_storage(&context.store, move |store| {
+                    materialize_steered_queued_cas(
+                        store,
+                        &project_id_for_cas,
+                        kind,
+                        conv_id,
+                        target_block_id,
+                    )
+                })
+                .await;
+                context
+                    .bus
+                    .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+                drop(steer_guard);
+                if !context.manager_runner.has_in_flight_turn(conv_id) {
+                    context.manager_runner.wake(conv_id);
+                }
+                materialized?;
+                Ok(StatusCode::NO_CONTENT)
+            }
+            Err(SteerActiveTurnError::NoActiveTurn) => {
+                drop(steer_guard);
+                context.manager_runner.wake(conv_id);
+                Err(ManagerApiError::NoActiveTurn)
+            }
+            Err(other) => {
+                drop(steer_guard);
+                Err(map_steer_active_turn_error(other))
+            }
+        }
+    })
+    .await
+    .map_err(|_| ManagerApiError::Storage)?
 }
 
 pub async fn set_board_notifications(
@@ -2662,22 +2962,192 @@ fn build_fork_continuation(
 }
 
 fn build_user_turn_blocks(trimmed: &str, attachments: &[StoredAttachment]) -> Vec<NewBlock> {
-    let mut blocks = Vec::with_capacity(attachments.len() + usize::from(!trimmed.is_empty()));
+    build_user_turn_blocks_with_origin(trimmed, attachments, None)
+}
+
+fn build_user_turn_blocks_with_origin(
+    trimmed: &str,
+    attachments: &[StoredAttachment],
+    queued_from: Option<BlockRef>,
+) -> Vec<NewBlock> {
+    let include_text = !trimmed.is_empty() || (queued_from.is_some() && attachments.is_empty());
+    let mut blocks = Vec::with_capacity(attachments.len() + usize::from(include_text));
     for attachment in attachments {
         blocks.push(NewBlock::visible(BlockPayload::Attachment {
             role: Role::User,
             attachment: attachment.clone(),
-            queued_from: None,
+            queued_from,
         }));
     }
-    if !trimmed.is_empty() {
+    if include_text {
         blocks.push(NewBlock::visible(BlockPayload::Text {
             role: Role::User,
             content: trimmed.to_owned(),
-            queued_from: None,
+            queued_from,
         }));
     }
     blocks
+}
+
+fn prepare_direct_steer(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    attachments: &ManagerAttachmentStore,
+    workspace_dir_for: impl Fn(ConversationId) -> PathBuf,
+    input: &DirectSteerInput<'_>,
+) -> Result<Option<MaterializedBatch>, ManagerApiError> {
+    let trimmed = input.message_text.trim();
+    if trimmed.is_empty() && input.attachment_ids.is_empty() {
+        return Err(ManagerApiError::EmptyMessage);
+    }
+    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
+    let catalog = AllowedCatalog {
+        harnesses,
+        allowed: &allowed,
+        models: &models,
+    };
+    validate_selection_override(&catalog, input.selection)?;
+    ensure_project_exists(store, input.project_id)?;
+    drop(load_project_conversation_by_kind(
+        store,
+        input.project_id,
+        input.kind,
+        input.conv_id,
+    )?);
+    let blocks = store
+        .list_blocks(input.conv_id)
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let existing_config = active_conversation_config(&blocks);
+    let effective_harness = if input.selection.is_present() {
+        let resolved = resolve_config(
+            catalog.harnesses,
+            catalog.models,
+            existing_config.as_ref(),
+            input.selection.harness.as_ref(),
+            input.selection.model.as_deref(),
+            input.selection.reasoning_effort,
+        )
+        .map_err(ManagerApiError::InvalidSelection)?;
+        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &resolved.harness)?;
+        if let Some(active) = existing_config.as_ref()
+            && resolved != *active
+        {
+            return Err(ManagerApiError::SteerConfigChangeNotSupported);
+        }
+        Some(resolved.harness)
+    } else if let Some(active_cfg) = existing_config.as_ref() {
+        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &active_cfg.harness)?;
+        Some(active_cfg.harness.clone())
+    } else if let Some(session) = store
+        .get_manager_session(input.conv_id)
+        .map_err(|err| ManagerApiError::from_store(&err))?
+    {
+        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &session.harness)?;
+        Some(session.harness)
+    } else {
+        None
+    };
+    if let Some(harness) = effective_harness.as_ref()
+        && !harnesses.supports_mid_turn_steer(harness)
+    {
+        return Err(ManagerApiError::SteerUnsupported);
+    }
+    if input.steer_state == ActiveSteerState::Starting {
+        return Err(ManagerApiError::TurnStarting);
+    }
+    let claimed = attachments
+        .claim_batch(
+            StagedAttachmentSurface::for_conversation_kind(input.kind),
+            input.project_id,
+            input.attachment_ids,
+        )
+        .map_err(ManagerApiError::from_attachment_resolve)?;
+    if claimed.is_empty() {
+        return Ok(None);
+    }
+    let workspace_dir = workspace_dir_for(input.conv_id);
+    let materialized = claimed
+        .materialize_into_workspace(&workspace_dir)
+        .map_err(|err| ManagerApiError::from_attachment_materialize(&err))?;
+    Ok(Some(materialized))
+}
+
+fn load_waiting_queued_record(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    project_id: &ProjectId,
+    kind: ConversationKind,
+    conv_id: ConversationId,
+    target_block_id: BlockId,
+) -> Result<QueuedRecord, ManagerApiError> {
+    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
+    drop(models);
+    ensure_project_exists(store, project_id)?;
+    let conversation = load_project_conversation_by_kind(store, project_id, kind, conv_id)?;
+    let blocks = store
+        .list_blocks(conv_id)
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let effective_harness = if let Some(active_cfg) = active_conversation_config(&blocks) {
+        ensure_manager_harness_allowed(harnesses, &allowed, &active_cfg.harness)?;
+        Some(active_cfg.harness)
+    } else if let Some(session) = store
+        .get_manager_session(conv_id)
+        .map_err(|err| ManagerApiError::from_store(&err))?
+    {
+        ensure_manager_harness_allowed(harnesses, &allowed, &session.harness)?;
+        Some(session.harness)
+    } else {
+        None
+    };
+    if let Some(harness) = effective_harness.as_ref()
+        && !harnesses.supports_mid_turn_steer(harness)
+    {
+        return Err(ManagerApiError::SteerUnsupported);
+    }
+    let queued = queued_state(&conversation, &blocks);
+    if queued.is_parked_by_stop() {
+        return Err(ManagerApiError::QueuedNotWaiting {
+            block_id: target_block_id.as_i64(),
+        });
+    }
+    queued
+        .records()
+        .iter()
+        .find(|record| record.block_id == target_block_id)
+        .cloned()
+        .ok_or(ManagerApiError::QueuedNotWaiting {
+            block_id: target_block_id.as_i64(),
+        })
+}
+
+fn materialize_steered_queued_cas(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    kind: ConversationKind,
+    conv_id: ConversationId,
+    target_block_id: BlockId,
+) -> Result<(), ManagerApiError> {
+    run_conversation_cas(store, project_id, kind, conv_id, |conversation, blocks| {
+        let queued = queued_state(conversation, blocks);
+        if queued.is_parked_by_stop() {
+            return Err(ManagerApiError::QueuedNotWaiting {
+                block_id: target_block_id.as_i64(),
+            });
+        }
+        let record = queued
+            .records()
+            .iter()
+            .find(|candidate| candidate.block_id == target_block_id)
+            .ok_or(ManagerApiError::QueuedNotWaiting {
+                block_id: target_block_id.as_i64(),
+            })?;
+        let batch = build_user_turn_blocks_with_origin(
+            &record.content,
+            &record.attachments,
+            Some(BlockRef::Stored(target_block_id)),
+        );
+        Ok((observed_state(conversation, blocks), batch, ()))
+    })
 }
 
 fn append_or_queue_user_message(
@@ -3743,6 +4213,215 @@ mod send_message_attachment_tests {
             (Err(_), Err(_)) => Err(String::from("both concurrent sends failed")),
             (Ok(_), Err(_)) | (Err(_), Ok(_)) => Err(String::from("loser returned non-404 error")),
         }
+    }
+
+    fn setup_steer_conversation(
+        name: &str,
+    ) -> Result<
+        (
+            TestEnv,
+            HarnessId,
+            ConversationId,
+            beamshift_core::ledger::BlockId,
+            beamshift_core::ledger::BlockId,
+        ),
+        String,
+    > {
+        use beamshift_core::ledger::{BlockPayload, LedgerStore, NewBlock, Role};
+
+        use super::config_block;
+
+        let env = TestEnv::open(name)?;
+        let pi = HarnessId::parse("pi").map_err(|err| err.to_string())?;
+        let replaced = env
+            .store
+            .replace_harness_models_if_allowed(
+                &pi,
+                CatalogWriteGate::Unconditional,
+                &[CatalogModel {
+                    harness: pi.clone(),
+                    id: String::from("pi-fast"),
+                    name: String::from("Pi Fast"),
+                    context: None,
+                    default_effort: ReasoningEffort::Medium,
+                    supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
+                }],
+            )
+            .map_err(|err| err.to_string())?;
+        assert!(replaced);
+
+        let conv = env
+            .store
+            .create_conversation(&env.project_id)
+            .map_err(|err| err.to_string())?;
+        let initial_blocks = vec![
+            config_block(crate::manager_catalog::ConversationConfig {
+                harness: pi.clone(),
+                model: String::from("pi-fast"),
+                reasoning_effort: ReasoningEffort::Medium,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("initial"),
+                queued_from: None,
+            }),
+            NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                content: String::from("queued-a"),
+                attachments: Vec::new(),
+            }),
+            NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                content: String::from("queued-b"),
+                attachments: Vec::new(),
+            }),
+        ];
+        let ids = env
+            .store
+            .append_blocks(conv.id, &initial_blocks)
+            .map_err(|err| err.to_string())?;
+        Ok((env, pi, conv.id, ids[2], ids[3]))
+    }
+
+    #[test]
+    fn prepare_direct_steer_enforces_turn_state_and_config_invariants() -> Result<(), String> {
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_core::ledger::ConversationKind;
+
+        use super::{
+            ActiveSteerState, DirectSteerInput, ManagerApiError, SelectionOverride,
+            prepare_direct_steer,
+        };
+
+        let (env, pi, conv_id, _, _) = setup_steer_conversation("steer-prep")?;
+        let same_selection = SelectionOverride {
+            harness: Some(pi.clone()),
+            model: Some(String::from("pi-fast")),
+            reasoning_effort: Some(ReasoningEffortLevel::Medium),
+        };
+        let prepared_ok = prepare_direct_steer(
+            &env.store,
+            &env.harnesses,
+            &env.attachments,
+            |cid| env.workspace_dir(cid),
+            &DirectSteerInput {
+                project_id: &env.project_id,
+                kind: ConversationKind::Manager,
+                conv_id,
+                steer_state: ActiveSteerState::Ready,
+                message_text: "steer prompt",
+                attachment_ids: &[],
+                selection: &same_selection,
+            },
+        )
+        .map_err(|err| format!("unexpected direct steer prep error: {err:?}"))?;
+        assert!(prepared_ok.is_none());
+
+        let starting_err = prepare_direct_steer(
+            &env.store,
+            &env.harnesses,
+            &env.attachments,
+            |cid| env.workspace_dir(cid),
+            &DirectSteerInput {
+                project_id: &env.project_id,
+                kind: ConversationKind::Manager,
+                conv_id,
+                steer_state: ActiveSteerState::Starting,
+                message_text: "steer prompt",
+                attachment_ids: &[],
+                selection: &same_selection,
+            },
+        );
+        assert!(matches!(starting_err, Err(ManagerApiError::TurnStarting)));
+
+        let changed_effort = SelectionOverride {
+            harness: Some(pi),
+            model: Some(String::from("pi-fast")),
+            reasoning_effort: Some(ReasoningEffortLevel::High),
+        };
+        let config_change_err = prepare_direct_steer(
+            &env.store,
+            &env.harnesses,
+            &env.attachments,
+            |cid| env.workspace_dir(cid),
+            &DirectSteerInput {
+                project_id: &env.project_id,
+                kind: ConversationKind::Manager,
+                conv_id,
+                steer_state: ActiveSteerState::Ready,
+                message_text: "steer prompt",
+                attachment_ids: &[],
+                selection: &changed_effort,
+            },
+        );
+        assert!(matches!(
+            config_change_err,
+            Err(ManagerApiError::SteerConfigChangeNotSupported)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn materialize_steered_queued_cas_resolves_only_promoted_record() -> Result<(), String> {
+        use beamshift_core::ledger::{BlockPayload, ConversationKind, LedgerStore, Role};
+        use beamshift_ledger::agency::queued_state;
+
+        use super::{ManagerApiError, load_waiting_queued_record, materialize_steered_queued_cas};
+
+        let (env, _, conv_id, first_queued_id, second_queued_id) =
+            setup_steer_conversation("steer-queued")?;
+
+        let waiting = load_waiting_queued_record(
+            &env.store,
+            &env.harnesses,
+            &env.project_id,
+            ConversationKind::Manager,
+            conv_id,
+            first_queued_id,
+        )
+        .map_err(|err| format!("unexpected load waiting error: {err:?}"))?;
+        assert_eq!(waiting.content, "queued-a");
+
+        materialize_steered_queued_cas(
+            &env.store,
+            &env.project_id,
+            ConversationKind::Manager,
+            conv_id,
+            first_queued_id,
+        )
+        .map_err(|err| format!("unexpected materialize steer error: {err:?}"))?;
+
+        let duplicate_err = materialize_steered_queued_cas(
+            &env.store,
+            &env.project_id,
+            ConversationKind::Manager,
+            conv_id,
+            first_queued_id,
+        );
+        assert!(matches!(
+            duplicate_err,
+            Err(ManagerApiError::QueuedNotWaiting { .. })
+        ));
+
+        let reloaded = env
+            .store
+            .get_conversation(conv_id)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| String::from("missing conversation"))?;
+        let blocks = env
+            .store
+            .list_blocks(conv_id)
+            .map_err(|err| err.to_string())?;
+        let remaining = queued_state(&reloaded, &blocks);
+        assert_eq!(remaining.records().len(), 1);
+        assert_eq!(remaining.records()[0].block_id, second_queued_id);
+        assert!(matches!(
+            blocks.last().map(|block| &block.payload),
+            Some(BlockPayload::Text {
+                role: Role::User,
+                content,
+                queued_from: Some(id),
+            }) if content == "queued-a" && *id == first_queued_id
+        ));
+        Ok(())
     }
 }
 
@@ -6567,6 +7246,7 @@ mod session_routes_tests {
     struct SessionRouteFixture {
         dir: TempDirGuard,
         store: Arc<SqliteStore>,
+        manager_runner: Arc<ManagerRunner>,
         guest_credentials: Arc<GuestCredentials>,
         shutdown: CancellationToken,
         mem_tx: watch::Sender<Option<crate::dashboard::HostMemorySample>>,
@@ -6768,6 +7448,7 @@ mod session_routes_tests {
             let parts =
                 build_test_server_context(&dir.path, Arc::clone(&store), daemon, shutdown.clone())
                     .await?;
+            let manager_runner = Arc::clone(&parts.context.manager_runner);
             let app = build_router(parts.context);
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
@@ -6781,6 +7462,7 @@ mod session_routes_tests {
             Ok(Self {
                 dir,
                 store,
+                manager_runner,
                 guest_credentials: parts.guest_credentials,
                 shutdown,
                 mem_tx: parts.mem_tx,
@@ -7535,6 +8217,7 @@ mod session_routes_tests {
                 native_session_resume: true,
                 image_prompt_support: ImagePromptSupport::Always,
                 loads_guest_vm_prompt_natively: false,
+                supports_mid_turn_steer: true,
             },
         };
 
@@ -7598,6 +8281,97 @@ mod session_routes_tests {
             err.message(),
             "Command '/compact' does not accept arguments on this harness"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn withdraw_rejected_while_queued_steer_in_flight_and_cancelled_steer_maps_without_fallback()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_core::ledger::{BlockPayload, ConversationKind, LedgerStore, NewBlock, Role};
+
+        use crate::manager_runner::SteerActiveTurnError;
+
+        let fx = SessionRouteFixture::new("beamshift-http-steer-invariants").await?;
+        let (project, _) = fx.create_managed_project("proj-steer-inv", "main")?;
+        let conv =
+            fx.store
+                .create_conversation_for_kind(&project.id, ConversationKind::Manager, None)?;
+        let ids = fx.store.append_blocks(
+            conv.id,
+            &[
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("initial"),
+                    queued_from: None,
+                }),
+                NewBlock::hidden(BlockPayload::QueuedUserMessage {
+                    content: String::from("queued-one"),
+                    attachments: Vec::new(),
+                }),
+            ],
+        )?;
+        let queued_block_id = ids[1];
+
+        let guard = fx
+            .manager_runner
+            .try_begin_queued_steer(conv.id, queued_block_id);
+        assert!(guard.is_some());
+
+        let (conflict_status, _) = fx
+            .request(
+                "DELETE",
+                &format!(
+                    "/api/projects/{}/manager/conversations/{}/queue/{}",
+                    project.id.as_str(),
+                    conv.id.as_i64(),
+                    queued_block_id.as_i64()
+                ),
+                None,
+            )
+            .await?;
+        assert_eq!(conflict_status, StatusCode::CONFLICT);
+
+        drop(guard);
+
+        let (no_turn_status, no_turn_body) = fx
+            .request(
+                "POST",
+                &format!(
+                    "/api/projects/{}/manager/conversations/{}/queue/{}/steer",
+                    project.id.as_str(),
+                    conv.id.as_i64(),
+                    queued_block_id.as_i64()
+                ),
+                None,
+            )
+            .await?;
+        assert_eq!(no_turn_status, StatusCode::CONFLICT);
+        assert!(no_turn_body.contains("no_active_turn"));
+
+        let (ok_status, _) = fx
+            .request(
+                "DELETE",
+                &format!(
+                    "/api/projects/{}/manager/conversations/{}/queue/{}",
+                    project.id.as_str(),
+                    conv.id.as_i64(),
+                    queued_block_id.as_i64()
+                ),
+                None,
+            )
+            .await?;
+        assert_eq!(ok_status, StatusCode::NO_CONTENT);
+
+        assert!(matches!(
+            super::map_steer_active_turn_error(SteerActiveTurnError::Cancelled),
+            super::ManagerApiError::TurnCancelled
+        ));
+        assert_eq!(
+            super::ManagerApiError::TurnCancelled.status_and_code(),
+            (StatusCode::CONFLICT, "turn_cancelled")
+        );
+
+        fx.finish().await;
         Ok(())
     }
 }

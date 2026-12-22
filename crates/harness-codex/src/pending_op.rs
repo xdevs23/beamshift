@@ -1,14 +1,117 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_harness::{DriverError, reply_oneshot};
+use beamshift_harness::{DriverError, HarnessId, reply_oneshot};
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tracing::warn;
 
 use crate::compact::CompactOperation;
-use crate::protocol::{RpcErrorPayload, RpcRequestId, ThreadEnvelopeResponse, non_empty_trimmed};
+use crate::protocol::{
+    CodexUserInput, RpcErrorPayload, RpcRequestId, ThreadEnvelopeResponse, non_empty_trimmed,
+};
 
 type CancelReply = oneshot::Sender<Result<(), DriverError>>;
+type SteerReply = oneshot::Sender<Result<(), DriverError>>;
+
+struct DeferredSteer {
+    input: Vec<CodexUserInput>,
+    reply: SteerReply,
+}
+
+struct PendingSteer {
+    rpc_id: u64,
+    reply: SteerReply,
+}
+
+#[derive(Default)]
+pub(crate) struct TurnSteerTracker {
+    deferred: Vec<DeferredSteer>,
+    in_flight: Vec<PendingSteer>,
+}
+
+impl TurnSteerTracker {
+    pub(crate) fn queue_deferred(&mut self, input: Vec<CodexUserInput>, reply: SteerReply) {
+        self.deferred.push(DeferredSteer { input, reply });
+    }
+
+    pub(crate) fn register_in_flight(&mut self, rpc_id: u64, reply: SteerReply) {
+        self.in_flight.push(PendingSteer { rpc_id, reply });
+    }
+
+    pub(crate) fn take_deferred(&mut self) -> Vec<(Vec<CodexUserInput>, SteerReply)> {
+        std::mem::take(&mut self.deferred)
+            .into_iter()
+            .map(|entry| (entry.input, entry.reply))
+            .collect()
+    }
+
+    pub(crate) fn finish_steer_rpc(
+        &mut self,
+        id: &RpcRequestId,
+        outcome: &Result<Value, RpcErrorPayload>,
+        harness: &HarnessId,
+    ) -> bool {
+        let Some(position) = self
+            .in_flight
+            .iter()
+            .position(|entry| id.matches_u64(entry.rpc_id))
+        else {
+            return false;
+        };
+        let pending = self.in_flight.swap_remove(position);
+        match outcome {
+            Ok(_) => reply_oneshot(pending.reply, Ok(())),
+            Err(err) => {
+                warn!(
+                    code = err.code,
+                    message = %err.message,
+                    "codex turn/steer rpc failed"
+                );
+                let lower = err.message.to_ascii_lowercase();
+                let mapped = if lower.contains("non_steerable_review")
+                    || lower.contains("non_steerable_compact")
+                    || lower.contains("cannot steer")
+                {
+                    DriverError::SteerUnsupported {
+                        harness: harness.clone(),
+                        reason: "active codex turn does not accept steering",
+                    }
+                } else if lower.contains("expected active turn id")
+                    || lower.contains("no_active_turn")
+                    || lower.contains("no active turn")
+                    || lower.contains("expected_turn_mismatch")
+                {
+                    DriverError::NoActiveTurn
+                } else {
+                    DriverError::Protocol {
+                        message: format!("codex turn/steer failed ({}): {}", err.code, err.message),
+                    }
+                };
+                reply_oneshot(pending.reply, Err(mapped));
+            }
+        }
+        true
+    }
+
+    pub(crate) fn fail_deferred_no_active_turn(&mut self) {
+        for deferred in std::mem::take(&mut self.deferred) {
+            reply_oneshot(deferred.reply, Err(DriverError::NoActiveTurn));
+        }
+    }
+
+    pub(crate) fn drain_in_flight_into(&mut self, target: &mut Self) {
+        target.in_flight.extend(std::mem::take(&mut self.in_flight));
+    }
+
+    pub(crate) fn fail_all_closed(&mut self) {
+        for deferred in std::mem::take(&mut self.deferred) {
+            reply_oneshot(deferred.reply, Err(DriverError::SessionClosed));
+        }
+        for pending in std::mem::take(&mut self.in_flight) {
+            reply_oneshot(pending.reply, Err(DriverError::SessionClosed));
+        }
+    }
+}
 
 struct PendingInterrupt {
     rpc_id: u64,

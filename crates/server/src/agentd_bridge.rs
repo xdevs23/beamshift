@@ -57,6 +57,7 @@ pub enum AgentdBridgeError {
     MultiplexUnsupported,
     SlashCommandsUnsupported,
     ReconnectResumeUnsupported,
+    SteerUnsupported,
     CommandFailed {
         code: AgentErrorCode,
         message: String,
@@ -89,6 +90,9 @@ impl fmt::Display for AgentdBridgeError {
             Self::ReconnectResumeUnsupported => {
                 formatter.write_str("agentd peer does not support reconnect turn resume")
             }
+            Self::SteerUnsupported => {
+                formatter.write_str("agentd peer does not support mid-turn steering")
+            }
             Self::CommandFailed { code, message } => {
                 write!(formatter, "agentd command failed ({code:?}): {message}")
             }
@@ -114,6 +118,7 @@ impl Error for AgentdBridgeError {
             | Self::MultiplexUnsupported
             | Self::SlashCommandsUnsupported
             | Self::ReconnectResumeUnsupported
+            | Self::SteerUnsupported
             | Self::CommandFailed { .. }
             | Self::UnexpectedReply => None,
         }
@@ -239,6 +244,10 @@ impl PeerHandle {
     fn supports_reconnect_resume(&self) -> bool {
         self.capabilities
             .contains(&AgentCapability::ReconnectResume)
+    }
+
+    fn supports_steer(&self) -> bool {
+        self.capabilities.contains(&AgentCapability::Steer)
     }
 
     fn ensure_session_key_supported(
@@ -1157,6 +1166,46 @@ impl AgentdBroker {
             .map_err(|_| AgentdBridgeError::ConnectionClosed)
     }
 
+    pub async fn steer_turn(
+        &self,
+        peer_id: Uuid,
+        session_key: &SessionKey,
+        turn_id: &TurnId,
+        prompt: String,
+        attachments: Vec<TurnAttachment>,
+        cancel: &CancellationToken,
+    ) -> Result<(), AgentdBridgeError> {
+        {
+            let guard = lock_unpoison(&self.state);
+            let Some(peer) = guard.peers.get(&peer_id) else {
+                return Err(AgentdBridgeError::ConnectionClosed);
+            };
+            peer.ensure_session_key_supported(session_key)?;
+            if !peer.supports_steer() {
+                return Err(AgentdBridgeError::SteerUnsupported);
+            }
+        }
+        let request_id = Uuid::new_v4().to_string();
+        let command = HostToAgentd::SteerTurn {
+            request_id: request_id.clone(),
+            session_key: session_key.clone(),
+            turn_id: turn_id.as_str().to_owned(),
+            prompt,
+            attachments,
+        };
+        match self
+            .send_request(peer_id, request_id, command, cancel)
+            .await?
+        {
+            AgentdToHost::TurnSteered {
+                session_key: reply_key,
+                turn_id: reply_turn_id,
+                ..
+            } if reply_key == *session_key && reply_turn_id == turn_id.as_str() => Ok(()),
+            _ => Err(AgentdBridgeError::UnexpectedReply),
+        }
+    }
+
     pub fn unsubscribe_turn(&self, peer_id: Uuid, session_key: &SessionKey, turn_id: &TurnId) {
         let mut guard = lock_unpoison(&self.state);
         let subscriber_key = (session_key.clone(), turn_id.as_str().to_owned());
@@ -2043,6 +2092,7 @@ fn reply_request_id(message: &AgentdToHost) -> Option<&str> {
         AgentdToHost::CatalogResult { request_id, .. }
         | AgentdToHost::SessionReady { request_id, .. }
         | AgentdToHost::TurnAccepted { request_id, .. }
+        | AgentdToHost::TurnSteered { request_id, .. }
         | AgentdToHost::ForkResult { request_id, .. }
         | AgentdToHost::CompactResult { request_id, .. }
         | AgentdToHost::SessionClosed { request_id, .. }
@@ -3060,6 +3110,108 @@ mod tests {
         shutdown.cancel();
         broker.shutdown();
         restarted_creds.shutdown().await;
+        server_task.await?;
+        drop(temp_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steer_turn_requires_steer_capability_and_round_trips_on_supported_peer()
+    -> Result<(), BridgeTestError> {
+        let temp_dir = TempDirGuard::new("beamshift-bridge-steer")?;
+        let creds_dir = temp_dir.path.join("guest-credentials");
+        let (credentials, broker, ws_addr, shutdown, server_task) =
+            start_bridge_with_credentials_dir(creds_dir).await?;
+        let cancel = CancellationToken::new();
+
+        let legacy_conv = ConversationId::new(501);
+        let legacy_path = broker.provision_conversation(legacy_conv).await?;
+        let legacy_cfg: AgentdClientConfig = serde_json::from_slice(&fs::read(legacy_path)?)?;
+        let legacy_ws = connect_ws_with_token(
+            ws_addr,
+            &legacy_cfg.token,
+            vec![AgentCapability::Session.as_str().to_owned()],
+        )
+        .await?;
+        let legacy_peer = broker
+            .wait_for_conversation_peer(legacy_conv, &cancel)
+            .await?;
+        let legacy_err = broker
+            .steer_turn(
+                legacy_peer,
+                &SessionKey::primary(),
+                &TurnId::new("turn-1"),
+                String::from("pivot"),
+                Vec::new(),
+                &cancel,
+            )
+            .await;
+        assert!(matches!(
+            legacy_err,
+            Err(AgentdBridgeError::SteerUnsupported)
+        ));
+        drop(legacy_ws);
+
+        let conv_id = ConversationId::new(502);
+        let path = broker.provision_conversation(conv_id).await?;
+        let cfg: AgentdClientConfig = serde_json::from_slice(&fs::read(path)?)?;
+        let mut ws_stream = connect_ws_with_token(
+            ws_addr,
+            &cfg.token,
+            vec![
+                AgentCapability::Session.as_str().to_owned(),
+                AgentCapability::Steer.as_str().to_owned(),
+            ],
+        )
+        .await?;
+        let peer_id = broker.wait_for_conversation_peer(conv_id, &cancel).await?;
+
+        let peer_task = tokio::spawn(async move {
+            let Some(frame) = ws_stream.next().await else {
+                return Err(BridgeTestError::Protocol("missing steer frame"));
+            };
+            let ClientMessage::Text(text) = frame? else {
+                return Err(BridgeTestError::Protocol("expected text frame"));
+            };
+            let HostToAgentd::SteerTurn {
+                request_id,
+                session_key,
+                turn_id,
+                prompt,
+                attachments,
+            } = serde_json::from_str(text.as_str())?
+            else {
+                return Err(BridgeTestError::Protocol("expected steer_turn"));
+            };
+            assert_eq!(turn_id, "turn-2");
+            assert_eq!(prompt, "steer now");
+            assert!(attachments.is_empty());
+            let reply = AgentdToHost::TurnSteered {
+                request_id,
+                session_key,
+                turn_id,
+            };
+            ws_stream
+                .send(ClientMessage::Text(serde_json::to_string(&reply)?.into()))
+                .await?;
+            Ok::<_, BridgeTestError>(())
+        });
+
+        broker
+            .steer_turn(
+                peer_id,
+                &SessionKey::primary(),
+                &TurnId::new("turn-2"),
+                String::from("steer now"),
+                Vec::new(),
+                &cancel,
+            )
+            .await?;
+        peer_task.await??;
+
+        shutdown.cancel();
+        broker.shutdown();
+        credentials.shutdown().await;
         server_task.await?;
         drop(temp_dir);
         Ok(())

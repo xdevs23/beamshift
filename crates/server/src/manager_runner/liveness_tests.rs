@@ -415,6 +415,7 @@ fn active_turn_handle(turn_id: &TurnId) -> (ActiveTurnHandle, watch::Sender<bool
             project_id: None,
             harness: None,
             peer_id: None,
+            dispatch_kind: None,
             turn_accepted: false,
             did_cold_boot: false,
             run_status: None,

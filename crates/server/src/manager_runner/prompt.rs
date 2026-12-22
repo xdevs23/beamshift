@@ -427,9 +427,13 @@ pub(super) fn extract_trailing_turn_trigger(blocks: &[Block]) -> Option<TurnTrig
     extract_trailing_user_prompt(blocks).map(TurnTrigger::Prompt)
 }
 
-pub(super) fn detect_in_progress_turn_dispatch_kind(blocks: &[Block]) -> super::TurnDispatchKind {
+pub(super) fn detect_in_progress_turn_dispatch_kind(
+    blocks: &[Block],
+    turn_has_committed_events: bool,
+) -> super::TurnDispatchKind {
+    let start_idx = super::events::current_turn_start_index(blocks, turn_has_committed_events);
     let mut in_retry = false;
-    for block in blocks.iter().rev() {
+    for block in blocks[..start_idx].iter().rev() {
         if block.frontier_transparent() {
             continue;
         }
@@ -594,16 +598,16 @@ pub(super) fn build_turn_prompt_for_mode(
     }
 }
 
-pub(super) fn build_turn_attachments(
+pub(super) fn build_turn_attachments_from_stored(
     workspace_dir: &Path,
-    trailing: &TrailingUserPrompt,
+    attachments: &[StoredAttachment],
 ) -> Result<Vec<TurnAttachment>, ManagerRunnerError> {
     let workspace_str = workspace_dir
         .to_str()
         .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "workspace" })?;
     let attachments_dir = Path::new(workspace_str).join(WORKSPACE_ATTACHMENTS_DIR);
-    let mut out = Vec::with_capacity(trailing.attachments.len());
-    for attachment in &trailing.attachments {
+    let mut out = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
         if !is_single_safe_filename(&attachment.storage_name) {
             return Err(ManagerRunnerError::InvalidAttachmentName {
                 name: attachment.storage_name.clone(),
@@ -622,6 +626,13 @@ pub(super) fn build_turn_attachments(
         });
     }
     Ok(out)
+}
+
+pub(super) fn build_turn_attachments(
+    workspace_dir: &Path,
+    trailing: &TrailingUserPrompt,
+) -> Result<Vec<TurnAttachment>, ManagerRunnerError> {
+    build_turn_attachments_from_stored(workspace_dir, &trailing.attachments)
 }
 
 fn is_single_safe_filename(name: &str) -> bool {
@@ -3257,7 +3268,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            super::detect_in_progress_turn_dispatch_kind(&slash_with_output),
+            super::detect_in_progress_turn_dispatch_kind(&slash_with_output, true),
             TurnDispatchKind::SlashCommand
         );
 
@@ -3288,7 +3299,82 @@ mod tests {
             ),
         ];
         assert_eq!(
-            super::detect_in_progress_turn_dispatch_kind(&prompt_with_output),
+            super::detect_in_progress_turn_dispatch_kind(&prompt_with_output, true),
+            TurnDispatchKind::Prompt
+        );
+    }
+
+    #[test]
+    fn detect_in_progress_turn_dispatch_kind_preserves_slash_command_across_mid_turn_blocks() {
+        use crate::manager_runner::TurnDispatchKind;
+        use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role};
+
+        let make_block = |id: i64, payload: BlockPayload| Block {
+            id: BlockId::new(id),
+            created_at: id,
+            frontend_visible: true,
+            payload,
+        };
+
+        let slash_with_mid_turn_tool_and_user = vec![
+            make_block(
+                1,
+                BlockPayload::SlashCommand {
+                    name: String::from("review"),
+                    args: String::new(),
+                    harness: String::from("codex"),
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::ToolCall {
+                    call_id: String::from("call-review"),
+                    name: String::from("shell"),
+                    input: String::from("{}"),
+                    interactive: false,
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("steered"),
+                    queued_from: None,
+                },
+            ),
+        ];
+        assert_eq!(
+            super::detect_in_progress_turn_dispatch_kind(&slash_with_mid_turn_tool_and_user, true),
+            TurnDispatchKind::SlashCommand
+        );
+
+        let prompt_after_completed_slash = vec![
+            make_block(
+                1,
+                BlockPayload::SlashCommand {
+                    name: String::from("status"),
+                    args: String::new(),
+                    harness: String::from("pi"),
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::CommandOutput {
+                    content: String::from("done"),
+                    is_error: false,
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("next prompt"),
+                    queued_from: None,
+                },
+            ),
+        ];
+        assert_eq!(
+            super::detect_in_progress_turn_dispatch_kind(&prompt_after_completed_slash, true),
             TurnDispatchKind::Prompt
         );
     }

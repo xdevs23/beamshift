@@ -13,7 +13,9 @@ use beamshift_agent_protocol::{
     AGENTD_MAX_RECONNECT_DELAY, AgentErrorCode, AgentdClientConfig, AgentdToHost,
     DiscoveredHarness, DiscoveredModel, HarnessDiscoveryError, HostToAgentd, extract_request_id,
 };
-use beamshift_harness::{HarnessId, HarnessLayer, SlashCommandRequest, TurnRequest};
+use beamshift_harness::{
+    HarnessId, HarnessLayer, SlashCommandRequest, SteerTurnRequest, TurnRequest,
+};
 use futures_util::{SinkExt, StreamExt};
 use http::HeaderValue;
 use http::header::AUTHORIZATION;
@@ -568,6 +570,23 @@ fn dispatch_host_text(
                 .sessions
                 .dispatch_cancel(request_id, &session_key, turn_id);
         }
+        HostToAgentd::SteerTurn {
+            request_id,
+            session_key,
+            turn_id,
+            prompt,
+            attachments,
+        } => {
+            dispatch.sessions.dispatch_steer(
+                request_id,
+                session_key,
+                SteerTurnRequest {
+                    turn_id,
+                    prompt,
+                    attachments,
+                },
+            );
+        }
         HostToAgentd::CloseSession {
             request_id,
             session_key,
@@ -682,6 +701,7 @@ fn dispatch_session_command(command: HostToAgentd, sessions: &mut SessionRegistr
         }
         HostToAgentd::DiscoverCatalog { .. }
         | HostToAgentd::CancelTurn { .. }
+        | HostToAgentd::SteerTurn { .. }
         | HostToAgentd::CloseSession { .. }
         | HostToAgentd::AckTurnEvents { .. }
         | HostToAgentd::ResumeTurnStream { .. } => {}
@@ -804,6 +824,7 @@ mod tests {
         native_session_resume: false,
         image_prompt_support: ImagePromptSupport::Unsupported,
         loads_guest_vm_prompt_natively: false,
+        supports_mid_turn_steer: false,
     };
 
     const FIRST_DESC: HarnessDescriptor = HarnessDescriptor {

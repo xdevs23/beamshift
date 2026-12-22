@@ -424,6 +424,14 @@ pub(crate) struct TurnInterruptParams {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct TurnSteerParams {
+    pub(crate) thread_id: String,
+    pub(crate) expected_turn_id: String,
+    pub(crate) input: Vec<CodexUserInput>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ThreadCompactStartParams {
     pub(crate) thread_id: String,
 }

@@ -323,6 +323,7 @@ mod tests {
         native_session_resume: false,
         image_prompt_support: ImagePromptSupport::Unsupported,
         loads_guest_vm_prompt_natively: false,
+        supports_mid_turn_steer: false,
     };
 
     const ALPHA_DESC: HarnessDescriptor = HarnessDescriptor {

@@ -740,6 +740,19 @@ pub async fn withdraw_conversation_queued_message(
     send_json::<()>("DELETE", &url, None).await
 }
 
+pub async fn steer_conversation_queued_message(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    conv_id: i64,
+    block_id: i64,
+) -> Result<(), ClientApiError> {
+    let url = format!(
+        "{}/queue/{block_id}/steer",
+        chat_conversation_url(role, project_id, conv_id)
+    );
+    send_json::<()>("POST", &url, None).await
+}
+
 pub async fn delete_conversation(
     role: ChatSurfaceRole,
     project_id: &str,

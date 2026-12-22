@@ -203,6 +203,12 @@ impl HarnessPolicy {
     }
 
     #[must_use]
+    pub fn supports_mid_turn_steer(&self, id: &HarnessId) -> bool {
+        self.descriptor(id)
+            .is_some_and(|desc| desc.capabilities.supports_mid_turn_steer)
+    }
+
+    #[must_use]
     pub fn registered_harness_ids(&self) -> Vec<HarnessId> {
         self.layer
             .descriptors()
@@ -484,6 +490,7 @@ pub(crate) mod test_support {
             native_session_resume: true,
             image_prompt_support: ImagePromptSupport::Always,
             loads_guest_vm_prompt_natively: false,
+            supports_mid_turn_steer: true,
         },
     };
 
@@ -509,6 +516,7 @@ pub(crate) mod test_support {
             native_session_resume: true,
             image_prompt_support: ImagePromptSupport::Always,
             loads_guest_vm_prompt_natively: false,
+            supports_mid_turn_steer: true,
         },
     };
 
@@ -530,6 +538,7 @@ pub(crate) mod test_support {
             native_session_resume: true,
             image_prompt_support: ImagePromptSupport::Negotiated,
             loads_guest_vm_prompt_natively: true,
+            supports_mid_turn_steer: true,
         },
     };
 

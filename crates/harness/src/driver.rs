@@ -54,7 +54,12 @@ pub enum DriverError {
     },
     SessionClosed,
     TurnAlreadyRunning,
+    NoActiveTurn,
     ForkUnsupported {
+        harness: HarnessId,
+        reason: &'static str,
+    },
+    SteerUnsupported {
         harness: HarnessId,
         reason: &'static str,
     },
@@ -74,7 +79,9 @@ impl DriverError {
         match self {
             Self::SpawnFailed { .. } => AgentErrorCode::HarnessUnavailable,
             Self::ForkUnsupported { .. } => AgentErrorCode::ForkUnsupported,
+            Self::SteerUnsupported { .. } => AgentErrorCode::SteerUnsupported,
             Self::CommandUnsupported { .. } => AgentErrorCode::CommandUnsupported,
+            Self::NoActiveTurn => AgentErrorCode::NoActiveTurn,
             Self::SessionClosed => AgentErrorCode::SessionNotActive,
             Self::TurnAlreadyRunning | Self::InvalidConfiguration { .. } => {
                 AgentErrorCode::InvalidRequest
@@ -133,10 +140,17 @@ impl fmt::Display for DriverError {
             }
             Self::SessionClosed => formatter.write_str("harness session is closed"),
             Self::TurnAlreadyRunning => formatter.write_str("a turn is already running"),
+            Self::NoActiveTurn => formatter.write_str("no active turn is running"),
             Self::ForkUnsupported { harness, reason } => {
                 write!(
                     formatter,
                     "session fork is not supported by {harness}: {reason}"
+                )
+            }
+            Self::SteerUnsupported { harness, reason } => {
+                write!(
+                    formatter,
+                    "mid-turn steer is not supported by {harness}: {reason}"
                 )
             }
             Self::CommandUnsupported {
@@ -167,7 +181,9 @@ impl Error for DriverError {
             | Self::InvalidConfiguration { .. }
             | Self::SessionClosed
             | Self::TurnAlreadyRunning
+            | Self::NoActiveTurn
             | Self::ForkUnsupported { .. }
+            | Self::SteerUnsupported { .. }
             | Self::CommandUnsupported { .. } => None,
         }
     }
@@ -225,6 +241,13 @@ pub struct TurnRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteerTurnRequest {
+    pub turn_id: String,
+    pub prompt: String,
+    pub attachments: Vec<TurnAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlashCommandRequest {
     pub turn_id: String,
     pub name: String,
@@ -256,6 +279,10 @@ pub enum SessionCommand {
     },
     CancelTurn {
         turn_id: String,
+        reply: oneshot::Sender<Result<(), DriverError>>,
+    },
+    SteerTurn {
+        request: SteerTurnRequest,
         reply: oneshot::Sender<Result<(), DriverError>>,
     },
     ForkSession {
@@ -306,6 +333,17 @@ impl LiveSessionHandle {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.commands
             .send(SessionCommand::RunCommand {
+                request,
+                reply: reply_tx,
+            })
+            .map_err(|_| DriverError::SessionClosed)?;
+        reply_rx.await.map_err(|_| DriverError::SessionClosed)?
+    }
+
+    pub async fn steer_turn(&self, request: SteerTurnRequest) -> Result<(), DriverError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.commands
+            .send(SessionCommand::SteerTurn {
                 request,
                 reply: reply_tx,
             })

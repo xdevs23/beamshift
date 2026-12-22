@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    HarnessId, ManagerCatalogResponse, ManagerModelDto, ReasoningEffortLevel,
+    HarnessId, ManagerCatalogResponse, ManagerModelDto, MessageDeliveryMode, ReasoningEffortLevel,
     SlashCommandDescriptor, normalize_custom_model_slug,
 };
 use leptos::html::{Button, Div, Input, Textarea};
@@ -19,8 +19,8 @@ use crate::client_state::ManagerModelPrefs;
 use crate::dom_events::update_rim_pointer;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
-    IconAlertCircle, IconChevronDown, IconClose, IconMic, IconPaperclip, IconQuote,
-    IconSendHorizontal, IconSlidersHorizontal, IconStop,
+    IconAlertCircle, IconChevronDown, IconClock, IconClose, IconMic, IconPaperclip, IconQuote,
+    IconSendHorizontal, IconSlidersHorizontal, IconStop, IconZap,
 };
 use crate::manager::dictate::{DictatePhase, ManagerDictation, format_elapsed};
 use crate::manager::pickers::{
@@ -76,6 +76,7 @@ pub struct ComposerSignals {
     pub dismissed_slash_draft: RwSignal<Option<String>>,
     pub activity: Memo<ComposerActivity>,
     pub sending: Memo<bool>,
+    pub sending_mode: Memo<Option<MessageDeliveryMode>>,
     pub stopping: ReadSignal<bool>,
     pub deleting_active: Memo<bool>,
 }
@@ -86,7 +87,7 @@ pub struct ComposerActions {
     pub select_model: Callback<ManagerModelDto>,
     pub select_effort: Callback<ReasoningEffortLevel>,
     pub refresh_catalog: Callback<()>,
-    pub send: Callback<()>,
+    pub send: Callback<MessageDeliveryMode>,
     pub stop: Callback<()>,
     pub composer_blur: Callback<ComposerFocusTransition>,
     pub close_stage_popovers: Callback<()>,
@@ -402,7 +403,7 @@ fn build_slash_select_callback(
             && !sig.sending.get_untracked()
             && !readiness.updating_worktree.get_untracked()
         {
-            actions.send.run(());
+            actions.send.run(MessageDeliveryMode::Queue);
         }
     })
 }
@@ -587,11 +588,8 @@ pub fn ManagerComposer(
                     textarea_ref=textarea_ref
                 />
                 <ComposerRightBar
-                    activity=sig.activity
+                    signals=signals
                     readiness=readiness
-                    sending=sig.sending
-                    stopping=sig.stopping
-                    deleting_active=sig.deleting_active
                     on_send=actions.send
                     on_stop=actions.stop
                 />
@@ -788,6 +786,46 @@ fn handle_slash_popover_keydown(
     }
 }
 
+fn is_steer_shortcut(key: &str, code: &str, alt: bool, ctrl: bool, meta: bool) -> bool {
+    alt && !ctrl && !meta && (code == "KeyM" || key.eq_ignore_ascii_case("m"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposerSubmitLayout {
+    IdleSend,
+    RunningQueueAndSteer,
+}
+
+const fn composer_submit_layout(turn_running: bool) -> ComposerSubmitLayout {
+    if turn_running {
+        ComposerSubmitLayout::RunningQueueAndSteer
+    } else {
+        ComposerSubmitLayout::IdleSend
+    }
+}
+
+fn trigger_composer_submit(
+    signals: &ComposerSignals,
+    actions: ComposerActions,
+    readiness: ComposerReadiness,
+    delivery_mode: MessageDeliveryMode,
+) {
+    if let Some(reason) = readiness.send_block.get_untracked() {
+        actions.show_toast.run((
+            String::from(reason),
+            signals.attachments.has_failed_untracked(),
+        ));
+        return;
+    }
+    if readiness.has_payload.get_untracked()
+        && readiness.has_model.get_untracked()
+        && !signals.sending.get_untracked()
+        && !readiness.updating_worktree.get_untracked()
+    {
+        actions.send.run(delivery_mode);
+    }
+}
+
 fn handle_composer_keydown(
     event: &KeyboardEvent,
     consent: Option<HarnessConsentCtx>,
@@ -808,27 +846,25 @@ fn handle_composer_keydown(
     {
         return;
     }
-    if event.key() == "Enter"
+    if signals.activity.get_untracked().turn_running
+        && is_steer_shortcut(
+            &event.key(),
+            &event.code(),
+            event.alt_key(),
+            event.ctrl_key(),
+            event.meta_key(),
+        )
+    {
+        event.prevent_default();
+        trigger_composer_submit(signals, actions, readiness, MessageDeliveryMode::Steer);
+    } else if event.key() == "Enter"
         && !event.shift_key()
         && !event.ctrl_key()
         && !event.meta_key()
         && !event.alt_key()
     {
         event.prevent_default();
-        if let Some(reason) = readiness.send_block.get_untracked() {
-            actions.show_toast.run((
-                String::from(reason),
-                signals.attachments.has_failed_untracked(),
-            ));
-            return;
-        }
-        if readiness.has_payload.get_untracked()
-            && readiness.has_model.get_untracked()
-            && !signals.sending.get_untracked()
-            && !readiness.updating_worktree.get_untracked()
-        {
-            actions.send.run(());
-        }
+        trigger_composer_submit(signals, actions, readiness, MessageDeliveryMode::Queue);
     } else if event.key() == "Escape"
         && signals.open_popover.get_untracked() != ComposerPopover::None
     {
@@ -1434,16 +1470,42 @@ fn EffortTriggerButton(
     }
 }
 
+fn steer_shortcut_label_for_platform(platform: &str, user_agent: &str) -> &'static str {
+    let platform_lower = platform.to_ascii_lowercase();
+    let ua_lower = user_agent.to_ascii_lowercase();
+    if platform_lower.contains("mac")
+        || ua_lower.contains("mac os x")
+        || ua_lower.contains("macintosh")
+    {
+        "⌥M"
+    } else {
+        "Alt+M"
+    }
+}
+
+fn steer_shortcut_label() -> &'static str {
+    let Some(navigator) = web_sys::window().map(|window| window.navigator()) else {
+        return "Alt+M";
+    };
+    let platform = navigator.platform().unwrap_or_default();
+    let user_agent = navigator.user_agent().unwrap_or_default();
+    steer_shortcut_label_for_platform(&platform, &user_agent)
+}
+
 #[component]
 fn ComposerRightBar(
-    activity: Memo<ComposerActivity>,
+    signals: StoredValue<ComposerSignals>,
     readiness: ComposerReadiness,
-    sending: Memo<bool>,
-    stopping: ReadSignal<bool>,
-    deleting_active: Memo<bool>,
-    on_send: Callback<()>,
+    on_send: Callback<MessageDeliveryMode>,
     on_stop: Callback<()>,
 ) -> impl IntoView {
+    let sig = signals.get_value();
+    let activity = sig.activity;
+    let sending = sig.sending;
+    let sending_mode = sig.sending_mode;
+    let stopping = sig.stopping;
+    let deleting_active = sig.deleting_active;
+    let shortcut_label = steer_shortcut_label();
     let stop_label = move || {
         if activity.get().turn_running {
             "Stop response"
@@ -1451,11 +1513,41 @@ fn ComposerRightBar(
             "Stop background work"
         }
     };
+    let submit_disabled = Memo::new(move |_| {
+        !readiness.has_payload.get()
+            || !readiness.has_model.get()
+            || sending.get()
+            || readiness.send_block.get().is_some()
+            || deleting_active.get()
+            || readiness.updating_worktree.get()
+    });
     let send_label = move || {
         if readiness.updating_worktree.get() {
             "Updating worktree…"
         } else {
             readiness.send_block.get().unwrap_or("Send message")
+        }
+    };
+    let queue_label = move || {
+        if readiness.updating_worktree.get() {
+            "Updating worktree…"
+        } else {
+            readiness
+                .send_block
+                .get()
+                .unwrap_or("Queue message for end of turn (Enter)")
+        }
+    };
+    let steer_default_label = if shortcut_label == "⌥M" {
+        "Steer active turn (⌥M)"
+    } else {
+        "Steer active turn (Alt+M)"
+    };
+    let steer_label = move || {
+        if readiness.updating_worktree.get() {
+            "Updating worktree…"
+        } else {
+            readiness.send_block.get().unwrap_or(steer_default_label)
         }
     };
 
@@ -1473,29 +1565,68 @@ fn ComposerRightBar(
                     <IconStop class="!w-3 !h-3 fill-current" />
                 </button>
             </Show>
-            <Show when=move || !activity.get().turn_running>
+            <Show
+                when=move || {
+                    composer_submit_layout(activity.get().turn_running)
+                        == ComposerSubmitLayout::RunningQueueAndSteer
+                }
+                fallback=move || {
+                    view! {
+                        <button
+                            type="button"
+                            disabled=move || submit_disabled.get()
+                            aria-label=send_label
+                            title=send_label
+                            class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] hover:bg-surface-hi disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-55 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                            on:mousedown=move |event| event.prevent_default()
+                            on:click=move |_| on_send.run(MessageDeliveryMode::Queue)
+                        >
+                            <Show
+                                when=move || sending.get()
+                                fallback=|| view! { <IconSendHorizontal class="!w-3.5 !h-3.5" /> }
+                            >
+                                <Spinner class="!w-3.5 !h-3.5" />
+                            </Show>
+                        </button>
+                    }
+                }
+            >
                 <button
                     type="button"
-                    disabled=move || {
-                        !readiness.has_payload.get()
-                            || !readiness.has_model.get()
-                            || sending.get()
-                            || readiness.send_block.get().is_some()
-                            || deleting_active.get()
-                            || readiness.updating_worktree.get()
-                    }
-                    aria-label=send_label
-                    title=send_label
-                    class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] hover:bg-surface-hi disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-55 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                    disabled=move || submit_disabled.get()
+                    aria-label=queue_label
+                    title=queue_label
+                    class="h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] font-medium bg-hover text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] hover:bg-active disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-50 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                     on:mousedown=move |event| event.prevent_default()
-                    on:click=move |_| on_send.run(())
+                    on:click=move |_| on_send.run(MessageDeliveryMode::Queue)
                 >
                     <Show
-                        when=move || sending.get()
-                        fallback=|| view! { <IconSendHorizontal class="!w-3.5 !h-3.5" /> }
+                        when=move || sending_mode.get() == Some(MessageDeliveryMode::Queue)
+                        fallback=|| view! { <IconClock class="!w-3.5 !h-3.5 flex-none" /> }
                     >
-                        <Spinner class="!w-3.5 !h-3.5" />
+                        <Spinner class="!w-3.5 !h-3.5 flex-none" />
                     </Show>
+                    <span>"Queue"</span>
+                </button>
+                <button
+                    type="button"
+                    disabled=move || submit_disabled.get()
+                    aria-label=steer_label
+                    title=steer_label
+                    class="h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] font-medium bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] hover:bg-surface-hi disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-50 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                    on:mousedown=move |event| event.prevent_default()
+                    on:click=move |_| on_send.run(MessageDeliveryMode::Steer)
+                >
+                    <Show
+                        when=move || sending_mode.get() == Some(MessageDeliveryMode::Steer)
+                        fallback=|| view! { <IconZap class="!w-3.5 !h-3.5 flex-none" /> }
+                    >
+                        <Spinner class="!w-3.5 !h-3.5 flex-none" />
+                    </Show>
+                    <span>"Steer"</span>
+                    <kbd class="max-sm:hidden font-mono text-[10.5px] text-text-muted font-normal">
+                        {shortcut_label}
+                    </kbd>
                 </button>
             </Show>
         </div>
@@ -1514,10 +1645,14 @@ const fn trigger_class(expanded: bool) -> &'static str {
 mod tests {
     use beamshift_contracts::{
         CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, HarnessId, InvalidHarnessId,
-        ManagerCatalogResponse, ManagerModelDto, ReasoningEffortLevel,
+        ManagerCatalogResponse, ManagerModelDto, MessageDeliveryMode, ReasoningEffortLevel,
+        SendManagerMessageRequest,
     };
 
-    use super::resolve_active_model;
+    use super::{
+        ComposerSubmitLayout, composer_submit_layout, is_steer_shortcut, resolve_active_model,
+        steer_shortcut_label_for_platform,
+    };
 
     #[test]
     fn resolves_custom_model_slug_with_harness_derived_efforts() -> Result<(), InvalidHarnessId> {
@@ -1584,5 +1719,67 @@ mod tests {
             None
         );
         Ok(())
+    }
+
+    #[test]
+    fn steer_shortcut_matches_alt_m_and_macos_option_m_code() {
+        assert!(is_steer_shortcut("m", "KeyM", true, false, false));
+        assert!(is_steer_shortcut("M", "KeyM", true, false, false));
+        assert!(is_steer_shortcut("µ", "KeyM", true, false, false));
+        assert!(is_steer_shortcut("m", "", true, false, false));
+        assert!(!is_steer_shortcut("m", "KeyM", false, false, false));
+        assert!(!is_steer_shortcut("m", "KeyM", true, true, false));
+        assert!(!is_steer_shortcut("m", "KeyM", true, false, true));
+        assert!(!is_steer_shortcut("Enter", "Enter", true, false, false));
+    }
+
+    #[test]
+    fn composer_submit_layout_switches_between_idle_and_running_queue_steer() {
+        assert_eq!(
+            composer_submit_layout(false),
+            ComposerSubmitLayout::IdleSend
+        );
+        assert_eq!(
+            composer_submit_layout(true),
+            ComposerSubmitLayout::RunningQueueAndSteer
+        );
+    }
+
+    #[test]
+    fn send_manager_message_request_serializes_queue_and_steer_modes()
+    -> Result<(), serde_json::Error> {
+        let queue_req = SendManagerMessageRequest {
+            conversation_id: Some(7),
+            content: String::from("after turn"),
+            attachment_ids: Vec::new(),
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+            delivery_mode: MessageDeliveryMode::Queue,
+        };
+        let steer_req = SendManagerMessageRequest {
+            delivery_mode: MessageDeliveryMode::Steer,
+            ..queue_req.clone()
+        };
+        assert!(serde_json::to_string(&queue_req)?.contains(r#""delivery_mode":"queue""#));
+        assert!(serde_json::to_string(&steer_req)?.contains(r#""delivery_mode":"steer""#));
+        Ok(())
+    }
+
+    #[test]
+    fn steer_shortcut_label_formats_macos_and_other_platforms() {
+        assert_eq!(steer_shortcut_label_for_platform("MacIntel", ""), "⌥M");
+        assert_eq!(
+            steer_shortcut_label_for_platform(
+                "",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
+            ),
+            "⌥M"
+        );
+        assert_eq!(
+            steer_shortcut_label_for_platform("Linux x86_64", "Mozilla/5.0 (X11; Linux x86_64)"),
+            "Alt+M"
+        );
+        assert_eq!(steer_shortcut_label_for_platform("Win32", ""), "Alt+M");
     }
 }

@@ -11,7 +11,8 @@ use super::format::{
     format_bytes, format_optional_bytes, format_uptime, pluralize, ratio_percent, width_style,
 };
 use super::thresholds::{STORE_WARN_PERCENT, subsystem_label};
-use super::vms::{VmJumpAction, resolve_jump_action};
+use super::vms::{VmJumpAction, can_stop_vm_record, resolve_jump_action};
+use crate::access::AccessCtx;
 use crate::clipboard::write_text_to_clipboard;
 use crate::icons::{
     IconAlertCircle, IconCheck, IconCircleX, IconCopy, IconSquareDashed, IconStop, IconTerminal,
@@ -383,6 +384,7 @@ fn DrawerFooter(
     on_stop: Callback<(String, Option<String>)>,
     show_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
     let copied = RwSignal::new(false);
     let copied_timer = StoredValue::new_local(Option::<TimeoutHandle>::None);
     on_cleanup(move || {
@@ -455,6 +457,7 @@ fn DrawerFooter(
             }
             let meta_line = parts.join(" · ");
             let is_unresponsive = record.health == VmHealthStatusWire::Unresponsive;
+            let can_stop = can_stop_vm_record(access, &record);
             let project_id = record.project_id.clone();
             let arm_vm_id = vm_id.clone();
             let stop_vm_id = vm_id.clone();
@@ -503,6 +506,8 @@ fn DrawerFooter(
                                             </button>
                                         }
                                         .into_any()
+                                    } else if !can_stop {
+                                        ().into_any()
                                     } else if is_armed.get() {
                                         view! {
                                             <>

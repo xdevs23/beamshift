@@ -497,19 +497,71 @@ pub fn milestone_task_count(snapshot: &BoardSnapshot, id: i64) -> usize {
         .map_or(0, |lane| bucket_tasks(&lane.buckets).count())
 }
 
-pub fn plan_card_move(
+#[must_use]
+pub fn top_level_status_transition_requires_decide(
+    from: TaskStatusWire,
+    to: TaskStatusWire,
+) -> bool {
+    if from == to {
+        return false;
+    }
+    matches!(
+        (from, to),
+        (TaskStatusWire::Recorded | TaskStatusWire::Done, _)
+            | (_, TaskStatusWire::Recorded | TaskStatusWire::Done)
+    )
+}
+
+#[must_use]
+pub fn can_transition_top_level_status(
+    from: TaskStatusWire,
+    to: TaskStatusWire,
+    can_write: bool,
+    can_decide: bool,
+) -> bool {
+    if from == to {
+        return can_write;
+    }
+    if top_level_status_transition_requires_decide(from, to) {
+        can_write && can_decide
+    } else {
+        can_write
+    }
+}
+
+#[must_use]
+pub const fn can_create_top_level_task_with_status(
+    status: TaskStatusWire,
+    can_write: bool,
+    can_decide: bool,
+) -> bool {
+    if !can_write {
+        return false;
+    }
+    matches!(status, TaskStatusWire::Recorded) || can_decide
+}
+
+pub fn plan_permitted_card_move(
     snapshot: &BoardSnapshot,
     task_id: i64,
     target_lane: LaneKey,
     target_status: TaskStatusWire,
     target_track: Option<TaskTrackWire>,
+    can_write: bool,
+    can_decide: bool,
 ) -> Option<UpdateTaskRequest> {
+    if !can_write {
+        return None;
+    }
     let (lane, status, current_track) = lane_buckets(snapshot)
         .flat_map(|(lane, _, buckets)| {
             bucket_tasks(buckets).map(move |(status, task)| (lane, status, task))
         })
         .find(|(_, _, task)| task.id == task_id)
         .map(|(lane, status, task)| (lane, status, task.track))?;
+    if !can_transition_top_level_status(status, target_status, can_write, can_decide) {
+        return None;
+    }
     let status_change = (status != target_status).then_some(target_status);
     let track_change = target_track.filter(|&next| next != current_track);
     let milestone_change = if lane == target_lane {
@@ -666,5 +718,224 @@ impl BoardCtx {
                 })
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::{
+        BoardSnapshot, MilestoneLane, MilestoneRecord, PatchField, StatusBuckets, TaskRecord,
+        TaskStatusWire, TaskTrackWire, TaskTypeWire,
+    };
+
+    use super::{
+        LaneKey, can_create_top_level_task_with_status, can_transition_top_level_status,
+        plan_permitted_card_move, top_level_status_transition_requires_decide,
+    };
+
+    fn sample_task(id: i64, status: TaskStatusWire, milestone_id: Option<i64>) -> TaskRecord {
+        TaskRecord {
+            id,
+            project_id: String::from("p1"),
+            key: format!("#{id}"),
+            title: format!("Task {id}"),
+            description: String::new(),
+            status,
+            stored_status: Some(status),
+            paused_by_parent: false,
+            track: TaskTrackWire::Manual,
+            task_type: TaskTypeWire::Todo,
+            milestone_id,
+            parent_task_id: None,
+            created_at: 1,
+            updated_at: 1,
+            subtasks: Vec::new(),
+        }
+    }
+
+    fn sample_snapshot() -> BoardSnapshot {
+        BoardSnapshot {
+            project_id: String::from("p1"),
+            milestones: vec![MilestoneLane {
+                milestone: MilestoneRecord {
+                    id: 10,
+                    project_id: String::from("p1"),
+                    key: String::from("M10"),
+                    title: String::from("Milestone 10"),
+                    description: String::new(),
+                    created_at: 1,
+                    updated_at: 1,
+                },
+                buckets: StatusBuckets {
+                    recorded: vec![sample_task(1, TaskStatusWire::Recorded, Some(10))],
+                    ready: vec![sample_task(2, TaskStatusWire::Ready, Some(10))],
+                    in_progress: vec![sample_task(3, TaskStatusWire::InProgress, Some(10))],
+                    in_review: vec![sample_task(4, TaskStatusWire::InReview, Some(10))],
+                    done: vec![sample_task(5, TaskStatusWire::Done, Some(10))],
+                },
+            }],
+            unassigned: StatusBuckets::default(),
+            task_relations: Vec::new(),
+            milestone_dependencies: Vec::new(),
+            task_snippets: Vec::new(),
+            drafts: Vec::new(),
+            comments: Vec::new(),
+            evidence: Vec::new(),
+            requests: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn write_without_decide_blocks_gatekeeping_top_level_transitions_only() {
+        let gatekeeping = [
+            (TaskStatusWire::Recorded, TaskStatusWire::Ready),
+            (TaskStatusWire::Recorded, TaskStatusWire::InProgress),
+            (TaskStatusWire::Recorded, TaskStatusWire::InReview),
+            (TaskStatusWire::Recorded, TaskStatusWire::Done),
+            (TaskStatusWire::Ready, TaskStatusWire::Recorded),
+            (TaskStatusWire::InProgress, TaskStatusWire::Recorded),
+            (TaskStatusWire::InReview, TaskStatusWire::Recorded),
+            (TaskStatusWire::Done, TaskStatusWire::Recorded),
+            (TaskStatusWire::Ready, TaskStatusWire::Done),
+            (TaskStatusWire::InProgress, TaskStatusWire::Done),
+            (TaskStatusWire::InReview, TaskStatusWire::Done),
+            (TaskStatusWire::Done, TaskStatusWire::Ready),
+            (TaskStatusWire::Done, TaskStatusWire::InProgress),
+            (TaskStatusWire::Done, TaskStatusWire::InReview),
+        ];
+        for (from, to) in gatekeeping {
+            assert!(top_level_status_transition_requires_decide(from, to));
+            assert!(!can_transition_top_level_status(from, to, true, false));
+            assert!(can_transition_top_level_status(from, to, true, true));
+            assert!(!can_transition_top_level_status(from, to, false, false));
+        }
+
+        let non_gatekeeping = [
+            (TaskStatusWire::Ready, TaskStatusWire::InProgress),
+            (TaskStatusWire::InProgress, TaskStatusWire::InReview),
+            (TaskStatusWire::InReview, TaskStatusWire::InProgress),
+            (TaskStatusWire::InProgress, TaskStatusWire::Ready),
+            (TaskStatusWire::Ready, TaskStatusWire::InReview),
+            (TaskStatusWire::InReview, TaskStatusWire::Ready),
+        ];
+        for (from, to) in non_gatekeeping {
+            assert!(!top_level_status_transition_requires_decide(from, to));
+            assert!(can_transition_top_level_status(from, to, true, false));
+            assert!(can_transition_top_level_status(from, to, true, true));
+            assert!(!can_transition_top_level_status(from, to, false, false));
+        }
+    }
+
+    #[test]
+    fn creating_top_level_task_with_non_recorded_status_requires_decide() {
+        assert!(can_create_top_level_task_with_status(
+            TaskStatusWire::Recorded,
+            true,
+            false
+        ));
+        assert!(!can_create_top_level_task_with_status(
+            TaskStatusWire::Recorded,
+            false,
+            false
+        ));
+        for non_recorded in [
+            TaskStatusWire::Ready,
+            TaskStatusWire::InProgress,
+            TaskStatusWire::InReview,
+            TaskStatusWire::Done,
+        ] {
+            assert!(!can_create_top_level_task_with_status(
+                non_recorded,
+                true,
+                false
+            ));
+            assert!(can_create_top_level_task_with_status(
+                non_recorded,
+                true,
+                true
+            ));
+        }
+    }
+
+    #[test]
+    fn plan_permitted_card_move_respects_write_vs_decide() {
+        let snapshot = sample_snapshot();
+
+        assert!(
+            plan_permitted_card_move(
+                &snapshot,
+                1,
+                LaneKey::Milestone(10),
+                TaskStatusWire::Ready,
+                Some(TaskTrackWire::Manual),
+                true,
+                false,
+            )
+            .is_none()
+        );
+        let promoted = plan_permitted_card_move(
+            &snapshot,
+            1,
+            LaneKey::Milestone(10),
+            TaskStatusWire::Ready,
+            Some(TaskTrackWire::Orchestrated),
+            true,
+            true,
+        );
+        assert!(promoted.is_some_and(|req| {
+            req.status == Some(TaskStatusWire::Ready)
+                && req.track == Some(TaskTrackWire::Orchestrated)
+        }));
+
+        let re_laned_recorded = plan_permitted_card_move(
+            &snapshot,
+            1,
+            LaneKey::Unassigned,
+            TaskStatusWire::Recorded,
+            None,
+            true,
+            false,
+        );
+        assert!(
+            re_laned_recorded.is_some_and(|req| {
+                req.status.is_none() && req.milestone_id == PatchField::Clear
+            })
+        );
+
+        let moved_active = plan_permitted_card_move(
+            &snapshot,
+            2,
+            LaneKey::Milestone(10),
+            TaskStatusWire::InProgress,
+            None,
+            true,
+            false,
+        );
+        assert!(moved_active.is_some_and(|req| req.status == Some(TaskStatusWire::InProgress)));
+
+        assert!(
+            plan_permitted_card_move(
+                &snapshot,
+                4,
+                LaneKey::Milestone(10),
+                TaskStatusWire::Done,
+                None,
+                true,
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            plan_permitted_card_move(
+                &snapshot,
+                5,
+                LaneKey::Milestone(10),
+                TaskStatusWire::InProgress,
+                None,
+                true,
+                false,
+            )
+            .is_none()
+        );
     }
 }

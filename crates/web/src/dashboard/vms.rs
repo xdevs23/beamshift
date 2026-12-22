@@ -14,7 +14,7 @@ use super::format::{
 };
 use super::thresholds::{STORE_WARN_PERCENT, subsystem_label};
 use super::vm_drawer::VmDetailDrawer;
-use crate::access::AccessCtx;
+use crate::access::{AccessCtx, ResolvedAccess};
 use crate::api::ClientApiError;
 use crate::icons::{
     IconAlertCircle, IconCheck, IconChevronRight, IconCircleX, IconClose, IconGitBranch,
@@ -70,6 +70,57 @@ pub(super) enum VmJumpAction {
     OpenProjectTab { project_id: String, tab_id: String },
     OpenScratchTab { tab_id: String },
     AttachProjectVm { project_id: String, vm_id: String },
+}
+
+pub(super) trait VmStopAccess {
+    fn can_stop_project_vm(&self, project_id: &str) -> bool;
+    fn can_stop_scratch_vm(&self) -> bool;
+    fn can_stop_unassigned_vm(&self) -> bool;
+}
+
+impl VmStopAccess for AccessCtx {
+    fn can_stop_project_vm(&self, project_id: &str) -> bool {
+        self.can_project_vm_stop(project_id)
+    }
+
+    fn can_stop_scratch_vm(&self) -> bool {
+        self.can_host_scratch_use()
+    }
+
+    fn can_stop_unassigned_vm(&self) -> bool {
+        self.can_host_vms_stop()
+    }
+}
+
+impl VmStopAccess for ResolvedAccess {
+    fn can_stop_project_vm(&self, project_id: &str) -> bool {
+        self.can_project_vm_stop(project_id)
+    }
+
+    fn can_stop_scratch_vm(&self) -> bool {
+        self.can_host_scratch_use()
+    }
+
+    fn can_stop_unassigned_vm(&self) -> bool {
+        self.can_host_vms_stop()
+    }
+}
+
+pub(super) fn can_stop_vm_record_with_access<A: VmStopAccess>(
+    access: &A,
+    vm: &VmObservabilityRecord,
+) -> bool {
+    if let Some(pid) = vm.project_id.as_deref() {
+        access.can_stop_project_vm(pid)
+    } else if vm.scratch_name.is_some() {
+        access.can_stop_scratch_vm()
+    } else {
+        access.can_stop_unassigned_vm()
+    }
+}
+
+pub(super) fn can_stop_vm_record(access: Option<AccessCtx>, vm: &VmObservabilityRecord) -> bool {
+    access.is_some_and(|ctx| can_stop_vm_record_with_access(&ctx, vm))
 }
 
 pub(super) fn resolve_jump_action(
@@ -823,15 +874,7 @@ fn VmActionsColumn(
                 let Some(vm) = record.get() else {
                     return ().into_any();
                 };
-                let can_stop = access.is_some_and(|a| {
-                    if let Some(pid) = vm.project_id.as_deref() {
-                        a.can_project_vm_stop(pid)
-                    } else if vm.scratch_name.is_some() {
-                        a.can_host_scratch_use()
-                    } else {
-                        false
-                    }
-                });
+                let can_stop = can_stop_vm_record(access, &vm);
                 let is_unresponsive = vm.health == VmHealthStatusWire::Unresponsive;
                 let stop_vm_id = vm_id.clone();
                 let arm_vm_id = vm_id.clone();
@@ -850,7 +893,7 @@ fn VmActionsColumn(
                     .into_any();
                 }
 
-                if is_armed.get() {
+                if can_stop && is_armed.get() {
                     return view! {
                         <>
                             <button
@@ -912,5 +955,101 @@ fn VmActionsColumn(
                 .into_any()
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use beamshift_contracts::{
+        EffectivePermissionsDto, MeResponse, VmHealthStatusWire, VmObservabilityRecord,
+    };
+
+    use super::can_stop_vm_record_with_access;
+    use crate::access::ResolvedAccess;
+
+    fn sample_vm(project_id: Option<&str>, scratch_name: Option<&str>) -> VmObservabilityRecord {
+        VmObservabilityRecord {
+            id: String::from("vm-1"),
+            project_id: project_id.map(str::to_owned),
+            project_name: project_id.map(str::to_owned),
+            branch: None,
+            scratch_name: scratch_name.map(str::to_owned),
+            tab_id: None,
+            entrypoint: None,
+            launcher_version: None,
+            pid: Some(42),
+            uptime_seconds: Some(10),
+            host_rss_bytes: Some(1024),
+            host_pss_bytes: None,
+            host_shared_bytes: None,
+            host_cpu_percent: None,
+            guest_anon_bytes: None,
+            guest_cache_bytes: None,
+            guest_tmpfs_bytes: None,
+            guest_balloon_held_bytes: None,
+            guest_mem_launched_bytes: None,
+            store_used_bytes: None,
+            store_total_bytes: None,
+            health: VmHealthStatusWire::Healthy,
+            health_summary: String::new(),
+            subsystems: Vec::new(),
+            top_processes: Vec::new(),
+            diagnostic_lines: Vec::new(),
+        }
+    }
+
+    fn resolved_with(global: Vec<i64>, projects: BTreeMap<String, Vec<i64>>) -> ResolvedAccess {
+        ResolvedAccess::from_me(MeResponse {
+            link_id: 1,
+            label: None,
+            role_id: 1,
+            role_name: String::from("Role"),
+            effective: EffectivePermissionsDto {
+                global_permission_ids: global,
+                project_permission_ids: projects,
+            },
+            schema: crate::access::tests::builtin_schema(),
+        })
+    }
+
+    #[test]
+    fn can_stop_vm_record_routes_by_project_scratch_and_unassigned() {
+        let project_vm = sample_vm(Some("alpha"), None);
+        let other_project_vm = sample_vm(Some("beta"), None);
+        let scratch_vm = sample_vm(None, Some("scratch-1"));
+        let unassigned_vm = sample_vm(None, None);
+
+        let project_only = resolved_with(
+            Vec::new(),
+            BTreeMap::from([(String::from("alpha"), vec![13])]),
+        );
+        assert!(can_stop_vm_record_with_access(&project_only, &project_vm));
+        assert!(!can_stop_vm_record_with_access(
+            &project_only,
+            &other_project_vm
+        ));
+        assert!(!can_stop_vm_record_with_access(&project_only, &scratch_vm));
+        assert!(!can_stop_vm_record_with_access(
+            &project_only,
+            &unassigned_vm
+        ));
+
+        let scratch_only = resolved_with(vec![24], BTreeMap::new());
+        assert!(!can_stop_vm_record_with_access(&scratch_only, &project_vm));
+        assert!(can_stop_vm_record_with_access(&scratch_only, &scratch_vm));
+        assert!(!can_stop_vm_record_with_access(
+            &scratch_only,
+            &unassigned_vm
+        ));
+
+        let host_vms_only = resolved_with(vec![31], BTreeMap::new());
+        assert!(!can_stop_vm_record_with_access(&host_vms_only, &project_vm));
+        assert!(!can_stop_vm_record_with_access(&host_vms_only, &scratch_vm));
+        assert!(can_stop_vm_record_with_access(
+            &host_vms_only,
+            &unassigned_vm
+        ));
     }
 }

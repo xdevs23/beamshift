@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
-use beamshift_contracts::{AccessLinkDto, AccessLinkStatusWire};
+use beamshift_contracts::{AccessLinkDto, AccessLinkStatusWire, RoleSummaryDto};
 
 use crate::access::{ResolvedPermissionScopes, SchemaIndex};
 use crate::sessions::format_relative_age;
@@ -258,6 +258,70 @@ pub fn link_expiry_summary(link: &AccessLinkDto, now_secs: u64) -> String {
     String::from("Until revoked")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleDeleteBlockReason {
+    Immutable,
+    ActiveLinks(u64),
+    ActiveSessions(u64),
+    ActiveLinksAndSessions { links: u64, sessions: u64 },
+}
+
+impl RoleDeleteBlockReason {
+    #[must_use]
+    pub fn tooltip(self) -> String {
+        match self {
+            Self::Immutable => String::from("Seeded roles cannot be deleted."),
+            Self::ActiveLinks(1) => String::from("Revoke 1 active link before deleting this role."),
+            Self::ActiveLinks(count) => {
+                format!("Revoke {count} active links before deleting this role.")
+            }
+            Self::ActiveSessions(1) => {
+                String::from("End 1 active session before deleting this role.")
+            }
+            Self::ActiveSessions(count) => {
+                format!("End {count} active sessions before deleting this role.")
+            }
+            Self::ActiveLinksAndSessions { links, sessions } => {
+                let link_word = if links == 1 { "link" } else { "links" };
+                let session_word = if sessions == 1 { "session" } else { "sessions" };
+                format!(
+                    "Revoke {links} active {link_word} and end {sessions} active {session_word} before deleting this role."
+                )
+            }
+        }
+    }
+}
+
+#[must_use]
+pub fn role_active_session_count(role_id: i64, links: &[AccessLinkDto]) -> u64 {
+    links
+        .iter()
+        .filter(|link| link.role_id == role_id)
+        .map(|link| link.active_session_count)
+        .fold(0_u64, u64::saturating_add)
+}
+
+#[must_use]
+pub fn role_delete_block_reason(
+    role: &RoleSummaryDto,
+    links: &[AccessLinkDto],
+) -> Option<RoleDeleteBlockReason> {
+    if role.immutable {
+        return Some(RoleDeleteBlockReason::Immutable);
+    }
+    let active_links = role.active_link_count;
+    let active_sessions = role_active_session_count(role.id, links);
+    match (active_links, active_sessions) {
+        (0, 0) => None,
+        (links_count, 0) => Some(RoleDeleteBlockReason::ActiveLinks(links_count)),
+        (0, sessions_count) => Some(RoleDeleteBlockReason::ActiveSessions(sessions_count)),
+        (links_count, sessions_count) => Some(RoleDeleteBlockReason::ActiveLinksAndSessions {
+            links: links_count,
+            sessions: sessions_count,
+        }),
+    }
+}
+
 #[must_use]
 pub fn count_role_effective(dag: &HashMap<i64, ResolvedPermissionScopes>) -> (usize, usize, usize) {
     let mut direct = 0_usize;
@@ -291,6 +355,7 @@ pub fn namespace_display_label(path: &[String]) -> String {
         ["host", "scratch"] => String::from("Scratch"),
         ["host", "harnesses"] => String::from("Harnesses"),
         ["host", "network"] => String::from("Network"),
+        ["host", "vms"] => String::from("VMs"),
         ["access"] => String::from("Access"),
         ["access", "roles"] => String::from("Roles"),
         ["access", "links"] => String::from("Links"),
@@ -341,6 +406,7 @@ fn host_and_access_permission_labels(
             ("Configure harnesses and consent", "Harnesses manage")
         }
         (["host", "network"], "read") => ("View host TLS and network diagnostics", "Network read"),
+        (["host", "vms"], "stop") => ("Stop unassigned VMs", "Host VMs stop"),
         (["access", "roles"], "read") => ("View roles and permissions", "Roles read"),
         (["access", "roles"], "write") => ("Create, edit, and delete roles", "Roles write"),
         (["access", "links"], "read") => ("View links and session counts", "Links read"),
@@ -396,12 +462,29 @@ fn title_case_segment(segment: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use beamshift_contracts::{AccessLinkDto, AccessLinkStatusWire};
+    use beamshift_contracts::{
+        AccessLinkDto, AccessLinkStatusWire, EffectivePermissionsDto, ExplicitGrantsDto,
+        RoleSummaryDto,
+    };
 
     use super::{
-        AccessLinkStatusFilter, TtlPreset, build_redeem_url, filter_access_links,
-        format_timestamp_relative, link_display_label, link_status_class,
+        AccessLinkStatusFilter, RoleDeleteBlockReason, TtlPreset, build_redeem_url,
+        filter_access_links, format_timestamp_relative, link_display_label, link_status_class,
+        role_delete_block_reason,
     };
+
+    fn sample_role(id: i64, immutable: bool, active_link_count: u64) -> RoleSummaryDto {
+        RoleSummaryDto {
+            id,
+            name: String::from("Custom Role"),
+            immutable,
+            explicit_grants: ExplicitGrantsDto::default(),
+            effective: EffectivePermissionsDto::default(),
+            active_link_count,
+            created_at: 100,
+            updated_at: 100,
+        }
+    }
 
     fn sample_link(
         id: i64,
@@ -560,5 +643,74 @@ mod tests {
             vec![1]
         );
         assert_eq!(link_display_label(&links[2]), "Link #3");
+    }
+
+    #[test]
+    fn role_delete_allows_custom_role_with_only_inactive_historical_links() {
+        let role = sample_role(5, false, 0);
+        let historical_links = vec![
+            AccessLinkDto {
+                role_id: 5,
+                active_session_count: 0,
+                ..sample_link(
+                    10,
+                    Some("Revoked"),
+                    "Custom Role",
+                    AccessLinkStatusWire::Revoked,
+                )
+            },
+            AccessLinkDto {
+                role_id: 5,
+                active_session_count: 0,
+                ..sample_link(
+                    11,
+                    Some("Expired"),
+                    "Custom Role",
+                    AccessLinkStatusWire::Expired,
+                )
+            },
+            AccessLinkDto {
+                role_id: 5,
+                active_session_count: 0,
+                ..sample_link(12, Some("Used"), "Custom Role", AccessLinkStatusWire::Used)
+            },
+        ];
+
+        assert_eq!(role_delete_block_reason(&role, &historical_links), None);
+    }
+
+    #[test]
+    fn role_delete_blocks_only_on_immutable_active_links_or_active_sessions() {
+        let immutable = sample_role(1, true, 0);
+        assert_eq!(
+            role_delete_block_reason(&immutable, &[]),
+            Some(RoleDeleteBlockReason::Immutable)
+        );
+
+        let with_active_link = sample_role(2, false, 2);
+        assert_eq!(
+            role_delete_block_reason(&with_active_link, &[]),
+            Some(RoleDeleteBlockReason::ActiveLinks(2))
+        );
+
+        let with_active_session_on_used_link = sample_role(3, false, 0);
+        let used_link_with_session = vec![AccessLinkDto {
+            role_id: 3,
+            active_session_count: 1,
+            ..sample_link(20, Some("Used"), "Custom Role", AccessLinkStatusWire::Used)
+        }];
+        assert_eq!(
+            role_delete_block_reason(&with_active_session_on_used_link, &used_link_with_session),
+            Some(RoleDeleteBlockReason::ActiveSessions(1))
+        );
+
+        let with_both = sample_role(3, false, 1);
+        assert_eq!(
+            role_delete_block_reason(&with_both, &used_link_with_session),
+            Some(RoleDeleteBlockReason::ActiveLinksAndSessions {
+                links: 1,
+                sessions: 1,
+            })
+        );
     }
 }

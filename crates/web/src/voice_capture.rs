@@ -16,6 +16,8 @@ use web_sys::{
     MediaStreamTrack, MediaTrackConstraints, MessageEvent, MessagePort,
 };
 
+use crate::wake_lock::ScreenWakeLockGuard;
+
 const WORKLET_MODULE_URL: &str = "/assets/voice-worklet.js";
 const WORKLET_PROCESSOR: &str = "voice-capture";
 
@@ -105,6 +107,7 @@ pub fn begin_capture() -> Result<(PendingCapture, CaptureGuard), CaptureError> {
         context,
         microphone: RefCell::new(None),
         graph: RefCell::new(None),
+        wake_lock: RefCell::new(None),
         released: Cell::new(false),
     }));
     let worklet = guard
@@ -120,6 +123,7 @@ pub fn begin_capture() -> Result<(PendingCapture, CaptureGuard), CaptureError> {
         .context
         .resume()
         .map_err(|cause| audio_setup_failed("AudioContext.resume", &cause))?;
+    guard.0.adopt_wake_lock(ScreenWakeLockGuard::acquire());
     let pending = PendingCapture {
         resources: Rc::clone(&guard.0),
         devices,
@@ -162,10 +166,19 @@ struct CaptureResources {
     context: AudioContext,
     microphone: RefCell<Option<MediaStream>>,
     graph: RefCell<Option<CaptureGraph>>,
+    wake_lock: RefCell<Option<ScreenWakeLockGuard>>,
     released: Cell<bool>,
 }
 
 impl CaptureResources {
+    fn adopt_wake_lock(&self, wake_lock: ScreenWakeLockGuard) {
+        if self.released.get() {
+            wake_lock.release();
+        } else {
+            drop(self.wake_lock.replace(Some(wake_lock)));
+        }
+    }
+
     fn adopt_microphone(&self, stream: &MediaStream) {
         if self.released.get() {
             stop_tracks(stream);
@@ -183,6 +196,9 @@ impl CaptureResources {
     fn release(&self) {
         if self.released.replace(true) {
             return;
+        }
+        if let Some(wake_lock) = self.wake_lock.take() {
+            wake_lock.release();
         }
         drop(self.graph.take());
         if let Some(stream) = self.microphone.take() {

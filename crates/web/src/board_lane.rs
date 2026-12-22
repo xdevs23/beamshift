@@ -15,8 +15,8 @@ use crate::board_draft_badge::{DraftStatusButton, PILL_ROOMY};
 use crate::board_links::LaneDependency;
 use crate::board_state::{
     BOARD_COLUMNS, BoardCtx, BoardLayout, CardView, LaneKey, LaneView, StatusIcon, TASK_TRACKS,
-    TrackIcon, UNTITLED_MILESTONE_LABEL, UNTITLED_TASK_LABEL, display_optional_title,
-    plan_card_move, status_label, status_noun, track_label,
+    TrackIcon, UNTITLED_MILESTONE_LABEL, UNTITLED_TASK_LABEL, can_transition_top_level_status,
+    display_optional_title, plan_permitted_card_move, status_label, status_noun, track_label,
 };
 use crate::board_task_type::{TaskCardWatermark, TaskTypeBadge, update_card_specular_pointer};
 use crate::icons::{
@@ -90,13 +90,27 @@ fn is_drag_still_inside(event: &DragEvent) -> bool {
         .is_some_and(|(related, cell)| cell.contains(Some(&related)))
 }
 
-fn dispatch_card_drop(ctx: BoardCtx, drag: DragState, target: DropTarget) {
+fn dispatch_card_drop(
+    ctx: BoardCtx,
+    drag: DragState,
+    target: DropTarget,
+    can_write: bool,
+    can_decide: bool,
+) {
     let Some(task_id) = drag.finish() else {
         return;
     };
     let request = ctx.snapshot.with_untracked(|current| {
         current.as_ref().and_then(|snapshot| {
-            plan_card_move(snapshot, task_id, target.lane, target.status, target.track)
+            plan_permitted_card_move(
+                snapshot,
+                task_id,
+                target.lane,
+                target.status,
+                target.track,
+                can_write,
+                can_decide,
+            )
         })
     });
     let Some(request) = request else {
@@ -140,6 +154,7 @@ pub fn LaneSection(
             })
     });
     let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
+    let can_decide = can_project_memo(ctx.project_id, AccessCtx::can_project_board_decide);
     let lane_name = Signal::derive(move || {
         view_of_lane.with(|current| {
             current
@@ -188,6 +203,8 @@ pub fn LaneSection(
                                     cards=cards
                                     phone_status=phone_status
                                     drag=drag
+                                    can_write=can_write
+                                    can_decide=can_decide
                                 />
                             }).collect_view()}
                         </div>
@@ -460,6 +477,8 @@ fn LaneCell(
     cards: Memo<HashMap<i64, CardView>>,
     phone_status: RwSignal<TaskStatusWire>,
     drag: DragState,
+    can_write: Memo<bool>,
+    can_decide: Memo<bool>,
 ) -> impl IntoView {
     let is_ready = status == TaskStatusWire::Ready;
     let target = DropTarget {
@@ -474,8 +493,24 @@ fn LaneCell(
                 .map_or_else(Vec::new, |view| view.cells[index].clone())
         })
     });
+    let can_drop_here = Memo::new(move |_| {
+        let writable = can_write.get();
+        if !writable {
+            return false;
+        }
+        let Some(dragged_id) = drag.dragging.get() else {
+            return false;
+        };
+        let decidable = can_decide.get();
+        cards.with(|map| {
+            map.get(&dragged_id).is_some_and(|card| {
+                can_transition_top_level_status(card.status, status, writable, decidable)
+            })
+        })
+    });
     let is_target = Memo::new(move |_| !is_ready && drag.target.get() == Some(target));
-    let is_ready_dragging = Memo::new(move |_| is_ready && drag.is_dragging());
+    let is_ready_dragging =
+        Memo::new(move |_| is_ready && drag.is_dragging() && can_drop_here.get());
 
     view! {
         <div
@@ -497,7 +532,7 @@ fn LaneCell(
             role="group"
             aria-label=status_label(status)
             on:dragover=move |event: DragEvent| {
-                if is_ready || drag.dragging.get_untracked().is_none() {
+                if is_ready || !can_drop_here.get_untracked() {
                     return;
                 }
                 event.prevent_default();
@@ -512,11 +547,17 @@ fn LaneCell(
                 }
             }
             on:drop=move |event: DragEvent| {
-                if is_ready {
+                if is_ready || !can_drop_here.get_untracked() {
                     return;
                 }
                 event.prevent_default();
-                dispatch_card_drop(ctx, drag, target);
+                dispatch_card_drop(
+                    ctx,
+                    drag,
+                    target,
+                    can_write.get_untracked(),
+                    can_decide.get_untracked(),
+                );
             }
         >
             <div class=move || {
@@ -536,14 +577,26 @@ fn LaneCell(
                 </Show>
             </div>
             <Show when=move || is_ready_dragging.get()>
-                <ReadySplitDropZones ctx=ctx lane=lane drag=drag />
+                <ReadySplitDropZones
+                    ctx=ctx
+                    lane=lane
+                    drag=drag
+                    can_write=can_write
+                    can_decide=can_decide
+                />
             </Show>
         </div>
     }
 }
 
 #[component]
-fn ReadySplitDropZones(ctx: BoardCtx, lane: LaneKey, drag: DragState) -> impl IntoView {
+fn ReadySplitDropZones(
+    ctx: BoardCtx,
+    lane: LaneKey,
+    drag: DragState,
+    can_write: Memo<bool>,
+    can_decide: Memo<bool>,
+) -> impl IntoView {
     view! {
         <div class="absolute inset-0 z-[2] grid grid-rows-2">
             {TASK_TRACKS.into_iter().enumerate().map(|(index, track)| {
@@ -583,7 +636,13 @@ fn ReadySplitDropZones(ctx: BoardCtx, lane: LaneKey, drag: DragState) -> impl In
                         on:drop=move |event: DragEvent| {
                             event.prevent_default();
                             event.stop_propagation();
-                            dispatch_card_drop(ctx, drag, target);
+                            dispatch_card_drop(
+                                ctx,
+                                drag,
+                                target,
+                                can_write.get_untracked(),
+                                can_decide.get_untracked(),
+                            );
                         }
                     >
                         <div class=move || {

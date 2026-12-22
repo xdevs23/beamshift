@@ -6,10 +6,11 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlElement, KeyboardEvent};
 
+use crate::access::AccessCtx;
 use crate::board_fields::{SaveError, SaveState, SyncedText};
 use crate::board_state::{
-    BOARD_COLUMNS, BoardCtx, BoardMenu, TASK_TRACKS, TrackIcon, status_label, status_short_label,
-    track_label,
+    BOARD_COLUMNS, BoardCtx, BoardMenu, TASK_TRACKS, TrackIcon, can_transition_top_level_status,
+    status_label, status_short_label, track_label,
 };
 use crate::icons::{IconBot, IconCheck, IconChevronDown, IconLink, IconUser};
 use crate::styles::{FIELD, MENU_OPTION, PICKER, POP_SHEET, SEGMENT_GROUP, SEGMENT_OPTION};
@@ -305,6 +306,7 @@ pub fn StatusPicker(
     save: RwSignal<SaveState>,
     #[prop(default = String::from("board-inspector-status"))] label_id: String,
     #[prop(default = Signal::stored(false))] read_only: Signal<bool>,
+    #[prop(default = Signal::stored(true))] can_decide: Signal<bool>,
 ) -> impl IntoView {
     view! {
         <div class="flex flex-col gap-1.5">
@@ -319,21 +321,46 @@ pub fn StatusPicker(
                 {BOARD_COLUMNS.into_iter().map(|status| {
                     let full = status_label(status);
                     let short = status_short_label(status);
-                    let class = if status == TaskStatusWire::InReview {
-                        format!("{STATUS_OPTION} aria-checked:!bg-review-bg aria-checked:!text-review aria-checked:!shadow-[inset_0_0_0_1px_var(--review-ring)] disabled:cursor-default disabled:opacity-80")
+                    let option_allowed = Memo::new(move |_| {
+                        let writable = !read_only.get();
+                        can_transition_top_level_status(
+                            current.get(),
+                            status,
+                            writable,
+                            can_decide.get(),
+                        )
+                    });
+                    let blocked_by_decide = Memo::new(move |_| {
+                        !read_only.get() && current.get() != status && !option_allowed.get()
+                    });
+                    let base_class = if status == TaskStatusWire::InReview {
+                        format!("{STATUS_OPTION} aria-checked:!bg-review-bg aria-checked:!text-review aria-checked:!shadow-[inset_0_0_0_1px_var(--review-ring)]")
                     } else {
-                        format!("{STATUS_OPTION} disabled:cursor-default disabled:opacity-80")
+                        String::from(STATUS_OPTION)
                     };
                     view! {
                         <button
                             type="button"
                             role="radio"
-                            disabled=move || read_only.get()
+                            disabled=move || !option_allowed.get()
                             aria-checked=move || if current.get() == status { "true" } else { "false" }
                             aria-label=full
-                            class=class
+                            title=move || {
+                                if blocked_by_decide.get() {
+                                    "Requires board decide permission"
+                                } else {
+                                    ""
+                                }
+                            }
+                            class=move || {
+                                if blocked_by_decide.get() {
+                                    format!("{base_class} disabled:cursor-not-allowed disabled:opacity-45")
+                                } else {
+                                    format!("{base_class} disabled:cursor-default disabled:opacity-80")
+                                }
+                            }
                             on:click=move |_| {
-                                if !read_only.get_untracked() {
+                                if option_allowed.get_untracked() {
                                     on_pick.run(status);
                                 }
                             }
@@ -397,6 +424,112 @@ pub fn TrackPicker(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorBadgePresentation {
+    pub primary_name: String,
+    pub secondary_label: Option<String>,
+    pub badge_title: Option<String>,
+    pub link_chip: Option<String>,
+    pub link_chip_title: Option<String>,
+}
+
+#[must_use]
+pub fn resolve_author_badge(
+    kind: AuthorKindWire,
+    label: &str,
+    actor_link_id: Option<i64>,
+    actor_link_label: Option<&str>,
+    current_link_id: Option<i64>,
+) -> AuthorBadgePresentation {
+    let trimmed_label = label.trim();
+    let secondary_label = (!trimmed_label.is_empty()).then(|| trimmed_label.to_owned());
+    let cleaned_link_label = actor_link_label
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+
+    match kind {
+        AuthorKindWire::Agent => {
+            let link_chip =
+                cleaned_link_label.or_else(|| actor_link_id.map(|id| format!("Link #{id}")));
+            let link_chip_title = link_chip.as_ref().map(|chip| {
+                actor_link_id.map_or_else(
+                    || format!("Access link: {chip}"),
+                    |id| format!("Access link #{id}: {chip}"),
+                )
+            });
+            AuthorBadgePresentation {
+                primary_name: String::from("Agent"),
+                secondary_label,
+                badge_title: None,
+                link_chip,
+                link_chip_title,
+            }
+        }
+        AuthorKindWire::Unknown => {
+            let link_chip =
+                cleaned_link_label.or_else(|| actor_link_id.map(|id| format!("Link #{id}")));
+            let link_chip_title = link_chip.as_ref().map(|chip| {
+                actor_link_id.map_or_else(
+                    || format!("Access link: {chip}"),
+                    |id| format!("Access link #{id}: {chip}"),
+                )
+            });
+            AuthorBadgePresentation {
+                primary_name: String::from("Unknown"),
+                secondary_label,
+                badge_title: None,
+                link_chip,
+                link_chip_title,
+            }
+        }
+        AuthorKindWire::User => {
+            let is_own_link = match (actor_link_id, current_link_id) {
+                (None, _) => true,
+                (Some(actor_id), Some(session_id)) => actor_id == session_id,
+                (Some(_), None) => false,
+            };
+            if is_own_link {
+                let link_chip =
+                    cleaned_link_label.or_else(|| actor_link_id.map(|id| format!("Link #{id}")));
+                let link_chip_title = link_chip.as_ref().map(|chip| {
+                    actor_link_id.map_or_else(
+                        || format!("Access link: {chip}"),
+                        |id| format!("Access link #{id}: {chip}"),
+                    )
+                });
+                AuthorBadgePresentation {
+                    primary_name: String::from("You"),
+                    secondary_label,
+                    badge_title: None,
+                    link_chip,
+                    link_chip_title,
+                }
+            } else if let Some(resolved_label) = cleaned_link_label {
+                let badge_title =
+                    actor_link_id.map(|id| format!("Access link #{id}: {resolved_label}"));
+                AuthorBadgePresentation {
+                    primary_name: resolved_label,
+                    secondary_label,
+                    badge_title,
+                    link_chip: None,
+                    link_chip_title: None,
+                }
+            } else {
+                let link_chip = actor_link_id.map(|id| format!("Link #{id}"));
+                let link_chip_title = actor_link_id.map(|id| format!("Access link #{id}"));
+                AuthorBadgePresentation {
+                    primary_name: String::from("Collaborator"),
+                    secondary_label,
+                    badge_title: link_chip_title.clone(),
+                    link_chip,
+                    link_chip_title,
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn AuthorBadge(
     kind: AuthorKindWire,
@@ -404,65 +537,59 @@ pub fn AuthorBadge(
     #[prop(default = None)] actor_link_id: Option<i64>,
     #[prop(default = None)] actor_link_label: Option<String>,
 ) -> impl IntoView {
-    let trimmed = if label.trim().len() == label.len() {
-        label
-    } else {
-        label.trim().to_owned()
+    let access = use_context::<AccessCtx>();
+    let current_link_id =
+        Memo::new(move |_| access.and_then(|ctx| ctx.with_resolved(|resolved| resolved.link_id)));
+    let tone = match kind {
+        AuthorKindWire::Agent => "bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)]",
+        AuthorKindWire::User => "bg-surface-hi text-text shadow-[inset_0_0_0_1px_var(--border)]",
+        AuthorKindWire::Unknown => {
+            "bg-surface-hi text-text-muted shadow-[inset_0_0_0_1px_var(--border)]"
+        }
     };
-    let link_chip = actor_link_label
-        .and_then(|text| {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                None
-            } else if trimmed.len() == text.len() {
-                Some(text)
-            } else {
-                Some(trimmed.to_owned())
-            }
-        })
-        .or_else(|| actor_link_id.map(|id| format!("Link #{id}")));
-    let (tone, name, icon) = match kind {
-        AuthorKindWire::Agent => (
-            "bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)]",
-            "Agent",
-            view! { <IconBot class="!w-3 !h-3" /> }.into_any(),
-        ),
-        AuthorKindWire::User => (
-            "bg-surface-hi text-text shadow-[inset_0_0_0_1px_var(--border)]",
-            "You",
-            view! { <IconUser class="!w-3 !h-3" /> }.into_any(),
-        ),
-        AuthorKindWire::Unknown => (
-            "bg-surface-hi text-text-muted shadow-[inset_0_0_0_1px_var(--border)]",
-            "Unknown",
-            view! { <IconUser class="!w-3 !h-3" /> }.into_any(),
-        ),
-    };
+
     view! {
-        <span class="inline-flex items-center gap-1.5 min-w-0">
-            <span class=format!("inline-flex items-center gap-[4.5px] h-5 px-[7px] rounded-md text-[11.5px] font-[560] whitespace-nowrap flex-none max-w-[200px] overflow-hidden {tone}")>
-                {icon}
-                <span class="flex-none">{name}</span>
-                {(!trimmed.is_empty()).then(|| view! {
-                    <span class="font-mono text-[11px] opacity-85 overflow-hidden text-ellipsis">{trimmed}</span>
-                })}
-            </span>
-            {link_chip.map(|chip| {
-                let title = actor_link_id.map_or_else(
-                    || format!("Access link: {chip}"),
-                    |id| format!("Access link #{id}: {chip}"),
-                );
-                view! {
-                    <span
-                        class="inline-flex items-center gap-1 h-5 px-[7px] rounded-md bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)] text-[11px] font-medium whitespace-nowrap flex-none max-w-[160px] overflow-hidden"
-                        title=title
-                    >
-                        <IconLink class="!w-2.5 !h-2.5 flex-none" />
-                        <span class="truncate">{chip}</span>
-                    </span>
+        {move || {
+            let presentation = resolve_author_badge(
+                kind,
+                &label,
+                actor_link_id,
+                actor_link_label.as_deref(),
+                current_link_id.get(),
+            );
+            let icon = match kind {
+                AuthorKindWire::Agent => view! { <IconBot class="!w-3 !h-3 flex-none" /> }.into_any(),
+                AuthorKindWire::User | AuthorKindWire::Unknown => {
+                    view! { <IconUser class="!w-3 !h-3 flex-none" /> }.into_any()
                 }
-            })}
-        </span>
+            };
+            view! {
+                <span class="inline-flex items-center gap-1.5 min-w-0">
+                    <span
+                        class=format!("inline-flex items-center gap-[4.5px] h-5 px-[7px] rounded-md text-[11.5px] font-[560] whitespace-nowrap flex-none max-w-[200px] overflow-hidden {tone}")
+                        title=presentation.badge_title.unwrap_or_default()
+                    >
+                        {icon}
+                        <span class="truncate">{presentation.primary_name}</span>
+                        {presentation.secondary_label.map(|extra| view! {
+                            <span class="font-mono text-[11px] opacity-85 overflow-hidden text-ellipsis">{extra}</span>
+                        })}
+                    </span>
+                    {presentation.link_chip.map(|chip| {
+                        let title = presentation.link_chip_title.unwrap_or_default();
+                        view! {
+                            <span
+                                class="inline-flex items-center gap-1 h-5 px-[7px] rounded-md bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)] text-[11px] font-medium whitespace-nowrap flex-none max-w-[160px] overflow-hidden"
+                                title=title
+                            >
+                                <IconLink class="!w-2.5 !h-2.5 flex-none" />
+                                <span class="truncate">{chip}</span>
+                            </span>
+                        }
+                    })}
+                </span>
+            }
+        }}
     }
 }
 
@@ -571,5 +698,88 @@ pub fn MilestonePicker(
             </div>
             <SaveError state=save />
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::AuthorKindWire;
+
+    use super::{AuthorBadgePresentation, resolve_author_badge};
+
+    #[test]
+    fn user_author_renders_you_only_for_own_link_or_legacy_unlinked() {
+        let own = resolve_author_badge(
+            AuthorKindWire::User,
+            "",
+            Some(1),
+            Some("Owner Laptop"),
+            Some(1),
+        );
+        assert_eq!(
+            own,
+            AuthorBadgePresentation {
+                primary_name: String::from("You"),
+                secondary_label: None,
+                badge_title: None,
+                link_chip: Some(String::from("Owner Laptop")),
+                link_chip_title: Some(String::from("Access link #1: Owner Laptop")),
+            }
+        );
+
+        let legacy = resolve_author_badge(AuthorKindWire::User, "", None, None, Some(1));
+        assert_eq!(legacy.primary_name, "You");
+        assert_eq!(legacy.link_chip, None);
+    }
+
+    #[test]
+    fn collaborator_link_never_renders_you() {
+        let labeled = resolve_author_badge(
+            AuthorKindWire::User,
+            "",
+            Some(2),
+            Some("  Alex: Review Machine  "),
+            Some(1),
+        );
+        assert_eq!(
+            labeled,
+            AuthorBadgePresentation {
+                primary_name: String::from("Alex: Review Machine"),
+                secondary_label: None,
+                badge_title: Some(String::from("Access link #2: Alex: Review Machine")),
+                link_chip: None,
+                link_chip_title: None,
+            }
+        );
+
+        let unlabeled = resolve_author_badge(AuthorKindWire::User, "", Some(9), None, Some(1));
+        assert_eq!(
+            unlabeled,
+            AuthorBadgePresentation {
+                primary_name: String::from("Collaborator"),
+                secondary_label: None,
+                badge_title: Some(String::from("Access link #9")),
+                link_chip: Some(String::from("Link #9")),
+                link_chip_title: Some(String::from("Access link #9")),
+            }
+        );
+
+        let unloaded_session =
+            resolve_author_badge(AuthorKindWire::User, "", Some(2), Some("Alex"), None);
+        assert_eq!(unloaded_session.primary_name, "Alex");
+    }
+
+    #[test]
+    fn agent_author_preserves_label_and_link_chip() {
+        let agent = resolve_author_badge(
+            AuthorKindWire::Agent,
+            "worker-1",
+            Some(3),
+            Some("CI"),
+            Some(1),
+        );
+        assert_eq!(agent.primary_name, "Agent");
+        assert_eq!(agent.secondary_label.as_deref(), Some("worker-1"));
+        assert_eq!(agent.link_chip.as_deref(), Some("CI"));
     }
 }

@@ -83,6 +83,7 @@ mod voice_capture;
 mod voice_hotkey;
 mod voice_model_status;
 mod voice_ui;
+mod wake_lock;
 mod worktree_launcher;
 
 use std::collections::{HashMap, HashSet};
@@ -98,7 +99,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
-use access::{AccessCtx, setup_access_loader, setup_access_redirect};
+use access::{AccessCtx, ResolvedAccess, setup_access_loader, setup_access_redirect};
 use attachments::AttachmentController;
 use board::BoardStage;
 use board_cache::{BoardCache, setup_board_cache_loader};
@@ -782,7 +783,6 @@ fn App() -> impl IntoView {
     let stage_deps = WorkspaceStageDeps {
         url_state,
         set_url_state,
-        current_stage,
         projects_loaded,
         recent_projects,
         active_project,
@@ -885,7 +885,6 @@ fn App() -> impl IntoView {
 struct WorkspaceStageDeps {
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
-    current_stage: Memo<Stage>,
     projects_loaded: ReadSignal<bool>,
     recent_projects: Memo<Vec<ProjectRecord>>,
     active_project: Memo<Option<ProjectRecord>>,
@@ -968,21 +967,86 @@ fn WorkspaceStagePlaceholder(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StageTargetKey {
+    Dashboard,
+    Scratch,
+    Project { id: String, stage: Stage },
+}
+
+impl StageTargetKey {
+    fn from_target(target: &WorkspaceTarget) -> Self {
+        match target {
+            WorkspaceTarget::None => Self::Dashboard,
+            WorkspaceTarget::Scratch { .. } => Self::Scratch,
+            WorkspaceTarget::Project { id, stage, .. } => Self::Project {
+                id: id.clone(),
+                stage: *stage,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StageRouteDecision {
+    AccessError(String),
+    Loading,
+    Forbidden { has_fallback: bool },
+    Dashboard,
+    Stage(Stage),
+}
+
+fn derive_permitted_route_decision(
+    resolved: &ResolvedAccess,
+    target: &StageTargetKey,
+    projects_loaded: impl FnOnce() -> bool,
+    with_recent_projects: impl FnOnce(&dyn Fn(&Vec<ProjectRecord>) -> bool) -> bool,
+) -> StageRouteDecision {
+    let target_permitted = match target {
+        StageTargetKey::Dashboard => resolved.can_host_dashboard_read(),
+        StageTargetKey::Scratch => resolved.can_host_scratch_use(),
+        StageTargetKey::Project { id, stage } => resolved.can_project_stage(id, *stage),
+    };
+    if !target_permitted {
+        let has_fallback = resolved.can_host_dashboard_read()
+            || !projects_loaded()
+            || with_recent_projects(&|list| resolved.first_permitted_project_stage(list).is_some());
+        return StageRouteDecision::Forbidden { has_fallback };
+    }
+    match target {
+        StageTargetKey::Dashboard => StageRouteDecision::Dashboard,
+        StageTargetKey::Scratch => StageRouteDecision::Stage(Stage::Sessions),
+        StageTargetKey::Project { stage, .. } => StageRouteDecision::Stage(*stage),
+    }
+}
+
 #[component]
 fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
     let access = expect_context::<AccessCtx>();
-    let can_dashboard = Memo::new(move |_| access.can_host_dashboard_read());
     let in_headless_chat = Memo::new(move |_| deps.url_state.with(UrlState::is_headless_chat_mode));
     let retry_access = Callback::new(move |()| access.retry_load());
-    let has_fallback_stage = Memo::new(move |_| {
-        can_dashboard.get()
-            || !deps.projects_loaded.get()
-            || deps.recent_projects.with(|list| {
-                access
-                    .with_resolved(|resolved| resolved.first_permitted_project_stage(list))
-                    .flatten()
-                    .is_some()
+    let stage_target = Memo::new(move |_| {
+        deps.url_state
+            .with(|state| StageTargetKey::from_target(&state.target))
+    });
+    let route_decision = Memo::new(move |_| {
+        if !access.is_loaded() {
+            return match access.error() {
+                Some(err) => StageRouteDecision::AccessError(err),
+                None => StageRouteDecision::Loading,
+            };
+        }
+        let target = stage_target.get();
+        access
+            .with_resolved(|resolved| {
+                derive_permitted_route_decision(
+                    resolved,
+                    &target,
+                    || deps.projects_loaded.get(),
+                    |check| deps.recent_projects.with(check),
+                )
             })
+            .unwrap_or(StageRouteDecision::Loading)
     });
     let dashboard_deps = DashboardDeps {
         active_project_id: deps.active_project_id,
@@ -996,148 +1060,134 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
     };
 
     view! {
-        {move || {
-            if !access.is_loaded() {
-                if let Some(err) = access.error() {
-                    return view! {
-                        <WorkspaceStagePlaceholder
-                            message="Could not load workspace permissions."
-                            error=Some(err)
-                            on_retry=Some(retry_access)
-                        />
-                    }
-                    .into_any();
-                }
-                return view! {
-                    <WorkspaceStagePlaceholder
-                        message="Loading workspace…"
-                        error=None
-                        on_retry=None
-                    />
-                }
-                .into_any();
+        {move || match route_decision.get() {
+            StageRouteDecision::AccessError(err) => view! {
+                <WorkspaceStagePlaceholder
+                    message="Could not load workspace permissions."
+                    error=Some(err)
+                    on_retry=Some(retry_access)
+                />
             }
-
-            let target = deps.url_state.with(|state| state.target.clone());
-            let target_permitted = match &target {
-                WorkspaceTarget::None => can_dashboard.get(),
-                WorkspaceTarget::Scratch { .. } => access.can_host_scratch_use(),
-                WorkspaceTarget::Project { id, stage, .. } => access.can_project_stage(id, *stage),
-            };
-            if !target_permitted {
-                let message = if has_fallback_stage.get() {
+            .into_any(),
+            StageRouteDecision::Loading => view! {
+                <WorkspaceStagePlaceholder
+                    message="Loading workspace…"
+                    error=None
+                    on_retry=None
+                />
+            }
+            .into_any(),
+            StageRouteDecision::Forbidden { has_fallback } => {
+                let message = if has_fallback {
                     "Loading workspace…"
                 } else {
                     "No permitted workspace stage available."
                 };
-                return view! {
+                view! {
                     <WorkspaceStagePlaceholder
                         message=message
                         error=None
                         on_retry=None
                     />
                 }
-                .into_any();
+                .into_any()
             }
-
-            if matches!(target, WorkspaceTarget::None) {
-                return view! { <DashboardStage deps=dashboard_deps /> }.into_any();
+            StageRouteDecision::Dashboard => {
+                view! { <DashboardStage deps=dashboard_deps /> }.into_any()
             }
-            match deps.current_stage.get() {
-                Stage::Manager => view! {
-                    <ManagerStage
+            StageRouteDecision::Stage(Stage::Manager) => view! {
+                <ManagerStage
+                    projects_loaded=deps.projects_loaded
+                    projects=deps.recent_projects
+                    active_project=deps.active_project
+                    ledger_rev=deps.ledger_rev
+                    catalog_rev=deps.catalog_rev
+                    schedules_rev=deps.schedules_rev
+                    set_url_state=deps.set_url_state
+                    show_toast=deps.show_toast
+                    voice_model=deps.voice.model
+                    on_backdrop_click=deps.close_popovers
+                    on_select_project=deps.select_project
+                    on_register_project=deps.register_project
+                    on_open_switcher=deps.open_switcher
+                    on_add_project=deps.open_add_project
+                    on_edit_project=deps.open_edit_project
+                />
+            }
+            .into_any(),
+            StageRouteDecision::Stage(Stage::Board) => view! {
+                <BoardStage
+                    board=deps.board
+                    projects_loaded=deps.projects_loaded
+                    active_project=deps.active_project
+                    sidepane=deps.sidepane
+                    on_backdrop_click=deps.close_popovers
+                    show_toast=deps.show_toast
+                />
+            }
+            .into_any(),
+            StageRouteDecision::Stage(Stage::Supervision) => view! {
+                <SupervisionStage
+                    ledger_rev=deps.ledger_rev
+                    tabs_rev=deps.tabs_rev
+                    projects_rev=deps.projects_rev
+                    access_rev=deps.access_rev
+                    set_url_state=deps.set_url_state
+                    host_commands=deps.host_commands
+                    on_backdrop_click=deps.close_popovers
+                />
+            }
+            .into_any(),
+            StageRouteDecision::Stage(Stage::Sessions) => view! {
+                <Show
+                    when=move || in_headless_chat.get()
+                    fallback=move || view! {
+                        <Show
+                            when=move || deps.active_tab_id.get().is_some()
+                            fallback=move || view! {
+                                <TerminalEmptyStage
+                                    has_project=deps.has_project
+                                    is_managed_git_project=deps.is_managed_git_project
+                                    has_detached_vms=deps.has_detached_vms
+                                    worktree_launcher=deps.worktree_launcher
+                                    on_switch_to_chat=deps.on_switch_to_headless_chat
+                                    on_toggle_new_tab=deps.toggle_new_tab
+                                    on_backdrop_click=deps.close_popovers
+                                />
+                            }
+                        >
+                            <TerminalStage
+                                tab_id=deps.active_tab_id
+                                theme=deps.theme
+                                reconnect_rev=deps.terminal_sync_rev
+                                on_backdrop_click=deps.close_popovers
+                                on_toast=deps.show_toast
+                                voice=deps.voice
+                                attachments=deps.attachments
+                                term_bar=deps.term_bar
+                                worktree_launcher=deps.worktree_launcher
+                            />
+                        </Show>
+                    }
+                >
+                    <SessionsChatStage
                         projects_loaded=deps.projects_loaded
                         projects=deps.recent_projects
                         active_project=deps.active_project
                         ledger_rev=deps.ledger_rev
                         catalog_rev=deps.catalog_rev
-                        schedules_rev=deps.schedules_rev
                         set_url_state=deps.set_url_state
                         show_toast=deps.show_toast
                         voice_model=deps.voice.model
                         on_backdrop_click=deps.close_popovers
                         on_select_project=deps.select_project
-                        on_register_project=deps.register_project
                         on_open_switcher=deps.open_switcher
                         on_add_project=deps.open_add_project
-                        on_edit_project=deps.open_edit_project
+                        session_props=deps.coding_session_props
                     />
-                }
-                .into_any(),
-                Stage::Board => view! {
-                    <BoardStage
-                        board=deps.board
-                        projects_loaded=deps.projects_loaded
-                        active_project=deps.active_project
-                        sidepane=deps.sidepane
-                        on_backdrop_click=deps.close_popovers
-                        show_toast=deps.show_toast
-                    />
-                }
-                .into_any(),
-                Stage::Supervision => view! {
-                    <SupervisionStage
-                        ledger_rev=deps.ledger_rev
-                        tabs_rev=deps.tabs_rev
-                        projects_rev=deps.projects_rev
-                        access_rev=deps.access_rev
-                        set_url_state=deps.set_url_state
-                        host_commands=deps.host_commands
-                        on_backdrop_click=deps.close_popovers
-                    />
-                }
-                .into_any(),
-                Stage::Sessions => view! {
-                    <Show
-                        when=move || in_headless_chat.get()
-                        fallback=move || view! {
-                            <Show
-                                when=move || deps.active_tab_id.get().is_some()
-                                fallback=move || view! {
-                                    <TerminalEmptyStage
-                                        has_project=deps.has_project
-                                        is_managed_git_project=deps.is_managed_git_project
-                                        has_detached_vms=deps.has_detached_vms
-                                        worktree_launcher=deps.worktree_launcher
-                                        on_switch_to_chat=deps.on_switch_to_headless_chat
-                                        on_toggle_new_tab=deps.toggle_new_tab
-                                        on_backdrop_click=deps.close_popovers
-                                    />
-                                }
-                            >
-                                <TerminalStage
-                                    tab_id=deps.active_tab_id
-                                    theme=deps.theme
-                                    reconnect_rev=deps.terminal_sync_rev
-                                    on_backdrop_click=deps.close_popovers
-                                    on_toast=deps.show_toast
-                                    voice=deps.voice
-                                    attachments=deps.attachments
-                                    term_bar=deps.term_bar
-                                    worktree_launcher=deps.worktree_launcher
-                                />
-                            </Show>
-                        }
-                    >
-                        <SessionsChatStage
-                            projects_loaded=deps.projects_loaded
-                            projects=deps.recent_projects
-                            active_project=deps.active_project
-                            ledger_rev=deps.ledger_rev
-                            catalog_rev=deps.catalog_rev
-                            set_url_state=deps.set_url_state
-                            show_toast=deps.show_toast
-                            voice_model=deps.voice.model
-                            on_backdrop_click=deps.close_popovers
-                            on_select_project=deps.select_project
-                            on_open_switcher=deps.open_switcher
-                            on_add_project=deps.open_add_project
-                            session_props=deps.coding_session_props
-                        />
-                    </Show>
-                }
-                .into_any(),
+                </Show>
             }
+            .into_any(),
         }}
     }
 }
@@ -1753,4 +1803,97 @@ fn install_window_listeners(
     let _pop_listener =
         window.add_event_listener_with_callback("popstate", on_popstate.as_ref().unchecked_ref());
     on_popstate.forget();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use beamshift_contracts::{EffectivePermissionsDto, MeResponse};
+
+    use super::{StageRouteDecision, StageTargetKey, derive_permitted_route_decision};
+    use crate::access::ResolvedAccess;
+    use crate::url_state::{Stage, UrlState};
+
+    fn resolved_access(
+        global_permission_ids: Vec<i64>,
+        project_permission_ids: BTreeMap<String, Vec<i64>>,
+    ) -> ResolvedAccess {
+        ResolvedAccess::from_me(MeResponse {
+            link_id: 1,
+            label: None,
+            role_id: 1,
+            role_name: String::from("Tester"),
+            effective: EffectivePermissionsDto {
+                global_permission_ids,
+                project_permission_ids,
+            },
+            schema: crate::access::tests::builtin_schema(),
+        })
+    }
+
+    #[test]
+    fn changing_conversation_id_or_board_item_keeps_same_stage_route_decision() {
+        let access = resolved_access(
+            vec![23],
+            BTreeMap::from([(String::from("p1"), vec![6, 11, 15])]),
+        );
+        let projects = Vec::new();
+
+        let new_chat = UrlState::parse_path("/p/p1/sessions");
+        let materialized = UrlState::parse_path("/p/p1/sessions/chat/42");
+        let switched = UrlState::parse_path("/p/p1/sessions/chat/99");
+
+        let key_new = StageTargetKey::from_target(&new_chat.target);
+        let key_mat = StageTargetKey::from_target(&materialized.target);
+        let key_sw = StageTargetKey::from_target(&switched.target);
+        assert_eq!(key_new, key_mat);
+        assert_eq!(key_mat, key_sw);
+
+        let dec_new = derive_permitted_route_decision(&access, &key_new, || true, |f| f(&projects));
+        let dec_mat = derive_permitted_route_decision(&access, &key_mat, || true, |f| f(&projects));
+        assert_eq!(dec_new, StageRouteDecision::Stage(Stage::Sessions));
+        assert_eq!(dec_new, dec_mat);
+
+        let board_root = StageTargetKey::from_target(&UrlState::parse_path("/p/p1/board").target);
+        let board_task =
+            StageTargetKey::from_target(&UrlState::parse_path("/p/p1/board/task/7").target);
+        assert_eq!(board_root, board_task);
+    }
+
+    #[test]
+    fn unchanged_or_unrelated_permission_refresh_keeps_same_stage_route_decision() {
+        let before = resolved_access(vec![23], BTreeMap::from([(String::from("p1"), vec![15])]));
+        let after_same =
+            resolved_access(vec![23], BTreeMap::from([(String::from("p1"), vec![15])]));
+        let after_unrelated = resolved_access(
+            vec![23, 30],
+            BTreeMap::from([(String::from("p1"), vec![15])]),
+        );
+        let after_revoked = resolved_access(vec![23], BTreeMap::new());
+
+        let manager_key = StageTargetKey::from_target(&UrlState::parse_path("/p/p1").target);
+        let projects = Vec::new();
+
+        let d1 = derive_permitted_route_decision(&before, &manager_key, || true, |f| f(&projects));
+        let d2 =
+            derive_permitted_route_decision(&after_same, &manager_key, || true, |f| f(&projects));
+        let d3 = derive_permitted_route_decision(
+            &after_unrelated,
+            &manager_key,
+            || true,
+            |f| f(&projects),
+        );
+        let d4 = derive_permitted_route_decision(
+            &after_revoked,
+            &manager_key,
+            || true,
+            |f| f(&projects),
+        );
+
+        assert_eq!(d1, StageRouteDecision::Stage(Stage::Manager));
+        assert_eq!(d1, d2);
+        assert_eq!(d1, d3);
+        assert_eq!(d4, StageRouteDecision::Forbidden { has_fallback: true });
+    }
 }

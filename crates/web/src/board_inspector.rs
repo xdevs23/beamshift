@@ -21,8 +21,8 @@ use crate::board_relations::TaskRelationSection;
 use crate::board_requests::TaskRequestSection;
 use crate::board_snippets::TaskQuoteSection;
 use crate::board_state::{
-    BoardCtx, StatusIcon, UNTITLED_MILESTONE_LABEL, UNTITLED_TASK_LABEL, find_milestone, find_task,
-    milestone_task_count,
+    BoardCtx, StatusIcon, UNTITLED_MILESTONE_LABEL, UNTITLED_TASK_LABEL,
+    can_transition_top_level_status, find_milestone, find_task, milestone_task_count,
 };
 use crate::board_subtasks::SubtaskSection;
 use crate::board_task_type::{TaskTypeBadge, TaskTypePicker};
@@ -305,6 +305,8 @@ fn EditTaskFields(
     let suffix = tab.dom_id_suffix();
     let project_id = tab.project_id().to_owned();
     let can_write = can_static_project_memo(project_id.clone(), AccessCtx::can_project_board_write);
+    let can_decide =
+        can_static_project_memo(project_id.clone(), AccessCtx::can_project_board_decide);
     let read_only = Signal::derive(move || !can_write.get());
 
     let patch = {
@@ -480,13 +482,22 @@ fn EditTaskFields(
                 <StatusPicker
                     current=status
                     on_pick=Callback::new(move |next| {
-                        if status.get_untracked() != next {
+                        let prev = status.get_untracked();
+                        if prev != next
+                            && can_transition_top_level_status(
+                                prev,
+                                next,
+                                can_write.get_untracked(),
+                                can_decide.get_untracked(),
+                            )
+                        {
                             patch_status(saves.status, UpdateTaskRequest { status: Some(next), ..UpdateTaskRequest::default() });
                         }
                     })
                     save=saves.status
                     label_id=format!("board-inspector-status-{suffix}")
                     read_only=read_only
+                    can_decide=Signal::from(can_decide)
                 />
                 <TrackPicker
                     current=track

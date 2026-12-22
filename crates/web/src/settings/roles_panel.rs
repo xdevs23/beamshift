@@ -21,8 +21,9 @@ use crate::icons::{
     IconSlidersHorizontal, IconSquareDashed, IconTerminal, IconTrash,
 };
 use crate::settings::logic::{
-    PermTreeFilter, count_role_effective, format_implied_by, namespace_display_label,
-    permission_display_labels,
+    PermTreeFilter, count_role_effective, format_implied_by, format_session_count,
+    namespace_display_label, permission_display_labels, role_active_session_count,
+    role_delete_block_reason,
 };
 use crate::settings::popover_placement::{
     DEFAULT_POPOVER_MAX_HEIGHT_PX, DEFAULT_POPOVER_MAX_WIDTH_PX, PopoverHorizontalAlign,
@@ -484,8 +485,26 @@ fn RoleInspector(
         });
     };
 
+    let delete_block_reason = Memo::new(move |_| {
+        let current = role.get()?;
+        state
+            .ctx
+            .links
+            .with(|links| role_delete_block_reason(&current, links))
+    });
+    let delete_tooltip = Memo::new(move |_| match delete_block_reason.get() {
+        Some(reason) => reason.tooltip(),
+        None if is_confirm_delete.get() => String::from(
+            "Click again to delete this role. Historical links keep their audit record.",
+        ),
+        None => String::from("Delete this custom role. Historical links keep their audit record."),
+    });
+
     let delete_role = move || {
-        if immutable.get_untracked() || !can_write.get_untracked() || state.mutating.get_untracked()
+        if immutable.get_untracked()
+            || !can_write.get_untracked()
+            || state.mutating.get_untracked()
+            || delete_block_reason.with_untracked(Option::is_some)
         {
             return;
         }
@@ -522,11 +541,23 @@ fn RoleInspector(
         role.with(|opt| opt.as_ref().map_or_else(String::new, |r| r.name.clone()))
     });
     let link_summary = Memo::new(move |_| {
-        let count = role.with(|opt| opt.as_ref().map_or(0, |r| r.active_link_count));
-        if count == 1 {
+        let active_links = role.with(|opt| opt.as_ref().map_or(0, |r| r.active_link_count));
+        let active_sessions = state
+            .ctx
+            .links
+            .with(|links| role_active_session_count(role_id, links));
+        let links_part = if active_links == 1 {
             String::from("1 active link")
         } else {
-            format!("{count} active links")
+            format!("{active_links} active links")
+        };
+        if active_sessions > 0 {
+            format!(
+                "{links_part} · {}",
+                format_session_count(active_sessions, true)
+            )
+        } else {
+            links_part
         }
     });
 
@@ -631,7 +662,10 @@ fn RoleInspector(
                                 "bs-ghost-danger"
                             }
                         }
-                        disabled=move || state.mutating.get()
+                        title=move || delete_tooltip.get()
+                        disabled=move || {
+                            state.mutating.get() || delete_block_reason.with(Option::is_some)
+                        }
                         on:click=move |event| {
                             event.stop_propagation();
                             delete_role();
@@ -1353,7 +1387,7 @@ fn render_namespace_icon(path: &[String], class: &'static str) -> AnyView {
         ["project"] => view! { <IconLayers class=class /> }.into_any(),
         ["project", "board"] => view! { <IconColumns class=class /> }.into_any(),
         ["project", "files"] => view! { <IconFileText class=class /> }.into_any(),
-        ["project", "vm"] => view! { <IconServer class=class /> }.into_any(),
+        ["project", "vm"] | ["host", "vms"] => view! { <IconServer class=class /> }.into_any(),
         ["project", "shell"] | ["host", "commands"] => {
             view! { <IconTerminal class=class /> }.into_any()
         }

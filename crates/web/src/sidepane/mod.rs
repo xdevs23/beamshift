@@ -11,10 +11,12 @@ use beamshift_contracts::{ProjectRecord, TaskStatusWire, TaskTypeWire};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::access::AccessCtx;
 use crate::api::{self, ClientApiError};
 use crate::board_cache::BoardCache;
 use crate::board_state::{
-    BoardCtx, BoardCtxCallbacks, BoardCtxInit, BoardMenu, find_milestone, find_task,
+    BoardCtx, BoardCtxCallbacks, BoardCtxInit, BoardMenu, can_create_top_level_task_with_status,
+    find_milestone, find_task,
 };
 use crate::board_task_type::TypeFilter;
 use crate::url_state::{BoardItem, Stage, UrlState};
@@ -504,6 +506,20 @@ impl SidepaneCtx {
         task_type: TaskTypeWire,
     ) {
         if self.creating_task.get_untracked() {
+            return;
+        }
+        let permitted = use_context::<AccessCtx>()
+            .and_then(|access| {
+                access.with_resolved_untracked(|resolved| {
+                    can_create_top_level_task_with_status(
+                        status,
+                        resolved.can_project_board_write(&project_id),
+                        resolved.can_project_board_decide(&project_id),
+                    )
+                })
+            })
+            .unwrap_or(false);
+        if !permitted {
             return;
         }
         self.flush_active_tab_if_explicit();

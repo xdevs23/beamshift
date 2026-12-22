@@ -439,6 +439,11 @@ impl ResolvedAccess {
     }
 
     #[must_use]
+    pub fn can_host_vms_stop(&self) -> bool {
+        self.can_untargeted(&["host", "vms"], "stop")
+    }
+
+    #[must_use]
     pub fn can_host_harnesses_manage(&self) -> bool {
         self.can_untargeted(&["host", "harnesses"], "manage")
     }
@@ -808,6 +813,12 @@ impl AccessCtx {
     }
 
     #[must_use]
+    pub fn can_host_vms_stop(self) -> bool {
+        self.with_resolved(ResolvedAccess::can_host_vms_stop)
+            .unwrap_or(false)
+    }
+
+    #[must_use]
     pub fn can_host_harnesses_manage(self) -> bool {
         self.with_resolved(ResolvedAccess::can_host_harnesses_manage)
             .unwrap_or(false)
@@ -944,6 +955,28 @@ impl AccessCtx {
         self.with_resolved(|access| access.can_project_stage(project_id, stage))
             .unwrap_or(false)
     }
+    pub fn apply_resolved(self, next: ResolvedAccess) {
+        if self.resolved.is_disposed() {
+            return;
+        }
+        let changed = self
+            .resolved
+            .with_untracked(|current| should_replace_resolved(current.as_ref(), &next));
+        if changed {
+            self.resolved.set(Some(next));
+        }
+        if !self.error.is_disposed() && self.error.with_untracked(Option::is_some) {
+            self.error.set(None);
+        }
+        if !self.loaded.is_disposed() && !self.loaded.get_untracked() {
+            self.loaded.set(true);
+        }
+    }
+}
+
+#[must_use]
+pub fn should_replace_resolved(current: Option<&ResolvedAccess>, next: &ResolvedAccess) -> bool {
+    current != Some(next)
 }
 
 #[must_use]
@@ -977,12 +1010,7 @@ pub fn setup_access_loader(access_rev: ReadSignal<u64>, ctx: AccessCtx) {
             }
             match fetched {
                 Ok(me) => {
-                    if ctx.resolved.is_disposed() {
-                        return;
-                    }
-                    ctx.resolved.set(Some(ResolvedAccess::from_me(me)));
-                    ctx.error.set(None);
-                    ctx.loaded.set(true);
+                    ctx.apply_resolved(ResolvedAccess::from_me(me));
                 }
                 Err(err) => {
                     leptos::logging::warn!("could not load session permissions: {err}");
@@ -1029,7 +1057,7 @@ pub fn setup_access_redirect(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use beamshift_contracts::{
@@ -1038,10 +1066,10 @@ mod tests {
         ProjectRecord, ProjectSourceKindWire,
     };
 
-    use super::{ResolvedAccess, SchemaIndex};
+    use super::{ResolvedAccess, SchemaIndex, should_replace_resolved};
     use crate::url_state::{SheetView, Stage, UrlState};
 
-    fn builtin_schema() -> AccessSchemaDto {
+    pub(crate) fn builtin_schema() -> AccessSchemaDto {
         let ns = |id: i64, parent_id: Option<i64>, name: &str| AccessNamespaceDto {
             id,
             parent_id,
@@ -1075,6 +1103,7 @@ mod tests {
                 ns(13, Some(9), "scratch"),
                 ns(14, Some(9), "harnesses"),
                 ns(18, Some(9), "network"),
+                ns(19, Some(9), "vms"),
                 ns(15, None, "access"),
                 ns(16, Some(15), "roles"),
                 ns(17, Some(15), "links"),
@@ -1110,13 +1139,14 @@ mod tests {
                 perm(28, 17, "read", false),
                 perm(29, 17, "write", false),
                 perm(30, 18, "read", false),
+                perm(31, 19, "stop", false),
             ],
             implications: vec![
                 imp(1, 3),
                 imp(4, 3),
                 imp(5, 3),
                 imp(7, 6),
-                imp(8, 6),
+                imp(8, 7),
                 imp(6, 3),
                 imp(10, 9),
                 imp(9, 3),
@@ -1132,6 +1162,7 @@ mod tests {
                 imp(22, 21),
                 imp(27, 26),
                 imp(29, 28),
+                imp(29, 26),
             ],
         }
     }
@@ -1319,6 +1350,96 @@ mod tests {
             schema: builtin_schema(),
         });
         assert!(!without_perm.can_host_network_read());
+    }
+
+    #[test]
+    fn host_vms_stop_is_granted_only_when_effective_globally() {
+        let with_perm = ResolvedAccess::from_me(MeResponse {
+            link_id: 1,
+            label: None,
+            role_id: 1,
+            role_name: String::from("Owner"),
+            effective: EffectivePermissionsDto {
+                global_permission_ids: vec![31],
+                project_permission_ids: BTreeMap::new(),
+            },
+            schema: builtin_schema(),
+        });
+        assert!(with_perm.can_host_vms_stop());
+
+        let without_perm = ResolvedAccess::from_me(MeResponse {
+            link_id: 2,
+            label: None,
+            role_id: 2,
+            role_name: String::from("Dashboard"),
+            effective: EffectivePermissionsDto {
+                global_permission_ids: vec![23, 24],
+                project_permission_ids: BTreeMap::from([(String::from("p1"), vec![13])]),
+            },
+            schema: builtin_schema(),
+        });
+        assert!(!without_perm.can_host_vms_stop());
+    }
+
+    #[test]
+    fn resolved_access_deduplicates_unchanged_refreshes_and_detects_changes() {
+        let make = |global_permission_ids: Vec<i64>| {
+            ResolvedAccess::from_me(MeResponse {
+                link_id: 7,
+                label: Some(String::from("Phone")),
+                role_id: 1,
+                role_name: String::from("Owner"),
+                effective: EffectivePermissionsDto {
+                    global_permission_ids,
+                    project_permission_ids: BTreeMap::from([(
+                        String::from("beamshift"),
+                        vec![15, 11],
+                    )]),
+                },
+                schema: builtin_schema(),
+            })
+        };
+
+        let first = make(vec![23, 24]);
+        let identical = make(vec![23, 24]);
+        let changed = make(vec![23, 24, 30]);
+
+        assert!(should_replace_resolved(None, &first));
+        assert!(!should_replace_resolved(Some(&first), &identical));
+        assert!(should_replace_resolved(Some(&first), &changed));
+    }
+
+    #[test]
+    fn board_decide_implies_board_write_and_links_write_implies_roles_read() {
+        let decider = ResolvedAccess::from_me(MeResponse {
+            link_id: 3,
+            label: None,
+            role_id: 3,
+            role_name: String::from("Decider"),
+            effective: EffectivePermissionsDto {
+                global_permission_ids: Vec::new(),
+                project_permission_ids: BTreeMap::from([(String::from("beamshift"), vec![8])]),
+            },
+            schema: builtin_schema(),
+        });
+        assert!(decider.can_project_board_decide("beamshift"));
+        assert!(decider.can_project_board_write("beamshift"));
+        assert!(decider.can_project_board_read("beamshift"));
+
+        let link_writer = ResolvedAccess::from_me(MeResponse {
+            link_id: 4,
+            label: None,
+            role_id: 4,
+            role_name: String::from("Link Admin"),
+            effective: EffectivePermissionsDto {
+                global_permission_ids: vec![29],
+                project_permission_ids: BTreeMap::new(),
+            },
+            schema: builtin_schema(),
+        });
+        assert!(link_writer.can_access_links_write());
+        assert!(link_writer.can_access_links_read());
+        assert!(link_writer.can_access_roles_read());
     }
 
     #[test]

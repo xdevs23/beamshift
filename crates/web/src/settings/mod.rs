@@ -321,7 +321,7 @@ impl SettingsCtx {
     pub fn reload_roles(self) {
         let can_read = self
             .access
-            .with_resolved_untracked(|a| a.can_access_roles_read() || a.can_access_links_read())
+            .with_resolved_untracked(should_reload_roles)
             .unwrap_or(false);
         if !can_read {
             return;
@@ -647,12 +647,12 @@ fn setup_settings_effects(
             .access
             .with_resolved_untracked(|resolved| {
                 (
-                    resolved.can_access_roles_read(),
+                    should_reload_roles(resolved),
                     resolved.can_access_links_read(),
                 )
             })
             .unwrap_or((false, false));
-        if can_roles || can_links {
+        if can_roles {
             ctx.reload_roles();
         }
         if can_links {
@@ -999,11 +999,55 @@ fn SectionBadge(
     }
 }
 
+fn should_reload_roles(access: &ResolvedAccess) -> bool {
+    access.can_access_roles_read()
+}
+
 fn section_icon(section: SettingsSection, class: &'static str) -> AnyView {
     match section {
         SettingsSection::Roles => view! { <IconShield class=class /> }.into_any(),
         SettingsSection::Links => view! { <IconLink class=class /> }.into_any(),
         SettingsSection::Appearance => view! { <IconSunMoon class=class /> }.into_any(),
         SettingsSection::Harnesses => view! { <IconSlidersHorizontal class=class /> }.into_any(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use beamshift_contracts::{EffectivePermissionsDto, MeResponse};
+
+    use super::should_reload_roles;
+    use crate::access::ResolvedAccess;
+
+    fn resolved_with_globals(global_permission_ids: Vec<i64>) -> ResolvedAccess {
+        ResolvedAccess::from_me(MeResponse {
+            link_id: 1,
+            label: None,
+            role_id: 2,
+            role_name: String::from("Role"),
+            effective: EffectivePermissionsDto {
+                global_permission_ids,
+                project_permission_ids: BTreeMap::new(),
+            },
+            schema: crate::access::tests::builtin_schema(),
+        })
+    }
+
+    #[test]
+    fn reload_roles_requires_roles_read_and_skips_links_read_only() {
+        let links_read_only = resolved_with_globals(vec![28]);
+        assert!(links_read_only.can_access_links_read());
+        assert!(!links_read_only.can_access_roles_read());
+        assert!(!should_reload_roles(&links_read_only));
+
+        let roles_reader = resolved_with_globals(vec![26]);
+        assert!(should_reload_roles(&roles_reader));
+
+        let links_writer = resolved_with_globals(vec![29]);
+        assert!(links_writer.can_access_links_write());
+        assert!(links_writer.can_access_roles_read());
+        assert!(should_reload_roles(&links_writer));
     }
 }

@@ -366,7 +366,7 @@ mod tests {
         let dir = TempDir::new("beamshift-store-v38-schema")?;
         let store = SqliteStore::open(&dir.path)?;
         let status = store.status()?;
-        assert_eq!(status.schema_version, SchemaVersion::new(42));
+        assert_eq!(status.schema_version, SchemaVersion::new(43));
         assert!(status.foreign_keys_enabled);
         assert!(status.wal_enabled);
 

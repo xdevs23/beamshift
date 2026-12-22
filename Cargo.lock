@@ -703,6 +703,7 @@ version = "0.1.0"
 dependencies = [
  "beamshift-contracts",
  "console_error_panic_hook",
+ "futures-util",
  "http",
  "js-sys",
  "leptos",

@@ -197,7 +197,10 @@ pub(crate) fn signal_allowed_for_permissions(
 ) -> bool {
     match &signal.scope {
         ChangeScope::Global => match signal.topic {
-            ChangeTopic::System | ChangeTopic::Catalog | ChangeTopic::Voice => true,
+            ChangeTopic::System
+            | ChangeTopic::Catalog
+            | ChangeTopic::TitleSettings
+            | ChangeTopic::Voice => true,
             ChangeTopic::Projects => {
                 perms.allows_untargeted(Permission::ProjectsRead)
                     || perms.allows_any_project(Permission::ProjectRead)
@@ -251,6 +254,7 @@ pub(crate) fn signal_allowed_for_permissions(
             ChangeTopic::Hostdo
             | ChangeTopic::HostTls
             | ChangeTopic::Catalog
+            | ChangeTopic::TitleSettings
             | ChangeTopic::Voice
             | ChangeTopic::Access => false,
         },
@@ -307,6 +311,7 @@ const fn map_topic(topic: ChangeTopic) -> WireTopic {
         ChangeTopic::Board => WireTopic::Board,
         ChangeTopic::Ledger => WireTopic::Ledger,
         ChangeTopic::Catalog => WireTopic::Catalog,
+        ChangeTopic::TitleSettings => WireTopic::TitleSettings,
         ChangeTopic::Hostdo => WireTopic::Hostdo,
         ChangeTopic::Voice => WireTopic::Voice,
         ChangeTopic::Schedules => WireTopic::Schedules,

@@ -260,7 +260,7 @@ fn migration_v39_upgrades_v38_and_backfills_legacy_sessions_with_not_null()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(42));
+    assert_eq!(status.schema_version, SchemaVersion::new(43));
     assert!(status.foreign_keys_enabled);
     assert!(status.wal_enabled);
     assert_eq!(
@@ -333,7 +333,7 @@ fn migration_v39_upgrades_v38_and_backfills_legacy_sessions_with_not_null()
 
     drop(store);
     let reopened = SqliteStore::open(&dir.path)?;
-    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(42));
+    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(43));
     assert!(reopened.is_valid_session(&fixtures.live_session)?);
     assert!(reopened.is_valid_session(&session_grant.session)?);
     drop(reopened);

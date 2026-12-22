@@ -76,6 +76,7 @@ mod tcp_listener;
 mod term_ws;
 mod terminal_import_api;
 mod title_generator;
+mod title_settings_api;
 mod vm_bridge;
 mod vm_files;
 mod vms;

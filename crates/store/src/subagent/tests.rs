@@ -244,7 +244,7 @@ fn migration_28_upgrades_v27_db_and_enforces_subagent_constraints() -> Result<()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(42));
+    assert_eq!(status.schema_version, SchemaVersion::new(43));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v27");
@@ -1246,7 +1246,7 @@ fn migration_42_defaults_existing_subagents_to_not_pending_and_adds_partial_inde
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(42));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(43));
     let existing = store
         .get_subagent(SubagentId::new(7))?
         .ok_or(SubagentTestError::MissingSubagent(SubagentId::new(7)))?;

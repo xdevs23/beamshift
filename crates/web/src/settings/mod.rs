@@ -4,6 +4,7 @@ mod general_panels;
 mod links_panel;
 mod logic;
 mod roles_panel;
+mod title_generation;
 
 use std::collections::HashMap;
 
@@ -46,6 +47,8 @@ pub(super) enum SettingsPopover {
     ScopePicker(i64),
     RolePicker,
     TtlPicker,
+    TitleHarnessPicker,
+    TitleModelPicker,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +79,8 @@ struct SettingsExtra {
     roles_req_seq: RwSignal<u64>,
     links_req_seq: RwSignal<u64>,
     access_rev: ReadSignal<u64>,
+    catalog_rev: ReadSignal<u64>,
+    title_settings_rev: ReadSignal<u64>,
     projects: Memo<Vec<ProjectRecord>>,
     theme: ReadSignal<ThemeMode>,
     set_theme: WriteSignal<ThemeMode>,
@@ -103,6 +108,8 @@ pub struct SettingsCtx {
 pub struct SettingsInit {
     pub access: AccessCtx,
     pub access_rev: ReadSignal<u64>,
+    pub catalog_rev: ReadSignal<u64>,
+    pub title_settings_rev: ReadSignal<u64>,
     pub projects: Memo<Vec<ProjectRecord>>,
     pub theme: ReadSignal<ThemeMode>,
     pub set_theme: WriteSignal<ThemeMode>,
@@ -128,6 +135,8 @@ impl SettingsCtx {
             roles_req_seq: RwSignal::new(0),
             links_req_seq: RwSignal::new(0),
             access_rev: init.access_rev,
+            catalog_rev: init.catalog_rev,
+            title_settings_rev: init.title_settings_rev,
             projects: init.projects,
             theme: init.theme,
             set_theme: init.set_theme,
@@ -222,6 +231,14 @@ impl SettingsCtx {
 
     pub(super) fn projects(self) -> Memo<Vec<ProjectRecord>> {
         self.extra.with_value(|e| e.projects)
+    }
+
+    pub(super) fn catalog_rev(self) -> ReadSignal<u64> {
+        self.extra.with_value(|e| e.catalog_rev)
+    }
+
+    pub(super) fn title_settings_rev(self) -> ReadSignal<u64> {
+        self.extra.with_value(|e| e.title_settings_rev)
     }
 
     pub(super) fn theme(self) -> ReadSignal<ThemeMode> {

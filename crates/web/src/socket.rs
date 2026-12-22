@@ -71,6 +71,7 @@ pub struct RevSignals {
     pub board: WriteSignal<u64>,
     pub ledger: WriteSignal<u64>,
     pub catalog: WriteSignal<u64>,
+    pub title_settings: WriteSignal<u64>,
     pub hostdo: WriteSignal<u64>,
     pub voice: WriteSignal<u64>,
     pub schedules: WriteSignal<u64>,
@@ -648,6 +649,7 @@ impl RevSignals {
         bump_rev(self.board);
         bump_rev(self.ledger);
         bump_rev(self.catalog);
+        bump_rev(self.title_settings);
         bump_rev(self.hostdo);
         bump_rev(self.voice);
         bump_rev(self.schedules);
@@ -663,6 +665,7 @@ impl RevSignals {
             ChangeTopic::Board => bump_rev(self.board),
             ChangeTopic::Ledger => bump_rev(self.ledger),
             ChangeTopic::Catalog => bump_rev(self.catalog),
+            ChangeTopic::TitleSettings => bump_rev(self.title_settings),
             ChangeTopic::Hostdo => bump_rev(self.hostdo),
             ChangeTopic::Voice => bump_rev(self.voice),
             ChangeTopic::Schedules => bump_rev(self.schedules),

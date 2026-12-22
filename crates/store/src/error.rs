@@ -132,6 +132,7 @@ pub enum StoredValueError {
     HarnessId(InvalidHarnessId),
     VmId(VmIdError),
     Namespace(NamespaceParseError),
+    TitleGenerationSettings,
 }
 
 impl fmt::Display for StoredValueError {
@@ -218,6 +219,9 @@ impl fmt::Display for StoredValueError {
             Self::Namespace(err) => {
                 write!(formatter, "stored {err}")
             }
+            Self::TitleGenerationSettings => {
+                formatter.write_str("stored title generation settings row is invalid")
+            }
         }
     }
 }
@@ -248,7 +252,8 @@ impl Error for StoredValueError {
             | Self::TurnCompletedFlag { .. }
             | Self::PendingForkFlag { .. }
             | Self::HistoryTruncatedFlag { .. }
-            | Self::ImportedTurnCount { .. } => None,
+            | Self::ImportedTurnCount { .. }
+            | Self::TitleGenerationSettings => None,
         }
     }
 }
@@ -437,6 +442,7 @@ pub enum StoreError {
     BlankTurnId {
         operation: &'static str,
     },
+    BlankTitleGenerationModel,
     TurnEventSeqOverflow {
         operation: &'static str,
         raw: u64,
@@ -544,11 +550,11 @@ impl fmt::Display for StoreError {
             Self::BlankTurnId { operation } => {
                 write!(f, "SQLite {operation} received a blank turn id")
             }
+            Self::BlankTitleGenerationModel => {
+                f.write_str("title generation override model cannot be blank")
+            }
             Self::TurnEventSeqOverflow { operation, raw, .. } => {
-                write!(
-                    f,
-                    "SQLite {operation} turn event seq {raw} exceeds SQLite integer range"
-                )
+                fmt_turn_seq_overflow(f, operation, *raw)
             }
             Self::RandomSource { code } => {
                 write!(f, "OS random number generator failed (code {code})")
@@ -582,18 +588,8 @@ impl fmt::Display for StoreError {
                 fmt_nesting_refusal(NestingRefusal::HasChildren(*id), f)
             }
             Self::InvalidStoredValue(err) => err.fmt(f),
-            Self::CommentBlockPositionOverflow { raw } => {
-                write!(
-                    f,
-                    "comment block position {raw} exceeds SQLite integer range"
-                )
-            }
-            Self::CommentAttachmentSizeOverflow { raw } => {
-                write!(
-                    f,
-                    "comment attachment size {raw} bytes exceeds SQLite integer range"
-                )
-            }
+            Self::CommentBlockPositionOverflow { raw } => fmt_comment_pos_overflow(f, *raw),
+            Self::CommentAttachmentSizeOverflow { raw } => fmt_comment_size_overflow(f, *raw),
             Self::BoardLink(err) => err.fmt(f),
             Self::BoardTransition(err) => err.fmt(f),
             Self::HostCommand(err) => err.fmt(f),
@@ -610,6 +606,27 @@ impl fmt::Display for StoreError {
 
 fn fmt_corrupt_namespace(f: &mut fmt::Formatter<'_>, err: &NamespaceTreeError) -> fmt::Result {
     write!(f, "stored namespace tree is corrupt: {err}")
+}
+
+fn fmt_turn_seq_overflow(f: &mut fmt::Formatter<'_>, operation: &str, raw: u64) -> fmt::Result {
+    write!(
+        f,
+        "SQLite {operation} turn event seq {raw} exceeds SQLite integer range"
+    )
+}
+
+fn fmt_comment_pos_overflow(f: &mut fmt::Formatter<'_>, raw: usize) -> fmt::Result {
+    write!(
+        f,
+        "comment block position {raw} exceeds SQLite integer range"
+    )
+}
+
+fn fmt_comment_size_overflow(f: &mut fmt::Formatter<'_>, raw: u64) -> fmt::Result {
+    write!(
+        f,
+        "comment attachment size {raw} bytes exceeds SQLite integer range"
+    )
 }
 
 fn fmt_path_err(f: &mut fmt::Formatter<'_>, action: &str, path: &Path) -> fmt::Result {
@@ -711,7 +728,8 @@ impl Error for StoreError {
             | Self::RandomSource { .. }
             | Self::CommentBlockPositionOverflow { .. }
             | Self::CommentAttachmentSizeOverflow { .. }
-            | Self::BlankTurnId { .. } => None,
+            | Self::BlankTurnId { .. }
+            | Self::BlankTitleGenerationModel => None,
         }
     }
 }

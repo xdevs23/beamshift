@@ -96,6 +96,7 @@ impl SchedulesApiError {
             | StoreError::CorruptNamespaceTree(_)
             | StoreError::Access(_)
             | StoreError::BlankTurnId { .. }
+            | StoreError::BlankTitleGenerationModel
             | StoreError::TurnEventSeqOverflow { .. }) => Self::log_store_failure(err),
         }
     }

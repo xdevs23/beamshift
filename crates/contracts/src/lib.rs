@@ -12,6 +12,7 @@ mod manager;
 mod schedules;
 mod supervision;
 mod terminal_import;
+mod title_settings;
 
 use std::fmt;
 use std::str::FromStr;
@@ -89,6 +90,9 @@ pub use terminal_import::{
     TerminalSessionPreviewResponse, TerminalSessionPreviewRoleWire, TerminalSessionPreviewTurnDto,
     TerminalSessionSummaryDto,
 };
+pub use title_settings::{
+    SetTitleGenerationSettingsRequest, TitleGenerationSettingsResponse, TitleGenerationTargetDto,
+};
 
 // Product contract: bumped whenever wire messages change incompatibly between server and web client.
 pub const PROTOCOL_VERSION: u32 = 2;
@@ -110,6 +114,7 @@ pub enum ChangeTopic {
     Board,
     Ledger,
     Catalog,
+    TitleSettings,
     Hostdo,
     Voice,
     Schedules,

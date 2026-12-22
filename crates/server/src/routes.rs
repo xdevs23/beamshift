@@ -70,6 +70,7 @@ use crate::supervision_api;
 use crate::term_ws;
 use crate::terminal_import_api;
 use crate::title_generator::TitleGenerator;
+use crate::title_settings_api;
 use crate::tls::TailscaleTlsState;
 use crate::vm_files::{self, VmFileBroker};
 use crate::voice_api;
@@ -166,6 +167,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .merge(subagent_api::routes())
         .merge(schedules_api::routes())
         .merge(access_api::routes())
+        .merge(title_settings_api::routes())
         .route(
             "/api/harnesses/consent",
             get(harness_consent_api::list_consents),

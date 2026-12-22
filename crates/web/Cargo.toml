@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 [dependencies]
 console_error_panic_hook.workspace = true
 beamshift-contracts.workspace = true
+futures-util.workspace = true
 http.workspace = true
 js-sys.workspace = true
 leptos = { workspace = true, features = ["csr"] }

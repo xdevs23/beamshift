@@ -1365,4 +1365,24 @@ pub const MIGRATIONS: &[Migration] = &[
             WHERE parent_notification_pending = 1;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(43),
+        name: "create_title_generation_settings",
+        sql: "CREATE TABLE title_generation_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            harness TEXT,
+            model TEXT,
+            updated_at INTEGER NOT NULL,
+            CHECK (
+                (harness IS NULL AND model IS NULL)
+                OR (
+                    harness IS NOT NULL
+                    AND model IS NOT NULL
+                    AND length(trim(harness)) > 0
+                    AND length(trim(model)) > 0
+                )
+            )
+        ) STRICT;",
+        disables_foreign_keys: false,
+    },
 ];

@@ -172,6 +172,7 @@ fn App() -> impl IntoView {
     let (board_rev, set_board_rev) = signal(1_u64);
     let (ledger_rev, set_ledger_rev) = signal(1_u64);
     let (catalog_rev, set_catalog_rev) = signal(1_u64);
+    let (title_settings_rev, set_title_settings_rev) = signal(1_u64);
     let (hostdo_rev, set_hostdo_rev) = signal(1_u64);
     let (voice_rev, set_voice_rev) = signal(1_u64);
     let (schedules_rev, set_schedules_rev) = signal(1_u64);
@@ -206,6 +207,7 @@ fn App() -> impl IntoView {
             board: set_board_rev,
             ledger: set_ledger_rev,
             catalog: set_catalog_rev,
+            title_settings: set_title_settings_rev,
             hostdo: set_hostdo_rev,
             voice: set_voice_rev,
             schedules: set_schedules_rev,
@@ -713,6 +715,8 @@ fn App() -> impl IntoView {
     let settings = SettingsCtx::new(SettingsInit {
         access,
         access_rev,
+        catalog_rev,
+        title_settings_rev,
         projects: recent_projects,
         theme,
         set_theme,

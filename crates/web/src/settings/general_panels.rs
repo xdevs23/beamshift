@@ -6,6 +6,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
 use crate::dom_events::update_rim_pointer;
+use crate::settings::title_generation::TitleGenerationSection;
 use crate::settings::{SettingsCtx, SettingsErrorBanner, SettingsProgressRail};
 use crate::theme::ThemeMode;
 
@@ -85,7 +86,9 @@ pub(super) fn AppearancePanel(ctx: SettingsCtx) -> impl IntoView {
 
 #[component]
 pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
+    let can_manage = Memo::new(move |_| ctx.access.can_host_harnesses_manage());
     let busy_harness = RwSignal::new(Option::<HarnessId>::None);
+    let title_busy = RwSignal::new(false);
     let error = RwSignal::new(Option::<String>::None);
     let entries = Memo::new(move |_| ctx.harness_consent().entries());
     let enabled_count = Memo::new(move |_| {
@@ -96,9 +99,10 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
         })
     });
     let total_count = Memo::new(move |_| entries.with(Vec::len));
+    let any_busy = Signal::derive(move || busy_harness.with(Option::is_some) || title_busy.get());
 
     let on_toggle = Callback::new(move |(harness, allowed): (HarnessId, bool)| {
-        if busy_harness.with_untracked(Option::is_some) {
+        if !can_manage.get_untracked() || busy_harness.with_untracked(Option::is_some) {
             return;
         }
         error.set(None);
@@ -124,8 +128,11 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
             <div class="bs-settings-inspector-head">
                 <div class="flex items-center gap-2.5 min-w-0">
                     <h2 class="font-display m-0 text-[16px] font-[650] text-text-strong">"Harnesses"</h2>
-                    <Show when=move || busy_harness.with(Option::is_some)>
+                    <Show when=move || any_busy.get()>
                         <span class="bs-shimmer-live text-[12px]">"Saving…"</span>
+                    </Show>
+                    <Show when=move || !can_manage.get()>
+                        <span class="bs-gauge-pill">"Read-only"</span>
                     </Show>
                 </div>
                 <span class="bs-gauge-pill">
@@ -133,7 +140,7 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
                 </span>
             </div>
 
-            <SettingsProgressRail active=Signal::derive(move || busy_harness.with(Option::is_some)) />
+            <SettingsProgressRail active=any_busy />
 
             <div class="bs-scroll-well">
                 <div class="bs-scroll-inner bs-settings-inspector-body">
@@ -147,11 +154,19 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
                         >
                             <HarnessConsentRow
                                 entry=entry
+                                can_manage=can_manage
                                 busy_harness=busy_harness
                                 on_toggle=on_toggle
                             />
                         </For>
                     </div>
+
+                    <TitleGenerationSection
+                        ctx=ctx
+                        can_manage=can_manage
+                        entries=entries
+                        busy_signal=title_busy
+                    />
                 </div>
             </div>
         </div>
@@ -161,6 +176,7 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
 #[component]
 fn HarnessConsentRow(
     entry: HarnessConsentEntryDto,
+    can_manage: Memo<bool>,
     busy_harness: RwSignal<Option<HarnessId>>,
     on_toggle: Callback<(HarnessId, bool)>,
 ) -> impl IntoView {
@@ -204,7 +220,7 @@ fn HarnessConsentRow(
                             type="button"
                             role="radio"
                             class="bs-seg-btn"
-                            disabled=move || busy_harness.with(Option::is_some)
+                            disabled=move || !can_manage.get() || busy_harness.with(Option::is_some)
                             aria-checked=if entry.allowed { "true" } else { "false" }
                             on:click=move |_| {
                                 if !entry.allowed {
@@ -218,7 +234,7 @@ fn HarnessConsentRow(
                             type="button"
                             role="radio"
                             class="bs-seg-btn"
-                            disabled=move || busy_harness.with(Option::is_some)
+                            disabled=move || !can_manage.get() || busy_harness.with(Option::is_some)
                             aria-checked=if entry.allowed { "false" } else { "true" }
                             on:click=move |_| {
                                 if entry.allowed {

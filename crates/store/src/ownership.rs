@@ -232,6 +232,7 @@ fn resolve_single_table_change(
         "manager_catalog_models" | "manager_catalog_model_efforts" | "harness_consent" => Ok(Some(
             ChangeSignal::scoped(ChangeTopic::Catalog, ChangeScope::Catalog),
         )),
+        "title_generation_settings" => Ok(Some(ChangeSignal::new(ChangeTopic::TitleSettings))),
         "roles" | "role_permission_ledger" | "project_permission_ledger" => {
             let scope = resolve_role_id_for_table_change(connection, change)?
                 .map_or(ChangeScope::Access, ChangeScope::AccessRole);

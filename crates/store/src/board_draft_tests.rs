@@ -231,7 +231,7 @@ fn migration_30_backfills_matching_manager_drafts_and_ignores_invalid_or_cross_p
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(42));
+    assert_eq!(status.schema_version, SchemaVersion::new(43));
     assert!(status.foreign_keys_enabled);
 
     let expected = [

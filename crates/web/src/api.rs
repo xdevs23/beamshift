@@ -25,14 +25,14 @@ use beamshift_contracts::{
     RevokeAccessLinkResponse, RoleSummaryDto, ScheduleDto, ScheduleListResponse,
     SendManagerMessageRequest, SendManagerMessageResponse, SendSlashCommandRequest,
     SendSlashCommandResponse, SetHarnessConsentRequest, SetManagerBoardNotificationsRequest,
-    StopManagerConversationResponse, StopManagerSubagentResponse, StopVmResponse,
-    SupervisionResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
-    TaskRequestRecord, TaskSnippetRecord, TerminalSessionListResponse,
-    TerminalSessionPreviewResponse, TransferManagerConversationRequest,
-    TransferManagerConversationResponse, UpdateAccessLinkRequest, UpdateManagerSettingsRequest,
-    UpdateMilestoneRequest, UpdateProjectRequest, UpdateRoleRequest, UpdateScheduleRequest,
-    UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse, UpdateTaskRequest,
-    VmCatalogResponse, VoiceStatusResponse,
+    SetTitleGenerationSettingsRequest, StopManagerConversationResponse,
+    StopManagerSubagentResponse, StopVmResponse, SupervisionResponse, TabSummary,
+    TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
+    TerminalSessionListResponse, TerminalSessionPreviewResponse, TitleGenerationSettingsResponse,
+    TransferManagerConversationRequest, TransferManagerConversationResponse,
+    UpdateAccessLinkRequest, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
+    UpdateProjectRequest, UpdateRoleRequest, UpdateScheduleRequest, UpdateSessionWorktreeRequest,
+    UpdateSessionWorktreeResponse, UpdateTaskRequest, VmCatalogResponse, VoiceStatusResponse,
 };
 use http::StatusCode;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -459,6 +459,17 @@ pub async fn set_harness_consent(
     let encoded = encode_path_segment(harness.as_str());
     let url = format!("/api/harnesses/{encoded}/consent");
     receive_json("PUT", &url, &SetHarnessConsentRequest { allowed }).await
+}
+
+pub async fn fetch_title_generation_settings()
+-> Result<TitleGenerationSettingsResponse, ClientApiError> {
+    get_json("/api/settings/title-generation").await
+}
+
+pub async fn set_title_generation_settings(
+    payload: &SetTitleGenerationSettingsRequest,
+) -> Result<TitleGenerationSettingsResponse, ClientApiError> {
+    receive_json("PUT", "/api/settings/title-generation", payload).await
 }
 
 pub async fn fetch_me() -> Result<MeResponse, ClientApiError> {

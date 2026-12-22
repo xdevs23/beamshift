@@ -53,6 +53,7 @@ impl TableChange {
             "manager_catalog_models" | "manager_catalog_model_efforts" | "harness_consent" => {
                 Some(ChangeTopic::Catalog)
             }
+            "title_generation_settings" => Some(ChangeTopic::TitleSettings),
             "schedules" => Some(ChangeTopic::Schedules),
             "roles" | "access_links" | "role_permission_ledger" | "project_permission_ledger" => {
                 Some(ChangeTopic::Access)

@@ -34,6 +34,7 @@ mod ownership;
 mod permission_cache;
 mod schedule;
 mod subagent;
+mod title_settings;
 mod turn_cursor;
 mod worktrees;
 mod writer;

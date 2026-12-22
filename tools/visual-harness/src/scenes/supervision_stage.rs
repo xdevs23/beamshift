@@ -375,7 +375,7 @@ fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
         .await?;
         let has_idle = ctx
             .page
-            .eval_json("(document.body.textContent || '').includes('Idle archive check')")
+            .eval_json("((document.body && document.body.textContent) || '').includes('Idle archive check')")
             .await?
             .as_bool()
             .ok_or_else(|| HarnessError::assertion("has_idle check did not return bool"))?;

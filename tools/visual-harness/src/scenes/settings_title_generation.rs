@@ -162,7 +162,7 @@ fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
             .wait_for_condition(
                 "Title generation section loaded",
                 r#"(() => {
-                    const text = document.body.textContent || '';
+                    const text = (document.body && document.body.textContent) || '';
                     const radios = document.querySelectorAll('div[role="radiogroup"][aria-label="Title generation model source"] button[role="radio"]');
                     return text.includes('Title generation') && radios.length === 2;
                 })()"#,

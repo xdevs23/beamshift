@@ -219,7 +219,7 @@ async fn check_imported_controls_and_spine(ctx: &mut SceneRunContext<'_>) -> Har
                         ariaExpanded: btn.getAttribute('aria-expanded'),
                         text: (btn.textContent || '').trim(),
                     }));
-                const bodyText = document.body.textContent || '';
+                const bodyText = (document.body && document.body.textContent) || '';
                 return {
                     bannerText: banner ? (banner.textContent || '').trim() : null,
                     modelText: modelBtn ? (modelBtn.textContent || '').trim() : null,
@@ -313,7 +313,7 @@ fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
                     const effortBtn = document.querySelector('button[aria-label="Reasoning effort: High"]');
                     const composerShell = document.querySelector('div:has(> textarea[data-manager-composer-input="true"])');
                     const spineButtons = document.querySelectorAll('main button[aria-expanded="false"]');
-                    const text = document.body.textContent || '';
+                    const text = (document.body && document.body.textContent) || '';
                     return Boolean(
                         banner
                         && modelBtn

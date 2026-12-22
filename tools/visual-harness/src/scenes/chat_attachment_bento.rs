@@ -577,7 +577,7 @@ fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
             .wait_for_condition(
                 "all 15 attachment images mounted",
                 r#"(() => {
-                    const text = document.body.textContent || '';
+                    const text = (document.body && document.body.textContent) || '';
                     const imgs = document.querySelectorAll('img[src*="/attachments/"]');
                     return text.includes('Group 5: five images') && imgs.length === 15;
                 })()"#,

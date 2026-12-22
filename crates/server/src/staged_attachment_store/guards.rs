@@ -8,7 +8,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::error::StagedAttachmentResolveError;
-use super::{remove_dir_if_empty, remove_tree_sync_logged};
+use super::{
+    metadata_path_for, remove_dir_if_empty, remove_file_sync_logged, remove_tree_sync_logged,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum InFlightOp {
@@ -20,7 +22,7 @@ pub(super) type InFlightMap = Arc<Mutex<HashMap<(Uuid, Uuid), InFlightOp>>>;
 
 pub(super) struct ClaimGuard {
     in_flight: InFlightMap,
-    entries: Vec<((Uuid, Uuid), PathBuf)>,
+    entries: Vec<((Uuid, Uuid), PathBuf, PathBuf)>,
 }
 
 impl ClaimGuard {
@@ -60,7 +62,8 @@ impl ClaimGuard {
             let upload_dir = pending_root
                 .join(project_segment)
                 .join(upload_uuid.to_string());
-            entries.push((key, upload_dir));
+            let meta_path = metadata_path_for(pending_root, project_uuid, upload_uuid);
+            entries.push((key, upload_dir, meta_path));
         }
         Ok(Self {
             in_flight: Arc::clone(in_flight),
@@ -74,7 +77,7 @@ impl ClaimGuard {
         }
         let entries = std::mem::take(&mut self.entries);
         let mut guard = lock_in_flight(&self.in_flight);
-        for (key, _) in entries {
+        for (key, _, _) in entries {
             if guard.remove(&key).is_none() {
                 warn!(
                     project_id = %key.0,
@@ -93,18 +96,22 @@ impl ClaimGuard {
         let mut dirs_to_delete = Vec::new();
         {
             let mut guard = lock_in_flight(&self.in_flight);
-            for (key, upload_dir) in entries {
+            for (key, upload_dir, meta_path) in entries {
                 if let Some(InFlightOp::Claimed {
                     delete_requested: true,
                 }) = guard.remove(&key)
                 {
-                    dirs_to_delete.push(upload_dir);
+                    dirs_to_delete.push((upload_dir, meta_path));
                 }
             }
         }
-        for dir in dirs_to_delete {
+        for (dir, meta_path) in dirs_to_delete {
             remove_tree_sync_logged(&dir);
             if let Some(parent) = dir.parent() {
+                remove_dir_if_empty(parent);
+            }
+            remove_file_sync_logged(&meta_path);
+            if let Some(parent) = meta_path.parent() {
                 remove_dir_if_empty(parent);
             }
         }
@@ -166,6 +173,27 @@ pub(super) fn acquire_delete_guard(
             })
         }
     }
+}
+
+pub(super) fn try_acquire_prune_guard(
+    in_flight: &InFlightMap,
+    key: (Uuid, Uuid),
+) -> Option<DeleteGuard> {
+    let mut guard = lock_in_flight(in_flight);
+    if guard.contains_key(&key) {
+        return None;
+    }
+    if guard.insert(key, InFlightOp::Deleting).is_some() {
+        warn!(
+            project_id = %key.0,
+            attachment_id = %key.1,
+            "replaced unexpected existing in-flight attachment prune entry"
+        );
+    }
+    Some(DeleteGuard {
+        in_flight: Arc::clone(in_flight),
+        key,
+    })
 }
 
 pub(super) fn mark_project_claims_for_delete(

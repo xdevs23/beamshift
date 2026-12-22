@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod booting_adoption;
 mod catalog_discovery;
 mod hostdo_deny;
 mod nix_progress;
@@ -31,7 +32,7 @@ use beamshift_core::access::{AccessLinkId, AccessStore, McpSubjectKind, RoleId};
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::imported_terminal_session::ImportedTerminalSessionStore;
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
-use beamshift_core::manager_session::{ManagerSessionRecord, ManagerSessionStore, VmId};
+use beamshift_core::manager_session::{ManagerSessionStore, VmId};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::schedule::ScheduleId;
 use beamshift_core::subagent::{ParentNotification, SubagentRun, SubagentStatus, SubagentStore};
@@ -69,6 +70,10 @@ use crate::vms;
 
 pub use catalog_discovery::CatalogRefreshError;
 
+use booting_adoption::{
+    DetachedBootingEntry, remove_detached_booting_record, scan_detached_booting_records,
+    write_detached_booting_record,
+};
 use catalog_discovery::InFlightCatalogDiscovery;
 use hostdo_deny::HOSTDO_DENY_SOCKET_NAME;
 use nix_progress::NixProgressTracker;
@@ -606,9 +611,27 @@ struct AdoptionMetadata {
     running_subagents: Vec<SubagentRun>,
 }
 
-struct ActiveStartupSession {
-    session: ManagerSessionRecord,
+struct CompletedColdBoot {
+    conv_id: ConversationId,
+    peer_id: Uuid,
+    workspace_dir: PathBuf,
+    session_dir: PathBuf,
+    launch_mode: ValidatedLaunchMode,
+    child: Option<Child>,
+    stderr_drain: Option<StderrDrainHandle>,
+}
+
+struct DetachedBootingCandidate {
+    conv_id: ConversationId,
+    tracked_vm_id: Option<VmId>,
+    is_coding_hint: Option<bool>,
+}
+
+struct StartupAdoptionCandidate {
+    conv_id: ConversationId,
+    persisted_vm_id: Option<VmId>,
     kind: Option<ConversationKind>,
+    from_booting_record: bool,
 }
 
 pub(super) struct IdleVmCandidate {
@@ -1026,6 +1049,12 @@ impl ManagerVmPool {
             }
         };
 
+        if self.shutdown.is_cancelled() {
+            self.evict_failed_cold_boot(conv_id, "shutdown before launcher spawn")
+                .await;
+            return Err(ManagerVmLeaseError::Cancelled);
+        }
+
         let spawned = match self.spawn_vm_launcher_inner(
             VmLauncherEnv {
                 workspace_dir: &workspace_dir,
@@ -1065,15 +1094,44 @@ impl ManagerVmPool {
         {
             Ok(peer_id) => peer_id,
             Err(err) => {
-                self.store_boot_handles(conv_id, child, stderr_drain).await;
-                self.evict_failed_cold_boot(conv_id, "boot wait").await;
+                self.handle_cold_boot_wait_error(
+                    conv_id,
+                    is_coding,
+                    &workspace_dir,
+                    child,
+                    stderr_drain,
+                )
+                .await;
                 return Err(err);
             }
         };
         if let Some(ref drain) = stderr_drain {
             drain.switch_to_discard();
         }
+        Ok(self
+            .finalize_cold_boot(CompletedColdBoot {
+                conv_id,
+                peer_id,
+                workspace_dir,
+                session_dir,
+                launch_mode,
+                child,
+                stderr_drain,
+            })
+            .await)
+    }
 
+    async fn finalize_cold_boot(&self, boot: CompletedColdBoot) -> ManagerVmLease {
+        let CompletedColdBoot {
+            conv_id,
+            peer_id,
+            workspace_dir,
+            session_dir,
+            launch_mode,
+            child,
+            stderr_drain,
+        } = boot;
+        let is_coding = launch_mode.is_coding();
         let vm_id = self
             .resolve_booted_vm_id(conv_id, is_coding, &workspace_dir)
             .await;
@@ -1086,14 +1144,37 @@ impl ManagerVmPool {
             self.persist_vm_id(conv_id, discovered_vm_id).await;
         }
 
-        Ok(ManagerVmLease {
+        ManagerVmLease {
             peer_id,
             vm_id,
             workspace_dir,
             session_dir,
             mounted_git_dir,
             mounted_project_dir,
-        })
+        }
+    }
+
+    async fn handle_cold_boot_wait_error(
+        &self,
+        conv_id: ConversationId,
+        is_coding: bool,
+        workspace_dir: &Path,
+        child: Option<Child>,
+        stderr_drain: Option<StderrDrainHandle>,
+    ) {
+        if self.shutdown.is_cancelled() {
+            abort_stderr_drain(Some(conv_id), stderr_drain).await;
+            let discovered_vm_id = self
+                .resolve_booted_vm_id(conv_id, is_coding, workspace_dir)
+                .await;
+            self.store_detached_boot_state(conv_id, discovered_vm_id.clone(), child)
+                .await;
+            self.persist_detached_booting_vm(conv_id, discovered_vm_id.as_ref())
+                .await;
+            return;
+        }
+        self.store_boot_handles(conv_id, child, stderr_drain).await;
+        self.evict_failed_cold_boot(conv_id, "boot wait").await;
     }
 
     async fn resolve_booted_vm_id(
@@ -1701,22 +1782,72 @@ impl ManagerVmPool {
         self.reconcile_startup_with_live_vms(live_entries).await;
     }
 
-    async fn load_active_sessions_with_kind(&self) -> Option<Vec<ActiveStartupSession>> {
+    async fn load_startup_adoption_candidates(&self) -> Option<Vec<StartupAdoptionCandidate>> {
         let store = Arc::clone(&self.store);
-        match task::spawn_blocking(move || -> Result<Vec<ActiveStartupSession>, StoreError> {
-            let records = store.list_active_manager_sessions()?;
-            let mut loaded = Vec::with_capacity(records.len());
-            for session in records {
-                let kind = store
-                    .get_conversation(session.conversation_id)?
-                    .map(|conv| conv.kind);
-                loaded.push(ActiveStartupSession { session, kind });
-            }
-            Ok(loaded)
-        })
+        let data_dir = self.data_dir.clone();
+        match task::spawn_blocking(
+            move || -> Result<Vec<StartupAdoptionCandidate>, StoreError> {
+                let records = store.list_active_manager_sessions()?;
+                let mut candidates = Vec::with_capacity(records.len());
+                let mut index_by_conv = HashMap::with_capacity(records.len());
+                for session in records {
+                    let kind = store
+                        .get_conversation(session.conversation_id)?
+                        .map(|conv| conv.kind);
+                    let idx = candidates.len();
+                    if index_by_conv.insert(session.conversation_id, idx).is_some() {
+                        debug!(
+                            conversation_id = session.conversation_id.as_i64(),
+                            "replaced duplicate active session index during startup scan"
+                        );
+                    }
+                    candidates.push(StartupAdoptionCandidate {
+                        conv_id: session.conversation_id,
+                        persisted_vm_id: session.vm_id,
+                        kind,
+                        from_booting_record: false,
+                    });
+                }
+                let booting_entries: Vec<DetachedBootingEntry> =
+                    match scan_detached_booting_records(&data_dir) {
+                        Ok(entries) => entries,
+                        Err(err) => {
+                            warn!(
+                                %err,
+                                "failed to scan detached booting VM adoption records on startup"
+                            );
+                            Vec::new()
+                        }
+                    };
+                for entry in booting_entries {
+                    if let Some(&idx) = index_by_conv.get(&entry.conv_id) {
+                        candidates[idx].from_booting_record = true;
+                        if candidates[idx].persisted_vm_id.is_none() {
+                            candidates[idx].persisted_vm_id = entry.vm_id;
+                        }
+                    } else {
+                        let kind = store.get_conversation(entry.conv_id)?.map(|conv| conv.kind);
+                        let idx = candidates.len();
+                        if index_by_conv.insert(entry.conv_id, idx).is_some() {
+                            debug!(
+                                conversation_id = entry.conv_id.as_i64(),
+                                "replaced duplicate booting record index during startup scan"
+                            );
+                        }
+                        candidates.push(StartupAdoptionCandidate {
+                            conv_id: entry.conv_id,
+                            persisted_vm_id: entry.vm_id,
+                            kind,
+                            from_booting_record: true,
+                        });
+                    }
+                }
+                Ok(candidates)
+            },
+        )
         .await
         {
-            Ok(Ok(records)) => Some(records),
+            Ok(Ok(candidates)) => Some(candidates),
             Ok(Err(err)) => {
                 error!(
                     error = &err as &dyn Error,
@@ -1752,7 +1883,7 @@ impl ManagerVmPool {
             }
         };
 
-        let Some(sessions) = self.load_active_sessions_with_kind().await else {
+        let Some(candidates) = self.load_startup_adoption_candidates().await else {
             return;
         };
 
@@ -1761,35 +1892,42 @@ impl ManagerVmPool {
         let mut adopted_subagent_ledger_ids = HashSet::new();
         let mut dead_sessions = Vec::new();
 
-        for ActiveStartupSession { session, kind } in sessions {
+        for candidate in candidates {
             if self.shutdown.is_cancelled() {
                 return;
             }
-            let workspace_dir = self.workspace_dir(session.conversation_id);
-            let host_file_vm_id = if kind == Some(ConversationKind::Manager) {
+            let workspace_dir = self.workspace_dir(candidate.conv_id);
+            let host_file_vm_id = if candidate.kind == Some(ConversationKind::Manager) {
                 None
             } else {
-                self.read_conversation_vm_id_file(session.conversation_id)
-                    .await
+                self.read_conversation_vm_id_file(candidate.conv_id).await
             };
             let matched_live_vm = live_entries.as_deref().and_then(|entries| {
                 find_live_vm_id_for_session(
                     entries,
-                    session.vm_id.as_ref(),
+                    candidate.persisted_vm_id.as_ref(),
                     host_file_vm_id.as_ref(),
                     &workspace_dir,
                 )
             });
             if let Some(live_vm_id) = matched_live_vm
-                && let Some(subagent_ledgers) =
-                    self.try_adopt_conversation_vm(&session, &live_vm_id).await
+                && let Some(subagent_ledgers) = self
+                    .try_adopt_conversation_vm(
+                        candidate.conv_id,
+                        candidate.persisted_vm_id.as_ref(),
+                        &live_vm_id,
+                    )
+                    .await
             {
-                adopted_conv_ids.extend([session.conversation_id]);
+                if candidate.from_booting_record {
+                    self.clear_detached_booting_record(candidate.conv_id).await;
+                }
+                adopted_conv_ids.extend([candidate.conv_id]);
                 adopted_vm_ids.extend([live_vm_id]);
                 adopted_subagent_ledger_ids.extend(subagent_ledgers);
                 continue;
             }
-            dead_sessions.push(session);
+            dead_sessions.push((candidate.conv_id, candidate.persisted_vm_id));
         }
 
         let all_tracked_evicted = self.evict_dead_startup_sessions(dead_sessions).await;
@@ -1837,18 +1975,21 @@ impl ManagerVmPool {
         }
     }
 
-    async fn evict_dead_startup_sessions(&self, dead_sessions: Vec<ManagerSessionRecord>) -> bool {
+    async fn evict_dead_startup_sessions(
+        &self,
+        dead_sessions: Vec<(ConversationId, Option<VmId>)>,
+    ) -> bool {
         let mut dead_conv_ids = Vec::with_capacity(dead_sessions.len());
         {
             let mut guard = self.vms.lock().await;
             let now = Instant::now();
-            for session in dead_sessions {
-                dead_conv_ids.push(session.conversation_id);
+            for (conv_id, vm_id) in dead_sessions {
+                dead_conv_ids.push(conv_id);
                 if guard
                     .insert(
-                        session.conversation_id,
+                        conv_id,
                         ManagedVmEntry {
-                            vm_id: session.vm_id,
+                            vm_id,
                             child: None,
                             stderr_drain: None,
                             launch_mode: None,
@@ -1863,7 +2004,7 @@ impl ManagerVmPool {
                     .is_some()
                 {
                     debug!(
-                        conversation_id = session.conversation_id.as_i64(),
+                        conversation_id = conv_id.as_i64(),
                         "replaced tracked manager VM entry during startup reconciliation"
                     );
                 }
@@ -2069,10 +2210,10 @@ impl ManagerVmPool {
 
     async fn try_adopt_conversation_vm(
         &self,
-        session: &ManagerSessionRecord,
+        conv_id: ConversationId,
+        persisted_vm_id: Option<&VmId>,
         live_vm_id: &VmId,
     ) -> Option<Vec<ConversationId>> {
-        let conv_id = session.conversation_id;
         let metadata = self.load_adoption_metadata(conv_id).await?;
         let validated_mode = match self
             .validate_launch_mode(Some(conv_id), &metadata.project_id, &metadata.launch_mode)
@@ -2132,7 +2273,7 @@ impl ManagerVmPool {
                 );
             }
         }
-        if session.vm_id.as_ref() != Some(live_vm_id) {
+        if persisted_vm_id != Some(live_vm_id) {
             self.persist_vm_id(conv_id, live_vm_id).await;
         }
         Some(adopted_subagent_ledgers)
@@ -2453,37 +2594,120 @@ impl ManagerVmPool {
     }
 
     pub async fn detach_for_shutdown(&self) {
-        let (booting_conv_ids, drains): (
-            Vec<ConversationId>,
-            Vec<(ConversationId, StderrDrainHandle)>,
-        ) = {
+        let mut booting_entries: Vec<DetachedBootingCandidate> = Vec::new();
+        let mut drains: Vec<(ConversationId, StderrDrainHandle)> = Vec::new();
+        {
             let mut guard = self.vms.lock().await;
-            let mut booting = Vec::new();
-            let mut drains = Vec::new();
             for (&conv_id, entry) in guard.iter_mut() {
-                if entry.phase == ManagedVmPhase::Booting {
-                    booting.push(conv_id);
-                } else if let Some(drain) = entry.stderr_drain.take() {
+                if let Some(drain) = entry.stderr_drain.take() {
                     drains.push((conv_id, drain));
                 }
+                if entry.phase == ManagedVmPhase::Booting {
+                    booting_entries.push(DetachedBootingCandidate {
+                        conv_id,
+                        tracked_vm_id: entry.vm_id.clone(),
+                        is_coding_hint: entry
+                            .launch_mode
+                            .as_ref()
+                            .map(ValidatedLaunchMode::is_coding),
+                    });
+                }
             }
-            (booting, drains)
-        };
+        }
         for (conv_id, drain) in drains {
             abort_stderr_drain(Some(conv_id), Some(drain)).await;
         }
-        for conv_id in booting_conv_ids {
-            if !self.evict_conversation(conv_id).await {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    "in-flight booting manager VM did not confirm stop during shutdown detach"
-                );
+        for candidate in booting_entries {
+            let conv_id = candidate.conv_id;
+            let resolved_vm_id = match candidate.tracked_vm_id {
+                Some(vm_id) => Some(vm_id),
+                None => {
+                    self.resolve_detached_boot_vm_id(conv_id, candidate.is_coding_hint)
+                        .await
+                }
+            };
+            if let Some(ref vm_id) = resolved_vm_id {
+                let mut guard = self.vms.lock().await;
+                if let Some(entry) = guard.get_mut(&conv_id)
+                    && entry.vm_id.is_none()
+                {
+                    entry.vm_id = Some(vm_id.clone());
+                }
             }
+            self.persist_detached_booting_vm(conv_id, resolved_vm_id.as_ref())
+                .await;
         }
         if !self.discovery_tasks.close() {
             debug!("catalog discovery task tracker was already closed");
         }
         self.discovery_tasks.wait().await;
+    }
+
+    async fn resolve_detached_boot_vm_id(
+        &self,
+        conv_id: ConversationId,
+        is_coding_hint: Option<bool>,
+    ) -> Option<VmId> {
+        let workspace_dir = self.workspace_dir(conv_id);
+        match is_coding_hint {
+            Some(true) => self.read_conversation_vm_id_file(conv_id).await,
+            Some(false) => discover_booted_vm_id(conv_id, &workspace_dir).await,
+            None => match self.read_conversation_vm_id_file(conv_id).await {
+                Some(vm_id) => Some(vm_id),
+                None => discover_booted_vm_id(conv_id, &workspace_dir).await,
+            },
+        }
+    }
+
+    async fn persist_detached_booting_vm(&self, conv_id: ConversationId, vm_id: Option<&VmId>) {
+        if let Some(vm_id) = vm_id {
+            self.persist_vm_id(conv_id, vm_id).await;
+        }
+        let data_dir = self.data_dir.clone();
+        let vm_id_owned = vm_id.cloned();
+        match task::spawn_blocking(move || {
+            write_detached_booting_record(&data_dir, conv_id, vm_id_owned.as_ref())
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "failed to persist detached booting manager VM adoption record"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "persisting detached booting manager VM adoption record task ended abnormally"
+                );
+            }
+        }
+    }
+
+    async fn clear_detached_booting_record(&self, conv_id: ConversationId) {
+        let data_dir = self.data_dir.clone();
+        match task::spawn_blocking(move || remove_detached_booting_record(&data_dir, conv_id)).await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "failed to remove detached booting manager VM adoption record"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "removing detached booting manager VM adoption record task ended abnormally"
+                );
+            }
+        }
     }
 
     async fn idle_candidates_oldest_first(
@@ -2813,6 +3037,22 @@ impl ManagerVmPool {
         if let Some(entry) = guard.get_mut(&conv_id) {
             entry.child = child;
             entry.stderr_drain = stderr_drain;
+        }
+    }
+
+    async fn store_detached_boot_state(
+        &self,
+        conv_id: ConversationId,
+        vm_id: Option<VmId>,
+        child: Option<Child>,
+    ) {
+        let mut guard = self.vms.lock().await;
+        if let Some(entry) = guard.get_mut(&conv_id) {
+            if vm_id.is_some() {
+                entry.vm_id = vm_id;
+            }
+            entry.child = child;
+            entry.stderr_drain = None;
         }
     }
 
@@ -3398,14 +3638,16 @@ impl ManagerVmPool {
 
         let store = Arc::clone(&self.store);
         let vm_id_file = self.vm_id_file(conv_id);
+        let data_dir = self.data_dir.clone();
         match task::spawn_blocking(move || {
             let db_result = store.clear_manager_session_vm(conv_id);
             let file_result = remove_vm_id_file(&vm_id_file);
-            (db_result, file_result)
+            let booting_record_result = remove_detached_booting_record(&data_dir, conv_id);
+            (db_result, file_result, booting_record_result)
         })
         .await
         {
-            Ok((db_result, file_result)) => {
+            Ok((db_result, file_result, booting_record_result)) => {
                 if let Err(err) = db_result {
                     warn!(
                         conversation_id = conv_id.as_i64(),
@@ -3418,6 +3660,13 @@ impl ManagerVmPool {
                         conversation_id = conv_id.as_i64(),
                         %err,
                         "failed to remove host VM id file after eviction"
+                    );
+                }
+                if let Err(err) = booting_record_result {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        %err,
+                        "failed to remove detached booting VM adoption record after eviction"
                     );
                 }
             }
@@ -4701,6 +4950,22 @@ pub(crate) mod test_support {
         insert_tracked_vm_entry(pool, conv_id, None, ManagedVmPhase::Booting, true, false).await;
     }
 
+    pub(crate) async fn insert_booting_vm_with_id(
+        pool: &ManagerVmPool,
+        conv_id: ConversationId,
+        vm_id: VmId,
+    ) {
+        insert_tracked_vm_entry(
+            pool,
+            conv_id,
+            Some(vm_id),
+            ManagedVmPhase::Booting,
+            true,
+            false,
+        )
+        .await;
+    }
+
     pub(crate) async fn insert_evicting_vm(
         pool: &ManagerVmPool,
         conv_id: ConversationId,
@@ -5467,6 +5732,224 @@ mod launch_mode_tests {
         if let Err(err) = fs::remove_dir_all(&temp_dir) {
             tracing::warn!(path = %temp_dir.display(), %err, "failed to clean adopt VM test dir");
         }
+        Ok(())
+    }
+
+    struct BootingDetachFixtureInput<'a> {
+        temp_dir: &'a std::path::Path,
+        creds_dir: &'a std::path::Path,
+        store: &'a std::sync::Arc<beamshift_store::SqliteStore>,
+        harnesses: &'a std::sync::Arc<crate::harness_policy::HarnessPolicy>,
+        project_id: &'a beamshift_core::project::ProjectId,
+        known_id_conv: beamshift_core::ledger::ConversationId,
+        first_boot_conv: beamshift_core::ledger::ConversationId,
+        booting_vm_known: &'a beamshift_core::manager_session::VmId,
+    }
+
+    async fn provision_and_detach_booting_test_vms(
+        input: BootingDetachFixtureInput<'_>,
+    ) -> Result<ProvisionedTestCreds, Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_core::manager_session::ManagerSessionStore;
+        use beamshift_isolated_vm::VmToolchain;
+        use tokio::sync::watch;
+        use tokio_util::sync::CancellationToken;
+
+        use super::booting_adoption::booting_record_path_for;
+        use super::{ManagerVmPool, ManagerVmPoolConfig};
+        use crate::agentd_bridge::AgentdBroker;
+        use crate::bus::ChangeHub;
+        use crate::guest_credentials::GuestCredentials;
+        use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
+
+        let credentials = GuestCredentials::start(input.creds_dir.to_path_buf()).await?;
+        let signing_key = load_or_create_signing_key(input.temp_dir)?;
+        let mcp = Arc::new(McpTokenBroker::new(
+            String::from("http://127.0.0.1:0/mcp"),
+            signing_key,
+            credentials.handle(),
+        ));
+        let agentd = Arc::new(AgentdBroker::new(
+            String::from("ws://127.0.0.1:0/agentd"),
+            credentials.handle(),
+        ));
+        let known_mcp = mcp
+            .provision_manager_conversation(input.known_id_conv, input.project_id, None)
+            .await?;
+        let known_agentd = agentd.provision_conversation(input.known_id_conv).await?;
+        let first_mcp = mcp
+            .provision_manager_conversation(input.first_boot_conv, input.project_id, None)
+            .await?;
+        let first_agentd = agentd.provision_conversation(input.first_boot_conv).await?;
+
+        let (bus, tabs_signal) = ChangeHub::new();
+        let (mem_tx, mem_rx) = watch::channel(None);
+        let shutdown = CancellationToken::new();
+        let pool = ManagerVmPool::new(ManagerVmPoolConfig {
+            data_dir: input.temp_dir.to_path_buf(),
+            toolchain: VmToolchain::with_default_nix(),
+            store: Arc::clone(input.store),
+            harnesses: Arc::clone(input.harnesses),
+            bus: Arc::new(bus),
+            agentd: Arc::clone(&agentd),
+            mcp_auth: Arc::clone(&mcp),
+            memory_samples: mem_rx,
+            shutdown: shutdown.clone(),
+        });
+
+        super::test_support::insert_booting_vm_with_id(
+            &pool,
+            input.known_id_conv,
+            input.booting_vm_known.clone(),
+        )
+        .await;
+        super::test_support::insert_booting_vm(&pool, input.first_boot_conv).await;
+
+        pool.detach_for_shutdown().await;
+
+        let snapshots = pool.live_vm_snapshots().await;
+        assert!(
+            snapshots
+                .get(&input.known_id_conv)
+                .is_some_and(|snapshot| snapshot.booting)
+        );
+        assert!(
+            snapshots
+                .get(&input.first_boot_conv)
+                .is_some_and(|snapshot| snapshot.booting)
+        );
+        assert!(pool.owning_vm(input.known_id_conv).await.is_some());
+        assert!(known_mcp.exists() && known_agentd.exists());
+        assert!(first_mcp.exists() && first_agentd.exists());
+        assert_eq!(
+            input
+                .store
+                .get_manager_session(input.known_id_conv)?
+                .and_then(|session| session.vm_id),
+            Some(input.booting_vm_known.clone())
+        );
+        assert!(booting_record_path_for(input.temp_dir, input.known_id_conv).exists());
+        assert!(booting_record_path_for(input.temp_dir, input.first_boot_conv).exists());
+
+        shutdown.cancel();
+        agentd.shutdown();
+        credentials.shutdown().await;
+        drop((mem_tx, tabs_signal));
+        Ok(ProvisionedTestCreds {
+            live_mcp: known_mcp,
+            live_agentd: known_agentd,
+            dead_mcp: first_mcp,
+            dead_agentd: first_agentd,
+        })
+    }
+
+    #[tokio::test]
+    async fn detach_for_shutdown_preserves_booting_vms_and_reconcile_startup_adopts_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+        use std::sync::Arc;
+
+        use beamshift_contracts::HarnessId;
+        use beamshift_core::ledger::LedgerStore;
+        use beamshift_core::manager_session::{ManagerSessionStore, VmId};
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+        use beamshift_isolated_vm::VmToolchain;
+        use beamshift_store::SqliteStore;
+        use tokio::sync::watch;
+        use tokio_util::sync::CancellationToken;
+
+        use super::booting_adoption::booting_record_path_for;
+        use super::{ManagerVmPool, ManagerVmPoolConfig};
+        use crate::agentd_bridge::AgentdBroker;
+        use crate::bus::ChangeHub;
+        use crate::guest_credentials::GuestCredentials;
+        use crate::harness_policy::test_support::test_harness_policy;
+        use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
+
+        let temp_dir = ScopedTempDir::new("beamshift-vm-booting-detach")?;
+        let project_root = temp_dir.0.join("project-repo");
+        fs::create_dir_all(&project_root)?;
+        let project_id = ProjectId::new("proj-booting-detach");
+        let store = Arc::new(SqliteStore::open(&temp_dir.0)?);
+        drop(store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Booting Detach"),
+            root_path: project_root.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?);
+
+        let known_id_conv = store.create_conversation(&project_id)?;
+        let first_boot_conv = store.create_conversation(&project_id)?;
+        let pi = HarnessId::parse("pi")?;
+        drop(store.upsert_manager_session(known_id_conv.id, &pi, None, None)?);
+
+        let booting_vm_known = VmId::parse("vm-booting-known-1")?;
+        let booting_vm_first = VmId::parse("vm-booting-first-2")?;
+        let creds_dir = temp_dir.0.join("guest-credentials");
+        let harnesses = test_harness_policy()?;
+        let creds = provision_and_detach_booting_test_vms(BootingDetachFixtureInput {
+            temp_dir: &temp_dir.0,
+            creds_dir: &creds_dir,
+            store: &store,
+            harnesses: &harnesses,
+            project_id: &project_id,
+            known_id_conv: known_id_conv.id,
+            first_boot_conv: first_boot_conv.id,
+            booting_vm_known: &booting_vm_known,
+        })
+        .await?;
+
+        let restarted_creds = GuestCredentials::start(creds_dir).await?;
+        let restarted_mcp = Arc::new(McpTokenBroker::new(
+            String::from("http://127.0.0.1:0/mcp"),
+            load_or_create_signing_key(&temp_dir.0)?,
+            restarted_creds.handle(),
+        ));
+        let restarted_agentd = Arc::new(AgentdBroker::new(
+            String::from("ws://127.0.0.1:0/agentd"),
+            restarted_creds.handle(),
+        ));
+        let (restarted_bus, restarted_tabs_signal) = ChangeHub::new();
+        let (restarted_mem_sender, restarted_mem_receiver) = watch::channel(None);
+        let restarted_shutdown = CancellationToken::new();
+        let restarted_pool = ManagerVmPool::new(ManagerVmPoolConfig {
+            data_dir: temp_dir.0.clone(),
+            toolchain: VmToolchain::with_default_nix(),
+            store: Arc::clone(&store),
+            harnesses,
+            bus: Arc::new(restarted_bus),
+            agentd: Arc::clone(&restarted_agentd),
+            mcp_auth: Arc::clone(&restarted_mcp),
+            memory_samples: restarted_mem_receiver,
+            shutdown: restarted_shutdown.clone(),
+        });
+
+        let known_workspace = restarted_pool.workspace_dir(known_id_conv.id);
+        let first_workspace = restarted_pool.workspace_dir(first_boot_conv.id);
+        fs::create_dir_all(&known_workspace)?;
+        fs::create_dir_all(&first_workspace)?;
+        restarted_pool
+            .reconcile_startup_with_live_vms(Ok(vec![
+                fake_live_vm_entry(&temp_dir.0, &booting_vm_known, &known_workspace),
+                fake_live_vm_entry(&temp_dir.0, &booting_vm_first, &first_workspace),
+            ]))
+            .await;
+
+        let adopted = restarted_pool.adopted_conversation_ids().await;
+        assert!(adopted.contains(&known_id_conv.id));
+        assert!(adopted.contains(&first_boot_conv.id));
+        assert!(creds.live_mcp.exists() && creds.live_agentd.exists());
+        assert!(creds.dead_mcp.exists() && creds.dead_agentd.exists());
+        assert!(!booting_record_path_for(&temp_dir.0, known_id_conv.id).exists());
+        assert!(!booting_record_path_for(&temp_dir.0, first_boot_conv.id).exists());
+
+        restarted_shutdown.cancel();
+        restarted_pool.detach_for_shutdown().await;
+        restarted_agentd.shutdown();
+        restarted_creds.shutdown().await;
+        drop((restarted_mem_sender, restarted_tabs_signal));
         Ok(())
     }
 

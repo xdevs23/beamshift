@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 use axum::body::Body;
 use beamshift_confined_fs::ConfinedDir;
@@ -11,9 +12,9 @@ use uuid::Uuid;
 use crate::attachment_name::AttachmentFileName;
 
 use super::{
-    PendingDeleteOutcome, StagedAttachmentDeleteError, StagedAttachmentMaterializeError,
-    StagedAttachmentResolveError, StagedAttachmentStore, StagedAttachmentStoreError,
-    format_with_suffix,
+    DEFAULT_STAGED_ATTACHMENT_TTL, PendingDeleteOutcome, StagedAttachmentDeleteError,
+    StagedAttachmentMaterializeError, StagedAttachmentResolveError, StagedAttachmentStore,
+    StagedAttachmentStoreError, format_with_suffix, metadata_path_for,
 };
 
 struct TempDirGuard {
@@ -278,7 +279,8 @@ async fn serializes_concurrent_claims_and_racing_delete() -> Result<(), String> 
 }
 
 #[tokio::test]
-async fn delete_project_and_clear_pending_clean_uploads() -> Result<(), String> {
+async fn delete_project_and_reconcile_startup_preserve_fresh_and_expire_stale() -> Result<(), String>
+{
     let root = TempDirGuard::new("cleanup").map_err(|err| err.to_string())?;
     let pending_root = root.path.join("pending");
     let store = StagedAttachmentStore::open(pending_root.clone()).map_err(|err| err.to_string())?;
@@ -294,6 +296,10 @@ async fn delete_project_and_clear_pending_clean_uploads() -> Result<(), String> 
         .store(&project_b, &name, Body::from("pdf-b"))
         .await
         .map_err(|err| err.to_string())?;
+    let project_b_uuid = Uuid::parse_str(project_b.as_str()).map_err(|err| err.to_string())?;
+    let staged_b_uuid = Uuid::parse_str(&staged_b.id).map_err(|err| err.to_string())?;
+    let staged_b_meta = metadata_path_for(&pending_root, project_b_uuid, staged_b_uuid);
+    assert!(staged_b_meta.exists());
 
     store.delete_project_pending(&project_a).await;
     assert!(!pending_root.join(project_a.as_str()).exists());
@@ -301,17 +307,73 @@ async fn delete_project_and_clear_pending_clean_uploads() -> Result<(), String> 
         store.claim_batch(&project_a, &[staged_a.id]),
         Err(StagedAttachmentResolveError::AttachmentNotFound { .. })
     ));
-    assert!(
-        store
-            .claim_batch(&project_b, std::slice::from_ref(&staged_b.id))
-            .is_ok()
-    );
 
-    store.clear_pending().await;
+    let stray_part = pending_root.join(".tmp").join("incomplete.part");
+    fs::write(&stray_part, b"partial").map_err(|err| err.to_string())?;
+    let orphan_meta = metadata_path_for(&pending_root, project_b_uuid, Uuid::new_v4());
+    fs::write(&orphan_meta, b"{}").map_err(|err| err.to_string())?;
+
+    drop(store);
+    let restarted =
+        StagedAttachmentStore::open(pending_root.clone()).map_err(|err| err.to_string())?;
+    restarted
+        .reconcile_startup(DEFAULT_STAGED_ATTACHMENT_TTL)
+        .await;
+    assert!(!stray_part.exists());
+    assert!(!orphan_meta.exists());
+    assert!(staged_b_meta.exists());
+
+    let opened = restarted
+        .open_pending(&project_b, &staged_b.id)
+        .map_err(|err| err.to_string())?;
+    assert_eq!(opened.file_name, "report.pdf");
+    drop(opened);
+
+    let future = SystemTime::now() + DEFAULT_STAGED_ATTACHMENT_TTL + Duration::from_secs(60);
+    restarted
+        .prune_expired_at(future, DEFAULT_STAGED_ATTACHMENT_TTL)
+        .await;
+    assert!(!staged_b_meta.exists());
+    assert!(!pending_root.join(project_b.as_str()).exists());
     assert!(matches!(
-        store.claim_batch(&project_b, &[staged_b.id]),
+        restarted.claim_batch(&project_b, &[staged_b.id]),
         Err(StagedAttachmentResolveError::AttachmentNotFound { .. })
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_expired_skips_in_flight_claimed_attachments() -> Result<(), String> {
+    let root = TempDirGuard::new("prune-inflight").map_err(|err| err.to_string())?;
+    let pending_root = root.path.join("pending");
+    let dest_dir = root.path.join("dest");
+    let store = StagedAttachmentStore::open(pending_root.clone()).map_err(|err| err.to_string())?;
+    let project_id = ProjectId::new(Uuid::new_v4().to_string());
+    let name = AttachmentFileName::sanitized_from_client_name("active.txt");
+    let staged = store
+        .store(&project_id, &name, Body::from("live-bytes"))
+        .await
+        .map_err(|err| err.to_string())?;
+
+    let claimed = store
+        .claim_batch(&project_id, std::slice::from_ref(&staged.id))
+        .map_err(|err| err.to_string())?;
+    let future = SystemTime::now() + DEFAULT_STAGED_ATTACHMENT_TTL + Duration::from_secs(60);
+    store
+        .prune_expired_at(future, DEFAULT_STAGED_ATTACHMENT_TTL)
+        .await;
+
+    let batch = claimed
+        .materialize_into(|| open_dest_dir(&dest_dir), false)
+        .map_err(|err| err.to_string())?;
+    batch.commit();
+    assert_eq!(
+        fs::read_to_string(dest_dir.join("active.txt")).map_err(|err| err.to_string())?,
+        "live-bytes"
+    );
+    let project_uuid = Uuid::parse_str(project_id.as_str()).map_err(|err| err.to_string())?;
+    let upload_uuid = Uuid::parse_str(&staged.id).map_err(|err| err.to_string())?;
+    assert!(!metadata_path_for(&pending_root, project_uuid, upload_uuid).exists());
     Ok(())
 }
 

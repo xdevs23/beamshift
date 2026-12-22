@@ -17,6 +17,8 @@ use beamshift_harness::{DriverError, DriverTurnEvent};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
+const MAX_PENDING_REPLIES: usize = 256;
+
 struct TurnReplayBuffer {
     turn_id: String,
     origin: TurnOrigin,
@@ -136,6 +138,7 @@ struct PendingSteerAck {
 
 struct RelayState {
     outbound: Option<mpsc::UnboundedSender<AgentdToHost>>,
+    pending_replies: VecDeque<AgentdToHost>,
     sessions: BTreeMap<SessionKey, LiveSessionRecord>,
     pending_commands: BTreeMap<(SessionKey, u64), Option<Vec<SlashCommandDescriptor>>>,
     pending_steer_acks: Vec<PendingSteerAck>,
@@ -149,16 +152,88 @@ impl RelayState {
         }
     }
 
-    fn send_now(&mut self, message: AgentdToHost) -> bool {
+    fn try_send_now(&mut self, message: AgentdToHost) -> Result<(), Box<AgentdToHost>> {
         let Some(outbound) = self.outbound.as_ref() else {
-            return false;
+            return Err(Box::new(message));
         };
-        if outbound.send(message).is_err() {
-            warn!("host outbound channel closed while emitting agentd message");
-            self.detach();
-            return false;
+        match outbound.send(message) {
+            Ok(()) => Ok(()),
+            Err(send_err) => {
+                warn!("host outbound channel closed while emitting agentd message");
+                self.detach();
+                Err(Box::new(send_err.0))
+            }
         }
-        true
+    }
+
+    fn buffer_pending_reply(&mut self, message: AgentdToHost) {
+        let Some(request_id) = reply_request_id(&message) else {
+            return;
+        };
+        if !request_id.is_empty() {
+            self.pending_replies
+                .retain(|existing| reply_request_id(existing) != Some(request_id));
+        }
+        while self.pending_replies.len() >= MAX_PENDING_REPLIES {
+            if self.pending_replies.pop_front().is_some() {
+                warn!(
+                    cap = MAX_PENDING_REPLIES,
+                    "dropping oldest buffered agentd reply because pending queue reached capacity"
+                );
+            }
+        }
+        self.pending_replies.push_back(message);
+    }
+
+    fn requeue_unsent_replies(&mut self, unsent: Vec<AgentdToHost>) {
+        for message in unsent.into_iter().rev() {
+            let Some(request_id) = reply_request_id(&message) else {
+                continue;
+            };
+            if !request_id.is_empty()
+                && self
+                    .pending_replies
+                    .iter()
+                    .any(|existing| reply_request_id(existing) == Some(request_id))
+            {
+                continue;
+            }
+            self.pending_replies.push_front(message);
+        }
+        while self.pending_replies.len() > MAX_PENDING_REPLIES {
+            if self.pending_replies.pop_front().is_some() {
+                warn!(
+                    cap = MAX_PENDING_REPLIES,
+                    "dropping oldest buffered agentd reply after requeue exceeded capacity"
+                );
+            }
+        }
+    }
+
+    fn send_or_buffer_reply(&mut self, message: AgentdToHost) -> bool {
+        match self.try_send_now(message) {
+            Ok(()) => true,
+            Err(unsent) => {
+                let unsent = *unsent;
+                if reply_request_id(&unsent).is_some() {
+                    self.buffer_pending_reply(unsent);
+                    debug!("buffered non-turn agentd reply while host disconnected");
+                } else {
+                    debug!("dropped non-buffered agentd message while host disconnected");
+                }
+                false
+            }
+        }
+    }
+
+    fn flush_pending_replies(&mut self) {
+        while let Some(reply) = self.pending_replies.pop_front() {
+            if let Err(unsent) = self.try_send_now(reply) {
+                self.pending_replies.push_front(*unsent);
+                debug!("host outbound channel closed before buffered replies flushed");
+                break;
+            }
+        }
     }
 
     fn emit_steer_outcome(
@@ -176,8 +251,8 @@ impl RelayState {
                     turn_id,
                     flushed_event_seq,
                 };
-                if !self.send_now(msg) {
-                    debug!("dropped turn_steered while host disconnected");
+                if !self.send_or_buffer_reply(msg) {
+                    debug!("buffered turn_steered while host disconnected");
                 }
             }
             Err(err) => {
@@ -186,8 +261,8 @@ impl RelayState {
                     code: err.error_code(),
                     message: err.to_string(),
                 };
-                if !self.send_now(msg) {
-                    debug!("dropped steer command error while host disconnected");
+                if !self.send_or_buffer_reply(msg) {
+                    debug!("buffered steer command error while host disconnected");
                 }
             }
         }
@@ -294,6 +369,7 @@ impl OutboundRelay {
             next_steer_ack_id: AtomicU64::new(1),
             state: StdMutex::new(RelayState {
                 outbound: None,
+                pending_replies: VecDeque::new(),
                 sessions: BTreeMap::new(),
                 pending_commands: BTreeMap::new(),
                 pending_steer_acks: Vec::new(),
@@ -339,15 +415,17 @@ impl OutboundRelay {
                 .map(|capability| capability.as_str().to_owned())
                 .collect(),
         };
-        if !state.send_now(hello) {
+        if state.try_send_now(hello).is_err() {
             return;
         }
         let snapshot = AgentdToHost::ActiveSessionsSnapshot {
             sessions: state.snapshot_sessions(),
         };
-        if !state.send_now(snapshot) {
+        if state.try_send_now(snapshot).is_err() {
             debug!("host outbound channel closed before snapshot flushed");
+            return;
         }
+        state.flush_pending_replies();
     }
 
     pub(crate) fn detach_connection(&self, outbound_tx: &mpsc::UnboundedSender<AgentdToHost>) {
@@ -361,10 +439,18 @@ impl OutboundRelay {
         }
     }
 
+    pub(crate) fn requeue_unsent_replies(&self, unsent: Vec<AgentdToHost>) {
+        if unsent.is_empty() {
+            return;
+        }
+        let mut state = lock_unpoison(&self.state);
+        state.requeue_unsent_replies(unsent);
+    }
+
     pub(crate) fn emit(&self, message: AgentdToHost) {
         let mut state = lock_unpoison(&self.state);
-        if !state.send_now(message) {
-            debug!("dropped non-buffered agentd message while host disconnected");
+        if !state.send_or_buffer_reply(message) {
+            debug!("deferred agentd message while host disconnected");
         }
     }
 
@@ -417,8 +503,8 @@ impl OutboundRelay {
             harness,
             commands,
         };
-        if !state.send_now(ready) {
-            debug!("host disconnected before session_ready could be sent");
+        if !state.send_or_buffer_reply(ready) {
+            debug!("host disconnected before session_ready could be sent; buffered");
         }
     }
 
@@ -523,8 +609,8 @@ impl OutboundRelay {
             session_key: session_key.clone(),
             turn_id,
         };
-        if !state.send_now(accepted) {
-            debug!("host disconnected before turn_accepted could be sent");
+        if !state.send_or_buffer_reply(accepted) {
+            debug!("host disconnected before turn_accepted could be sent; buffered");
         }
     }
 
@@ -656,7 +742,7 @@ impl OutboundRelay {
                 event_seq: Some(seq),
                 event: event.event,
             };
-            if state.send_now(outbound_msg) {
+            if state.try_send_now(outbound_msg).is_ok() {
                 if let Some(turn) = state
                     .sessions
                     .get_mut(session_key)
@@ -706,7 +792,7 @@ impl OutboundRelay {
             session_key: session_key.clone(),
             commands,
         };
-        if !state.send_now(msg) {
+        if state.try_send_now(msg).is_err() {
             debug!(%session_key, "stored session command update while host disconnected");
         }
     }
@@ -740,8 +826,8 @@ impl OutboundRelay {
                 code: AgentErrorCode::SessionNotActive,
                 message: format!("no active turn '{turn_id}' for session '{session_key}'"),
             };
-            if !state.send_now(err) {
-                debug!(%session_key, %turn_id, "host disconnected before resume error sent");
+            if !state.send_or_buffer_reply(err) {
+                debug!(%session_key, %turn_id, "host disconnected before resume error sent; buffered");
             }
             return;
         };
@@ -751,7 +837,7 @@ impl OutboundRelay {
             session_key: session_key.clone(),
             turn_id: turn_id.to_owned(),
         };
-        if !state.send_now(accepted) {
+        if !state.send_or_buffer_reply(accepted) {
             return;
         }
         for (seq, event) in replay_events {
@@ -761,7 +847,7 @@ impl OutboundRelay {
                 event_seq: Some(seq),
                 event,
             };
-            if !state.send_now(msg) {
+            if state.try_send_now(msg).is_err() {
                 return;
             }
             last_sent_seq = last_sent_seq.max(seq);
@@ -819,5 +905,183 @@ impl Drop for RequestedTurnGuard {
     fn drop(&mut self) {
         self.relay
             .clear_requested_turn(&self.session_key, self.instance_id, &self.turn_id);
+    }
+}
+
+fn reply_request_id(message: &AgentdToHost) -> Option<&str> {
+    match message {
+        AgentdToHost::CatalogResult { request_id, .. }
+        | AgentdToHost::SessionReady { request_id, .. }
+        | AgentdToHost::TurnAccepted { request_id, .. }
+        | AgentdToHost::TurnSteered { request_id, .. }
+        | AgentdToHost::ForkResult { request_id, .. }
+        | AgentdToHost::CompactResult { request_id, .. }
+        | AgentdToHost::SessionClosed { request_id, .. }
+        | AgentdToHost::CommandError { request_id, .. } => Some(request_id.as_str()),
+        AgentdToHost::Hello { .. }
+        | AgentdToHost::ActiveSessionsSnapshot { .. }
+        | AgentdToHost::SessionCommandsUpdated { .. }
+        | AgentdToHost::TurnEvent { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_agent_protocol::{AgentErrorCode, AgentdToHost, SessionKey};
+    use beamshift_contracts::HarnessId;
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::{MAX_PENDING_REPLIES, OutboundRelay, StartedSessionRegistration};
+
+    #[tokio::test]
+    async fn buffers_non_turn_replies_while_disconnected_and_flushes_in_fifo_order()
+    -> Result<(), String> {
+        let relay = OutboundRelay::new();
+        let primary = SessionKey::primary();
+        let harness = HarnessId::parse("pi").map_err(|err| err.to_string())?;
+        let instance_id = relay.allocate_instance_id();
+
+        relay.register_session_and_emit_ready(StartedSessionRegistration {
+            request_id: String::from("req-ready"),
+            session_key: primary.clone(),
+            instance_id,
+            worker_generation: 1,
+            session_id: String::from("sess-1"),
+            harness: harness.clone(),
+            commands: Vec::new(),
+        });
+        let (steer_tx, steer_rx) = oneshot::channel();
+        let ack_id = relay.register_steer_ack(
+            String::from("req-steer"),
+            primary.clone(),
+            String::from("turn-1"),
+            steer_rx,
+        );
+        assert!(steer_tx.send(Ok(Some(7))).is_ok());
+        relay.await_steer_ack(ack_id).await;
+        relay.emit_command_error(
+            String::from("req-err"),
+            AgentErrorCode::TurnFailed,
+            String::from("boom"),
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        relay.attach_connection(tx.clone());
+
+        assert!(matches!(rx.try_recv(), Ok(AgentdToHost::Hello { .. })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentdToHost::ActiveSessionsSnapshot { .. })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentdToHost::SessionReady { request_id, .. }) if request_id == "req-ready"
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentdToHost::TurnSteered {
+                request_id,
+                flushed_event_seq: Some(7),
+                ..
+            }) if request_id == "req-steer"
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentdToHost::CommandError { request_id, .. }) if request_id == "req-err"
+        ));
+        assert!(rx.try_recv().is_err());
+
+        relay.detach_connection(&tx);
+        drop(tx);
+        drop(rx);
+
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        relay.attach_connection(tx2);
+        assert!(matches!(rx2.try_recv(), Ok(AgentdToHost::Hello { .. })));
+        assert!(matches!(
+            rx2.try_recv(),
+            Ok(AgentdToHost::ActiveSessionsSnapshot { .. })
+        ));
+        assert!(rx2.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deduplicates_request_ids_preserves_requeue_order_and_enforces_cap() {
+        let relay = OutboundRelay::new();
+        relay.emit_command_error(
+            String::from("req-dup"),
+            AgentErrorCode::InvalidRequest,
+            String::from("first"),
+        );
+        relay.emit_command_error(
+            String::from("req-dup"),
+            AgentErrorCode::TurnFailed,
+            String::from("second"),
+        );
+        relay.requeue_unsent_replies(vec![
+            AgentdToHost::CommandError {
+                request_id: String::from("req-front"),
+                code: AgentErrorCode::SessionNotActive,
+                message: String::from("front"),
+            },
+            AgentdToHost::CommandError {
+                request_id: String::from("req-dup"),
+                code: AgentErrorCode::InvalidRequest,
+                message: String::from("stale-dup"),
+            },
+        ]);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        relay.attach_connection(tx.clone());
+        assert!(matches!(rx.try_recv(), Ok(AgentdToHost::Hello { .. })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentdToHost::ActiveSessionsSnapshot { .. })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentdToHost::CommandError {
+                request_id,
+                message,
+                ..
+            }) if request_id == "req-front" && message == "front"
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentdToHost::CommandError {
+                request_id,
+                message,
+                ..
+            }) if request_id == "req-dup" && message == "second"
+        ));
+        assert!(rx.try_recv().is_err());
+        relay.detach_connection(&tx);
+        drop((tx, rx));
+
+        for idx in 0..(MAX_PENDING_REPLIES + 10) {
+            relay.emit_command_error(
+                format!("cap-{idx}"),
+                AgentErrorCode::TurnFailed,
+                String::from("overflow"),
+            );
+        }
+        let (tx_cap, mut rx_cap) = mpsc::unbounded_channel();
+        relay.attach_connection(tx_cap);
+        assert!(matches!(rx_cap.try_recv(), Ok(AgentdToHost::Hello { .. })));
+        assert!(matches!(
+            rx_cap.try_recv(),
+            Ok(AgentdToHost::ActiveSessionsSnapshot { .. })
+        ));
+        let mut received_ids = Vec::new();
+        while let Ok(AgentdToHost::CommandError { request_id, .. }) = rx_cap.try_recv() {
+            received_ids.push(request_id);
+        }
+        assert_eq!(received_ids.len(), MAX_PENDING_REPLIES);
+        assert_eq!(received_ids.first().map(String::as_str), Some("cap-10"));
+        assert_eq!(
+            received_ids.last().map(String::as_str),
+            Some(format!("cap-{}", MAX_PENDING_REPLIES + 9).as_str())
+        );
     }
 }

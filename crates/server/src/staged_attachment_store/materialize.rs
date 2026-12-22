@@ -2,6 +2,7 @@
 
 use std::ffi::OsStr;
 use std::io;
+use std::path::PathBuf;
 
 use beamshift_confined_fs::{ConfinedDir, ConfinedFileMoveError};
 use beamshift_core::attachment::StoredAttachment;
@@ -11,7 +12,7 @@ use uuid::Uuid;
 use crate::attachment_media::sniff_file_media_type;
 
 use super::error::StagedAttachmentMaterializeError;
-use super::{ClaimGuard, remove_dir_if_empty, remove_tree_sync_logged};
+use super::{ClaimGuard, remove_dir_if_empty, remove_file_sync_logged, remove_tree_sync_logged};
 
 const SHORT_UPLOAD_ID_HEX_CHARS: usize = 8;
 
@@ -25,6 +26,7 @@ pub(super) struct ClaimedAttachment {
     pub(super) upload_id: Uuid,
     pub(super) file_name: String,
     pub(super) upload_dir: ConfinedDir,
+    pub(super) meta_path: PathBuf,
 }
 
 pub struct MaterializedStagedBatch {
@@ -38,6 +40,7 @@ pub struct MaterializedStagedBatch {
 pub struct MovedStagedAttachment {
     upload_id: Uuid,
     upload_dir: ConfinedDir,
+    meta_path: PathBuf,
     source_name: String,
     metadata: StoredAttachment,
 }
@@ -125,6 +128,7 @@ impl ClaimedStagedBatch {
                     moved.push(MovedStagedAttachment {
                         upload_id: attachment.upload_id,
                         upload_dir: attachment.upload_dir,
+                        meta_path: attachment.meta_path,
                         source_name: attachment.file_name,
                         metadata,
                     });
@@ -183,6 +187,10 @@ impl MaterializedStagedBatch {
             drop(entry.upload_dir);
             remove_tree_sync_logged(&upload_dir);
             if let Some(parent) = upload_dir.parent() {
+                remove_dir_if_empty(parent);
+            }
+            remove_file_sync_logged(&entry.meta_path);
+            if let Some(parent) = entry.meta_path.parent() {
                 remove_dir_if_empty(parent);
             }
         }

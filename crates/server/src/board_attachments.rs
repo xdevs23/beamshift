@@ -2,6 +2,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use axum::body::Body;
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError, ConfinedRoot};
@@ -148,8 +149,12 @@ impl BoardAttachmentStore {
         })
     }
 
-    pub async fn clear_pending(&self) {
-        self.staged.clear_pending().await;
+    pub async fn reconcile_startup(&self, max_age: Duration) {
+        self.staged.reconcile_startup(max_age).await;
+    }
+
+    pub async fn prune_expired(&self, max_age: Duration) {
+        self.staged.prune_expired(max_age).await;
     }
 
     pub async fn store(
@@ -387,6 +392,46 @@ mod tests {
                 .join("board/pending-uploads")
                 .join(project_id.as_str())
                 .exists()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn staged_board_attachments_survive_store_restart_and_claim() -> Result<(), String> {
+        let temp = TempDirGuard::new("restart").map_err(|err| err.to_string())?;
+        let project_id = ProjectId::new(Uuid::new_v4().to_string());
+        let name = AttachmentFileName::sanitized_from_client_name("draft-shot.png");
+        let payload = b"\x89PNG\r\n\x1a\nboard".to_vec();
+
+        let initial_store =
+            BoardAttachmentStore::open_under_data_dir(&temp.path).map_err(|err| err.to_string())?;
+        let staged = initial_store
+            .store(&project_id, &name, Body::from(payload.clone()))
+            .await
+            .map_err(|err| err.to_string())?;
+        drop(initial_store);
+
+        let restarted_store =
+            BoardAttachmentStore::open_under_data_dir(&temp.path).map_err(|err| err.to_string())?;
+        restarted_store
+            .reconcile_startup(crate::staged_attachment_store::DEFAULT_STAGED_ATTACHMENT_TTL)
+            .await;
+
+        let claimed = restarted_store
+            .claim_batch(&project_id, std::slice::from_ref(&staged.id))
+            .map_err(|err| err.to_string())?;
+        let materialized = claimed.materialize().map_err(|err| err.to_string())?;
+        let committed = materialized.attachments();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].0.as_str(), staged.id);
+        materialized.commit();
+
+        let committed_dir = open_project_attachments_dir_under(&temp.path, &project_id)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(
+            fs::read(committed_dir.as_path().join(&committed[0].1.storage_name))
+                .map_err(|err| err.to_string())?,
+            payload
         );
         Ok(())
     }

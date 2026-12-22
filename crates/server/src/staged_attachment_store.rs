@@ -3,6 +3,7 @@
 mod error;
 mod guards;
 mod materialize;
+mod persistence;
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +13,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use axum::body::Body;
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError, ConfinedRoot};
@@ -34,8 +36,15 @@ use materialize::ClaimedAttachment;
 #[cfg(test)]
 use materialize::format_with_suffix;
 pub use materialize::{ClaimedStagedBatch, MaterializedStagedBatch};
+pub(crate) use persistence::metadata_path_for;
+use persistence::{
+    META_DIR, clean_temp_uploads_dir, prune_expired_entries, remove_metadata_sidecar_async,
+    remove_project_metadata, write_metadata_sidecar,
+};
 
 const TEMP_UPLOADS_DIR: &str = ".tmp";
+pub const DEFAULT_STAGED_ATTACHMENT_TTL: Duration = Duration::from_hours(24);
+pub const STAGED_ATTACHMENT_CLEANUP_INTERVAL: Duration = Duration::from_hours(1);
 
 pub struct StagedAttachmentStore {
     root: ConfinedRoot,
@@ -77,6 +86,13 @@ impl StagedAttachmentStore {
                     source,
                 })?,
         );
+        drop(
+            dir.ensure_private_subdir(OsStr::new(META_DIR))
+                .map_err(|source| StagedAttachmentOpenError::PrepareDirectory {
+                    path: pending_path.join(META_DIR),
+                    source,
+                })?,
+        );
         let root = ConfinedRoot::open_nofollow(dir.as_path()).map_err(|source| {
             StagedAttachmentOpenError::OpenRoot {
                 path: pending_path,
@@ -94,55 +110,38 @@ impl StagedAttachmentStore {
         &self.root
     }
 
-    pub async fn clear_pending(&self) {
-        let mut entries = match tokio::fs::read_dir(self.root.as_path()).await {
-            Ok(entries) => entries,
-            Err(err) => {
-                warn!(
-                    path = %self.root.as_path().display(),
-                    %err,
-                    "failed to list pending uploads during startup cleanup"
-                );
-                return;
-            }
-        };
-        loop {
-            match entries.next_entry().await {
-                Ok(Some(entry)) => {
-                    let path = entry.path();
-                    match entry.file_type().await {
-                        Ok(file_type) if file_type.is_dir() => remove_tree_logged(&path).await,
-                        Ok(_) => {
-                            if let Err(err) = tokio::fs::remove_file(&path).await
-                                && err.kind() != io::ErrorKind::NotFound
-                            {
-                                warn!(
-                                    path = %path.display(),
-                                    %err,
-                                    "failed to remove stale pending upload entry"
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            warn!(
-                                path = %path.display(),
-                                %err,
-                                "failed to inspect pending upload entry"
-                            );
-                        }
-                    }
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    warn!(
-                        path = %self.root.as_path().display(),
-                        %err,
-                        "failed to read pending uploads directory"
-                    );
-                    break;
-                }
-            }
-        }
+    pub async fn reconcile_startup(&self, max_age: Duration) {
+        self.reconcile_startup_at(SystemTime::now(), max_age).await;
+    }
+
+    pub async fn reconcile_startup_at(&self, now: SystemTime, max_age: Duration) {
+        clean_temp_uploads_dir(self.root.as_path()).await;
+        self.prune_expired_at(now, max_age).await;
+    }
+
+    pub async fn prune_expired(&self, max_age: Duration) {
+        self.prune_expired_at(SystemTime::now(), max_age).await;
+    }
+
+    pub async fn prune_expired_at(&self, now: SystemTime, max_age: Duration) {
+        prune_expired_entries(&self.root, &self.in_flight, now, max_age).await;
+    }
+
+    pub(crate) fn write_staged_metadata(
+        &self,
+        project_uuid: Uuid,
+        upload_uuid: Uuid,
+        name: &str,
+        size_bytes: u64,
+    ) -> Result<(), StagedAttachmentStoreError> {
+        write_metadata_sidecar(
+            &self.root,
+            project_uuid,
+            upload_uuid,
+            name,
+            size_bytes,
+            SystemTime::now(),
+        )
     }
 
     pub async fn store(
@@ -185,6 +184,20 @@ impl StagedAttachmentStore {
             }
             return Err(StagedAttachmentStoreError::from_stream(err));
         }
+        if let Err(err) = self.write_staged_metadata(
+            project_uuid,
+            upload_uuid,
+            name.as_str(),
+            streamed.size_bytes,
+        ) {
+            let upload_dir_path = upload_dir.as_path().to_path_buf();
+            drop(upload_dir);
+            remove_tree_logged(&upload_dir_path).await;
+            if let Some(parent) = upload_dir_path.parent() {
+                remove_dir_if_empty(parent);
+            }
+            return Err(err);
+        }
 
         Ok(StagedAttachment {
             id: upload_uuid.to_string(),
@@ -222,6 +235,7 @@ impl StagedAttachmentStore {
         if let Some(parent) = upload_dir.parent() {
             remove_dir_if_empty(parent);
         }
+        remove_metadata_sidecar_async(self.root.as_path(), project_uuid, upload_uuid).await;
         drop(delete_guard);
         Ok(PendingDeleteOutcome::Deleted)
     }
@@ -250,6 +264,7 @@ impl StagedAttachmentStore {
             remove_inactive_pending_entries(&project_dir, &active_uploads).await;
             remove_dir_if_empty(&project_dir);
         }
+        remove_project_metadata(&self.root, project_uuid, &active_uploads).await;
     }
 
     pub fn open_pending(
@@ -356,6 +371,7 @@ impl StagedAttachmentStore {
                 upload_id: upload_uuid,
                 file_name,
                 upload_dir,
+                meta_path: metadata_path_for(self.root.as_path(), project_uuid, upload_uuid),
             });
         }
 
@@ -443,6 +459,18 @@ pub(crate) fn remove_tree_sync_logged(path: &Path) {
             path = %path.display(),
             %err,
             "failed to remove staged attachment directory"
+        );
+    }
+}
+
+pub(crate) fn remove_file_sync_logged(path: &Path) {
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        warn!(
+            path = %path.display(),
+            %err,
+            "failed to remove staged attachment metadata file"
         );
     }
 }

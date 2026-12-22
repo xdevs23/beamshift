@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use axum::body::Body;
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
@@ -176,9 +177,14 @@ impl ManagerAttachmentStore {
         }
     }
 
-    pub async fn clear_all(&self) {
-        self.manager.clear_pending().await;
-        self.sessions.clear_pending().await;
+    pub async fn reconcile_startup(&self, max_age: Duration) {
+        self.manager.reconcile_startup(max_age).await;
+        self.sessions.reconcile_startup(max_age).await;
+    }
+
+    pub async fn prune_expired(&self, max_age: Duration) {
+        self.manager.prune_expired(max_age).await;
+        self.sessions.prune_expired(max_age).await;
     }
 
     pub async fn store(
@@ -275,7 +281,8 @@ impl ManagerAttachmentStore {
             .ok_or(ManagerAttachmentRestageError::NotFound)?;
 
         let upload_uuid = Uuid::new_v4();
-        let pending_root = self.surface_store(surface).pending_root();
+        let surface_store = self.surface_store(surface);
+        let pending_root = surface_store.pending_root();
         let upload_dir = pending_root
             .open_dir_handle()
             .and_then(|root_dir| {
@@ -305,6 +312,34 @@ impl ManagerAttachmentStore {
                 });
             }
         };
+        if let Err(err) = surface_store.write_staged_metadata(
+            project_uuid,
+            upload_uuid,
+            safe_name.as_str(),
+            size_bytes,
+        ) {
+            let upload_dir_path = upload_dir.as_path().to_path_buf();
+            drop(upload_dir);
+            remove_tree_sync_logged(&upload_dir_path);
+            if let Some(parent) = upload_dir_path.parent() {
+                remove_dir_if_empty(parent);
+            }
+            return Err(match err {
+                StagedAttachmentStoreError::Confined(source) => {
+                    ManagerAttachmentRestageError::Confined {
+                        path: upload_dir_path,
+                        source,
+                    }
+                }
+                StagedAttachmentStoreError::WriteFile { path, source } => {
+                    ManagerAttachmentRestageError::Io { path, source }
+                }
+                other => ManagerAttachmentRestageError::Io {
+                    path: upload_dir_path,
+                    source: io::Error::other(other),
+                },
+            });
+        }
 
         Ok(StagedManagerAttachment {
             id: upload_uuid.to_string(),
@@ -500,6 +535,62 @@ mod tests {
             ),
             Err(ManagerAttachmentRestageError::NotFound)
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn staged_attachments_survive_store_restart_for_preview_and_claim() -> Result<(), String>
+    {
+        let root = TempDirGuard::new("restart").map_err(|err| err.to_string())?;
+        let pending_root = root.path.join("pending");
+        let project_id = ProjectId::new(Uuid::new_v4().to_string());
+        let name = AttachmentFileName::sanitized_from_client_name("composer-photo.png");
+        let payload = b"\x89PNG\r\n\x1a\ncomposer".to_vec();
+
+        let initial_store =
+            ManagerAttachmentStore::open(&pending_root).map_err(|err| err.to_string())?;
+        let staged = initial_store
+            .store(
+                StagedAttachmentSurface::Manager,
+                &project_id,
+                &name,
+                Body::from(payload.clone()),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        drop(initial_store);
+
+        let restarted_store =
+            ManagerAttachmentStore::open(&pending_root).map_err(|err| err.to_string())?;
+        restarted_store
+            .reconcile_startup(crate::staged_attachment_store::DEFAULT_STAGED_ATTACHMENT_TTL)
+            .await;
+
+        let opened = restarted_store
+            .open_pending(StagedAttachmentSurface::Manager, &project_id, &staged.id)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(opened.file_name, "composer-photo.png");
+        drop(opened);
+
+        let workspace_dir = root.path.join("workspace");
+        let claimed = restarted_store
+            .claim_batch(
+                StagedAttachmentSurface::Manager,
+                &project_id,
+                std::slice::from_ref(&staged.id),
+            )
+            .map_err(|err| err.to_string())?;
+        let batch = claimed
+            .materialize_into_workspace(&workspace_dir)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(batch.attachments().len(), 1);
+        assert_eq!(batch.attachments()[0].display_name, "composer-photo.png");
+        batch.commit();
+        assert_eq!(
+            fs::read(workspace_dir.join("attachments/composer-photo.png"))
+                .map_err(|err| err.to_string())?,
+            payload
+        );
         Ok(())
     }
 }

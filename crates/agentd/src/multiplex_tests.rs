@@ -2327,3 +2327,107 @@ async fn out_of_turn_continuation_events_register_relay_and_replay_across_reconn
     assert_eq!(state.live_count(), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn disconnected_non_turn_replies_flush_in_order_on_reconnect()
+-> Result<(), MultiplexTestError> {
+    let mut harness = AgentdHarness::start().await?;
+    let primary = SessionKey::primary();
+    let sid = start_session_expect_ready(
+        &mut harness,
+        "start-buf-1",
+        &primary,
+        test_spec("/work/buf-replies", None, false)?,
+    )
+    .await?;
+    assert!(!sid.is_empty());
+
+    let disconnected = harness.disconnect().await?;
+
+    let sub_key = SessionKey::parse("subagent:42")?;
+    let instance_id = disconnected.relay.allocate_instance_id();
+    disconnected
+        .relay
+        .register_session_and_emit_ready(crate::relay::StartedSessionRegistration {
+            request_id: String::from("req-ready-disconnected"),
+            session_key: sub_key.clone(),
+            instance_id,
+            worker_generation: 99,
+            session_id: String::from("sess-sub-42"),
+            harness: HarnessId::parse("pi")?,
+            commands: Vec::new(),
+        });
+    let (steer_tx, steer_rx) = oneshot::channel();
+    let ack_id = disconnected.relay.register_steer_ack(
+        String::from("req-steer-disconnected"),
+        primary.clone(),
+        String::from("turn-disconnected"),
+        steer_rx,
+    );
+    assert!(steer_tx.send(Ok(Some(5))).is_ok());
+    disconnected.relay.await_steer_ack(ack_id).await;
+    disconnected.relay.emit_command_error(
+        String::from("req-err-disconnected"),
+        AgentErrorCode::TurnFailed,
+        String::from("disconnected failure"),
+    );
+
+    let (mut harness, snapshot) = disconnected.reconnect().await?;
+    assert_eq!(snapshot.len(), 2);
+
+    match harness.recv().await? {
+        AgentdToHost::SessionReady {
+            request_id,
+            session_key,
+            session_id,
+            ..
+        } => {
+            assert_eq!(request_id, "req-ready-disconnected");
+            assert_eq!(session_key, sub_key);
+            assert_eq!(session_id, "sess-sub-42");
+        }
+        _ => {
+            return Err(MultiplexTestError::Protocol(
+                "expected buffered SessionReady first after snapshot",
+            ));
+        }
+    }
+    match harness.recv().await? {
+        AgentdToHost::TurnSteered {
+            request_id,
+            session_key,
+            turn_id,
+            flushed_event_seq,
+        } => {
+            assert_eq!(request_id, "req-steer-disconnected");
+            assert_eq!(session_key, primary);
+            assert_eq!(turn_id, "turn-disconnected");
+            assert_eq!(flushed_event_seq, Some(5));
+        }
+        _ => {
+            return Err(MultiplexTestError::Protocol(
+                "expected buffered TurnSteered second after snapshot",
+            ));
+        }
+    }
+    match harness.recv().await? {
+        AgentdToHost::CommandError {
+            request_id,
+            code,
+            message,
+        } => {
+            assert_eq!(request_id, "req-err-disconnected");
+            assert_eq!(code, AgentErrorCode::TurnFailed);
+            assert_eq!(message, "disconnected failure");
+        }
+        _ => {
+            return Err(MultiplexTestError::Protocol(
+                "expected buffered CommandError third after snapshot",
+            ));
+        }
+    }
+
+    let state = harness.shutdown().await?;
+    assert_eq!(state.live_count(), 0);
+    Ok(())
+}

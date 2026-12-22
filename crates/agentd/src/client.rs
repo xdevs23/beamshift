@@ -410,6 +410,7 @@ where
     };
 
     let mut shutdown_requested = false;
+    let mut failed_outbound: Option<AgentdToHost> = None;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -433,6 +434,7 @@ where
                     break;
                 };
                 if !send_outbound_message(&mut ws_tx, &message).await {
+                    failed_outbound = Some(message);
                     break;
                 }
             }
@@ -454,6 +456,14 @@ where
     relay.detach_connection(&outbound_tx);
     drop(dispatch);
     drop(outbound_tx);
+    let mut unsent_replies = Vec::new();
+    if let Some(message) = failed_outbound {
+        unsent_replies.push(message);
+    }
+    while let Ok(message) = outbound_rx.try_recv() {
+        unsent_replies.push(message);
+    }
+    relay.requeue_unsent_replies(unsent_replies);
     discovery_tasks.abort_all();
     while let Some(res) = discovery_tasks.join_next().await {
         if let Err(err) = res

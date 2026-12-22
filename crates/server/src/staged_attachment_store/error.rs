@@ -53,6 +53,7 @@ pub enum StagedAttachmentStoreError {
     CreateFile { path: PathBuf, source: io::Error },
     ReceiveBody { source: axum::Error },
     WriteFile { path: PathBuf, source: io::Error },
+    SerializeMetadata { source: serde_json::Error },
     MoveIntoPlace { path: PathBuf, source: io::Error },
 }
 
@@ -79,6 +80,9 @@ impl fmt::Display for StagedAttachmentStoreError {
             Self::WriteFile { path, .. } => {
                 write!(formatter, "failed to write upload file {}", path.display())
             }
+            Self::SerializeMetadata { .. } => {
+                formatter.write_str("failed to serialize staged attachment metadata")
+            }
             Self::MoveIntoPlace { path, .. } => write!(
                 formatter,
                 "failed to move finished upload to {}",
@@ -97,6 +101,7 @@ impl Error for StagedAttachmentStoreError {
             | Self::WriteFile { source, .. }
             | Self::MoveIntoPlace { source, .. } => Some(source),
             Self::ReceiveBody { source } => Some(source),
+            Self::SerializeMetadata { source } => Some(source),
         }
     }
 }

@@ -16,6 +16,7 @@ use crate::manager_attachments::ManagerAttachmentOpenError;
 use crate::manager_vm::ManagerVmError;
 use crate::mcp_auth::McpAuthError;
 use crate::tls::TlsSetupError;
+use crate::vm_bridge::VmBridgeError;
 
 #[derive(Debug)]
 pub enum ServerError {
@@ -29,6 +30,7 @@ pub enum ServerError {
     Attachments(LocalAttachmentError),
     ManagerAttachments(ManagerAttachmentOpenError),
     BoardAttachments(BoardAttachmentOpenError),
+    VmBridge(VmBridgeError),
     Daemon(DaemonClientError),
     Bind {
         address: SocketAddr,
@@ -76,6 +78,7 @@ impl fmt::Display for ServerError {
                     "board attachment directory setup failed: {error}"
                 )
             }
+            Self::VmBridge(error) => write!(formatter, "VM bridge setup failed: {error}"),
             Self::Daemon(error) => write!(formatter, "terminal daemon unavailable: {error}"),
             Self::Bind { address, .. } => {
                 write!(formatter, "failed to bind HTTP listener on {address}")
@@ -100,6 +103,7 @@ impl Error for ServerError {
             Self::ManagerVm(source) => Some(source),
             Self::Attachments(source) => Some(source),
             Self::ManagerAttachments(source) | Self::BoardAttachments(source) => Some(source),
+            Self::VmBridge(source) => Some(source),
             Self::Daemon(source) => Some(source),
             Self::Bind { source, .. } | Self::Serve { source } | Self::SignalHandler { source } => {
                 Some(source)

@@ -142,6 +142,7 @@ use routes::{ServerContext, build_router};
 use scheduler::{Scheduler, SchedulerConfig, SystemScheduleClock};
 use scratch_cleanup::ScratchCleanup;
 use session_sockets::ActiveSessionSockets;
+use staged_attachment_store::{DEFAULT_STAGED_ATTACHMENT_TTL, STAGED_ATTACHMENT_CLEANUP_INTERVAL};
 use subagent_manager::{SubagentManager, SubagentManagerConfig};
 use tcp_listener::bind_tcp_listener;
 use title_generator::{AgentdTitleDeriver, TitleGenerator, TitleGeneratorConfig};
@@ -482,8 +483,12 @@ async fn connect_runtime_daemon(
             shutdown_watcher,
         )
         .await?;
-    manager_attachments.clear_all().await;
-    board_attachments.clear_pending().await;
+    manager_attachments
+        .reconcile_startup(DEFAULT_STAGED_ATTACHMENT_TTL)
+        .await;
+    board_attachments
+        .reconcile_startup(DEFAULT_STAGED_ATTACHMENT_TTL)
+        .await;
     let opening_tabs = Arc::new(OpeningTabs::default());
     let host_command_conclusions = Arc::new(Mutex::new(()));
     let daemon_handler = DaemonEventHandler::new(DaemonEventHandlerConfig {
@@ -702,6 +707,11 @@ fn start_background_tasks(
     .spawn();
     let subagent_notification_loop = context.subagents.spawn_notification_flusher();
     let title_generator_loop = context.title_generator.spawn();
+    let staged_attachment_reaper = spawn_staged_attachment_reaper(
+        Arc::clone(&context.manager_attachments),
+        Arc::clone(&context.board_attachments),
+        shutdown.clone(),
+    );
     BackgroundTasks {
         daemon_event_relay: inputs.daemon_event_relay,
         change_bridge,
@@ -710,6 +720,7 @@ fn start_background_tasks(
         board_notifier_loop,
         subagent_notification_loop,
         title_generator_loop,
+        staged_attachment_reaper,
         manager_hostdo_deny: inputs.manager_tasks.hostdo_deny,
         manager_pressure_evictor: inputs.manager_tasks.pressure_evictor,
         manager_runner_loop: inputs.manager_tasks.runner_loop,
@@ -884,6 +895,7 @@ struct BackgroundTasks {
     board_notifier_loop: task::JoinHandle<()>,
     subagent_notification_loop: task::JoinHandle<()>,
     title_generator_loop: task::JoinHandle<()>,
+    staged_attachment_reaper: task::JoinHandle<()>,
     manager_hostdo_deny: task::JoinHandle<()>,
     manager_pressure_evictor: task::JoinHandle<()>,
     manager_runner_loop: task::JoinHandle<()>,
@@ -903,6 +915,11 @@ async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTas
     )
     .await;
     join_background_task(tasks.title_generator_loop, "title generator loop").await;
+    join_background_task(
+        tasks.staged_attachment_reaper,
+        "staged attachment expiration reaper",
+    )
+    .await;
     context.title_generator.shutdown().await;
     context.manager_runner.detach_for_shutdown().await;
     context.manager_vms.detach_for_shutdown().await;
@@ -928,6 +945,31 @@ async fn shutdown_background_tasks(context: &ServerContext, tasks: BackgroundTas
     join_background_task(tasks.shutdown_watcher, "shutdown signal watcher").await;
     drain_task_tracker(tasks.host_command_tasks, "host command decision").await;
     context.guest_credentials.shutdown().await;
+}
+
+fn spawn_staged_attachment_reaper(
+    manager_attachments: Arc<ManagerAttachmentStore>,
+    board_attachments: Arc<BoardAttachmentStore>,
+    shutdown: CancellationToken,
+) -> task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let start = tokio::time::Instant::now() + STAGED_ATTACHMENT_CLEANUP_INTERVAL;
+        let mut interval = tokio::time::interval_at(start, STAGED_ATTACHMENT_CLEANUP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    manager_attachments
+                        .prune_expired(DEFAULT_STAGED_ATTACHMENT_TTL)
+                        .await;
+                    board_attachments
+                        .prune_expired(DEFAULT_STAGED_ATTACHMENT_TTL)
+                        .await;
+                }
+            }
+        }
+    })
 }
 
 fn spawn_initial_catalog_refresh(
@@ -1080,7 +1122,7 @@ async fn init_vm_brokers(
     data_dir: &Path,
     store: &Arc<SqliteStore>,
 ) -> Result<VmBrokers, ServerError> {
-    let (bridge_urls, listener) = resolve_vm_bridge_urls(local_addr, tls_enabled, data_dir).await?;
+    let (bridge_urls, listener) = resolve_vm_bridge_urls(local_addr, tls_enabled, data_dir)?;
     let guest_credentials = Arc::new(
         GuestCredentials::start(data_dir.join("guest-credentials"))
             .await
@@ -1112,7 +1154,7 @@ async fn init_vm_brokers(
     })
 }
 
-async fn resolve_vm_bridge_urls(
+fn resolve_vm_bridge_urls(
     local_addr: SocketAddr,
     tls_enabled: bool,
     data_dir: &Path,
@@ -1123,7 +1165,7 @@ async fn resolve_vm_bridge_urls(
     let needs_default_bridge =
         clipboard_override.is_none() || mcp_override.is_none() || agentd_override.is_none();
     let vm_bridge_listener = if needs_default_bridge && tls_enabled {
-        Some(VmBridgeListener::bind(data_dir).await?)
+        Some(VmBridgeListener::bind(data_dir).map_err(ServerError::VmBridge)?)
     } else {
         None
     };

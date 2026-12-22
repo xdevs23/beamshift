@@ -1713,6 +1713,12 @@ impl AgentdBroker {
                     "agentd reply arrived after caller stopped waiting"
                 );
             }
+        } else {
+            debug!(
+                peer = peer_label,
+                %request_id,
+                "ignoring replayed or unmatched agentd reply without active waiter"
+            );
         }
     }
 
@@ -3860,6 +3866,118 @@ mod tests {
             assert!(!peer.ignored_turn_ids.contains_key(&key));
         }
 
+        drop(ws_stream);
+
+        shutdown.cancel();
+        broker.shutdown();
+        credentials.shutdown().await;
+        server_task.await?;
+        drop(temp_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconnect_ignores_replayed_unmatched_replies_and_delivers_live_waiters()
+    -> Result<(), BridgeTestError> {
+        use std::sync::Mutex;
+
+        use beamshift_actor::lock_unpoison;
+        use tokio::sync::oneshot;
+
+        let temp_dir = TempDirGuard::new("beamshift-bridge-replayed-replies")?;
+        let creds_dir = temp_dir.path.join("guest-credentials");
+        let (credentials, broker, ws_addr, shutdown, server_task) =
+            start_bridge_with_credentials_dir(creds_dir).await?;
+        let cancel = CancellationToken::new();
+
+        let conv_id = ConversationId::new(505);
+        let path = broker.provision_conversation(conv_id).await?;
+        let cfg: AgentdClientConfig = serde_json::from_slice(&fs::read(path)?)?;
+        let mut ws_stream = connect_ws_with_token(
+            ws_addr,
+            &cfg.token,
+            vec![
+                AgentCapability::Session.as_str().to_owned(),
+                AgentCapability::ReconnectResume.as_str().to_owned(),
+            ],
+        )
+        .await?;
+        let peer_id = broker.wait_for_conversation_peer(conv_id, &cancel).await?;
+
+        let (snapshot_tx, snapshot_rx) = oneshot::channel();
+        let snapshot_tx_slot = Arc::new(Mutex::new(Some(snapshot_tx)));
+        broker.set_reconnect_listener(Arc::new(move |cid, _conn_id, sessions| {
+            if cid == conv_id
+                && let Some(tx) = lock_unpoison(&snapshot_tx_slot).take()
+            {
+                drop(tx.send(sessions));
+            }
+        }));
+
+        let replayed = [
+            AgentdToHost::ActiveSessionsSnapshot {
+                sessions: Vec::new(),
+            },
+            AgentdToHost::SessionReady {
+                request_id: String::from("orphan-ready"),
+                session_key: SessionKey::primary(),
+                session_id: String::from("sess-orphan"),
+                harness: HarnessId::parse("pi")?,
+                commands: Vec::new(),
+            },
+            AgentdToHost::TurnSteered {
+                request_id: String::from("orphan-steer"),
+                session_key: SessionKey::primary(),
+                turn_id: String::from("turn-orphan"),
+                flushed_event_seq: Some(2),
+            },
+            AgentdToHost::CommandError {
+                request_id: String::from("orphan-err"),
+                code: AgentErrorCode::TurnFailed,
+                message: String::from("stale error"),
+            },
+        ];
+        for msg in replayed {
+            let encoded = serde_json::to_string(&msg)?;
+            ws_stream.send(ClientMessage::Text(encoded.into())).await?;
+        }
+        assert!(
+            snapshot_rx
+                .await
+                .map_err(|_| BridgeTestError::Protocol("snapshot listener dropped"))?
+                .is_empty()
+        );
+
+        let peer_task = tokio::spawn(async move {
+            while let Some(Ok(frame)) = ws_stream.next().await {
+                let ClientMessage::Text(text) = frame else {
+                    continue;
+                };
+                if let Ok(HostToAgentd::CompactSession {
+                    request_id,
+                    session_key,
+                    ..
+                }) = serde_json::from_str::<HostToAgentd>(text.as_str())
+                {
+                    let reply = AgentdToHost::CompactResult {
+                        request_id,
+                        session_key,
+                        summary: String::from("compacted"),
+                    };
+                    let encoded = serde_json::to_string(&reply)?;
+                    ws_stream.send(ClientMessage::Text(encoded.into())).await?;
+                    break;
+                }
+            }
+            Ok::<_, BridgeTestError>(ws_stream)
+        });
+
+        let summary = broker
+            .compact_session(peer_id, &SessionKey::primary(), None, &cancel)
+            .await?;
+        assert_eq!(summary, "compacted");
+
+        let ws_stream = peer_task.await??;
         drop(ws_stream);
 
         shutdown.cancel();

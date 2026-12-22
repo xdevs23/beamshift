@@ -3,8 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{BoardSnapshot, ProjectRecord, TaskStatusWire};
+use leptos::html;
 use leptos::prelude::*;
-use web_sys::KeyboardEvent;
+use web_sys::{Element, KeyboardEvent};
 
 use crate::access::{AccessCtx, can_project_memo};
 use crate::board_blocked_filter::{BlockedMenuOption, BlockedToggle, blocked_filter};
@@ -20,12 +21,15 @@ use crate::board_task_type::{TaskTypeFilterBar, TypeFilter};
 use crate::icons::{
     IconCheck, IconChevronDown, IconColumns, IconFilter, IconFlag, IconPlus, IconSearch,
 };
+use crate::scroll_restore::setup_scroll_restore;
 use crate::sidepane::SidepaneCtx;
 use crate::styles::{
     BTN, BTN_PRIMARY, ICON_BTN, MENU_HEADING, MENU_OPTION, PICKER, POP_SHEET, STAGE_CARD,
     STAGE_ICON_BOX,
 };
-use crate::url_state::BoardItem;
+use crate::url_state::{
+    BoardItem, UrlState, normalize_collapsed_lanes, sync_hash_set_with_url, sync_signal_with_url,
+};
 
 const FIELD: &str = "w-full min-h-9 max-md:min-h-11 px-[11px] py-2 rounded-[9px] bg-field text-text-strong text-[13.5px] max-md:text-[16px] shadow-[inset_0_0_0_1px_var(--border)] hover:shadow-[inset_0_0_0_1px_var(--border-strong)] focus:outline-none focus:shadow-[inset_0_0_0_1px_var(--focus)] placeholder:text-text-muted transition-shadow";
 
@@ -132,22 +136,38 @@ fn build_board_context(
     (snapshot, ctx)
 }
 
-#[component]
-pub fn BoardStage(
-    board: Memo<Option<BoardSnapshot>>,
-    projects_loaded: ReadSignal<bool>,
-    active_project: Memo<Option<ProjectRecord>>,
-    sidepane: SidepaneCtx,
-    on_backdrop_click: Callback<()>,
-    show_toast: Callback<(String, bool)>,
-) -> impl IntoView {
-    let (snapshot, ctx) = build_board_context(board, active_project, sidepane, show_toast);
+#[derive(Clone, Copy)]
+struct BoardViewSignals {
+    query: RwSignal<String>,
+    filter: RwSignal<MilestoneFilter>,
+    active_filter: Memo<MilestoneFilter>,
+    cards: Memo<HashMap<i64, CardView>>,
+    blocked: ShowOnlyFilter,
+    review: ShowOnlyFilter,
+    layout: Memo<Option<BoardLayout>>,
+    phone_status: RwSignal<TaskStatusWire>,
+    collapsed: RwSignal<HashSet<LaneKey>>,
+}
 
-    let query = RwSignal::new(String::new());
-    let filter = RwSignal::new(MilestoneFilter::All);
-    let phone_status = RwSignal::new(TaskStatusWire::Recorded);
-    let collapsed = RwSignal::new(HashSet::<LaneKey>::new());
-    let drag = DragState::new();
+fn init_board_view_signals(
+    snapshot: Memo<Option<BoardSnapshot>>,
+    ctx: BoardCtx,
+    url_state: ReadSignal<UrlState>,
+    set_url_state: WriteSignal<UrlState>,
+) -> BoardViewSignals {
+    let initial_view = url_state.with_untracked(|state| state.overlays.board_view.clone());
+    let query = RwSignal::new(initial_view.query);
+    let filter = RwSignal::new(initial_view.milestone);
+    let phone_status = RwSignal::new(initial_view.phone_status);
+    let collapsed = RwSignal::new(
+        initial_view
+            .collapsed_lanes
+            .into_iter()
+            .collect::<HashSet<LaneKey>>(),
+    );
+    if ctx.type_filter.get_untracked() != initial_view.task_type {
+        ctx.type_filter.set(initial_view.task_type);
+    }
 
     let active_filter = Memo::new(move |_| {
         snapshot.with(|current| effective_filter(current.as_ref(), filter.get()))
@@ -155,6 +175,12 @@ pub fn BoardStage(
     let cards = Memo::new(move |_| snapshot.with(|current| build_cards(current.as_ref())));
     let blocked = blocked_filter(cards);
     let review = review_filter(ctx, cards);
+    if initial_view.blocked_only {
+        blocked.only.set(true);
+    }
+    if initial_view.review_only {
+        review.only.set(true);
+    }
     let layout = derive_board_layout(
         snapshot,
         query,
@@ -164,14 +190,95 @@ pub fn BoardStage(
         review,
     );
 
+    sync_signal_with_url(
+        query,
+        url_state,
+        set_url_state,
+        |state| state.overlays.board_view.query.clone(),
+        |state, next| state.overlays.board_view.query = next,
+    );
+    sync_signal_with_url(
+        filter,
+        url_state,
+        set_url_state,
+        |state| state.overlays.board_view.milestone,
+        |state, next| state.overlays.board_view.milestone = next,
+    );
+    sync_signal_with_url(
+        ctx.type_filter,
+        url_state,
+        set_url_state,
+        |state| state.overlays.board_view.task_type,
+        |state, next| state.overlays.board_view.task_type = next,
+    );
+    sync_signal_with_url(
+        blocked.only,
+        url_state,
+        set_url_state,
+        |state| state.overlays.board_view.blocked_only,
+        |state, next| state.overlays.board_view.blocked_only = next,
+    );
+    sync_signal_with_url(
+        review.only,
+        url_state,
+        set_url_state,
+        |state| state.overlays.board_view.review_only,
+        |state, next| state.overlays.board_view.review_only = next,
+    );
+    sync_signal_with_url(
+        phone_status,
+        url_state,
+        set_url_state,
+        |state| state.overlays.board_view.phone_status,
+        |state, next| state.overlays.board_view.phone_status = next,
+    );
+    sync_hash_set_with_url(
+        collapsed,
+        url_state,
+        set_url_state,
+        |state| state.overlays.board_view.collapsed_lanes.clone(),
+        |state, next| state.overlays.board_view.collapsed_lanes = next,
+        normalize_collapsed_lanes,
+    );
+
+    BoardViewSignals {
+        query,
+        filter,
+        active_filter,
+        cards,
+        blocked,
+        review,
+        layout,
+        phone_status,
+        collapsed,
+    }
+}
+
+#[component]
+pub fn BoardStage(
+    board: Memo<Option<BoardSnapshot>>,
+    projects_loaded: ReadSignal<bool>,
+    active_project: Memo<Option<ProjectRecord>>,
+    sidepane: SidepaneCtx,
+    url_state: ReadSignal<UrlState>,
+    set_url_state: WriteSignal<UrlState>,
+    on_backdrop_click: Callback<()>,
+    show_toast: Callback<(String, bool)>,
+) -> impl IntoView {
+    let (snapshot, ctx) = build_board_context(board, active_project, sidepane, show_toast);
+    let view_signals = init_board_view_signals(snapshot, ctx, url_state, set_url_state);
+    let drag = DragState::new();
+
     let on_create_task = Callback::new(move |milestone_id: Option<i64>| {
         let Some(pid) = ctx.project_id.get_untracked() else {
             return;
         };
         ctx.close_menu();
-        phone_status.set(TaskStatusWire::Recorded);
+        view_signals.phone_status.set(TaskStatusWire::Recorded);
         let lane = LaneKey::from_milestone_id(milestone_id);
-        collapsed.update(|set| set.retain(|key| *key != lane));
+        view_signals
+            .collapsed
+            .update(|set| set.retain(|key| *key != lane));
         let task_type = ctx.type_filter.get_untracked().default_create_type();
         sidepane.instant_create_task(pid, milestone_id, TaskStatusWire::Recorded, task_type);
     });
@@ -183,7 +290,7 @@ pub fn BoardStage(
         sidepane.open_create_milestone(&pid);
     });
     let has_project = Memo::new(move |_| active_project.with(Option::is_some));
-    let layout_ready = Memo::new(move |_| layout.with(Option::is_some));
+    let layout_ready = Memo::new(move |_| view_signals.layout.with(Option::is_some));
 
     view! {
         <main
@@ -209,27 +316,27 @@ pub fn BoardStage(
                 view! {
                     <BoardToolbar
                         ctx=ctx
-                        query=query
-                        filter=filter
-                        active_filter=active_filter
-                        blocked=blocked
-                        review=review
+                        query=view_signals.query
+                        filter=view_signals.filter
+                        active_filter=view_signals.active_filter
+                        blocked=view_signals.blocked
+                        review=view_signals.review
                         creating_task=sidepane.creating_task
                         on_create_task=on_create_task
                         on_create_milestone=on_create_milestone
                     />
-                    <TaskTypeFilterBar type_filter=ctx.type_filter layout=layout />
-                    <PhoneStatusTabs layout=layout phone_status=phone_status />
+                    <TaskTypeFilterBar type_filter=ctx.type_filter layout=view_signals.layout />
+                    <PhoneStatusTabs layout=view_signals.layout phone_status=view_signals.phone_status />
                     <BoardBody
                         ctx=ctx
-                        layout=layout
-                        cards=cards
-                        query=query
-                        filter=filter
-                        blocked=blocked
-                        review=review
-                        phone_status=phone_status
-                        collapsed=collapsed
+                        layout=view_signals.layout
+                        cards=view_signals.cards
+                        query=view_signals.query
+                        filter=view_signals.filter
+                        blocked=view_signals.blocked
+                        review=view_signals.review
+                        phone_status=view_signals.phone_status
+                        collapsed=view_signals.collapsed
                         drag=drag
                         creating_task=sidepane.creating_task
                         on_create_task=on_create_task
@@ -566,8 +673,39 @@ fn BoardBody(
         })
     });
 
+    let scroll_ref = NodeRef::<html::Div>::new();
+    let scroll_key = Memo::new(move |_| {
+        ctx.project_id
+            .get()
+            .filter(|pid| !pid.is_empty())
+            .map(|pid| format!("board:{pid}"))
+    });
+    let scroll_ready = Memo::new(move |_| layout.with(Option::is_some) && !is_empty.get());
+    let scroll_restore = setup_scroll_restore(
+        Callback::new(move |()| {
+            scroll_ref
+                .try_get_untracked()
+                .flatten()
+                .map(|el| -> Element {
+                    let elem: &Element = el.as_ref();
+                    elem.clone()
+                })
+        }),
+        scroll_key,
+        scroll_ready,
+        false,
+        None,
+    );
+
     view! {
-        <div class="flex-1 min-h-0 overflow-y-auto pb-20 max-md:pb-7 [scrollbar-width:thin]">
+        <div
+            node_ref=scroll_ref
+            class="flex-1 min-h-0 overflow-y-auto pb-20 max-md:pb-7 [scrollbar-width:thin]"
+            on:wheel=move |_| scroll_restore.on_user_interact()
+            on:touchstart=move |_| scroll_restore.on_user_interact()
+            on:pointerdown=move |_| scroll_restore.on_user_interact()
+            on:scroll=move |_| scroll_restore.on_scroll()
+        >
             {move || {
                 if is_empty.get() {
                     return view! {

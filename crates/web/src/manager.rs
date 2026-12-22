@@ -59,6 +59,7 @@ use crate::icons::{
     IconAlertCircle, IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote,
     IconRefreshCw, IconTerminal, IconZap,
 };
+pub(crate) use crate::manager::activity::ActivityConcern;
 use crate::manager::activity::{ActivityTrayState, ActivityViewer, ActivityViewerCtx};
 use crate::manager::attachments::new_chat_attachments;
 use crate::manager::composer::{
@@ -105,18 +106,27 @@ use crate::manager::spine::{
 pub(crate) use crate::manager::subagents::subagent_role_label;
 use crate::manager::subagents::{SubagentDrawerCtx, SubagentInspectDrawer, SubagentSpineContext};
 pub(crate) use crate::manager::time_format::format_elapsed_ms;
+pub(crate) use crate::manager::tool_view::{
+    ChainStableId, ExpandKey, ThinkingStableId, ToolStableId,
+};
 use crate::manager::transfer_modal::{
-    ConversationTransferModal, TransferCompleted, TransferModalCtx, TransferMode,
-    focus_manager_post_transfer,
+    ConversationTransferModal, TransferCompleted, TransferModalCtx, focus_manager_post_transfer,
+};
+pub(crate) use crate::manager::transfer_modal::{
+    DestinationKind as TransferDestinationKind, TransferMode,
 };
 use crate::project_display::worktree_branch_label;
+use crate::scroll_restore::setup_scroll_restore;
 use crate::session_import::format_imported_origin_banner;
 use crate::sidepane::SidepaneCtx;
 use crate::staged_attachments::{
     StagedAttachmentController, StagedSendAttachments, send_block_reason,
 };
 use crate::styles::{BTN, POP_SHEET, RimTone};
-use crate::url_state::{BoardItem, Stage, UrlState};
+use crate::url_state::{
+    BoardItem, ChatRouteTarget, Stage, UrlState, normalize_expanded_keys, sync_hash_set_with_url,
+    sync_signal_with_url,
+};
 use crate::voice_model_status::VoiceModelStatus;
 
 const SCROLL_PIN_THRESHOLD_PX: i32 = 48;
@@ -260,6 +270,7 @@ pub struct CodingSessionViewProps {
 
 #[derive(Clone, Copy)]
 struct ManagerOnlyProps {
+    url_state: ReadSignal<UrlState>,
     projects: Memo<Vec<ProjectRecord>>,
     schedules_rev: ReadSignal<u64>,
     on_select_project: Callback<String>,
@@ -278,6 +289,13 @@ impl ChatSurfaceProps {
         match self {
             Self::Manager(_) => ChatSurfaceRole::Manager,
             Self::CodingSession(_) => ChatSurfaceRole::CodingSession,
+        }
+    }
+
+    const fn url_state(self) -> ReadSignal<UrlState> {
+        match self {
+            Self::Manager(props) => props.url_state,
+            Self::CodingSession(props) => props.url_state,
         }
     }
 
@@ -323,6 +341,8 @@ struct ResetTargets {
 #[derive(Clone, Copy)]
 struct ActionCtx {
     role: ChatSurfaceRole,
+    url_state: ReadSignal<UrlState>,
+    set_url_state: WriteSignal<UrlState>,
     session_props: Option<CodingSessionViewProps>,
     project_root: Memo<String>,
     worktree_id: Memo<Option<String>>,
@@ -452,6 +472,7 @@ fn build_composer_signals(init: &ComposerSignalsInit) -> ComposerSignals {
 #[derive(Clone, Copy)]
 struct ActionCtxInit {
     role: ChatSurfaceRole,
+    url_state: ReadSignal<UrlState>,
     session_props: Option<CodingSessionViewProps>,
     active_project: Memo<Option<ProjectRecord>>,
     ledger_rev: ReadSignal<u64>,
@@ -462,8 +483,7 @@ struct ActionCtxInit {
 }
 
 struct ActionCtxParts {
-    role: ChatSurfaceRole,
-    session_props: Option<CodingSessionViewProps>,
+    init: ActionCtxInit,
     base_project_root: Memo<String>,
     thread: ThreadSignals,
     model: ManagerModelState,
@@ -488,12 +508,11 @@ struct ActionCtxParts {
     local_refresh: ReadSignal<u64>,
     set_local_refresh: WriteSignal<u64>,
     consent: Option<HarnessConsentCtx>,
-    show_toast: Callback<(String, bool)>,
 }
 
 fn resolve_initial_session_state(
     role: ChatSurfaceRole,
-    session_props: Option<CodingSessionViewProps>,
+    url_state: ReadSignal<UrlState>,
     initial_pid: &str,
     initial_ui: &ProjectUiState,
     materializer: ManagerMaterializerCtx,
@@ -502,12 +521,10 @@ fn resolve_initial_session_state(
         .then(use_context::<HeadlessChatLaunchCtx>)
         .flatten();
     let initial_launch = launch_ctx.and_then(|lc| lc.take_for_project(initial_pid));
-    let url_initial_cid = session_props
-        .filter(|_| role.syncs_url_conversation_id())
-        .and_then(|sp| {
-            sp.url_state
-                .with_untracked(UrlState::sessions_chat_conversation_id)
-        });
+    let url_initial_target = role
+        .syncs_url_conversation_id()
+        .then(|| url_state.with_untracked(|state| state.chat_route_target(role)))
+        .flatten();
     if let Some(req) = initial_launch {
         if !initial_pid.is_empty() {
             ProjectUiState::update(initial_pid, |state| state.set_chat_new_chat(role));
@@ -519,10 +536,13 @@ fn resolve_initial_session_state(
         }
         return (ThreadTarget::NewChat, req.worktree, launch_ctx);
     }
-    let target = url_initial_cid.map_or_else(
-        || ThreadTarget::from_persisted(initial_ui.chat_target(role)),
-        ThreadTarget::Selected,
-    );
+    let target = match url_initial_target {
+        Some(ChatRouteTarget::Selected(cid)) => ThreadTarget::Selected(cid),
+        Some(ChatRouteTarget::NewChat) => ThreadTarget::NewChat,
+        Some(ChatRouteTarget::Latest) | None => {
+            ThreadTarget::from_persisted(initial_ui.chat_target(role))
+        }
+    };
     (target, WorktreeChoice::Default, launch_ctx)
 }
 
@@ -570,7 +590,7 @@ impl ActionCtx {
         let initial_ui = load_project_ui_state(&initial_pid);
         let (initial_target, initial_worktree, launch_ctx) = resolve_initial_session_state(
             init.role,
-            init.session_props,
+            init.url_state,
             &initial_pid,
             &initial_ui,
             materializer,
@@ -612,8 +632,7 @@ impl ActionCtx {
             show_toast: init.show_toast,
         });
         let ctx = Self::assemble(&ActionCtxParts {
-            role: init.role,
-            session_props: init.session_props,
+            init,
             base_project_root,
             thread,
             model,
@@ -638,7 +657,6 @@ impl ActionCtx {
             local_refresh,
             set_local_refresh,
             consent,
-            show_toast: init.show_toast,
         });
         ctx.wire_effects(
             dictation,
@@ -651,11 +669,12 @@ impl ActionCtx {
     }
 
     fn assemble(parts: &ActionCtxParts) -> Self {
+        let init = parts.init;
         let (worktree_id, project_root) = derive_worktree_and_root(
-            parts.role,
+            init.role,
             parts.base_project_root,
             parts.thread.active_conversation,
-            parts.session_props,
+            init.session_props,
         );
         let draft_key = derive_draft_key(
             parts.thread.project_id,
@@ -667,16 +686,31 @@ impl ActionCtx {
         let updating_worktree_projects = RwSignal::new(HashMap::<String, usize>::new());
         let updating_worktree =
             derive_project_counter_active(parts.thread.project_id, updating_worktree_projects);
+        let (initial_expanded, initial_subagent, initial_transfer) =
+            init.url_state.with_untracked(|state| {
+                let expanded: HashSet<ExpandKey> =
+                    state.overlays.expanded_keys.iter().cloned().collect();
+                let transfer = (init.role == ChatSurfaceRole::Manager)
+                    .then(|| state.overlays.transfer.as_ref().map(|t| t.conversation_id))
+                    .flatten();
+                (expanded, state.overlays.subagent_id, transfer)
+            });
+        let spine_ui = SpineUiState::new();
+        if !initial_expanded.is_empty() {
+            spine_ui.expanded.set(initial_expanded);
+        }
         Self {
-            role: parts.role,
-            session_props: parts.session_props,
+            role: init.role,
+            url_state: init.url_state,
+            set_url_state: init.set_url_state,
+            session_props: init.session_props,
             project_root,
             worktree_id,
             thread: parts.thread,
             model: parts.model,
             composer: parts.composer,
             draft_key,
-            spine_ui: SpineUiState::new(),
+            spine_ui,
             snapshot: parts.snapshot,
             set_snapshot: parts.set_snapshot,
             load_controller: parts.load_controller,
@@ -690,8 +724,8 @@ impl ActionCtx {
             updating_worktree,
             materialized_from_epoch: StoredValue::new(None),
             stop_vm_confirm_open: RwSignal::new(false),
-            transfer_modal_conv_id: RwSignal::new(None),
-            inspected_subagent_id: RwSignal::new(None),
+            transfer_modal_conv_id: RwSignal::new(initial_transfer),
+            inspected_subagent_id: RwSignal::new(initial_subagent),
             inspected_subagent_detail: RwSignal::new(None),
             stopping_subagent_ids: RwSignal::new(HashSet::new()),
             stopping_vm_ids: RwSignal::new(HashSet::new()),
@@ -715,7 +749,7 @@ impl ActionCtx {
             local_refresh: parts.local_refresh,
             set_local_refresh: parts.set_local_refresh,
             consent: parts.consent,
-            show_toast: parts.show_toast,
+            show_toast: init.show_toast,
         }
     }
 
@@ -784,11 +818,7 @@ impl ActionCtx {
             self.deleting_targets,
             self.deleted_conversations,
         );
-        if let Some(sp) = self.session_props
-            && self.role.syncs_url_conversation_id()
-        {
-            setup_session_url_sync(self, sp.url_state, set_url_state);
-        }
+        self.wire_url_overlay_sync(set_url_state);
         if self.role == ChatSurfaceRole::CodingSession
             && let Some(git_panel) = use_context::<GitPanelCtx>()
         {
@@ -816,6 +846,27 @@ impl ActionCtx {
         if !initial_pid.is_empty() {
             join_in_flight_materialization(self, &initial_pid);
         }
+    }
+
+    fn wire_url_overlay_sync(&self, set_url_state: WriteSignal<UrlState>) {
+        if self.role.syncs_url_conversation_id() {
+            setup_chat_url_sync(self, self.url_state, set_url_state);
+        }
+        sync_hash_set_with_url(
+            self.spine_ui.expanded,
+            self.url_state,
+            set_url_state,
+            |state| state.overlays.expanded_keys.clone(),
+            |state, next| state.overlays.expanded_keys = next,
+            normalize_expanded_keys,
+        );
+        sync_signal_with_url(
+            self.inspected_subagent_id,
+            self.url_state,
+            set_url_state,
+            |state| state.overlays.subagent_id,
+            |state, next| state.overlays.subagent_id = next,
+        );
     }
 
     fn build_schedules_ctx(&self, schedules_rev: ReadSignal<u64>) -> SchedulesControlCtx {
@@ -1117,6 +1168,8 @@ impl ActionCtx {
     ) -> TransferModalCtx {
         TransferModalCtx {
             modal_conv_id: self.transfer_modal_conv_id,
+            url_state: self.url_state,
+            set_url_state: self.set_url_state,
             source_project_id: self.thread.project_id,
             projects,
             transferring_targets: self.transferring_targets,
@@ -1139,6 +1192,7 @@ fn manager_stage_class(collapsed: bool) -> String {
 
 #[component]
 pub fn ManagerChatView(
+    url_state: ReadSignal<UrlState>,
     projects: Memo<Vec<ProjectRecord>>,
     active_project: Memo<Option<ProjectRecord>>,
     ledger_rev: ReadSignal<u64>,
@@ -1154,6 +1208,7 @@ pub fn ManagerChatView(
     view! {
         <ChatSessionView
             surface=ChatSurfaceProps::Manager(ManagerOnlyProps {
+                url_state,
                 projects,
                 schedules_rev,
                 on_select_project,
@@ -1204,9 +1259,11 @@ fn ChatSessionView(
     voice_model: VoiceModelStatus,
 ) -> impl IntoView {
     let role = surface.role();
+    let url_state = surface.url_state();
     let manager_props = surface.manager_props();
     let (ctx, dictation) = ActionCtx::init(ActionCtxInit {
         role,
+        url_state,
         session_props: surface.session_props(),
         active_project,
         ledger_rev,
@@ -1256,7 +1313,39 @@ fn ChatSessionView(
     };
     let is_turn_running = Memo::new(move |_| ctx.thread.activity.get().turn_running);
     let has_active_work = Memo::new(move |_| ctx.thread.activity.get().is_active());
-    let activity_tray_state = RwSignal::new(ActivityTrayState::default());
+    let initial_activity = url_state.with_untracked(|state| state.overlays.activity.clone());
+    let activity_tray_state = RwSignal::new(ActivityTrayState {
+        open_concern: initial_activity.open_concern,
+    });
+    let inspected_bg_id = RwSignal::new(initial_activity.background_id);
+    sync_signal_with_url(
+        activity_tray_state,
+        url_state,
+        set_url_state,
+        |state| ActivityTrayState {
+            open_concern: state.overlays.activity.open_concern,
+        },
+        |state, next| state.overlays.activity.open_concern = next.open_concern,
+    );
+    sync_signal_with_url(
+        inspected_bg_id,
+        url_state,
+        set_url_state,
+        |state| state.overlays.activity.background_id.clone(),
+        |state, next| state.overlays.activity.background_id = next,
+    );
+    let load_state = ctx.load_controller.state_signal();
+    let snapshot_loaded = Memo::new(move |_| {
+        let pid = ctx.thread.project_id.get();
+        let target = ctx.thread_target.get();
+        let epoch = ctx.thread_epoch.get();
+        !ctx.thread.is_loading_active_chat.get()
+            && ctx.snapshot.with(|snap| {
+                load_state.with(|state| {
+                    snapshot_for_active_target(&pid, target, epoch, snap.as_ref(), state).is_some()
+                })
+            })
+    });
     let activity_tray_open =
         Memo::new(move |_| activity_tray_state.with(|state| state.open_concern.is_some()));
     let activity_higher_layer_open = Memo::new(move |_| {
@@ -1269,12 +1358,14 @@ fn ChatSessionView(
     let activity_ctx = ActivityViewerCtx {
         project_id: ctx.thread.project_id,
         conversation_id: active_conv_id,
+        snapshot_loaded,
         subagents: ctx.thread.subagents,
         blocks: ctx.thread.blocks,
         streaming_tails: ctx.thread.streaming_tails,
         has_active_work,
         stopping_subagent_ids: ctx.stopping_subagent_ids,
         tray_state: activity_tray_state,
+        inspected_bg_id,
         higher_layer_open: activity_higher_layer_open,
         on_inspect_subagent,
         on_stop_subagent,
@@ -2062,17 +2153,21 @@ fn setup_project_reset_and_launch(
             if !apply_model_selection(ctx.model, next_model) {
                 return pid;
             }
-            let url_cid = ctx
-                .session_props
-                .filter(|_| ctx.role.syncs_url_conversation_id())
-                .and_then(|sp| {
-                    sp.url_state
-                        .with_untracked(UrlState::sessions_chat_conversation_id)
-                });
-            let next_target = url_cid.map_or_else(
-                || ThreadTarget::from_persisted(next_ui.chat_target(ctx.role)),
-                ThreadTarget::Selected,
-            );
+            let url_target = ctx
+                .role
+                .syncs_url_conversation_id()
+                .then(|| {
+                    ctx.url_state
+                        .with_untracked(|state| state.chat_route_target(ctx.role))
+                })
+                .flatten();
+            let next_target = match url_target {
+                Some(ChatRouteTarget::Selected(cid)) => ThreadTarget::Selected(cid),
+                Some(ChatRouteTarget::NewChat) => ThreadTarget::NewChat,
+                Some(ChatRouteTarget::Latest) | None => {
+                    ThreadTarget::from_persisted(next_ui.chat_target(ctx.role))
+                }
+            };
             switch_thread_target(targets.thread_target, targets.thread_epoch, next_target);
             if !pid.is_empty() {
                 join_in_flight_materialization(&ctx, &pid);
@@ -2087,61 +2182,77 @@ fn setup_project_reset_and_launch(
 }
 
 fn resolve_inbound_url_thread_target(
-    prev_url_cid: Option<i64>,
-    current_url_cid: Option<i64>,
+    prev_url: ChatRouteTarget,
+    current_url: ChatRouteTarget,
     current_target: ThreadTarget,
     active_conversation_id: Option<i64>,
 ) -> Option<ThreadTarget> {
-    if prev_url_cid == current_url_cid {
+    if prev_url == current_url {
         return None;
     }
-    match current_url_cid {
-        Some(cid) => match current_target {
+    match current_url {
+        ChatRouteTarget::Selected(cid) => match current_target {
             ThreadTarget::Selected(selected) if selected == cid => None,
             ThreadTarget::Latest if active_conversation_id == Some(cid) => None,
             ThreadTarget::Latest | ThreadTarget::Selected(_) | ThreadTarget::NewChat => {
                 Some(ThreadTarget::Selected(cid))
             }
         },
-        None => match current_target {
-            ThreadTarget::Selected(_) => Some(ThreadTarget::Latest),
-            ThreadTarget::Latest | ThreadTarget::NewChat => None,
+        ChatRouteTarget::NewChat => match current_target {
+            ThreadTarget::NewChat => None,
+            ThreadTarget::Latest | ThreadTarget::Selected(_) => Some(ThreadTarget::NewChat),
+        },
+        ChatRouteTarget::Latest => match current_target {
+            ThreadTarget::Selected(_) | ThreadTarget::NewChat => Some(ThreadTarget::Latest),
+            ThreadTarget::Latest => None,
         },
     }
 }
 
-fn setup_session_url_sync(
+fn setup_chat_url_sync(
     ctx: &ActionCtx,
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
 ) {
     let ctx = *ctx;
-    let inbound_sync = Effect::new(move |prev: Option<(Option<String>, Option<i64>)>| {
-        let current = url_state.with(|state| {
-            (
-                state.project_id().map(str::to_owned),
-                state.sessions_chat_conversation_id(),
-            )
-        });
-        if let Some((prev_pid, prev_cid)) = prev
-            && prev_pid == current.0
-            && current.0.as_deref() == Some(ctx.thread.project_id.get_untracked().as_str())
-        {
-            let current_target = ctx.thread_target.get_untracked();
-            let active_cid = ctx
-                .thread
-                .active_conversation
-                .with_untracked(|conv| conv.as_ref().map(|item| item.id));
-            if let Some(next_target) =
-                resolve_inbound_url_thread_target(prev_cid, current.1, current_target, active_cid)
+    let role = ctx.role;
+    let inbound_sync = Effect::new(
+        move |prev: Option<(Option<String>, Option<ChatRouteTarget>)>| {
+            let current = url_state.with(|state| {
+                (
+                    state.project_id().map(str::to_owned),
+                    state.chat_route_target(role),
+                )
+            });
+            if let Some((prev_pid, Some(prev_chat))) = prev
+                && let Some(cur_chat) = current.1
+                && prev_pid == current.0
+                && current.0.as_deref() == Some(ctx.thread.project_id.get_untracked().as_str())
             {
-                ctx.composer.command_error.set(None);
-                ctx.spine_ui.reset();
-                switch_thread_target(ctx.thread_target, ctx.thread_epoch, next_target);
+                let current_target = ctx.thread_target.get_untracked();
+                let active_cid = ctx
+                    .thread
+                    .active_conversation
+                    .with_untracked(|conv| conv.as_ref().map(|item| item.id));
+                if let Some(next_target) = resolve_inbound_url_thread_target(
+                    prev_chat,
+                    cur_chat,
+                    current_target,
+                    active_cid,
+                ) {
+                    ctx.composer.command_error.set(None);
+                    let next_expanded: HashSet<ExpandKey> = url_state.with_untracked(|state| {
+                        state.overlays.expanded_keys.iter().cloned().collect()
+                    });
+                    ctx.spine_ui.editing.set(None);
+                    ctx.spine_ui.fork_menu_block.set(None);
+                    ctx.spine_ui.expanded.set(next_expanded);
+                    switch_thread_target(ctx.thread_target, ctx.thread_epoch, next_target);
+                }
             }
-        }
-        current
-    });
+            current
+        },
+    );
     let outbound_sync = Effect::new(move |_| {
         let pid = ctx.thread.project_id.get();
         if pid.is_empty() {
@@ -2152,18 +2263,19 @@ fn setup_session_url_sync(
             .thread
             .active_conversation
             .with(|conv| conv.as_ref().map(|item| item.id));
-        let desired_cid = match target {
-            ThreadTarget::NewChat => None,
-            ThreadTarget::Selected(cid) => Some(cid),
-            ThreadTarget::Latest => active_cid,
+        let desired = match target {
+            ThreadTarget::NewChat => ChatRouteTarget::NewChat,
+            ThreadTarget::Selected(cid) => ChatRouteTarget::Selected(cid),
+            ThreadTarget::Latest => ChatRouteTarget::from_optional_id(active_cid),
         };
         let needs_update = url_state.with_untracked(|state| {
-            state.is_headless_chat_mode()
-                && state.project_id() == Some(pid.as_str())
-                && state.sessions_chat_conversation_id() != desired_cid
+            state.project_id() == Some(pid.as_str())
+                && state
+                    .chat_route_target(role)
+                    .is_some_and(|current| current != desired)
         });
         if needs_update {
-            set_url_state.update(|state| state.set_sessions_chat_conversation_id(desired_cid));
+            set_url_state.update(|state| state.set_chat_route_target(role, desired));
         }
     });
     on_cleanup(move || {
@@ -5356,10 +5468,47 @@ fn ScrollableThreadPane(
     let scroll_ref = NodeRef::<Div>::new();
     let thread_ref = NodeRef::<Div>::new();
 
+    let scroll_key = Memo::new(move |_| {
+        let pid = thread.project_id.get();
+        if pid.is_empty() {
+            return None;
+        }
+        let cid = thread
+            .active_conversation
+            .with(|conv| conv.as_ref().map(|item| item.id))?;
+        Some(format!("chat:{}:{pid}:{cid}", role.route_segment()))
+    });
+    let scroll_ready = Memo::new(move |_| {
+        !thread.is_loading_active_chat.get()
+            && thread.active_chat_load_error.with(Option::is_none)
+            && thread.has_messages.get()
+    });
+    let scroll_restore = setup_scroll_restore(
+        Callback::new(move |()| {
+            scroll_ref
+                .try_get_untracked()
+                .flatten()
+                .map(|el| -> Element {
+                    let elem: &Element = el.as_ref();
+                    elem.clone()
+                })
+        }),
+        scroll_key,
+        scroll_ready,
+        true,
+        Some(Callback::new(move |_: i32| {
+            if !pinned_to_bottom.is_disposed() {
+                pinned_to_bottom.set(false);
+            }
+        })),
+    );
+
     let scroll_to_bottom = move || {
+        scroll_restore.on_user_interact();
         if let Some(el) = scroll_ref.get_untracked() {
             el.set_scroll_top(0);
             pinned_to_bottom.set(true);
+            scroll_restore.flush();
         }
     };
 
@@ -5370,14 +5519,17 @@ fn ScrollableThreadPane(
                 .active_conversation
                 .with(|conv| conv.as_ref().map(|item| item.id)),
         );
-        if prev.is_some_and(|previous| previous != current) {
-            if let Some(el) = scroll_ref.get_untracked()
-                && el.scroll_top() != 0
-            {
-                el.set_scroll_top(0);
-            }
-            if !pinned_to_bottom.get_untracked() {
-                pinned_to_bottom.set(true);
+        if let Some((prev_epoch, prev_cid)) = prev {
+            let switched = prev_epoch != current.0 || (prev_cid.is_some() && prev_cid != current.1);
+            if switched {
+                if let Some(el) = scroll_ref.get_untracked()
+                    && el.scroll_top() != 0
+                {
+                    el.set_scroll_top(0);
+                }
+                if !pinned_to_bottom.get_untracked() {
+                    pinned_to_bottom.set(true);
+                }
             }
         }
         current
@@ -5433,8 +5585,12 @@ fn ScrollableThreadPane(
             <div
                 node_ref=scroll_ref
                 class="absolute inset-0 flex flex-col-reverse overflow-y-auto overflow-x-hidden overscroll-contain"
+                on:wheel=move |_| scroll_restore.on_user_interact()
+                on:touchstart=move |_| scroll_restore.on_user_interact()
+                on:pointerdown=move |_| scroll_restore.on_user_interact()
                 on:scroll=move |_| {
                     quote_popover.set(None);
+                    scroll_restore.on_scroll();
                     if let Some(el) = scroll_ref.get_untracked() {
                         let is_pinned = is_scroll_pinned_to_bottom(el.scroll_top());
                         if pinned_to_bottom.get_untracked() != is_pinned {
@@ -6188,32 +6344,78 @@ mod tests {
 
     #[test]
     fn inbound_url_sync_preserves_latest_on_outbound_write_and_resets_selected_on_back() {
+        use crate::url_state::ChatRouteTarget;
+
         assert_eq!(
-            resolve_inbound_url_thread_target(None, Some(5), ThreadTarget::Latest, Some(5)),
+            resolve_inbound_url_thread_target(
+                ChatRouteTarget::Latest,
+                ChatRouteTarget::Selected(5),
+                ThreadTarget::Latest,
+                Some(5),
+            ),
             None
         );
         assert_eq!(
-            resolve_inbound_url_thread_target(None, Some(9), ThreadTarget::Latest, Some(5)),
+            resolve_inbound_url_thread_target(
+                ChatRouteTarget::Latest,
+                ChatRouteTarget::Selected(9),
+                ThreadTarget::Latest,
+                Some(5),
+            ),
             Some(ThreadTarget::Selected(9))
         );
         assert_eq!(
-            resolve_inbound_url_thread_target(Some(5), None, ThreadTarget::Selected(5), Some(5)),
+            resolve_inbound_url_thread_target(
+                ChatRouteTarget::Selected(5),
+                ChatRouteTarget::Latest,
+                ThreadTarget::Selected(5),
+                Some(5),
+            ),
             Some(ThreadTarget::Latest)
         );
         assert_eq!(
-            resolve_inbound_url_thread_target(Some(5), None, ThreadTarget::NewChat, None),
+            resolve_inbound_url_thread_target(
+                ChatRouteTarget::Selected(5),
+                ChatRouteTarget::NewChat,
+                ThreadTarget::NewChat,
+                None,
+            ),
             None
         );
         assert_eq!(
-            resolve_inbound_url_thread_target(Some(5), None, ThreadTarget::Latest, Some(5)),
+            resolve_inbound_url_thread_target(
+                ChatRouteTarget::Selected(5),
+                ChatRouteTarget::NewChat,
+                ThreadTarget::Selected(5),
+                Some(5),
+            ),
+            Some(ThreadTarget::NewChat)
+        );
+        assert_eq!(
+            resolve_inbound_url_thread_target(
+                ChatRouteTarget::Selected(5),
+                ChatRouteTarget::Latest,
+                ThreadTarget::Latest,
+                Some(5),
+            ),
             None
         );
         assert_eq!(
-            resolve_inbound_url_thread_target(Some(5), Some(8), ThreadTarget::Selected(5), Some(5)),
+            resolve_inbound_url_thread_target(
+                ChatRouteTarget::Selected(5),
+                ChatRouteTarget::Selected(8),
+                ThreadTarget::Selected(5),
+                Some(5),
+            ),
             Some(ThreadTarget::Selected(8))
         );
         assert_eq!(
-            resolve_inbound_url_thread_target(Some(5), Some(5), ThreadTarget::Selected(5), Some(5)),
+            resolve_inbound_url_thread_target(
+                ChatRouteTarget::Selected(5),
+                ChatRouteTarget::Selected(5),
+                ThreadTarget::Selected(5),
+                Some(5),
+            ),
             None
         );
     }

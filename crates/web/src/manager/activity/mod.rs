@@ -28,8 +28,8 @@ use extract::{
     extract_background_tasks, is_background_command_tool, partition_subagents,
     reconcile_stream_start_times,
 };
-pub use model::ActivityTrayState;
-use model::{ActivityConcern, active_concerns};
+use model::active_concerns;
+pub use model::{ActivityConcern, ActivityTrayState};
 use strip::{ActivityLiveStrip, StripButtonRefs};
 use tray::ActivityTray;
 
@@ -37,12 +37,14 @@ use tray::ActivityTray;
 pub struct ActivityViewerCtx {
     pub project_id: Memo<String>,
     pub conversation_id: Memo<Option<i64>>,
+    pub snapshot_loaded: Memo<bool>,
     pub subagents: Memo<Vec<ManagerSubagentDto>>,
     pub blocks: Memo<Vec<ManagerBlockDto>>,
     pub streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
     pub has_active_work: Memo<bool>,
     pub stopping_subagent_ids: RwSignal<HashSet<i64>>,
     pub tray_state: RwSignal<ActivityTrayState>,
+    pub inspected_bg_id: RwSignal<Option<String>>,
     pub higher_layer_open: Memo<bool>,
     pub on_inspect_subagent: Callback<i64>,
     pub on_stop_subagent: Callback<i64>,
@@ -57,10 +59,12 @@ struct StreamStartSnapshot {
 fn setup_activity_effects(
     ctx: ActivityViewerCtx,
     derived: DerivedActivityState,
-    inspected_bg_id: RwSignal<Option<String>>,
     stream_starts: RwSignal<StreamStartSnapshot>,
 ) {
     let reconcile_open = Effect::new(move |_| {
+        if !ctx.snapshot_loaded.get() {
+            return;
+        }
         let active = derived.concerns.get();
         ctx.tray_state.maybe_update(|state| {
             let before = *state;
@@ -71,11 +75,13 @@ fn setup_activity_effects(
 
     let reset_on_context_change = Effect::new(move |prev: Option<(String, Option<i64>)>| {
         let current = (ctx.project_id.get(), ctx.conversation_id.get());
-        if let Some(previous) = prev
-            && previous != current
-        {
-            ctx.tray_state.set(ActivityTrayState::default());
-            inspected_bg_id.set(None);
+        if let Some((prev_pid, prev_cid)) = prev {
+            let project_switched = !prev_pid.is_empty() && prev_pid != current.0;
+            let conv_switched = prev_cid.is_some() && prev_cid != current.1;
+            if project_switched || conv_switched {
+                ctx.tray_state.set(ActivityTrayState::default());
+                ctx.inspected_bg_id.set(None);
+            }
         }
         current
     });
@@ -181,14 +187,14 @@ fn derive_activity_state(
 #[component]
 pub fn ActivityViewer(ctx: ActivityViewerCtx) -> impl IntoView {
     let consent = use_context::<HarnessConsentCtx>();
-    let inspected_bg_id = RwSignal::new(Option::<String>::None);
+    let inspected_bg_id = ctx.inspected_bg_id;
     let stream_starts = RwSignal::new(StreamStartSnapshot::default());
     let strip_button_refs = StripButtonRefs::new();
     let derived = derive_activity_state(ctx, consent, stream_starts);
     let has_active_concerns = Memo::new(move |_| !derived.concerns.with(Vec::is_empty));
     let now_ms = use_live_clock(has_active_concerns);
 
-    setup_activity_effects(ctx, derived, inspected_bg_id, stream_starts);
+    setup_activity_effects(ctx, derived, stream_starts);
 
     let open_concern = Memo::new(move |_| ctx.tray_state.get().open_concern);
     let higher_layer_open =
@@ -243,6 +249,7 @@ pub fn ActivityViewer(ctx: ActivityViewerCtx) -> impl IntoView {
         <BackgroundTaskDrawer
             inspected_id=inspected_bg_id
             tasks=derived.background_tasks
+            snapshot_loaded=ctx.snapshot_loaded
             now_ms=now_ms
         />
     }

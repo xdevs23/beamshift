@@ -6,8 +6,10 @@ mod model;
 mod tests;
 
 use beamshift_contracts::{HostCommandRecord, SupervisionAgentDto};
+use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
+use web_sys::Element;
 
 use crate::access::AccessCtx;
 use crate::api::{self, ClientApiError};
@@ -18,14 +20,15 @@ use crate::harness_consent::HarnessConsentCtx;
 use crate::host_commands::HostCommandsCtx;
 use crate::icons::{IconRadar, IconRefreshCw, IconShield};
 use crate::live_clock::use_live_clock;
+use crate::scroll_restore::setup_scroll_restore;
 use crate::styles::{BTN, RimTone, STAGE_CARD, STAGE_ICON_BOX};
-use crate::url_state::UrlState;
+use crate::url_state::{UrlState, sync_signal_with_url};
 
 use cards::{PendingApprovalsSection, SupervisionAgentsSection};
+pub(crate) use model::SupervisionFilter;
 use model::{
-    SupervisionBodyPhase, SupervisionCounts, SupervisionFilter, SupervisionNavTarget,
-    apply_navigation_target, derive_counts, filter_agent_ids, filter_approvals,
-    format_header_summary, resolve_body_phase,
+    SupervisionBodyPhase, SupervisionCounts, SupervisionNavTarget, apply_navigation_target,
+    derive_counts, filter_agent_ids, filter_approvals, format_header_summary, resolve_body_phase,
 };
 
 #[derive(Clone, Copy)]
@@ -135,8 +138,34 @@ fn setup_supervision_loader(
     on_cleanup(move || fetch_effect.stop());
 }
 
+fn setup_supervision_scroll(
+    url_state: ReadSignal<UrlState>,
+    has_data: RwSignal<bool>,
+    main_ref: NodeRef<html::Main>,
+) -> crate::scroll_restore::ScrollRestoreHandle {
+    let scroll_key = Memo::new(move |_| {
+        url_state
+            .with(|state| state.project_id().map(str::to_owned))
+            .map(|pid| format!("supervision:{pid}"))
+    });
+    let scroll_ready = Memo::new(move |_| has_data.get());
+    setup_scroll_restore(
+        Callback::new(move |()| {
+            main_ref.try_get_untracked().flatten().map(|el| -> Element {
+                let elem: &Element = el.as_ref();
+                elem.clone()
+            })
+        }),
+        scroll_key,
+        scroll_ready,
+        false,
+        None,
+    )
+}
+
 #[component]
 pub fn SupervisionView(
+    url_state: ReadSignal<UrlState>,
     ledger_rev: ReadSignal<u64>,
     tabs_rev: ReadSignal<u64>,
     projects_rev: ReadSignal<u64>,
@@ -148,22 +177,37 @@ pub fn SupervisionView(
     let access = use_context::<AccessCtx>();
     let consent = use_context::<HarnessConsentCtx>();
 
-    let (filter, set_filter) = signal(SupervisionFilter::All);
+    let filter = RwSignal::new(url_state.with_untracked(|state| state.overlays.supervision.filter));
+    sync_signal_with_url(
+        filter,
+        url_state,
+        set_url_state,
+        |state| state.overlays.supervision.filter,
+        |state, next| state.overlays.supervision.filter = next,
+    );
+    let (filter_read, set_filter) = filter.split();
     let (retry_rev, set_retry_rev) = signal(0_u64);
     let agents = RwSignal::new(Vec::<SupervisionAgentDto>::new());
     let has_data = RwSignal::new(false);
     let in_flight = RwSignal::new(true);
     let error = RwSignal::new(Option::<ClientApiError>::None);
+    let main_ref = NodeRef::<html::Main>::new();
 
     let can_read_approvals =
         Memo::new(move |_| access.is_some_and(AccessCtx::can_host_commands_read));
 
     let reset_filter = Effect::new(move |_| {
-        if !can_read_approvals.get() && filter.get_untracked() == SupervisionFilter::Approvals {
+        if access.is_some_and(|ctx| !ctx.is_loaded()) {
+            return;
+        }
+        if !can_read_approvals.get() && filter_read.get_untracked() == SupervisionFilter::Approvals
+        {
             set_filter.set(SupervisionFilter::All);
         }
     });
     on_cleanup(move || reset_filter.stop());
+
+    let scroll_restore = setup_supervision_scroll(url_state, has_data, main_ref);
 
     setup_supervision_loader(
         SupervisionLoaderRevs {
@@ -179,7 +223,7 @@ pub fn SupervisionView(
         error,
     );
 
-    let derived = derive_supervision_state(agents, filter, can_read_approvals, host_commands);
+    let derived = derive_supervision_state(agents, filter_read, can_read_approvals, host_commands);
 
     let on_retry = Callback::new(move |()| {
         if !in_flight.get_untracked() {
@@ -195,7 +239,12 @@ pub fn SupervisionView(
 
     view! {
         <main
+            node_ref=main_ref
             class="fixed inset-0 z-[1] flex flex-col items-center px-6 pt-20 @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+7px)] pb-12 max-md:px-4 max-md:pb-8 overflow-y-auto"
+            on:wheel=move |_| scroll_restore.on_user_interact()
+            on:touchstart=move |_| scroll_restore.on_user_interact()
+            on:pointerdown=move |_| scroll_restore.on_user_interact()
+            on:scroll=move |_| scroll_restore.on_scroll()
             on:click=move |_| on_backdrop_click.run(())
         >
             <div
@@ -203,7 +252,7 @@ pub fn SupervisionView(
                 on:click=move |event| event.stop_propagation()
             >
                 <SupervisionHeader
-                    filter=filter
+                    filter=filter_read
                     set_filter=set_filter
                     counts=derived.counts
                     has_data=has_data
@@ -222,7 +271,7 @@ pub fn SupervisionView(
                 <SupervisionBody
                     has_data=has_data
                     error=error
-                    filter=filter
+                    filter=filter_read
                     filtered_approvals=derived.filtered_approvals
                     filtered_agent_ids=derived.filtered_agent_ids
                     agents=agents

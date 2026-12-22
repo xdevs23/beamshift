@@ -79,6 +79,7 @@ fn ProjectGatedStage(
 
 #[component]
 pub fn ManagerStage(
+    url_state: ReadSignal<UrlState>,
     projects_loaded: ReadSignal<bool>,
     projects: Memo<Vec<ProjectRecord>>,
     active_project: Memo<Option<ProjectRecord>>,
@@ -106,6 +107,7 @@ pub fn ManagerStage(
             on_add_project=on_add_project
         >
             <ManagerChatView
+                url_state=url_state
                 projects=projects
                 active_project=active_project
                 ledger_rev=ledger_rev
@@ -243,6 +245,7 @@ fn LandingProjectRow(project: ProjectRecord, on_select_project: Callback<String>
 
 #[component]
 pub fn SupervisionStage(
+    url_state: ReadSignal<UrlState>,
     ledger_rev: ReadSignal<u64>,
     tabs_rev: ReadSignal<u64>,
     projects_rev: ReadSignal<u64>,
@@ -253,6 +256,7 @@ pub fn SupervisionStage(
 ) -> impl IntoView {
     view! {
         <SupervisionView
+            url_state=url_state
             ledger_rev=ledger_rev
             tabs_rev=tabs_rev
             projects_rev=projects_rev

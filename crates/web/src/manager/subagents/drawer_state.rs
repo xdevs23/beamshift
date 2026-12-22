@@ -194,11 +194,12 @@ fn spawn_detail_fetch_loop(
 pub(super) fn setup_drawer_effects(ctx: SubagentDrawerCtx, signals: DetailSignals) {
     let close_on_context_change = Effect::new(move |prev: Option<(String, Option<i64>)>| {
         let current = (ctx.project_id.get(), ctx.conversation_id.get());
-        if let Some(previous) = prev
-            && previous != current
-            && ctx.inspected_id.get_untracked().is_some()
-        {
-            ctx.inspected_id.set(None);
+        if let Some((prev_pid, prev_cid)) = prev {
+            let project_switched = !prev_pid.is_empty() && prev_pid != current.0;
+            let conv_switched = prev_cid.is_some() && prev_cid != current.1;
+            if (project_switched || conv_switched) && ctx.inspected_id.get_untracked().is_some() {
+                ctx.inspected_id.set(None);
+            }
         }
         current
     });

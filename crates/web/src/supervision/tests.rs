@@ -283,7 +283,8 @@ fn navigation_targets_map_manager_coding_and_unknown_agents() {
     apply_navigation_target(&mut manager_url, &expected_manager);
     assert_eq!(manager_url.stage(), Stage::Manager);
     assert_eq!(manager_url.project_id(), Some("proj-alpha"));
-    assert_eq!(manager_url.to_path(), "/p/proj-alpha");
+    assert_eq!(manager_url.manager_chat_conversation_id(), Some(11));
+    assert_eq!(manager_url.to_path(), "/p/proj-alpha/chat/11");
 
     let mut coding_url = UrlState::parse_path("/p/proj-other/supervision");
     apply_navigation_target(&mut coding_url, &expected_coding);

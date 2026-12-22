@@ -20,7 +20,7 @@ use crate::access::AccessCtx;
 use crate::api;
 use crate::live_clock::current_unix_ms;
 use crate::project_display::{default_project_worktree, find_tab_worktree};
-use crate::url_state::{Stage, UrlState};
+use crate::url_state::{Stage, UrlGitOverlay, UrlState};
 
 pub use drawer::GitDrawer;
 pub use model::{GitBanner, GitBannerTone, GitFileKey};
@@ -30,6 +30,7 @@ pub use trigger::GitStatusTrigger;
 pub struct GitPanelDeps {
     pub access: AccessCtx,
     pub url_state: ReadSignal<UrlState>,
+    pub set_url_state: WriteSignal<UrlState>,
     pub current_stage: Memo<Stage>,
     pub active_project_id: Memo<Option<String>>,
     pub is_managed_git: Memo<bool>,
@@ -115,11 +116,15 @@ struct PanelSignals {
 }
 
 impl PanelSignals {
-    fn new() -> Self {
+    fn from_url(initial: Option<UrlGitOverlay>) -> Self {
+        let (drawer_open, selected_file, search_query) = match initial {
+            Some(overlay) => (true, overlay.selected_file, overlay.search_query),
+            None => (false, None, String::new()),
+        };
         Self {
             chat_worktree_id: RwSignal::new(None),
             chat_turn_running: RwSignal::new(false),
-            drawer_open: RwSignal::new(false),
+            drawer_open: RwSignal::new(drawer_open),
             mobile_showing_diff: RwSignal::new(false),
             status: RwSignal::new(None),
             status_loading: RwSignal::new(false),
@@ -127,11 +132,11 @@ impl PanelSignals {
             sync_in_flight: RwSignal::new(None),
             last_sync: RwSignal::new(None),
             banner: RwSignal::new(None),
-            selected_file: RwSignal::new(None),
+            selected_file: RwSignal::new(selected_file),
             diff: RwSignal::new(None),
             diff_loading: RwSignal::new(false),
             diff_error: RwSignal::new(None),
-            search_query: RwSignal::new(String::new()),
+            search_query: RwSignal::new(search_query),
             collapsed_groups: RwSignal::new(HashSet::new()),
             status_req_seq: StoredValue::new(0),
             diff_req_seq: StoredValue::new(0),
@@ -219,7 +224,10 @@ pub fn bind_coding_session_git_context(
 }
 
 pub fn setup_git_panel(deps: GitPanelDeps) -> GitPanelCtx {
-    let signals = PanelSignals::new();
+    let initial_git = deps
+        .url_state
+        .with_untracked(|state| state.overlays.git.clone());
+    let signals = PanelSignals::from_url(initial_git);
     let in_sessions_stage = Memo::new(move |_| {
         deps.access.is_loaded()
             && deps.current_stage.get() == Stage::Sessions
@@ -241,7 +249,14 @@ pub fn setup_git_panel(deps: GitPanelDeps) -> GitPanelCtx {
     );
     let on_sync = build_sync_callback(deps, worktree_id, signals, load_status, load_diff);
 
-    wire_panel_effects(deps, in_sessions_stage, worktree_id, signals, load_status);
+    wire_panel_effects(
+        deps,
+        in_sessions_stage,
+        worktree_id,
+        signals,
+        load_status,
+        load_diff,
+    );
     let actions = build_panel_actions(signals, load_status, load_diff, on_sync);
 
     GitPanelCtx {
@@ -672,13 +687,18 @@ fn build_sync_callback(
     })
 }
 
-fn wire_panel_effects(
+fn wire_target_reset_effect(
     deps: GitPanelDeps,
     in_sessions_stage: Memo<bool>,
     worktree_id: Memo<Option<String>>,
     signals: PanelSignals,
     load_status: Callback<bool>,
 ) {
+    let initial_hydrated_project = StoredValue::new(deps.url_state.with_untracked(|state| {
+        (state.stage() == Stage::Sessions && state.overlays.git.is_some())
+            .then(|| state.project_id().map(str::to_owned))
+            .flatten()
+    }));
     let target_reset = Effect::new(
         move |prev: Option<(Option<String>, Option<String>, bool)>| {
             let current = (
@@ -690,6 +710,11 @@ fn wire_panel_effects(
             let prev_ref = prev.as_ref().map(|(prev_pid, prev_wt, prev_in)| {
                 (prev_pid.as_deref(), prev_wt.as_deref(), *prev_in)
             });
+            let preserve_initial_hydration = *in_sessions
+                && pid.is_some()
+                && prev_ref.is_none_or(|(prev_pid, _, prev_in)| !prev_in && prev_pid.is_none())
+                && initial_hydrated_project
+                    .with_value(|hydrated| hydrated.as_deref() == pid.as_deref());
             match model::classify_target_change(
                 prev_ref,
                 pid.as_deref(),
@@ -697,20 +722,33 @@ fn wire_panel_effects(
                 *in_sessions,
             ) {
                 model::TargetChangeKind::ProjectOrStage => {
-                    signals
-                        .drawer_open
-                        .maybe_update(|cur| model::replace_if_changed(cur, false));
-                    signals
-                        .mobile_showing_diff
-                        .maybe_update(|cur| model::replace_if_changed(cur, false));
-                    signals.reset_for_target();
-                    if *in_sessions && pid.is_some() {
-                        load_status.run(false);
+                    if preserve_initial_hydration {
+                        initial_hydrated_project.set_value(None);
+                        load_status.run(signals.drawer_open.get_untracked());
+                    } else if *in_sessions || prev_ref.is_some_and(|(_, _, prev_in)| prev_in) {
+                        initial_hydrated_project.set_value(None);
+                        signals
+                            .drawer_open
+                            .maybe_update(|cur| model::replace_if_changed(cur, false));
+                        signals
+                            .mobile_showing_diff
+                            .maybe_update(|cur| model::replace_if_changed(cur, false));
+                        signals.reset_for_target();
+                        if *in_sessions && pid.is_some() {
+                            load_status.run(false);
+                        }
                     }
                 }
                 model::TargetChangeKind::WorktreeOnly => {
-                    signals.reset_for_worktree_switch();
-                    load_status.run(false);
+                    let initial_wt_resolve = prev_ref
+                        .is_some_and(|(_, prev_wt, _)| prev_wt.is_none())
+                        && signals.status.with_untracked(Option::is_none);
+                    if initial_wt_resolve {
+                        load_status.run(signals.drawer_open.get_untracked());
+                    } else {
+                        signals.reset_for_worktree_switch();
+                        load_status.run(false);
+                    }
                 }
                 model::TargetChangeKind::None => {}
             }
@@ -718,6 +756,18 @@ fn wire_panel_effects(
         },
     );
     on_cleanup(move || target_reset.stop());
+}
+
+fn wire_panel_effects(
+    deps: GitPanelDeps,
+    in_sessions_stage: Memo<bool>,
+    worktree_id: Memo<Option<String>>,
+    signals: PanelSignals,
+    load_status: Callback<bool>,
+    load_diff: Callback<DiffLoadRequest>,
+) {
+    wire_target_reset_effect(deps, in_sessions_stage, worktree_id, signals, load_status);
+    wire_git_url_sync(deps, signals, load_diff);
 
     let drawer_open_refresh = Effect::new(move |prev: Option<bool>| {
         let open = signals.drawer_open.get();
@@ -764,4 +814,76 @@ fn wire_panel_effects(
         (rev, running)
     });
     on_cleanup(move || turn_and_ledger_refresh.stop());
+}
+
+fn wire_git_url_sync(
+    deps: GitPanelDeps,
+    signals: PanelSignals,
+    load_diff: Callback<DiffLoadRequest>,
+) {
+    let inbound_url_sync = Effect::new(move |prev: Option<Option<UrlGitOverlay>>| {
+        let current = deps.url_state.with(|state| state.overlays.git.clone());
+        if prev.as_ref().is_some_and(|previous| previous != &current) {
+            if let Some(overlay) = &current {
+                signals
+                    .drawer_open
+                    .maybe_update(|cur| model::replace_if_changed(cur, true));
+                signals.search_query.maybe_update(|cur| {
+                    model::replace_if_changed(cur, overlay.search_query.clone())
+                });
+                let next_file = overlay.selected_file.as_ref().map(|wanted| {
+                    signals
+                        .status
+                        .with_untracked(|st| {
+                            st.as_ref()
+                                .and_then(|fresh| model::status_find_file(fresh, wanted))
+                                .map(GitFileKey::from_file)
+                        })
+                        .unwrap_or_else(|| wanted.clone())
+                });
+                let file_changed = signals
+                    .selected_file
+                    .with_untracked(|cur| *cur != next_file);
+                if file_changed {
+                    signals.selected_file.set(next_file.clone());
+                    if next_file.is_some() && signals.status.with_untracked(Option::is_some) {
+                        load_diff.run(DiffLoadRequest {
+                            key: next_file,
+                            silent: false,
+                        });
+                    }
+                }
+            } else {
+                signals
+                    .drawer_open
+                    .maybe_update(|cur| model::replace_if_changed(cur, false));
+                signals
+                    .mobile_showing_diff
+                    .maybe_update(|cur| model::replace_if_changed(cur, false));
+            }
+        }
+        current
+    });
+    on_cleanup(move || inbound_url_sync.stop());
+
+    let outbound_url_sync = Effect::new(move |prev: Option<Option<UrlGitOverlay>>| {
+        let current = signals.drawer_open.get().then(|| UrlGitOverlay {
+            selected_file: signals.selected_file.get().map(|key| GitFileKey {
+                group: key.group,
+                path: key.path,
+                old_path: None,
+            }),
+            search_query: signals.search_query.get(),
+        });
+        if prev.as_ref().is_some_and(|previous| previous != &current)
+            && deps.url_state.with_untracked(|state| {
+                state.stage() == Stage::Sessions && state.overlays.git != current
+            })
+        {
+            deps.set_url_state
+                .update(|state| state.overlays.git.clone_from(&current));
+        }
+        current
+    });
+    on_cleanup(move || outbound_url_sync.stop());
 }

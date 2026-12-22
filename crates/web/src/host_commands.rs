@@ -11,9 +11,10 @@ use crate::api;
 use crate::host_command_card::{OpenRequestCard, RecentRequestCard};
 use crate::icons::{IconClose, IconShield};
 use crate::styles::{ICON_BTN, SEGMENT_GROUP, SEGMENT_OPTION, STAGE_ICON_BOX};
+use crate::url_state::UrlState;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum RailTab {
+pub(crate) enum RailTab {
     #[default]
     Open,
     Recent,
@@ -41,10 +42,61 @@ pub struct HostCommandsCtx {
 }
 
 impl HostCommandsCtx {
-    pub fn new(show_toast: Callback<(String, bool)>) -> Self {
+    pub fn new(
+        show_toast: Callback<(String, bool)>,
+        url_state: ReadSignal<UrlState>,
+        set_url_state: WriteSignal<UrlState>,
+    ) -> Self {
+        let initial_rail = url_state.with_untracked(|state| match state.overlays.approvals {
+            Some(tab) => RailState {
+                visibility: RailVisibility::OpenedManually,
+                tab,
+            },
+            None => RailState::default(),
+        });
+        let rail = RwSignal::new(initial_rail);
+        let inbound_sync = Effect::new(move |prev: Option<Option<RailTab>>| {
+            let current = url_state.with(|state| state.overlays.approvals);
+            if prev.as_ref().is_some_and(|previous| previous != &current) {
+                match current {
+                    Some(tab) => {
+                        rail.set(RailState {
+                            visibility: RailVisibility::OpenedManually,
+                            tab,
+                        });
+                    }
+                    None => {
+                        rail.maybe_update(|state| {
+                            if state.visibility == RailVisibility::OpenedManually {
+                                state.visibility = RailVisibility::Closed;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                }
+            }
+            current
+        });
+        let outbound_sync = Effect::new(move |prev: Option<Option<RailTab>>| {
+            let current = rail.with(|state| {
+                (state.visibility == RailVisibility::OpenedManually).then_some(state.tab)
+            });
+            if prev.as_ref().is_some_and(|previous| previous != &current)
+                && url_state.with_untracked(|state| state.overlays.approvals != current)
+            {
+                set_url_state.update(|state| state.overlays.approvals = current);
+            }
+            current
+        });
+        on_cleanup(move || {
+            inbound_sync.stop();
+            outbound_sync.stop();
+        });
         Self {
             snapshot: RwSignal::new(HostCommandSnapshotRecord::default()),
-            rail: RwSignal::new(RailState::default()),
+            rail,
             show_toast,
         }
     }
@@ -139,6 +191,9 @@ pub fn setup_host_commands_loader(
 ) {
     let seen_open = StoredValue::new_local(HashSet::new());
     let _loader = Effect::new(move |_| {
+        if !access.is_loaded() {
+            return;
+        }
         let can_read = access.can_host_commands_read();
         let requested_rev = hostdo_rev.get();
         if !can_read {

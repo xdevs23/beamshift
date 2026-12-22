@@ -6,13 +6,13 @@ use beamshift_contracts::{
 };
 
 use crate::harness_consent::HarnessConsentCtx;
-use crate::url_state::{Stage, UrlState};
+use crate::url_state::{ChatRouteTarget, UrlState};
 
 const SUBAGENT_BASE_INDENT_PX: u32 = 12;
 const SUBAGENT_DEPTH_STEP_PX: u32 = 16;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum SupervisionFilter {
+pub(crate) enum SupervisionFilter {
     #[default]
     All,
     Active,
@@ -141,8 +141,14 @@ pub(super) fn navigation_target_for_agent(
 pub(super) fn apply_navigation_target(url_state: &mut UrlState, target: &SupervisionNavTarget) {
     url_state.close_sheet();
     match target {
-        SupervisionNavTarget::Manager { project_id, .. } => {
-            url_state.enter_project_stage(project_id.clone(), Stage::Manager);
+        SupervisionNavTarget::Manager {
+            project_id,
+            conversation_id,
+        } => {
+            url_state.open_project_manager_chat(
+                project_id.clone(),
+                ChatRouteTarget::Selected(*conversation_id),
+            );
         }
         SupervisionNavTarget::CodingSession {
             project_id,

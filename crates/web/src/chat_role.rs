@@ -32,7 +32,7 @@ impl ChatSurfaceRole {
 
     #[must_use]
     pub const fn syncs_url_conversation_id(self) -> bool {
-        matches!(self, Self::CodingSession)
+        matches!(self, Self::Manager | Self::CodingSession)
     }
 
     #[must_use]
@@ -105,7 +105,7 @@ mod tests {
         assert!(ChatSurfaceRole::Manager.supports_board_notifications());
         assert!(ChatSurfaceRole::Manager.supports_transfer());
         assert!(!ChatSurfaceRole::Manager.supports_worktree_selector());
-        assert!(!ChatSurfaceRole::Manager.syncs_url_conversation_id());
+        assert!(ChatSurfaceRole::Manager.syncs_url_conversation_id());
 
         assert!(!ChatSurfaceRole::CodingSession.supports_board_notifications());
         assert!(!ChatSurfaceRole::CodingSession.supports_transfer());

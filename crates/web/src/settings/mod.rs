@@ -26,6 +26,7 @@ use crate::icons::{
 };
 use crate::styles::RimTone;
 use crate::theme::ThemeMode;
+use crate::url_state::{UrlSettingsOverlay, UrlState};
 
 use general_panels::{AppearancePanel, HarnessesPanel};
 use links_panel::LinksPanel;
@@ -89,6 +90,8 @@ struct SettingsExtra {
     harness_consent: HarnessConsentCtx,
     show_toast: Callback<(String, bool)>,
     on_close_overlays: Callback<()>,
+    url_state: ReadSignal<UrlState>,
+    set_url_state: WriteSignal<UrlState>,
 }
 
 #[derive(Clone, Copy)]
@@ -118,11 +121,28 @@ pub struct SettingsInit {
     pub harness_consent: HarnessConsentCtx,
     pub show_toast: Callback<(String, bool)>,
     pub on_close_overlays: Callback<()>,
+    pub url_state: ReadSignal<UrlState>,
+    pub set_url_state: WriteSignal<UrlState>,
 }
 
 impl SettingsCtx {
     #[must_use]
     pub fn new(init: SettingsInit) -> Self {
+        let initial_settings = init
+            .url_state
+            .with_untracked(|state| state.overlays.settings.clone());
+        let initial_open = initial_settings.is_some();
+        let initial_section = initial_settings
+            .as_ref()
+            .map_or(SettingsSection::Appearance, |cfg| cfg.section);
+        let initial_role = initial_settings
+            .as_ref()
+            .filter(|cfg| cfg.section == SettingsSection::Roles)
+            .and_then(|cfg| cfg.selected_item_id);
+        let initial_link = initial_settings
+            .as_ref()
+            .filter(|cfg| cfg.section == SettingsSection::Links)
+            .and_then(|cfg| cfg.selected_item_id);
         let extra = StoredValue::new(SettingsExtra {
             roles_loading: RwSignal::new(false),
             roles_error: RwSignal::new(None),
@@ -145,13 +165,15 @@ impl SettingsCtx {
             harness_consent: init.harness_consent,
             show_toast: init.show_toast,
             on_close_overlays: init.on_close_overlays,
+            url_state: init.url_state,
+            set_url_state: init.set_url_state,
         });
         Self {
-            open: RwSignal::new(false),
-            section: RwSignal::new(SettingsSection::Appearance),
+            open: RwSignal::new(initial_open),
+            section: RwSignal::new(initial_section),
             mobile_detail_open: RwSignal::new(false),
-            selected_role_id: RwSignal::new(None),
-            selected_link_id: RwSignal::new(None),
+            selected_role_id: RwSignal::new(initial_role),
+            selected_link_id: RwSignal::new(initial_link),
             link_create_open: RwSignal::new(false),
             search_query: RwSignal::new(String::new()),
             roles: RwSignal::new(Vec::new()),
@@ -626,6 +648,9 @@ fn setup_settings_effects(
     visible_sections: Memo<Vec<NavSectionItem>>,
 ) {
     let reconcile_section = Effect::new(move |_| {
+        if !ctx.access.is_loaded() {
+            return;
+        }
         let allowed = visible_sections.get();
         let current = ctx.section.get_untracked();
         if !allowed.iter().any(|item| item.section == current)
@@ -635,6 +660,70 @@ fn setup_settings_effects(
         }
     });
     on_cleanup(move || reconcile_section.stop());
+
+    let url_state = ctx.extra.with_value(|e| e.url_state);
+    let set_url_state = ctx.extra.with_value(|e| e.set_url_state);
+    let inbound_url_sync = Effect::new(move |prev: Option<Option<UrlSettingsOverlay>>| {
+        let current = url_state.with(|state| state.overlays.settings.clone());
+        if prev.as_ref().is_some_and(|previous| previous != &current) {
+            match &current {
+                Some(cfg) => {
+                    if ctx.section.get_untracked() != cfg.section {
+                        ctx.section.set(cfg.section);
+                    }
+                    match cfg.section {
+                        SettingsSection::Roles => {
+                            if let Some(id) = cfg.selected_item_id
+                                && ctx.selected_role_id.get_untracked() != Some(id)
+                            {
+                                ctx.selected_role_id.set(Some(id));
+                            }
+                        }
+                        SettingsSection::Links => {
+                            if let Some(id) = cfg.selected_item_id
+                                && ctx.selected_link_id.get_untracked() != Some(id)
+                            {
+                                ctx.selected_link_id.set(Some(id));
+                            }
+                        }
+                        SettingsSection::Appearance | SettingsSection::Harnesses => {}
+                    }
+                    if !ctx.open.get_untracked() {
+                        ctx.open.set(true);
+                    }
+                }
+                None => {
+                    if ctx.open.get_untracked() {
+                        ctx.close();
+                    }
+                }
+            }
+        }
+        current
+    });
+    on_cleanup(move || inbound_url_sync.stop());
+
+    let outbound_url_sync = Effect::new(move |prev: Option<Option<UrlSettingsOverlay>>| {
+        let current = ctx.open.get().then(|| {
+            let section = ctx.section.get();
+            let selected_item_id = match section {
+                SettingsSection::Roles => ctx.selected_role_id.get(),
+                SettingsSection::Links => ctx.selected_link_id.get(),
+                SettingsSection::Appearance | SettingsSection::Harnesses => None,
+            };
+            UrlSettingsOverlay {
+                section,
+                selected_item_id,
+            }
+        });
+        if prev.as_ref().is_some_and(|previous| previous != &current)
+            && url_state.with_untracked(|state| state.overlays.settings != current)
+        {
+            set_url_state.update(|state| state.overlays.settings.clone_from(&current));
+        }
+        current
+    });
+    on_cleanup(move || outbound_url_sync.stop());
 
     let access_rev = ctx.extra.with_value(|e| e.access_rev);
     let data_loader = Effect::new(move |_| {

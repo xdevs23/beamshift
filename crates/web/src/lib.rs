@@ -58,6 +58,7 @@ mod mobile_keys;
 mod project_create_fields;
 mod project_display;
 mod scroll_fade;
+mod scroll_restore;
 mod server_identity;
 mod session_actions;
 mod session_import;
@@ -141,7 +142,7 @@ use terminal::TerminalStage;
 use theme::ThemeMode;
 use url_state::{
     SheetView, Stage, UrlState, WorkspaceTarget, order_projects_by_recent, promote_recent_project,
-    recall_recent_projects, remember_recent_projects,
+    recall_recent_projects, remember_recent_projects, sync_signal_with_url,
 };
 use voice::VoiceController;
 use voice_hotkey::install_voice_hotkey;
@@ -224,11 +225,17 @@ fn App() -> impl IntoView {
     let access = AccessCtx::new(set_access_rev);
     provide_context(access);
     setup_access_loader(access_rev, access);
-    let harness_consent = HarnessConsentCtx::new(access, set_catalog_rev, show_toast);
+    let harness_consent = HarnessConsentCtx::new(
+        access,
+        set_catalog_rev,
+        show_toast,
+        url_state,
+        set_url_state,
+    );
     provide_context(harness_consent);
     provide_context(ManagerMaterializerCtx::new());
     setup_harness_consent_loader(catalog_rev, harness_consent);
-    let host_commands = HostCommandsCtx::new(show_toast);
+    let host_commands = HostCommandsCtx::new(show_toast, url_state, set_url_state);
     setup_host_commands_loader(hostdo_rev, host_commands, access);
     let host_tls = HostTlsCtx::new();
     setup_host_tls_loader(host_tls_rev, host_tls, access);
@@ -287,7 +294,14 @@ fn App() -> impl IntoView {
         })
     });
 
-    let switcher_dialog = RwSignal::new(Option::<SwitcherDialog>::None);
+    let switcher_dialog = RwSignal::new(url_state.with_untracked(|state| state.overlays.switcher));
+    sync_signal_with_url(
+        switcher_dialog,
+        url_state,
+        set_url_state,
+        |state| state.overlays.switcher,
+        |state, next| state.overlays.switcher = next,
+    );
     let on_close_overlays = Callback::new(move |()| {
         set_open_popover.set(PopoverKind::None);
         switcher_dialog.set(None);
@@ -693,6 +707,7 @@ fn App() -> impl IntoView {
     let git_panel = setup_git_panel(GitPanelDeps {
         access,
         url_state,
+        set_url_state,
         current_stage,
         active_project_id,
         is_managed_git: is_managed_git_project,
@@ -708,6 +723,7 @@ fn App() -> impl IntoView {
 
     let session_import = SessionImportCtx::new(
         active_project_id,
+        url_state,
         set_url_state,
         set_ledger_rev,
         show_toast,
@@ -726,6 +742,8 @@ fn App() -> impl IntoView {
         harness_consent,
         show_toast,
         on_close_overlays,
+        url_state,
+        set_url_state,
     });
     provide_context(settings);
 
@@ -1098,6 +1116,7 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
             }
             StageRouteDecision::Stage(Stage::Manager) => view! {
                 <ManagerStage
+                    url_state=deps.url_state
                     projects_loaded=deps.projects_loaded
                     projects=deps.recent_projects
                     active_project=deps.active_project
@@ -1122,6 +1141,8 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
                     projects_loaded=deps.projects_loaded
                     active_project=deps.active_project
                     sidepane=deps.sidepane
+                    url_state=deps.url_state
+                    set_url_state=deps.set_url_state
                     on_backdrop_click=deps.close_popovers
                     show_toast=deps.show_toast
                 />
@@ -1129,6 +1150,7 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
             .into_any(),
             StageRouteDecision::Stage(Stage::Supervision) => view! {
                 <SupervisionStage
+                    url_state=deps.url_state
                     ledger_rev=deps.ledger_rev
                     tabs_rev=deps.tabs_rev
                     projects_rev=deps.projects_rev

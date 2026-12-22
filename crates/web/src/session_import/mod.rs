@@ -27,7 +27,7 @@ use crate::session_import::logic::{
     SessionKey, available_harness_tabs, filter_sessions, finite_f64_to_i64,
     reconcile_harness_filter,
 };
-use crate::url_state::UrlState;
+use crate::url_state::{UrlImportOverlay, UrlState};
 
 pub(crate) use logic::format_imported_origin_banner;
 
@@ -37,6 +37,7 @@ const MOBILE_MEDIA_QUERY: &str = "(max-width: 767px)";
 pub struct SessionImportCtx {
     open: RwSignal<bool>,
     project_id: Memo<Option<String>>,
+    url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
     set_ledger_rev: WriteSignal<u64>,
     show_toast: Callback<(String, bool)>,
@@ -47,14 +48,17 @@ impl SessionImportCtx {
     #[must_use]
     pub fn new(
         project_id: Memo<Option<String>>,
+        url_state: ReadSignal<UrlState>,
         set_url_state: WriteSignal<UrlState>,
         set_ledger_rev: WriteSignal<u64>,
         show_toast: Callback<(String, bool)>,
         on_before_open: Callback<()>,
     ) -> Self {
+        let initial_open = url_state.with_untracked(|state| state.overlays.import.is_some());
         Self {
-            open: RwSignal::new(false),
+            open: RwSignal::new(initial_open),
             project_id,
+            url_state,
             set_url_state,
             set_ledger_rev,
             show_toast,
@@ -81,6 +85,7 @@ struct SessionImportState {
     harness_consent: Option<HarnessConsentCtx>,
     sessions: RwSignal<Vec<TerminalSessionSummaryDto>>,
     loading: RwSignal<bool>,
+    has_scanned: RwSignal<bool>,
     importing: RwSignal<bool>,
     harness_filter: RwSignal<Option<HarnessId>>,
     search_query: RwSignal<String>,
@@ -108,11 +113,23 @@ struct SessionImportState {
 impl SessionImportState {
     fn new(ctx: SessionImportCtx) -> Self {
         let harness_consent = use_context::<HarnessConsentCtx>();
+        let initial_import = ctx
+            .url_state
+            .with_untracked(|state| state.overlays.import.clone());
         let sessions = RwSignal::new(Vec::<TerminalSessionSummaryDto>::new());
         let loading = RwSignal::new(false);
+        let has_scanned = RwSignal::new(false);
         let importing = RwSignal::new(false);
-        let harness_filter = RwSignal::new(Option::<HarnessId>::None);
-        let search_query = RwSignal::new(String::new());
+        let harness_filter = RwSignal::new(
+            initial_import
+                .as_ref()
+                .and_then(|cfg| cfg.harness_filter.clone()),
+        );
+        let search_query = RwSignal::new(
+            initial_import
+                .map(|cfg| cfg.search_query)
+                .unwrap_or_default(),
+        );
         let selected = RwSignal::new(Option::<SessionKey>::None);
         let import_mode = RwSignal::new(TerminalSessionImportModeWire::Resume);
         let preview = RwSignal::new(Option::<TerminalSessionPreviewResponse>::None);
@@ -160,6 +177,7 @@ impl SessionImportState {
             harness_consent,
             sessions,
             loading,
+            has_scanned,
             importing,
             harness_filter,
             search_query,
@@ -214,6 +232,7 @@ impl SessionImportState {
                 return;
             }
             self.loading.set(false);
+            self.has_scanned.set(true);
             match result {
                 Ok(resp) => {
                     self.scan_error.set(None);
@@ -289,6 +308,12 @@ impl SessionImportState {
 
     fn wire_effects(&self) {
         let state = *self;
+        let initial_url_open = StoredValue::new(
+            state
+                .ctx
+                .url_state
+                .with_untracked(|url| url.overlays.import.is_some()),
+        );
         let open_and_project_sync = Effect::new(move |previous: Option<(bool, Option<String>)>| {
             let open = state.is_open.get();
             let current_project = state.ctx.project_id.get();
@@ -297,7 +322,14 @@ impl SessionImportState {
                     !*was_open || *prev_project != current_project
                 });
                 if changed {
-                    state.reset_sheet_state();
+                    let consume_initial = initial_url_open.get_value();
+                    if consume_initial {
+                        initial_url_open.set_value(false);
+                        state.has_scanned.set(false);
+                    } else {
+                        state.has_scanned.set(false);
+                        state.reset_sheet_state();
+                    }
                     state.trigger_scan();
                 }
             }
@@ -305,6 +337,9 @@ impl SessionImportState {
         });
 
         let keep_harness_filter_valid = Effect::new(move |_| {
+            if !state.has_scanned.get() || state.loading.get() {
+                return;
+            }
             let tabs = state.harness_tabs.get();
             let current = state.harness_filter.get_untracked();
             let reconciled = reconcile_harness_filter(current.as_ref(), &tabs);
@@ -312,6 +347,8 @@ impl SessionImportState {
                 state.harness_filter.set(reconciled);
             }
         });
+
+        state.wire_url_sync(initial_url_open);
 
         let keep_selection_valid = Effect::new(move |_| {
             let list = state.filtered.get();
@@ -372,6 +409,51 @@ impl SessionImportState {
             keep_harness_filter_valid.stop();
             keep_selection_valid.stop();
             load_preview.stop();
+        });
+    }
+
+    fn wire_url_sync(self, initial_url_open: StoredValue<bool>) {
+        let inbound_url_sync = Effect::new(move |prev: Option<Option<UrlImportOverlay>>| {
+            let current = self.ctx.url_state.with(|url| url.overlays.import.clone());
+            if prev.as_ref().is_some_and(|previous| previous != &current) {
+                if let Some(cfg) = &current {
+                    if self.harness_filter.get_untracked() != cfg.harness_filter {
+                        self.harness_filter.set(cfg.harness_filter.clone());
+                    }
+                    if self.search_query.get_untracked() != cfg.search_query {
+                        self.search_query.set(cfg.search_query.clone());
+                    }
+                    if !self.ctx.open.get_untracked() {
+                        initial_url_open.set_value(true);
+                        self.ctx.open.set(true);
+                    }
+                } else if self.ctx.open.get_untracked() {
+                    self.ctx.open.set(false);
+                }
+            }
+            current
+        });
+
+        let outbound_url_sync = Effect::new(move |prev: Option<Option<UrlImportOverlay>>| {
+            let current = self.ctx.open.get().then(|| UrlImportOverlay {
+                harness_filter: self.harness_filter.get(),
+                search_query: self.search_query.get(),
+            });
+            if prev.as_ref().is_some_and(|previous| previous != &current)
+                && self.ctx.url_state.with_untracked(|url| {
+                    url.project_id().is_some() && url.overlays.import != current
+                })
+            {
+                self.ctx
+                    .set_url_state
+                    .update(|url| url.overlays.import.clone_from(&current));
+            }
+            current
+        });
+
+        on_cleanup(move || {
+            inbound_url_sync.stop();
+            outbound_url_sync.stop();
         });
     }
 

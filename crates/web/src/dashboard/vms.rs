@@ -29,8 +29,9 @@ pub(super) const VMS_FILTER_WELL_CLS: &str = "inline-flex items-center gap-0.5 p
 pub(super) const VMS_TABLE_HEADER_CLS: &str = "hidden @[60rem]:grid @[60rem]:grid-cols-[minmax(190px,1.4fr)_minmax(175px,1.2fr)_minmax(160px,1.1fr)_minmax(150px,1fr)_172px] gap-3 px-4 py-2.5 bg-well text-[12px] font-semibold text-text-muted border-b border-divider";
 pub(super) const VMS_TABLE_ROW_CLS: &str = "grid grid-cols-1 @[60rem]:grid-cols-[minmax(190px,1.4fr)_minmax(175px,1.2fr)_minmax(160px,1.1fr)_minmax(150px,1fr)_172px] gap-x-3 gap-y-2.5 items-center px-4 py-3 max-md:px-3";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum VmFilter {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum VmFilter {
+    #[default]
     All,
     NeedsAttention,
     Healthy,

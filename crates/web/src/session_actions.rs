@@ -11,13 +11,13 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{self, ClientApiError};
 use crate::chat_role::ChatSurfaceRole;
-use crate::client_state::{ActiveTabMemory, ProjectUiState, SessionsMode};
+use crate::client_state::{ActiveTabMemory, PersistedManagerTarget, ProjectUiState, SessionsMode};
 use crate::float_convert::float_to_u16;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::sessions::{SessionEntry, SessionOwner, SessionRequest, SessionTarget};
 use crate::shell::PopoverKind;
 use crate::switcher::SwitcherDialog;
-use crate::url_state::{Stage, UrlState};
+use crate::url_state::{ChatRouteTarget, Stage, UrlState};
 
 #[derive(Clone, Copy)]
 pub struct SessionActionDeps {
@@ -133,6 +133,14 @@ pub fn open_project_sessions_in_saved_mode(
     open_project_sessions_with_mode(url_state, project_id, &saved, saved.sessions_mode(), tabs);
 }
 
+fn persisted_to_chat_route(target: PersistedManagerTarget) -> ChatRouteTarget {
+    match target {
+        PersistedManagerTarget::Latest => ChatRouteTarget::Latest,
+        PersistedManagerTarget::Selected(cid) => ChatRouteTarget::Selected(cid),
+        PersistedManagerTarget::NewChat => ChatRouteTarget::NewChat,
+    }
+}
+
 fn open_project_sessions_with_mode(
     url_state: &mut UrlState,
     project_id: String,
@@ -146,8 +154,9 @@ fn open_project_sessions_with_mode(
             url_state.open_project_terminal(project_id, fallback_tab);
         }
         SessionsMode::Chat => {
-            let saved_conv_id = saved.chat_conversation_id(ChatSurfaceRole::CodingSession);
-            url_state.open_project_headless_chat(project_id, saved_conv_id);
+            let saved_target =
+                persisted_to_chat_route(saved.chat_target(ChatSurfaceRole::CodingSession));
+            url_state.open_project_headless_chat_target(project_id, saved_target);
         }
     }
 }
@@ -168,7 +177,12 @@ pub fn build_select_project_callback(deps: SessionActionDeps) -> Callback<String
                         tabs,
                     );
                 }
-                Stage::Manager | Stage::Board | Stage::Supervision => {
+                Stage::Manager => {
+                    let saved_target =
+                        persisted_to_chat_route(saved.chat_target(ChatSurfaceRole::Manager));
+                    current.open_project_manager_chat(project_id, saved_target);
+                }
+                Stage::Board | Stage::Supervision => {
                     current.enter_project_stage(project_id, stage);
                 }
             });

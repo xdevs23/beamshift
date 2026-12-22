@@ -19,7 +19,9 @@ use crate::board_state::{
     find_milestone, find_task,
 };
 use crate::board_task_type::TypeFilter;
-use crate::url_state::{BoardItem, Stage, UrlState};
+use crate::url_state::{
+    BoardItem, Stage, UrlDraftOverlay, UrlSidepaneOverlay, UrlState, sync_signal_with_url,
+};
 
 pub use state::SidepaneTab;
 use state::{SidepaneTabsState, TabDisplay, build_instant_create_task_request};
@@ -60,8 +62,42 @@ impl SidepaneCtx {
         set_url_state: WriteSignal<UrlState>,
         show_toast: Callback<(String, bool)>,
     ) -> Self {
+        let (initial_state, initial_draft, initial_type_filter) =
+            url_state.with_untracked(|state| {
+                let mut tabs_state = if state.overlays.sidepane.is_empty() {
+                    SidepaneTabsState::default()
+                } else {
+                    SidepaneTabsState {
+                        tabs: state.overlays.sidepane.tabs.clone(),
+                        active: state
+                            .overlays
+                            .sidepane
+                            .active
+                            .clone()
+                            .or_else(|| state.overlays.sidepane.tabs.first().cloned()),
+                        preview_tab: None,
+                        open: state.overlays.sidepane.open,
+                    }
+                };
+                if state.stage() == Stage::Board
+                    && let (Some(pid), Some(item)) = (state.project_id(), state.board_item())
+                {
+                    let tab = SidepaneTab::from_board_item(pid, item);
+                    if !tabs_state.contains(&tab) {
+                        drop(tabs_state.open_preview_tab(tab));
+                    } else if tabs_state.open {
+                        tabs_state.active = Some(tab);
+                    }
+                }
+                let draft = state
+                    .overlays
+                    .draft
+                    .as_ref()
+                    .map(|item| (item.project_id.clone(), item.draft_id));
+                (tabs_state, draft, state.overlays.board_view.task_type)
+            });
         Self {
-            state: RwSignal::new(SidepaneTabsState::default()),
+            state: RwSignal::new(initial_state),
             board_cache,
             projects,
             active_project_id,
@@ -69,8 +105,8 @@ impl SidepaneCtx {
             set_url_state,
             show_toast,
             creating_task: RwSignal::new(false),
-            active_draft: RwSignal::new(None),
-            active_type_filter: RwSignal::new(TypeFilter::All),
+            active_draft: RwSignal::new(initial_draft),
+            active_type_filter: RwSignal::new(initial_type_filter),
             menu: RwSignal::new(BoardMenu::None),
             live_titles: RwSignal::new(HashMap::new()),
             saving_tabs: RwSignal::new(HashSet::new()),
@@ -85,6 +121,11 @@ impl SidepaneCtx {
             self.state.with(|state| {
                 for tab in &state.tabs {
                     ids.extend(std::iter::once(tab.project_id().to_owned()));
+                }
+            });
+            self.active_draft.with(|draft| {
+                if let Some((pid, _)) = draft {
+                    ids.extend(std::iter::once(pid.clone()));
                 }
             });
             ids.into_iter().collect()
@@ -708,7 +749,82 @@ pub fn setup_sidepane_url_sync(sidepane: SidepaneCtx) {
         sync_sidepane_with_url(sidepane, previous.as_ref(), &current);
         current
     });
-    on_cleanup(move || url_sync.stop());
+
+    let sidepane_inbound = Effect::new(move |prev: Option<UrlSidepaneOverlay>| {
+        let current = sidepane
+            .url_state
+            .with(|state| state.overlays.sidepane.clone());
+        if prev.as_ref().is_some_and(|previous| previous != &current) {
+            let has_board_item = sidepane.url_state.with_untracked(|state| {
+                state.stage() == Stage::Board && state.board_item().is_some()
+            });
+            if !(current.is_empty() && has_board_item) {
+                let differs = sidepane.state.with_untracked(|existing| {
+                    existing.open != current.open
+                        || existing.tabs != current.tabs
+                        || existing.active != current.active
+                });
+                if differs {
+                    sidepane.state.update(|existing| {
+                        existing.open = current.open;
+                        existing.tabs.clone_from(&current.tabs);
+                        existing.active = current
+                            .active
+                            .clone()
+                            .or_else(|| current.tabs.first().cloned());
+                        if let Some(preview) = existing.preview_tab.as_ref()
+                            && !existing.tabs.contains(preview)
+                        {
+                            existing.preview_tab = None;
+                        }
+                    });
+                }
+            }
+        }
+        current
+    });
+
+    let sidepane_outbound = Effect::new(move |prev: Option<UrlSidepaneOverlay>| {
+        let current = sidepane.state.with(|state| UrlSidepaneOverlay {
+            open: state.open,
+            tabs: state.tabs.clone(),
+            active: state.active.clone(),
+        });
+        if prev.as_ref().is_some_and(|previous| previous != &current)
+            && sidepane
+                .url_state
+                .with_untracked(|url| url.overlays.sidepane != current)
+        {
+            sidepane
+                .set_url_state
+                .update(|url| url.overlays.sidepane.clone_from(&current));
+        }
+        current
+    });
+
+    sync_signal_with_url(
+        sidepane.active_draft,
+        sidepane.url_state,
+        sidepane.set_url_state,
+        |url| {
+            url.overlays
+                .draft
+                .as_ref()
+                .map(|draft| (draft.project_id.clone(), draft.draft_id))
+        },
+        |url, next| {
+            url.overlays.draft = next.map(|(project_id, draft_id)| UrlDraftOverlay {
+                project_id,
+                draft_id,
+            });
+        },
+    );
+
+    on_cleanup(move || {
+        url_sync.stop();
+        sidepane_inbound.stop();
+        sidepane_outbound.stop();
+    });
 }
 
 #[cfg(test)]

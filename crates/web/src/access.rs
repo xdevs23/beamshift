@@ -11,6 +11,8 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{self, ClientApiError};
 use crate::server_identity::{HTTP_FORBIDDEN, HTTP_UNAUTHORIZED, reload_for_revoked_session};
+use crate::settings::SettingsSection;
+use crate::supervision::SupervisionFilter;
 use crate::url_state::{SheetView, Stage, UrlState, WorkspaceTarget};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -666,7 +668,83 @@ impl ResolvedAccess {
             }
         }
 
+        if self.reconcile_overlays_for_access(&mut next) {
+            changed = true;
+        }
+
         changed.then_some(next)
+    }
+
+    fn reconcile_overlays_for_access(&self, next: &mut UrlState) -> bool {
+        let mut changed = false;
+
+        if next.overlays.approvals.is_some() && !self.can_host_commands_read() {
+            next.overlays.approvals = None;
+            changed = true;
+        }
+        if next.overlays.unlock.is_some() && !self.can_host_harnesses_manage() {
+            next.overlays.unlock = None;
+            changed = true;
+        }
+        if next.overlays.supervision.filter == SupervisionFilter::Approvals
+            && !self.can_host_commands_read()
+        {
+            next.overlays.supervision.filter = SupervisionFilter::All;
+            changed = true;
+        }
+        if let Some(settings) = next.overlays.settings.as_mut() {
+            let permitted = match settings.section {
+                SettingsSection::Roles => self.can_access_roles_read(),
+                SettingsSection::Links => self.can_access_links_read(),
+                SettingsSection::Appearance => true,
+                SettingsSection::Harnesses => self.can_host_harnesses_manage(),
+            };
+            if !permitted {
+                settings.section = SettingsSection::Appearance;
+                settings.selected_item_id = None;
+                changed = true;
+            }
+        }
+        if next.overlays.git.is_some() {
+            let can_git = next
+                .project_id()
+                .is_some_and(|pid| self.can_project_files_read(pid));
+            if !can_git {
+                next.overlays.git = None;
+                changed = true;
+            }
+        }
+        if let Some(draft) = next.overlays.draft.as_ref()
+            && !self.can_project_board_read(&draft.project_id)
+        {
+            next.overlays.draft = None;
+            changed = true;
+        }
+        if !next.overlays.sidepane.is_empty() {
+            let before_len = next.overlays.sidepane.tabs.len();
+            next.overlays
+                .sidepane
+                .tabs
+                .retain(|tab| self.can_project_board_read(tab.project_id()));
+            if next.overlays.sidepane.tabs.len() != before_len {
+                changed = true;
+            }
+            if let Some(active) = next.overlays.sidepane.active.as_ref()
+                && !next.overlays.sidepane.tabs.contains(active)
+            {
+                next.overlays.sidepane.active = next.overlays.sidepane.tabs.first().cloned();
+                changed = true;
+            }
+            if next.overlays.sidepane.tabs.is_empty()
+                && next.overlays.sidepane.open
+                && !self.can_any_project(&["project", "board"], "read")
+            {
+                next.overlays.sidepane.open = false;
+                changed = true;
+            }
+        }
+
+        changed
     }
 }
 

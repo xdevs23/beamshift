@@ -23,11 +23,13 @@ use crate::icons::IconClose;
 use crate::project_create_fields::ProjectCreateDraft;
 use crate::spinner::Spinner;
 use crate::styles::{BTN, BTN_PRIMARY, ICON_BTN};
+use crate::url_state::{UrlState, UrlTransferOverlay};
 
 pub(super) use self::a11y::focus_manager_post_transfer;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TransferMode {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TransferMode {
+    #[default]
     Move,
     Fork,
 }
@@ -54,8 +56,9 @@ pub(super) struct TransferCompleted {
     pub should_navigate: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DestinationKind {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DestinationKind {
+    #[default]
     Existing,
     NewProject,
 }
@@ -72,11 +75,15 @@ pub(super) struct TransferFormState {
 }
 
 impl TransferFormState {
-    fn new() -> Self {
+    fn from_url(initial: Option<&UrlTransferOverlay>) -> Self {
         Self {
-            mode: RwSignal::new(TransferMode::Move),
-            destination: RwSignal::new(DestinationKind::Existing),
-            selected_project_id: RwSignal::new(None),
+            mode: RwSignal::new(initial.map_or(TransferMode::Move, |item| item.mode)),
+            destination: RwSignal::new(
+                initial.map_or(DestinationKind::Existing, |item| item.destination),
+            ),
+            selected_project_id: RwSignal::new(
+                initial.and_then(|item| item.target_project_id.clone()),
+            ),
             new_project: RwSignal::new(ProjectCreateDraft::default()),
             form_error: RwSignal::new(None),
             submitting: RwSignal::new(false),
@@ -143,6 +150,8 @@ pub(super) fn filter_target_projects(
 #[derive(Clone, Copy)]
 pub(super) struct TransferModalCtx {
     pub modal_conv_id: RwSignal<Option<i64>>,
+    pub url_state: ReadSignal<UrlState>,
+    pub set_url_state: WriteSignal<UrlState>,
     pub source_project_id: Memo<String>,
     pub projects: Memo<Vec<ProjectRecord>>,
     pub transferring_targets: RwSignal<HashSet<(String, i64)>>,
@@ -183,10 +192,12 @@ fn wire_transfer_modal_effects(deps: TransferEffectsDeps) {
         let current = ctx.modal_conv_id.get();
         if current.is_some() && prev.flatten() != current {
             return_focus.set_value(capture_active_html_element());
-            let pid = ctx.source_project_id.get_untracked();
-            let allow_create = can_create_project.get_untracked();
-            ctx.projects
-                .with_untracked(|list| st.reset_for_open(list, &pid, allow_create));
+            if prev.is_some() {
+                let pid = ctx.source_project_id.get_untracked();
+                let allow_create = can_create_project.get_untracked();
+                ctx.projects
+                    .with_untracked(|list| st.reset_for_open(list, &pid, allow_create));
+            }
             request_animation_frame(move || {
                 if let Some(button) = move_btn_ref.try_get_untracked().flatten() {
                     let html_el: &HtmlElement = button.as_ref();
@@ -203,6 +214,9 @@ fn wire_transfer_modal_effects(deps: TransferEffectsDeps) {
 
     let reconcile_selection = Effect::new(move |_| {
         if ctx.modal_conv_id.get().is_none() {
+            return;
+        }
+        if ctx.projects.with(Vec::is_empty) {
             return;
         }
         let allow_create = can_create_project.get();
@@ -228,6 +242,8 @@ fn wire_transfer_modal_effects(deps: TransferEffectsDeps) {
         }
     });
 
+    wire_transfer_url_sync(ctx, st);
+
     on_cleanup(move || {
         on_open_effect.stop();
         reconcile_selection.stop();
@@ -235,11 +251,70 @@ fn wire_transfer_modal_effects(deps: TransferEffectsDeps) {
     });
 }
 
+fn wire_transfer_url_sync(ctx: TransferModalCtx, st: TransferFormState) {
+    let inbound_url_sync = Effect::new(move |prev: Option<Option<UrlTransferOverlay>>| {
+        let current = ctx.url_state.with(|state| state.overlays.transfer.clone());
+        if prev.as_ref().is_some_and(|previous| previous != &current) {
+            if let Some(overlay) = &current {
+                if ctx.modal_conv_id.get_untracked() != Some(overlay.conversation_id) {
+                    ctx.modal_conv_id.set(Some(overlay.conversation_id));
+                }
+                if st.mode.get_untracked() != overlay.mode {
+                    st.mode.set(overlay.mode);
+                }
+                if st.destination.get_untracked() != overlay.destination {
+                    st.destination.set(overlay.destination);
+                }
+                if st.selected_project_id.get_untracked() != overlay.target_project_id {
+                    st.selected_project_id
+                        .set(overlay.target_project_id.clone());
+                }
+            } else if ctx.modal_conv_id.get_untracked().is_some() {
+                ctx.modal_conv_id.set(None);
+            }
+        }
+        current
+    });
+
+    let outbound_url_sync = Effect::new(move |prev: Option<Option<UrlTransferOverlay>>| {
+        let current = ctx.modal_conv_id.get().map(|conversation_id| {
+            let destination = st.destination.get();
+            let target_project_id = if destination == DestinationKind::Existing {
+                st.selected_project_id.get()
+            } else {
+                None
+            };
+            UrlTransferOverlay {
+                conversation_id,
+                mode: st.mode.get(),
+                destination,
+                target_project_id,
+            }
+        });
+        if prev.as_ref().is_some_and(|previous| previous != &current)
+            && ctx
+                .url_state
+                .with_untracked(|state| state.overlays.transfer != current)
+        {
+            ctx.set_url_state
+                .update(|state| state.overlays.transfer.clone_from(&current));
+        }
+        current
+    });
+
+    on_cleanup(move || {
+        inbound_url_sync.stop();
+        outbound_url_sync.stop();
+    });
+}
+
 #[component]
 pub(super) fn ConversationTransferModal(ctx: TransferModalCtx) -> impl IntoView {
     let access = expect_context::<AccessCtx>();
     let can_create_project = Memo::new(move |_| access.can_projects_create());
-    let st = TransferFormState::new();
+    let st = ctx
+        .url_state
+        .with_untracked(|state| TransferFormState::from_url(state.overlays.transfer.as_ref()));
     let dialog_ref = NodeRef::<Div>::new();
     let move_btn_ref = NodeRef::<Button>::new();
     let return_focus = StoredValue::new_local(Option::<HtmlElement>::None);

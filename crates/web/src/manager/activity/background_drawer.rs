@@ -108,6 +108,7 @@ fn BackgroundDrawerBody(active_task: Memo<Option<ActivityBackgroundTask>>) -> im
 pub fn BackgroundTaskDrawer(
     inspected_id: RwSignal<Option<String>>,
     tasks: Memo<Vec<ActivityBackgroundTask>>,
+    snapshot_loaded: Memo<bool>,
     now_ms: ReadSignal<i64>,
 ) -> impl IntoView {
     let dialog_ref = NodeRef::<html::Aside>::new();
@@ -123,6 +124,9 @@ pub fn BackgroundTaskDrawer(
     });
 
     let close_when_missing = Effect::new(move |_| {
+        if !snapshot_loaded.get() {
+            return;
+        }
         let Some(target_id) = inspected_id.get() else {
             return;
         };

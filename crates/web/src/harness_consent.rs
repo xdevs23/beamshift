@@ -13,6 +13,7 @@ use crate::api::{self, ClientApiError};
 use crate::board_draft_modal::focus_element;
 use crate::icons::IconLock;
 use crate::styles::{BTN, BTN_PRIMARY};
+use crate::url_state::UrlState;
 
 #[derive(Clone)]
 pub struct PendingUnlock {
@@ -30,6 +31,8 @@ struct HarnessConsentInner {
     return_focus: StoredValue<Option<web_sys::HtmlElement>, LocalStorage>,
     set_catalog_rev: WriteSignal<u64>,
     show_toast: Callback<(String, bool)>,
+    url_state: ReadSignal<UrlState>,
+    set_url_state: WriteSignal<UrlState>,
 }
 
 #[derive(Clone, Copy)]
@@ -41,6 +44,8 @@ impl HarnessConsentCtx {
         access: AccessCtx,
         set_catalog_rev: WriteSignal<u64>,
         show_toast: Callback<(String, bool)>,
+        url_state: ReadSignal<UrlState>,
+        set_url_state: WriteSignal<UrlState>,
     ) -> Self {
         Self(StoredValue::new_local(HarnessConsentInner {
             access,
@@ -51,6 +56,8 @@ impl HarnessConsentCtx {
             return_focus: StoredValue::new_local(None),
             set_catalog_rev,
             show_toast,
+            url_state,
+            set_url_state,
         }))
     }
 
@@ -358,7 +365,69 @@ pub fn setup_harness_consent_loader(catalog_rev: ReadSignal<u64>, ctx: HarnessCo
             }
         });
     });
-    on_cleanup(move || loader.stop());
+
+    let inner = ctx.inner();
+    let hydrate_and_inbound = Effect::new(move |_| {
+        let wanted = inner.url_state.with(|state| state.overlays.unlock.clone());
+        let consent_ready = inner.loaded.get();
+        let access_loaded = inner.access.is_loaded();
+        if !consent_ready || !access_loaded {
+            return;
+        }
+        let current = inner
+            .pending_unlock
+            .with_untracked(|slot| slot.as_ref().map(|item| item.harness.clone()));
+        match wanted {
+            Some(harness) => {
+                if current.as_ref() == Some(&harness) {
+                    return;
+                }
+                let can_manage = inner
+                    .access
+                    .with_resolved_untracked(ResolvedAccess::can_host_harnesses_manage)
+                    .unwrap_or(false);
+                let allowed_open = can_manage
+                    && inner
+                        .entries
+                        .with_untracked(|list| decide_unlock(true, list, &harness))
+                        == UnlockDecision::OpenDialog;
+                if allowed_open {
+                    ctx.open_unlock_dialog(harness, None);
+                } else {
+                    inner
+                        .set_url_state
+                        .update(|state| state.overlays.unlock = None);
+                }
+            }
+            None => {
+                if current.is_some() && !inner.submitting.get_untracked() {
+                    inner.pending_unlock.set(None);
+                }
+            }
+        }
+    });
+
+    let outbound_sync = Effect::new(move |prev: Option<Option<HarnessId>>| {
+        let current = inner
+            .pending_unlock
+            .with(|slot| slot.as_ref().map(|item| item.harness.clone()));
+        if prev.as_ref().is_some_and(|previous| previous != &current)
+            && inner
+                .url_state
+                .with_untracked(|state| state.overlays.unlock != current)
+        {
+            inner
+                .set_url_state
+                .update(|state| state.overlays.unlock.clone_from(&current));
+        }
+        current
+    });
+
+    on_cleanup(move || {
+        loader.stop();
+        hydrate_and_inbound.stop();
+        outbound_sync.stop();
+    });
 }
 
 #[component]

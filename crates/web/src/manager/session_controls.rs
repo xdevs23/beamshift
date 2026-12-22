@@ -11,7 +11,7 @@ use crate::manager::pickers::attach_window_escape;
 use crate::project_display::{default_project_worktree, worktree_branch_label};
 use crate::spinner::Spinner;
 use crate::styles::{FIELD, POP_SHEET};
-use crate::url_state::UrlState;
+use crate::url_state::{ChatRouteTarget, UrlState};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum WorktreeChoice {
@@ -77,7 +77,7 @@ impl HeadlessChatLaunchCtx {
         self.on_close_overlays.run(());
         self.set_url_state.update(|current| {
             current.close_sheet();
-            current.open_project_headless_chat(project_id.clone(), None);
+            current.open_project_headless_chat_target(project_id.clone(), ChatRouteTarget::NewChat);
         });
         self.pending.set(Some(HeadlessChatLaunchRequest {
             project_id,

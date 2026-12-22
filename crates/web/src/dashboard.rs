@@ -14,15 +14,18 @@ use std::collections::HashSet;
 
 use beamshift_contracts::VitalsSourceWire;
 use leptos::{ev, html, prelude::*};
-use web_sys::KeyboardEvent;
+use web_sys::{Element, KeyboardEvent};
 
 use crate::host_commands::HostCommandsCtx;
 use crate::icons::{IconAlertCircle, IconPause, IconPlay, IconRefreshCw};
+use crate::scroll_restore::setup_scroll_restore;
 use crate::session_actions::SessionActionDeps;
 use crate::sessions::{SessionOwner, SessionRequest};
 use crate::styles::{BTN, DOT_LIVE, DOT_OFF, DOT_WARN, STAGE_CARD, STAGE_ICON_BOX};
 use crate::theme::ThemeMode;
-use crate::url_state::Stage;
+use crate::url_state::{
+    Stage, normalize_expanded_vm_ids, sync_hash_set_with_url, sync_signal_with_url,
+};
 
 use attention::WorkspaceAttentionStrip;
 use skeleton::DashboardSkeleton;
@@ -30,7 +33,8 @@ use stream::{
     DashboardSignals, DashboardSink, DashboardStreamHandle, StreamStatus, refresh_without_socket,
 };
 use vitals::{HostSystemPillBar, HostVitalsGrid};
-use vms::{RunningVmsSection, VmFilter, VmJumpAction};
+pub(crate) use vms::VmFilter;
+use vms::{RunningVmsSection, VmJumpAction};
 
 #[derive(Clone, Copy)]
 pub struct DashboardDeps {
@@ -51,17 +55,70 @@ struct StreamControls {
     trigger_refresh: Callback<()>,
 }
 
+fn setup_dashboard_url_and_scroll(
+    deps: DashboardDeps,
+    sink: DashboardSink,
+    main_ref: NodeRef<html::Main>,
+) -> (
+    RwSignal<HashSet<String>>,
+    RwSignal<VmFilter>,
+    crate::scroll_restore::ScrollRestoreHandle,
+) {
+    let initial_dashboard = deps
+        .session_deps
+        .url_state
+        .with_untracked(|state| state.overlays.dashboard.clone());
+    let expanded_ids = RwSignal::new(
+        initial_dashboard
+            .expanded_vm_ids
+            .into_iter()
+            .collect::<HashSet<String>>(),
+    );
+    let vm_filter = RwSignal::new(initial_dashboard.vm_filter);
+    sync_signal_with_url(
+        vm_filter,
+        deps.session_deps.url_state,
+        deps.session_deps.set_url_state,
+        |state| state.overlays.dashboard.vm_filter,
+        |state, next| state.overlays.dashboard.vm_filter = next,
+    );
+    sync_hash_set_with_url(
+        expanded_ids,
+        deps.session_deps.url_state,
+        deps.session_deps.set_url_state,
+        |state| state.overlays.dashboard.expanded_vm_ids.clone(),
+        |state, next| state.overlays.dashboard.expanded_vm_ids = next,
+        normalize_expanded_vm_ids,
+    );
+    let scroll_key = Memo::new(|_| Some(String::from("dashboard")));
+    let scroll_ready = Memo::new(move |_| sink.loaded.with(Option::is_some));
+    let scroll_restore = setup_scroll_restore(
+        Callback::new(move |()| {
+            main_ref.try_get_untracked().flatten().map(|el| -> Element {
+                let elem: &Element = el.as_ref();
+                elem.clone()
+            })
+        }),
+        scroll_key,
+        scroll_ready,
+        false,
+        None,
+    );
+    (expanded_ids, vm_filter, scroll_restore)
+}
+
 #[component]
 pub fn DashboardStage(deps: DashboardDeps) -> impl IntoView {
     let sink = DashboardSink::new();
     let status = RwSignal::new(StreamStatus::Connecting);
     let paused = RwSignal::new(false);
     let refreshing = RwSignal::new(false);
-    let expanded_ids = RwSignal::new(HashSet::<String>::new());
     let armed_stop = RwSignal::new(Option::<String>::None);
-    let vm_filter = RwSignal::new(VmFilter::All);
+    let main_ref = NodeRef::<html::Main>::new();
     let vms_section_ref = NodeRef::<html::Section>::new();
     let opened_popover = StoredValue::new_local(false);
+    let (expanded_ids, vm_filter, scroll_restore) =
+        setup_dashboard_url_and_scroll(deps, sink, main_ref);
 
     let controls = setup_stream_controls(
         sink,
@@ -99,7 +156,12 @@ pub fn DashboardStage(deps: DashboardDeps) -> impl IntoView {
 
     view! {
         <main
+            node_ref=main_ref
             class="fixed inset-0 z-[1] overflow-y-auto overflow-x-hidden px-6 pt-20 @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+9px)] pb-20 max-md:px-3 max-md:pb-7"
+            on:wheel=move |_| scroll_restore.on_user_interact()
+            on:touchstart=move |_| scroll_restore.on_user_interact()
+            on:pointerdown=move |_| scroll_restore.on_user_interact()
+            on:scroll=move |_| scroll_restore.on_scroll()
             on:click=move |_| {
                 if armed_stop.with_untracked(Option::is_some) {
                     armed_stop.set(None);

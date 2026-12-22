@@ -1615,6 +1615,194 @@ font.save(sys.argv[2])
             mkdir -p "$out"
           '';
         };
+
+      visualHarnessVendorFor = pkgs: pkgs.rustPlatform.importCargoLock {
+        lockFile = ./tools/visual-harness/Cargo.lock;
+      };
+
+      visualHarnessCargoConfigFor = pkgs: (pkgs.formats.toml { }).generate "beamshift-vh-cargo-config.toml" {
+        source.crates-io.replace-with = "vendored-sources";
+        source.vendored-sources.directory = "${visualHarnessVendorFor pkgs}";
+      };
+
+      visualHarnessSrcFor = pkgs:
+        let
+          fs = pkgs.lib.fileset;
+          realSrc = fs.toSource {
+            root = ./.;
+            fileset = fs.unions [
+              ./Cargo.toml
+              ./crates/contracts
+              ./tools/visual-harness
+            ];
+          };
+          stubMembers = builtins.filter (c: c != "contracts") workspaceCrates;
+        in
+        pkgs.runCommand "beamshift-visual-harness-src" { } (''
+          mkdir -p "$out/crates" "$out/tools"
+          cp ${realSrc}/Cargo.toml "$out/Cargo.toml"
+          cp -r ${realSrc}/crates/contracts "$out/crates/contracts"
+          cp -r ${realSrc}/tools/visual-harness "$out/tools/visual-harness"
+        '' + pkgs.lib.concatMapStrings writeStubCrate stubMembers);
+
+      visualHarnessBinFor = pkgs:
+        let
+          vhSrc = visualHarnessSrcFor pkgs;
+          vhCargoConfig = visualHarnessCargoConfigFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "beamshift-visual-harness-bin";
+          version = "0.1.0";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+          ];
+          configurePhase = ''
+            mkdir -p /build/cargo-home /build/src
+            cp "${vhCargoConfig}" /build/cargo-home/config.toml
+            cp -r "${vhSrc}/." /build/src/
+            chmod -R u+w /build/src
+            cd /build/src
+          '';
+          buildPhase = ''
+            runHook preBuild
+            cargo build --manifest-path tools/visual-harness/Cargo.toml --offline --frozen --release
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            install -Dm 755 /build/target/release/visual-harness "$out/bin/visual-harness-bin"
+            runHook postInstall
+          '';
+        };
+
+      visualHarnessCheckFor = pkgs:
+        let
+          vhSrc = visualHarnessSrcFor pkgs;
+          vhCargoConfig = visualHarnessCargoConfigFor pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          name = "beamshift-check-visual-harness";
+          dontUnpack = true;
+          CARGO_HOME = "/build/cargo-home";
+          CARGO_TARGET_DIR = "/build/target";
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.clippy
+            pkgs.rustfmt
+          ];
+          configurePhase = ''
+            mkdir -p /build/cargo-home /build/src
+            cp "${vhCargoConfig}" /build/cargo-home/config.toml
+            cp -r "${vhSrc}/." /build/src/
+            chmod -R u+w /build/src
+            cd /build/src
+          '';
+          buildPhase = ''
+            runHook preBuild
+            cargo fmt --manifest-path tools/visual-harness/Cargo.toml --check
+            cargo clippy --manifest-path tools/visual-harness/Cargo.toml --offline --frozen --all-targets -- -D warnings
+            runHook postBuild
+          '';
+          installPhase = ''
+            mkdir -p "$out"
+          '';
+        };
+
+      visualHarnessFor = system: pkgs:
+        let
+          vhBin = visualHarnessBinFor pkgs;
+          beamshiftWeb = beamshiftWebFor pkgs;
+          beamshiftFonts = beamshiftFontsFor pkgs;
+          lockedFontconfig = pkgs.makeFontsConf {
+            fontDirectories = [
+              pkgs.dejavu_fonts
+              pkgs.liberation_ttf
+            ];
+          };
+          lockedPath = pkgs.lib.makeBinPath [
+            pkgs.git
+            pkgs.gnutar
+            pkgs.coreutils
+            pkgs.nix
+          ];
+        in
+        pkgs.writeShellApplication {
+          name = "visual-harness";
+          runtimeInputs = [ pkgs.coreutils ];
+          text = ''
+            umask 077
+
+            if [ ! -f "$PWD/tools/visual-harness/Cargo.toml" ]; then
+              echo "visual-harness must run from repository root containing tools/visual-harness/Cargo.toml (current directory: $PWD)" >&2
+              exit 1
+            fi
+
+            scratch_base="''${BEAMSHIFT_VH_SCRATCH_BASE:-/tmp}"
+            if [ ! -d "$scratch_base" ]; then
+              echo "BEAMSHIFT_VH_SCRATCH_BASE directory does not exist: $scratch_base" >&2
+              exit 1
+            fi
+
+            scratch_dir="$(mktemp -d "''${scratch_base%/}/bvh.XXXXXX")"
+            chmod 700 -- "$scratch_dir"
+
+            trap 'if [ -n "''${scratch_dir-}" ] && [ -d "$scratch_dir" ]; then rm -rf -- "$scratch_dir"; fi' EXIT
+
+            scratch_bytes="$(LC_ALL=C printf '%s' "$scratch_dir" | wc -c)"
+            if [ "$scratch_bytes" -gt 61 ]; then
+              echo "scratch directory path $scratch_dir is $scratch_bytes bytes, exceeding the 61-byte Chromium socket limit; override base directory with BEAMSHIFT_VH_SCRATCH_BASE" >&2
+              exit 1
+            fi
+
+            private_home="$scratch_dir/h"
+            xdg_cache="$scratch_dir/xc"
+            xdg_config="$scratch_dir/xg"
+            xdg_data="$scratch_dir/xd"
+            mkdir -m 700 -- "$private_home" "$xdg_cache" "$xdg_config" "$xdg_data"
+
+            child_pid=""
+            trap 'if [ -n "$child_pid" ]; then kill -s INT "$child_pid" 2>/dev/null || true; fi' INT
+            trap 'if [ -n "$child_pid" ]; then kill -s TERM "$child_pid" 2>/dev/null || true; fi' TERM
+
+            env -i \
+              PATH="${lockedPath}" \
+              HOME="$private_home" \
+              XDG_CACHE_HOME="$xdg_cache" \
+              XDG_CONFIG_HOME="$xdg_config" \
+              XDG_DATA_HOME="$xdg_data" \
+              TMPDIR="$scratch_dir" \
+              FONTCONFIG_FILE="${lockedFontconfig}" \
+              BEAMSHIFT_VH_LAUNCHER=1 \
+              BEAMSHIFT_VH_CHROMIUM="${pkgs.chromium}/bin/chromium" \
+              BEAMSHIFT_VH_FONTCONFIG_FILE="${lockedFontconfig}" \
+              BEAMSHIFT_VH_WEB_DIST="${beamshiftWeb}" \
+              BEAMSHIFT_VH_FONTS_DIR="${beamshiftFonts}" \
+              BEAMSHIFT_VH_SYSTEM="${system}" \
+              BEAMSHIFT_VH_SCRATCH_DIR="$scratch_dir" \
+              "${vhBin}/bin/visual-harness-bin" "$@" &
+            child_pid=$!
+
+            rc=0
+            while :; do
+              if wait "$child_pid"; then
+                rc=0
+                break
+              else
+                rc=$?
+                if [ "$rc" -gt 128 ] && kill -0 "$child_pid" 2>/dev/null; then
+                  continue
+                fi
+                break
+              fi
+            done
+            exit "$rc"
+          '';
+        };
     in
     {
       packages = nixpkgs.lib.genAttrs systems (system:
@@ -1642,6 +1830,8 @@ font.save(sys.argv[2])
           beamshift-web = beamshiftWebFor pkgs;
           beamshift-agentd = beamshiftAgentdFor pkgs;
           beamshift-clipboard-shim = beamshiftClipboardShimFor pkgs;
+        } // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          visual-harness = visualHarnessFor system pkgs;
         } // nixpkgs.lib.optionalAttrs (builtins.hasAttr system agentic-vm.lib.perSystem) {
           beamshift-harness-manifest = hostHarnessManifestFor system pkgs;
           beamshift-vm = beamshiftVmFor system pkgs;
@@ -1662,6 +1852,12 @@ font.save(sys.argv[2])
             program = "${server}/bin/beamshift-authorize";
             meta.description = "Generate a one-time Beamshift browser access link";
           };
+        } // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          visual-harness = {
+            type = "app";
+            program = "${self.packages.${system}.visual-harness}/bin/visual-harness";
+            meta.description = "Beamshift visual verification harness";
+          };
         });
       checks = nixpkgs.lib.genAttrs systems (system:
         let
@@ -1671,12 +1867,14 @@ font.save(sys.argv[2])
           clippyWorkspace = beamshiftClippyWorkspaceCheckFor pkgs;
           test = beamshiftTestCheckFor pkgs;
           noHandDrawnSvgIcons = noHandDrawnSvgIconsCheckFor pkgs;
+          visualHarness = visualHarnessCheckFor pkgs;
         in
         {
           inherit fmt test;
           clippy-web = clippyWeb;
           clippy-workspace = clippyWorkspace;
           no-hand-drawn-svg-icons = noHandDrawnSvgIcons;
+          visual-harness = visualHarness;
           default = pkgs.runCommand "beamshift-check" { } ''
             mkdir -p "$out"
             ln -s "${fmt}" "$out/fmt"
@@ -1684,6 +1882,7 @@ font.save(sys.argv[2])
             ln -s "${clippyWorkspace}" "$out/clippy-workspace"
             ln -s "${test}" "$out/test"
             ln -s "${noHandDrawnSvgIcons}" "$out/no-hand-drawn-svg-icons"
+            ln -s "${visualHarness}" "$out/visual-harness"
           '';
         });
       devShells = nixpkgs.lib.genAttrs systems (system:

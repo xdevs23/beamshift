@@ -9,11 +9,12 @@ use crate::icons::{IconBrain, IconChevronRight};
 use crate::manager::chain_summary::{CollapsibleTool, CollapsibleToolKind, plural};
 use crate::manager::time_format::format_measured_duration_ms;
 use crate::manager::tool_view::{
-    AbsorbedWorkingMemos, ChainStableId, ExpandKey, InlineWorkingStatus, ShimmerPace,
-    ThinkingStableId, ToolExecution, ToolRunStatus, ToolStableId, aria_expanded_str, is_expanded,
+    AbsorbedWorkingMemos, ChainStableId, ExpandKey, InlineWorkingStatus, ThinkingStableId,
+    ToolExecution, ToolRunStatus, ToolStableId, aria_expanded_str, is_expanded,
     render_absorbed_working_sr_status, rotating_chevron_class, spine_item_class, spine_status_node,
     toggle_expand, toggle_standalone_expand,
 };
+use crate::shimmer::{ShimmerLine, ShimmerMode, ShimmerSegment};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ThinkingStep {
@@ -410,50 +411,56 @@ fn resolve_thinking_chain_header(
     }
 }
 
-fn thinking_header_title_class(active: bool, chain_size: bool) -> String {
-    let size_cls = if chain_size {
-        "text-[13px] tabular-nums"
+fn thinking_header_shimmer_parts(
+    presentation: &ThinkingHeaderPresentation,
+    chain_size: bool,
+) -> (ShimmerMode, Vec<ShimmerSegment>, String) {
+    let mode = if presentation.active {
+        ShimmerMode::Calm
     } else {
-        "text-[13.5px]"
+        ShimmerMode::None
     };
-    if active {
-        format!(
-            "{size_cls} font-medium whitespace-nowrap min-w-0 truncate flex-[0_1_auto] {}",
-            ShimmerPace::Calm.text_class()
-        )
+    let title_typography = if chain_size {
+        "text-[13px] tabular-nums font-medium"
     } else {
-        format!(
-            "{size_cls} font-medium text-text-muted group-hover/thinking:text-text-strong min-w-0 flex-1 truncate transition-colors"
+        "text-[13.5px] font-medium"
+    };
+    let title_tooltip = presentation.title.clone();
+    let mut segments = vec![
+        ShimmerSegment::new(
+            presentation.title.clone(),
+            title_typography,
+            "text-text-muted group-hover/thinking:text-text-strong transition-colors",
         )
-    }
+        .with_title(title_tooltip.clone()),
+    ];
+    let outer_tooltip = match presentation.live_preview.as_ref() {
+        Some(ThinkingTrailingPreview::Thought(text)) => {
+            segments.push(
+                ShimmerSegment::new(text.clone(), "text-[12px]", "text-text-muted/85")
+                    .with_title(text.clone()),
+            );
+            text.clone()
+        }
+        Some(ThinkingTrailingPreview::Detail(text)) => {
+            segments.push(
+                ShimmerSegment::new(text.clone(), "font-mono text-[12px]", "text-text-muted")
+                    .with_title(text.clone()),
+            );
+            text.clone()
+        }
+        None => title_tooltip,
+    };
+    (mode, segments, outer_tooltip)
 }
 
 fn render_thinking_header_inner(
     presentation: ThinkingHeaderPresentation,
     chain_size: bool,
 ) -> impl IntoView {
-    let title_cls = thinking_header_title_class(presentation.active, chain_size);
-    let title_tooltip = presentation.title.clone();
+    let (mode, segments, outer_tooltip) = thinking_header_shimmer_parts(&presentation, chain_size);
     view! {
-        <span class=title_cls title=title_tooltip>{presentation.title}</span>
-        {presentation.live_preview.map(|preview| {
-            let (preview_cls, preview_text) = match preview {
-                ThinkingTrailingPreview::Thought(text) => (
-                    "text-[12px] text-text-muted/85 truncate flex-1 min-w-0",
-                    text,
-                ),
-                ThinkingTrailingPreview::Detail(text) => (
-                    "font-mono text-[12px] text-text-muted truncate flex-1 min-w-0",
-                    text,
-                ),
-            };
-            let preview_tooltip = preview_text.clone();
-            view! {
-                <span class=preview_cls title=preview_tooltip>
-                    {preview_text}
-                </span>
-            }
-        })}
+        <ShimmerLine segments=segments mode=mode title=outer_tooltip />
         {presentation.duration_label.map(|dur| {
             view! {
                 <span class="ml-auto text-[12px] text-text-muted tabular-nums whitespace-nowrap flex-none">
@@ -629,7 +636,7 @@ pub(super) fn ThinkingChainRow(
     }
 }
 
-fn render_thinking_step_leading(index: Option<usize>, streaming: bool) -> AnyView {
+fn render_thinking_step_leading_marker(index: Option<usize>) -> AnyView {
     if let Some(num) = index {
         return view! {
             <span class="font-mono text-[11px] tabular-nums text-text-muted flex-none">
@@ -638,23 +645,67 @@ fn render_thinking_step_leading(index: Option<usize>, streaming: bool) -> AnyVie
         }
         .into_any();
     }
-    let verb_cls = if streaming {
-        format!(
-            "text-[12px] font-semibold whitespace-nowrap flex-none {}",
-            ShimmerPace::Calm.text_class()
-        )
-    } else {
-        String::from("text-[12px] font-semibold text-text-muted whitespace-nowrap flex-none")
-    };
     view! {
         <span class="text-text-muted flex-none" aria-hidden="true">
             <IconBrain class="!w-3.5 !h-3.5" />
         </span>
-        <span class=verb_cls>
-            {if streaming { "Thinking" } else { "Thought" }}
-        </span>
     }
     .into_any()
+}
+
+fn thinking_step_shimmer_parts(
+    index: Option<usize>,
+    streaming: bool,
+    first_line: Option<&str>,
+) -> (ShimmerMode, Vec<ShimmerSegment>, String) {
+    let mode = if streaming {
+        ShimmerMode::Calm
+    } else {
+        ShimmerMode::None
+    };
+    let summary_typography = if streaming {
+        "text-[12.5px] font-medium"
+    } else {
+        "text-[12.5px]"
+    };
+    match (index, first_line) {
+        (None, Some(line)) => {
+            let verb = if streaming { "Thinking" } else { "Thought" };
+            let tooltip = line.to_owned();
+            let segments = vec![
+                ShimmerSegment::new(verb, "text-[12px] font-semibold", "text-text-muted"),
+                ShimmerSegment::new(line, summary_typography, "text-text"),
+            ];
+            (mode, segments, tooltip)
+        }
+        (None, None) => {
+            let label = if streaming {
+                "Thinking\u{2026}"
+            } else {
+                "Thought"
+            };
+            let segments = vec![ShimmerSegment::new(
+                label,
+                "text-[12px] font-semibold",
+                "text-text-muted",
+            )];
+            (mode, segments, label.to_owned())
+        }
+        (Some(_), Some(line)) => {
+            let tooltip = line.to_owned();
+            let segments = vec![ShimmerSegment::new(line, summary_typography, "text-text")];
+            (mode, segments, tooltip)
+        }
+        (Some(_), None) => {
+            let label = if streaming {
+                "Thinking\u{2026}"
+            } else {
+                "Thought"
+            };
+            let segments = vec![ShimmerSegment::new(label, summary_typography, "text-text")];
+            (mode, segments, label.to_owned())
+        }
+    }
 }
 
 #[component]
@@ -670,32 +721,17 @@ pub(super) fn ThinkingChainStepRow(
         .then_some(step.measured_duration_ms)
         .flatten()
         .and_then(format_measured_duration_ms);
-    let summary = first_non_empty_line(&step.content).map_or_else(
-        || {
-            if streaming {
-                String::from("Thinking…")
-            } else {
-                String::from("Thought")
-            }
-        },
-        str::to_owned,
-    );
-    let summary_tooltip = summary.clone();
+    let (shimmer_mode, shimmer_segments, summary_tooltip) =
+        thinking_step_shimmer_parts(index, streaming, first_non_empty_line(&step.content));
     let body_text = StoredValue::new(step.content);
-    let summary_cls = if streaming {
-        format!(
-            "text-[12.5px] font-medium truncate flex-1 min-w-0 {}",
-            ShimmerPace::Calm.text_class()
-        )
-    } else {
-        String::from("text-[12.5px] text-text truncate flex-1 min-w-0")
-    };
-    let leading = render_thinking_step_leading(index, streaming);
+    let leading_marker = render_thinking_step_leading_marker(index);
     let row_inner = view! {
-        {leading}
-        <span class=summary_cls title=summary_tooltip>
-            {summary}
-        </span>
+        {leading_marker}
+        <ShimmerLine
+            segments=shimmer_segments
+            mode=shimmer_mode
+            title=summary_tooltip
+        />
         {duration_label.map(|dur| view! {
             <span class="text-[11.5px] text-text-muted tabular-nums whitespace-nowrap flex-none">
                 {dur}
@@ -762,13 +798,17 @@ mod tests {
         ApprovalOutcome, QuietStep, RawTraceEntry, SpineNode, ThinkingHeaderPresentation,
         ThinkingStep, ThinkingTrailingPreview, format_thinking_chain_title, group_trace_entries,
         resolve_thinking_chain_header, resolve_thinking_step_header, thinking_chain_live_preview,
-        total_measured_thinking_ms,
+        thinking_header_shimmer_parts, thinking_step_shimmer_parts, total_measured_thinking_ms,
     };
     use crate::manager::chain_summary::CollapsibleToolKind;
     use crate::manager::tool_view::tests::sample_tool;
     use crate::manager::tool_view::{
         ChainStableId, ExpandKey, InlineWorkingStatus, ThinkingStableId, ToolExecution,
         ToolRunStatus, ToolStableId, toggle_standalone_expand_set,
+    };
+    use crate::shimmer::tests::{assert_idle_shimmer_layout, assert_single_active_shimmer_sweep};
+    use crate::shimmer::{
+        DEFAULT_SHIMMER_LINE_CONTAINER_CLASS, ShimmerMode, build_shimmer_line_layout,
     };
 
     fn raw_tool(tool: ToolExecution) -> RawTraceEntry {
@@ -1391,6 +1431,92 @@ mod tests {
                 duration_label: None,
                 active: false,
             }
+        );
+    }
+
+    #[test]
+    fn thinking_step_row_uses_single_shimmer_sweep_across_verb_and_preview() {
+        let (mode, segments, tooltip) =
+            thinking_step_shimmer_parts(None, true, Some("Checking concurrency deadlock"));
+        let layout =
+            build_shimmer_line_layout(segments, mode, DEFAULT_SHIMMER_LINE_CONTAINER_CLASS);
+        assert_single_active_shimmer_sweep(&layout, ShimmerMode::Calm);
+        assert_eq!(tooltip, "Checking concurrency deadlock");
+        assert_eq!(layout.segments.len(), 2);
+        assert_eq!(layout.segments[0].text, "Thinking");
+        assert_eq!(layout.segments[0].class, "text-[12px] font-semibold");
+        assert_eq!(layout.segments[1].text, "Checking concurrency deadlock");
+        assert_eq!(layout.segments[1].class, "text-[12.5px] font-medium");
+
+        let (idle_mode, idle_segments, _) =
+            thinking_step_shimmer_parts(None, false, Some("Checked concurrency deadlock"));
+        let idle_layout = build_shimmer_line_layout(
+            idle_segments,
+            idle_mode,
+            DEFAULT_SHIMMER_LINE_CONTAINER_CLASS,
+        );
+        assert_idle_shimmer_layout(&idle_layout);
+        assert_eq!(idle_layout.segments.len(), 2);
+        assert_eq!(idle_layout.segments[0].text, "Thought");
+        assert!(idle_layout.segments[0].class.contains("text-text-muted"));
+        assert_eq!(idle_layout.segments[1].text, "Checked concurrency deadlock");
+        assert!(idle_layout.segments[1].class.contains("text-text"));
+
+        let (empty_mode, empty_segments, empty_tooltip) =
+            thinking_step_shimmer_parts(None, true, None);
+        let empty_layout = build_shimmer_line_layout(
+            empty_segments,
+            empty_mode,
+            DEFAULT_SHIMMER_LINE_CONTAINER_CLASS,
+        );
+        assert_single_active_shimmer_sweep(&empty_layout, ShimmerMode::Calm);
+        assert_eq!(empty_layout.segments.len(), 1);
+        assert_eq!(empty_layout.segments[0].text, "Thinking\u{2026}");
+        assert_eq!(empty_tooltip, "Thinking\u{2026}");
+
+        let (numbered_mode, numbered_segments, _) =
+            thinking_step_shimmer_parts(Some(2), true, Some("Inspecting lock graph"));
+        let numbered_layout = build_shimmer_line_layout(
+            numbered_segments,
+            numbered_mode,
+            DEFAULT_SHIMMER_LINE_CONTAINER_CLASS,
+        );
+        assert_single_active_shimmer_sweep(&numbered_layout, ShimmerMode::Calm);
+        assert_eq!(numbered_layout.segments.len(), 1);
+        assert_eq!(numbered_layout.segments[0].text, "Inspecting lock graph");
+    }
+
+    #[test]
+    fn thinking_headers_merge_title_and_preview_into_single_shimmer_line() {
+        let active = resolve_thinking_chain_header(
+            "Thinking \u{00b7} 3 steps",
+            true,
+            Some("Comparing shimmer bands"),
+            None,
+        );
+        let (mode, segments, tooltip) = thinking_header_shimmer_parts(&active, true);
+        let layout =
+            build_shimmer_line_layout(segments, mode, DEFAULT_SHIMMER_LINE_CONTAINER_CLASS);
+        assert_single_active_shimmer_sweep(&layout, ShimmerMode::Calm);
+        assert_eq!(tooltip, "Comparing shimmer bands");
+        assert_eq!(layout.segments.len(), 2);
+        assert_eq!(layout.segments[0].text, "Thinking \u{00b7} 3 steps");
+        assert_eq!(layout.segments[1].text, "Comparing shimmer bands");
+
+        let idle = resolve_thinking_step_header(Some("Checked layout"), false, Some(2_000), None);
+        let (idle_mode, idle_segments, idle_tooltip) = thinking_header_shimmer_parts(&idle, false);
+        let idle_layout = build_shimmer_line_layout(
+            idle_segments,
+            idle_mode,
+            DEFAULT_SHIMMER_LINE_CONTAINER_CLASS,
+        );
+        assert_idle_shimmer_layout(&idle_layout);
+        assert_eq!(idle_tooltip, "Checked layout");
+        assert_eq!(idle_layout.segments.len(), 1);
+        assert!(
+            idle_layout.segments[0]
+                .class
+                .contains("group-hover/thinking:text-text-strong")
         );
     }
 }

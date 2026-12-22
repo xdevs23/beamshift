@@ -16,53 +16,13 @@ use crate::icons::{
 };
 use crate::manager::boot_status::progress_percent;
 use crate::markdown::{MarkdownFileScope, render_inline_markdown, safe_project_file_href};
+use crate::shimmer::{ShimmerLine, ShimmerMode, ShimmerSegment};
 
-const SHIMMER_FAST_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-fast";
-const SHIMMER_CALM_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_20%,var(--text-strong)_50%,var(--text-muted)_80%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-calm";
+pub use crate::shimmer::ShimmerPace;
+
 const SPINE_LIVE_RING_CLASS: &str = "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-live-bg shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--live)_34%,transparent)] flex-none";
 const WORKING_DOT_MIN_PX: f64 = 8.0;
 const WORKING_DOT_MAX_PX: f64 = 18.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShimmerPace {
-    Fast,
-    Calm,
-}
-
-impl ShimmerPace {
-    #[must_use]
-    pub const fn for_tool_kind(kind: ManagerToolKind) -> Self {
-        match kind {
-            ManagerToolKind::FileRead
-            | ManagerToolKind::Search
-            | ManagerToolKind::BoardRead
-            | ManagerToolKind::BoardWrite
-            | ManagerToolKind::Schema => Self::Fast,
-            ManagerToolKind::Command
-            | ManagerToolKind::Web
-            | ManagerToolKind::Edit
-            | ManagerToolKind::Think
-            | ManagerToolKind::Other
-            | ManagerToolKind::Unknown => Self::Calm,
-        }
-    }
-
-    #[must_use]
-    pub const fn text_class(self) -> &'static str {
-        match self {
-            Self::Fast => SHIMMER_FAST_TEXT_CLASS,
-            Self::Calm => SHIMMER_CALM_TEXT_CLASS,
-        }
-    }
-
-    #[must_use]
-    pub const fn combine(current: Option<Self>, next: Self) -> Self {
-        match (current, next) {
-            (Some(Self::Calm), _) | (_, Self::Calm) => Self::Calm,
-            (_, Self::Fast) => Self::Fast,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ToolStableId {
@@ -433,7 +393,6 @@ pub fn MilestoneToolRow(
     let is_error = status == ToolRunStatus::Error;
     let is_running = status == ToolRunStatus::Running;
     let label = tool.display_label();
-    let label_tooltip = label.clone();
     let summary = tool.display_summary();
     let summary_tooltip = summary.clone();
     let status_label = (!is_error).then(|| tool.status_label.clone()).flatten();
@@ -442,7 +401,8 @@ pub fn MilestoneToolRow(
     let expand_key = StoredValue::new(ExpandKey::Tool(stable_id.clone()));
     let raw_key = StoredValue::new(ExpandKey::MilestoneRaw(stable_id));
 
-    let classes = milestone_classes(status, kind);
+    let classes = milestone_classes(status);
+    let (shimmer_mode, shimmer_segments) = milestone_shimmer_parts(status, kind, label, summary);
 
     view! {
         <div class=move || spine_item_class(has_next.get())>
@@ -468,8 +428,11 @@ pub fn MilestoneToolRow(
                         class=classes.head
                         on:click=move |_| expand_key.with_value(|key| toggle_expand(expanded, key))
                     >
-                        <span class=classes.label title=label_tooltip>{label}</span>
-                        <span class=classes.summary title=summary_tooltip>{summary}</span>
+                        <ShimmerLine
+                            segments=shimmer_segments
+                            mode=shimmer_mode
+                            title=summary_tooltip
+                        />
                         <span class="flex items-center gap-2 flex-none">
                             {status_label.map(|status| {
                                 view! {
@@ -852,11 +815,9 @@ struct MilestoneClasses {
     node: &'static str,
     card: &'static str,
     head: &'static str,
-    label: String,
-    summary: &'static str,
 }
 
-fn milestone_classes(status: ToolRunStatus, kind: ManagerToolKind) -> MilestoneClasses {
+fn milestone_classes(status: ToolRunStatus) -> MilestoneClasses {
     let is_error = status == ToolRunStatus::Error;
     let node = if is_error {
         "mt-[5px] w-6 h-6 rounded-full grid place-items-center bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] flex-none"
@@ -873,24 +834,45 @@ fn milestone_classes(status: ToolRunStatus, kind: ManagerToolKind) -> MilestoneC
     } else {
         "w-full min-h-[34px] px-[11px] py-1.5 flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
     };
-    let label_tone = match status {
-        ToolRunStatus::Running => ShimmerPace::for_tool_kind(kind).text_class(),
-        ToolRunStatus::Done => "text-text-strong",
-        ToolRunStatus::Error => "text-danger-text",
+    MilestoneClasses { node, card, head }
+}
+
+fn milestone_shimmer_parts(
+    status: ToolRunStatus,
+    kind: ManagerToolKind,
+    label: String,
+    summary: String,
+) -> (ShimmerMode, Vec<ShimmerSegment>) {
+    let is_error = status == ToolRunStatus::Error;
+    let mode = match status {
+        ToolRunStatus::Running => ShimmerMode::from(ShimmerPace::for_tool_kind(kind)),
+        ToolRunStatus::Done | ToolRunStatus::Error => ShimmerMode::None,
     };
-    let label = format!("text-[13px] font-semibold min-w-0 truncate flex-[0_1_auto] {label_tone}");
-    let summary = if is_error {
-        "text-[13px] text-danger-text/90 truncate flex-1 min-w-0"
-    } else {
-        "text-[13px] text-text-muted truncate flex-1 min-w-0"
-    };
-    MilestoneClasses {
-        node,
-        card,
-        head,
-        label,
-        summary,
-    }
+    let label_tooltip = label.clone();
+    let summary_tooltip = summary.clone();
+    let segments = vec![
+        ShimmerSegment::new(
+            label,
+            "text-[13px] font-semibold",
+            if is_error {
+                "text-danger-text"
+            } else {
+                "text-text-strong"
+            },
+        )
+        .with_title(label_tooltip),
+        ShimmerSegment::new(
+            summary,
+            "text-[13px]",
+            if is_error {
+                "text-danger-text/90"
+            } else {
+                "text-text-muted"
+            },
+        )
+        .with_title(summary_tooltip),
+    ];
+    (mode, segments)
 }
 
 fn milestone_node_icon(is_error: bool) -> AnyView {
@@ -1087,13 +1069,28 @@ pub(super) mod tests {
     use beamshift_contracts::{DraftKindWire, ManagerRunStatusDto, ManagerToolKind};
 
     use crate::markdown::MarkdownFileScope;
+    use crate::shimmer::tests::{assert_idle_shimmer_layout, assert_single_active_shimmer_sweep};
+    use crate::shimmer::{
+        DEFAULT_SHIMMER_LINE_CONTAINER_CLASS, ShimmerLineLayout, ShimmerMode,
+        build_shimmer_line_layout,
+    };
 
     use super::{
-        ReadFileImagePreview, ShimmerPace, ToolExecution, ToolRunStatus, draft_card_href,
-        draft_card_subtitle, extract_command_from_input, extract_command_with_extra_input,
-        is_previewable_image_path, milestone_classes, resolve_read_file_image_preview,
-        working_dot_scale,
+        ReadFileImagePreview, ToolExecution, ToolRunStatus, draft_card_href, draft_card_subtitle,
+        extract_command_from_input, extract_command_with_extra_input, is_previewable_image_path,
+        milestone_shimmer_parts, resolve_read_file_image_preview, working_dot_scale,
     };
+
+    fn milestone_shimmer_layout(
+        status: ToolRunStatus,
+        kind: ManagerToolKind,
+        label: &str,
+        summary: &str,
+    ) -> ShimmerLineLayout {
+        let (mode, segments) =
+            milestone_shimmer_parts(status, kind, label.to_owned(), summary.to_owned());
+        build_shimmer_line_layout(segments, mode, DEFAULT_SHIMMER_LINE_CONTAINER_CLASS)
+    }
 
     pub(in crate::manager) fn sample_tool(
         block_id: i64,
@@ -1124,83 +1121,46 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn shimmer_pace_uses_fast_only_for_known_fast_tool_kinds() {
-        for fast_kind in [
-            ManagerToolKind::FileRead,
-            ManagerToolKind::Search,
-            ManagerToolKind::BoardRead,
+    fn milestone_shimmer_layout_merges_label_and_summary_only_while_running() {
+        let running_fast = milestone_shimmer_layout(
+            ToolRunStatus::Running,
             ManagerToolKind::BoardWrite,
-            ManagerToolKind::Schema,
-        ] {
-            assert_eq!(ShimmerPace::for_tool_kind(fast_kind), ShimmerPace::Fast);
-        }
+            "Updating task",
+            "Task #42",
+        );
+        assert_single_active_shimmer_sweep(&running_fast, ShimmerMode::Fast);
+        assert_eq!(running_fast.segments.len(), 2);
+        assert_eq!(running_fast.segments[0].class, "text-[13px] font-semibold");
+        assert_eq!(running_fast.segments[1].class, "text-[13px]");
 
-        for calm_kind in [
-            ManagerToolKind::Command,
-            ManagerToolKind::Web,
+        let running_calm = milestone_shimmer_layout(
+            ToolRunStatus::Running,
             ManagerToolKind::Edit,
-            ManagerToolKind::Think,
-            ManagerToolKind::Other,
-            ManagerToolKind::Unknown,
-        ] {
-            assert_eq!(ShimmerPace::for_tool_kind(calm_kind), ShimmerPace::Calm);
-        }
+            "Editing file",
+            "src/lib.rs",
+        );
+        assert_single_active_shimmer_sweep(&running_calm, ShimmerMode::Calm);
+        assert_eq!(running_calm.segments.len(), 2);
 
-        assert!(
-            ShimmerPace::Fast
-                .text_class()
-                .contains("motion-safe:animate-shimmer-fast")
+        let done = milestone_shimmer_layout(
+            ToolRunStatus::Done,
+            ManagerToolKind::BoardWrite,
+            "Updated task",
+            "Task #42",
         );
-        assert!(
-            ShimmerPace::Calm
-                .text_class()
-                .contains("motion-safe:animate-shimmer-calm")
-        );
-    }
+        assert_idle_shimmer_layout(&done);
+        assert!(done.segments[0].class.contains("text-text-strong"));
+        assert!(done.segments[1].class.contains("text-text-muted"));
 
-    #[test]
-    fn shimmer_pace_combine_prefers_calm_when_any_activity_is_long_running() {
-        assert_eq!(
-            ShimmerPace::combine(None, ShimmerPace::Fast),
-            ShimmerPace::Fast
+        let errored = milestone_shimmer_layout(
+            ToolRunStatus::Error,
+            ManagerToolKind::BoardWrite,
+            "Update failed",
+            "Permission denied",
         );
-        assert_eq!(
-            ShimmerPace::combine(Some(ShimmerPace::Fast), ShimmerPace::Fast),
-            ShimmerPace::Fast
-        );
-        assert_eq!(
-            ShimmerPace::combine(Some(ShimmerPace::Fast), ShimmerPace::Calm),
-            ShimmerPace::Calm
-        );
-        assert_eq!(
-            ShimmerPace::combine(Some(ShimmerPace::Calm), ShimmerPace::Fast),
-            ShimmerPace::Calm
-        );
-    }
-
-    #[test]
-    fn milestone_classes_apply_shimmer_only_while_running() {
-        let running_fast = milestone_classes(ToolRunStatus::Running, ManagerToolKind::BoardWrite);
-        assert!(
-            running_fast
-                .label
-                .contains("motion-safe:animate-shimmer-fast")
-        );
-
-        let running_calm = milestone_classes(ToolRunStatus::Running, ManagerToolKind::Edit);
-        assert!(
-            running_calm
-                .label
-                .contains("motion-safe:animate-shimmer-calm")
-        );
-
-        let done = milestone_classes(ToolRunStatus::Done, ManagerToolKind::BoardWrite);
-        assert!(done.label.contains("text-text-strong"));
-        assert!(!done.label.contains("animate-shimmer"));
-
-        let errored = milestone_classes(ToolRunStatus::Error, ManagerToolKind::BoardWrite);
-        assert!(errored.label.contains("text-danger-text"));
-        assert!(!errored.label.contains("animate-shimmer"));
+        assert_idle_shimmer_layout(&errored);
+        assert!(errored.segments[0].class.contains("text-danger-text"));
+        assert!(errored.segments[1].class.contains("text-danger-text/90"));
     }
 
     #[test]

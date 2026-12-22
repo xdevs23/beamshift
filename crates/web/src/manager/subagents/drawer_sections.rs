@@ -90,7 +90,9 @@ pub(super) fn DrawerHeader(
                             let id = sub.id;
                             let stop_aria = format!("Stop subagent #{}", sub.id);
                             view! {
-                                <span class=subagent_status_text_class(sub.status)>
+                                <span class=move || {
+                                    subagent_status_text_class(sub.status, is_stopping.get())
+                                }>
                                     {format_subagent_status_label(sub.status)}
                                 </span>
                                 {is_running.then(|| {

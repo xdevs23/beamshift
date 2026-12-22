@@ -25,6 +25,7 @@ use crate::manager::tool_view::{
     toggle_expand, toggle_standalone_expand,
 };
 use crate::markdown::MarkdownFileScope;
+use crate::shimmer::{ShimmerLine, ShimmerMode, ShimmerSegment};
 
 const MAX_COLLAPSED_IMAGE_THUMBS: usize = 3;
 const OVERFLOW_BADGE_CLASS: &str = "h-5 px-1.5 rounded-[5px] bg-well shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[11px] text-text-muted inline-flex items-center whitespace-nowrap flex-none";
@@ -233,34 +234,39 @@ fn render_running_dot_status() -> AnyView {
     .into_any()
 }
 
+fn standalone_header_shimmer_parts(
+    header: ChainHeader,
+    running_pace: Option<ShimmerPace>,
+) -> (ShimmerMode, Vec<ShimmerSegment>, String) {
+    let mode = ShimmerMode::from(running_pace);
+    let title_tooltip = header.title.clone();
+    let mut segments = vec![
+        ShimmerSegment::new(
+            header.title,
+            "text-[13px] font-medium tabular-nums",
+            "text-text",
+        )
+        .with_title(title_tooltip.clone()),
+    ];
+    let outer_tooltip = if let Some(target) = header.live_target {
+        segments.push(
+            ShimmerSegment::new(target.clone(), "font-mono text-[12px]", "text-text-muted")
+                .with_title(target.clone()),
+        );
+        target
+    } else {
+        title_tooltip
+    };
+    (mode, segments, outer_tooltip)
+}
+
 fn render_standalone_header_content(
     header: ChainHeader,
     running_pace: Option<ShimmerPace>,
 ) -> AnyView {
-    let title_tooltip = header.title.clone();
-    let title_cls = if let Some(pace) = running_pace {
-        format!(
-            "text-[13px] font-medium tabular-nums whitespace-nowrap min-w-0 truncate flex-[0_1_auto] {}",
-            pace.text_class()
-        )
-    } else {
-        String::from("text-[13px] font-medium text-text tabular-nums min-w-0 flex-1 truncate")
-    };
+    let (mode, segments, tooltip) = standalone_header_shimmer_parts(header, running_pace);
     view! {
-        <span class=title_cls title=title_tooltip>
-            {header.title}
-        </span>
-        {header.live_target.map(|target| {
-            let target_tooltip = target.clone();
-            view! {
-                <span
-                    class="font-mono text-[12px] text-text-muted truncate flex-1 min-w-0"
-                    title=target_tooltip
-                >
-                    {target}
-                </span>
-            }
-        })}
+        <ShimmerLine segments=segments mode=mode title=tooltip />
     }
     .into_any()
 }
@@ -410,33 +416,20 @@ pub(super) fn ActivityChainRow(
 }
 
 fn render_chain_header_content(header: ChainHeader, running_pace: Option<ShimmerPace>) -> AnyView {
-    let title_tooltip = header.title.clone();
-    if let Some(pace) = running_pace {
-        let summary_cls = format!(
-            "text-[13px] font-medium tabular-nums whitespace-nowrap min-w-0 truncate flex-[0_1_auto] {}",
-            pace.text_class()
-        );
+    if running_pace.is_some() {
+        let (mode, segments, tooltip) = standalone_header_shimmer_parts(header, running_pace);
         return view! {
-            <span class="flex-1 min-w-0 flex items-center gap-2 leading-[20px] overflow-hidden">
-                <span class=summary_cls title=title_tooltip>
-                    {header.title}
-                </span>
-                {header.live_target.map(|target| {
-                    let target_tooltip = target.clone();
-                    view! {
-                        <span
-                            class="font-mono text-[12px] text-text-muted truncate flex-1 min-w-0"
-                            title=target_tooltip
-                        >
-                            {target}
-                        </span>
-                    }
-                })}
-            </span>
+            <ShimmerLine
+                segments=segments
+                mode=mode
+                container_class="block truncate flex-1 min-w-0 leading-[20px]"
+                title=tooltip
+            />
         }
         .into_any();
     }
 
+    let title_tooltip = header.title.clone();
     let has_chips = !header.chips.is_empty();
     view! {
         <span class="flex-1 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1 leading-[20px]">
@@ -621,6 +614,22 @@ fn render_preview_chips(chips: Vec<String>, overflow: usize) -> impl IntoView {
     }
 }
 
+fn schema_batch_shimmer_parts(
+    any_running: bool,
+    summary: String,
+) -> (ShimmerMode, Vec<ShimmerSegment>) {
+    let mode = if any_running {
+        ShimmerMode::from(CollapsibleToolKind::Schema.shimmer_pace())
+    } else {
+        ShimmerMode::None
+    };
+    let segments = vec![
+        ShimmerSegment::new("Schemas", "text-[12px] font-semibold", "text-text-muted"),
+        ShimmerSegment::new(summary, "text-[12px]", "text-text-muted"),
+    ];
+    (mode, segments)
+}
+
 #[component]
 fn SchemaBatchRow(
     id: ToolStableId,
@@ -632,14 +641,7 @@ fn SchemaBatchRow(
     let (any_running, summary) = schema_batch_summary(&tools);
     let summary_tooltip = summary.clone();
     let stored = StoredValue::new(tools);
-    let summary_cls = if any_running {
-        format!(
-            "text-[12px] truncate flex-1 min-w-0 {}",
-            CollapsibleToolKind::Schema.shimmer_pace().text_class()
-        )
-    } else {
-        String::from("text-[12px] text-text-muted truncate flex-1 min-w-0")
-    };
+    let (shimmer_mode, shimmer_segments) = schema_batch_shimmer_parts(any_running, summary);
 
     view! {
         <div class="min-w-0">
@@ -654,12 +656,11 @@ fn SchemaBatchRow(
                 <span class="text-text-muted flex-none" aria-hidden="true">
                     <IconBraces class="!w-3.5 !h-3.5" />
                 </span>
-                <span class="text-[12px] font-semibold text-text-muted whitespace-nowrap flex-none">
-                    "Schemas"
-                </span>
-                <span class=summary_cls title=summary_tooltip>
-                    {summary}
-                </span>
+                <ShimmerLine
+                    segments=shimmer_segments
+                    mode=shimmer_mode
+                    title=summary_tooltip
+                />
                 {if any_running {
                     render_running_dot_status()
                 } else {
@@ -694,6 +695,24 @@ fn SchemaBatchRow(
     }
 }
 
+fn chain_step_shimmer_parts(
+    kind: CollapsibleToolKind,
+    is_running: bool,
+    verb: &'static str,
+    target: String,
+) -> (ShimmerMode, Vec<ShimmerSegment>) {
+    let mode = if is_running {
+        ShimmerMode::from(kind.shimmer_pace())
+    } else {
+        ShimmerMode::None
+    };
+    let segments = vec![
+        ShimmerSegment::new(verb, "text-[12px] font-semibold", "text-text-muted"),
+        ShimmerSegment::new(target, "font-mono text-[12px]", "text-text-strong"),
+    ];
+    (mode, segments)
+}
+
 #[component]
 fn ChainStepRow(
     tool: CollapsibleTool,
@@ -714,14 +733,7 @@ fn ChainStepRow(
     } else {
         "w-full min-h-[34px] px-3 py-1.5 flex items-center gap-2 min-w-0 hover:bg-hover/70 cursor-pointer transition-colors text-left"
     };
-    let verb_cls = if is_running {
-        format!(
-            "text-[12px] font-semibold whitespace-nowrap flex-none {}",
-            kind.shimmer_pace().text_class()
-        )
-    } else {
-        String::from("text-[12px] font-semibold text-text-muted whitespace-nowrap flex-none")
-    };
+    let (shimmer_mode, shimmer_segments) = chain_step_shimmer_parts(kind, is_running, verb, target);
 
     view! {
         <div class="min-w-0">
@@ -736,15 +748,11 @@ fn ChainStepRow(
                 <span class="text-text-muted flex-none" aria-hidden="true">
                     {render_tool_kind_icon(kind)}
                 </span>
-                <span class=verb_cls>
-                    {verb}
-                </span>
-                <span
-                    class="font-mono text-[12px] text-text-strong truncate flex-1 min-w-0"
+                <ShimmerLine
+                    segments=shimmer_segments
+                    mode=shimmer_mode
                     title=target_tooltip
-                >
-                    {target}
-                </span>
+                />
                 {if is_running {
                     render_running_dot_status()
                 } else {
@@ -919,17 +927,24 @@ mod tests {
 
     use beamshift_contracts::ManagerToolKind;
 
-    use crate::manager::chain_summary::{ChainDisplayItem, CollapsibleTool, CollapsibleToolKind};
+    use crate::manager::chain_summary::{
+        ChainDisplayItem, ChainHeader, CollapsibleTool, CollapsibleToolKind,
+    };
     use crate::manager::spine_chains::ThinkingStep;
     use crate::manager::tool_view::tests::sample_tool;
     use crate::manager::tool_view::{
-        ReadFileImagePreview, ThinkingStableId, ToolRunStatus, ToolStableId,
+        ReadFileImagePreview, ShimmerPace, ThinkingStableId, ToolRunStatus, ToolStableId,
     };
     use crate::markdown::MarkdownFileScope;
+    use crate::shimmer::tests::{assert_idle_shimmer_layout, assert_single_active_shimmer_sweep};
+    use crate::shimmer::{
+        DEFAULT_SHIMMER_LINE_CONTAINER_CLASS, ShimmerMode, build_shimmer_line_layout,
+    };
 
     use super::{
         CollapsedImageThumbItem, CollapsedImageThumbs, build_collapsed_image_thumbs,
-        collect_chain_image_previews,
+        chain_step_shimmer_parts, collect_chain_image_previews, schema_batch_shimmer_parts,
+        standalone_header_shimmer_parts,
     };
 
     fn read_tool_item(block_id: i64, path: &str, status: ToolRunStatus) -> ChainDisplayItem {
@@ -1162,5 +1177,113 @@ mod tests {
                 overflow_tooltip: String::from("mobile/dark/shot.png"),
             })
         );
+    }
+
+    #[test]
+    fn chain_step_and_schema_batch_rows_merge_label_and_target_into_single_shimmer_sweep() {
+        let (read_mode, read_segments) = chain_step_shimmer_parts(
+            CollapsibleToolKind::FileRead,
+            true,
+            "Reading",
+            String::from("crates/web/src/shimmer.rs"),
+        );
+        let read_layout = build_shimmer_line_layout(
+            read_segments,
+            read_mode,
+            DEFAULT_SHIMMER_LINE_CONTAINER_CLASS,
+        );
+        assert_single_active_shimmer_sweep(&read_layout, ShimmerMode::Fast);
+        assert_eq!(read_layout.segments.len(), 2);
+        assert_eq!(read_layout.segments[0].text, "Reading");
+        assert_eq!(read_layout.segments[0].class, "text-[12px] font-semibold");
+        assert_eq!(read_layout.segments[1].text, "crates/web/src/shimmer.rs");
+        assert_eq!(read_layout.segments[1].class, "font-mono text-[12px]");
+
+        let (cmd_mode, cmd_segments) = chain_step_shimmer_parts(
+            CollapsibleToolKind::Command,
+            true,
+            "Running",
+            String::from("cargo test -p beamshift-web"),
+        );
+        let cmd_layout =
+            build_shimmer_line_layout(cmd_segments, cmd_mode, DEFAULT_SHIMMER_LINE_CONTAINER_CLASS);
+        assert_single_active_shimmer_sweep(&cmd_layout, ShimmerMode::Calm);
+
+        let (idle_mode, idle_segments) = chain_step_shimmer_parts(
+            CollapsibleToolKind::FileRead,
+            false,
+            "Read",
+            String::from("crates/web/src/shimmer.rs"),
+        );
+        let idle_layout = build_shimmer_line_layout(
+            idle_segments,
+            idle_mode,
+            DEFAULT_SHIMMER_LINE_CONTAINER_CLASS,
+        );
+        assert_idle_shimmer_layout(&idle_layout);
+        assert_eq!(
+            idle_layout.segments[0].class,
+            "text-[12px] font-semibold text-text-muted"
+        );
+        assert_eq!(
+            idle_layout.segments[1].class,
+            "font-mono text-[12px] text-text-strong"
+        );
+
+        let (schema_mode, schema_segments) =
+            schema_batch_shimmer_parts(true, String::from("3 tools"));
+        let schema_layout = build_shimmer_line_layout(
+            schema_segments,
+            schema_mode,
+            DEFAULT_SHIMMER_LINE_CONTAINER_CLASS,
+        );
+        assert_single_active_shimmer_sweep(&schema_layout, ShimmerMode::Fast);
+        assert_eq!(schema_layout.segments.len(), 2);
+        assert_eq!(schema_layout.segments[0].text, "Schemas");
+        assert_eq!(schema_layout.segments[0].class, "text-[12px] font-semibold");
+        assert_eq!(schema_layout.segments[1].text, "3 tools");
+        assert_eq!(schema_layout.segments[1].class, "text-[12px]");
+
+        let (schema_idle_mode, schema_idle_segments) =
+            schema_batch_shimmer_parts(false, String::from("3 tools"));
+        let schema_idle_layout = build_shimmer_line_layout(
+            schema_idle_segments,
+            schema_idle_mode,
+            DEFAULT_SHIMMER_LINE_CONTAINER_CLASS,
+        );
+        assert_idle_shimmer_layout(&schema_idle_layout);
+        assert!(
+            schema_idle_layout.segments[0]
+                .class
+                .contains("text-text-muted")
+        );
+        assert!(
+            schema_idle_layout.segments[1]
+                .class
+                .contains("text-text-muted")
+        );
+    }
+
+    #[test]
+    fn live_tool_headers_merge_title_and_target_into_single_shimmer_sweep() {
+        let header = ChainHeader {
+            title: String::from("Reading 2 files"),
+            clauses: vec![String::from("Reading 2 files")],
+            live_target: Some(String::from("crates/web/src/shimmer.rs")),
+            chips: Vec::new(),
+            overflow_count: 0,
+        };
+        let (mode, segments, tooltip) =
+            standalone_header_shimmer_parts(header, Some(ShimmerPace::Fast));
+        let layout = build_shimmer_line_layout(
+            segments,
+            mode,
+            "block truncate flex-1 min-w-0 leading-[20px]",
+        );
+        assert_single_active_shimmer_sweep(&layout, ShimmerMode::Fast);
+        assert_eq!(tooltip, "crates/web/src/shimmer.rs");
+        assert_eq!(layout.segments.len(), 2);
+        assert_eq!(layout.segments[0].text, "Reading 2 files");
+        assert_eq!(layout.segments[1].text, "crates/web/src/shimmer.rs");
     }
 }

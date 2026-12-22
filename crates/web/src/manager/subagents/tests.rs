@@ -12,7 +12,8 @@ use crate::manager::tool_view::{ToolExecution, ToolRunStatus};
 use super::drawer_state::{DrawerLoaderState, DrawerLoaderStatus, should_refetch_open_subagent};
 use super::{
     extract_spawned_subagent_id, find_subagent_by_id, format_subagent_model_badge,
-    format_subagent_status_label, format_subagent_subtitle, unlinked_running_subagents,
+    format_subagent_status_label, format_subagent_subtitle, subagent_status_text_class,
+    unlinked_running_subagents,
 };
 
 fn sample_subagent(
@@ -230,6 +231,14 @@ fn formats_subagent_subtitles_and_badges() -> Result<(), InvalidHarnessId> {
     assert_eq!(format_subagent_subtitle(&failed), "VM disconnected");
     assert_eq!(format_subagent_subtitle(&stopped), "Stopped");
     assert_eq!(format_subagent_status_label(running_a.status), "Running");
+    assert!(
+        subagent_status_text_class(ManagerSubagentStatus::Running, false)
+            .contains("bs-shimmer-live")
+    );
+    assert!(
+        !subagent_status_text_class(ManagerSubagentStatus::Running, true)
+            .contains("bs-shimmer-live")
+    );
     assert_eq!(
         format_subagent_model_badge(&running_a, |_| String::from("Pi")),
         "Pi \u{00b7} test-model \u{00b7} High"

@@ -172,8 +172,12 @@ pub(in crate::manager) const fn subagent_status_bar_class(
 
 pub(in crate::manager) const fn subagent_status_text_class(
     status: ManagerSubagentStatus,
+    is_stopping: bool,
 ) -> &'static str {
     match status {
+        ManagerSubagentStatus::Running if is_stopping => {
+            "text-[11.5px] font-medium text-text-muted whitespace-nowrap"
+        }
         ManagerSubagentStatus::Running => {
             "bs-shimmer-live text-[11.5px] font-medium whitespace-nowrap"
         }

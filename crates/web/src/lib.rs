@@ -63,6 +63,7 @@ mod session_import;
 mod sessions;
 mod settings;
 mod shell;
+mod shimmer;
 mod sidepane;
 mod socket;
 mod spinner;

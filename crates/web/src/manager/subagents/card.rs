@@ -12,6 +12,7 @@ use crate::icons::{
 };
 use crate::manager::time_format::format_elapsed_ms;
 use crate::manager::tool_view::spine_item_class;
+use crate::shimmer::ShimmerMode;
 
 use super::{
     SubagentSpineContext, find_subagent_by_id, format_subagent_model_badge,
@@ -108,7 +109,9 @@ fn render_inline_subagent_view(
                         </span>
                     </button>
                     <div class="flex items-center gap-1.5 flex-none">
-                        <span class=subagent_status_text_class(status)>{status_label}</span>
+                        <span class=move || subagent_status_text_class(status, is_stopping.get())>
+                            {status_label}
+                        </span>
                         {is_running.then(|| view! {
                             <SubagentStopButton
                                 subagent_id=subagent_id
@@ -195,7 +198,7 @@ fn CompactSubagentTrailingMeta(
                 }
                 .into_any(),
                 None => view! {
-                    <span class=move || subagent_status_text_class(status.get())>
+                    <span class=move || subagent_status_text_class(status.get(), is_stopping.get())>
                         {move || format_subagent_status_label(status.get())}
                     </span>
                 }
@@ -347,7 +350,7 @@ pub(in crate::manager) fn SubagentStopButton(
         >
             <span class=move || {
                 if is_stopping.get() {
-                    "bs-shimmer-live"
+                    ShimmerMode::Live.text_class()
                 } else {
                     ""
                 }

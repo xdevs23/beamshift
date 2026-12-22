@@ -45,7 +45,7 @@ use crate::markdown::{
     MarkdownFileScope, render_markdown, render_markdown_preserving_breaks, render_markdown_prose,
 };
 use crate::spinner::Spinner;
-use crate::styles::{BTN, BTN_PRIMARY, POP_SHEET};
+use crate::styles::{BTN, BTN_PRIMARY, POP_SHEET, RimTone};
 
 #[derive(Clone, Copy)]
 pub struct SpineUiState {
@@ -969,7 +969,7 @@ fn ScheduledWakeDivider(
             {has_prompt.then(|| view! {
                 <div
                     class="bs-rim-left w-full max-w-[640px] px-3.5 py-2.5 text-[13px] leading-[1.55] text-text whitespace-pre-wrap break-words"
-                    data-tone="info"
+                    data-tone=RimTone::Info.as_data_tone()
                     on:pointermove=move |event| update_rim_pointer(&event)
                 >
                     {prompt}
@@ -1036,7 +1036,7 @@ fn BoardNotificationDivider(
             {has_body.then(|| view! {
                 <div
                     class="bs-rim-left w-full max-w-[640px] px-3.5 py-2.5"
-                    data-tone="info"
+                    data-tone=RimTone::Info.as_data_tone()
                     on:pointermove=move |event| update_rim_pointer(&event)
                 >
                     {body.with_value(|raw| {
@@ -1055,12 +1055,12 @@ fn BoardNotificationDivider(
 const SUBAGENT_NOTIFICATION_PILL_CLASS: &str = "inline-flex items-center gap-1.5 max-w-full min-w-0 px-2.5 py-1 rounded-full bg-well/80 shadow-[inset_0_0_0_1px_var(--border)] text-[11.5px] leading-[1.3] text-text-muted";
 const SUBAGENT_NOTIFICATION_SUMMARY_CLASS: &str = "bs-rim-left w-full max-w-[640px] px-3.5 py-2.5 text-[13px] leading-[1.55] text-text whitespace-pre-wrap break-words";
 
-const fn subagent_notification_tone(status: ManagerSubagentStatus) -> &'static str {
+const fn subagent_notification_tone(status: ManagerSubagentStatus) -> RimTone {
     match status {
-        ManagerSubagentStatus::Completed => "done",
-        ManagerSubagentStatus::Failed => "failed",
-        ManagerSubagentStatus::Stopped => "warn",
-        ManagerSubagentStatus::Running | ManagerSubagentStatus::Unknown => "neutral",
+        ManagerSubagentStatus::Completed => RimTone::Done,
+        ManagerSubagentStatus::Failed => RimTone::Failed,
+        ManagerSubagentStatus::Stopped => RimTone::Warn,
+        ManagerSubagentStatus::Running | ManagerSubagentStatus::Unknown => RimTone::Neutral,
     }
 }
 
@@ -1125,7 +1125,7 @@ fn render_subagent_notification_summary(
             <button
                 type="button"
                 class=format!("{SUBAGENT_NOTIFICATION_SUMMARY_CLASS} text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2")
-                data-tone=tone
+                data-tone=tone.as_data_tone()
                 on:pointermove=move |event| update_rim_pointer(&event)
                 on:click=move |_| inspect_cb.run(sid)
             >
@@ -1136,7 +1136,7 @@ fn render_subagent_notification_summary(
         None => view! {
             <div
                 class=SUBAGENT_NOTIFICATION_SUMMARY_CLASS
-                data-tone=tone
+                data-tone=tone.as_data_tone()
                 on:pointermove=move |event| update_rim_pointer(&event)
             >
                 {summary}

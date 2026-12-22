@@ -37,6 +37,7 @@ use crate::staged_attachments::{
     send_block_reason,
 };
 use crate::staged_attachments_ui::{ComposerDropOverlay, StagedAttachmentStrip};
+use crate::styles::RimTone;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerPopover {
@@ -1083,7 +1084,7 @@ fn ComposerTopStrip(
                                     view! {
                                         <div
                                             class="bs-rim-left flex items-start gap-2 pl-[11px] pr-[9px] py-[7px] rounded-[9px] text-[12.5px] leading-[1.45] text-text-muted"
-                                            data-tone="neutral"
+                                            data-tone=RimTone::Neutral.as_data_tone()
                                             on:pointermove=move |event| update_rim_pointer(&event)
                                         >
                                             <IconQuote class="!w-[13px] !h-[13px] mt-0.5 text-text-muted flex-none" />

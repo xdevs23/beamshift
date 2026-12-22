@@ -7,11 +7,12 @@ use beamshift_contracts::{
 
 use super::model::{
     GitFileKey, GitTriggerTone, branch_display_label, change_kind_code, compute_sync_controls,
-    dirty_summary_label, filter_files, format_changed_files_summary, group_label, last_sync_label,
-    should_highlight_conflict_marker, should_show_file_filter, split_dir_and_name,
+    dirty_summary_label, filter_files, format_changed_files_summary, group_label, group_row_tone,
+    last_sync_label, should_highlight_conflict_marker, should_show_file_filter, split_dir_and_name,
     status_find_file, sync_action_label, trigger_tone,
 };
 use crate::api::{project_git_diff_url, project_git_sync_url};
+use crate::styles::RimTone;
 
 fn sample_file(
     path: &str,
@@ -130,6 +131,13 @@ fn formats_branch_and_dirty_summaries_for_normal_detached_unborn_and_non_git() {
     assert!(non_git.as_repo().is_none());
 
     assert_eq!(group_label(GitFileGroupWire::Conflict), "Merge conflicts");
+    assert_eq!(group_row_tone(GitFileGroupWire::Conflict), RimTone::Failed);
+    assert_eq!(group_row_tone(GitFileGroupWire::Staged), RimTone::Done);
+    assert_eq!(group_row_tone(GitFileGroupWire::Unstaged), RimTone::Info);
+    assert_eq!(
+        group_row_tone(GitFileGroupWire::Untracked),
+        RimTone::Neutral
+    );
     assert_eq!(format_changed_files_summary(1), "1 changed file");
     assert_eq!(format_changed_files_summary(3), "3 changed files");
     assert_eq!(last_sync_label(GitSyncAction::Fetch), "Fetched just now");

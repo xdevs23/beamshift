@@ -116,7 +116,7 @@ use crate::sidepane::SidepaneCtx;
 use crate::staged_attachments::{
     StagedAttachmentController, StagedSendAttachments, send_block_reason,
 };
-use crate::styles::{BTN, POP_SHEET};
+use crate::styles::{BTN, POP_SHEET, RimTone};
 use crate::url_state::{BoardItem, Stage, UrlState};
 use crate::voice_model_status::VoiceModelStatus;
 
@@ -5473,7 +5473,7 @@ fn ScrollableThreadPane(
                                             <div class="w-[min(780px,calc(100%-48px))] max-md:w-[calc(100%-24px)] mx-auto pt-4 pb-1">
                                                 <div
                                                     class="bs-rim-left imported-banner"
-                                                    data-tone="info"
+                                                    data-tone=RimTone::Info.as_data_tone()
                                                     on:pointermove=move |event| {
                                                         crate::dom_events::update_rim_pointer(&event);
                                                     }
@@ -5589,7 +5589,7 @@ fn ChatLoadErrorState(error: String, on_retry: Callback<()>) -> impl IntoView {
         >
             <div
                 class="bs-rim-left w-full p-4 flex flex-col gap-3 text-[12.5px]"
-                data-tone="failed"
+                data-tone=RimTone::Failed.as_data_tone()
                 on:pointermove=move |event| crate::dom_events::update_rim_pointer(&event)
             >
                 <div class="flex items-start gap-2.5">

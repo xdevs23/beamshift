@@ -11,6 +11,7 @@ use leptos::prelude::*;
 
 use crate::dom_events::update_rim_pointer;
 use crate::settings::{SettingsCtx, SettingsErrorBanner, SettingsPopover};
+use crate::styles::RimTone;
 
 use logic::{TitleGenDraftError, TitleGenMode};
 use pickers::{TitleHarnessPickerRow, TitleModelPickerRows};
@@ -102,7 +103,7 @@ fn TitleGenerationRetryRow(state: TitleGenState) -> impl IntoView {
         <Show when=move || !state.has_loaded().get() && !state.loading().get()>
             <div
                 class="bs-rim-row bs-settings-row flex-wrap"
-                data-tone="failed"
+                data-tone=RimTone::Failed.as_data_tone()
                 on:pointermove=move |event| update_rim_pointer(&event)
             >
                 <div class="bs-settings-row-copy">
@@ -188,7 +189,7 @@ fn TitleModelSourceRow(
     view! {
         <div
             class="bs-rim-row bs-settings-row flex-wrap"
-            data-tone="neutral"
+            data-tone=RimTone::Neutral.as_data_tone()
             on:pointermove=move |event| update_rim_pointer(&event)
         >
             <div class="bs-settings-row-copy">

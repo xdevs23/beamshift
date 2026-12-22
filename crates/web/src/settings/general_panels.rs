@@ -8,6 +8,7 @@ use crate::api;
 use crate::dom_events::update_rim_pointer;
 use crate::settings::title_generation::TitleGenerationSection;
 use crate::settings::{SettingsCtx, SettingsErrorBanner, SettingsProgressRail};
+use crate::styles::RimTone;
 use crate::theme::ThemeMode;
 
 fn system_prefers_reduced_motion() -> bool {
@@ -36,7 +37,7 @@ pub(super) fn AppearancePanel(ctx: SettingsCtx) -> impl IntoView {
                     <div class="flex flex-col gap-1 max-w-[620px]">
                         <div
                             class="bs-rim-row bs-settings-row"
-                            data-tone="neutral"
+                            data-tone=RimTone::Neutral.as_data_tone()
                             on:pointermove=move |event| update_rim_pointer(&event)
                         >
                             <div class="bs-settings-row-copy">
@@ -64,7 +65,7 @@ pub(super) fn AppearancePanel(ctx: SettingsCtx) -> impl IntoView {
 
                         <div
                             class="bs-rim-row bs-settings-row"
-                            data-tone="neutral"
+                            data-tone=RimTone::Neutral.as_data_tone()
                             on:pointermove=move |event| update_rim_pointer(&event)
                         >
                             <div class="bs-settings-row-copy">
@@ -197,7 +198,7 @@ fn HarnessConsentRow(
     view! {
         <div
             class="bs-rim-row bs-settings-row"
-            data-tone=if is_allowed { "done" } else { "neutral" }
+            data-tone=if is_allowed { RimTone::Done } else { RimTone::Neutral }.as_data_tone()
             on:pointermove=move |event| update_rim_pointer(&event)
         >
             <div class="bs-settings-row-copy">

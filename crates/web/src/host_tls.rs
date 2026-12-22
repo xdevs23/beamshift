@@ -11,6 +11,7 @@ use crate::api;
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{IconAlertCircle, IconClose};
 use crate::sidepane::SidepaneCtx;
+use crate::styles::RimTone;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IssueCopy {
@@ -219,7 +220,7 @@ pub fn HostTlsBanner(ctx: HostTlsCtx, sidepane: SidepaneCtx) -> impl IntoView {
                 <div class=banner_cls>
                     <div
                         class="bs-rim-left backdrop-blur-2xl w-[min(460px,100%)] px-3.5 py-2.5 flex items-start gap-2.5 text-[12.5px] leading-[1.45] text-text shadow-[0_20px_50px_-18px_var(--shade)] pointer-events-auto"
-                        data-tone="warn"
+                        data-tone=RimTone::Warn.as_data_tone()
                         role="status"
                         aria-live="polite"
                         on:pointermove=move |event| update_rim_pointer(&event)

@@ -87,7 +87,7 @@ fn WorkflowSwitcherTab(
             aria-selected=move || if is_selected.get() { "true" } else { "false" }
             aria-controls=WORKFLOW_PANEL_ID
             tabindex=move || if is_selected.get() { "0" } else { "-1" }
-            class="bs-seg-btn relative !h-[28px] !px-2.5 overflow-hidden flex-none"
+            class="bs-seg-btn relative [@media(min-width:768px)_and_(pointer:fine)]:h-[28px] [@media(min-width:768px)_and_(pointer:fine)]:px-2.5 overflow-hidden flex-none"
             on:click=move |_| selected_wf_id.set(Some(wf_id))
             on:keydown=move |event: KeyboardEvent| {
                 let key = event.key();

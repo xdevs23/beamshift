@@ -77,7 +77,7 @@ fn render_inline_subagent_view(
             {render_subagent_spine_node(status)}
             <div
                 class=card_cls
-                data-tone=subagent_card_tone(status)
+                data-tone=subagent_card_tone(status).as_data_tone()
                 on:pointermove=move |event| update_rim_pointer(&event)
                 on:click=move |_| on_inspect.run(subagent_id)
             >
@@ -264,7 +264,7 @@ pub fn CompactSubagentCard(
                     "bs-rim-card bs-compact-card group cursor-pointer"
                 }
             }
-            data-tone=move || subagent_card_tone(status.get())
+            data-tone=move || subagent_card_tone(status.get()).as_data_tone()
             on:pointermove=move |event| update_rim_pointer(&event)
             on:click=move |_| on_inspect.run(subagent_id)
         >
@@ -342,7 +342,7 @@ pub(in crate::manager) fn SubagentStopButton(
             type="button"
             aria-label=move || aria_label.get()
             disabled=move || is_stopping.get()
-            class="bs-ghost-danger relative z-[4] h-5 px-1.5 [@media(hover:hover)_and_(pointer:fine)]:opacity-55 group-hover:opacity-100 group-focus-within:opacity-100"
+            class="bs-ghost-danger relative z-[4] [@media(hover:hover)_and_(pointer:fine)]:h-5 [@media(hover:hover)_and_(pointer:fine)]:px-1.5 [@media(hover:hover)_and_(pointer:fine)]:opacity-55 group-hover:opacity-100 group-focus-within:opacity-100"
             on:click=move |event| {
                 event.stop_propagation();
                 on_stop.run(subagent_id);

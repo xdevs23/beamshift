@@ -23,6 +23,7 @@ use crate::manager::railbar::tree::{
 use crate::manager::railbar::{focus_and_select_input, focus_html_element};
 use crate::project_display::{BranchPill, BranchPillStyle};
 use crate::spinner::Spinner;
+use crate::styles::RimTone;
 
 #[derive(Clone, Copy)]
 pub(super) struct ChatListActions {
@@ -174,7 +175,7 @@ fn ChatListErrorState(error: String, on_retry: Callback<()>) -> impl IntoView {
         <div class="px-1 py-2" role="alert">
             <div
                 class="bs-rim-left p-2.5 flex flex-col gap-2 text-[12px]"
-                data-tone="failed"
+                data-tone=RimTone::Failed.as_data_tone()
                 on:pointermove=move |event| update_rim_pointer(&event)
             >
                 <div class="flex items-start gap-2">

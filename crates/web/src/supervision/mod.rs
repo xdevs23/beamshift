@@ -18,7 +18,7 @@ use crate::harness_consent::HarnessConsentCtx;
 use crate::host_commands::HostCommandsCtx;
 use crate::icons::{IconRadar, IconRefreshCw, IconShield};
 use crate::live_clock::use_live_clock;
-use crate::styles::{BTN, STAGE_CARD, STAGE_ICON_BOX};
+use crate::styles::{BTN, RimTone, STAGE_CARD, STAGE_ICON_BOX};
 use crate::url_state::UrlState;
 
 use cards::{PendingApprovalsSection, SupervisionAgentsSection};
@@ -246,7 +246,7 @@ fn SupervisionErrorBanner(
     view! {
         <div
             class="bs-rim-left px-4 py-3 flex items-center justify-between gap-3 flex-wrap"
-            data-tone="failed"
+            data-tone=RimTone::Failed.as_data_tone()
             role="alert"
             on:pointermove=move |event| update_rim_pointer(&event)
         >

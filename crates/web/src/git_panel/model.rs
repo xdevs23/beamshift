@@ -5,6 +5,8 @@ use beamshift_contracts::{
     GitStatusResponse, GitSyncAction,
 };
 
+use crate::styles::RimTone;
+
 pub const FILE_FILTER_MIN_COUNT: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -34,12 +36,17 @@ pub enum GitBannerTone {
 
 impl GitBannerTone {
     #[must_use]
-    pub const fn data_tone(self) -> &'static str {
+    pub const fn rim_tone(self) -> RimTone {
         match self {
-            Self::Done => "done",
-            Self::Warn => "warn",
-            Self::Failed => "failed",
+            Self::Done => RimTone::Done,
+            Self::Warn => RimTone::Warn,
+            Self::Failed => RimTone::Failed,
         }
+    }
+
+    #[must_use]
+    pub const fn data_tone(self) -> &'static str {
+        self.rim_tone().as_data_tone()
     }
 }
 
@@ -60,13 +67,18 @@ pub enum GitTriggerTone {
 
 impl GitTriggerTone {
     #[must_use]
-    pub const fn data_tone(self) -> &'static str {
+    pub const fn rim_tone(self) -> RimTone {
         match self {
-            Self::Info => "info",
-            Self::Done => "done",
-            Self::Warn => "warn",
-            Self::Failed => "failed",
+            Self::Info => RimTone::Info,
+            Self::Done => RimTone::Done,
+            Self::Warn => RimTone::Warn,
+            Self::Failed => RimTone::Failed,
         }
+    }
+
+    #[must_use]
+    pub const fn data_tone(self) -> &'static str {
+        self.rim_tone().as_data_tone()
     }
 }
 
@@ -236,12 +248,12 @@ pub const fn diff_group_label(group: GitFileGroupWire) -> &'static str {
 }
 
 #[must_use]
-pub const fn group_row_tone(group: GitFileGroupWire) -> &'static str {
+pub const fn group_row_tone(group: GitFileGroupWire) -> RimTone {
     match group {
-        GitFileGroupWire::Conflict => "failed",
-        GitFileGroupWire::Staged => "done",
-        GitFileGroupWire::Unstaged => "info",
-        GitFileGroupWire::Untracked | GitFileGroupWire::Unknown => "neutral",
+        GitFileGroupWire::Conflict => RimTone::Failed,
+        GitFileGroupWire::Staged => RimTone::Done,
+        GitFileGroupWire::Unstaged => RimTone::Info,
+        GitFileGroupWire::Untracked | GitFileGroupWire::Unknown => RimTone::Neutral,
     }
 }
 

@@ -12,6 +12,7 @@ use crate::icons::{
     IconAlertCircle, IconArrowDown, IconArrowUp, IconChevronDown, IconCircleCheck, IconClose,
     IconGitBranch, IconGitCommitHorizontal, IconRefreshCw, IconSearch,
 };
+use crate::styles::RimTone;
 
 use super::GitPanelCtx;
 use super::diff_view::GitDiffPane;
@@ -298,16 +299,16 @@ fn SyncActionButton(
     on_sync: Callback<GitSyncAction>,
 ) -> impl IntoView {
     let is_active = Memo::new(move |_| in_flight.get() == Some(action));
-    let tone_attr = match action {
-        GitSyncAction::Fetch => "info",
-        GitSyncAction::Pull => "warn",
-        GitSyncAction::Push => "done",
+    let tone = match action {
+        GitSyncAction::Fetch => RimTone::Info,
+        GitSyncAction::Pull => RimTone::Warn,
+        GitSyncAction::Push => RimTone::Done,
     };
 
     view! {
         <button
             type="button"
-            data-tone=tone_attr
+            data-tone=tone.as_data_tone()
             disabled=move || !availability.get().enabled
             title=move || {
                 availability.get().disabled_reason.map_or_else(
@@ -560,7 +561,7 @@ fn GitFileRail(ctx: GitPanelCtx) -> impl IntoView {
                 </div>
 
                 <Show when=move || should_show_file_filter(total_files.get())>
-                    <label class="bs-search-field w-full !h-[28px] !px-2.5">
+                    <label class="bs-search-field w-full [@media(min-width:768px)_and_(pointer:fine)]:h-[28px] [@media(min-width:768px)_and_(pointer:fine)]:px-2.5">
                         <IconSearch class="!w-3.5 !h-3.5 text-text-faint flex-none" />
                         <input
                             type="text"
@@ -783,7 +784,7 @@ fn GitFileRow(ctx: GitPanelCtx, file: GitChangedFileDto) -> impl IntoView {
     view! {
         <button
             type="button"
-            data-tone=row_tone
+            data-tone=row_tone.as_data_tone()
             aria-current=move || is_selected.get().then_some("true")
             title=path_title
             class=move || {

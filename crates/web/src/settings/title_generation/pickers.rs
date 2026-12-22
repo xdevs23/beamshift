@@ -12,6 +12,7 @@ use crate::settings::popover_placement::{
     DEFAULT_POPOVER_MAX_HEIGHT_PX, DEFAULT_POPOVER_MAX_WIDTH_PX, PopoverHorizontalAlign,
     PopoverPlacementConfig, use_popover_placement,
 };
+use crate::styles::RimTone;
 
 use super::logic::{TitleGenDraft, models_for_harness};
 use super::state::TitleGenState;
@@ -52,7 +53,14 @@ pub(super) fn TitleHarnessPickerRow(
     view! {
         <div
             class="bs-rim-row bs-settings-row flex-wrap"
-            data-tone=move || if harness_blocked.get() { "warn" } else { "neutral" }
+            data-tone=move || {
+                if harness_blocked.get() {
+                    RimTone::Warn
+                } else {
+                    RimTone::Neutral
+                }
+                .as_data_tone()
+            }
             on:pointermove=move |event| update_rim_pointer(&event)
         >
             <div class="bs-settings-row-copy">
@@ -205,7 +213,7 @@ pub(super) fn TitleModelPickerRows(
     view! {
         <div
             class="bs-rim-row bs-settings-row flex-wrap"
-            data-tone="neutral"
+            data-tone=RimTone::Neutral.as_data_tone()
             on:pointermove=move |event| update_rim_pointer(&event)
         >
             <div class="bs-settings-row-copy">
@@ -342,7 +350,7 @@ fn TitleCustomModelRow(state: TitleGenState, controls_disabled: Memo<bool>) -> i
     view! {
         <div
             class="bs-rim-row bs-settings-row flex-wrap"
-            data-tone="neutral"
+            data-tone=RimTone::Neutral.as_data_tone()
             on:pointermove=move |event| update_rim_pointer(&event)
         >
             <div class="bs-settings-row-copy">

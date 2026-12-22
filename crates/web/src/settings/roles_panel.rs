@@ -33,6 +33,7 @@ use crate::settings::{
     ConfirmAction, SettingsCtx, SettingsErrorBanner, SettingsPopover, SettingsProgressRail,
     flash_saved_indicator,
 };
+use crate::styles::RimTone;
 use crate::tiles::{TileSize, project_tile};
 
 #[derive(Clone, Copy)]
@@ -343,7 +344,14 @@ fn RoleListRow(
         <button
             type="button"
             class="bs-rim-row bs-settings-item-row"
-            data-tone=move || if is_immutable.get() { "neutral" } else { "info" }
+            data-tone=move || {
+                if is_immutable.get() {
+                    RimTone::Neutral
+                } else {
+                    RimTone::Info
+                }
+                .as_data_tone()
+            }
             aria-current=move || is_selected.get().then_some("true")
             on:pointermove=move |event| update_rim_pointer(&event)
             on:click=move |_| {
@@ -868,11 +876,11 @@ fn render_permission_row(
     let perm_id = perm.id;
     let is_scoped = perm.target_kind == Some(PermissionTargetKindWire::Project);
     let tone = if any_direct {
-        "done"
+        RimTone::Done
     } else if any_implied {
-        "info"
+        RimTone::Info
     } else {
-        "neutral"
+        RimTone::Neutral
     };
     let row_cls = if any_effective {
         "bs-perm-row bs-rim-row"
@@ -914,7 +922,7 @@ fn render_untargeted_permission_row(
     ctx: &RenderNodeCtx,
     perm_id: i64,
     label: String,
-    tone: &'static str,
+    tone: RimTone,
     row_cls: &'static str,
     entry: &ResolvedPermissionScopes,
     any_effective: bool,
@@ -941,7 +949,7 @@ fn render_untargeted_permission_row(
     view! {
         <div
             class=row_cls
-            data-tone=tone
+            data-tone=tone.as_data_tone()
             on:pointermove=move |event| update_rim_pointer(&event)
         >
             <div class="bs-perm-row-main">
@@ -987,7 +995,7 @@ fn ScopedPermissionRow(
     role_id: i64,
     perm_id: i64,
     label: String,
-    tone: &'static str,
+    tone: RimTone,
     row_cls: &'static str,
     entry: ResolvedPermissionScopes,
     editable: Memo<bool>,
@@ -1045,7 +1053,7 @@ fn ScopedPermissionRow(
     view! {
         <div
             class=row_cls
-            data-tone=tone
+            data-tone=tone.as_data_tone()
             on:pointermove=move |event| update_rim_pointer(&event)
         >
             <div class="bs-perm-row-main">

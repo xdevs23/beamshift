@@ -12,6 +12,7 @@ use crate::session_import::logic::{
     ListPaneEmptyState, SessionKey, format_relative_age, group_sessions_by_recency,
     resolve_list_pane_empty_state, session_display_title,
 };
+use crate::styles::RimTone;
 
 #[derive(Clone, Copy)]
 pub(super) struct ListPaneProps {
@@ -123,7 +124,7 @@ fn ListPaneEmptyView(
             ListPaneEmptyState::ScanError(message) => view! {
                 <div
                     class="bs-rim-left px-3 py-2.5 flex flex-col gap-2 text-[12.4px] text-text"
-                    data-tone="failed"
+                    data-tone=RimTone::Failed.as_data_tone()
                     role="alert"
                     on:pointermove=move |event| update_rim_pointer(&event)
                 >
@@ -211,9 +212,9 @@ fn SessionListRow(
     let key_for_sel = key.clone();
     let is_selected = Memo::new(move |_| selected.with(|cur| cur.as_ref() == Some(&key_for_sel)));
     let tone = if session.imported_conversation_id.is_some() {
-        "done"
+        RimTone::Done
     } else {
-        "info"
+        RimTone::Info
     };
     let harness = session.harness.clone();
     let title = session_display_title(&session).to_owned();
@@ -233,7 +234,7 @@ fn SessionListRow(
                     "bs-rim-row bs-import-row"
                 }
             }
-            data-tone=tone
+            data-tone=tone.as_data_tone()
             on:pointermove=move |event| update_rim_pointer(&event)
             on:click=move |_| on_select.run(key.clone())
         >

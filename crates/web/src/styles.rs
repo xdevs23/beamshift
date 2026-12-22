@@ -1,5 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RimTone {
+    Neutral,
+    Info,
+    Running,
+    Done,
+    Warn,
+    Failed,
+    Bg,
+}
+
+impl RimTone {
+    #[must_use]
+    pub const fn as_data_tone(self) -> &'static str {
+        match self {
+            Self::Neutral => "neutral",
+            Self::Info => "info",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Warn => "warn",
+            Self::Failed => "failed",
+            Self::Bg => "bg",
+        }
+    }
+}
+
 pub const ISLAND: &str = "rounded-[14px] bg-glass-fill backdrop-blur-2xl shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_20px_50px_-18px_var(--shade)]";
 
 pub const POP_SHEET: &str = "bs-glass-sheet motion-safe:animate-rise";
@@ -75,3 +101,19 @@ pub const COMPANION_DESKTOP_BUSY: &str =
 pub const COMPANION_MOBILE_BASE: &str = "h-11 min-w-[44px] rounded-[11px] inline-flex items-center justify-center gap-2 overflow-hidden whitespace-nowrap text-[13px] font-medium backdrop-blur-2xl select-none cursor-pointer";
 
 pub const COMPANION_MOBILE_GLASS: &str = "bg-glass-fill text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_14px_32px_-12px_var(--shade)]";
+
+#[cfg(test)]
+mod tests {
+    use super::RimTone;
+
+    #[test]
+    fn rim_tone_as_data_tone_matches_css_selectors() {
+        assert_eq!(RimTone::Neutral.as_data_tone(), "neutral");
+        assert_eq!(RimTone::Info.as_data_tone(), "info");
+        assert_eq!(RimTone::Running.as_data_tone(), "running");
+        assert_eq!(RimTone::Done.as_data_tone(), "done");
+        assert_eq!(RimTone::Warn.as_data_tone(), "warn");
+        assert_eq!(RimTone::Failed.as_data_tone(), "failed");
+        assert_eq!(RimTone::Bg.as_data_tone(), "bg");
+    }
+}

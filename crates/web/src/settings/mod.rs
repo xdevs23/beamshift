@@ -24,6 +24,7 @@ use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconClose, IconLink, IconSearch, IconSettings, IconShield, IconSlidersHorizontal, IconSunMoon,
 };
+use crate::styles::RimTone;
 use crate::theme::ThemeMode;
 
 use general_panels::{AppearancePanel, HarnessesPanel};
@@ -531,7 +532,7 @@ pub(super) fn SettingsErrorBanner(
         <Show when=move || error.with(Option::is_some)>
             <div
                 class=cls.clone()
-                data-tone="failed"
+                data-tone=RimTone::Failed.as_data_tone()
                 role="alert"
                 on:pointermove=move |event| update_rim_pointer(&event)
             >
@@ -948,7 +949,14 @@ fn RailNavButton(
         <button
             type="button"
             class="bs-rim-row bs-settings-rail-btn"
-            data-tone=move || if is_selected.get() { "info" } else { "neutral" }
+            data-tone=move || {
+                if is_selected.get() {
+                    RimTone::Info
+                } else {
+                    RimTone::Neutral
+                }
+                .as_data_tone()
+            }
             aria-current=move || is_selected.get().then_some("page")
             on:pointermove=move |event| update_rim_pointer(&event)
             on:click=move |_| on_select.run(target)

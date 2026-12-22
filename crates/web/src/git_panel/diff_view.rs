@@ -8,6 +8,7 @@ use leptos::prelude::*;
 use crate::dom_events::update_rim_pointer;
 use crate::drawer_shell::trigger_copy_with_feedback;
 use crate::icons::{IconAlertCircle, IconArrowLeft, IconCheck, IconClose, IconCopy, IconFile};
+use crate::styles::RimTone;
 
 use super::GitPanelCtx;
 use super::model::{GitFileKey, diff_group_label, should_highlight_conflict_marker};
@@ -152,7 +153,7 @@ fn render_diff_state(
             <div class="p-4">
                 <div
                     class="bs-rim-left p-3 flex items-start gap-2.5 text-[12.2px]"
-                    data-tone="failed"
+                    data-tone=RimTone::Failed.as_data_tone()
                     on:pointermove=move |event| update_rim_pointer(&event)
                 >
                     <IconAlertCircle class="!w-4 !h-4 text-danger-text flex-none mt-0.5" />
@@ -209,7 +210,7 @@ fn render_diff_body(diff: GitFileDiffResponse) -> AnyView {
                 <div class="p-2.5 border-b border-divider">
                     <div
                         class="bs-rim-left px-3 py-2 flex items-center gap-2 text-[11.8px]"
-                        data-tone="warn"
+                        data-tone=RimTone::Warn.as_data_tone()
                         on:pointermove=move |event| update_rim_pointer(&event)
                     >
                         <IconAlertCircle class="!w-3.5 !h-3.5 text-warn flex-none" />

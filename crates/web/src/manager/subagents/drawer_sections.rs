@@ -19,7 +19,7 @@ use crate::icons::{
 };
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
 use crate::markdown::{MarkdownFileScope, render_markdown};
-use crate::styles::ICON_BTN;
+use crate::styles::{ICON_BTN, RimTone};
 
 use super::card::{CompactSubagentCard, CompactSubagentDisplay, SubagentStopButton};
 use super::{
@@ -183,7 +183,7 @@ pub(super) fn DrawerSubmittedResult(
                 view! {
                     <section
                         class="bs-rim-left flex flex-col"
-                        data-tone="done"
+                        data-tone=RimTone::Done.as_data_tone()
                         on:pointermove=move |event| update_rim_pointer(&event)
                     >
                         <div class="px-3.5 py-2 flex items-center justify-between gap-2 shadow-[inset_0_-1px_0_0_var(--divider)]">
@@ -250,7 +250,7 @@ pub(super) fn DrawerFailureBanner(subagent: Memo<Option<ManagerSubagentDto>>) ->
                 Some(view! {
                     <div
                         class="bs-rim-left px-3.5 py-2.5 text-[12.5px] leading-[1.5] text-danger-text flex items-start gap-2"
-                        data-tone="failed"
+                        data-tone=RimTone::Failed.as_data_tone()
                         role="alert"
                         on:pointermove=move |event| update_rim_pointer(&event)
                     >

@@ -114,6 +114,8 @@
   --specular: color-mix(in oklch, var(--base-994) 6%, transparent);
   --glass-fill: color-mix(in oklch, var(--base-230) 76%, transparent);
   --glass-sheet: color-mix(in oklch, var(--base-145) 95%, transparent);
+  --glass-sheet-solid: var(--base-145);
+  --rim-specular: var(--base-994);
   --glass-raised: var(--active);
   --glass-hover: var(--hover);
   --rim: var(--specular);
@@ -182,6 +184,7 @@
   --dock-top: color-mix(in oklch, var(--base-145) 92%, transparent);
   --dock-fill: color-mix(in oklch, var(--base-118) 88%, transparent);
   --dock-fill-solid: var(--base-118);
+  --scroll-fade-bg: var(--dock-fill-solid);
   --dock-popover: color-mix(in oklch, var(--base-145) 95%, transparent);
   --dock-border: color-mix(in oklch, var(--base-994) 8.5%, transparent);
   --dock-border-strong: color-mix(in oklch, var(--base-994) 13.5%, transparent);
@@ -248,6 +251,8 @@
     --specular: color-mix(in oklch, var(--base-994) 75%, transparent);
     --glass-fill: color-mix(in oklch, var(--base-994) 82%, transparent);
     --glass-sheet: color-mix(in oklch, var(--base-994) 94%, transparent);
+    --glass-sheet-solid: var(--base-994);
+    --rim-specular: var(--base-994);
     --glass-raised: var(--active);
     --glass-hover: var(--hover);
     --rim: var(--specular);
@@ -330,6 +335,7 @@
     --dock-top: color-mix(in oklch, var(--base-996) 94%, transparent);
     --dock-fill: color-mix(in oklch, var(--base-994) 86%, transparent);
     --dock-fill-solid: var(--base-994);
+    --scroll-fade-bg: var(--dock-fill-solid);
     --dock-popover: color-mix(in oklch, var(--base-996) 96%, transparent);
     --dock-border: color-mix(in oklch, var(--base-000) 9%, transparent);
     --dock-border-strong: color-mix(in oklch, var(--base-000) 15%, transparent);
@@ -368,6 +374,8 @@
   --specular: color-mix(in oklch, var(--base-994) 75%, transparent);
   --glass-fill: color-mix(in oklch, var(--base-994) 82%, transparent);
   --glass-sheet: color-mix(in oklch, var(--base-994) 94%, transparent);
+  --glass-sheet-solid: var(--base-994);
+  --rim-specular: var(--base-994);
   --glass-raised: var(--active);
   --glass-hover: var(--hover);
   --rim: var(--specular);
@@ -450,6 +458,7 @@
   --dock-top: color-mix(in oklch, var(--base-996) 94%, transparent);
   --dock-fill: color-mix(in oklch, var(--base-994) 86%, transparent);
   --dock-fill-solid: var(--base-994);
+  --scroll-fade-bg: var(--dock-fill-solid);
   --dock-popover: color-mix(in oklch, var(--base-996) 96%, transparent);
   --dock-border: color-mix(in oklch, var(--base-000) 9%, transparent);
   --dock-border-strong: color-mix(in oklch, var(--base-000) 15%, transparent);
@@ -493,6 +502,7 @@
   --color-border-strong: var(--border-strong);
   --color-glass-fill: var(--glass-fill);
   --color-glass-sheet: var(--glass-sheet);
+  --color-glass-sheet-solid: var(--glass-sheet-solid);
   --color-glass-raised: var(--glass-raised);
   --color-glass-hover: var(--glass-hover);
   --color-rim: var(--rim);
@@ -865,7 +875,7 @@ body[data-dragging-project] * {
   opacity: 0;
   background: radial-gradient(
     120px circle at var(--mx, 20%) var(--my, 0%),
-    color-mix(in oklch, var(--card-tint) 92%, var(--base-994) 22%) 0%,
+    color-mix(in oklch, var(--card-tint) 92%, var(--rim-specular) 22%) 0%,
     color-mix(in oklch, var(--card-tint) 36%, transparent) 46%,
     transparent 78%
   );
@@ -976,7 +986,7 @@ body[data-dragging-project] * {
   );
   color: var(--tb-tone);
   box-shadow:
-    inset 0 1px 0 0 color-mix(in oklch, var(--tb-tone) 34%, var(--base-994) 12%),
+    inset 0 1px 0 0 color-mix(in oklch, var(--tb-tone) 34%, var(--rim-specular) 12%),
     inset 0 0 0 1px var(--tb-ring);
 }
 .board-type-badge[data-type="bug"] {
@@ -1125,6 +1135,7 @@ body[data-dragging-project] * {
 @layer components {
   .bs-glass-chassis {
     @apply rounded-[14px] overflow-hidden;
+    --scroll-fade-bg: var(--dock-fill-solid);
     background: linear-gradient(180deg, var(--dock-top) 0%, var(--dock-fill) 100%);
     backdrop-filter: blur(28px);
     -webkit-backdrop-filter: blur(28px);
@@ -1147,6 +1158,7 @@ body[data-dragging-project] * {
 
   .bs-glass-sheet {
     @apply rounded-[14px] bg-glass-sheet backdrop-blur-2xl;
+    --scroll-fade-bg: var(--glass-sheet-solid);
     box-shadow:
       inset 0 1px 0 0 var(--specular),
       inset 0 0 0 1px var(--border),
@@ -1344,7 +1356,7 @@ body[data-dragging-project] * {
     opacity: 0;
     background: radial-gradient(
       118px circle at var(--mx, 20%) var(--my, 0%),
-      color-mix(in oklch, var(--card-tint) 92%, var(--base-994) 22%) 0%,
+      color-mix(in oklch, var(--card-tint) 92%, var(--rim-specular) 22%) 0%,
       color-mix(in oklch, var(--card-tint) 36%, transparent) 46%,
       transparent 78%
     );
@@ -1403,7 +1415,7 @@ body[data-dragging-project] * {
     pointer-events: none;
     background: radial-gradient(
       210px 155% at 0% 50%,
-      color-mix(in oklch, var(--card-tint, var(--text-strong)) 68%, var(--base-994) 8%) 0%,
+      color-mix(in oklch, var(--card-tint, var(--text-strong)) 68%, var(--rim-specular) 8%) 0%,
       color-mix(in oklch, var(--card-tint, var(--text-strong)) 36%, transparent) 36%,
       color-mix(in oklch, var(--card-tint, var(--text-strong)) 14%, transparent) 68%,
       transparent 100%
@@ -1442,7 +1454,7 @@ body[data-dragging-project] * {
     opacity: 0;
     background: radial-gradient(
       148px circle at var(--mx, 0%) var(--my, 50%),
-      color-mix(in oklch, var(--card-tint, var(--text-strong)) 94%, var(--base-994) 22%) 0%,
+      color-mix(in oklch, var(--card-tint, var(--text-strong)) 94%, var(--rim-specular) 22%) 0%,
       color-mix(in oklch, var(--card-tint, var(--text-strong)) 42%, transparent) 48%,
       transparent 82%
     );
@@ -1574,6 +1586,17 @@ body[data-dragging-project] * {
   .bs-search-field input {
     @apply min-w-0 bg-transparent border-0 text-[12px] text-text-strong placeholder:text-text-faint outline-none;
   }
+  @media (max-width: 767px), (pointer: coarse) {
+    .bs-seg-btn {
+      @apply min-h-11 h-auto px-3 text-[12.5px];
+    }
+    .bs-search-field {
+      @apply min-h-11 h-auto px-2.5;
+    }
+    .bs-search-field input {
+      font-size: 16px;
+    }
+  }
 
   .bs-ghost-danger {
     @apply inline-flex items-center gap-1 h-[22px] px-[7px] rounded-[6px] text-[11.5px] font-[520] text-text-muted bg-transparent cursor-pointer transition-[background-color,color,box-shadow,opacity] duration-150;
@@ -1615,7 +1638,7 @@ body[data-dragging-project] * {
   }
   .bs-scroll-fade {
     @apply pointer-events-none absolute inset-x-0 bottom-0 h-6 opacity-[0.94] transition-opacity duration-150;
-    background: linear-gradient(to bottom, transparent, var(--dock-fill-solid));
+    background: linear-gradient(to bottom, transparent, var(--scroll-fade-bg, var(--dock-fill-solid)));
   }
   .bs-scroll-fade[data-scroll-fade="false"],
   .bs-scroll-well[data-scroll-fade="false"] > .bs-scroll-fade,
@@ -1625,11 +1648,11 @@ body[data-dragging-project] * {
 
   .bs-tray-bounds {
     @apply flex-[0_1_auto] min-h-0 flex flex-col overflow-hidden;
-    max-height: max(40px, min(max(360px, calc((100dvh - 304px) * 0.5)), calc(100dvh - 400px)));
+    max-height: max(160px, min(max(360px, calc((100dvh - 304px) * 0.5)), calc(100dvh - 400px)));
   }
   @media (max-width: 767px) {
     .bs-tray-bounds {
-      max-height: max(40px, min(50dvh, calc(100dvh - var(--mobile-top-bar-h) - 220px)));
+      max-height: max(160px, min(50dvh, calc(100dvh - var(--mobile-top-bar-h) - 220px)));
     }
   }
 
@@ -2241,6 +2264,10 @@ body[data-dragging-project] * {
     background: var(--dock-hover);
     color: var(--text-strong);
   }
+  .bs-import-icon-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
   .bs-import-icon-btn:disabled {
     cursor: default;
     opacity: 0.45;
@@ -2293,6 +2320,10 @@ body[data-dragging-project] * {
       inset 0 1px 0 0 var(--specular),
       inset 0 0 0 1px var(--dock-active-ring);
   }
+  .bs-import-row:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
 
   .bs-import-detail-pane {
     display: flex;
@@ -2326,6 +2357,10 @@ body[data-dragging-project] * {
   .bs-import-copy-id-btn:hover {
     color: var(--text-strong);
     background: var(--dock-hover);
+  }
+  .bs-import-copy-id-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
   }
 
   .bs-import-tx-turn {
@@ -2367,6 +2402,10 @@ body[data-dragging-project] * {
   .bs-import-btn-quiet:hover {
     background: var(--surface-hi);
   }
+  .bs-import-btn-quiet:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
   .bs-import-btn-quiet:disabled {
     cursor: default;
     opacity: 0.45;
@@ -2388,6 +2427,10 @@ body[data-dragging-project] * {
   }
   .bs-import-btn-primary:hover {
     opacity: 0.9;
+  }
+  .bs-import-btn-primary:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
   }
   .bs-import-btn-primary:disabled {
     cursor: default;

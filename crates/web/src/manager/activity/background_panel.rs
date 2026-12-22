@@ -6,6 +6,7 @@ use leptos::prelude::*;
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{IconChevronRight, IconTerminal};
 use crate::manager::time_format::format_elapsed_ms;
+use crate::styles::RimTone;
 
 use super::filter_bar::TraySearchBar;
 use super::model::{ActivityBackgroundTask, filter_background_tasks};
@@ -36,7 +37,7 @@ fn BackgroundTaskRow(
                     )
                 })
             }
-            data-tone="bg"
+            data-tone=RimTone::Bg.as_data_tone()
             class="bs-rim-row group w-full min-h-[30px] max-sm:min-h-[36px] px-2.5 py-1 flex items-center gap-2 min-w-0 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
             on:pointermove=move |event| update_rim_pointer(&event)
             on:click=move |_| on_inspect.run(id_store.get_value())

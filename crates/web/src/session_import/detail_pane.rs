@@ -18,6 +18,7 @@ use crate::session_import::logic::{
     PrimaryImportCta, format_turn_count_header, format_updated_phrase, import_mode_hint,
     primary_import_cta, session_display_title, short_session_id,
 };
+use crate::styles::RimTone;
 
 #[derive(Clone, Copy)]
 pub(super) struct DetailPaneProps {
@@ -185,7 +186,7 @@ fn SelectedSessionDetail(
                         view! {
                             <div
                                 class="bs-rim-card px-3 py-2.5 flex items-start gap-2 text-[12.4px] leading-[1.45] text-text"
-                                data-tone="done"
+                                data-tone=RimTone::Done.as_data_tone()
                                 on:pointermove=move |event| update_rim_pointer(&event)
                             >
                                 <IconCircleCheck class="!w-3.5 !h-3.5 text-done flex-none mt-0.5" />
@@ -368,7 +369,7 @@ fn InlineErrorCallout(
         <Show when=move || error.with(Option::is_some)>
             <div
                 class="bs-rim-left px-3 py-2.5 flex items-start gap-2 text-[12.4px] text-text"
-                data-tone="failed"
+                data-tone=RimTone::Failed.as_data_tone()
                 role="alert"
                 on:pointermove=move |event| update_rim_pointer(&event)
             >

@@ -14,6 +14,7 @@ use crate::icons::{
     IconShield, IconTerminal,
 };
 use crate::manager::{format_elapsed_ms, subagent_role_label};
+use crate::styles::RimTone;
 use crate::tiles::{TileSize, project_tile};
 
 use super::model::{
@@ -169,7 +170,14 @@ fn SupervisionAgentCard(
     view! {
         <article
             class="bs-rim-card flex flex-col"
-            data-tone=move || if is_active.get() { "running" } else { "neutral" }
+            data-tone=move || {
+                if is_active.get() {
+                    RimTone::Running
+                } else {
+                    RimTone::Neutral
+                }
+                .as_data_tone()
+            }
             on:pointermove=move |event| update_rim_pointer(&event)
         >
             <button
@@ -353,7 +361,7 @@ fn SupervisionSubagentRow(
                 })
             }
             disabled=move || !can_navigate.get()
-            data-tone="running"
+            data-tone=RimTone::Running.as_data_tone()
             style=move || {
                 subagent.with(|item| {
                     subagent_indent_style(item.as_ref().map_or(0, |sub| sub.depth))

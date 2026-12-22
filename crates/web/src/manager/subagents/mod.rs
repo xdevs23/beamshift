@@ -19,6 +19,7 @@ use serde::Deserialize;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::manager::pickers::effort_short_label;
 use crate::manager::tool_view::{ToolExecution, ToolRunStatus};
+use crate::styles::RimTone;
 
 pub use card::{CompactSubagentCard, CompactSubagentDisplay, InlineSubagentCard};
 pub use drawer::SubagentInspectDrawer;
@@ -132,12 +133,12 @@ pub(in crate::manager) fn resolve_subagent_harness_name(
     consent.map_or_else(|| id.as_str().to_owned(), |ctx| ctx.display_name(id))
 }
 
-pub(in crate::manager) const fn subagent_card_tone(status: ManagerSubagentStatus) -> &'static str {
+pub(in crate::manager) const fn subagent_card_tone(status: ManagerSubagentStatus) -> RimTone {
     match status {
-        ManagerSubagentStatus::Running => "running",
-        ManagerSubagentStatus::Completed => "done",
-        ManagerSubagentStatus::Failed => "failed",
-        ManagerSubagentStatus::Stopped | ManagerSubagentStatus::Unknown => "neutral",
+        ManagerSubagentStatus::Running => RimTone::Running,
+        ManagerSubagentStatus::Completed => RimTone::Done,
+        ManagerSubagentStatus::Failed => RimTone::Failed,
+        ManagerSubagentStatus::Stopped | ManagerSubagentStatus::Unknown => RimTone::Neutral,
     }
 }
 

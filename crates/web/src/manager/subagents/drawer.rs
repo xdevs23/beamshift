@@ -8,7 +8,7 @@ use crate::drawer_shell::setup_modal_drawer_focus_and_keys;
 use crate::icons::IconAlertCircle;
 use crate::manager::spine::SpineUiState;
 use crate::manager::{ScrollToLatestButton, is_scroll_pinned_to_bottom};
-use crate::styles::GLASS_SHEET;
+use crate::styles::{GLASS_SHEET, RimTone};
 
 use super::drawer_sections::{
     DrawerChildSubagents, DrawerFailureBanner, DrawerHeader, DrawerSubmittedResult,
@@ -25,7 +25,7 @@ fn DrawerErrorBanner(error: ReadSignal<Option<String>>) -> impl IntoView {
         <Show when=move || error.with(Option::is_some)>
             <div
                 class="bs-rim-left px-3.5 py-2.5 text-[12.5px] leading-[1.5] text-danger-text flex items-start gap-2"
-                data-tone="failed"
+                data-tone=RimTone::Failed.as_data_tone()
                 role="alert"
                 on:pointermove=move |event| update_rim_pointer(&event)
             >

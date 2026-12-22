@@ -27,6 +27,7 @@ use crate::settings::{
     ConfirmAction, MintedLinkSecret, SettingsCtx, SettingsErrorBanner, SettingsPopover,
     SettingsProgressRail, SettingsSection, flash_saved_indicator,
 };
+use crate::styles::RimTone;
 
 #[derive(Clone, Copy)]
 struct LinksPanelState {
@@ -158,7 +159,7 @@ fn LinksSublist(
                             view! {
                                 <button
                                     type="button"
-                                    class="bs-seg-btn !px-[7px] !text-[11.6px]"
+                                    class="bs-seg-btn [@media(min-width:768px)_and_(pointer:fine)]:px-[7px] [@media(min-width:768px)_and_(pointer:fine)]:text-[11.6px]"
                                     aria-pressed=move || if state.status_filter.get() == filter { "true" } else { "false" }
                                     on:click=move |_| state.status_filter.set(filter)
                                 >
@@ -307,12 +308,13 @@ fn LinkListRow(
             type="button"
             class="bs-rim-row bs-settings-item-row"
             data-tone=move || match status.get() {
-                AccessLinkStatusWire::Active => "done",
-                AccessLinkStatusWire::Used => "info",
+                AccessLinkStatusWire::Active => RimTone::Done,
+                AccessLinkStatusWire::Used => RimTone::Info,
                 AccessLinkStatusWire::Expired
                 | AccessLinkStatusWire::Revoked
-                | AccessLinkStatusWire::Unknown => "neutral",
+                | AccessLinkStatusWire::Unknown => RimTone::Neutral,
             }
+            .as_data_tone()
             aria-current=move || is_selected.get().then_some("true")
             on:pointermove=move |event| update_rim_pointer(&event)
             on:click=move |_| {
@@ -999,7 +1001,7 @@ fn LinkDetailInspector(
                     view! {
                         <div
                             class="bs-rim-left bs-url-box"
-                            data-tone=if fresh { "done" } else { "info" }
+                            data-tone=if fresh { RimTone::Done } else { RimTone::Info }.as_data_tone()
                             on:pointermove=move |event| update_rim_pointer(&event)
                         >
                             <div class="flex items-center justify-between gap-2 flex-wrap">

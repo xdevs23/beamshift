@@ -132,7 +132,7 @@ use sidepane::{
 };
 use socket::{ConnectionState, RevSignals, SocketHandle};
 use stages::{ManagerStage, SessionsChatStage, SupervisionStage, TerminalEmptyStage};
-use styles::POP_SHEET;
+use styles::{POP_SHEET, RimTone};
 use switcher::{
     LaunchTarget, PaneView, RowBudget, SwitcherCtx, SwitcherDialog, SwitcherDialogs, SwitcherPane,
 };
@@ -935,7 +935,7 @@ fn WorkspaceStagePlaceholder(
                 Some(detail) => view! {
                     <div
                         class="bs-rim-left max-w-[420px] w-full px-4 py-3.5 flex flex-col gap-3"
-                        data-tone="failed"
+                        data-tone=RimTone::Failed.as_data_tone()
                         role="alert"
                     >
                         <div class="flex flex-col gap-1">

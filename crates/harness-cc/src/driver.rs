@@ -265,8 +265,12 @@ struct ClaudeCommandInfo {
 #[serde(rename_all = "camelCase")]
 struct ClaudeModelInfo {
     value: String,
+    #[serde(default, rename = "resolvedModel")]
+    resolved_model: Option<String>,
     #[serde(default)]
     display_name: String,
+    #[serde(default)]
+    description: String,
     #[serde(default)]
     supports_effort: bool,
     #[serde(default)]
@@ -426,7 +430,7 @@ async fn discover_claude(program: OsString) -> Result<HarnessDiscovery, DriverEr
         Some(data) => (data.models, data.commands),
         None => (Vec::new(), Vec::new()),
     };
-    let models = raw_models.into_iter().map(map_claude_model).collect();
+    let models = parse_claude_models(raw_models);
     let commands = parse_claude_commands(raw_commands);
     Ok(HarnessDiscovery {
         models,
@@ -434,16 +438,181 @@ async fn discover_claude(program: OsString) -> Result<HarnessDiscovery, DriverEr
     })
 }
 
-fn map_claude_model(info: ClaudeModelInfo) -> HarnessModel {
-    let mut supported_efforts = Vec::new();
-    if info.supports_effort {
-        for raw_level in &info.supported_effort_levels {
-            if let Some(level) = parse_effort_token(raw_level) {
-                supported_efforts.push(level);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaudeDisplayNameQuality {
+    SlugFallback,
+    DefaultAliasVersionedName,
+    AliasVersionedName,
+    DirectDisplayName,
+}
+
+impl ClaudeDisplayNameQuality {
+    const fn rank(self) -> u8 {
+        match self {
+            Self::SlugFallback => 0,
+            Self::DefaultAliasVersionedName => 1,
+            Self::AliasVersionedName => 2,
+            Self::DirectDisplayName => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaudeEntryKind {
+    Direct,
+    Alias,
+    DefaultAlias,
+}
+
+struct DiscoveredClaudeModel {
+    order: usize,
+    id: String,
+    name: String,
+    name_quality: ClaudeDisplayNameQuality,
+    is_default: bool,
+    supports_effort: bool,
+    supports_thinking_off: bool,
+    explicit_efforts: Vec<ReasoningEffortLevel>,
+}
+
+impl DiscoveredClaudeModel {
+    fn absorb(
+        &mut self,
+        name: String,
+        name_quality: ClaudeDisplayNameQuality,
+        is_default: bool,
+        info: &ClaudeModelInfo,
+    ) {
+        if name_quality.rank() > self.name_quality.rank() {
+            self.name = name;
+            self.name_quality = name_quality;
+        }
+        self.is_default |= is_default;
+        self.supports_effort |= info.supports_effort;
+        self.supports_thinking_off |= info.supports_thinking_off;
+        if info.supports_effort {
+            for raw_level in &info.supported_effort_levels {
+                if let Some(level) = parse_effort_token(raw_level) {
+                    self.explicit_efforts.push(level);
+                }
             }
         }
     }
-    if info.supports_thinking_off || !info.supports_effort {
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn is_versioned_name_for_slug(candidate: &str, slug: &str) -> bool {
+    if !candidate
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+    {
+        return false;
+    }
+    if !candidate.bytes().any(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Some(first_alpha_token) = candidate
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .find(|token| token.bytes().any(|byte| byte.is_ascii_alphabetic()))
+    else {
+        return false;
+    };
+    slug.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .any(|token| token.eq_ignore_ascii_case(first_alpha_token))
+}
+
+fn resolve_claude_display_name(
+    id: &str,
+    kind: ClaudeEntryKind,
+    display_name: &str,
+    description: &str,
+) -> (String, ClaudeDisplayNameQuality) {
+    let trimmed_display = non_empty_trimmed(display_name);
+    let alias_quality = match kind {
+        ClaudeEntryKind::Direct => {
+            return match trimmed_display {
+                Some(name) if name != id => {
+                    (name.to_owned(), ClaudeDisplayNameQuality::DirectDisplayName)
+                }
+                Some(_) | None => (id.to_owned(), ClaudeDisplayNameQuality::SlugFallback),
+            };
+        }
+        ClaudeEntryKind::DefaultAlias => ClaudeDisplayNameQuality::DefaultAliasVersionedName,
+        ClaudeEntryKind::Alias => ClaudeDisplayNameQuality::AliasVersionedName,
+    };
+
+    if let Some((prefix, _)) = description.split_once('·')
+        && let Some(candidate) = non_empty_trimmed(prefix)
+        && is_versioned_name_for_slug(candidate, id)
+    {
+        return (candidate.to_owned(), alias_quality);
+    }
+
+    if let Some(candidate) = trimmed_display
+        && is_versioned_name_for_slug(candidate, id)
+    {
+        return (candidate.to_owned(), alias_quality);
+    }
+
+    (id.to_owned(), ClaudeDisplayNameQuality::SlugFallback)
+}
+
+fn parse_claude_models(raw_models: Vec<ClaudeModelInfo>) -> Vec<HarnessModel> {
+    let mut discovered_by_id: BTreeMap<String, DiscoveredClaudeModel> = BTreeMap::new();
+    let mut next_order = 0usize;
+
+    for info in raw_models {
+        let trimmed_value = non_empty_trimmed(&info.value);
+        let trimmed_resolved = info.resolved_model.as_deref().and_then(non_empty_trimmed);
+        let Some(canonical_id) = trimmed_resolved.or(trimmed_value) else {
+            continue;
+        };
+        let is_default = trimmed_value.is_some_and(|val| val.eq_ignore_ascii_case("default"));
+        let kind = if trimmed_resolved.is_some() && trimmed_value != Some(canonical_id) {
+            if is_default {
+                ClaudeEntryKind::DefaultAlias
+            } else {
+                ClaudeEntryKind::Alias
+            }
+        } else {
+            ClaudeEntryKind::Direct
+        };
+        let (name, name_quality) =
+            resolve_claude_display_name(canonical_id, kind, &info.display_name, &info.description);
+
+        let entry = discovered_by_id
+            .entry(canonical_id.to_owned())
+            .or_insert_with(|| {
+                let order = next_order;
+                next_order += 1;
+                DiscoveredClaudeModel {
+                    order,
+                    id: canonical_id.to_owned(),
+                    name: canonical_id.to_owned(),
+                    name_quality: ClaudeDisplayNameQuality::SlugFallback,
+                    is_default: false,
+                    supports_effort: false,
+                    supports_thinking_off: false,
+                    explicit_efforts: Vec::new(),
+                }
+            });
+        entry.absorb(name, name_quality, is_default, &info);
+    }
+
+    let mut discovered: Vec<DiscoveredClaudeModel> = discovered_by_id.into_values().collect();
+    discovered.sort_by_key(|entry| (!entry.is_default, entry.order));
+    discovered.into_iter().map(finalize_claude_model).collect()
+}
+
+fn finalize_claude_model(entry: DiscoveredClaudeModel) -> HarnessModel {
+    let mut supported_efforts = entry.explicit_efforts;
+    if entry.supports_thinking_off || !entry.supports_effort {
         supported_efforts.push(ReasoningEffortLevel::None);
     }
     if supported_efforts.is_empty() {
@@ -452,14 +621,9 @@ fn map_claude_model(info: ClaudeModelInfo) -> HarnessModel {
         sort_and_dedup_efforts(&mut supported_efforts);
     }
     let default_effort = pick_preferred_effort(&supported_efforts, None);
-    let name = if info.display_name.is_empty() {
-        info.value.clone()
-    } else {
-        info.display_name
-    };
     HarnessModel {
-        id: info.value,
-        name,
+        id: entry.id,
+        name: entry.name,
         context: None,
         default_effort,
         supported_efforts,
@@ -1691,9 +1855,9 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, TurnAttachment};
-    use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
+    use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescriptor};
     use beamshift_harness::{
-        DriverError, DriverTurnEvent, MAX_INLINE_IMAGE_BYTES, TurnEventSink,
+        DriverError, DriverTurnEvent, HarnessModel, MAX_INLINE_IMAGE_BYTES, TurnEventSink,
         compact_command_descriptor, prepare_turn_attachments, validate_advertised_command,
     };
     use tokio::sync::mpsc;
@@ -1701,8 +1865,8 @@ mod tests {
 
     use super::{
         ActiveClaudeTurn, ClaudeContentBlock, ClaudeDelta, ClaudeIncoming, ClaudeStreamEvent,
-        ControlResponsePayload, build_user_message, emit_claude_compaction_event,
-        emit_claude_user_message_events, parse_claude_commands,
+        ControlResponsePayload, build_user_message, discover_claude, emit_claude_compaction_event,
+        emit_claude_user_message_events, parse_claude_commands, parse_claude_models,
     };
 
     fn write_executable_test_script(path: &Path, content: &str) -> io::Result<()> {
@@ -2057,6 +2221,350 @@ mod tests {
         assert!(fallback_text.contains("spec.pdf"));
         assert!(fallback_text.contains("link.png"));
         assert!(fallback_text.contains("huge.png"));
+        Ok(())
+    }
+
+    const LIVE_INITIALIZE_MODELS_PAYLOAD: &str = r#"{
+        "models": [
+            {
+                "value": "default",
+                "resolvedModel": "claude-opus-5-6",
+                "displayName": "Default (recommended)",
+                "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok",
+                "supportsEffort": true,
+                "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+                "supportsThinkingOff": false
+            },
+            {
+                "value": "opus",
+                "resolvedModel": "claude-opus-5-6",
+                "displayName": "Opus",
+                "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok",
+                "supportsEffort": true,
+                "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+                "supportsThinkingOff": false
+            },
+            {
+                "value": "sonnet",
+                "resolvedModel": "claude-sonnet-5-6",
+                "displayName": "Sonnet",
+                "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok",
+                "supportsEffort": true,
+                "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+                "supportsThinkingOff": false
+            },
+            {
+                "value": "haiku",
+                "resolvedModel": "claude-haiku-5-5",
+                "displayName": "Haiku",
+                "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok",
+                "supportsEffort": true,
+                "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+                "supportsThinkingOff": false
+            },
+            {
+                "value": "claude-opus-5-5",
+                "resolvedModel": "claude-opus-5-5",
+                "displayName": "Claude Opus 5.5",
+                "description": "From gateway",
+                "supportsEffort": true,
+                "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+                "supportsThinkingOff": false
+            },
+            {
+                "value": "anthropic/claude-haiku-5.5",
+                "resolvedModel": "anthropic/claude-haiku-5.5",
+                "displayName": "anthropic/claude-haiku-5.5",
+                "description": "From gateway",
+                "supportsEffort": false,
+                "supportsThinkingOff": true
+            }
+        ],
+        "commands": []
+    }"#;
+
+    #[test]
+    fn resolves_initialize_aliases_to_explicit_slugs_and_deduplicates_live_payload()
+    -> Result<(), serde_json::Error> {
+        let payload: ControlResponsePayload = serde_json::from_str(LIVE_INITIALIZE_MODELS_PAYLOAD)?;
+
+        let all_efforts = vec![
+            ReasoningEffortLevel::Low,
+            ReasoningEffortLevel::Medium,
+            ReasoningEffortLevel::High,
+            ReasoningEffortLevel::XHigh,
+            ReasoningEffortLevel::Maximum,
+        ];
+        let models = parse_claude_models(payload.models);
+        assert_eq!(
+            models,
+            vec![
+                HarnessModel {
+                    id: String::from("claude-opus-5-6"),
+                    name: String::from("Opus 5.6"),
+                    context: None,
+                    default_effort: ReasoningEffortLevel::High,
+                    supported_efforts: all_efforts.clone(),
+                },
+                HarnessModel {
+                    id: String::from("claude-sonnet-5-6"),
+                    name: String::from("Sonnet 5.6"),
+                    context: None,
+                    default_effort: ReasoningEffortLevel::High,
+                    supported_efforts: all_efforts.clone(),
+                },
+                HarnessModel {
+                    id: String::from("claude-haiku-5-5"),
+                    name: String::from("Haiku 5.5"),
+                    context: None,
+                    default_effort: ReasoningEffortLevel::High,
+                    supported_efforts: all_efforts.clone(),
+                },
+                HarnessModel {
+                    id: String::from("claude-opus-5-5"),
+                    name: String::from("Claude Opus 5.5"),
+                    context: None,
+                    default_effort: ReasoningEffortLevel::High,
+                    supported_efforts: all_efforts,
+                },
+                HarnessModel {
+                    id: String::from("anthropic/claude-haiku-5.5"),
+                    name: String::from("anthropic/claude-haiku-5.5"),
+                    context: None,
+                    default_effort: ReasoningEffortLevel::None,
+                    supported_efforts: vec![ReasoningEffortLevel::None],
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deduplicates_identical_resolved_models_preserving_efforts_default_priority_and_best_name()
+    -> Result<(), serde_json::Error> {
+        let payload: ControlResponsePayload = serde_json::from_str(
+            r#"{
+                "models": [
+                    {
+                        "value": "opus",
+                        "resolvedModel": "claude-opus-5-6",
+                        "displayName": "Opus",
+                        "description": "Opus 5.6 · Most capable",
+                        "supportsEffort": false,
+                        "supportedEffortLevels": [],
+                        "supportsThinkingOff": false
+                    },
+                    {
+                        "value": "sonnet",
+                        "resolvedModel": "claude-sonnet-5-6",
+                        "displayName": "Sonnet",
+                        "description": "Sonnet 5.6 · Balanced",
+                        "supportsEffort": true,
+                        "supportedEffortLevels": ["low", "medium"],
+                        "supportsThinkingOff": false
+                    },
+                    {
+                        "value": "default",
+                        "resolvedModel": "claude-sonnet-5-6",
+                        "displayName": "Default (recommended)",
+                        "description": "Sonnet 5.6 (default) · Recommended",
+                        "supportsEffort": true,
+                        "supportedEffortLevels": ["high", "max"],
+                        "supportsThinkingOff": true
+                    },
+                    {
+                        "value": "claude-opus-5-6",
+                        "resolvedModel": "claude-opus-5-6",
+                        "displayName": "Claude Opus 5.6",
+                        "description": "From gateway",
+                        "supportsEffort": true,
+                        "supportedEffortLevels": ["low", "medium", "high"],
+                        "supportsThinkingOff": false
+                    }
+                ],
+                "commands": []
+            }"#,
+        )?;
+
+        let models = parse_claude_models(payload.models);
+        assert_eq!(
+            models,
+            vec![
+                HarnessModel {
+                    id: String::from("claude-sonnet-5-6"),
+                    name: String::from("Sonnet 5.6"),
+                    context: None,
+                    default_effort: ReasoningEffortLevel::High,
+                    supported_efforts: vec![
+                        ReasoningEffortLevel::None,
+                        ReasoningEffortLevel::Low,
+                        ReasoningEffortLevel::Medium,
+                        ReasoningEffortLevel::High,
+                        ReasoningEffortLevel::Maximum,
+                    ],
+                },
+                HarnessModel {
+                    id: String::from("claude-opus-5-6"),
+                    name: String::from("Claude Opus 5.6"),
+                    context: None,
+                    default_effort: ReasoningEffortLevel::High,
+                    supported_efforts: vec![
+                        ReasoningEffortLevel::Low,
+                        ReasoningEffortLevel::Medium,
+                        ReasoningEffortLevel::High,
+                    ],
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn falls_back_to_value_when_resolved_model_is_missing_or_blank() -> Result<(), serde_json::Error>
+    {
+        let payload: ControlResponsePayload = serde_json::from_str(
+            r#"{
+                "models": [
+                    {
+                        "value": "claude-sonnet-4-6",
+                        "displayName": "Claude 4.6 Sonnet",
+                        "supportsEffort": true,
+                        "supportedEffortLevels": ["low", "high"],
+                        "supportsThinkingOff": false
+                    },
+                    {
+                        "value": "claude-haiku-4-5",
+                        "resolvedModel": "   ",
+                        "displayName": "",
+                        "supportsEffort": false,
+                        "supportsThinkingOff": true
+                    },
+                    {
+                        "value": "  ",
+                        "resolvedModel": "",
+                        "displayName": "Ignored blank entry"
+                    }
+                ],
+                "commands": []
+            }"#,
+        )?;
+
+        let models = parse_claude_models(payload.models);
+        assert_eq!(
+            models,
+            vec![
+                HarnessModel {
+                    id: String::from("claude-sonnet-4-6"),
+                    name: String::from("Claude 4.6 Sonnet"),
+                    context: None,
+                    default_effort: ReasoningEffortLevel::High,
+                    supported_efforts: vec![ReasoningEffortLevel::Low, ReasoningEffortLevel::High,],
+                },
+                HarnessModel {
+                    id: String::from("claude-haiku-4-5"),
+                    name: String::from("claude-haiku-4-5"),
+                    context: None,
+                    default_effort: ReasoningEffortLevel::None,
+                    supported_efforts: vec![ReasoningEffortLevel::None],
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_versioned_display_name_from_description_and_falls_back_to_slug_without_one()
+    -> Result<(), serde_json::Error> {
+        let payload: ControlResponsePayload = serde_json::from_str(
+            r#"{
+                "models": [
+                    {
+                        "value": "opus",
+                        "resolvedModel": "claude-opus-5-6",
+                        "displayName": "Opus",
+                        "description": ""
+                    },
+                    {
+                        "value": "default",
+                        "resolvedModel": "claude-sonnet-5-6",
+                        "displayName": "Default (recommended)",
+                        "description": "Use the default model (currently Sonnet 5.6) · $2/$10 per Mtok"
+                    },
+                    {
+                        "value": "fast",
+                        "resolvedModel": "acme-nova-2-5",
+                        "displayName": "Fast",
+                        "description": "Nova 2.5 · Low-latency responses · $1/$5 per Mtok"
+                    },
+                    {
+                        "value": "budget",
+                        "resolvedModel": "claude-opus-4-6",
+                        "displayName": "Budget",
+                        "description": "$4/$20 per Mtok · Pricing first"
+                    },
+                    {
+                        "value": "named-alias",
+                        "resolvedModel": "claude-fable-5-2",
+                        "displayName": "Fable 5.2",
+                        "description": "No separator tagline"
+                    }
+                ],
+                "commands": []
+            }"#,
+        )?;
+
+        let models = parse_claude_models(payload.models);
+        let ids_and_names: Vec<(&str, &str)> = models
+            .iter()
+            .map(|model| (model.id.as_str(), model.name.as_str()))
+            .collect();
+        assert_eq!(
+            ids_and_names,
+            vec![
+                ("claude-sonnet-5-6", "claude-sonnet-5-6"),
+                ("claude-opus-5-6", "claude-opus-5-6"),
+                ("acme-nova-2-5", "Nova 2.5"),
+                ("claude-opus-4-6", "claude-opus-4-6"),
+                ("claude-fable-5-2", "Fable 5.2"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discover_claude_resolves_and_deduplicates_models_over_control_protocol()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("beamshift-cc-discover-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let script = dir.join("fake-claude-discover");
+        write_executable_test_script(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '%s\n' '{"type":"control_response","session_id":"cc-disc-1","response":{"subtype":"success","request_id":"init-1","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)","description":"Use the default model (currently Opus 5.6) · $4/$20 per Mtok","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"],"supportsThinkingOff":false},{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus","description":"Opus 5.6 · Most capable · $4/$20 per Mtok","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"],"supportsThinkingOff":false},{"value":"sonnet","resolvedModel":"claude-sonnet-5-6","displayName":"Sonnet","description":"Sonnet 5.6 · Balanced","supportsEffort":true,"supportedEffortLevels":["low","medium","high"],"supportsThinkingOff":false}],"commands":[]}}}'
+      ;;
+  esac
+done
+"#,
+        )?;
+
+        let discovery = discover_claude(script.into_os_string()).await?;
+        fs::remove_dir_all(&dir)?;
+
+        let ids_and_names: Vec<(&str, &str)> = discovery
+            .models
+            .iter()
+            .map(|model| (model.id.as_str(), model.name.as_str()))
+            .collect();
+        assert_eq!(
+            ids_and_names,
+            vec![
+                ("claude-opus-5-6", "Opus 5.6"),
+                ("claude-sonnet-5-6", "Sonnet 5.6"),
+            ]
+        );
         Ok(())
     }
 

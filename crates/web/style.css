@@ -2069,8 +2069,7 @@ body[data-dragging-project] * {
   }
   @media (max-width: 767px) {
     .sidepane-dock-pill {
-      right: 12px;
-      bottom: calc(62px + env(safe-area-inset-bottom, 0px));
+      display: none;
     }
   }
   [data-kb="open"] .sidepane-dock-pill {

@@ -124,7 +124,18 @@ async fn open_picker_and_capture(
     )
     .await?;
     ctx.check(check_rec);
-    ctx.capture(checkpoint, None).await
+    ctx.capture(checkpoint, None).await?;
+
+    ctx.page
+        .click_selector_at_index("button.bs-settings-picker-trigger", 2, trigger_index)
+        .await?;
+    ctx.page
+        .wait_for_condition(
+            "settings popover closed",
+            "document.querySelectorAll('.bs-settings-popover[role=\"menu\"]').length === 0",
+            Duration::from_secs(10),
+        )
+        .await
 }
 
 fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {

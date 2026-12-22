@@ -1115,10 +1115,10 @@ body[data-dragging-project] * {
 
 @keyframes bs-rail-sweep {
   0% {
-    transform: translateX(-100%);
+    transform: translateX(-105%);
   }
   100% {
-    transform: translateX(280%);
+    transform: translateX(178%);
   }
 }
 
@@ -1503,14 +1503,16 @@ body[data-dragging-project] * {
   }
   .bs-progress-rail.is-indeterminate .bs-progress-fill,
   .bs-progress-rail.is-indeterminate:empty::after {
-    width: 36%;
+    width: 58%;
     background: linear-gradient(
       90deg,
       transparent 0%,
-      color-mix(in oklch, var(--rail-tone) 85%, transparent) 50%,
+      color-mix(in oklch, var(--rail-tone) 32%, transparent) 24%,
+      color-mix(in oklch, var(--rail-tone) 82%, transparent) 50%,
+      color-mix(in oklch, var(--rail-tone) 32%, transparent) 76%,
       transparent 100%
     );
-    animation: bs-rail-sweep 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    animation: bs-rail-sweep 3.6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
   }
 
   .bs-compact-card {

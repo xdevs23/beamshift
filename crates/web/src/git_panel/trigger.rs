@@ -5,8 +5,10 @@ use leptos::prelude::*;
 
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{
-    IconArrowDown, IconArrowUp, IconChevronDown, IconGitBranch, IconGitCommitHorizontal,
+    IconAlertCircle, IconArrowDown, IconArrowUp, IconCheck, IconChevronDown, IconGitBranch,
+    IconGitCommitHorizontal, IconPencil,
 };
+use crate::spinner::Spinner;
 
 use super::GitPanelCtx;
 use super::model::{
@@ -70,9 +72,9 @@ const fn trigger_icon_class(tone: GitTriggerTone) -> &'static str {
 
 const fn trigger_size_class(compact: bool, mobile: bool) -> &'static str {
     match (compact, mobile) {
-        (true, true) => "h-8 px-2 max-w-[180px]",
+        (true, true) => "h-8 px-2",
         (true, false) => "h-8 px-2.5 max-w-[260px]",
-        (false, true) => "h-[38px] px-2 max-w-[180px]",
+        (false, true) => "h-[38px] px-2",
         (false, false) => "h-7 px-2.5 max-w-[340px]",
     }
 }
@@ -94,6 +96,46 @@ fn render_sync_counts(ahead: u32, behind: u32) -> impl IntoView {
             })}
         </span>
     }
+}
+
+fn render_mobile_status(
+    repo: &GitRepoSnapshot,
+    in_flight: Option<GitSyncAction>,
+    has_sync_counts: bool,
+) -> AnyView {
+    if in_flight.is_some() {
+        return view! {
+            <Spinner class="!w-3 !h-3 text-info flex-none" />
+        }
+        .into_any();
+    }
+    if !repo.conflicts.is_empty() {
+        let count = repo.conflicts.len();
+        return view! {
+            <span class="bs-git-trigger-dirty inline-flex items-center gap-0.5 font-mono text-[11.2px] font-semibold tabular-nums text-danger-text flex-none">
+                <IconAlertCircle class="!w-3 !h-3" />
+                <span>{count}</span>
+            </span>
+        }
+        .into_any();
+    }
+    let changed = repo.total_changed_files();
+    if changed > 0 {
+        return view! {
+            <span class="bs-git-trigger-dirty inline-flex items-center gap-0.5 font-mono text-[11.2px] font-semibold tabular-nums text-info flex-none">
+                <IconPencil class="!w-2.5 !h-2.5" />
+                <span>{changed}</span>
+            </span>
+        }
+        .into_any();
+    }
+    if !has_sync_counts {
+        return view! {
+            <IconCheck class="bs-git-trigger-dirty !w-3 !h-3 text-done flex-none" />
+        }
+        .into_any();
+    }
+    ().into_any()
 }
 
 fn render_trigger_button(
@@ -129,9 +171,10 @@ fn render_trigger_button(
     } else {
         "bs-git-trigger-caret !w-3 !h-3 text-text-faint flex-none transition-transform"
     };
-    let aria_label = format!("Open Git panel for {branch}");
+    let aria_label = format!("Open Git panel for {branch} ({dirty})");
     let title_text = format!("{branch} · {dirty}");
     let icon_view = render_trigger_icon(&repo.head, trigger_icon_class(tone));
+    let mobile_status = mobile.then(|| render_mobile_status(repo, in_flight, has_sync_counts));
 
     view! {
         <button
@@ -151,26 +194,32 @@ fn render_trigger_button(
             }
         >
             {icon_view}
-            <span class="bs-git-trigger-branch font-mono text-[11.6px] font-medium text-text-strong truncate min-w-0">
-                {branch}
-            </span>
-            <span class="bs-git-trigger-sep w-px h-3 bg-border-strong flex-none" aria-hidden="true"></span>
+            {(!mobile).then(|| view! {
+                <span class="bs-git-trigger-branch font-mono text-[11.6px] font-medium text-text-strong truncate min-w-0">
+                    {branch}
+                </span>
+                <span class="bs-git-trigger-sep w-px h-3 bg-border-strong flex-none" aria-hidden="true"></span>
+            })}
             {has_sync_counts.then(|| render_sync_counts(ahead, behind))}
-            {match in_flight {
-                Some(action) => view! {
-                    <span class="bs-git-trigger-dirty bs-shimmer-live text-[11.4px] font-medium flex-none">
-                        {sync_action_label(action, true)}
-                    </span>
+            {if let Some(status_view) = mobile_status {
+                status_view
+            } else {
+                match in_flight {
+                    Some(action) => view! {
+                        <span class="bs-git-trigger-dirty bs-shimmer-live text-[11.4px] font-medium flex-none">
+                            {sync_action_label(action, true)}
+                        </span>
+                    }
+                    .into_any(),
+                    None => view! {
+                        <span class=format!("bs-git-trigger-dirty text-[11.4px] {dirty_cls}")>
+                            {dirty}
+                        </span>
+                    }
+                    .into_any(),
                 }
-                .into_any(),
-                None => view! {
-                    <span class=format!("bs-git-trigger-dirty text-[11.4px] {dirty_cls}")>
-                        {dirty}
-                    </span>
-                }
-                .into_any(),
             }}
-            <IconChevronDown class=caret_cls />
+            {(!mobile).then(|| view! { <IconChevronDown class=caret_cls /> })}
         </button>
     }
 }

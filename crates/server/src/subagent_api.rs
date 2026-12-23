@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use beamshift_contracts::{
     ApiErrorResponse, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole, ManagerStreamKind,
     ManagerStreamingTailDto, ManagerSubagentDetailResponse, ManagerSubagentDto,
     ManagerSubagentListResponse, StopManagerSubagentResponse, first_non_empty_line,
+    progressive_tool_label,
 };
 use beamshift_core::access::Permission;
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
@@ -472,14 +474,39 @@ fn latest_activity_from_dtos(
         return Some(label);
     }
 
+    let resolved_calls: HashSet<&str> = blocks
+        .iter()
+        .filter_map(|block| match &block.payload {
+            ManagerBlockPayloadDto::ToolResult { call_id, .. }
+            | ManagerBlockPayloadDto::ToolError { call_id, .. }
+                if !call_id.is_empty() =>
+            {
+                Some(call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+
     for block in blocks.iter().rev() {
         let candidate = match &block.payload {
             ManagerBlockPayloadDto::ToolCall {
-                name, presentation, ..
-            } => first_non_empty_line(&presentation.label)
-                .or_else(|| first_non_empty_line(&presentation.summary))
-                .or_else(|| first_non_empty_line(name))
-                .map(str::to_owned),
+                call_id,
+                name,
+                presentation,
+                ..
+            } => {
+                let is_running = !call_id.is_empty() && !resolved_calls.contains(call_id.as_str());
+                first_non_empty_line(&presentation.label)
+                    .map(|label| {
+                        if is_running {
+                            progressive_tool_label(label)
+                        } else {
+                            label.to_owned()
+                        }
+                    })
+                    .or_else(|| first_non_empty_line(&presentation.summary).map(str::to_owned))
+                    .or_else(|| first_non_empty_line(name).map(str::to_owned))
+            }
             ManagerBlockPayloadDto::Thinking { content } => Some(
                 first_non_empty_line(content)
                     .unwrap_or("Thinking\u{2026}")
@@ -504,9 +531,9 @@ fn activity_from_streaming_tail(tail: &ManagerStreamingTailDto) -> Option<String
         ManagerStreamKind::ToolCall {
             name, presentation, ..
         } => first_non_empty_line(&presentation.label)
-            .or_else(|| first_non_empty_line(&presentation.summary))
-            .or_else(|| first_non_empty_line(name))
-            .map(str::to_owned),
+            .map(progressive_tool_label)
+            .or_else(|| first_non_empty_line(&presentation.summary).map(str::to_owned))
+            .or_else(|| first_non_empty_line(name).map(str::to_owned)),
         ManagerStreamKind::Thinking => Some(
             first_non_empty_line(&tail.content)
                 .unwrap_or("Thinking\u{2026}")

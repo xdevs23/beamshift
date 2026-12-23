@@ -192,6 +192,39 @@ pub struct ManagerToolPresentationDto {
     pub quotes: Vec<String>,
 }
 
+const PROGRESSIVE_TOOL_PREFIXES: &[(&str, &str)] = &[
+    ("Submitted ", "Submitting "),
+    ("Edited ", "Editing "),
+    ("Spawned ", "Spawning "),
+    ("Created ", "Creating "),
+    ("Updated ", "Updating "),
+    ("Moved ", "Moving "),
+    ("Commented ", "Commenting "),
+    ("Added ", "Adding "),
+    ("Opened ", "Opening "),
+    ("Attached ", "Attaching "),
+    ("Linked ", "Linking "),
+    ("Unlinked ", "Unlinking "),
+    ("Unlink ", "Unlinking "),
+    ("Removed ", "Removing "),
+    ("Remove ", "Removing "),
+    ("Scheduled ", "Scheduling "),
+    ("Canceled ", "Canceling "),
+    ("Messaged ", "Messaging "),
+    ("Stopped ", "Stopping "),
+];
+
+#[must_use]
+pub fn progressive_tool_label(label: &str) -> String {
+    let trimmed = label.trim();
+    for &(past, progressive) in PROGRESSIVE_TOOL_PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(past) {
+            return format!("{progressive}{rest}");
+        }
+    }
+    trimmed.to_owned()
+}
+
 pub const MANAGER_PROJECT_MOUNT_PATH: &str = "/project";
 pub const MAX_CUSTOM_MODEL_SLUG_LEN: usize = 256;
 pub const MAX_CONVERSATION_TITLE_CHARS: usize = 120;
@@ -1409,5 +1442,22 @@ mod tests {
         let decoded: SendManagerMessageRequest = serde_json::from_str(&encoded)?;
         assert_eq!(decoded, steer_req);
         Ok(())
+    }
+
+    #[test]
+    fn progressive_tool_label_conjugates_running_action_verbs() {
+        assert_eq!(
+            super::progressive_tool_label("Submitted result"),
+            "Submitting result"
+        );
+        assert_eq!(
+            super::progressive_tool_label("Edited lib.rs"),
+            "Editing lib.rs"
+        );
+        assert_eq!(
+            super::progressive_tool_label("Spawned researcher"),
+            "Spawning researcher"
+        );
+        assert_eq!(super::progressive_tool_label("cargo test"), "cargo test");
     }
 }

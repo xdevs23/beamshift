@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use beamshift_contracts::{
     DraftKindWire, ManagerRunStatusDto, ManagerToolKind, first_non_empty_line,
+    progressive_tool_label,
 };
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -134,10 +135,10 @@ impl ToolExecution {
         } else {
             self.label.trim()
         };
-        if self.status == ToolRunStatus::Error {
-            format!("{base} failed")
-        } else {
-            base.to_owned()
+        match self.status {
+            ToolRunStatus::Running => progressive_tool_label(base),
+            ToolRunStatus::Done => base.to_owned(),
+            ToolRunStatus::Error => format!("{base} failed"),
         }
     }
 
@@ -1372,5 +1373,32 @@ pub(super) mod tests {
         let (only_cmd, no_extra) = extract_command_with_extra_input(r#"{"CommandLine":"ls -la"}"#);
         assert_eq!(only_cmd.as_deref(), Some("ls -la"));
         assert_eq!(no_extra, None);
+    }
+
+    #[test]
+    fn display_label_uses_progressive_tense_while_running_and_past_tense_when_done() {
+        let mut tool = ToolExecution {
+            block_id: 1,
+            call_id: String::from("call-1"),
+            kind: ManagerToolKind::BoardWrite,
+            name: String::from("subagent_submit_result"),
+            label: String::from("Submitted result"),
+            summary: String::new(),
+            input: String::new(),
+            output: None,
+            status: ToolRunStatus::Running,
+            task_id: None,
+            draft_id: None,
+            draft_kind: None,
+            draft_path: None,
+            status_label: None,
+            description: None,
+            quotes: Vec::new(),
+        };
+        assert_eq!(tool.display_label(), "Submitting result");
+        tool.status = ToolRunStatus::Done;
+        assert_eq!(tool.display_label(), "Submitted result");
+        tool.status = ToolRunStatus::Error;
+        assert_eq!(tool.display_label(), "Submitted result failed");
     }
 }

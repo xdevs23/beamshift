@@ -1371,3 +1371,69 @@ async fn session_subagent_routes_list_detail_and_stop_coding_subagents()
 
     server.finish().await
 }
+
+#[test]
+fn latest_activity_uses_progressive_tense_for_running_and_streaming_tools() {
+    let presentation = beamshift_contracts::ManagerToolPresentationDto {
+        kind: beamshift_contracts::ManagerToolKind::BoardWrite,
+        label: String::from("Submitted result"),
+        summary: String::new(),
+        task_id: None,
+        draft_id: None,
+        draft_kind: None,
+        draft_path: None,
+        status_label: None,
+        description: None,
+        quotes: Vec::new(),
+    };
+    let streaming_tail = beamshift_contracts::ManagerStreamingTailDto {
+        stream_id: String::from("stream-1"),
+        kind: beamshift_contracts::ManagerStreamKind::ToolCall {
+            call_id: String::from("call-submit"),
+            name: String::from("subagent_submit_result"),
+            presentation: Box::new(presentation.clone()),
+        },
+        content: String::new(),
+        updated_at: 100,
+    };
+    assert_eq!(
+        super::latest_activity_from_dtos(&[], &[streaming_tail]).as_deref(),
+        Some("Submitting result")
+    );
+
+    let call_block = beamshift_contracts::ManagerBlockDto {
+        id: 1,
+        created_at: 100,
+        payload: ManagerBlockPayloadDto::ToolCall {
+            call_id: String::from("call-submit"),
+            name: String::from("subagent_submit_result"),
+            input: String::from("{}"),
+            interactive: false,
+            presentation,
+        },
+    };
+    assert_eq!(
+        super::latest_activity_from_dtos(std::slice::from_ref(&call_block), &[]).as_deref(),
+        Some("Submitting result")
+    );
+
+    let result_block = beamshift_contracts::ManagerBlockDto {
+        id: 2,
+        created_at: 101,
+        payload: ManagerBlockPayloadDto::ToolResult {
+            call_id: String::from("call-submit"),
+            source_block_id: 1,
+            content: String::from("{}"),
+            render_version: 1,
+            task_id: None,
+            draft_path: None,
+            status_label: None,
+            description: None,
+            quotes: Vec::new(),
+        },
+    };
+    assert_eq!(
+        super::latest_activity_from_dtos(&[call_block, result_block], &[]).as_deref(),
+        Some("Submitted result")
+    );
+}

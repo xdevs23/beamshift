@@ -21,8 +21,9 @@ use beamshift_core::ledger::{
     TitleRejection, TitleSource, TitleWriteGuard, TitleWriteOutcome,
     normalize_auto_conversation_title,
 };
-use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::manager_session::ManagerSessionStore;
+use beamshift_core::model_curation::ModelCurationConfig;
 use beamshift_core::project::ProjectId;
 use beamshift_core::title_settings::{TitleGenerationOverride, TitleGenerationSettingsStore};
 use beamshift_ledger::bus::{AttachOutcome, PushEnvelope};
@@ -38,7 +39,8 @@ use crate::agentd_bridge::AgentdBridgeError;
 use crate::bus::ChangeHub;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
-    CatalogSelectionError, effort_to_wire, filter_allowed_models, resolve_config,
+    CatalogSelectionError, effort_to_wire, filter_allowed_models, load_effective_catalog_models,
+    resolve_config,
 };
 use crate::manager_conversation::{
     ConversationServiceError, ensure_manager_harness_allowed, ensure_project_exists,
@@ -655,9 +657,8 @@ impl TitleGenerator {
             let allowed = harnesses
                 .allowed_harnesses(&store)
                 .map_err(TitleDeriveError::Store)?;
-            let catalog_models = store
-                .list_catalog_models()
-                .map_err(TitleDeriveError::Store)?;
+            let (catalog_models, curation) =
+                load_effective_catalog_models(&store).map_err(TitleDeriveError::Store)?;
             let allowed_models = filter_allowed_models(&harnesses, catalog_models, &allowed);
             let override_target = store
                 .get_title_generation_override()
@@ -681,11 +682,15 @@ impl TitleGenerator {
                 if prose.is_empty() {
                     continue;
                 }
+                let catalog_ctx = TitleCatalogContext {
+                    harnesses: &harnesses,
+                    allowed: &allowed,
+                    allowed_models: &allowed_models,
+                    curation: &curation,
+                };
                 let (harness, model, reasoning_effort) = match resolve_derivation_target(
                     &store,
-                    &harnesses,
-                    &allowed,
-                    &allowed_models,
+                    &catalog_ctx,
                     override_target.as_ref(),
                     conv.id,
                     &blocks,
@@ -944,18 +949,21 @@ impl TitleGenerator {
             let allowed = harnesses
                 .allowed_harnesses(&store)
                 .map_err(TitleRegenerateError::Store)?;
-            let catalog_models = store
-                .list_catalog_models()
-                .map_err(TitleRegenerateError::Store)?;
+            let (catalog_models, curation) =
+                load_effective_catalog_models(&store).map_err(TitleRegenerateError::Store)?;
             let allowed_models = filter_allowed_models(&harnesses, catalog_models, &allowed);
             let override_target = store
                 .get_title_generation_override()
                 .map_err(TitleRegenerateError::Store)?;
+            let catalog_ctx = TitleCatalogContext {
+                harnesses: &harnesses,
+                allowed: &allowed,
+                allowed_models: &allowed_models,
+                curation: &curation,
+            };
             let (harness, model, reasoning_effort) = resolve_derivation_target(
                 &store,
-                &harnesses,
-                &allowed,
-                &allowed_models,
+                &catalog_ctx,
                 override_target.as_ref(),
                 conv.id,
                 &blocks,
@@ -993,18 +1001,32 @@ impl TitleGenerator {
     }
 }
 
+struct TitleCatalogContext<'a> {
+    harnesses: &'a HarnessPolicy,
+    allowed: &'a [HarnessId],
+    allowed_models: &'a [CatalogModel],
+    curation: &'a ModelCurationConfig,
+}
+
 fn resolve_derivation_target(
     store: &SqliteStore,
-    harnesses: &HarnessPolicy,
-    allowed: &[HarnessId],
-    allowed_models: &[CatalogModel],
+    catalog: &TitleCatalogContext<'_>,
     override_target: Option<&TitleGenerationOverride>,
     conv_id: ConversationId,
     blocks: &[Block],
 ) -> Result<(HarnessId, String, ReasoningEffortLevel), TitleRegenerateError> {
+    let harnesses = catalog.harnesses;
+    let allowed = catalog.allowed;
+    let allowed_models = catalog.allowed_models;
+    let curation = catalog.curation;
     if let Some(override_target) = override_target {
+        let model_permitted = allowed_models.iter().any(|candidate| {
+            candidate.harness == override_target.harness && candidate.id == override_target.model
+        }) || (!curation.enforce_allowlist
+            && !curation.is_explicitly_disabled(&override_target.harness, &override_target.model));
         if harnesses.is_registered(&override_target.harness)
             && allowed.contains(&override_target.harness)
+            && model_permitted
         {
             let effort = effort_for_title_model(
                 allowed_models,
@@ -1021,7 +1043,7 @@ fn resolve_derivation_target(
             conversation_id = conv_id.as_i64(),
             harness = override_target.harness.as_str(),
             model = override_target.model.as_str(),
-            "title generation override harness is unavailable or not consented; falling back to conversation model"
+            "title generation override harness or model is unavailable; falling back to conversation model"
         );
     }
 
@@ -1045,7 +1067,7 @@ fn resolve_derivation_target(
         return Ok((session.harness, model, effort));
     }
 
-    let fallback = resolve_config(harnesses, allowed_models, None, None, None, None)
+    let fallback = resolve_config(harnesses, allowed_models, curation, None, None, None, None)
         .map_err(TitleRegenerateError::InvalidSelection)?;
     ensure_manager_harness_allowed(harnesses, allowed, &fallback.harness)
         .map_err(map_service_error)?;

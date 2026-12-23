@@ -61,6 +61,7 @@ mod manager_vm;
 mod mcp_auth;
 mod mcp_server;
 mod mcp_tools;
+mod models_settings_api;
 mod opening_tabs;
 mod routes;
 mod scheduler;

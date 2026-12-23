@@ -697,7 +697,9 @@ impl ResolvedAccess {
                 SettingsSection::Roles => self.can_access_roles_read(),
                 SettingsSection::Links => self.can_access_links_read(),
                 SettingsSection::Appearance => true,
-                SettingsSection::Harnesses => self.can_host_harnesses_manage(),
+                SettingsSection::Harnesses | SettingsSection::Models => {
+                    self.can_host_harnesses_manage()
+                }
             };
             if !permitted {
                 settings.section = SettingsSection::Appearance;

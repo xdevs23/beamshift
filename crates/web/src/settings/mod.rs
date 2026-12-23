@@ -3,6 +3,7 @@
 mod general_panels;
 mod links_panel;
 mod logic;
+mod models_panel;
 mod popover_placement;
 mod roles_panel;
 mod title_generation;
@@ -22,7 +23,8 @@ use crate::dom_events::update_rim_pointer;
 use crate::drawer_shell::{COPY_FEEDBACK_MS, setup_modal_drawer_focus_and_keys_with_escape};
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
-    IconClose, IconLink, IconSearch, IconSettings, IconShield, IconSlidersHorizontal, IconSunMoon,
+    IconBrain, IconClose, IconLink, IconSearch, IconSettings, IconShield, IconSlidersHorizontal,
+    IconSunMoon,
 };
 use crate::styles::RimTone;
 use crate::theme::ThemeMode;
@@ -30,6 +32,7 @@ use crate::url_state::{UrlSettingsOverlay, UrlState};
 
 use general_panels::{AppearancePanel, HarnessesPanel};
 use links_panel::LinksPanel;
+use models_panel::ModelsPanel;
 use roles_panel::RolesPanel;
 
 const MOBILE_SHEET_BREAKPOINT_PX: f64 = 820.0;
@@ -41,6 +44,7 @@ pub enum SettingsSection {
     #[default]
     Appearance,
     Harnesses,
+    Models,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,6 +56,8 @@ pub(super) enum SettingsPopover {
     TtlPicker,
     TitleHarnessPicker,
     TitleModelPicker,
+    ModelFormHarnessPicker,
+    ModelFormDefaultEffortPicker,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,7 +330,7 @@ impl SettingsCtx {
                 .with_resolved_untracked(ResolvedAccess::can_access_links_read)
                 .unwrap_or(false),
             SettingsSection::Appearance => true,
-            SettingsSection::Harnesses => self
+            SettingsSection::Harnesses | SettingsSection::Models => self
                 .access
                 .with_resolved_untracked(ResolvedAccess::can_host_harnesses_manage)
                 .unwrap_or(false),
@@ -611,7 +617,7 @@ fn is_narrow_mobile_sheet() -> bool {
 
 fn derive_visible_sections(ctx: SettingsCtx) -> Memo<Vec<NavSectionItem>> {
     Memo::new(move |_| {
-        let mut sections = Vec::with_capacity(4);
+        let mut sections = Vec::with_capacity(5);
         if ctx.access.can_access_roles_read() {
             sections.push(NavSectionItem {
                 section: SettingsSection::Roles,
@@ -637,9 +643,40 @@ fn derive_visible_sections(ctx: SettingsCtx) -> Memo<Vec<NavSectionItem>> {
                 label: "Harnesses",
                 group_is_access: false,
             });
+            sections.push(NavSectionItem {
+                section: SettingsSection::Models,
+                label: "Models",
+                group_is_access: false,
+            });
         }
         sections
     })
+}
+
+fn apply_url_settings_overlay(ctx: SettingsCtx, cfg: &UrlSettingsOverlay) {
+    if ctx.section.get_untracked() != cfg.section {
+        ctx.section.set(cfg.section);
+    }
+    match cfg.section {
+        SettingsSection::Roles => {
+            if let Some(id) = cfg.selected_item_id
+                && ctx.selected_role_id.get_untracked() != Some(id)
+            {
+                ctx.selected_role_id.set(Some(id));
+            }
+        }
+        SettingsSection::Links => {
+            if let Some(id) = cfg.selected_item_id
+                && ctx.selected_link_id.get_untracked() != Some(id)
+            {
+                ctx.selected_link_id.set(Some(id));
+            }
+        }
+        SettingsSection::Appearance | SettingsSection::Harnesses | SettingsSection::Models => {}
+    }
+    if !ctx.open.get_untracked() {
+        ctx.open.set(true);
+    }
 }
 
 fn setup_settings_effects(
@@ -667,31 +704,7 @@ fn setup_settings_effects(
         let current = url_state.with(|state| state.overlays.settings.clone());
         if prev.as_ref().is_some_and(|previous| previous != &current) {
             match &current {
-                Some(cfg) => {
-                    if ctx.section.get_untracked() != cfg.section {
-                        ctx.section.set(cfg.section);
-                    }
-                    match cfg.section {
-                        SettingsSection::Roles => {
-                            if let Some(id) = cfg.selected_item_id
-                                && ctx.selected_role_id.get_untracked() != Some(id)
-                            {
-                                ctx.selected_role_id.set(Some(id));
-                            }
-                        }
-                        SettingsSection::Links => {
-                            if let Some(id) = cfg.selected_item_id
-                                && ctx.selected_link_id.get_untracked() != Some(id)
-                            {
-                                ctx.selected_link_id.set(Some(id));
-                            }
-                        }
-                        SettingsSection::Appearance | SettingsSection::Harnesses => {}
-                    }
-                    if !ctx.open.get_untracked() {
-                        ctx.open.set(true);
-                    }
-                }
+                Some(cfg) => apply_url_settings_overlay(ctx, cfg),
                 None => {
                     if ctx.open.get_untracked() {
                         ctx.close();
@@ -709,7 +722,9 @@ fn setup_settings_effects(
             let selected_item_id = match section {
                 SettingsSection::Roles => ctx.selected_role_id.get(),
                 SettingsSection::Links => ctx.selected_link_id.get(),
-                SettingsSection::Appearance | SettingsSection::Harnesses => None,
+                SettingsSection::Appearance
+                | SettingsSection::Harnesses
+                | SettingsSection::Models => None,
             };
             UrlSettingsOverlay {
                 section,
@@ -869,6 +884,7 @@ pub fn SettingsModal(ctx: SettingsCtx) -> impl IntoView {
                                 SettingsSection::Roles => view! { <RolesPanel ctx=ctx /> }.into_any(),
                                 SettingsSection::Links => view! { <LinksPanel ctx=ctx /> }.into_any(),
                                 SettingsSection::Harnesses => view! { <HarnessesPanel ctx=ctx /> }.into_any(),
+                                SettingsSection::Models => view! { <ModelsPanel ctx=ctx /> }.into_any(),
                                 SettingsSection::Appearance => view! { <AppearancePanel ctx=ctx /> }.into_any(),
                             }}
                         </div>
@@ -905,7 +921,9 @@ fn SettingsModalHeader(ctx: SettingsCtx, close_btn_ref: NodeRef<html::Button>) -
                             placeholder=move || match ctx.section.get() {
                                 SettingsSection::Roles => "Filter roles",
                                 SettingsSection::Links => "Filter links",
-                                SettingsSection::Appearance | SettingsSection::Harnesses => "Filter",
+                                SettingsSection::Appearance
+                                | SettingsSection::Harnesses
+                                | SettingsSection::Models => "Filter",
                             }
                             prop:value=move || ctx.search_query.get()
                             on:input=move |event| ctx.search_query.set(event_target_value(&event))
@@ -1092,7 +1110,7 @@ fn SectionBadge(
             <span class="bs-gauge-pill">{move || enabled_harness_count.get()}</span>
         }
         .into_any(),
-        SettingsSection::Appearance => ().into_any(),
+        SettingsSection::Appearance | SettingsSection::Models => ().into_any(),
     }
 }
 
@@ -1106,6 +1124,7 @@ fn section_icon(section: SettingsSection, class: &'static str) -> AnyView {
         SettingsSection::Links => view! { <IconLink class=class /> }.into_any(),
         SettingsSection::Appearance => view! { <IconSunMoon class=class /> }.into_any(),
         SettingsSection::Harnesses => view! { <IconSlidersHorizontal class=class /> }.into_any(),
+        SettingsSection::Models => view! { <IconBrain class=class /> }.into_any(),
     }
 }
 

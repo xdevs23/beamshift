@@ -575,6 +575,16 @@ fn settings_variants_transfer_new_project_sheets_and_git_sessions_scope_work() {
     );
     assert_eq!(settings_alias.to_url(), "/?settings=appearance");
 
+    let models_settings = UrlState::parse_url("/?settings=models");
+    assert_eq!(
+        models_settings.overlays.settings,
+        Some(UrlSettingsOverlay {
+            section: SettingsSection::Models,
+            selected_item_id: None,
+        })
+    );
+    assert_eq!(models_settings.to_url(), "/?settings=models");
+
     let new_dest = UrlState::parse_url(
         "/p/p1/chat/3?transfer=3&transfer_dest=new&transfer_mode=fork&transfer_to=ignored",
     );

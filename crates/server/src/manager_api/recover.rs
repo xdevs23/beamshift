@@ -242,6 +242,35 @@ async fn recover_project_conversation_for_kind(
     })
 }
 
+fn ensure_recovery_harness_allowed(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    loaded: &crate::manager_conversation::LoadedAllowedCatalog,
+    conv_id: ConversationId,
+    active_cfg: Option<&crate::manager_catalog::ConversationConfig>,
+) -> Result<(), ManagerApiError> {
+    if let Some(cfg) = active_cfg {
+        ensure_manager_harness_allowed(harnesses, &loaded.allowed, &cfg.harness)
+    } else if let Some(session) = store
+        .get_manager_session(conv_id)
+        .map_err(|err| ManagerApiError::from_store(&err))?
+    {
+        ensure_manager_harness_allowed(harnesses, &loaded.allowed, &session.harness)
+    } else {
+        let resolved = resolve_config(
+            harnesses,
+            &loaded.models,
+            &loaded.curation,
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(ManagerApiError::InvalidSelection)?;
+        ensure_manager_harness_allowed(harnesses, &loaded.allowed, &resolved.harness)
+    }
+}
+
 fn commit_turn_recovery(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
@@ -275,7 +304,7 @@ fn commit_turn_recovery(
         });
     }
 
-    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
+    let loaded = load_allowed_catalog_models(store, harnesses)?;
     for _ in 0..MAX_CAS_ATTEMPTS {
         let conversation = load_project_conversation_by_kind(store, project_id, kind, conv_id)?;
         let blocks = store
@@ -283,18 +312,7 @@ fn commit_turn_recovery(
             .map_err(|err| ManagerApiError::from_store(&err))?;
 
         let active_cfg = active_conversation_config(&blocks);
-        if let Some(cfg) = &active_cfg {
-            ensure_manager_harness_allowed(harnesses, &allowed, &cfg.harness)?;
-        } else if let Some(session) = store
-            .get_manager_session(conv_id)
-            .map_err(|err| ManagerApiError::from_store(&err))?
-        {
-            ensure_manager_harness_allowed(harnesses, &allowed, &session.harness)?;
-        } else {
-            let resolved = resolve_config(harnesses, &models, None, None, None, None)
-                .map_err(ManagerApiError::InvalidSelection)?;
-            ensure_manager_harness_allowed(harnesses, &allowed, &resolved.harness)?;
-        }
+        ensure_recovery_harness_allowed(store, harnesses, &loaded, conv_id, active_cfg.as_ref())?;
 
         let Some(tail) = recoverable_tail(&conversation, &blocks) else {
             return Err(ManagerApiError::TurnNotRecoverable {

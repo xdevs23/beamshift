@@ -2076,4 +2076,34 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(49),
+        name: "create_model_curation_tables",
+        sql: "CREATE TABLE model_curation_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enforce_allowlist INTEGER NOT NULL DEFAULT 0 CHECK (enforce_allowlist IN (0, 1)),
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE model_curation_entries (
+            harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+            model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
+            source TEXT NOT NULL CHECK (source IN ('discovered_override', 'custom')),
+            enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+            display_name TEXT CHECK (display_name IS NULL OR length(trim(display_name)) > 0),
+            provider TEXT CHECK (provider IS NULL OR length(trim(provider)) > 0),
+            context TEXT CHECK (context IS NULL OR length(trim(context)) > 0),
+            default_effort TEXT CHECK (default_effort IS NULL OR default_effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum')),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (harness, model_id)
+        ) STRICT;
+        CREATE TABLE model_curation_efforts (
+            harness TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            effort TEXT NOT NULL CHECK (effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum')),
+            sort_order INTEGER NOT NULL CHECK (sort_order >= 0),
+            PRIMARY KEY (harness, model_id, effort),
+            FOREIGN KEY (harness, model_id) REFERENCES model_curation_entries(harness, model_id) ON DELETE CASCADE
+        ) STRICT;",
+        disables_foreign_keys: false,
+    },
 ];

@@ -10,6 +10,7 @@ use std::time::SystemTimeError;
 use beamshift_core::board::{TaskStatus, TaskTrack};
 use beamshift_core::imported_terminal_session::UnknownTerminalSessionImportMode;
 use beamshift_core::manager_session::VmIdError;
+use beamshift_core::model_curation::UnknownModelCurationSource;
 use beamshift_core::namespace::{
     NamespaceId, NamespaceParseError, NamespaceSegment, NamespaceTreeError,
 };
@@ -139,6 +140,8 @@ pub enum StoredValueError {
     VmId(VmIdError),
     Namespace(NamespaceParseError),
     TitleGenerationSettings,
+    ModelCurationSource(UnknownModelCurationSource),
+    ModelCurationFlag { raw: i64 },
 }
 
 impl fmt::Display for StoredValueError {
@@ -228,6 +231,13 @@ impl fmt::Display for StoredValueError {
             Self::TitleGenerationSettings => {
                 formatter.write_str("stored title generation settings row is invalid")
             }
+            Self::ModelCurationSource(err) => write!(formatter, "stored {err}"),
+            Self::ModelCurationFlag { raw } => {
+                write!(
+                    formatter,
+                    "stored model curation boolean flag is invalid: {raw}"
+                )
+            }
         }
     }
 }
@@ -249,6 +259,7 @@ impl Error for StoredValueError {
             Self::VmId(source) => Some(source),
             Self::TerminalSessionImportMode(source) => Some(source),
             Self::Namespace(source) => Some(source),
+            Self::ModelCurationSource(source) => Some(source),
             Self::TaskStatus { .. }
             | Self::SubtaskStatus { .. }
             | Self::TaskTrack { .. }
@@ -271,7 +282,8 @@ impl Error for StoredValueError {
             | Self::DraftClearedFlag { .. }
             | Self::DraftRevision { .. }
             | Self::DraftLinkId { .. }
-            | Self::TitleGenerationSettings => None,
+            | Self::TitleGenerationSettings
+            | Self::ModelCurationFlag { .. } => None,
         }
     }
 }
@@ -325,6 +337,10 @@ pub enum CatalogStoreError {
         harness: HarnessId,
         model_id: String,
     },
+    DefaultEffortNotSupported {
+        harness: HarnessId,
+        model_id: String,
+    },
 }
 
 impl fmt::Display for CatalogStoreError {
@@ -359,6 +375,12 @@ impl fmt::Display for CatalogStoreError {
                 write!(
                     formatter,
                     "catalog model {harness}:{model_id} has no supported reasoning efforts"
+                )
+            }
+            Self::DefaultEffortNotSupported { harness, model_id } => {
+                write!(
+                    formatter,
+                    "catalog model {harness}:{model_id} default reasoning effort is not in supported efforts"
                 )
             }
         }

@@ -9,7 +9,8 @@ use beamshift_core::ledger::{
     Block, CasOutcome, Conversation, ConversationId, ConversationKind, LedgerStore, NewBlock,
     ObservedState,
 };
-use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::CatalogModel;
+use beamshift_core::model_curation::ModelCurationConfig;
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::worktree::WorktreeId;
 use beamshift_ledger::agency::{send_admissible, unresumed_interrupt};
@@ -20,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
-    CatalogSelectionError, ConversationConfig, config_block, filter_allowed_models, resolve_config,
-    validate_selection,
+    CatalogSelectionError, ConversationConfig, config_block, filter_allowed_models,
+    load_effective_catalog_models, resolve_config, validate_selection,
 };
 use crate::manager_records::stored_config_to_conversation_config;
 
@@ -44,6 +45,24 @@ pub(crate) struct AllowedCatalog<'a> {
     pub(crate) harnesses: &'a HarnessPolicy,
     pub(crate) allowed: &'a [HarnessId],
     pub(crate) models: &'a [CatalogModel],
+    pub(crate) curation: &'a ModelCurationConfig,
+}
+
+pub(crate) struct LoadedAllowedCatalog {
+    pub(crate) allowed: Vec<HarnessId>,
+    pub(crate) models: Vec<CatalogModel>,
+    pub(crate) curation: ModelCurationConfig,
+}
+
+impl LoadedAllowedCatalog {
+    pub(crate) fn as_ref<'a>(&'a self, harnesses: &'a HarnessPolicy) -> AllowedCatalog<'a> {
+        AllowedCatalog {
+            harnesses,
+            allowed: &self.allowed,
+            models: &self.models,
+            curation: &self.curation,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -147,17 +166,17 @@ pub(crate) fn ensure_manager_harness_allowed(
 pub(crate) fn load_allowed_catalog_models(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
-) -> Result<(Vec<HarnessId>, Vec<CatalogModel>), ConversationServiceError> {
+) -> Result<LoadedAllowedCatalog, ConversationServiceError> {
     let allowed = harnesses
         .allowed_harnesses(store)
         .map_err(ConversationServiceError::Store)?;
-    let models = store
-        .list_catalog_models()
-        .map_err(ConversationServiceError::Store)?;
-    Ok((
-        allowed.clone(),
-        filter_allowed_models(harnesses, models, &allowed),
-    ))
+    let (models, curation) =
+        load_effective_catalog_models(store).map_err(ConversationServiceError::Store)?;
+    Ok(LoadedAllowedCatalog {
+        models: filter_allowed_models(harnesses, models, &allowed),
+        allowed,
+        curation,
+    })
 }
 
 pub(crate) fn validate_selection_override(
@@ -170,6 +189,7 @@ pub(crate) fn validate_selection_override(
     validate_selection(
         catalog.harnesses,
         catalog.models,
+        catalog.curation,
         selection.harness.as_ref(),
         selection.model.as_deref(),
         selection.reasoning_effort,
@@ -214,6 +234,7 @@ pub(crate) fn resolve_initial_config(
         resolve_config(
             catalog.harnesses,
             catalog.models,
+            catalog.curation,
             existing,
             selection.harness.as_ref(),
             selection.model.as_deref(),
@@ -221,9 +242,13 @@ pub(crate) fn resolve_initial_config(
         )
     };
     let initial_config = match (fallback.as_ref(), resolve_with(fallback.as_ref())) {
-        (Some(_), Err(CatalogSelectionError::UnsupportedReasoningEffort)) => {
-            resolve_with(None).map_err(ConversationServiceError::InvalidSelection)?
-        }
+        (
+            Some(_),
+            Err(
+                CatalogSelectionError::UnsupportedReasoningEffort
+                | CatalogSelectionError::ModelNotAllowed,
+            ),
+        ) => resolve_with(None).map_err(ConversationServiceError::InvalidSelection)?,
         (_, outcome) => outcome.map_err(ConversationServiceError::InvalidSelection)?,
     };
     ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &initial_config.harness)?;
@@ -263,12 +288,8 @@ pub(crate) fn resolve_project_conversation_config_for_kind(
     selection: &SelectionOverride,
 ) -> Result<ConversationConfig, ConversationServiceError> {
     ensure_project_exists(store, project_id)?;
-    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
-    let catalog = AllowedCatalog {
-        harnesses,
-        allowed: &allowed,
-        models: &models,
-    };
+    let loaded = load_allowed_catalog_models(store, harnesses)?;
+    let catalog = loaded.as_ref(harnesses);
     resolve_initial_config(store, &catalog, project_id, kind, selection)
 }
 

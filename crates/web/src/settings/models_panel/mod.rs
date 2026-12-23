@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod form;
+mod logic;
+mod row;
+mod state;
+#[cfg(test)]
+mod tests;
+
+use beamshift_contracts::ModelsSettingsHarnessDto;
+use leptos::prelude::*;
+
+use crate::dom_events::update_rim_pointer;
+use crate::icons::{IconPlus, IconSearch};
+use crate::settings::{SettingsCtx, SettingsErrorBanner, SettingsProgressRail};
+use crate::styles::RimTone;
+
+use form::CustomModelForm;
+use logic::{HarnessFilter, count_enabled_models, filter_models};
+use row::ModelEntryRow;
+use state::ModelsPanelState;
+
+#[component]
+pub(super) fn ModelsPanel(ctx: SettingsCtx) -> impl IntoView {
+    let state = ModelsPanelState::new(ctx);
+    state.setup_loader();
+
+    let busy = Signal::derive(move || state.loading().get() || state.mutating().get());
+    let enabled_count = Memo::new(move |_| state.models().with(|list| count_enabled_models(list)));
+    let total_count = Memo::new(move |_| state.models().with(Vec::len));
+    let filtered_models = Memo::new(move |_| {
+        let filter = state.harness_filter().get();
+        let query = state.search_query().get();
+        state
+            .models()
+            .with(|list| filter_models(list, &filter, &query))
+    });
+
+    view! {
+        <div
+            class="bs-settings-inspector"
+            on:click=move |_| {
+                if state.confirm_delete().with_untracked(Option::is_some) {
+                    state.confirm_delete().set(None);
+                }
+            }
+        >
+            <ModelsPanelHeader
+                state=state
+                busy=busy
+                enabled_count=enabled_count
+                total_count=total_count
+            />
+
+            <SettingsProgressRail active=busy />
+
+            <div class="bs-scroll-well">
+                <div class="bs-scroll-inner bs-settings-inspector-body">
+                    <SettingsErrorBanner error=state.error() class="max-w-[740px]" />
+                    <ModelsRetryRow state=state />
+
+                    <Show when=move || state.has_loaded().get()>
+                        <ModelsPolicyRow state=state />
+                        <ModelsFilterBar state=state />
+                        <CustomModelForm state=state />
+                        <ModelsList state=state filtered_models=filtered_models />
+                    </Show>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn ModelsPanelHeader(
+    state: ModelsPanelState,
+    busy: Signal<bool>,
+    enabled_count: Memo<usize>,
+    total_count: Memo<usize>,
+) -> impl IntoView {
+    view! {
+        <div class="bs-settings-inspector-head">
+            <div class="flex items-center gap-2.5 min-w-0">
+                <h2 class="font-display m-0 text-[16px] font-[650] text-text-strong">
+                    "Models"
+                </h2>
+                <Show when=move || busy.get()>
+                    <span class="bs-shimmer-live text-[12px]">
+                        {move || if state.mutating().get() { "Saving…" } else { "Loading…" }}
+                    </span>
+                </Show>
+                <Show when=move || state.saved_hint().with(Option::is_some)>
+                    <span class="text-[11.5px] font-[540] text-done">"Saved"</span>
+                </Show>
+                <Show when=move || !state.can_manage().get()>
+                    <span class="bs-gauge-pill">"Read-only"</span>
+                </Show>
+            </div>
+
+            <div class="flex items-center gap-2">
+                <span class="bs-gauge-pill">
+                    {move || format!("{}/{}", enabled_count.get(), total_count.get())}
+                </span>
+                <Show when=move || state.can_manage().get()>
+                    <button
+                        type="button"
+                        class="bs-settings-btn"
+                        disabled=move || state.mutating().get() || !state.has_loaded().get()
+                        on:click=move |_| state.open_create_form()
+                    >
+                        <IconPlus class="!w-3.5 !h-3.5" />
+                        <span>"Add model"</span>
+                    </button>
+                </Show>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn ModelsRetryRow(state: ModelsPanelState) -> impl IntoView {
+    view! {
+        <Show when=move || !state.has_loaded().get() && !state.loading().get()>
+            <div
+                class="bs-rim-row bs-settings-row flex-wrap max-w-[740px]"
+                data-tone=RimTone::Failed.as_data_tone()
+                on:pointermove=move |event| update_rim_pointer(&event)
+            >
+                <div class="bs-settings-row-copy">
+                    <span class="text-[13px] font-[580] text-text-strong">
+                        "Couldn’t load global model settings"
+                    </span>
+                    <span class="text-[11.6px] text-text-muted">
+                        "Retry to view or curate discovered and custom models."
+                    </span>
+                </div>
+                <button
+                    type="button"
+                    class="bs-settings-btn"
+                    on:click=move |_| state.retry()
+                >
+                    "Retry"
+                </button>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn ModelsList(
+    state: ModelsPanelState,
+    filtered_models: Memo<Vec<beamshift_contracts::CuratedModelEntryDto>>,
+) -> impl IntoView {
+    view! {
+        <div class="flex flex-col gap-1 max-w-[740px]">
+            <Show
+                when=move || filtered_models.with(|list| !list.is_empty())
+                fallback=move || {
+                    view! {
+                        <div class="px-1 py-4 text-[12.5px] text-text-muted">
+                            {move || {
+                                if state.models().with(Vec::is_empty) {
+                                    "No discovered or custom models yet. Add a custom model or refresh the harness catalog."
+                                } else {
+                                    "No models match the active filter."
+                                }
+                            }}
+                        </div>
+                    }
+                }
+            >
+                <For
+                    each=move || filtered_models.get()
+                    key=|item| {
+                        (
+                            item.harness.as_str().to_owned(),
+                            item.id.clone(),
+                            item.enabled,
+                            item.name.clone(),
+                            item.display_name_override.clone(),
+                            item.provider.clone(),
+                            item.context.clone(),
+                            item.default_effort,
+                            item.supported_efforts.len(),
+                            item.source,
+                        )
+                    }
+                    let:entry
+                >
+                    <ModelEntryRow state=state entry=entry />
+                </For>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn ModelsPolicyRow(state: ModelsPanelState) -> impl IntoView {
+    let disabled = Memo::new(move |_| !state.can_manage().get() || state.mutating().get());
+    view! {
+        <div
+            class="bs-rim-row bs-settings-row flex-wrap max-w-[740px]"
+            data-tone=move || {
+                if state.enforce_allowlist().get() {
+                    RimTone::Warn
+                } else {
+                    RimTone::Neutral
+                }
+                .as_data_tone()
+            }
+            on:pointermove=move |event| update_rim_pointer(&event)
+        >
+            <div class="bs-settings-row-copy">
+                <span class="text-[13px] font-[580] text-text-strong">
+                    "Restrict to enabled models"
+                </span>
+                <span class="text-[11.6px] text-text-muted">
+                    "When restricted, pickers and subagents only accept explicitly enabled models."
+                </span>
+            </div>
+            <div class="bs-seg-well" role="radiogroup" aria-label="Model allowlist policy">
+                <button
+                    type="button"
+                    role="radio"
+                    class="bs-seg-btn"
+                    disabled=move || disabled.get()
+                    aria-checked=move || if state.enforce_allowlist().get() { "false" } else { "true" }
+                    on:click=move |_| state.set_enforce_allowlist(false)
+                >
+                    "Open"
+                </button>
+                <button
+                    type="button"
+                    role="radio"
+                    class="bs-seg-btn"
+                    disabled=move || disabled.get()
+                    aria-checked=move || if state.enforce_allowlist().get() { "true" } else { "false" }
+                    on:click=move |_| state.set_enforce_allowlist(true)
+                >
+                    "Allowlist"
+                </button>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn ModelsFilterBar(state: ModelsPanelState) -> impl IntoView {
+    view! {
+        <div class="flex items-center justify-between gap-2 flex-wrap max-w-[740px]">
+            <div class="board-hscroll-row min-w-0 flex-1">
+                <div class="bs-seg-well" role="tablist" aria-label="Filter models by harness">
+                    <button
+                        type="button"
+                        role="tab"
+                        class="bs-seg-btn"
+                        aria-selected=move || {
+                            if state.harness_filter().get() == HarnessFilter::All {
+                                "true"
+                            } else {
+                                "false"
+                            }
+                        }
+                        on:click=move |_| state.harness_filter().set(HarnessFilter::All)
+                    >
+                        "All"
+                    </button>
+                    {move || {
+                        state
+                            .harnesses()
+                            .get()
+                            .into_iter()
+                            .map(|entry: ModelsSettingsHarnessDto| {
+                                let target = entry.id.clone();
+                                let target_click = entry.id.clone();
+                                view! {
+                                    <button
+                                        type="button"
+                                        role="tab"
+                                        class="bs-seg-btn"
+                                        aria-selected=move || {
+                                            if state.harness_filter().get()
+                                                == HarnessFilter::Harness(target.clone())
+                                            {
+                                                "true"
+                                            } else {
+                                                "false"
+                                            }
+                                        }
+                                        on:click=move |_| {
+                                            state
+                                                .harness_filter()
+                                                .set(HarnessFilter::Harness(target_click.clone()));
+                                        }
+                                    >
+                                        {entry.short_label}
+                                    </button>
+                                }
+                            })
+                            .collect_view()
+                    }}
+                </div>
+            </div>
+
+            <label class="bs-search-field w-full sm:w-[210px]">
+                <IconSearch class="!w-3 !h-3 text-text-faint" />
+                <input
+                    type="search"
+                    placeholder="Filter models"
+                    aria-label="Filter models"
+                    prop:value=move || state.search_query().get()
+                    on:input=move |event| state.search_query().set(event_target_value(&event))
+                />
+            </label>
+        </div>
+    }
+}

@@ -12,6 +12,7 @@ mod harness;
 mod harness_consent;
 mod host_tls;
 mod manager;
+mod models_settings;
 mod schedules;
 mod supervision;
 mod terminal_import;
@@ -88,6 +89,11 @@ pub use manager::{
     first_non_empty_line, is_valid_custom_model_slug, normalize_auto_conversation_title,
     normalize_custom_model_slug, normalize_manual_conversation_title, normalize_slash_command_name,
     progressive_tool_label,
+};
+pub use models_settings::{
+    CuratedModelEntryDto, DeleteCustomModelRequest, ModelEntrySourceWire, ModelsSettingsHarnessDto,
+    ModelsSettingsResponse, UpdateDiscoveredModelRequest, UpdateModelsPolicyRequest,
+    UpsertCustomModelRequest,
 };
 pub use schedules::{
     CreateScheduleActionRequest, CreateScheduleRequest, CreateScheduleTriggerRequest,

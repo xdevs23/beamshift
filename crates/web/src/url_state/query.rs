@@ -349,13 +349,14 @@ fn parse_settings(raw: &str) -> Option<UrlSettingsOverlay> {
         "links" => SettingsSection::Links,
         "appearance" | "1" => SettingsSection::Appearance,
         "harnesses" => SettingsSection::Harnesses,
+        "models" => SettingsSection::Models,
         _ => return None,
     };
     let selected_item_id = match section {
         SettingsSection::Roles | SettingsSection::Links => {
             item_str.and_then(|id| id.parse::<i64>().ok())
         }
-        SettingsSection::Appearance | SettingsSection::Harnesses => None,
+        SettingsSection::Appearance | SettingsSection::Harnesses | SettingsSection::Models => None,
     };
     Some(UrlSettingsOverlay {
         section,
@@ -369,6 +370,7 @@ fn encode_settings(settings: &UrlSettingsOverlay) -> String {
         SettingsSection::Links => "links",
         SettingsSection::Appearance => "appearance",
         SettingsSection::Harnesses => "harnesses",
+        SettingsSection::Models => "models",
     };
     match (settings.section, settings.selected_item_id) {
         (SettingsSection::Roles | SettingsSection::Links, Some(id)) => format!("{base}:{id}"),

@@ -39,10 +39,11 @@ use beamshift_core::ledger::{
     ConversationKind, LedgerStore, NewBlock, ObservedState, Role, StatusKind, StreamId,
     StreamableBlockKind, StreamingDelta,
 };
-use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::manager_session::{
     HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId, TurnReplayCursor,
 };
+use beamshift_core::model_curation::ModelCurationConfig;
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::subagent::SubagentStore;
 use beamshift_harness::COMPACT_COMMAND_NAME;
@@ -67,7 +68,9 @@ use crate::board_events_api::pm_flush::{FlushOutcome, flush_board_notifications_
 use crate::bus::{ChangeHub, push_conversation_ledger, spawn_push_conversation_ledger};
 use crate::clock::current_unix_millis;
 use crate::harness_policy::HarnessPolicy;
-use crate::manager_catalog::{ConversationConfig, filter_allowed_models, wire_to_effort};
+use crate::manager_catalog::{
+    ConversationConfig, filter_allowed_models, load_effective_catalog_models, wire_to_effort,
+};
 use crate::manager_records::active_conversation_config;
 use crate::manager_vm::{
     BootStatusSink, EvictMatchingVmOutcome, ManagerVmLease, ManagerVmLeaseError, ManagerVmPool,
@@ -205,6 +208,7 @@ struct TurnContext {
     parent_last_block_id: Option<BlockId>,
     allowed_harnesses: Vec<HarnessId>,
     models: Vec<CatalogModel>,
+    curation: ModelCurationConfig,
 }
 
 impl TurnContext {
@@ -4081,8 +4085,7 @@ impl ManagerRunner {
             let allowed_harnesses = harnesses
                 .allowed_harnesses(&store)
                 .map_err(|source| ManagerRunnerError::LoadConsent { source })?;
-            let raw_models = store
-                .list_catalog_models()
+            let (raw_models, curation) = load_effective_catalog_models(&store)
                 .map_err(|source| ManagerRunnerError::LoadCatalog { source })?;
             let models = filter_allowed_models(&harnesses, raw_models, &allowed_harnesses);
             Ok(Some(TurnContext {
@@ -4095,6 +4098,7 @@ impl ManagerRunner {
                 parent_last_block_id,
                 allowed_harnesses,
                 models,
+                curation,
             }))
         })
         .await

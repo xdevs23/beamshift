@@ -23,7 +23,7 @@ use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
     BlockPayload, ConversationId, ConversationKind, LedgerStore, NewBlock, Role,
 };
-use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::manager_session::TurnId;
 use beamshift_core::mcp_auth::{
     McpPermission, McpPrincipal, McpSubject, SubagentMcpBroker, SubagentTokenRequest,
@@ -49,7 +49,8 @@ use crate::agentd_bridge::AgentdBroker;
 use crate::bus::{ChangeHub, push_conversation_ledger};
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
-    ConversationConfig, config_block, effort_to_wire, filter_allowed_models, resolve_config,
+    ConversationConfig, config_block, effort_to_wire, filter_allowed_models,
+    load_effective_catalog_models, resolve_config,
 };
 use crate::manager_records::active_conversation_config;
 use crate::manager_runner::{
@@ -839,9 +840,8 @@ impl SubagentManager {
             let allowed = harnesses
                 .allowed_harnesses(&store)
                 .map_err(SubagentRuntimeError::Store)?;
-            let all_models = store
-                .list_catalog_models()
-                .map_err(SubagentRuntimeError::Store)?;
+            let (all_models, _) =
+                load_effective_catalog_models(&store).map_err(SubagentRuntimeError::Store)?;
             let models = filter_allowed_models(&harnesses, all_models, &allowed);
             let consented_harnesses = harnesses
                 .manager_harness_dtos(&allowed, &[])
@@ -1946,9 +1946,8 @@ impl SubagentManager {
                 if let Some(ref requested) = req_harness {
                     ensure_harness_usable(&harnesses, &allowed, requested)?;
                 }
-                let all_models = store
-                    .list_catalog_models()
-                    .map_err(SubagentRuntimeError::Store)?;
+                let (all_models, curation) =
+                    load_effective_catalog_models(&store).map_err(SubagentRuntimeError::Store)?;
                 let allowed_models = filter_allowed_models(&harnesses, all_models, &allowed);
                 let parent_blocks = store
                     .list_blocks(parent_conv_id)
@@ -1957,6 +1956,7 @@ impl SubagentManager {
                 let resolved = resolve_config(
                     &harnesses,
                     &allowed_models,
+                    &curation,
                     parent_config.as_ref(),
                     req_harness.as_ref(),
                     req_model.as_deref(),

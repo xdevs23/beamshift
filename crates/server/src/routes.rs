@@ -61,6 +61,7 @@ use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::ManagerVmPool;
 use crate::mcp_auth::McpTokenBroker;
 use crate::mcp_server;
+use crate::models_settings_api;
 use crate::opening_tabs::OpeningTabs;
 use crate::schedules_api;
 use crate::scratch_cleanup::ScratchCleanup;
@@ -172,6 +173,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .merge(subagent_api::routes())
         .merge(schedules_api::routes())
         .merge(access_api::routes())
+        .merge(models_settings_api::routes())
         .merge(title_settings_api::routes())
         .route(
             "/api/harnesses/consent",

@@ -2703,3 +2703,63 @@ async fn revoke_project_permission(
     assert_eq!(resp.status, StatusCode::OK);
     Ok(())
 }
+
+#[tokio::test]
+async fn models_settings_rbac_and_catalog_ws_broadcast() -> Result<(), Box<dyn Error>> {
+    let server = AccessApiTestServer::start("bs-acc-models").await?;
+    let viewer_role = server.store().create_role("Models Viewer")?;
+    let manager_role = server.store().create_role("Models Manager")?;
+    server.grant(
+        manager_role.id,
+        Permission::HostHarnessesManage,
+        PermissionScope::Global,
+    )?;
+    let (_, viewer_cookie) = server.redeem_role_cookie(viewer_role.id, None).await?;
+    let (_, manager_cookie) = server.redeem_role_cookie(manager_role.id, None).await?;
+
+    let denied = server
+        .req("GET", "/api/settings/models", Some(&viewer_cookie))
+        .await?;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert_eq!(denied.header("cache-control"), Some("no-store"));
+
+    let allowed = server
+        .req("GET", "/api/settings/models", Some(&manager_cookie))
+        .await?;
+    assert_eq!(allowed.status, StatusCode::OK);
+    assert_eq!(allowed.header("cache-control"), Some("no-store"));
+
+    let (mut ws, _) = connect_raw_ws(server.addr, "/ws", &manager_cookie).await??;
+    let first_msg = timeout(Duration::from_secs(3), ws.next())
+        .await?
+        .ok_or("ws closed before hello")??;
+    assert!(matches!(first_msg, WsMessage::Text(_)));
+
+    let policy_resp = server
+        .req_json(
+            "PUT",
+            "/api/settings/models/policy",
+            Some(&manager_cookie),
+            &beamshift_contracts::UpdateModelsPolicyRequest {
+                enforce_allowlist: true,
+            },
+        )
+        .await?;
+    assert_eq!(policy_resp.status, StatusCode::OK);
+
+    let mut saw_catalog_topic = false;
+    for _ in 0..8 {
+        if let Ok(Some(Ok(WsMessage::Text(text)))) =
+            timeout(Duration::from_secs(2), ws.next()).await
+            && let Ok(ServerMessage::Changed {
+                topic: WireTopic::Catalog,
+            }) = serde_json::from_str::<ServerMessage>(&text)
+        {
+            saw_catalog_topic = true;
+            break;
+        }
+    }
+    assert!(saw_catalog_topic, "expected ChangeTopic::Catalog over WS");
+
+    server.finish().await
+}

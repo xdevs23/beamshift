@@ -5,6 +5,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::manager_catalog::load_effective_catalog_models;
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -23,7 +24,7 @@ use beamshift_core::ledger::{
     BlockPayload, BlockRef, ConversationId, ConversationKind, LedgerStore, NewBlock,
     ReasoningEffort, RenderVersion, Role, StatusKind, TitleSource,
 };
-use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::manager_session::HarnessSessionId;
 use beamshift_core::project::{Project, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::worktree::{ProjectWorktree, WorktreeId, WorktreeStore};
@@ -644,7 +645,7 @@ fn resolve_import_model_and_effort(
     discovered_model: Option<&str>,
     discovered_effort: Option<ReasoningEffortLevel>,
 ) -> Result<Option<(String, ReasoningEffort)>, ApiError> {
-    let catalog_models = store.list_catalog_models().map_err(ApiError::from_store)?;
+    let (catalog_models, _) = load_effective_catalog_models(store).map_err(ApiError::from_store)?;
     let harness_models: Vec<_> = catalog_models
         .into_iter()
         .filter(|model| model.harness == *harness)

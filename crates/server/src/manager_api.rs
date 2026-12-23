@@ -36,7 +36,7 @@ use beamshift_core::ledger::{
     ConversationKind, DemotedQueuedMessage, ForkContinuation, LedgerStore, NewBlock, ObservedState,
     Role, StoredConversationConfig, StreamingTail, TitleRejection,
 };
-use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::manager_session::ManagerSessionStore;
 use beamshift_core::project::{Project, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::server_draft::{
@@ -70,11 +70,12 @@ use crate::manager_attachments::{
     ManagerAttachmentStore, MaterializedBatch, StagedAttachmentSurface,
 };
 use crate::manager_catalog::{
-    CatalogSelectionError, ConversationConfig, catalog_response, config_block, resolve_config,
+    CatalogSelectionError, ConversationConfig, catalog_response, config_block,
+    load_effective_catalog_models, resolve_config,
 };
 use crate::manager_conversation::{
-    self, AllowedCatalog, ConversationServiceError, MAX_CAS_ATTEMPTS, SelectionOverride,
-    commit_create_conversation_for_kind, observed_state,
+    self, AllowedCatalog, ConversationServiceError, LoadedAllowedCatalog, MAX_CAS_ATTEMPTS,
+    SelectionOverride, commit_create_conversation_for_kind, observed_state,
 };
 use crate::manager_records::{
     active_conversation_config, config_to_dto, conversation_to_dto, conversation_to_dto_full,
@@ -529,6 +530,7 @@ const fn selection_error_details(
         CatalogSelectionError::UnknownHarness
         | CatalogSelectionError::UnknownModel
         | CatalogSelectionError::InvalidModel
+        | CatalogSelectionError::ModelNotAllowed
         | CatalogSelectionError::UnknownReasoningEffort
         | CatalogSelectionError::UnsupportedReasoningEffort => StatusCode::BAD_REQUEST,
     };
@@ -540,11 +542,11 @@ pub async fn get_catalog(
 ) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
     let harnesses = Arc::clone(&context.harnesses);
     let (allowed, models, commands) = run_storage(&context.store, move |store| {
-        let (allowed, models) = load_allowed_catalog_models(store, &harnesses)?;
+        let loaded = load_allowed_catalog_models(store, &harnesses)?;
         let commands = store
             .list_catalog_commands()
             .map_err(|err| ManagerApiError::from_store(&err))?;
-        Ok((allowed, models, commands))
+        Ok((loaded.allowed, loaded.models, commands))
     })
     .await?;
     let discovering = context.manager_vms.in_flight_discovery_harnesses();
@@ -592,11 +594,11 @@ pub async fn refresh_catalog(
     }
     let harnesses = Arc::clone(&context.harnesses);
     let (allowed, models, commands) = run_storage(&context.store, move |store| {
-        let (allowed, models) = load_allowed_catalog_models(store, &harnesses)?;
+        let loaded = load_allowed_catalog_models(store, &harnesses)?;
         let commands = store
             .list_catalog_commands()
             .map_err(|err| ManagerApiError::from_store(&err))?;
-        Ok((allowed, models, commands))
+        Ok((loaded.allowed, loaded.models, commands))
     })
     .await?;
     let discovering = context.manager_vms.in_flight_discovery_harnesses();
@@ -783,9 +785,8 @@ fn load_active_conversation_payload(
     project_id: &ProjectId,
     conv_id: ConversationId,
 ) -> Result<ActiveConversationPayload, ManagerApiError> {
-    let catalog_models = store
-        .list_catalog_models()
-        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let (catalog_models, _) =
+        load_effective_catalog_models(store).map_err(|err| ManagerApiError::from_store(&err))?;
     let mcp_schema_prefixes: Vec<String> = harnesses
         .mcp_schema_path_prefixes()
         .into_iter()
@@ -1855,12 +1856,8 @@ fn commit_send_command(
     agentd: &AgentdBroker,
     input: &SendCommandInput<'_>,
 ) -> Result<SendSlashCommandResponse, ManagerApiError> {
-    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
-    let catalog = AllowedCatalog {
-        harnesses,
-        allowed: &allowed,
-        models: &models,
-    };
+    let loaded = load_allowed_catalog_models(store, harnesses)?;
+    let catalog = loaded.as_ref(harnesses);
     validate_selection_override(&catalog, input.selection)?;
     ensure_project_exists(store, input.project_id)?;
 
@@ -1932,6 +1929,7 @@ fn resolve_existing_command_harness(
         let resolved = resolve_config(
             catalog.harnesses,
             catalog.models,
+            catalog.curation,
             existing_config.as_ref(),
             input.selection.harness.as_ref(),
             input.selection.model.as_deref(),
@@ -2065,12 +2063,8 @@ fn commit_send_message(
         return Err(ManagerApiError::EmptyMessage);
     }
 
-    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
-    let catalog = AllowedCatalog {
-        harnesses,
-        allowed: &allowed,
-        models: &models,
-    };
+    let loaded = load_allowed_catalog_models(store, harnesses)?;
+    let catalog = loaded.as_ref(harnesses);
     validate_selection_override(&catalog, input.selection)?;
     ensure_project_exists(store, input.project_id)?;
 
@@ -2509,18 +2503,19 @@ async fn update_settings_for_kind(
     let harnesses = Arc::clone(&context.harnesses);
 
     let dto = run_storage(&context.store, move |store| {
-        let (allowed, models) = load_allowed_catalog_models(store, &harnesses)?;
-        ensure_manager_harness_allowed(&harnesses, &allowed, &payload.harness)?;
+        let loaded = load_allowed_catalog_models(store, &harnesses)?;
+        ensure_manager_harness_allowed(&harnesses, &loaded.allowed, &payload.harness)?;
         let validated = resolve_config(
             &harnesses,
-            &models,
+            &loaded.models,
+            &loaded.curation,
             None,
             Some(&payload.harness),
             Some(&payload.model),
             Some(payload.reasoning_effort),
         )
         .map_err(ManagerApiError::InvalidSelection)?;
-        ensure_manager_harness_allowed(&harnesses, &allowed, &validated.harness)?;
+        ensure_manager_harness_allowed(&harnesses, &loaded.allowed, &validated.harness)?;
         let block = config_block(validated.clone());
         ensure_project_exists(store, &project_id)?;
         let conversation = load_project_conversation_by_kind(store, &project_id, kind, conv_id)?;
@@ -2785,12 +2780,8 @@ async fn fork_project_conversation_with_input(
                 });
             }
             run_storage(&store_for_fork, move |store| {
-                let (allowed, models) = load_allowed_catalog_models(store, &harnesses)?;
-                let catalog = AllowedCatalog {
-                    harnesses: &harnesses,
-                    allowed: &allowed,
-                    models: &models,
-                };
+                let loaded = load_allowed_catalog_models(store, &harnesses)?;
+                let catalog = loaded.as_ref(&harnesses);
                 validate_selection_override(&catalog, &selection)?;
                 ensure_project_exists(store, &fork_project_id)?;
                 let parent =
@@ -3284,7 +3275,7 @@ pub(crate) fn ensure_manager_harness_allowed(
 fn load_allowed_catalog_models(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
-) -> Result<(Vec<HarnessId>, Vec<CatalogModel>), ManagerApiError> {
+) -> Result<LoadedAllowedCatalog, ManagerApiError> {
     manager_conversation::load_allowed_catalog_models(store, harnesses)
         .map_err(ManagerApiError::from_service)
 }
@@ -3356,6 +3347,7 @@ fn build_fork_continuation(
         let resolved = resolve_config(
             catalog.harnesses,
             catalog.models,
+            catalog.curation,
             existing_config.as_ref(),
             selection.harness.as_ref(),
             selection.model.as_deref(),
@@ -3455,12 +3447,8 @@ fn prepare_direct_steer(
     if trimmed.is_empty() && input.attachment_ids.is_empty() {
         return Err(ManagerApiError::EmptyMessage);
     }
-    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
-    let catalog = AllowedCatalog {
-        harnesses,
-        allowed: &allowed,
-        models: &models,
-    };
+    let loaded = load_allowed_catalog_models(store, harnesses)?;
+    let catalog = loaded.as_ref(harnesses);
     validate_selection_override(&catalog, input.selection)?;
     ensure_project_exists(store, input.project_id)?;
     let conversation =
@@ -3486,6 +3474,7 @@ fn prepare_direct_steer(
         let resolved = resolve_config(
             catalog.harnesses,
             catalog.models,
+            catalog.curation,
             baseline_config,
             input.selection.harness.as_ref(),
             input.selection.model.as_deref(),
@@ -3553,8 +3542,8 @@ fn load_waiting_queued_record(
     conv_id: ConversationId,
     target_block_id: BlockId,
 ) -> Result<QueuedRecord, ManagerApiError> {
-    let (allowed, models) = load_allowed_catalog_models(store, harnesses)?;
-    drop(models);
+    let loaded = load_allowed_catalog_models(store, harnesses)?;
+    let allowed = loaded.allowed;
     ensure_project_exists(store, project_id)?;
     let conversation = load_project_conversation_by_kind(store, project_id, kind, conv_id)?;
     let blocks = store
@@ -3646,6 +3635,7 @@ fn append_or_queue_user_message(
             let resolved = resolve_config(
                 catalog.harnesses,
                 catalog.models,
+                catalog.curation,
                 existing_config.as_ref(),
                 selection.harness.as_ref(),
                 selection.model.as_deref(),
@@ -3907,10 +3897,12 @@ mod harness_consent_tests {
             supported_efforts: vec![ReasoningEffort::Medium],
         }];
         let allowed = vec![pi];
+        let curation = beamshift_core::model_curation::ModelCurationConfig::default();
         let catalog = AllowedCatalog {
             harnesses: &harnesses,
             allowed: &allowed,
             models: &models,
+            curation: &curation,
         };
         let selection = SelectionOverride {
             harness: None,
@@ -4064,10 +4056,12 @@ mod harness_consent_tests {
         assert_eq!(dtos[2].id, switch_config_id.as_i64());
 
         let allowed = vec![pi.clone()];
+        let curation = beamshift_core::model_curation::ModelCurationConfig::default();
         let catalog = AllowedCatalog {
             harnesses: &harnesses,
             allowed: &allowed,
             models: &models,
+            curation: &curation,
         };
         let selection = SelectionOverride {
             harness: Some(pi),

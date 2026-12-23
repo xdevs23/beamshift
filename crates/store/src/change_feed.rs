@@ -38,9 +38,12 @@ impl TableChange {
             | "standing_grants"
             | "subagents"
             | "imported_terminal_sessions" => Some(ChangeTopic::Ledger),
-            "manager_catalog_models" | "manager_catalog_model_efforts" | "harness_consent" => {
-                Some(ChangeTopic::Catalog)
-            }
+            "manager_catalog_models"
+            | "manager_catalog_model_efforts"
+            | "harness_consent"
+            | "model_curation_settings"
+            | "model_curation_entries"
+            | "model_curation_efforts" => Some(ChangeTopic::Catalog),
             "title_generation_settings" => Some(ChangeTopic::TitleSettings),
             "schedules" => Some(ChangeTopic::Schedules),
             "roles" | "access_links" | "role_permission_ledger" | "project_permission_ledger" => {

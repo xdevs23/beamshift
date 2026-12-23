@@ -3127,3 +3127,137 @@ async fn stop_turn_and_commit_preserves_running_subagent_and_buffers_completion_
 
     fx.finish().await
 }
+
+fn seed_subagent_model_curation_fixture(
+    store: &SqliteStore,
+    pi: &HarnessId,
+) -> Result<(), SubagentTestError> {
+    use beamshift_core::model_curation::{
+        CustomModelEntrySpec, DiscoveredModelOverrideSpec, ModelCurationStore,
+    };
+
+    assert!(store.replace_harness_models_if_allowed(
+        pi,
+        CatalogWriteGate::Unconditional,
+        &[
+            CatalogModel {
+                harness: pi.clone(),
+                id: String::from("pi-default"),
+                name: String::from("Pi Default"),
+                provider: Some(String::from("pi-cloud")),
+                context: Some(String::from("200K")),
+                default_effort: ReasoningEffort::Medium,
+                supported_efforts: vec![ReasoningEffort::Low, ReasoningEffort::Medium],
+            },
+            CatalogModel {
+                harness: pi.clone(),
+                id: String::from("pi-disabled"),
+                name: String::from("Pi Disabled"),
+                provider: None,
+                context: None,
+                default_effort: ReasoningEffort::High,
+                supported_efforts: vec![ReasoningEffort::High],
+            },
+        ],
+    )?);
+
+    let disabled_cfg = store.upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+        harness: pi.clone(),
+        model_id: String::from("pi-disabled"),
+        enabled: false,
+        display_name: None,
+    })?;
+    assert!(disabled_cfg.is_explicitly_disabled(pi, "pi-disabled"));
+    let renamed_cfg = store.upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+        harness: pi.clone(),
+        model_id: String::from("pi-default"),
+        enabled: true,
+        display_name: Some(String::from("Pi Renamed")),
+    })?;
+    assert!(renamed_cfg.is_discovered_enabled(pi, "pi-default"));
+    let custom_cfg = store.upsert_custom_model_entry(&CustomModelEntrySpec {
+        harness: pi.clone(),
+        model_id: String::from("custom/worker-model"),
+        enabled: true,
+        display_name: Some(String::from("Worker Custom")),
+        provider: Some(String::from("openrouter")),
+        context: Some(String::from("1M")),
+        default_effort: ReasoningEffort::High,
+        supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
+    })?;
+    assert!(custom_cfg.find_entry(pi, "custom/worker-model").is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::model_curation::ModelCurationStore;
+    use beamshift_core::subagent::SubagentAttenuation;
+
+    let fx = SubagentFixture::new("beamshift-subagent-model-curation").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let pi = HarnessId::parse("pi")?;
+    seed_subagent_model_curation_fixture(&fx.store, &pi)?;
+
+    let listed = fx
+        .runtime
+        .subagents
+        .list_models(&pm)
+        .await
+        .map_err(|err| SubagentTestError::Subagent(Box::new(err)))?;
+    let model_ids: Vec<&str> = listed.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(model_ids, vec!["pi-default", "custom/worker-model"]);
+    assert_eq!(listed.models[0].name, "Pi Renamed");
+    assert_eq!(listed.models[1].name, "Worker Custom");
+
+    let disabled_err = fx
+        .runtime
+        .subagents
+        .spawn_subagent(
+            &pm,
+            super::SpawnSubagentRequest {
+                role: String::from("blocked-model-worker"),
+                prompt: String::from("Should be rejected"),
+                harness: Some(pi.clone()),
+                model: Some(String::from("pi-disabled")),
+                reasoning_effort: None,
+                workspace_subdir: String::new(),
+                attenuation: SubagentAttenuation::default(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        disabled_err,
+        Err(SubagentRuntimeError::ConfigSelection {
+            source: crate::manager_catalog::CatalogSelectionError::ModelNotAllowed,
+        })
+    ));
+
+    let strict_cfg = fx.store.set_model_curation_enforce_allowlist(true)?;
+    assert!(strict_cfg.enforce_allowlist);
+    let unlisted_err = fx
+        .runtime
+        .subagents
+        .spawn_subagent(
+            &pm,
+            super::SpawnSubagentRequest {
+                role: String::from("unlisted-slug-worker"),
+                prompt: String::from("Should be rejected under allowlist"),
+                harness: Some(pi),
+                model: Some(String::from("arbitrary/unlisted-slug")),
+                reasoning_effort: None,
+                workspace_subdir: String::new(),
+                attenuation: SubagentAttenuation::default(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        unlisted_err,
+        Err(SubagentRuntimeError::ConfigSelection {
+            source: crate::manager_catalog::CatalogSelectionError::ModelNotAllowed,
+        })
+    ));
+
+    fx.finish().await
+}

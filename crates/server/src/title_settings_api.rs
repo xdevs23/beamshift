@@ -15,7 +15,6 @@ use beamshift_contracts::{
     TitleGenerationTargetDto, normalize_custom_model_slug,
 };
 use beamshift_core::access::Permission;
-use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::title_settings::{TitleGenerationOverride, TitleGenerationSettingsStore};
 use beamshift_store::SqliteStore;
 use tokio::task;
@@ -24,6 +23,7 @@ use crate::api::ApiError;
 use crate::auth::AuthenticatedSession;
 use crate::harness_policy::HarnessPolicy;
 use crate::http_ranges::set_header;
+use crate::manager_catalog::load_effective_catalog_models;
 use crate::routes::ServerContext;
 
 pub fn routes() -> Router<Arc<ServerContext>> {
@@ -123,7 +123,8 @@ fn validate_and_normalize_model(
     harness: &HarnessId,
     raw_model: &str,
 ) -> Result<String, ApiError> {
-    let catalog_models = store.list_catalog_models().map_err(ApiError::from_store)?;
+    let (catalog_models, curation) =
+        load_effective_catalog_models(store).map_err(ApiError::from_store)?;
     if let Some(found) = catalog_models
         .iter()
         .find(|model| model.harness == *harness && model.id == raw_model)
@@ -141,6 +142,12 @@ fn validate_and_normalize_model(
         .find(|model| model.harness == *harness && model.id == slug)
     {
         return Ok(found.id.clone());
+    }
+    if curation.enforce_allowlist || curation.is_explicitly_disabled(harness, slug) {
+        return Err(ApiError::bad_request(
+            "model_not_allowed",
+            "Selected model is disabled or not allowed by global model settings.",
+        ));
     }
     Ok(slug.to_owned())
 }

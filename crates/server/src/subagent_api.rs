@@ -20,7 +20,6 @@ use beamshift_contracts::{
 };
 use beamshift_core::access::Permission;
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
-use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{SubagentId, SubagentRun, SubagentStatus, SubagentStore};
 use beamshift_store::{SqliteStore, StoreError};
@@ -31,7 +30,7 @@ use crate::harness_policy::HarnessPolicy;
 use crate::manager_api::{
     ManagerApiError, ensure_project_exists, load_project_conversation_by_kind, run_storage,
 };
-use crate::manager_catalog::effort_to_wire;
+use crate::manager_catalog::{effort_to_wire, load_effective_catalog_models};
 use crate::manager_records::{blocks_to_dtos, streaming_tail_to_dto, subagent_status_to_dto};
 use crate::routes::ServerContext;
 use crate::subagent_manager::{SubagentManager, SubagentRuntimeError};
@@ -270,8 +269,7 @@ async fn get_subagent_detail_for_kind(
         let raw_tails = store
             .list_streaming_tails(run.ledger_conversation_id)
             .map_err(|err| ManagerApiError::from_store(&err))?;
-        let catalog_models = store
-            .list_catalog_models()
+        let (catalog_models, _) = load_effective_catalog_models(store)
             .map_err(|err| ManagerApiError::from_store(&err))?;
         let mcp_schema_prefixes = harnesses.mcp_schema_path_prefixes();
         let is_running = run.status == SubagentStatus::Running;

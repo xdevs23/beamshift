@@ -29,6 +29,7 @@ use crate::manager_records::{active_conversation_config, latest_conversation_con
 use crate::manager_vm::{MANAGER_PROJECT_MOUNT_PATH, ProjectMountDir, VmLaunchMode};
 use crate::mcp_tools::BoardTool;
 use crate::worktrees_api::select_default_session_worktree;
+use beamshift_core::model_curation::ModelCurationConfig;
 
 use super::TurnContext;
 use super::error::ManagerRunnerError;
@@ -165,8 +166,16 @@ pub(super) fn resolve_turn_config(
         }
         None => None,
     };
-    let config = resolve_config(harnesses, &ctx.models, None, pinned_harness, None, None)
-        .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
+    let config = resolve_config(
+        harnesses,
+        &ctx.models,
+        &ctx.curation,
+        None,
+        pinned_harness,
+        None,
+        None,
+    )
+    .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
     ensure_turn_harness_usable(harnesses, &ctx.allowed_harnesses, &config.harness)?;
     Ok(ResolvedTurnConfig {
         harness: config.harness,
@@ -184,6 +193,7 @@ pub(super) fn resolve_prior_harness_config(
         match resolve_config(
             harnesses,
             &ctx.models,
+            &ctx.curation,
             Some(&cfg),
             Some(harness),
             Some(&cfg.model),
@@ -200,6 +210,7 @@ pub(super) fn resolve_prior_harness_config(
                 match resolve_config(
                     harnesses,
                     &ctx.models,
+                    &ctx.curation,
                     None,
                     Some(harness),
                     Some(&cfg.model),
@@ -213,13 +224,18 @@ pub(super) fn resolve_prior_harness_config(
                             error = &model_err as &dyn Error,
                             "prior harness model unavailable in catalog; falling back to default harness model"
                         );
-                        resolve_default_harness_config(harnesses, &ctx.models, harness)?
+                        resolve_default_harness_config(
+                            harnesses,
+                            &ctx.models,
+                            &ctx.curation,
+                            harness,
+                        )?
                     }
                 }
             }
         }
     } else {
-        resolve_default_harness_config(harnesses, &ctx.models, harness)?
+        resolve_default_harness_config(harnesses, &ctx.models, &ctx.curation, harness)?
     };
     Some(ResolvedTurnConfig {
         harness: config.harness,
@@ -231,9 +247,10 @@ pub(super) fn resolve_prior_harness_config(
 fn resolve_default_harness_config(
     harnesses: &HarnessPolicy,
     models: &[CatalogModel],
+    curation: &ModelCurationConfig,
     harness: &HarnessId,
 ) -> Option<ConversationConfig> {
-    match resolve_config(harnesses, models, None, Some(harness), None, None) {
+    match resolve_config(harnesses, models, curation, None, Some(harness), None, None) {
         Ok(resolved) => Some(resolved),
         Err(err) => {
             warn!(
@@ -1739,6 +1756,7 @@ mod tests {
                 default_effort: ReasoningEffort::Medium,
                 supported_efforts: vec![ReasoningEffort::Medium],
             }],
+            curation: beamshift_core::model_curation::ModelCurationConfig::default(),
         };
 
         let result = resolve_turn_config(&harnesses, &ctx);
@@ -2427,6 +2445,7 @@ mod tests {
             parent_last_block_id: None,
             allowed_harnesses: vec![cc.clone()],
             models: Vec::new(),
+            curation: beamshift_core::model_curation::ModelCurationConfig::default(),
         };
 
         let turn_cfg = resolve_turn_config(&harnesses, &ctx)?;

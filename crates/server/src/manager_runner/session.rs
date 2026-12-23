@@ -1305,6 +1305,7 @@ mod tests {
             parent_last_block_id: None,
             allowed_harnesses: vec![cc, pi],
             models,
+            curation: beamshift_core::model_curation::ModelCurationConfig::default(),
         })
     }
 
@@ -1656,6 +1657,7 @@ mod tests {
             parent_last_block_id: Some(BlockId::new(2)),
             allowed_harnesses: vec![harness.clone(), other_harness.clone()],
             models: Vec::new(),
+            curation: beamshift_core::model_curation::ModelCurationConfig::default(),
         }
     }
 

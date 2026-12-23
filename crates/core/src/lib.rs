@@ -21,6 +21,7 @@ pub mod ledger;
 pub mod manager_catalog;
 pub mod manager_session;
 pub mod mcp_auth;
+pub mod model_curation;
 pub mod namespace;
 pub mod project;
 pub mod schedule;

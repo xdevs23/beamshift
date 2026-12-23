@@ -3,15 +3,17 @@
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::fmt;
+use std::pin::pin;
 use std::rc::Rc;
 
+use futures_util::future::{Either, select};
 use js_sys::{ArrayBuffer, Promise};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AudioContext, AudioNode, AudioWorklet, AudioWorkletNode, ChannelCountMode,
+    AudioContext, AudioContextState, AudioNode, AudioWorklet, AudioWorkletNode, ChannelCountMode,
     ChannelInterpretation, DomException, MediaDevices, MediaStream, MediaStreamConstraints,
     MediaStreamTrack, MediaTrackConstraints, MessageEvent, MessagePort,
 };
@@ -20,6 +22,7 @@ use crate::wake_lock::ScreenWakeLockGuard;
 
 const WORKLET_MODULE_URL: &str = "/assets/voice-worklet.js";
 const WORKLET_PROCESSOR: &str = "voice-capture";
+const AUTO_RESUME_DEADLINE_MS: i32 = 350;
 
 // Product decision: the level meter spans -60 dBFS (room silence) to -12 dBFS (loud speech).
 const METER_FLOOR_DB: f32 = -60.0;
@@ -46,6 +49,7 @@ pub enum CaptureError {
     InsecureContext,
     Unsupported,
     PermissionDenied,
+    AutoplayBlocked,
     NoMicrophone,
     MicrophoneBusy,
     MicrophoneFailed,
@@ -58,6 +62,7 @@ impl fmt::Display for CaptureError {
             Self::InsecureContext => "HTTPS or localhost required for microphone access",
             Self::Unsupported => "Browser does not support audio capture",
             Self::PermissionDenied => "Microphone access blocked in site settings",
+            Self::AutoplayBlocked => "Tap or press a key to resume dictation",
             Self::NoMicrophone => "No microphone detected",
             Self::MicrophoneBusy => "Microphone is busy or unavailable",
             Self::MicrophoneFailed => "Unable to open microphone",
@@ -138,7 +143,22 @@ impl PendingCapture {
         self,
         on_frame: impl FnMut(CaptureFrame) + 'static,
     ) -> Result<(), CaptureError> {
-        let started = self.start_streaming(on_frame).await;
+        self.finish_mode(on_frame, false).await
+    }
+
+    pub async fn finish_auto_resume(
+        self,
+        on_frame: impl FnMut(CaptureFrame) + 'static,
+    ) -> Result<(), CaptureError> {
+        self.finish_mode(on_frame, true).await
+    }
+
+    async fn finish_mode(
+        self,
+        on_frame: impl FnMut(CaptureFrame) + 'static,
+        auto_resume: bool,
+    ) -> Result<(), CaptureError> {
+        let started = self.start_streaming(on_frame, auto_resume).await;
         if self.resources.released.get() {
             return Ok(());
         }
@@ -148,8 +168,15 @@ impl PendingCapture {
     async fn start_streaming(
         &self,
         on_frame: impl FnMut(CaptureFrame) + 'static,
+        auto_resume: bool,
     ) -> Result<(), CaptureError> {
-        let stream = open_microphone(&self.devices).await?;
+        let stream = match open_microphone(&self.devices).await {
+            Ok(stream) => stream,
+            Err(CaptureError::PermissionDenied) if auto_resume => {
+                return Err(CaptureError::AutoplayBlocked);
+            }
+            Err(error) => return Err(error),
+        };
         self.resources.adopt_microphone(&stream);
         let module = self
             .worklet
@@ -158,8 +185,63 @@ impl PendingCapture {
         await_promise(module, "audioWorklet.addModule").await?;
         let graph = CaptureGraph::connect(&self.resources.context, &stream, on_frame)?;
         self.resources.adopt_graph(graph);
-        await_promise(self.resumed.clone(), "AudioContext.resume").await
+        if auto_resume {
+            await_auto_resume(&self.resources.context, self.resumed.clone()).await
+        } else {
+            await_promise(self.resumed.clone(), "AudioContext.resume").await
+        }
     }
+}
+
+async fn await_auto_resume(context: &AudioContext, resumed: Promise) -> Result<(), CaptureError> {
+    if context.state() == AudioContextState::Running {
+        return Ok(());
+    }
+    let resume_fut = pin!(JsFuture::from(resumed));
+    let timeout_fut = pin!(wait_deadline_ms(AUTO_RESUME_DEADLINE_MS));
+    match select(resume_fut, timeout_fut).await {
+        Either::Left((Ok(_), _)) if context.state() == AudioContextState::Running => Ok(()),
+        Either::Left((Ok(_) | Err(_), _)) | Either::Right(((), _)) => {
+            if context.state() == AudioContextState::Running {
+                Ok(())
+            } else {
+                Err(CaptureError::AutoplayBlocked)
+            }
+        }
+    }
+}
+
+async fn wait_deadline_ms(delay_ms: i32) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let done = Rc::new(Cell::new(false));
+    let waker_slot: Rc<RefCell<Option<std::task::Waker>>> = Rc::new(RefCell::new(None));
+    let done_cb = Rc::clone(&done);
+    let waker_cb = Rc::clone(&waker_slot);
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        done_cb.set(true);
+        if let Some(waker) = waker_cb.borrow_mut().take() {
+            waker.wake();
+        }
+    });
+    let Ok(handle) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.as_ref().unchecked_ref(),
+        delay_ms,
+    ) else {
+        return;
+    };
+    std::future::poll_fn(|cx| {
+        if done.get() {
+            std::task::Poll::Ready(())
+        } else {
+            let _prev = waker_slot.borrow_mut().replace(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    window.clear_timeout_with_handle(handle);
+    drop(callback);
 }
 
 struct CaptureResources {

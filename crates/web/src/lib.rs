@@ -133,7 +133,7 @@ use shell::{
 use sidepane::{
     GlobalDraftReviewModal, GlobalSidepane, SidepaneCtx, SidepaneDockPill, setup_sidepane_url_sync,
 };
-use socket::{ConnectionState, RevSignals, SocketHandle};
+use socket::{ConnectionState, RevSignals, ServerSocketLifecycle, SocketHandle};
 use stages::{ManagerStage, SessionsChatStage, SupervisionStage, TerminalEmptyStage};
 use styles::{POP_SHEET, RimTone};
 use switcher::{
@@ -185,6 +185,8 @@ fn App() -> impl IntoView {
     let (host_tls_rev, set_host_tls_rev) = signal(1_u64);
     let (drafts_rev, set_drafts_rev) = signal(1_u64);
     let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
+    let (server_restarting_rev, set_server_restarting_rev) = signal(0_u64);
+    let (server_reconnected_rev, set_server_reconnected_rev) = signal(0_u64);
     let (projects, set_projects) = signal(Vec::<ProjectRecord>::new());
     let (projects_loaded, set_projects_loaded) = signal(false);
     let (worktrees_rev, set_worktrees_rev) = signal(1_u64);
@@ -221,10 +223,17 @@ fn App() -> impl IntoView {
             host_tls: set_host_tls_rev,
             drafts: set_drafts_rev,
             terminal_sync: set_terminal_sync_rev,
+            server_restarting: set_server_restarting_rev,
+            server_reconnected: set_server_reconnected_rev,
         },
     ));
 
     provide_context(draft_sync::DraftsRev(drafts_rev));
+    provide_context(ServerSocketLifecycle {
+        connection,
+        restarting_rev: server_restarting_rev,
+        reconnected_rev: server_reconnected_rev,
+    });
 
     let show_toast = build_toast_callback(toast, toast_seq, set_toast, set_toast_seq);
     let access = AccessCtx::new(set_access_rev);

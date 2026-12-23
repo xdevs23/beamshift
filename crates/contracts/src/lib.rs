@@ -5,6 +5,7 @@ mod access;
 mod attachments;
 mod components;
 mod dashboard;
+mod dictation;
 mod drafts;
 mod git;
 mod harness;
@@ -45,6 +46,7 @@ pub use dashboard::{
     VmGuestProcess, VmHealthStatusWire, VmObservabilityRecord, VmSubsystemCheck,
     VmSubsystemKindWire, WorkspaceAttentionSummary,
 };
+pub use dictation::{DictationInsert, byte_index_to_utf16_offset, utf16_offset_to_byte_index};
 pub use drafts::{
     DraftScopeKindWire, GetServerDraftResponse, PutServerDraftRequest, PutServerDraftResponse,
     ServerDraftDto, ServerDraftQuoteDto,
@@ -796,7 +798,14 @@ pub enum TermServerMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum VoiceClientMessage {
-    Start { sample_rate: u32 },
+    Start {
+        sample_rate: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        insert_offset: Option<usize>,
+    },
+    Cursor {
+        utf16_offset: usize,
+    },
     Stop,
     Cancel,
 }
@@ -813,6 +822,12 @@ pub enum VoiceServerMessage {
     Transcript {
         text: String,
     },
+    DraftUpdated {
+        body: String,
+        revision: i64,
+        caret_utf16: usize,
+    },
+    PausedForRestart,
     Done,
     Error {
         code: VoiceErrorCode,
@@ -838,6 +853,8 @@ pub enum VoiceErrorCode {
     RecognizerOverloaded,
     SessionFailed,
     ServerRestarting,
+    DraftTooLarge,
+    DraftSaveFailed,
     #[serde(other)]
     Unknown,
 }
@@ -1464,7 +1481,7 @@ mod tests {
         ChangeTopic, ComponentKind, ComponentVersions, CreateTaskRequest, HealthStatus,
         PROTOCOL_VERSION, ServerMessage, SubTaskRecord, TaskCommentRecord, TaskRecord,
         TaskStatusWire, TaskTrackWire, TaskTypeWire, TermClientMessage, TermColor, TermHistoryRow,
-        TermServerMessage, TermSpan, UpdateTaskRequest,
+        TermServerMessage, TermSpan, UpdateTaskRequest, VoiceClientMessage, VoiceServerMessage,
     };
 
     #[test]
@@ -1714,6 +1731,56 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<HealthStatus>(&encoded_health)?,
             health
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn voice_draft_dictation_messages_round_trip_and_accept_legacy_start()
+    -> Result<(), serde_json::Error> {
+        let legacy_start: VoiceClientMessage =
+            serde_json::from_str(r#"{"type":"start","sample_rate":16000}"#)?;
+        assert_eq!(
+            legacy_start,
+            VoiceClientMessage::Start {
+                sample_rate: 16_000,
+                insert_offset: None,
+            }
+        );
+
+        let start_with_offset = VoiceClientMessage::Start {
+            sample_rate: 16_000,
+            insert_offset: Some(12),
+        };
+        assert_eq!(
+            serde_json::from_str::<VoiceClientMessage>(&serde_json::to_string(
+                &start_with_offset
+            )?)?,
+            start_with_offset
+        );
+
+        let cursor = VoiceClientMessage::Cursor { utf16_offset: 7 };
+        assert_eq!(
+            serde_json::from_str::<VoiceClientMessage>(&serde_json::to_string(&cursor)?)?,
+            cursor
+        );
+
+        let updated = VoiceServerMessage::DraftUpdated {
+            body: String::from("hello world"),
+            revision: 4,
+            caret_utf16: 11,
+        };
+        assert_eq!(
+            serde_json::from_str::<VoiceServerMessage>(&serde_json::to_string(&updated)?)?,
+            updated
+        );
+
+        let paused = VoiceServerMessage::PausedForRestart;
+        let encoded_paused = serde_json::to_string(&paused)?;
+        assert_eq!(encoded_paused, r#"{"type":"paused-for-restart"}"#);
+        assert_eq!(
+            serde_json::from_str::<VoiceServerMessage>(&encoded_paused)?,
+            paused
         );
         Ok(())
     }

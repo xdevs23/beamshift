@@ -9,7 +9,7 @@ use beamshift_contracts::{
     ChangeTopic, ClientMessage, ServerMessage, effective_web_assets_hash, normalize_component_hash,
 };
 use js_sys::Reflect;
-use leptos::prelude::{Set, Update, WriteSignal};
+use leptos::prelude::{ReadSignal, Set, Update, WriteSignal};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
@@ -67,6 +67,13 @@ pub enum ConnectionState {
 }
 
 #[derive(Clone, Copy)]
+pub struct ServerSocketLifecycle {
+    pub connection: ReadSignal<ConnectionState>,
+    pub restarting_rev: ReadSignal<u64>,
+    pub reconnected_rev: ReadSignal<u64>,
+}
+
+#[derive(Clone, Copy)]
 pub struct RevSignals {
     pub projects: WriteSignal<u64>,
     pub tabs: WriteSignal<u64>,
@@ -81,6 +88,8 @@ pub struct RevSignals {
     pub host_tls: WriteSignal<u64>,
     pub drafts: WriteSignal<u64>,
     pub terminal_sync: WriteSignal<u64>,
+    pub server_restarting: WriteSignal<u64>,
+    pub server_reconnected: WriteSignal<u64>,
 }
 
 #[derive(Clone)]
@@ -687,7 +696,11 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             let revs = handle.controller.borrow().revs;
             revs.bump_topic(topic);
         }
-        ServerMessage::Pong { .. } | ServerMessage::ServerRestarting | ServerMessage::Unknown => {}
+        ServerMessage::ServerRestarting => {
+            let revs = handle.controller.borrow().revs;
+            bump_rev(revs.server_restarting);
+        }
+        ServerMessage::Pong { .. } | ServerMessage::Unknown => {}
     }
 }
 
@@ -734,6 +747,7 @@ fn apply_greeting_revs(greeting: ServerGreeting, revs: RevSignals) {
     revs.bump_all();
     if greeting == ServerGreeting::Reconnected {
         bump_rev(revs.terminal_sync);
+        bump_rev(revs.server_reconnected);
     }
 }
 
@@ -801,6 +815,8 @@ mod tests {
             let (host_tls_rev, set_host_tls_rev) = signal(1_u64);
             let (drafts_rev, set_drafts_rev) = signal(1_u64);
             let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
+            let (_server_restarting_rev, set_server_restarting_rev) = signal(0_u64);
+            let (server_reconnected_rev, set_server_reconnected_rev) = signal(0_u64);
             let revs = RevSignals {
                 projects: set_projects_rev,
                 tabs: set_tabs_rev,
@@ -815,6 +831,8 @@ mod tests {
                 host_tls: set_host_tls_rev,
                 drafts: set_drafts_rev,
                 terminal_sync: set_terminal_sync_rev,
+                server_restarting: set_server_restarting_rev,
+                server_reconnected: set_server_reconnected_rev,
             };
 
             let mut state = ServerIdentityState::default();
@@ -829,6 +847,7 @@ mod tests {
             apply_greeting_revs(first, revs);
             assert_eq!(projects_rev.get_untracked(), 2);
             assert_eq!(terminal_sync_rev.get_untracked(), 0);
+            assert_eq!(server_reconnected_rev.get_untracked(), 0);
 
             let restarted = state.accept_greeting(
                 Some(String::from("boot-2")),
@@ -852,6 +871,7 @@ mod tests {
             assert_eq!(host_tls_rev.get_untracked(), 3);
             assert_eq!(drafts_rev.get_untracked(), 3);
             assert_eq!(terminal_sync_rev.get_untracked(), 1);
+            assert_eq!(server_reconnected_rev.get_untracked(), 1);
 
             let second_restart = state.accept_greeting(
                 Some(String::from("boot-3")),

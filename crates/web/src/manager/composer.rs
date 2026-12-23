@@ -22,8 +22,8 @@ use crate::draft_sync::{
 };
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
-    IconAlertCircle, IconChevronDown, IconClock, IconClose, IconMic, IconPaperclip, IconQuote,
-    IconSendHorizontal, IconSlidersHorizontal, IconStop, IconZap,
+    IconAlertCircle, IconChevronDown, IconClock, IconClose, IconMic, IconPaperclip, IconPause,
+    IconQuote, IconSendHorizontal, IconSlidersHorizontal, IconStop, IconZap,
 };
 use crate::manager::dictate::{DictatePhase, ManagerDictation, format_elapsed};
 use crate::manager::pickers::{
@@ -534,10 +534,7 @@ pub fn ManagerComposer(
         <div
             node_ref=shell_ref
             class=move || {
-                composer_shell_class(
-                    actions.dictation.phase.get().is_active(),
-                    drop_state.active.get(),
-                )
+                composer_shell_class(actions.dictation.phase.get(), drop_state.active.get())
             }
             on:click=move |event| {
                 event.stop_propagation();
@@ -570,7 +567,11 @@ pub fn ManagerComposer(
                 attachments=sig.attachments
                 disabled=sig.deleting_active
             />
-            <DictationLiveBanner dictation=actions.dictation draft_text=sig.draft_text />
+            <DictationLiveBanner
+                dictation=actions.dictation
+                draft_text=sig.draft_text
+                textarea_ref=textarea_ref
+            />
             <SlashCommandErrorBanner
                 command_error=sig.command_error
                 draft_text=sig.draft_text
@@ -700,12 +701,12 @@ fn ComposerTextarea(
                 aria-controls=move || slash_popover_open.get().then(|| dom_ids.listbox_id())
                 aria-activedescendant=move || active_descendant.get()
                 aria-label=role.composer_aria_label()
-                placeholder=move || {
-                    if dictation.phase.get().is_active() {
-                        "Listening…"
-                    } else {
-                        role.composer_placeholder()
-                    }
+                placeholder=move || match dictation.phase.get() {
+                    DictatePhase::Preparing
+                    | DictatePhase::Listening
+                    | DictatePhase::Finishing => "Listening…",
+                    DictatePhase::PausedForRestart => "Dictation paused — waiting for update…",
+                    DictatePhase::Idle | DictatePhase::ResumePrompt => role.composer_placeholder(),
                 }
                 class=move || {
                     draft_sync_textarea_class(
@@ -730,6 +731,9 @@ fn ComposerTextarea(
                     }
                     command_error.set(None);
                     draft_text.set(event_target_value(&event));
+                    if dictation.phase.get_untracked().is_recording() {
+                        draft_sync.flush_now();
+                    }
                     sync_insert_offset_from_textarea(&textarea_ref, dictation, true);
                     mirror_sync_tick.update(|tick| *tick = tick.wrapping_add(1));
                 }
@@ -1037,7 +1041,8 @@ fn handle_composer_keydown(
             let (next, next_caret) = insert_newline_in_textarea(&el);
             signals.command_error.set(None);
             signals.draft_text.set(next);
-            if actions.dictation.phase.get_untracked().is_active() {
+            if actions.dictation.phase.get_untracked().is_recording() {
+                signals.draft_sync.flush_now();
                 actions.dictation.update_insert_offset(next_caret);
             }
         }
@@ -1097,11 +1102,13 @@ fn derive_active_model(signals: &ComposerSignals) -> Memo<Option<ManagerModelDto
     })
 }
 
-const fn composer_shell_class(dictating: bool, dragging: bool) -> &'static str {
+const fn composer_shell_class(phase: DictatePhase, dragging: bool) -> &'static str {
     if dragging {
         "relative w-full rounded-[16px] bg-surface shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1.5px_var(--border-strong),0_22px_48px_-16px_var(--shade)] transition-shadow flex flex-col"
-    } else if dictating {
+    } else if phase.is_recording() {
         "relative w-full rounded-[16px] bg-surface shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--danger-ring),0_18px_42px_-20px_var(--shade)] focus-within:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--danger-ring),0_22px_48px_-18px_var(--shade)] transition-shadow flex flex-col"
+    } else if phase.is_paused_or_prompt() {
+        "relative w-full rounded-[16px] bg-surface shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--info-ring),0_18px_42px_-20px_var(--shade)] focus-within:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--info-ring),0_22px_48px_-18px_var(--shade)] transition-shadow flex flex-col"
     } else {
         "relative w-full rounded-[16px] bg-surface shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_18px_42px_-20px_var(--shade)] focus-within:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong),0_22px_48px_-18px_var(--shade)] transition-shadow flex flex-col"
     }
@@ -1113,16 +1120,39 @@ const fn dictation_phase_announcement(phase: DictatePhase) -> &'static str {
         DictatePhase::Preparing => "Starting dictation…",
         DictatePhase::Listening => "Dictating…",
         DictatePhase::Finishing => "Finishing dictation…",
+        DictatePhase::PausedForRestart => "Dictation paused — waiting for update…",
+        DictatePhase::ResumePrompt => {
+            "Dictation paused after update. Activate Resume dictation to continue."
+        }
     }
 }
 
 #[component]
-fn DictationLiveBanner(dictation: ManagerDictation, draft_text: RwSignal<String>) -> impl IntoView {
+fn DictationLiveBanner(
+    dictation: ManagerDictation,
+    draft_text: RwSignal<String>,
+    textarea_ref: NodeRef<Textarea>,
+) -> impl IntoView {
+    let resume_button_ref = NodeRef::<Button>::new();
+    let focus_frame = StoredValue::new_local(Option::<AnimationFrameRequestHandle>::None);
+    let focus_resume = Effect::new(move |_| {
+        if dictation.phase.get() == DictatePhase::ResumePrompt {
+            schedule_animation_frame(focus_frame, "resume dictation focus", move || {
+                focus_button_ref(&resume_button_ref);
+            });
+        }
+    });
+    on_cleanup(move || {
+        focus_resume.stop();
+        cancel_animation_frame(focus_frame);
+    });
+
     let inserting_mid_draft = Memo::new(move |_| {
-        dictation
-            .insert_offset
-            .get()
-            .is_some_and(|offset| draft_text.with(|text| offset < text.encode_utf16().count()))
+        dictation.phase.get().is_recording()
+            && dictation
+                .insert_offset
+                .get()
+                .is_some_and(|offset| draft_text.with(|text| offset < text.encode_utf16().count()))
     });
 
     view! {
@@ -1130,35 +1160,137 @@ fn DictationLiveBanner(dictation: ManagerDictation, draft_text: RwSignal<String>
             {move || dictation_phase_announcement(dictation.phase.get())}
         </span>
         <Show when=move || dictation.phase.get().is_active()>
-            <div class="flex items-center justify-between gap-2 px-3.5 pt-2.5 pb-0 text-[12px]">
-                <span class="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] font-medium">
-                    {move || {
-                        let phase = dictation.phase.get();
-                        match phase {
-                            DictatePhase::Preparing | DictatePhase::Finishing => view! {
-                                <Spinner class="!w-3 !h-3 flex-none" />
-                                <span>{dictation_phase_announcement(phase)}</span>
+            {move || match dictation.phase.get() {
+                DictatePhase::Preparing | DictatePhase::Listening | DictatePhase::Finishing => {
+                    let phase = dictation.phase.get();
+                    view! {
+                        <div class="flex items-center justify-between gap-2 px-3.5 pt-2.5 pb-0 text-[12px]">
+                            <span class="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] font-medium">
+                                {match phase {
+                                    DictatePhase::Preparing | DictatePhase::Finishing => view! {
+                                        <Spinner class="!w-3 !h-3 flex-none" />
+                                        <span>{dictation_phase_announcement(phase)}</span>
+                                    }
+                                    .into_any(),
+                                    DictatePhase::Listening => view! {
+                                        <span
+                                            class="w-[7px] h-[7px] rounded-full bg-danger flex-none motion-safe:animate-live-pulse"
+                                            aria-hidden="true"
+                                        ></span>
+                                        <span>{dictation_phase_announcement(phase)}</span>
+                                        <span class="font-mono text-[11px] font-semibold tabular-nums">
+                                            {move || format_elapsed(dictation.elapsed_secs.get())}
+                                        </span>
+                                    }
+                                    .into_any(),
+                                    DictatePhase::Idle
+                                    | DictatePhase::PausedForRestart
+                                    | DictatePhase::ResumePrompt => ().into_any(),
+                                }}
+                            </span>
+                            <Show when=move || inserting_mid_draft.get()>
+                                <span class="text-[11.5px] text-text-muted">"Inserting at cursor"</span>
+                            </Show>
+                        </div>
+                    }
+                    .into_any()
+                }
+                DictatePhase::PausedForRestart => view! {
+                    <div class="px-3 pt-2.5 pb-0">
+                        <div
+                            role="status"
+                            class="bs-rim-left relative overflow-hidden flex items-center gap-2 pl-[11px] pr-2 py-2 rounded-[9px] text-[12.5px] leading-[1.35]"
+                            data-tone=RimTone::Info.as_data_tone()
+                            on:pointermove=move |event| update_rim_pointer(&event)
+                        >
+                            <IconPause class="!w-3.5 !h-3.5 text-info flex-none" />
+                            <span class="bs-shimmer-live flex-1 min-w-0 font-medium">
+                                "Dictation paused — waiting for update…"
+                            </span>
+                            <button
+                                type="button"
+                                aria-label="Cancel paused dictation"
+                                title="Cancel"
+                                class="w-6 h-6 rounded-[6px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong flex-none cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                                on:mousedown=move |event| event.prevent_default()
+                                on:click=move |_| dictation.cancel()
+                            >
+                                <IconClose class="!w-3 !h-3 [stroke-width:2]" />
+                            </button>
+                            <div class="bs-progress-rail is-strip is-indeterminate" aria-hidden="true"></div>
+                        </div>
+                    </div>
+                }
+                .into_any(),
+                DictatePhase::ResumePrompt => view! {
+                    <div class="px-3 pt-2.5 pb-0">
+                        <div
+                            role="region"
+                            aria-label="Resume dictation"
+                            tabindex="-1"
+                            class="bs-rim-left flex items-center flex-wrap gap-2 pl-[11px] pr-2 py-1.5 rounded-[9px] text-[12.5px] leading-[1.35]"
+                            data-tone=RimTone::Info.as_data_tone()
+                            on:pointermove=move |event| update_rim_pointer(&event)
+                            on:keydown=move |event: KeyboardEvent| {
+                                match event.key().as_str() {
+                                    "Escape" => {
+                                        event.prevent_default();
+                                        dictation.dismiss_resume_prompt();
+                                        focus_textarea_ref(&textarea_ref);
+                                    }
+                                    " " | "Enter" => {
+                                        let on_dismiss = event
+                                            .target()
+                                            .and_then(|target| target.dyn_into::<HtmlElement>().ok())
+                                            .is_some_and(|el| {
+                                                el.get_attribute("data-dictation-dismiss").is_some()
+                                            });
+                                        if !on_dismiss {
+                                            event.prevent_default();
+                                            dictation.resume_from_prompt(None);
+                                            focus_textarea_ref(&textarea_ref);
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             }
-                            .into_any(),
-                            DictatePhase::Listening => view! {
-                                <span
-                                    class="w-[7px] h-[7px] rounded-full bg-danger flex-none motion-safe:animate-live-pulse"
-                                    aria-hidden="true"
-                                ></span>
-                                <span>{dictation_phase_announcement(phase)}</span>
-                                <span class="font-mono text-[11px] font-semibold tabular-nums">
-                                    {move || format_elapsed(dictation.elapsed_secs.get())}
-                                </span>
-                            }
-                            .into_any(),
-                            DictatePhase::Idle => ().into_any(),
-                        }
-                    }}
-                </span>
-                <Show when=move || inserting_mid_draft.get()>
-                    <span class="text-[11.5px] text-text-muted">"Inserting at cursor"</span>
-                </Show>
-            </div>
+                        >
+                            <IconMic class="!w-3.5 !h-3.5 text-info flex-none" />
+                            <span class="flex-1 min-w-0 text-text-strong font-medium">
+                                "Dictation paused after update"
+                            </span>
+                            <div class="flex items-center gap-1.5 flex-none">
+                                <button
+                                    node_ref=resume_button_ref
+                                    type="button"
+                                    class="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[12px] font-medium bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] hover:bg-surface-hi cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                                    on:click=move |_| {
+                                        dictation.resume_from_prompt(None);
+                                        focus_textarea_ref(&textarea_ref);
+                                    }
+                                >
+                                    <IconMic class="!w-3 !h-3 flex-none" />
+                                    <span>"Resume dictation"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    data-dictation-dismiss="true"
+                                    aria-label="Dismiss resume dictation prompt"
+                                    class="h-7 px-2 rounded-[7px] inline-flex items-center text-[12px] text-text-muted hover:text-text-strong hover:bg-hover cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                                    on:click=move |_| {
+                                        dictation.dismiss_resume_prompt();
+                                        focus_textarea_ref(&textarea_ref);
+                                    }
+                                >
+                                    "Dismiss"
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                }
+                .into_any(),
+                DictatePhase::Idle => ().into_any(),
+            }}
         </Show>
     }
 }
@@ -1231,7 +1363,7 @@ fn sync_insert_offset_from_textarea(
     dictation: ManagerDictation,
     text_changed: bool,
 ) {
-    if !dictation.phase.get_untracked().is_active() {
+    if !dictation.phase.get_untracked().is_recording() {
         return;
     }
     if let Some(el) = textarea_ref.try_get_untracked().flatten()
@@ -1449,25 +1581,31 @@ fn DictateButton(
         <button
             type="button"
             disabled=move || disabled.get()
-            aria-pressed=move || if dictation.phase.get().is_active() { "true" } else { "false" }
-            aria-label=move || {
-                if dictation.phase.get().is_active() {
+            aria-pressed=move || if dictation.phase.get().is_recording() { "true" } else { "false" }
+            aria-label=move || match dictation.phase.get() {
+                DictatePhase::Idle => "Dictate message",
+                DictatePhase::ResumePrompt => "Resume dictation",
+                DictatePhase::PausedForRestart => "Cancel paused dictation",
+                DictatePhase::Preparing | DictatePhase::Listening | DictatePhase::Finishing => {
                     "Stop dictation"
-                } else {
-                    "Dictate message"
                 }
             }
-            title=move || {
-                if dictation.phase.get().is_active() {
+            title=move || match dictation.phase.get() {
+                DictatePhase::Idle => "Dictate message",
+                DictatePhase::ResumePrompt => "Resume dictation",
+                DictatePhase::PausedForRestart => "Cancel paused dictation",
+                DictatePhase::Preparing | DictatePhase::Listening | DictatePhase::Finishing => {
                     "Stop dictation"
-                } else {
-                    "Dictate message"
                 }
             }
-            class=move || {
-                if dictation.phase.get().is_active() {
+            class=move || match dictation.phase.get() {
+                DictatePhase::Preparing | DictatePhase::Listening | DictatePhase::Finishing => {
                     "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center justify-center gap-1.5 bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
-                } else {
+                }
+                DictatePhase::PausedForRestart | DictatePhase::ResumePrompt => {
+                    "w-8 h-8 rounded-[8px] inline-flex items-center justify-center bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)] flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
+                }
+                DictatePhase::Idle => {
                     "w-8 h-8 rounded-[8px] inline-flex items-center justify-center bg-hover hover:bg-active hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] text-text-muted hover:text-text-strong flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
                 }
             }
@@ -1476,20 +1614,26 @@ fn DictateButton(
                 if disabled.get_untracked() {
                     return;
                 }
-                let was_active = dictation.phase.get_untracked().is_active();
-                let anchor = if was_active {
-                    None
-                } else {
+                let phase = dictation.phase.get_untracked();
+                let starting = matches!(phase, DictatePhase::Idle | DictatePhase::ResumePrompt);
+                let anchor = if starting {
                     focused_textarea_caret(&textarea_ref)
+                } else {
+                    None
                 };
                 dictation.toggle_at(anchor);
-                if !was_active && dictation.phase.get_untracked().is_active() {
+                if starting && dictation.phase.get_untracked().is_recording() {
                     focus_textarea_ref(&textarea_ref);
                 }
             }
         >
             {move || match dictation.phase.get() {
-                DictatePhase::Idle => view! { <IconMic class="!w-3.5 !h-3.5" /> }.into_any(),
+                DictatePhase::Idle | DictatePhase::ResumePrompt => {
+                    view! { <IconMic class="!w-3.5 !h-3.5" /> }.into_any()
+                }
+                DictatePhase::PausedForRestart => {
+                    view! { <IconPause class="!w-3.5 !h-3.5" /> }.into_any()
+                }
                 DictatePhase::Preparing | DictatePhase::Finishing => {
                     view! { <Spinner class="!w-3.5 !h-3.5" /> }.into_any()
                 }

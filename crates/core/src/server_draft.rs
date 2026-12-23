@@ -4,6 +4,8 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
+pub use beamshift_contracts::DictationInsert;
+
 use crate::access::AccessLinkId;
 use crate::project::ProjectId;
 
@@ -139,6 +141,14 @@ impl UpsertServerDraft {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftDictationOutcome {
+    pub body: String,
+    pub revision: i64,
+    pub caret_utf16: usize,
+    pub insert: DictationInsert,
+}
+
 pub trait ServerDraftStore: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
@@ -150,6 +160,15 @@ pub trait ServerDraftStore: Send + Sync {
         payload: &UpsertServerDraft,
         actor_link_id: Option<AccessLinkId>,
     ) -> Result<Option<ServerDraft>, Self::Error>;
+
+    fn splice_draft_dictation(
+        &self,
+        key: &DraftKey,
+        insert: Option<DictationInsert>,
+        base_revision: Option<i64>,
+        delta: &str,
+        actor_link_id: Option<AccessLinkId>,
+    ) -> Result<Option<DraftDictationOutcome>, Self::Error>;
 
     fn delete_draft(&self, key: &DraftKey) -> Result<bool, Self::Error>;
 }

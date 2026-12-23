@@ -25,6 +25,7 @@ wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = [
     "AddEventListenerOptions",
     "AudioContext",
+    "AudioContextState",
     "AudioDestinationNode",
     "AudioNode",
     "AudioParam",

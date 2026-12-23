@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::task::{Poll, Waker};
 
 use beamshift_contracts::{
     DraftScopeKindWire, ManagerAttachmentUploadResponse, PutServerDraftRequest, ServerDraftDto,
@@ -274,13 +275,11 @@ impl DraftSyncMachine {
         &self.synced
     }
 
-    #[cfg(test)]
     #[must_use]
     pub const fn synced_revision(&self) -> Option<i64> {
         self.synced_revision
     }
 
-    #[cfg(test)]
     #[must_use]
     pub const fn is_in_flight(&self) -> bool {
         self.in_flight.is_some()
@@ -361,9 +360,20 @@ impl DraftSyncMachine {
         server_revision: Option<i64>,
     ) -> Option<DraftSnapshot> {
         self.in_flight = None;
-        self.synced = sent.clone().normalized();
-        self.synced_revision = server_revision;
-        self.initialized = true;
+        let stale_ack = self.initialized
+            && self.synced_revision.is_some_and(|current_rev| {
+                server_revision.is_some_and(|ack_rev| ack_rev < current_rev)
+            });
+        let normalized_sent = sent.clone().normalized();
+        if stale_ack {
+            self.synced.title = normalized_sent.title;
+            self.synced.attachment_ids = normalized_sent.attachment_ids;
+            self.synced.quotes = normalized_sent.quotes;
+        } else {
+            self.synced = normalized_sent;
+            self.synced_revision = server_revision;
+            self.initialized = true;
+        }
         if self.local != self.synced {
             self.dirty_since_ms = None;
             self.last_edit_ms = None;
@@ -374,6 +384,25 @@ impl DraftSyncMachine {
         self.dirty_since_ms = None;
         self.last_edit_ms = None;
         None
+    }
+
+    pub fn apply_server_dictation_body(&mut self, body: String, revision: i64) -> bool {
+        if self.initialized
+            && self
+                .synced_revision
+                .is_some_and(|current_rev| revision < current_rev)
+        {
+            return false;
+        }
+        self.synced.body.clone_from(&body);
+        self.local.body = body;
+        self.synced_revision = Some(revision);
+        self.initialized = true;
+        if self.local == self.synced {
+            self.dirty_since_ms = None;
+            self.last_edit_ms = None;
+        }
+        true
     }
 
     pub fn on_save_error(&mut self, now_ms: u64) -> Option<u64> {
@@ -520,6 +549,7 @@ type RemoteHookFn = Rc<dyn Fn(Option<RemoteDraftUpdate>)>;
 #[derive(Clone, Copy)]
 pub struct DraftSyncController {
     machine: StoredValue<Rc<RefCell<DraftSyncMachine>>, LocalStorage>,
+    flush_waiters: StoredValue<Rc<RefCell<Vec<Waker>>>, LocalStorage>,
     timer: StoredValue<DraftDebounceTimer, LocalStorage>,
     generation: StoredValue<u64>,
     active_target: StoredValue<Option<DraftSyncTarget>>,
@@ -536,6 +566,7 @@ impl DraftSyncController {
     pub fn new(target: Memo<Option<DraftSyncTarget>>) -> Self {
         let controller = Self {
             machine: StoredValue::new_local(Rc::new(RefCell::new(DraftSyncMachine::new()))),
+            flush_waiters: StoredValue::new_local(Rc::new(RefCell::new(Vec::new()))),
             timer: StoredValue::new_local(DraftDebounceTimer::new()),
             generation: StoredValue::new(0_u64),
             active_target: StoredValue::new(None),
@@ -662,6 +693,50 @@ impl DraftSyncController {
         }
     }
 
+    #[must_use]
+    pub fn synced_revision(self) -> Option<i64> {
+        self.machine
+            .try_with_value(|cell| cell.borrow().synced_revision())
+            .flatten()
+    }
+
+    pub fn apply_server_dictation_body(self, body: String, revision: i64) -> bool {
+        let Some(cell) = self.machine.try_with_value(Rc::clone) else {
+            return false;
+        };
+        let (applied, should_cancel) = {
+            let mut machine = cell.borrow_mut();
+            let applied = machine.apply_server_dictation_body(body, revision);
+            let should_cancel = applied && machine.local() == machine.synced();
+            (applied, should_cancel)
+        };
+        if applied {
+            if should_cancel {
+                self.cancel_timer();
+            }
+            self.sync_signals_from_machine(&cell.borrow());
+        }
+        applied
+    }
+
+    pub async fn flush_and_wait(self) -> Option<i64> {
+        self.cancel_timer();
+        let target = self.active_target.try_get_value().flatten()?;
+        let epoch = self.generation.try_get_value().unwrap_or(0);
+        self.wait_until_idle(epoch).await;
+        if self.generation.try_get_value() != Some(epoch) {
+            return self.synced_revision();
+        }
+        let payload = self
+            .machine
+            .try_with_value(|cell| cell.borrow_mut().flush_now())
+            .flatten();
+        if let Some(first_payload) = payload {
+            self.run_put_loop(target, epoch, first_payload).await;
+        }
+        self.synced_revision()
+    }
+
     pub fn flush_now(self) {
         self.cancel_timer();
         let Some(target) = self.active_target.try_get_value().flatten() else {
@@ -684,6 +759,7 @@ impl DraftSyncController {
             cell.borrow_mut().mark_cleared();
             self.sync_signals_from_machine(&cell.borrow());
         }
+        self.wake_flush_waiters();
         if send_delete && let Some(target) = target {
             delete_server_draft_bg(target);
         }
@@ -712,6 +788,7 @@ impl DraftSyncController {
             cell.borrow_mut().reset();
             self.sync_signals_from_machine(&cell.borrow());
         }
+        self.wake_flush_waiters();
         if let Some(target) = next {
             self.spawn_fetch(target, next_epoch);
         }
@@ -800,45 +877,83 @@ impl DraftSyncController {
 
     fn spawn_put(self, target: DraftSyncTarget, epoch: u64, first_payload: DraftSnapshot) {
         spawn_local(async move {
-            let mut current = first_payload;
-            loop {
-                let request = PutServerDraftRequest {
-                    scope_kind: target.scope_kind,
-                    target_id: target.target_id.clone(),
-                    body: current.body.clone(),
-                    title: current.title.clone(),
-                    attachment_ids: current.attachment_ids.clone(),
-                    quotes: current.quotes.clone(),
-                };
-                if let Ok(saved) = api::put_server_draft(&target.project_id, &request).await {
-                    if self.generation.try_get_value() != Some(epoch) {
-                        break;
-                    }
-                    let Some(cell) = self.machine.try_with_value(Rc::clone) else {
-                        break;
-                    };
-                    let server_rev = saved.as_ref().map(|dto| dto.revision);
-                    let next = cell.borrow_mut().on_save_ack(&current, server_rev);
-                    self.sync_signals_from_machine(&cell.borrow());
-                    match next {
-                        Some(follow_up) => current = follow_up,
-                        None => break,
-                    }
-                } else {
-                    if self.generation.try_get_value() != Some(epoch) {
-                        break;
-                    }
-                    let Some(cell) = self.machine.try_with_value(Rc::clone) else {
-                        break;
-                    };
-                    let retry_delay = cell.borrow_mut().on_save_error(now_millis_monotonic());
-                    if let Some(delay_ms) = retry_delay {
-                        self.arm_timer(delay_ms, target.clone(), epoch);
-                    }
+            self.run_put_loop(target, epoch, first_payload).await;
+        });
+    }
+
+    async fn run_put_loop(self, target: DraftSyncTarget, epoch: u64, first_payload: DraftSnapshot) {
+        let mut current = first_payload;
+        loop {
+            let request = PutServerDraftRequest {
+                scope_kind: target.scope_kind,
+                target_id: target.target_id.clone(),
+                body: current.body.clone(),
+                title: current.title.clone(),
+                attachment_ids: current.attachment_ids.clone(),
+                quotes: current.quotes.clone(),
+            };
+            if let Ok(saved) = api::put_server_draft(&target.project_id, &request).await {
+                if self.generation.try_get_value() != Some(epoch) {
                     break;
                 }
+                let Some(cell) = self.machine.try_with_value(Rc::clone) else {
+                    break;
+                };
+                let server_rev = saved.as_ref().map(|dto| dto.revision);
+                let next = cell.borrow_mut().on_save_ack(&current, server_rev);
+                self.sync_signals_from_machine(&cell.borrow());
+                match next {
+                    Some(follow_up) => current = follow_up,
+                    None => break,
+                }
+            } else {
+                if self.generation.try_get_value() != Some(epoch) {
+                    break;
+                }
+                let Some(cell) = self.machine.try_with_value(Rc::clone) else {
+                    break;
+                };
+                let retry_delay = cell.borrow_mut().on_save_error(now_millis_monotonic());
+                if let Some(delay_ms) = retry_delay {
+                    self.arm_timer(delay_ms, target.clone(), epoch);
+                }
+                break;
             }
-        });
+        }
+        self.wake_flush_waiters();
+    }
+
+    async fn wait_until_idle(self, epoch: u64) {
+        std::future::poll_fn(|cx| {
+            if self.generation.try_get_value() != Some(epoch) {
+                return Poll::Ready(());
+            }
+            let in_flight = self
+                .machine
+                .try_with_value(|cell| cell.borrow().is_in_flight())
+                .unwrap_or(false);
+            if !in_flight {
+                return Poll::Ready(());
+            }
+            if let Some(waiters) = self.flush_waiters.try_with_value(Rc::clone) {
+                waiters.borrow_mut().push(cx.waker().clone());
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+    }
+
+    fn wake_flush_waiters(self) {
+        let drained = self
+            .flush_waiters
+            .try_with_value(|waiters| std::mem::take(&mut *waiters.borrow_mut()));
+        if let Some(waiters) = drained {
+            for waker in waiters {
+                waker.wake();
+            }
+        }
     }
 
     fn sync_signals_from_machine(self, machine: &DraftSyncMachine) {
@@ -1254,5 +1369,39 @@ mod tests {
         assert!(machine.apply_remote_snapshot(None));
         assert!(machine.local().is_empty());
         assert_eq!(machine.synced_revision(), None);
+    }
+
+    #[test]
+    fn server_dictation_body_updates_synced_without_unsynced_residue_and_guards_stale_ack() {
+        let mut machine = DraftSyncMachine::new();
+        let initial = DraftSnapshot {
+            body: String::from("Hello"),
+            title: None,
+            attachment_ids: vec![String::from("att-1")],
+            quotes: Vec::new(),
+        };
+        assert_eq!(
+            machine.record_local_edit(initial.clone(), 100),
+            DraftScheduleAction::ScheduleTimerMs(DRAFT_DEBOUNCE_MS)
+        );
+        let sent = machine.flush_now();
+        assert_eq!(sent, Some(initial.clone()));
+        assert!(machine.is_in_flight());
+
+        assert!(machine.apply_server_dictation_body(String::from("Hello world"), 3));
+        assert_eq!(machine.local().body, "Hello world");
+        assert_eq!(machine.synced().body, "Hello world");
+        assert_eq!(machine.local().attachment_ids, vec!["att-1"]);
+        assert_eq!(machine.synced_revision(), Some(3));
+        assert!(!machine.has_unsynced_body());
+        assert!(!machine.should_render_body_mirror());
+
+        assert!(!machine.apply_server_dictation_body(String::from("stale"), 2));
+        assert_eq!(machine.local().body, "Hello world");
+
+        assert_eq!(machine.on_save_ack(&initial, Some(2)), None);
+        assert_eq!(machine.synced().body, "Hello world");
+        assert_eq!(machine.synced_revision(), Some(3));
+        assert!(!machine.has_unsynced_body());
     }
 }

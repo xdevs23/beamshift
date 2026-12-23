@@ -285,6 +285,7 @@ impl VoiceController {
                 if let Some(socket) = session.socket.as_ref() {
                     socket.send(&VoiceClientMessage::Start {
                         sample_rate: WORKLET_OUTPUT_SAMPLE_RATE,
+                        insert_offset: None,
                     });
                 }
             }
@@ -318,6 +319,8 @@ impl VoiceController {
             | VoiceServerMessage::Loading
             | VoiceServerMessage::Listening
             | VoiceServerMessage::Transcript { .. }
+            | VoiceServerMessage::DraftUpdated { .. }
+            | VoiceServerMessage::PausedForRestart
             | VoiceServerMessage::Unknown => {}
         }
     }
@@ -328,6 +331,8 @@ impl VoiceController {
             VoiceServerMessage::Loading | VoiceServerMessage::Listening => self.model.record(true),
             VoiceServerMessage::Error { .. } => self.model.refresh(),
             VoiceServerMessage::Transcript { .. }
+            | VoiceServerMessage::DraftUpdated { .. }
+            | VoiceServerMessage::PausedForRestart
             | VoiceServerMessage::Done
             | VoiceServerMessage::Unknown => {}
         }

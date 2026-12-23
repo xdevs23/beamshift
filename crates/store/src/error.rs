@@ -465,6 +465,7 @@ pub enum StoreError {
     BlankTitleGenerationModel,
     InvalidDraftTargetId,
     BlankDraftAttachmentId,
+    DraftBodyTooLarge,
     DraftPositionOverflow {
         raw: usize,
     },
@@ -582,6 +583,9 @@ impl fmt::Display for StoreError {
             Self::InvalidDraftTargetId => f.write_str("server draft target id is invalid"),
             Self::BlankDraftAttachmentId => {
                 f.write_str("server draft attachment id cannot be blank")
+            }
+            Self::DraftBodyTooLarge => {
+                f.write_str("server draft body exceeds maximum allowed size")
             }
             Self::DraftPositionOverflow { raw } => {
                 write!(f, "server draft item position {raw} exceeds SQLite range")
@@ -767,6 +771,7 @@ impl Error for StoreError {
             | Self::BlankTitleGenerationModel
             | Self::InvalidDraftTargetId
             | Self::BlankDraftAttachmentId
+            | Self::DraftBodyTooLarge
             | Self::DraftPositionOverflow { .. } => None,
         }
     }

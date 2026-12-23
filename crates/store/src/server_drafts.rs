@@ -5,8 +5,8 @@ use std::str::FromStr;
 use beamshift_core::access::AccessLinkId;
 use beamshift_core::project::ProjectId;
 use beamshift_core::server_draft::{
-    DraftKey, DraftScopeKind, ServerDraft, ServerDraftQuote, ServerDraftStore, UpsertServerDraft,
-    is_valid_draft_target_id,
+    DictationInsert, DraftDictationOutcome, DraftKey, DraftScopeKind, MAX_DRAFT_BODY_BYTES,
+    ServerDraft, ServerDraftQuote, ServerDraftStore, UpsertServerDraft, is_valid_draft_target_id,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -57,6 +57,28 @@ impl ServerDraftStore for SqliteStore {
         let key = key.clone();
         let now = unix_millis_now()?;
         self.transact(move |tx| upsert_server_draft_tx(tx, &key, &normalized, actor_link_id, now))
+    }
+
+    fn splice_draft_dictation(
+        &self,
+        key: &DraftKey,
+        insert: Option<DictationInsert>,
+        base_revision: Option<i64>,
+        delta: &str,
+        actor_link_id: Option<AccessLinkId>,
+    ) -> Result<Option<DraftDictationOutcome>, Self::Error> {
+        if !is_valid_draft_target_id(&key.target_id) {
+            return Err(StoreError::InvalidDraftTargetId);
+        }
+        if delta.is_empty() {
+            return Ok(None);
+        }
+        let key = key.clone();
+        let delta = delta.to_owned();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            splice_draft_dictation_tx(tx, &key, insert, base_revision, &delta, actor_link_id, now)
+        })
     }
 
     fn delete_draft(&self, key: &DraftKey) -> Result<bool, Self::Error> {
@@ -382,6 +404,82 @@ fn replace_draft_quotes_tx(
     Ok(())
 }
 
+fn splice_draft_dictation_tx(
+    tx: &Transaction<'_>,
+    key: &DraftKey,
+    insert: Option<DictationInsert>,
+    base_revision: Option<i64>,
+    delta: &str,
+    actor_link_id: Option<AccessLinkId>,
+    now: i64,
+) -> Result<Option<DraftDictationOutcome>, StoreError> {
+    ensure_project_exists(tx, &key.project_id)?;
+    let existing: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT body, revision
+             FROM server_drafts
+             WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
+            params![
+                key.project_id.as_str(),
+                key.scope_kind.as_str(),
+                key.target_id.as_str(),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "select_server_draft_for_dictation",
+            source,
+        })?;
+    let (mut body, existing_revision) = match existing {
+        Some((stored_body, rev)) => (stored_body, Some(rev)),
+        None => (String::new(), None),
+    };
+    let stale_base = base_revision.is_some_and(|expected| existing_revision != Some(expected));
+    let mut cursor = match insert {
+        Some(cursor) if !stale_base => cursor,
+        _ => DictationInsert::at_utf16(body.encode_utf16().count()),
+    };
+    if !cursor.apply_delta(&mut body, delta) {
+        return Ok(None);
+    }
+    if body.len() > MAX_DRAFT_BODY_BYTES {
+        return Err(StoreError::DraftBodyTooLarge);
+    }
+    let raw_link_id = actor_link_id.map(AccessLinkId::as_i64);
+    let revision: i64 = tx
+        .query_row(
+            "INSERT INTO server_drafts (
+                 project_id, scope_kind, target_id, body, title, revision, updated_at, updated_by_link_id
+             ) VALUES (?1, ?2, ?3, ?4, NULL, 1, ?5, ?6)
+             ON CONFLICT(project_id, scope_kind, target_id) DO UPDATE SET
+                 body = excluded.body,
+                 revision = server_drafts.revision + 1,
+                 updated_at = excluded.updated_at,
+                 updated_by_link_id = excluded.updated_by_link_id
+             RETURNING revision;",
+            params![
+                key.project_id.as_str(),
+                key.scope_kind.as_str(),
+                key.target_id.as_str(),
+                body.as_str(),
+                now,
+                raw_link_id,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "splice_server_draft_dictation",
+            source,
+        })?;
+    Ok(Some(DraftDictationOutcome {
+        body,
+        revision,
+        caret_utf16: cursor.utf16_offset,
+        insert: cursor,
+    }))
+}
+
 fn delete_server_draft_tx(tx: &Transaction<'_>, key: &DraftKey) -> Result<bool, StoreError> {
     let deleted = tx
         .execute(
@@ -574,6 +672,72 @@ mod tests {
 
         assert!(store.delete_project(&project_id)?);
         assert_eq!(store.get_draft(&key)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn splice_draft_dictation_preserves_metadata_increments_revision_and_emits_topic()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDirGuard::new("beamshift-server-drafts-dictate")?;
+        let store = SqliteStore::open(&dir.path)?;
+        let project_id = create_project(&store, "proj-dict")?;
+        let key = DraftKey::new(project_id.clone(), DraftScopeKind::ManagerChat, "17");
+
+        let seeded = store
+            .upsert_draft(
+                &key,
+                &UpsertServerDraft {
+                    body: String::from("Hello"),
+                    title: Some(String::from("Keep title")),
+                    attachment_ids: vec![String::from("att-keep")],
+                    quotes: vec![ServerDraftQuote {
+                        quote_id: String::from("q0"),
+                        label: String::from("Excerpt"),
+                        text: String::from("keep quote"),
+                    }],
+                },
+                None,
+            )?
+            .ok_or("expected seeded draft")?;
+        assert_eq!(seeded.revision, 1);
+
+        let consumer = store.change_log().consumer();
+        let _initial = consumer.drain();
+
+        let first = store
+            .splice_draft_dictation(
+                &key,
+                Some(beamshift_core::server_draft::DictationInsert::at_utf16(5)),
+                Some(1),
+                "world",
+                None,
+            )?
+            .ok_or("expected first dictation outcome")?;
+        assert_eq!(first.body, "Hello world");
+        assert_eq!(first.revision, 2);
+        assert_eq!(first.caret_utf16, 11);
+
+        let second = store
+            .splice_draft_dictation(&key, Some(first.insert), None, "!", None)?
+            .ok_or("expected second dictation outcome")?;
+        assert_eq!(second.body, "Hello world!");
+        assert_eq!(second.revision, 3);
+        assert_eq!(second.caret_utf16, 12);
+
+        let stored = store.get_draft(&key)?.ok_or("expected updated draft")?;
+        assert_eq!(stored.body, "Hello world!");
+        assert_eq!(stored.revision, 3);
+        assert_eq!(stored.title.as_deref(), Some("Keep title"));
+        assert_eq!(stored.attachment_ids, vec!["att-keep"]);
+        assert_eq!(stored.quotes.len(), 1);
+        assert_eq!(stored.quotes[0].text, "keep quote");
+
+        let changes = consumer.drain();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.topic() == Some(ChangeTopic::Drafts))
+        );
         Ok(())
     }
 }

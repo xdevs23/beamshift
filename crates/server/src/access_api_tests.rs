@@ -2472,3 +2472,142 @@ async fn assert_cross_kind_and_cross_project_pagination_isolation(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn dictate_ws_enforces_per_scope_rbac_and_closes_on_live_permission_revocation()
+-> Result<(), Box<dyn Error>> {
+    let server = AccessApiTestServer::start("bs-acc-dictate").await?;
+    let p1 = server.create_project("proj-dict-1", "Dictate Project 1")?;
+    let p2 = server.create_project("proj-dict-2", "Dictate Project 2")?;
+
+    let mgr_role = server.store().create_role("Dictate Manager Writer")?;
+    server.grant(
+        mgr_role.id,
+        Permission::ProjectManagerWrite,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, mgr_cookie) = server.redeem_role_cookie(mgr_role.id, None).await?;
+
+    let vm_role = server.store().create_role("Dictate VM User")?;
+    server.grant(
+        vm_role.id,
+        Permission::ProjectVmUse,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, vm_cookie) = server.redeem_role_cookie(vm_role.id, None).await?;
+
+    assert_dictate_forbidden(&server, &p1, &p2, &mgr_cookie, &vm_cookie).await?;
+
+    let (mut mgr_ws, _) = connect_raw_ws(
+        server.addr,
+        &dictate_ws_path(&p1, "manager_chat"),
+        &mgr_cookie,
+    )
+    .await??;
+    let (mut vm_ws, _) = connect_raw_ws(
+        server.addr,
+        &dictate_ws_path(&p1, "coding_chat"),
+        &vm_cookie,
+    )
+    .await??;
+
+    let owner_role_id = server.owner_role_id()?;
+    let (_, owner_cookie) = server.redeem_role_cookie(owner_role_id, None).await?;
+    revoke_project_permission(
+        &server,
+        &owner_cookie,
+        mgr_role.id,
+        Permission::ProjectManagerWrite,
+        &p1,
+    )
+    .await?;
+    assert!(wait_for_ws_close(&mut mgr_ws).await);
+
+    revoke_project_permission(
+        &server,
+        &owner_cookie,
+        vm_role.id,
+        Permission::ProjectVmUse,
+        &p1,
+    )
+    .await?;
+    assert!(wait_for_ws_close(&mut vm_ws).await);
+
+    server.finish().await
+}
+
+fn dictate_ws_path(project_id: &ProjectId, scope_kind: &str) -> String {
+    format!(
+        "/ws/manager/dictate?project_id={}&scope_kind={scope_kind}&target_id=new",
+        project_id.as_str()
+    )
+}
+
+async fn connect_raw_ws(
+    addr: SocketAddr,
+    path: &str,
+    cookie: &str,
+) -> Result<
+    Result<
+        (
+            tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+            tokio_tungstenite::tungstenite::handshake::client::Response,
+        ),
+        tokio_tungstenite::tungstenite::Error,
+    >,
+    Box<dyn Error>,
+> {
+    let mut request = format!("ws://{addr}{path}").into_client_request()?;
+    let prev = request
+        .headers_mut()
+        .insert("Cookie", HeaderValue::from_str(cookie)?);
+    assert!(prev.is_none());
+    Ok(tokio_tungstenite::connect_async(request).await)
+}
+
+async fn assert_dictate_forbidden(
+    server: &AccessApiTestServer,
+    p1: &ProjectId,
+    p2: &ProjectId,
+    mgr_cookie: &str,
+    vm_cookie: &str,
+) -> Result<(), Box<dyn Error>> {
+    let denied_cases = [
+        (dictate_ws_path(p1, "coding_chat"), mgr_cookie),
+        (dictate_ws_path(p2, "manager_chat"), mgr_cookie),
+        (dictate_ws_path(p1, "manager_chat"), vm_cookie),
+        (dictate_ws_path(p2, "coding_chat"), vm_cookie),
+    ];
+    for (path, cookie) in denied_cases {
+        match connect_raw_ws(server.addr, &path, cookie).await? {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            }
+            other => return Err(format!("expected 404 Not Found, got {other:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+async fn revoke_project_permission(
+    server: &AccessApiTestServer,
+    owner_cookie: &str,
+    role_id: RoleId,
+    permission: Permission,
+    project_id: &ProjectId,
+) -> Result<(), Box<dyn Error>> {
+    let resp = server
+        .req_json(
+            "POST",
+            &format!("/api/access/roles/{}/permissions", role_id.as_i64()),
+            Some(owner_cookie),
+            &MutateRolePermissionRequest {
+                permission_id: permission.id().as_i64(),
+                project_id: Some(project_id.as_str().to_owned()),
+                event_type: LedgerEventTypeWire::Revoked,
+            },
+        )
+        .await?;
+    assert_eq!(resp.status, StatusCode::OK);
+    Ok(())
+}

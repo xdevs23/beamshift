@@ -11,6 +11,8 @@ use beamshift_actor::lock_unpoison;
 use beamshift_core::access::{
     AccessLinkId, AccessStore, AuthSessionId, EffectiveRolePermissions, Permission, RoleId,
 };
+use beamshift_core::project::ProjectId;
+use beamshift_core::server_draft::DraftScopeKind;
 use beamshift_core::terminal::TabOwner;
 use tokio::task;
 use tokio_util::sync::CancellationToken;
@@ -29,7 +31,10 @@ pub enum SocketPermissionCheck {
         owner: TabOwner,
         is_local_shell: bool,
     },
-    Dictate,
+    Dictate {
+        project_id: ProjectId,
+        scope_kind: DraftScopeKind,
+    },
 }
 
 impl SocketPermissionCheck {
@@ -50,10 +55,20 @@ impl SocketPermissionCheck {
                 owner: TabOwner::Scratch(_),
                 ..
             } => effective.allows_untargeted(Permission::HostScratchUse),
-            Self::Dictate => {
-                effective.allows_any_project(Permission::ProjectManagerWrite)
-                    || effective.allows_any_project(Permission::ProjectVmUse)
-            }
+            Self::Dictate {
+                project_id,
+                scope_kind,
+            } => match scope_kind {
+                DraftScopeKind::ManagerChat => {
+                    effective.allows_project(Permission::ProjectManagerWrite, project_id)
+                }
+                DraftScopeKind::CodingChat => {
+                    effective.allows_project(Permission::ProjectVmUse, project_id)
+                }
+                DraftScopeKind::BoardTask | DraftScopeKind::BoardComment => {
+                    effective.allows_project(Permission::ProjectBoardWrite, project_id)
+                }
+            },
         }
     }
 }

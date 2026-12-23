@@ -461,10 +461,13 @@ struct ComposerSignalsInit {
     stopping: ReadSignal<bool>,
     deleting_targets: RwSignal<HashSet<(String, i64)>>,
     transferring_targets: RwSignal<HashSet<(String, i64)>>,
+    voice_model: VoiceModelStatus,
     show_toast: Callback<(String, bool)>,
 }
 
-fn build_composer_signals(init: &ComposerSignalsInit) -> (ComposerSignals, Memo<Option<DraftKey>>) {
+fn build_composer_signals(
+    init: &ComposerSignalsInit,
+) -> (ComposerSignals, Memo<Option<DraftKey>>, ManagerDictation) {
     let attachments = new_chat_attachments(init.role, init.project_id, init.show_toast);
     let available_commands = derive_available_commands(
         init.project_id,
@@ -496,6 +499,13 @@ fn build_composer_signals(init: &ComposerSignalsInit) -> (ComposerSignals, Memo<
             .map(|key| DraftSyncTarget::for_chat(role, &key.project_id, key.conversation_id))
     });
     let draft_sync = DraftSyncController::new(draft_target);
+    let dictation = ManagerDictation::new(
+        init.voice_model,
+        init.draft_text,
+        draft_sync,
+        draft_target,
+        init.show_toast,
+    );
     let signals = ComposerSignals {
         catalog: init.catalog,
         catalog_refreshing: init.catalog_refreshing,
@@ -518,7 +528,7 @@ fn build_composer_signals(init: &ComposerSignalsInit) -> (ComposerSignals, Memo<
         stopping: init.stopping,
         deleting_active,
     };
-    (signals, draft_key)
+    (signals, draft_key, dictation)
 }
 
 #[derive(Clone, Copy)]
@@ -653,7 +663,6 @@ impl ActionCtx {
             derive_sending_signals(project_id, thread_target, sending_targets);
         let model = ManagerModelState::new(initial_ui.chat_selection(init.role), consent);
         let draft_text = RwSignal::new(String::new());
-        let dictation = ManagerDictation::new(init.voice_model, draft_text, init.show_toast);
         let thread = derive_thread_signals(
             project_id,
             thread_target,
@@ -663,7 +672,7 @@ impl ActionCtx {
             sending,
             awaiting_run_snapshot,
         );
-        let (composer, draft_key) = build_composer_signals(&ComposerSignalsInit {
+        let (composer, draft_key, dictation) = build_composer_signals(&ComposerSignalsInit {
             role: init.role,
             project_id,
             thread_target,
@@ -681,6 +690,7 @@ impl ActionCtx {
             stopping,
             deleting_targets,
             transferring_targets,
+            voice_model: init.voice_model,
             show_toast: init.show_toast,
         });
         let ctx = Self::assemble(&ActionCtxParts {

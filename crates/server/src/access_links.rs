@@ -9,8 +9,6 @@ use beamshift_core::access::{
 use beamshift_core::auth::{DEFAULT_TOKEN_TTL_SECS, SecretToken};
 use beamshift_store::{SqliteStore, StoreError};
 
-use crate::server_urls::format_redeem_url;
-
 pub const DEFAULT_TTL_MINS: i64 = 10;
 pub const MIN_TTL_MINS: i64 = 1;
 pub const MAX_TTL_MINS: i64 = 1_440;
@@ -122,36 +120,126 @@ pub fn mint_access_link(
         .map_err(MintAccessLinkError::Store)
 }
 
-#[must_use]
-pub fn format_authorize_output(
-    base_urls: &[String],
-    link: &AccessLinkRecord,
-    secret: &SecretToken,
-    lifetime: LinkLifetime,
-) -> (String, Vec<String>) {
-    let mut details = vec![format!("role: {}", link.role_name)];
-    if let Some(label) = link.label.as_deref() {
-        details.push(format!("label: {label}"));
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::error::Error;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use beamshift_core::access::SEEDED_OWNER_ROLE_NAME;
+    use uuid::Uuid;
+
+    use super::*;
+
+    struct TestStore {
+        dir: PathBuf,
+        store: SqliteStore,
     }
-    if let LinkLifetime::OneTimeMinutes(minutes) = lifetime {
-        let unit = if minutes == 1 { "minute" } else { "minutes" };
-        details.push(format!("expires in {minutes} {unit}"));
+
+    impl TestStore {
+        fn new() -> Result<Self, Box<dyn Error>> {
+            let dir = env::temp_dir().join(format!("beamshift-access-links-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir)?;
+            let store = SqliteStore::open(&dir)?;
+            Ok(Self { dir, store })
+        }
     }
-    let lead = match (lifetime, base_urls.len() > 1) {
-        (LinkLifetime::Permanent, false) => "Open this reusable permanent link in your browser",
-        (LinkLifetime::Permanent, true) => {
-            "Open one of these reusable permanent links in your browser"
+
+    impl Drop for TestStore {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed for {}: {err}", self.dir.display());
+            }
         }
-        (LinkLifetime::OneTimeMinutes(_), false) => "Open this one-time link in your browser",
-        (LinkLifetime::OneTimeMinutes(_), true) => {
-            "Open one of these one-time links in your browser"
-        }
-    };
-    let header = format!("{lead} ({}):", details.join(", "));
-    let token = secret.expose_secret();
-    let redeem_urls = base_urls
-        .iter()
-        .map(|base_url| format_redeem_url(base_url, token))
-        .collect();
-    (header, redeem_urls)
+    }
+
+    #[test]
+    fn resolve_lifetime_validates_defaults_bounds_and_conflicts() -> Result<(), Box<dyn Error>> {
+        assert_eq!(
+            resolve_lifetime(false, None)?,
+            LinkLifetime::OneTimeMinutes(10)
+        );
+        assert_eq!(resolve_lifetime(true, None)?, LinkLifetime::Permanent);
+        assert!(matches!(
+            resolve_lifetime(false, Some(0)),
+            Err(MintAccessLinkError::InvalidTtlMinutes(0))
+        ));
+        assert!(matches!(
+            resolve_lifetime(false, Some(1_441)),
+            Err(MintAccessLinkError::InvalidTtlMinutes(1_441))
+        ));
+        assert!(matches!(
+            resolve_lifetime(true, Some(15)),
+            Err(MintAccessLinkError::ConflictingLifetime)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_role_prefers_exact_numeric_name_over_role_id() -> Result<(), Box<dyn Error>> {
+        let fixture = TestStore::new()?;
+        let store = &fixture.store;
+        let owner = store
+            .get_role_by_name(SEEDED_OWNER_ROLE_NAME)?
+            .ok_or("missing seeded owner")?;
+        let numeric_name = owner.id.as_i64().to_string();
+        let named_numeric = store.create_role(&numeric_name)?;
+        let resolved = resolve_role(store, &numeric_name)?;
+        assert_eq!(resolved.id, named_numeric.id);
+        assert_eq!(resolved.name, numeric_name);
+        Ok(())
+    }
+
+    #[test]
+    fn mint_resolves_owner_custom_name_and_numeric_id() -> Result<(), Box<dyn Error>> {
+        let fixture = TestStore::new()?;
+        let store = &fixture.store;
+        let custom = store.create_role("reviewer")?;
+
+        let (owner_link, owner_secret) = mint_access_link(
+            store,
+            "owner",
+            Some("Laptop".to_owned()),
+            LinkLifetime::OneTimeMinutes(15),
+        )?;
+        assert_eq!(owner_link.role_name, "owner");
+        assert_eq!(owner_link.label.as_deref(), Some("Laptop"));
+        assert!(owner_link.single_use);
+        assert!(owner_link.expires_at.is_some());
+        assert!(!owner_secret.expose_secret().is_empty());
+
+        let (by_name, _) = mint_access_link(store, "reviewer", None, LinkLifetime::Permanent)?;
+        assert_eq!(by_name.role_id, custom.id);
+        assert_eq!(by_name.role_name, "reviewer");
+        assert!(!by_name.single_use);
+        assert_eq!(by_name.expires_at, None);
+
+        let id_arg = custom.id.as_i64().to_string();
+        let (by_id, _) = mint_access_link(
+            store,
+            &id_arg,
+            Some("Phone".to_owned()),
+            LinkLifetime::Permanent,
+        )?;
+        assert_eq!(by_id.role_id, custom.id);
+        assert_eq!(by_id.label.as_deref(), Some("Phone"));
+        assert!(!by_id.single_use);
+        Ok(())
+    }
+
+    #[test]
+    fn mint_fails_for_unknown_role() -> Result<(), Box<dyn Error>> {
+        let fixture = TestStore::new()?;
+        let outcome = mint_access_link(
+            &fixture.store,
+            "does-not-exist",
+            None,
+            LinkLifetime::OneTimeMinutes(10),
+        );
+        assert!(matches!(outcome, Err(MintAccessLinkError::RoleNotFound(_))));
+        Ok(())
+    }
 }

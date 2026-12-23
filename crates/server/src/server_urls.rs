@@ -232,3 +232,142 @@ pub fn format_base_url(scheme: UrlScheme, host: &str, port: u16) -> String {
 pub fn format_redeem_url(base_url: &str, token: &str) -> String {
     format!("{base_url}/auth/redeem?token={token}")
 }
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::error::Error;
+    use std::fs;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use hyper::server::conn::http1;
+    use hyper_util::rt::TokioIo;
+    use hyper_util::service::TowerToHyperService;
+    use tokio::net::UnixListener;
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[test]
+    fn builds_deduplicated_multi_urls_with_tailscale_first_and_ipv6_brackets() {
+        let urls = build_discovered_base_urls(
+            UrlScheme::Https,
+            8787,
+            &[
+                String::from("box.tailnet.ts.net"),
+                String::from("BOX.tailnet.ts.net"),
+            ],
+            Some("workstation"),
+            &[
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+                IpAddr::V4(Ipv4Addr::new(100, 64, 0, 12)),
+                IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(100, 64, 0, 12)),
+            ],
+        );
+        assert_eq!(
+            urls,
+            vec![
+                String::from("https://box.tailnet.ts.net:8787"),
+                String::from("https://127.0.0.1:8787"),
+                String::from("https://localhost:8787"),
+                String::from("https://workstation:8787"),
+                String::from("https://100.64.0.12:8787"),
+                String::from("https://192.168.1.20:8787"),
+                String::from("https://[fd7a:115c:a1e0::1]:8787"),
+            ]
+        );
+        assert_eq!(
+            format_base_url(UrlScheme::Https, "box.tailnet.ts.net", 443),
+            "https://box.tailnet.ts.net"
+        );
+        assert_eq!(
+            format_base_url(UrlScheme::Http, "127.0.0.1", 80),
+            "http://127.0.0.1"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovers_tailscale_cert_domains_from_mock_socket_when_tls_enabled()
+    -> Result<(), Box<dyn Error>> {
+        let dir = env::temp_dir().join(format!("beamshift-urls-ts-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let socket_path = dir.join("tailscaled.sock");
+        let shutdown = CancellationToken::new();
+        let server_shutdown = shutdown.clone();
+        let listener = UnixListener::bind(&socket_path)?;
+        let router = Router::new().route(
+            "/localapi/v0/status",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    r#"{"BackendState":"Running","CertDomains":["box.tailnet.ts.net.","alt.tailnet.ts.net"]}"#,
+                )
+            }),
+        );
+        let server_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = server_shutdown.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            break;
+                        };
+                        let app = router.clone();
+                        let served = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
+                            .await;
+                        if let Err(err) = served {
+                            eprintln!("mock status server error: {err}");
+                        }
+                    }
+                }
+            }
+        });
+
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
+        let tls_discovered = discover_server_urls(loopback, true, &socket_path).await;
+        assert!(tls_discovered.tailscale_error.is_none());
+        assert!(
+            tls_discovered
+                .urls
+                .first()
+                .is_some_and(|first| first == "https://alt.tailnet.ts.net:8787")
+        );
+        assert!(
+            tls_discovered
+                .urls
+                .contains(&String::from("https://box.tailnet.ts.net:8787"))
+        );
+        assert!(
+            tls_discovered
+                .urls
+                .contains(&String::from("https://127.0.0.1:8787"))
+        );
+
+        let plain_discovered = discover_server_urls(loopback, false, &socket_path).await;
+        assert!(plain_discovered.tailscale_error.is_none());
+        assert_eq!(
+            plain_discovered.urls,
+            vec![String::from("http://127.0.0.1:8787")]
+        );
+
+        let missing_socket = dir.join("missing.sock");
+        let fallback_discovered = discover_server_urls(loopback, true, &missing_socket).await;
+        assert!(fallback_discovered.tailscale_error.is_some());
+        assert!(
+            fallback_discovered
+                .urls
+                .contains(&String::from("https://127.0.0.1:8787"))
+        );
+
+        shutdown.cancel();
+        server_task.await?;
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+}

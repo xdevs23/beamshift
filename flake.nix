@@ -198,7 +198,7 @@
           beamshift_web beamshift-web \
           beamshift_clipboard_shim beamshift-clipboard-shim \
           beamshift_icon_tools beamshift-icon-tools \
-          beamshift_authorize beamshift-authorize \
+          beamshift_ctl beamshift-ctl \
           beamshift_vm_filesd beamshift-vm-filesd \
           beamshift_mcp_stdio beamshift-mcp-stdio \
           beamshift_board_notify beamshift-board-notify \
@@ -216,7 +216,7 @@
           : > "$out/crates/${name}/src/lib.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
           mkdir -p "$out/crates/${name}/src/bin"
-          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_authorize.rs"
+          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_ctl.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/build.rs"
         '' else if name == "web" then ''
           : > "$out/crates/${name}/src/lib.rs"
@@ -852,7 +852,7 @@ font.save(sys.argv[2])
             runHook preInstall
             mkdir -p "$out/bin"
             install -m 755 /build/target/release/beamshift-server "$out/bin/beamshift-server"
-            install -m 755 /build/target/release/beamshift-authorize "$out/bin/beamshift-authorize"
+            install -m 755 /build/target/release/beamshift-ctl "$out/bin/beamshift-ctl"
             install -m 755 /build/target/release/beamshift-daemon "$out/bin/beamshift-daemon"
             install -Dm 644 ${lucide-src}/LICENSE "$out/share/licenses/lucide/LICENSE"
             wrapProgram "$out/bin/beamshift-server" \
@@ -1813,12 +1813,12 @@ font.save(sys.argv[2])
         {
           default = server;
           beamshift-server = server;
-          beamshift-authorize = pkgs.runCommand "beamshift-authorize"
+          beamshift-ctl = pkgs.runCommand "beamshift-ctl"
             {
-              meta.mainProgram = "beamshift-authorize";
+              meta.mainProgram = "beamshift-ctl";
             } ''
             mkdir -p "$out/bin"
-            ln -s "${server}/bin/beamshift-authorize" "$out/bin/beamshift-authorize"
+            ln -s "${server}/bin/beamshift-ctl" "$out/bin/beamshift-ctl"
           '';
           beamshift-daemon = pkgs.runCommand "beamshift-daemon"
             {
@@ -1847,10 +1847,10 @@ font.save(sys.argv[2])
             program = "${server}/bin/beamshift-server";
             meta.description = "Beamshift";
           };
-          beamshift-authorize = {
+          beamshift-ctl = {
             type = "app";
-            program = "${server}/bin/beamshift-authorize";
-            meta.description = "Generate a one-time Beamshift browser access link";
+            program = "${server}/bin/beamshift-ctl";
+            meta.description = "Control a running Beamshift server";
           };
         } // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           visual-harness = {

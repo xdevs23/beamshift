@@ -10,8 +10,8 @@ name = "beamshift-server"
 path = "src/main.rs"
 
 [[bin]]
-name = "beamshift-authorize"
-path = "src/bin/beamshift_authorize.rs"
+name = "beamshift-ctl"
+path = "src/bin/beamshift_ctl.rs"
 
 [dependencies]
 axum = { workspace = true, features = ["ws"] }

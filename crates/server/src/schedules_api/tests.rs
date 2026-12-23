@@ -228,7 +228,6 @@ impl TestServer {
         let app = if enforce_auth {
             let auth_state = BrowserAuthState {
                 store: Arc::clone(&store),
-                tls_enabled: false,
             };
             routes()
                 .layer(middleware::from_fn_with_state(

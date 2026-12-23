@@ -119,14 +119,12 @@ impl<S: Send + Sync> FromRequestParts<S> for AuthenticatedSession {
 #[derive(Clone)]
 pub struct BrowserAuthState {
     pub store: Arc<SqliteStore>,
-    pub tls_enabled: bool,
 }
 
 impl FromRef<Arc<ServerContext>> for BrowserAuthState {
     fn from_ref(context: &Arc<ServerContext>) -> Self {
         Self {
             store: Arc::clone(&context.store),
-            tls_enabled: context.tls_enabled,
         }
     }
 }
@@ -165,7 +163,7 @@ pub async fn require_browser_auth(
     }
 
     if routes::is_browser_page_path(request.uri().path()) {
-        locked_page_response(state.tls_enabled, false)
+        locked_page_response(false)
     } else {
         unauthorized_json_response()
     }
@@ -193,7 +191,7 @@ pub async fn redeem(
     Query(query): Query<RedeemQuery>,
 ) -> Response {
     let Some(raw_token) = query.token.filter(|value| !value.is_empty()) else {
-        return locked_page_response(context.tls_enabled, true);
+        return locked_page_response(true);
     };
 
     let token = SecretToken::new(raw_token);
@@ -204,14 +202,14 @@ pub async fn redeem(
 
     let (grant, resolved) = match outcome {
         Ok(Ok(Some(redeemed))) => redeemed,
-        Ok(Ok(None)) => return locked_page_response(context.tls_enabled, true),
+        Ok(Ok(None)) => return locked_page_response(true),
         Ok(Err(err)) => {
             error!(%err, "failed to redeem authorization token");
-            return locked_page_response(context.tls_enabled, true);
+            return locked_page_response(true);
         }
         Err(_) => {
             error!("authorization redeem task failed");
-            return locked_page_response(context.tls_enabled, true);
+            return locked_page_response(true);
         }
     };
     debug!(
@@ -404,16 +402,9 @@ const LOCKED_PAGE_STYLE: &str = r#"
   }
 "#;
 
-fn authorize_command(tls_enabled: bool) -> &'static str {
-    if tls_enabled {
-        "nix run github:xdevs23/beamshift#beamshift-authorize -- --tls"
-    } else {
-        "nix run github:xdevs23/beamshift#beamshift-authorize"
-    }
-}
+const AUTHORIZE_COMMAND: &str = "nix run github:xdevs23/beamshift#beamshift-ctl -- authorize";
 
-fn locked_page_response(tls_enabled: bool, invalid_link: bool) -> Response {
-    let authorize_command = authorize_command(tls_enabled);
+fn locked_page_response(invalid_link: bool) -> Response {
     let notice = if invalid_link {
         r#"<div class="notice">That sign-in link is invalid, expired, revoked, or already used. Generate a fresh link and open it again.</div>"#
     } else {
@@ -435,7 +426,7 @@ fn locked_page_response(tls_enabled: bool, invalid_link: bool) -> Response {
     {notice}
     <p>This browser isn't authorized yet.</p>
     <ol>
-      <li>Run this command on the host machine to generate an access link:<pre>{authorize_command}</pre></li>
+      <li>Run this command on the host machine to generate an access link:<pre>{AUTHORIZE_COMMAND}</pre></li>
       <li>Open the printed link in this browser to sign in.</li>
     </ol>
     <p class="meta">Each access link signs you in with its assigned role according to its expiry and reuse settings.</p>
@@ -454,4 +445,23 @@ fn locked_page_response(tls_enabled: bool, invalid_link: bool) -> Response {
     let _cc = hdrs.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     let _rp = hdrs.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::to_bytes;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn locked_page_shows_beamshift_ctl_authorize_hint()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let response = locked_page_response(false);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = to_bytes(response.into_body(), 64 * 1024).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains(AUTHORIZE_COMMAND));
+        assert!(!html.contains("beamshift-authorize"));
+        Ok(())
+    }
 }

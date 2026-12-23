@@ -1473,6 +1473,10 @@ pub const MIGRATIONS: &[Migration] = &[
             )),
             last_id INTEGER NOT NULL DEFAULT 0 CHECK (last_id >= 0)
         ) STRICT;
+        CREATE TABLE board_ledger_meta (
+            key TEXT PRIMARY KEY CHECK (length(trim(key)) > 0),
+            int_value INTEGER NOT NULL
+        ) STRICT;
         CREATE TABLE board_entry_facts (
             entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
             fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
@@ -1785,10 +1789,10 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE TABLE board_fact_comment_block_attachment (
             entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
             fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
-            attachment_id TEXT NOT NULL,
-            storage_name TEXT NOT NULL,
-            display_name TEXT NOT NULL,
-            media_type TEXT NOT NULL,
+            attachment_id TEXT NOT NULL UNIQUE CHECK (length(trim(attachment_id)) > 0),
+            storage_name TEXT NOT NULL CHECK (storage_name <> '' AND instr(storage_name, '/') = 0 AND instr(storage_name, char(92)) = 0 AND storage_name NOT IN ('.', '..')),
+            display_name TEXT NOT NULL CHECK (length(trim(display_name)) > 0),
+            media_type TEXT NOT NULL CHECK (length(trim(media_type)) > 0),
             size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
             PRIMARY KEY (entry_row_id, fact_index),
             FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_fact_comment_block(entry_row_id, fact_index) ON DELETE CASCADE
@@ -1839,7 +1843,7 @@ pub const MIGRATIONS: &[Migration] = &[
             entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
             fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
             draft_id INTEGER NOT NULL,
-            stored_file TEXT,
+            stored_file TEXT CHECK (stored_file IS NULL OR (length(trim(stored_file)) > 0 AND length(stored_file) <= 128 AND instr(stored_file, '/') = 0 AND instr(stored_file, char(92)) = 0 AND instr(stored_file, '..') = 0)),
             PRIMARY KEY (entry_row_id, fact_index),
             FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
         ) STRICT;

@@ -144,7 +144,7 @@ impl SqliteStore {
 }
 
 use crate::board_ledger::{
-    BoardFoldCache, clear_conversation_draft_references_in_tx,
+    BoardFoldCache, MutableBoardSnapshot, clear_conversation_draft_references_in_tx,
     clear_pending_draft_rejections_in_tx, query_latest_board_event_cursor_i64,
 };
 use crate::ledger::rows::{execute, query_rows};
@@ -445,9 +445,19 @@ impl LedgerStore for SqliteStore {
         id: ConversationId,
     ) -> Result<bool, Self::Error> {
         let project_id = project_id.clone();
+        let project_id_for_commit = project_id.clone();
         let cache = self.board_fold_cache.clone();
+        let cache_commit = self.board_fold_cache.clone();
         let now = unix_millis_now()?;
-        self.transact(move |tx| delete_project_conversation(tx, &cache, &project_id, kind, id, now))
+        self.transact_then(
+            move |tx| delete_project_conversation(tx, &cache, &project_id, kind, id, now),
+            move |(deleted, board_snapshot)| {
+                if let Some(snapshot) = board_snapshot {
+                    cache_commit.record_committed(&project_id_for_commit, snapshot);
+                }
+                deleted
+            },
+        )
     }
 
     fn set_conversation_worktree(
@@ -506,12 +516,29 @@ impl LedgerStore for SqliteStore {
         target_project_id: &ProjectId,
     ) -> Result<MovedConversation, Self::Error> {
         let source_project_id = source_project_id.clone();
+        let source_project_for_commit = source_project_id.clone();
         let target_project_id = target_project_id.clone();
         let cache = self.board_fold_cache.clone();
+        let cache_commit = self.board_fold_cache.clone();
         let now = unix_millis_now()?;
-        self.transact(move |tx| {
-            move_project_conversation(tx, &cache, &source_project_id, id, &target_project_id, now)
-        })
+        self.transact_then(
+            move |tx| {
+                move_project_conversation(
+                    tx,
+                    &cache,
+                    &source_project_id,
+                    id,
+                    &target_project_id,
+                    now,
+                )
+            },
+            move |(moved, board_snapshot)| {
+                if let Some(snapshot) = board_snapshot {
+                    cache_commit.record_committed(&source_project_for_commit, snapshot);
+                }
+                moved
+            },
+        )
     }
 
     fn fork_conversation_to_project(
@@ -1028,70 +1055,82 @@ impl LedgerStore for SqliteStore {
         let block = block.clone();
         let delivered_rejections = delivered_rejections.to_vec();
         let cache = self.board_fold_cache.clone();
+        let cache_commit = self.board_fold_cache.clone();
         let now = unix_millis_now()?;
-        self.transact(move |tx| {
-            let Some(conversation) = query_conversation(tx, conv_id)?
-                .filter(|conv| conv.kind == ConversationKind::Manager)
-            else {
-                return Ok(BoardNotificationAppendOutcome::Missing);
-            };
-            match cursor_update {
-                BoardNotificationCursorUpdate::Advance {
-                    expected_cursor,
-                    new_cursor,
-                } => {
-                    if !conversation.board_notifications_enabled {
-                        return Ok(BoardNotificationAppendOutcome::Disabled);
+        self.transact_then(
+            move |tx| {
+                let Some(conversation) = query_conversation(tx, conv_id)?
+                    .filter(|conv| conv.kind == ConversationKind::Manager)
+                else {
+                    return Ok((BoardNotificationAppendOutcome::Missing, None));
+                };
+                match cursor_update {
+                    BoardNotificationCursorUpdate::Advance {
+                        expected_cursor,
+                        new_cursor,
+                    } => {
+                        if !conversation.board_notifications_enabled {
+                            return Ok((BoardNotificationAppendOutcome::Disabled, None));
+                        }
+                        if conversation.board_notifications_cursor != expected_cursor
+                            || new_cursor <= expected_cursor
+                        {
+                            return Ok((BoardNotificationAppendOutcome::AlreadyAdvanced, None));
+                        }
                     }
-                    if conversation.board_notifications_cursor != expected_cursor
-                        || new_cursor <= expected_cursor
-                    {
-                        return Ok(BoardNotificationAppendOutcome::AlreadyAdvanced);
+                    BoardNotificationCursorUpdate::Unchanged => {
+                        if delivered_rejections.is_empty() {
+                            return Ok((BoardNotificationAppendOutcome::AlreadyAdvanced, None));
+                        }
                     }
                 }
-                BoardNotificationCursorUpdate::Unchanged => {
-                    if delivered_rejections.is_empty() {
-                        return Ok(BoardNotificationAppendOutcome::AlreadyAdvanced);
+                if skip_if_stopped {
+                    let blocks = block_read::read_blocks(tx, conv_id)?;
+                    if unresumed_interrupt(&conversation, &blocks).is_some() {
+                        return Ok((BoardNotificationAppendOutcome::SkippedStopped, None));
                     }
                 }
-            }
-            if skip_if_stopped {
-                let blocks = block_read::read_blocks(tx, conv_id)?;
-                if unresumed_interrupt(&conversation, &blocks).is_some() {
-                    return Ok(BoardNotificationAppendOutcome::SkippedStopped);
+                let (cleared_rejections, board_snapshot) = if delivered_rejections.is_empty() {
+                    (0, None)
+                } else {
+                    clear_pending_draft_rejections_in_tx(
+                        tx,
+                        &cache,
+                        conv_id,
+                        &conversation.project_id,
+                        &delivered_rejections,
+                        now,
+                    )?
+                };
+                if matches!(cursor_update, BoardNotificationCursorUpdate::Unchanged)
+                    && cleared_rejections == 0
+                {
+                    return Ok((BoardNotificationAppendOutcome::AlreadyAdvanced, None));
                 }
-            }
-            let cleared_rejections = if delivered_rejections.is_empty() {
-                0
-            } else {
-                clear_pending_draft_rejections_in_tx(
-                    tx,
-                    &cache,
-                    conv_id,
-                    &conversation.project_id,
-                    &delivered_rejections,
-                    now,
-                )?
-            };
-            if matches!(cursor_update, BoardNotificationCursorUpdate::Unchanged)
-                && cleared_rejections == 0
-            {
-                return Ok(BoardNotificationAppendOutcome::AlreadyAdvanced);
-            }
-            let block_id = block_insert::insert_block(tx, conv_id, &block, &[], now)?;
-            if let BoardNotificationCursorUpdate::Advance { new_cursor, .. } = cursor_update {
-                let updated = execute(
-                    tx,
-                    "advance board notifications cursor on append",
-                    "UPDATE conversations
-                     SET board_notifications_cursor = ?2
-                     WHERE id = ?1;",
-                    params![conv_id.as_i64(), new_cursor],
-                )?;
-                verify_single_row("advance board notifications cursor on append", updated)?;
-            }
-            Ok(BoardNotificationAppendOutcome::Appended(block_id))
-        })
+                let block_id = block_insert::insert_block(tx, conv_id, &block, &[], now)?;
+                if let BoardNotificationCursorUpdate::Advance { new_cursor, .. } = cursor_update {
+                    let updated = execute(
+                        tx,
+                        "advance board notifications cursor on append",
+                        "UPDATE conversations
+                         SET board_notifications_cursor = ?2
+                         WHERE id = ?1;",
+                        params![conv_id.as_i64(), new_cursor],
+                    )?;
+                    verify_single_row("advance board notifications cursor on append", updated)?;
+                }
+                Ok((
+                    BoardNotificationAppendOutcome::Appended(block_id),
+                    board_snapshot.map(|snap| (conversation.project_id, snap)),
+                ))
+            },
+            move |(outcome, committed)| {
+                if let Some((project_id, snap)) = committed {
+                    cache_commit.record_committed(&project_id, snap);
+                }
+                outcome
+            },
+        )
     }
 
     fn advance_board_notifications_cursor(
@@ -1338,7 +1377,7 @@ fn delete_project_conversation(
     kind: ConversationKind,
     id: ConversationId,
     now: i64,
-) -> Result<bool, StoreError> {
+) -> Result<(bool, Option<MutableBoardSnapshot>), StoreError> {
     let kind_spelling = kind.spelling();
     let belongs: bool = tx
         .query_row(
@@ -1354,11 +1393,15 @@ fn delete_project_conversation(
             source,
         })?;
     if !belongs {
-        return Ok(false);
+        return Ok((false, None));
     }
-    if kind == ConversationKind::Manager {
-        let _cleared = clear_conversation_draft_references_in_tx(tx, cache, id, project_id, now)?;
-    }
+    let board_snapshot = if kind == ConversationKind::Manager {
+        let (_cleared, snapshot) =
+            clear_conversation_draft_references_in_tx(tx, cache, id, project_id, now)?;
+        snapshot
+    } else {
+        None
+    };
     let promoted_children = execute(
         tx,
         "promote forked children on delete",
@@ -1392,7 +1435,7 @@ fn delete_project_conversation(
         promoted_children,
         "deleted conversation"
     );
-    Ok(true)
+    Ok((true, board_snapshot))
 }
 
 fn stop_conversation_for_move(
@@ -1430,7 +1473,7 @@ fn move_project_conversation(
     id: ConversationId,
     target_project_id: &ProjectId,
     now: i64,
-) -> Result<MovedConversation, StoreError> {
+) -> Result<(MovedConversation, Option<MutableBoardSnapshot>), StoreError> {
     if source_project_id == target_project_id {
         return Err(LedgerError::SameProjectTransfer {
             project_id: source_project_id.as_str().to_owned(),
@@ -1492,7 +1535,7 @@ fn move_project_conversation(
         target_project_id,
         now,
     )?;
-    let cleared_drafts =
+    let (cleared_drafts, board_snapshot) =
         clear_conversation_draft_references_in_tx(tx, cache, id, source_project_id, now)?;
     let removed_sessions = execute(
         tx,
@@ -1514,21 +1557,24 @@ fn move_project_conversation(
         demoted_count = demoted_messages.len(),
         "moved manager conversation between projects"
     );
-    Ok(MovedConversation {
-        conversation: Conversation {
-            id: conversation.id,
-            project_id: target_project_id.clone(),
-            kind: ConversationKind::Manager,
-            worktree_id: None,
-            parent_id: None,
-            inherited_block_count,
-            last_processed_block_id: conversation.last_processed_block_id,
-            created_at: conversation.created_at,
-            board_notifications_enabled: false,
-            board_notifications_cursor: target_cursor,
+    Ok((
+        MovedConversation {
+            conversation: Conversation {
+                id: conversation.id,
+                project_id: target_project_id.clone(),
+                kind: ConversationKind::Manager,
+                worktree_id: None,
+                parent_id: None,
+                inherited_block_count,
+                last_processed_block_id: conversation.last_processed_block_id,
+                created_at: conversation.created_at,
+                board_notifications_enabled: false,
+                board_notifications_cursor: target_cursor,
+            },
+            demoted_messages,
         },
-        demoted_messages,
-    })
+        board_snapshot,
+    ))
 }
 
 fn fork_project_conversation(

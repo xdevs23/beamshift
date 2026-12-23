@@ -202,6 +202,19 @@ impl SqliteStore {
             .run_blocking(move |connection| run_transaction(connection, work))
     }
 
+    pub(crate) fn transact_then<T, R, F, A>(&self, work: F, on_commit: A) -> Result<R, StoreError>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<T, StoreError> + Send + 'static,
+        A: FnOnce(T) -> R + Send + 'static,
+        T: Send + 'static,
+        R: Send + 'static,
+    {
+        self.writer.run_blocking(move |connection| {
+            let output = run_transaction(connection, work)?;
+            Ok(on_commit(output))
+        })
+    }
+
     pub(crate) fn transact_immediate<T, F>(&self, work: F) -> Result<T, StoreError>
     where
         F: FnOnce(&Transaction<'_>) -> Result<T, StoreError> + Send + 'static,
@@ -210,6 +223,28 @@ impl SqliteStore {
         self.writer.run_blocking(move |connection| {
             run_transaction_with_behavior(connection, TransactionBehavior::Immediate, work)
         })
+    }
+
+    pub(crate) fn transact_immediate_then<T, R, F, A>(
+        &self,
+        work: F,
+        on_commit: A,
+    ) -> Result<R, StoreError>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<T, StoreError> + Send + 'static,
+        A: FnOnce(T) -> R + Send + 'static,
+        T: Send + 'static,
+        R: Send + 'static,
+    {
+        self.writer.run_blocking(move |connection| {
+            let output =
+                run_transaction_with_behavior(connection, TransactionBehavior::Immediate, work)?;
+            Ok(on_commit(output))
+        })
+    }
+
+    pub fn board_legacy_cursor_ceiling(&self) -> Result<i64, StoreError> {
+        self.with_connection(|connection| board_ledger::query_legacy_cursor_ceiling(connection))
     }
 
     pub async fn transact_async<T, F>(&self, work: F) -> Result<T, StoreError>
@@ -382,42 +417,49 @@ impl ProjectStore for SqliteStore {
 
     fn delete_project(&self, id: &ProjectId) -> Result<bool, Self::Error> {
         let project_id = id.clone();
-        let (deleted, affected_roles) = self.transact(move |transaction| {
-            let affected_roles =
-                access::list_roles_referencing_project_in_tx(transaction, &project_id)?;
-            let detached_blocks = transaction
-                .execute(
-                    "DELETE FROM conversation_blocks
-                     WHERE conversation_id IN (
-                         SELECT id FROM conversations WHERE project_id = ?1
-                     );",
-                    params![project_id.as_str()],
-                )
-                .map_err(|source| StoreError::Query {
-                    operation: "delete_project_conversation_blocks",
-                    source,
-                })?;
-            let deleted = transaction
-                .execute(
-                    "DELETE FROM projects WHERE id = ?1;",
-                    params![project_id.as_str()],
-                )
-                .map_err(|source| StoreError::Query {
-                    operation: "delete_project",
-                    source,
-                })?;
-            tracing::debug!(
-                project_id = project_id.as_str(),
-                detached_blocks,
-                deleted,
-                "deleted project"
-            );
-            Ok((deleted > 0, affected_roles))
-        })?;
+        let project_id_for_cache = id.clone();
+        let board_fold_cache = self.board_fold_cache.clone();
+        let (deleted, affected_roles) = self.transact_then(
+            move |transaction| {
+                let affected_roles =
+                    access::list_roles_referencing_project_in_tx(transaction, &project_id)?;
+                let detached_blocks = transaction
+                    .execute(
+                        "DELETE FROM conversation_blocks
+                         WHERE conversation_id IN (
+                             SELECT id FROM conversations WHERE project_id = ?1
+                         );",
+                        params![project_id.as_str()],
+                    )
+                    .map_err(|source| StoreError::Query {
+                        operation: "delete_project_conversation_blocks",
+                        source,
+                    })?;
+                let deleted = transaction
+                    .execute(
+                        "DELETE FROM projects WHERE id = ?1;",
+                        params![project_id.as_str()],
+                    )
+                    .map_err(|source| StoreError::Query {
+                        operation: "delete_project",
+                        source,
+                    })?;
+                tracing::debug!(
+                    project_id = project_id.as_str(),
+                    detached_blocks,
+                    deleted,
+                    "deleted project"
+                );
+                Ok((deleted > 0, affected_roles))
+            },
+            move |(deleted, affected_roles)| {
+                board_fold_cache.invalidate_project(&project_id_for_cache);
+                (deleted, affected_roles)
+            },
+        )?;
         for role_id in affected_roles {
             self.permission_cache.invalidate_role(role_id);
         }
-        self.board_fold_cache.invalidate_project(id);
         Ok(deleted)
     }
 }

@@ -30,6 +30,10 @@ pub enum BoardLedgerFoldError {
     SubtaskCounterOverflow {
         parent_task_id: TaskId,
     },
+    InvalidSubtaskStoredStatus {
+        task_id: TaskId,
+        status: TaskStatus,
+    },
 }
 
 impl fmt::Display for BoardLedgerFoldError {
@@ -55,6 +59,10 @@ impl fmt::Display for BoardLedgerFoldError {
             Self::SubtaskCounterOverflow { parent_task_id } => write!(
                 formatter,
                 "subtask counter overflowed for parent task #{parent_task_id}"
+            ),
+            Self::InvalidSubtaskStoredStatus { task_id, status } => write!(
+                formatter,
+                "subtask #{task_id} cannot store status '{status}'"
             ),
         }
     }

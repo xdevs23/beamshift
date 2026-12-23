@@ -336,6 +336,7 @@ impl BoardFold {
     pub fn apply_entry(&mut self, entry: &BoardEntry) -> Result<(), BoardLedgerFoldError> {
         self.validate_entry_header(entry)?;
         self.validate_subtask_counter_headroom(entry)?;
+        self.validate_subtask_stored_statuses(entry)?;
         for fact in &entry.facts {
             self.apply_fact(entry.row_id, entry.created_at, fact)?;
         }
@@ -409,6 +410,50 @@ impl BoardFold {
                     increments.extend([(next_parent, next_extra)]);
                 }
                 simulated_parents.extend([(*task_id, *parent_task_id)]);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_subtask_stored_statuses(
+        &self,
+        entry: &BoardEntry,
+    ) -> Result<(), BoardLedgerFoldError> {
+        let mut simulated_parents: BTreeMap<TaskId, Option<TaskId>> = BTreeMap::new();
+        let mut simulated_statuses: BTreeMap<TaskId, Option<TaskStatus>> = BTreeMap::new();
+        for fact in &entry.facts {
+            match fact {
+                BoardFact::TaskParent {
+                    task_id,
+                    parent_task_id,
+                } => {
+                    simulated_parents.extend([(*task_id, *parent_task_id)]);
+                }
+                BoardFact::TaskStoredStatus { task_id, status } => {
+                    simulated_statuses.extend([(*task_id, *status)]);
+                }
+                _ => {}
+            }
+        }
+        let touched_tasks: BTreeSet<TaskId> = simulated_parents
+            .keys()
+            .chain(simulated_statuses.keys())
+            .copied()
+            .collect();
+        for task_id in touched_tasks {
+            let parent = simulated_parents.get(&task_id).copied().unwrap_or_else(|| {
+                self.tasks
+                    .get(&task_id)
+                    .and_then(|task| task.parent_task_id)
+            });
+            let stored_status = simulated_statuses
+                .get(&task_id)
+                .copied()
+                .unwrap_or_else(|| self.tasks.get(&task_id).and_then(|task| task.stored_status));
+            if parent.is_some()
+                && let Some(status @ (TaskStatus::Recorded | TaskStatus::Ready)) = stored_status
+            {
+                return Err(BoardLedgerFoldError::InvalidSubtaskStoredStatus { task_id, status });
             }
         }
         Ok(())
@@ -1185,19 +1230,6 @@ impl BoardFold {
         self.tasks
             .get(&task_id)
             .and_then(|task| task.subtask_number)
-    }
-
-    #[must_use]
-    pub fn subtask_rank(&self, parent_id: TaskId, task_id: TaskId) -> Option<usize> {
-        if !self.is_task_visible(task_id) {
-            return None;
-        }
-        let task = self.tasks.get(&task_id)?;
-        if task.parent_task_id != Some(parent_id) {
-            return None;
-        }
-        task.subtask_number
-            .and_then(|number| usize::try_from(number).ok())
     }
 
     #[must_use]

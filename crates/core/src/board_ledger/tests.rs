@@ -235,7 +235,10 @@ fn subtask_numbering_survives_deletes_and_noop_reparents() -> Result<(), Box<dyn
     assert_eq!(fold.raw_subtask_number(sub_c), Some(3));
     assert_eq!(fold.subtask_number(sub_d), Some(4));
     assert_eq!(fold.task_display_key(sub_d).as_deref(), Some("#10.4"));
-    assert_eq!(fold.subtask_rank(parent_10, sub_d), Some(4));
+    assert_eq!(
+        fold.visible_task(sub_d).and_then(|t| t.parent_task_id),
+        Some(parent_10)
+    );
     assert_eq!(fold.subtask_number(sub_e), Some(5));
     assert_eq!(fold.task_display_key(sub_e).as_deref(), Some("#10.5"));
 
@@ -293,10 +296,16 @@ fn subtask_numbering_handles_older_reparent_unnest_renest_and_cross_parent_move(
             6,
             &proj,
             105,
-            vec![BoardFact::TaskParent {
-                task_id: older_task_2,
-                parent_task_id: Some(parent_10),
-            }],
+            vec![
+                BoardFact::TaskParent {
+                    task_id: older_task_2,
+                    parent_task_id: Some(parent_10),
+                },
+                BoardFact::TaskStoredStatus {
+                    task_id: older_task_2,
+                    status: None,
+                },
+            ],
         )?,
         entry(
             7,
@@ -334,8 +343,96 @@ fn subtask_numbering_handles_older_reparent_unnest_renest_and_cross_parent_move(
     );
     assert_eq!(fold.task_display_key(sub_11).as_deref(), Some("#10.4"));
     assert_eq!(fold.task_display_key(sub_12).as_deref(), Some("#20.1"));
-    assert_eq!(fold.subtask_rank(parent_10, sub_12), None);
-    assert_eq!(fold.subtask_rank(parent_20, sub_12), Some(1));
+    assert_eq!(
+        fold.visible_task(sub_12).and_then(|t| t.parent_task_id),
+        Some(parent_20)
+    );
+    assert_eq!(fold.subtask_number(sub_12), Some(1));
+    Ok(())
+}
+
+#[test]
+fn fold_rejects_recorded_and_ready_stored_status_on_subtasks() -> Result<(), Box<dyn Error>> {
+    let proj = project("proj-subtask-status-guard");
+    let parent = TaskId::new(10);
+    let sub = TaskId::new(11);
+    let standalone = TaskId::new(12);
+
+    let mut fold = BoardFold::new(proj.clone());
+    fold.apply_entry(&entry(
+        1,
+        &proj,
+        100,
+        task_facts(parent, "Parent", None, Some(TaskStatus::InProgress)),
+    )?)?;
+
+    for bad_status in [TaskStatus::Recorded, TaskStatus::Ready] {
+        let bad_create = entry(
+            2,
+            &proj,
+            101,
+            task_facts(sub, "Bad sub", Some(parent), Some(bad_status)),
+        )?;
+        let snapshot = fold.clone();
+        assert_eq!(
+            fold.apply_entry(&bad_create),
+            Err(BoardLedgerFoldError::InvalidSubtaskStoredStatus {
+                task_id: sub,
+                status: bad_status,
+            })
+        );
+        assert_eq!(fold, snapshot);
+    }
+
+    fold.apply_entry(&entry(
+        2,
+        &proj,
+        102,
+        task_facts(sub, "Valid sub", Some(parent), Some(TaskStatus::InProgress)),
+    )?)?;
+    for bad_status in [TaskStatus::Recorded, TaskStatus::Ready] {
+        let bad_update = entry(
+            3,
+            &proj,
+            103,
+            vec![BoardFact::TaskStoredStatus {
+                task_id: sub,
+                status: Some(bad_status),
+            }],
+        )?;
+        let snapshot = fold.clone();
+        assert_eq!(
+            fold.apply_entry(&bad_update),
+            Err(BoardLedgerFoldError::InvalidSubtaskStoredStatus {
+                task_id: sub,
+                status: bad_status,
+            })
+        );
+        assert_eq!(fold, snapshot);
+    }
+
+    fold.apply_entry(&entry(
+        3,
+        &proj,
+        104,
+        task_facts(standalone, "Top", None, Some(TaskStatus::Ready)),
+    )?)?;
+    let bad_reparent = entry(
+        4,
+        &proj,
+        105,
+        vec![BoardFact::TaskParent {
+            task_id: standalone,
+            parent_task_id: Some(parent),
+        }],
+    )?;
+    assert_eq!(
+        fold.apply_entry(&bad_reparent),
+        Err(BoardLedgerFoldError::InvalidSubtaskStoredStatus {
+            task_id: standalone,
+            status: TaskStatus::Ready,
+        })
+    );
     Ok(())
 }
 

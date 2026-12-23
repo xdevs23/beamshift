@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use beamshift_core::access::AccessLinkId;
 use beamshift_core::board::{
@@ -21,9 +22,8 @@ use beamshift_core::board_ledger::{
     BoardEntityKind, BoardFact, BoardFold, BoardLedgerAppendResult,
     BoardLinkError as CoreBoardLinkError, BoardRowId, BoardRuleError,
     BoardTransitionError as CoreBoardTransitionError, NewBoardEntry,
-    TaskWriteRefusal as CoreTaskWriteRefusal, derive_board_events_since,
-    plan_create_milestone_dependency, plan_create_task, plan_create_task_relation,
-    plan_delete_task_relation, plan_update_task, validate_comment_write,
+    TaskWriteRefusal as CoreTaskWriteRefusal, plan_create_milestone_dependency, plan_create_task,
+    plan_create_task_relation, plan_delete_task_relation, plan_update_task, validate_comment_write,
     validate_draft_write_guarded, validate_new_task, validate_request_resolution,
     validate_snippet_write, validate_task_writable,
 };
@@ -41,10 +41,27 @@ use crate::{
     ensure_project_exists, unix_millis_now,
 };
 
-use super::cache::BoardFoldCache;
+use super::cache::{BoardFoldCache, MutableBoardSnapshot};
 use super::error::BoardLedgerStoreError;
-use super::read::{query_entity_project, query_project_ids, read_entries_in_tx};
+use super::read::{query_entity_project, query_project_ids};
 use super::write::{allocate_entity_id_in_tx, append_entry_in_tx};
+
+pub(crate) const LEGACY_CURSOR_CEILING_META_KEY: &str = "v47_legacy_cursor_ceiling";
+
+pub(crate) fn query_legacy_cursor_ceiling(connection: &Connection) -> Result<i64, StoreError> {
+    let raw: Option<i64> = connection
+        .query_row(
+            "SELECT int_value FROM board_ledger_meta WHERE key = ?1;",
+            params![LEGACY_CURSOR_CEILING_META_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "query board legacy cursor ceiling",
+            source,
+        })?;
+    Ok(raw.unwrap_or(0).max(0))
+}
 
 pub(crate) fn query_latest_board_event_cursor_i64(
     connection: &Connection,
@@ -77,7 +94,7 @@ pub(crate) fn load_project_fold_in_tx(
     tx: &Transaction<'_>,
     cache: &BoardFoldCache,
     project_id: &ProjectId,
-) -> Result<BoardFold, StoreError> {
+) -> Result<Arc<BoardFold>, StoreError> {
     cache.sync_fold_in_tx(tx, project_id)
 }
 
@@ -122,9 +139,9 @@ pub(crate) fn clear_pending_draft_rejections_in_tx(
     project_id: &ProjectId,
     rejections: &[PendingDraftRejectionRef],
     now: i64,
-) -> Result<usize, StoreError> {
+) -> Result<(usize, Option<MutableBoardSnapshot>), StoreError> {
     if rejections.is_empty() {
-        return Ok(0);
+        return Ok((0, None));
     }
     let fold = cache.sync_fold_in_tx(tx, project_id)?;
     let mut facts = Vec::new();
@@ -150,10 +167,18 @@ pub(crate) fn clear_pending_draft_rejections_in_tx(
         });
     }
     let cleared = facts.len();
-    if cleared > 0 {
-        append_facts_in_tx(tx, &mut fold.clone(), BoardEventActor::user(), now, facts)?;
+    if cleared == 0 {
+        return Ok((0, None));
     }
-    Ok(cleared)
+    let mut working = cache.checkout_mutable_in_tx(tx, project_id)?;
+    append_facts_in_tx(
+        tx,
+        &mut working,
+        BoardEventActor::agent("Beamshift"),
+        now,
+        facts,
+    )?;
+    Ok((cleared, Some(working)))
 }
 
 pub(crate) fn clear_conversation_draft_references_in_tx(
@@ -162,7 +187,7 @@ pub(crate) fn clear_conversation_draft_references_in_tx(
     conv_id: ConversationId,
     source_project_id: &ProjectId,
     now: i64,
-) -> Result<usize, StoreError> {
+) -> Result<(usize, Option<MutableBoardSnapshot>), StoreError> {
     let fold = cache.sync_fold_in_tx(tx, source_project_id)?;
     let mut facts = Vec::new();
     let mut cleared = 0usize;
@@ -182,10 +207,18 @@ pub(crate) fn clear_conversation_draft_references_in_tx(
             });
         }
     }
-    if !facts.is_empty() {
-        append_facts_in_tx(tx, &mut fold.clone(), BoardEventActor::user(), now, facts)?;
+    if facts.is_empty() {
+        return Ok((0, None));
     }
-    Ok(cleared)
+    let mut working = cache.checkout_mutable_in_tx(tx, source_project_id)?;
+    append_facts_in_tx(
+        tx,
+        &mut working,
+        BoardEventActor::agent("Beamshift"),
+        now,
+        facts,
+    )?;
+    Ok((cleared, Some(working)))
 }
 
 impl BoardStore for SqliteStore {
@@ -213,32 +246,37 @@ impl BoardStore for SqliteStore {
         let input = input.clone();
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
+        let cache_commit = self.board_fold_cache.clone();
         let project_id = input.project_id.clone();
-        let (milestone, fold) = self.transact_immediate(move |tx| {
-            ensure_project_exists(tx, &input.project_id)?;
-            let mut fold = cache.sync_fold_in_tx(tx, &input.project_id)?;
-            let milestone_id =
-                MilestoneId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::Milestone)?);
-            let facts = vec![
-                BoardFact::MilestoneTitle {
-                    milestone_id,
-                    title: input.title,
-                },
-                BoardFact::MilestoneDescription {
-                    milestone_id,
-                    description: input.description,
-                },
-            ];
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            let created =
-                fold.visible_milestone(milestone_id)
-                    .ok_or(StoreError::MilestoneNotFound {
+        self.transact_immediate_then(
+            move |tx| {
+                ensure_project_exists(tx, &input.project_id)?;
+                let mut working = cache.checkout_mutable_in_tx(tx, &input.project_id)?;
+                let milestone_id =
+                    MilestoneId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::Milestone)?);
+                let facts = vec![
+                    BoardFact::MilestoneTitle {
+                        milestone_id,
+                        title: input.title,
+                    },
+                    BoardFact::MilestoneDescription {
+                        milestone_id,
+                        description: input.description,
+                    },
+                ];
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                let created = working.fold().visible_milestone(milestone_id).ok_or(
+                    StoreError::MilestoneNotFound {
                         id: milestone_id.as_i64(),
-                    })?;
-            Ok((created, fold))
-        })?;
-        self.board_fold_cache.record_committed(&project_id, fold);
-        Ok(milestone)
+                    },
+                )?;
+                Ok((created, working))
+            },
+            move |(created, working)| {
+                cache_commit.record_committed(&project_id, working);
+                created
+            },
+        )
     }
 
     fn update_milestone(
@@ -253,48 +291,55 @@ impl BoardStore for SqliteStore {
         let patch = patch.clone();
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let (milestone, project_id, committed_fold) = self.transact_immediate(move |tx| {
-            let Some(project_id) =
-                query_entity_project(tx, BoardEntityKind::Milestone, id.as_i64())?
-            else {
-                return Err(StoreError::MilestoneNotFound { id: id.as_i64() });
-            };
-            if expected_project
-                .as_ref()
-                .is_some_and(|expected| expected != &project_id)
-            {
-                return Err(StoreError::MilestoneNotFound { id: id.as_i64() });
-            }
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            let existing = fold
-                .visible_milestone(id)
-                .ok_or(StoreError::MilestoneNotFound { id: id.as_i64() })?;
-            let mut facts = Vec::new();
-            if let Some(title) = patch.title {
-                facts.push(BoardFact::MilestoneTitle {
-                    milestone_id: id,
-                    title,
-                });
-            }
-            if let Some(description) = patch.description {
-                facts.push(BoardFact::MilestoneDescription {
-                    milestone_id: id,
-                    description,
-                });
-            }
-            if facts.is_empty() {
-                return Ok((existing, project_id, None));
-            }
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            let updated = fold
-                .visible_milestone(id)
-                .ok_or(StoreError::MilestoneNotFound { id: id.as_i64() })?;
-            Ok((updated, project_id, Some(fold)))
-        })?;
-        if let Some(fold) = committed_fold {
-            self.board_fold_cache.record_committed(&project_id, fold);
-        }
-        Ok(milestone)
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let Some(project_id) =
+                    query_entity_project(tx, BoardEntityKind::Milestone, id.as_i64())?
+                else {
+                    return Err(StoreError::MilestoneNotFound { id: id.as_i64() });
+                };
+                if expected_project
+                    .as_ref()
+                    .is_some_and(|expected| expected != &project_id)
+                {
+                    return Err(StoreError::MilestoneNotFound { id: id.as_i64() });
+                }
+                let fold = cache.sync_fold_in_tx(tx, &project_id)?;
+                let existing = fold
+                    .visible_milestone(id)
+                    .ok_or(StoreError::MilestoneNotFound { id: id.as_i64() })?;
+                let mut facts = Vec::new();
+                if let Some(title) = patch.title {
+                    facts.push(BoardFact::MilestoneTitle {
+                        milestone_id: id,
+                        title,
+                    });
+                }
+                if let Some(description) = patch.description {
+                    facts.push(BoardFact::MilestoneDescription {
+                        milestone_id: id,
+                        description,
+                    });
+                }
+                if facts.is_empty() {
+                    return Ok((existing, project_id, None));
+                }
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                let updated = working
+                    .fold()
+                    .visible_milestone(id)
+                    .ok_or(StoreError::MilestoneNotFound { id: id.as_i64() })?;
+                Ok((updated, project_id, Some(working)))
+            },
+            move |(milestone, project_id, committed)| {
+                if let Some(working) = committed {
+                    cache_commit.record_committed(&project_id, working);
+                }
+                milestone
+            },
+        )
     }
 
     fn delete_milestone(&self, id: MilestoneId) -> Result<bool, Self::Error> {
@@ -309,29 +354,35 @@ impl BoardStore for SqliteStore {
         let now = unix_millis_now()?;
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let outcome = self.transact_immediate(move |tx| {
-            let Some(project_id) =
-                query_entity_project(tx, BoardEntityKind::Milestone, id.as_i64())?
-            else {
-                return Ok(None);
-            };
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            if !fold.is_milestone_visible(id) {
-                return Ok(None);
-            }
-            let facts = vec![BoardFact::MilestoneDeleted {
-                milestone_id: id,
-                deleted: true,
-            }];
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            Ok(Some((project_id, fold)))
-        })?;
-        if let Some((project_id, fold)) = outcome {
-            self.board_fold_cache.record_committed(&project_id, fold);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let Some(project_id) =
+                    query_entity_project(tx, BoardEntityKind::Milestone, id.as_i64())?
+                else {
+                    return Ok(None);
+                };
+                let fold = cache.sync_fold_in_tx(tx, &project_id)?;
+                if !fold.is_milestone_visible(id) {
+                    return Ok(None);
+                }
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                let facts = vec![BoardFact::MilestoneDeleted {
+                    milestone_id: id,
+                    deleted: true,
+                }];
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                Ok(Some((project_id, working)))
+            },
+            move |outcome| {
+                if let Some((project_id, working)) = outcome {
+                    cache_commit.record_committed(&project_id, working);
+                    true
+                } else {
+                    false
+                }
+            },
+        )
     }
 
     fn get_task(&self, id: TaskId) -> Result<Option<Task>, Self::Error> {
@@ -390,28 +441,35 @@ impl BoardStore for SqliteStore {
         let now = unix_millis_now()?;
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let outcome = self.transact_immediate(move |tx| {
-            let Some(project_id) = query_entity_project(tx, BoardEntityKind::Task, id.as_i64())?
-            else {
-                return Ok(None);
-            };
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            if !fold.is_task_visible(id) {
-                return Ok(None);
-            }
-            let facts = vec![BoardFact::TaskDeleted {
-                task_id: id,
-                deleted: true,
-            }];
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            Ok(Some((project_id, fold)))
-        })?;
-        if let Some((project_id, fold)) = outcome {
-            self.board_fold_cache.record_committed(&project_id, fold);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let Some(project_id) =
+                    query_entity_project(tx, BoardEntityKind::Task, id.as_i64())?
+                else {
+                    return Ok(None);
+                };
+                let fold = cache.sync_fold_in_tx(tx, &project_id)?;
+                if !fold.is_task_visible(id) {
+                    return Ok(None);
+                }
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                let facts = vec![BoardFact::TaskDeleted {
+                    task_id: id,
+                    deleted: true,
+                }];
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                Ok(Some((project_id, working)))
+            },
+            move |outcome| {
+                if let Some((project_id, working)) = outcome {
+                    cache_commit.record_committed(&project_id, working);
+                    true
+                } else {
+                    false
+                }
+            },
+        )
     }
 
     fn create_task_relation(
@@ -464,26 +522,32 @@ impl BoardStore for SqliteStore {
         let input = input.clone();
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
+        let cache_commit = self.board_fold_cache.clone();
         let project_id = input.project_id.clone();
-        let (dep, fold) = self.transact_immediate(move |tx| {
-            ensure_project_exists(tx, &input.project_id)?;
-            let mut fold = cache.sync_fold_in_tx(tx, &input.project_id)?;
-            let dependency_id = MilestoneDependencyId::new(allocate_entity_id_in_tx(
-                tx,
-                BoardEntityKind::MilestoneDependency,
-            )?);
-            let facts = plan_create_milestone_dependency(&fold, dependency_id, &input)
-                .map_err(map_board_rule_error)?;
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            let created = fold.visible_milestone_dependency(dependency_id).ok_or(
-                StoreError::MilestoneNotFound {
-                    id: input.milestone_id.as_i64(),
-                },
-            )?;
-            Ok((created, fold))
-        })?;
-        self.board_fold_cache.record_committed(&project_id, fold);
-        Ok(dep)
+        self.transact_immediate_then(
+            move |tx| {
+                ensure_project_exists(tx, &input.project_id)?;
+                let mut working = cache.checkout_mutable_in_tx(tx, &input.project_id)?;
+                let dependency_id = MilestoneDependencyId::new(allocate_entity_id_in_tx(
+                    tx,
+                    BoardEntityKind::MilestoneDependency,
+                )?);
+                let facts = plan_create_milestone_dependency(working.fold(), dependency_id, &input)
+                    .map_err(map_board_rule_error)?;
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                let created = working
+                    .fold()
+                    .visible_milestone_dependency(dependency_id)
+                    .ok_or(StoreError::MilestoneNotFound {
+                        id: input.milestone_id.as_i64(),
+                    })?;
+                Ok((created, working))
+            },
+            move |(dep, working)| {
+                cache_commit.record_committed(&project_id, working);
+                dep
+            },
+        )
     }
 
     fn delete_milestone_dependency(&self, id: MilestoneDependencyId) -> Result<bool, Self::Error> {
@@ -498,29 +562,35 @@ impl BoardStore for SqliteStore {
         let now = unix_millis_now()?;
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let outcome = self.transact_immediate(move |tx| {
-            let Some(project_id) =
-                query_entity_project(tx, BoardEntityKind::MilestoneDependency, id.as_i64())?
-            else {
-                return Ok(None);
-            };
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            if fold.visible_milestone_dependency(id).is_none() {
-                return Ok(None);
-            }
-            let facts = vec![BoardFact::MilestoneDependencyDeleted {
-                dependency_id: id,
-                deleted: true,
-            }];
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            Ok(Some((project_id, fold)))
-        })?;
-        if let Some((project_id, fold)) = outcome {
-            self.board_fold_cache.record_committed(&project_id, fold);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let Some(project_id) =
+                    query_entity_project(tx, BoardEntityKind::MilestoneDependency, id.as_i64())?
+                else {
+                    return Ok(None);
+                };
+                let fold = cache.sync_fold_in_tx(tx, &project_id)?;
+                if fold.visible_milestone_dependency(id).is_none() {
+                    return Ok(None);
+                }
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                let facts = vec![BoardFact::MilestoneDependencyDeleted {
+                    dependency_id: id,
+                    deleted: true,
+                }];
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                Ok(Some((project_id, working)))
+            },
+            move |outcome| {
+                if let Some((project_id, working)) = outcome {
+                    cache_commit.record_committed(&project_id, working);
+                    true
+                } else {
+                    false
+                }
+            },
+        )
     }
 
     fn create_task_snippet(
@@ -581,30 +651,35 @@ impl BoardStore for SqliteStore {
         let input = input.clone();
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let (draft, project_id, fold) = self.transact_immediate(move |tx| {
-            let project_id = resolve_draft_target_project(tx, target)?;
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            match target {
-                DraftTarget::Task(task_id) => {
-                    if !fold.is_task_visible(task_id) {
-                        return Err(StoreError::TaskNotFound {
-                            id: task_id.as_i64(),
-                        });
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let project_id = resolve_draft_target_project(tx, target)?;
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                match target {
+                    DraftTarget::Task(task_id) => {
+                        if !working.fold().is_task_visible(task_id) {
+                            return Err(StoreError::TaskNotFound {
+                                id: task_id.as_i64(),
+                            });
+                        }
+                    }
+                    DraftTarget::Milestone(milestone_id) => {
+                        if !working.fold().is_milestone_visible(milestone_id) {
+                            return Err(StoreError::MilestoneNotFound {
+                                id: milestone_id.as_i64(),
+                            });
+                        }
                     }
                 }
-                DraftTarget::Milestone(milestone_id) => {
-                    if !fold.is_milestone_visible(milestone_id) {
-                        return Err(StoreError::MilestoneNotFound {
-                            id: milestone_id.as_i64(),
-                        });
-                    }
-                }
-            }
-            let draft = append_board_draft_in_tx(tx, &mut fold, target, &input, actor, now)?;
-            Ok((draft, project_id, fold))
-        })?;
-        self.board_fold_cache.record_committed(&project_id, fold);
-        Ok(draft)
+                let draft = append_board_draft_in_tx(tx, &mut working, target, &input, actor, now)?;
+                Ok((draft, project_id, working))
+            },
+            move |(draft, project_id, working)| {
+                cache_commit.record_committed(&project_id, working);
+                draft
+            },
+        )
     }
 
     fn create_board_draft_guarded(
@@ -617,37 +692,42 @@ impl BoardStore for SqliteStore {
         let input = input.clone();
         let guard = guard.clone();
         let cache = self.board_fold_cache.clone();
+        let cache_commit = self.board_fold_cache.clone();
         let project_id = guard.project_id.clone();
-        let (draft, fold) = self.transact_immediate(move |tx| {
-            let Some(entity_project) =
-                query_entity_project(tx, BoardEntityKind::Task, task_id.as_i64())?
-            else {
-                return Err(StoreError::TaskNotFound {
-                    id: task_id.as_i64(),
-                });
-            };
-            if entity_project != guard.project_id {
-                return Err(StoreError::TaskNotFound {
-                    id: task_id.as_i64(),
-                });
-            }
-            let mut fold = cache.sync_fold_in_tx(tx, &guard.project_id)?;
-            drop(
-                validate_draft_write_guarded(&fold, task_id, &guard)
-                    .map_err(map_board_rule_error)?,
-            );
-            let draft = append_board_draft_in_tx(
-                tx,
-                &mut fold,
-                DraftTarget::Task(task_id),
-                &input,
-                guard.actor,
-                now,
-            )?;
-            Ok((draft, fold))
-        })?;
-        self.board_fold_cache.record_committed(&project_id, fold);
-        Ok(draft)
+        self.transact_immediate_then(
+            move |tx| {
+                let Some(entity_project) =
+                    query_entity_project(tx, BoardEntityKind::Task, task_id.as_i64())?
+                else {
+                    return Err(StoreError::TaskNotFound {
+                        id: task_id.as_i64(),
+                    });
+                };
+                if entity_project != guard.project_id {
+                    return Err(StoreError::TaskNotFound {
+                        id: task_id.as_i64(),
+                    });
+                }
+                let mut working = cache.checkout_mutable_in_tx(tx, &guard.project_id)?;
+                drop(
+                    validate_draft_write_guarded(working.fold(), task_id, &guard)
+                        .map_err(map_board_rule_error)?,
+                );
+                let draft = append_board_draft_in_tx(
+                    tx,
+                    &mut working,
+                    DraftTarget::Task(task_id),
+                    &input,
+                    guard.actor,
+                    now,
+                )?;
+                Ok((draft, working))
+            },
+            move |(draft, working)| {
+                cache_commit.record_committed(&project_id, working);
+                draft
+            },
+        )
     }
 
     fn decide_board_draft(
@@ -668,58 +748,70 @@ impl BoardStore for SqliteStore {
         let decision = decision.clone();
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let (draft, project_id, fold) = self.transact_immediate(move |tx| {
-            let Some(project_id) = query_entity_project(tx, BoardEntityKind::Draft, id.as_i64())?
-            else {
-                return Err(StoreError::DraftNotFound { id: id.as_i64() });
-            };
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            let existing = fold
-                .visible_draft(id)
-                .ok_or(StoreError::DraftNotFound { id: id.as_i64() })?;
-            let should_queue_pending = matches!(decision, DraftDecision::Reject { .. })
-                && match existing.last_touched_conversation_id {
-                    Some(conv_id) => is_project_manager_conversation(tx, conv_id, &project_id)?,
-                    None => false,
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let Some(project_id) =
+                    query_entity_project(tx, BoardEntityKind::Draft, id.as_i64())?
+                else {
+                    return Err(StoreError::DraftNotFound { id: id.as_i64() });
                 };
-            let feedback = if decision.feedback().is_empty() {
-                None
-            } else {
-                Some(decision.feedback().to_owned())
-            };
-            let mut facts = vec![
-                BoardFact::DraftStatus {
-                    draft_id: id,
-                    status: decision.status(),
-                },
-                BoardFact::DraftFeedback {
-                    draft_id: id,
-                    feedback,
-                },
-                BoardFact::DraftDecidedAt {
-                    draft_id: id,
-                    decided_at: Some(now),
-                },
-            ];
-            if should_queue_pending {
-                facts.push(BoardFact::DraftPendingRejection {
-                    draft_id: id,
-                    pending: true,
-                });
-            } else if fold.draft_pending_rejection_entry_id(id).is_some() {
-                facts.push(BoardFact::DraftPendingRejection {
-                    draft_id: id,
-                    pending: false,
-                });
-            }
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            let decided = fold
-                .visible_draft(id)
-                .ok_or(StoreError::DraftNotFound { id: id.as_i64() })?;
-            Ok((decided, project_id, fold))
-        })?;
-        self.board_fold_cache.record_committed(&project_id, fold);
-        Ok(draft)
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                let existing = working
+                    .fold()
+                    .visible_draft(id)
+                    .ok_or(StoreError::DraftNotFound { id: id.as_i64() })?;
+                let should_queue_pending = matches!(decision, DraftDecision::Reject { .. })
+                    && match existing.last_touched_conversation_id {
+                        Some(conv_id) => is_project_manager_conversation(tx, conv_id, &project_id)?,
+                        None => false,
+                    };
+                let feedback = if decision.feedback().is_empty() {
+                    None
+                } else {
+                    Some(decision.feedback().to_owned())
+                };
+                let mut facts = vec![
+                    BoardFact::DraftStatus {
+                        draft_id: id,
+                        status: decision.status(),
+                    },
+                    BoardFact::DraftFeedback {
+                        draft_id: id,
+                        feedback,
+                    },
+                    BoardFact::DraftDecidedAt {
+                        draft_id: id,
+                        decided_at: Some(now),
+                    },
+                ];
+                if should_queue_pending {
+                    facts.push(BoardFact::DraftPendingRejection {
+                        draft_id: id,
+                        pending: true,
+                    });
+                } else if working
+                    .fold()
+                    .draft_pending_rejection_entry_id(id)
+                    .is_some()
+                {
+                    facts.push(BoardFact::DraftPendingRejection {
+                        draft_id: id,
+                        pending: false,
+                    });
+                }
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                let decided = working
+                    .fold()
+                    .visible_draft(id)
+                    .ok_or(StoreError::DraftNotFound { id: id.as_i64() })?;
+                Ok((decided, project_id, working))
+            },
+            move |(draft, project_id, working)| {
+                cache_commit.record_committed(&project_id, working);
+                draft
+            },
+        )
     }
 
     fn delete_board_draft(&self, id: DraftId) -> Result<Option<BoardDraft>, Self::Error> {
@@ -734,28 +826,35 @@ impl BoardStore for SqliteStore {
         let now = unix_millis_now()?;
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let outcome = self.transact_immediate(move |tx| {
-            let Some(project_id) = query_entity_project(tx, BoardEntityKind::Draft, id.as_i64())?
-            else {
-                return Ok(None);
-            };
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            let Some(existing) = fold.visible_draft(id) else {
-                return Ok(None);
-            };
-            let facts = vec![BoardFact::DraftDeleted {
-                draft_id: id,
-                deleted: true,
-            }];
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            Ok(Some((existing, project_id, fold)))
-        })?;
-        if let Some((deleted, project_id, fold)) = outcome {
-            self.board_fold_cache.record_committed(&project_id, fold);
-            Ok(Some(deleted))
-        } else {
-            Ok(None)
-        }
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let Some(project_id) =
+                    query_entity_project(tx, BoardEntityKind::Draft, id.as_i64())?
+                else {
+                    return Ok(None);
+                };
+                let fold = cache.sync_fold_in_tx(tx, &project_id)?;
+                let Some(existing) = fold.visible_draft(id) else {
+                    return Ok(None);
+                };
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                let facts = vec![BoardFact::DraftDeleted {
+                    draft_id: id,
+                    deleted: true,
+                }];
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                Ok(Some((existing, project_id, working)))
+            },
+            move |outcome| {
+                if let Some((deleted, project_id, working)) = outcome {
+                    cache_commit.record_committed(&project_id, working);
+                    Some(deleted)
+                } else {
+                    None
+                }
+            },
+        )
     }
 
     fn list_pending_draft_rejection_conversations(
@@ -814,66 +913,80 @@ impl BoardStore for SqliteStore {
         let input = input.clone();
         let guard = guard.cloned();
         let cache = self.board_fold_cache.clone();
-        let (comment, project_id, fold) = self.transact_immediate(move |tx| {
-            let project_id = resolve_guarded_task_project(tx, task_id, guard.as_ref())?;
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            drop(
-                validate_comment_write(&fold, task_id, input.parent_comment_id(), guard.as_ref())
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let project_id = resolve_guarded_task_project(tx, task_id, guard.as_ref())?;
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                drop(
+                    validate_comment_write(
+                        working.fold(),
+                        task_id,
+                        input.parent_comment_id(),
+                        guard.as_ref(),
+                    )
                     .map_err(map_board_rule_error)?,
-            );
-            let actor_link_id = input.actor_link_id();
-            let actor_link_label = match actor_link_id {
-                Some(link_id) => lookup_access_link_label_in_tx(tx, link_id)?,
-                None => None,
-            };
-            let comment_id =
-                TaskCommentId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::TaskComment)?);
-            let mut facts = vec![
-                BoardFact::CommentTask {
-                    comment_id,
-                    task_id,
-                },
-                BoardFact::CommentAuthor {
-                    comment_id,
-                    author: input.author().clone(),
-                },
-            ];
-            if let Some(parent_comment_id) = input.parent_comment_id() {
-                facts.push(BoardFact::CommentParent {
-                    comment_id,
-                    parent_comment_id: Some(parent_comment_id),
-                });
-            }
-            if let Some(link_id) = actor_link_id {
-                facts.push(BoardFact::CommentActorLink {
-                    comment_id,
-                    actor_link_id: Some(link_id),
-                });
-            }
-            for (index, block) in input.blocks().iter().enumerate() {
-                let position = u32::try_from(index)
-                    .map_err(|_| StoreError::CommentBlockPositionOverflow { raw: index })?;
-                facts.push(BoardFact::CommentBlock {
-                    comment_id,
-                    position,
-                    block: Some(block.clone()),
-                });
-            }
-            let actor = match &guard {
-                Some(active) => active.actor.clone(),
-                None => BoardEventActor::from_author(input.author(), None).with_link(actor_link_id),
-            };
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            let mut created = fold
-                .visible_comment(comment_id)
-                .ok_or(StoreError::TaskNotFound {
-                    id: task_id.as_i64(),
-                })?;
-            created.actor_link_label = actor_link_label;
-            Ok((created, project_id, fold))
-        })?;
-        self.board_fold_cache.record_committed(&project_id, fold);
-        Ok(comment)
+                );
+                let actor_link_id = input.actor_link_id();
+                let actor_link_label = match actor_link_id {
+                    Some(link_id) => lookup_access_link_label_in_tx(tx, link_id)?,
+                    None => None,
+                };
+                let comment_id =
+                    TaskCommentId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::TaskComment)?);
+                let mut facts = vec![
+                    BoardFact::CommentTask {
+                        comment_id,
+                        task_id,
+                    },
+                    BoardFact::CommentAuthor {
+                        comment_id,
+                        author: input.author().clone(),
+                    },
+                ];
+                if let Some(parent_comment_id) = input.parent_comment_id() {
+                    facts.push(BoardFact::CommentParent {
+                        comment_id,
+                        parent_comment_id: Some(parent_comment_id),
+                    });
+                }
+                if let Some(link_id) = actor_link_id {
+                    facts.push(BoardFact::CommentActorLink {
+                        comment_id,
+                        actor_link_id: Some(link_id),
+                    });
+                }
+                for (index, block) in input.blocks().iter().enumerate() {
+                    let position = u32::try_from(index)
+                        .map_err(|_| StoreError::CommentBlockPositionOverflow { raw: index })?;
+                    facts.push(BoardFact::CommentBlock {
+                        comment_id,
+                        position,
+                        block: Some(block.clone()),
+                    });
+                }
+                let actor = match &guard {
+                    Some(active) => active.actor.clone(),
+                    None => {
+                        BoardEventActor::from_author(input.author(), None).with_link(actor_link_id)
+                    }
+                };
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                let mut created =
+                    working
+                        .fold()
+                        .visible_comment(comment_id)
+                        .ok_or(StoreError::TaskNotFound {
+                            id: task_id.as_i64(),
+                        })?;
+                created.actor_link_label = actor_link_label;
+                Ok((created, project_id, working))
+            },
+            move |(comment, project_id, working)| {
+                cache_commit.record_committed(&project_id, working);
+                comment
+            },
+        )
     }
 
     fn delete_task_comment(&self, id: TaskCommentId) -> Result<bool, Self::Error> {
@@ -888,29 +1001,35 @@ impl BoardStore for SqliteStore {
         let now = unix_millis_now()?;
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let outcome = self.transact_immediate(move |tx| {
-            let Some(project_id) =
-                query_entity_project(tx, BoardEntityKind::TaskComment, id.as_i64())?
-            else {
-                return Ok(None);
-            };
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            if !fold.is_comment_visible(id) {
-                return Ok(None);
-            }
-            let facts = vec![BoardFact::CommentDeleted {
-                comment_id: id,
-                deleted: true,
-            }];
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            Ok(Some((project_id, fold)))
-        })?;
-        if let Some((project_id, fold)) = outcome {
-            self.board_fold_cache.record_committed(&project_id, fold);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let Some(project_id) =
+                    query_entity_project(tx, BoardEntityKind::TaskComment, id.as_i64())?
+                else {
+                    return Ok(None);
+                };
+                let fold = cache.sync_fold_in_tx(tx, &project_id)?;
+                if !fold.is_comment_visible(id) {
+                    return Ok(None);
+                }
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                let facts = vec![BoardFact::CommentDeleted {
+                    comment_id: id,
+                    deleted: true,
+                }];
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                Ok(Some((project_id, working)))
+            },
+            move |outcome| {
+                if let Some((project_id, working)) = outcome {
+                    cache_commit.record_committed(&project_id, working);
+                    true
+                } else {
+                    false
+                }
+            },
+        )
     }
 
     fn find_comment_attachment(
@@ -937,55 +1056,62 @@ impl BoardStore for SqliteStore {
         let input = input.clone();
         let guard = guard.cloned();
         let cache = self.board_fold_cache.clone();
-        let (evidence, project_id, fold) = self.transact_immediate(move |tx| {
-            let project_id = resolve_guarded_task_project(tx, task_id, guard.as_ref())?;
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            drop(
-                validate_task_writable(&fold, task_id, guard.as_ref())
-                    .map_err(map_board_rule_error)?,
-            );
-            let evidence_id =
-                TaskEvidenceId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::TaskEvidence)?);
-            let facts = vec![
-                BoardFact::EvidenceTask {
-                    evidence_id,
-                    task_id,
-                },
-                BoardFact::EvidenceKind {
-                    evidence_id,
-                    kind: input.kind(),
-                },
-                BoardFact::EvidenceTitle {
-                    evidence_id,
-                    title: input.title().to_owned(),
-                },
-                BoardFact::EvidenceSummary {
-                    evidence_id,
-                    summary: input.summary().to_owned(),
-                },
-                BoardFact::EvidenceReference {
-                    evidence_id,
-                    reference: input.reference().to_owned(),
-                },
-                BoardFact::EvidenceAuthor {
-                    evidence_id,
-                    author: input.author().clone(),
-                },
-            ];
-            let actor = match &guard {
-                Some(active) => active.actor.clone(),
-                None => BoardEventActor::from_author(input.author(), None),
-            };
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            let created = fold
-                .visible_evidence(evidence_id)
-                .ok_or(StoreError::TaskNotFound {
-                    id: task_id.as_i64(),
-                })?;
-            Ok((created, project_id, fold))
-        })?;
-        self.board_fold_cache.record_committed(&project_id, fold);
-        Ok(evidence)
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let project_id = resolve_guarded_task_project(tx, task_id, guard.as_ref())?;
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                drop(
+                    validate_task_writable(working.fold(), task_id, guard.as_ref())
+                        .map_err(map_board_rule_error)?,
+                );
+                let evidence_id = TaskEvidenceId::new(allocate_entity_id_in_tx(
+                    tx,
+                    BoardEntityKind::TaskEvidence,
+                )?);
+                let facts = vec![
+                    BoardFact::EvidenceTask {
+                        evidence_id,
+                        task_id,
+                    },
+                    BoardFact::EvidenceKind {
+                        evidence_id,
+                        kind: input.kind(),
+                    },
+                    BoardFact::EvidenceTitle {
+                        evidence_id,
+                        title: input.title().to_owned(),
+                    },
+                    BoardFact::EvidenceSummary {
+                        evidence_id,
+                        summary: input.summary().to_owned(),
+                    },
+                    BoardFact::EvidenceReference {
+                        evidence_id,
+                        reference: input.reference().to_owned(),
+                    },
+                    BoardFact::EvidenceAuthor {
+                        evidence_id,
+                        author: input.author().clone(),
+                    },
+                ];
+                let actor = match &guard {
+                    Some(active) => active.actor.clone(),
+                    None => BoardEventActor::from_author(input.author(), None),
+                };
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                let created = working.fold().visible_evidence(evidence_id).ok_or(
+                    StoreError::TaskNotFound {
+                        id: task_id.as_i64(),
+                    },
+                )?;
+                Ok((created, project_id, working))
+            },
+            move |(evidence, project_id, working)| {
+                cache_commit.record_committed(&project_id, working);
+                evidence
+            },
+        )
     }
 
     fn create_task_request(
@@ -1028,41 +1154,50 @@ impl BoardStore for SqliteStore {
         let resolution = resolution.clone();
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let (request, project_id, fold) = self.transact_immediate(move |tx| {
-            let Some(project_id) =
-                query_entity_project(tx, BoardEntityKind::TaskRequest, id.as_i64())?
-            else {
-                return Err(StoreError::TaskRequestNotFound { id: id.as_i64() });
-            };
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            drop(validate_request_resolution(&fold, id).map_err(map_board_rule_error)?);
-            let answer = if resolution.answer().is_empty() {
-                None
-            } else {
-                Some(resolution.answer().to_owned())
-            };
-            let facts = vec![
-                BoardFact::RequestStatus {
-                    request_id: id,
-                    status: resolution.status(),
-                },
-                BoardFact::RequestAnswer {
-                    request_id: id,
-                    answer,
-                },
-                BoardFact::RequestResolvedAt {
-                    request_id: id,
-                    resolved_at: Some(now),
-                },
-            ];
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            let resolved = fold
-                .visible_request(id)
-                .ok_or(StoreError::TaskRequestNotFound { id: id.as_i64() })?;
-            Ok((resolved, project_id, fold))
-        })?;
-        self.board_fold_cache.record_committed(&project_id, fold);
-        Ok(request)
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let Some(project_id) =
+                    query_entity_project(tx, BoardEntityKind::TaskRequest, id.as_i64())?
+                else {
+                    return Err(StoreError::TaskRequestNotFound { id: id.as_i64() });
+                };
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                drop(
+                    validate_request_resolution(working.fold(), id)
+                        .map_err(map_board_rule_error)?,
+                );
+                let answer = if resolution.answer().is_empty() {
+                    None
+                } else {
+                    Some(resolution.answer().to_owned())
+                };
+                let facts = vec![
+                    BoardFact::RequestStatus {
+                        request_id: id,
+                        status: resolution.status(),
+                    },
+                    BoardFact::RequestAnswer {
+                        request_id: id,
+                        answer,
+                    },
+                    BoardFact::RequestResolvedAt {
+                        request_id: id,
+                        resolved_at: Some(now),
+                    },
+                ];
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                let resolved = working
+                    .fold()
+                    .visible_request(id)
+                    .ok_or(StoreError::TaskRequestNotFound { id: id.as_i64() })?;
+                Ok((resolved, project_id, working))
+            },
+            move |(request, project_id, working)| {
+                cache_commit.record_committed(&project_id, working);
+                request
+            },
+        )
     }
 
     fn delete_task_request(&self, id: TaskRequestId) -> Result<bool, Self::Error> {
@@ -1077,29 +1212,35 @@ impl BoardStore for SqliteStore {
         let now = unix_millis_now()?;
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let outcome = self.transact_immediate(move |tx| {
-            let Some(project_id) =
-                query_entity_project(tx, BoardEntityKind::TaskRequest, id.as_i64())?
-            else {
-                return Ok(None);
-            };
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            if fold.visible_request(id).is_none() {
-                return Ok(None);
-            }
-            let facts = vec![BoardFact::RequestDeleted {
-                request_id: id,
-                deleted: true,
-            }];
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            Ok(Some((project_id, fold)))
-        })?;
-        if let Some((project_id, fold)) = outcome {
-            self.board_fold_cache.record_committed(&project_id, fold);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let Some(project_id) =
+                    query_entity_project(tx, BoardEntityKind::TaskRequest, id.as_i64())?
+                else {
+                    return Ok(None);
+                };
+                let fold = cache.sync_fold_in_tx(tx, &project_id)?;
+                if fold.visible_request(id).is_none() {
+                    return Ok(None);
+                }
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                let facts = vec![BoardFact::RequestDeleted {
+                    request_id: id,
+                    deleted: true,
+                }];
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                Ok(Some((project_id, working)))
+            },
+            move |outcome| {
+                if let Some((project_id, working)) = outcome {
+                    cache_commit.record_committed(&project_id, working);
+                    true
+                } else {
+                    false
+                }
+            },
+        )
     }
 
     fn latest_board_event_cursor(&self, project_id: &ProjectId) -> Result<i64, Self::Error> {
@@ -1119,16 +1260,8 @@ impl BoardStore for SqliteStore {
             return Ok(Vec::new());
         }
         let project_id = project_id.clone();
-        self.transact(move |tx| {
-            let latest = query_latest_board_event_cursor_i64(tx, &project_id)?;
-            if latest <= after_seq {
-                return Ok(Vec::new());
-            }
-            let entries = read_entries_in_tx(tx, &project_id, BoardRowId::ZERO, None)?;
-            let after_row_id = BoardRowId::new(after_seq.max(0));
-            derive_board_events_since(project_id, &entries, after_row_id, limit)
-                .map_err(|err| BoardLedgerStoreError::InvalidStoredEntry(err).into())
-        })
+        let cache = self.board_fold_cache.clone();
+        self.transact(move |tx| cache.list_events_since_in_tx(tx, &project_id, after_seq, limit))
     }
 }
 
@@ -1144,33 +1277,43 @@ impl SqliteStore {
         let guard = guard.cloned();
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
+        let cache_commit = self.board_fold_cache.clone();
         let project_id = input.project_id.clone();
-        let (task, fold) = self.transact_immediate(move |tx| {
-            if let Some(active_guard) = &guard
-                && input.project_id != active_guard.project_id
-            {
-                return Err(StoreError::ProjectNotFound {
-                    id: input.project_id.as_str().to_owned(),
-                });
-            }
-            ensure_project_exists(tx, &input.project_id)?;
-            if let Some(link_id) = actor.link_id {
-                drop(lookup_access_link_label_in_tx(tx, link_id)?);
-            }
-            let mut fold = cache.sync_fold_in_tx(tx, &input.project_id)?;
-            let _resolved =
-                validate_new_task(&fold, &input, guard.as_ref()).map_err(map_board_rule_error)?;
-            let task_id = TaskId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::Task)?);
-            let facts = plan_create_task(&fold, task_id, &input, guard.as_ref(), &actor)
-                .map_err(map_board_rule_error)?;
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            let created = fold.visible_task(task_id).ok_or(StoreError::TaskNotFound {
-                id: task_id.as_i64(),
-            })?;
-            Ok((created, fold))
-        })?;
-        self.board_fold_cache.record_committed(&project_id, fold);
-        Ok(task)
+        self.transact_immediate_then(
+            move |tx| {
+                if let Some(active_guard) = &guard
+                    && input.project_id != active_guard.project_id
+                {
+                    return Err(StoreError::ProjectNotFound {
+                        id: input.project_id.as_str().to_owned(),
+                    });
+                }
+                ensure_project_exists(tx, &input.project_id)?;
+                if let Some(link_id) = actor.link_id {
+                    drop(lookup_access_link_label_in_tx(tx, link_id)?);
+                }
+                let mut working = cache.checkout_mutable_in_tx(tx, &input.project_id)?;
+                let _resolved = validate_new_task(working.fold(), &input, guard.as_ref())
+                    .map_err(map_board_rule_error)?;
+                let task_id = TaskId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::Task)?);
+                let facts =
+                    plan_create_task(working.fold(), task_id, &input, guard.as_ref(), &actor)
+                        .map_err(map_board_rule_error)?;
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                let created =
+                    working
+                        .fold()
+                        .visible_task(task_id)
+                        .ok_or(StoreError::TaskNotFound {
+                            id: task_id.as_i64(),
+                        })?;
+                Ok((created, working))
+            },
+            move |(task, working)| {
+                cache_commit.record_committed(&project_id, working);
+                task
+            },
+        )
     }
 
     fn update_task_inner(
@@ -1185,27 +1328,34 @@ impl SqliteStore {
         let guard = guard.cloned();
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let (task, project_id, committed_fold) = self.transact_immediate(move |tx| {
-            let project_id = resolve_guarded_task_project(tx, id, guard.as_ref())?;
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            let facts = plan_update_task(&fold, id, &patch, guard.as_ref())
-                .map_err(map_board_rule_error)?;
-            if facts.is_empty() {
-                let existing = fold
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let project_id = resolve_guarded_task_project(tx, id, guard.as_ref())?;
+                let fold = cache.sync_fold_in_tx(tx, &project_id)?;
+                let facts = plan_update_task(&fold, id, &patch, guard.as_ref())
+                    .map_err(map_board_rule_error)?;
+                if facts.is_empty() {
+                    let existing = fold
+                        .visible_task(id)
+                        .ok_or(StoreError::TaskNotFound { id: id.as_i64() })?;
+                    return Ok((existing, project_id, None));
+                }
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                let updated = working
+                    .fold()
                     .visible_task(id)
                     .ok_or(StoreError::TaskNotFound { id: id.as_i64() })?;
-                return Ok((existing, project_id, None));
-            }
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            let updated = fold
-                .visible_task(id)
-                .ok_or(StoreError::TaskNotFound { id: id.as_i64() })?;
-            Ok((updated, project_id, Some(fold)))
-        })?;
-        if let Some(fold) = committed_fold {
-            self.board_fold_cache.record_committed(&project_id, fold);
-        }
-        Ok(task)
+                Ok((updated, project_id, Some(working)))
+            },
+            move |(task, project_id, committed)| {
+                if let Some(working) = committed {
+                    cache_commit.record_committed(&project_id, working);
+                }
+                task
+            },
+        )
     }
 
     fn create_task_relation_inner(
@@ -1219,31 +1369,39 @@ impl SqliteStore {
         let guard = guard.cloned();
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
+        let cache_commit = self.board_fold_cache.clone();
         let project_id = input.project_id.clone();
-        let (relation, fold) = self.transact_immediate(move |tx| {
-            if let Some(active_guard) = &guard
-                && input.project_id != active_guard.project_id
-            {
-                return Err(StoreError::ProjectNotFound {
-                    id: input.project_id.as_str().to_owned(),
-                });
-            }
-            ensure_project_exists(tx, &input.project_id)?;
-            let mut fold = cache.sync_fold_in_tx(tx, &input.project_id)?;
-            let relation_id =
-                TaskRelationId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::TaskRelation)?);
-            let facts = plan_create_task_relation(&fold, relation_id, &input, guard.as_ref())
-                .map_err(map_board_rule_error)?;
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            let created =
-                fold.visible_task_relation(relation_id)
-                    .ok_or(StoreError::TaskNotFound {
+        self.transact_immediate_then(
+            move |tx| {
+                if let Some(active_guard) = &guard
+                    && input.project_id != active_guard.project_id
+                {
+                    return Err(StoreError::ProjectNotFound {
+                        id: input.project_id.as_str().to_owned(),
+                    });
+                }
+                ensure_project_exists(tx, &input.project_id)?;
+                let mut working = cache.checkout_mutable_in_tx(tx, &input.project_id)?;
+                let relation_id = TaskRelationId::new(allocate_entity_id_in_tx(
+                    tx,
+                    BoardEntityKind::TaskRelation,
+                )?);
+                let facts =
+                    plan_create_task_relation(working.fold(), relation_id, &input, guard.as_ref())
+                        .map_err(map_board_rule_error)?;
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                let created = working.fold().visible_task_relation(relation_id).ok_or(
+                    StoreError::TaskNotFound {
                         id: input.from_task_id.as_i64(),
-                    })?;
-            Ok((created, fold))
-        })?;
-        self.board_fold_cache.record_committed(&project_id, fold);
-        Ok(relation)
+                    },
+                )?;
+                Ok((created, working))
+            },
+            move |(relation, working)| {
+                cache_commit.record_committed(&project_id, working);
+                relation
+            },
+        )
     }
 
     fn delete_task_relation_inner(
@@ -1256,32 +1414,38 @@ impl SqliteStore {
         let guard = guard.cloned();
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let outcome = self.transact_immediate(move |tx| {
-            let Some(project_id) =
-                query_entity_project(tx, BoardEntityKind::TaskRelation, id.as_i64())?
-            else {
-                return Ok(None);
-            };
-            if let Some(active_guard) = &guard
-                && project_id != active_guard.project_id
-            {
-                return Ok(None);
-            }
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            let Some((removed, facts)) = plan_delete_task_relation(&fold, id, guard.as_ref())
-                .map_err(map_board_rule_error)?
-            else {
-                return Ok(None);
-            };
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            Ok(Some((removed, project_id, fold)))
-        })?;
-        if let Some((removed, project_id, fold)) = outcome {
-            self.board_fold_cache.record_committed(&project_id, fold);
-            Ok(Some(removed))
-        } else {
-            Ok(None)
-        }
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let Some(project_id) =
+                    query_entity_project(tx, BoardEntityKind::TaskRelation, id.as_i64())?
+                else {
+                    return Ok(None);
+                };
+                if let Some(active_guard) = &guard
+                    && project_id != active_guard.project_id
+                {
+                    return Ok(None);
+                }
+                let fold = cache.sync_fold_in_tx(tx, &project_id)?;
+                let Some((removed, facts)) = plan_delete_task_relation(&fold, id, guard.as_ref())
+                    .map_err(map_board_rule_error)?
+                else {
+                    return Ok(None);
+                };
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                Ok(Some((removed, project_id, working)))
+            },
+            move |outcome| {
+                if let Some((removed, project_id, working)) = outcome {
+                    cache_commit.record_committed(&project_id, working);
+                    Some(removed)
+                } else {
+                    None
+                }
+            },
+        )
     }
 
     fn create_task_snippet_inner(
@@ -1296,45 +1460,50 @@ impl SqliteStore {
         let guard = guard.cloned();
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let (snippet, project_id, fold) = self.transact_immediate(move |tx| {
-            let project_id = resolve_guarded_task_project(
-                tx,
-                task_id,
-                guard.as_ref().map(|active| &active.write),
-            )?;
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            drop(
-                validate_snippet_write(&fold, task_id, guard.as_ref())
-                    .map_err(map_board_rule_error)?,
-            );
-            let snippet_id =
-                TaskSnippetId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::TaskSnippet)?);
-            let mut facts = vec![
-                BoardFact::SnippetTask {
-                    snippet_id,
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let project_id = resolve_guarded_task_project(
+                    tx,
                     task_id,
-                },
-                BoardFact::SnippetContent {
-                    snippet_id,
-                    content: input.content().to_owned(),
-                },
-            ];
-            if !input.source().is_empty() {
-                facts.push(BoardFact::SnippetSource {
-                    snippet_id,
-                    source: Some(input.source().to_owned()),
-                });
-            }
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            let created =
-                fold.visible_task_snippet(snippet_id)
-                    .ok_or(StoreError::TaskNotFound {
+                    guard.as_ref().map(|active| &active.write),
+                )?;
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                drop(
+                    validate_snippet_write(working.fold(), task_id, guard.as_ref())
+                        .map_err(map_board_rule_error)?,
+                );
+                let snippet_id =
+                    TaskSnippetId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::TaskSnippet)?);
+                let mut facts = vec![
+                    BoardFact::SnippetTask {
+                        snippet_id,
+                        task_id,
+                    },
+                    BoardFact::SnippetContent {
+                        snippet_id,
+                        content: input.content().to_owned(),
+                    },
+                ];
+                if !input.source().is_empty() {
+                    facts.push(BoardFact::SnippetSource {
+                        snippet_id,
+                        source: Some(input.source().to_owned()),
+                    });
+                }
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                let created = working.fold().visible_task_snippet(snippet_id).ok_or(
+                    StoreError::TaskNotFound {
                         id: task_id.as_i64(),
-                    })?;
-            Ok((created, project_id, fold))
-        })?;
-        self.board_fold_cache.record_committed(&project_id, fold);
-        Ok(snippet)
+                    },
+                )?;
+                Ok((created, project_id, working))
+            },
+            move |(snippet, project_id, working)| {
+                cache_commit.record_committed(&project_id, working);
+                snippet
+            },
+        )
     }
 
     fn delete_task_snippet_inner(
@@ -1347,39 +1516,45 @@ impl SqliteStore {
         let guard = guard.cloned();
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let outcome = self.transact_immediate(move |tx| {
-            let Some(project_id) =
-                query_entity_project(tx, BoardEntityKind::TaskSnippet, id.as_i64())?
-            else {
-                return Ok(None);
-            };
-            if let Some(active_guard) = &guard
-                && project_id != active_guard.write.project_id
-            {
-                return Ok(None);
-            }
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            let Some(existing) = fold.visible_task_snippet(id) else {
-                return Ok(None);
-            };
-            match validate_snippet_write(&fold, existing.task_id, guard.as_ref()) {
-                Ok(_) => {}
-                Err(BoardRuleError::TaskNotFound { .. }) if guard.is_some() => return Ok(None),
-                Err(err) => return Err(map_board_rule_error(err)),
-            }
-            let facts = vec![BoardFact::SnippetDeleted {
-                snippet_id: id,
-                deleted: true,
-            }];
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            Ok(Some((existing, project_id, fold)))
-        })?;
-        if let Some((removed, project_id, fold)) = outcome {
-            self.board_fold_cache.record_committed(&project_id, fold);
-            Ok(Some(removed))
-        } else {
-            Ok(None)
-        }
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let Some(project_id) =
+                    query_entity_project(tx, BoardEntityKind::TaskSnippet, id.as_i64())?
+                else {
+                    return Ok(None);
+                };
+                if let Some(active_guard) = &guard
+                    && project_id != active_guard.write.project_id
+                {
+                    return Ok(None);
+                }
+                let fold = cache.sync_fold_in_tx(tx, &project_id)?;
+                let Some(existing) = fold.visible_task_snippet(id) else {
+                    return Ok(None);
+                };
+                match validate_snippet_write(&fold, existing.task_id, guard.as_ref()) {
+                    Ok(_) => {}
+                    Err(BoardRuleError::TaskNotFound { .. }) if guard.is_some() => return Ok(None),
+                    Err(err) => return Err(map_board_rule_error(err)),
+                }
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                let facts = vec![BoardFact::SnippetDeleted {
+                    snippet_id: id,
+                    deleted: true,
+                }];
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                Ok(Some((existing, project_id, working)))
+            },
+            move |outcome| {
+                if let Some((removed, project_id, working)) = outcome {
+                    cache_commit.record_committed(&project_id, working);
+                    Some(removed)
+                } else {
+                    None
+                }
+            },
+        )
     }
 
     fn create_task_request_inner(
@@ -1394,70 +1569,73 @@ impl SqliteStore {
         let guard = guard.cloned();
         let actor = actor.clone();
         let cache = self.board_fold_cache.clone();
-        let (request, project_id, fold) = self.transact_immediate(move |tx| {
-            let project_id = resolve_guarded_task_project(tx, task_id, guard.as_ref())?;
-            let mut fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            drop(
-                validate_task_writable(&fold, task_id, guard.as_ref())
-                    .map_err(map_board_rule_error)?,
-            );
-            let request_id =
-                TaskRequestId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::TaskRequest)?);
-            let facts = vec![
-                BoardFact::RequestTask {
-                    request_id,
-                    task_id,
-                },
-                BoardFact::RequestQuestion {
-                    request_id,
-                    question: input.question().to_owned(),
-                },
-                BoardFact::RequestStatus {
-                    request_id,
-                    status: TaskRequestStatus::Open,
-                },
-                BoardFact::RequestAuthor {
-                    request_id,
-                    author: input.author().clone(),
-                },
-            ];
-            append_facts_in_tx(tx, &mut fold, actor, now, facts)?;
-            let created = fold
-                .visible_request(request_id)
-                .ok_or(StoreError::TaskNotFound {
-                    id: task_id.as_i64(),
-                })?;
-            Ok((created, project_id, fold))
-        })?;
-        self.board_fold_cache.record_committed(&project_id, fold);
-        Ok(request)
+        let cache_commit = self.board_fold_cache.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                let project_id = resolve_guarded_task_project(tx, task_id, guard.as_ref())?;
+                let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                drop(
+                    validate_task_writable(working.fold(), task_id, guard.as_ref())
+                        .map_err(map_board_rule_error)?,
+                );
+                let request_id =
+                    TaskRequestId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::TaskRequest)?);
+                let facts = vec![
+                    BoardFact::RequestTask {
+                        request_id,
+                        task_id,
+                    },
+                    BoardFact::RequestQuestion {
+                        request_id,
+                        question: input.question().to_owned(),
+                    },
+                    BoardFact::RequestStatus {
+                        request_id,
+                        status: TaskRequestStatus::Open,
+                    },
+                    BoardFact::RequestAuthor {
+                        request_id,
+                        author: input.author().clone(),
+                    },
+                ];
+                append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                let created =
+                    working
+                        .fold()
+                        .visible_request(request_id)
+                        .ok_or(StoreError::TaskNotFound {
+                            id: task_id.as_i64(),
+                        })?;
+                Ok((created, project_id, working))
+            },
+            move |(request, project_id, working)| {
+                cache_commit.record_committed(&project_id, working);
+                request
+            },
+        )
     }
 }
 
 fn append_facts_in_tx(
     tx: &Transaction<'_>,
-    fold: &mut BoardFold,
+    working: &mut MutableBoardSnapshot,
     actor: BoardEventActor,
     created_at: i64,
     facts: Vec<BoardFact>,
 ) -> Result<(), StoreError> {
-    append_and_apply_in_tx(tx, fold, actor, created_at, facts).map(|_| ())
-}
-
-fn append_and_apply_in_tx(
-    tx: &Transaction<'_>,
-    fold: &mut BoardFold,
-    actor: BoardEventActor,
-    created_at: i64,
-    facts: Vec<BoardFact>,
-) -> Result<BoardRowId, StoreError> {
-    let entry = NewBoardEntry::new(fold.project_id().clone(), actor, created_at, facts)
-        .map_err(BoardLedgerStoreError::InvalidStoredEntry)?;
-    match append_entry_in_tx(tx, &entry, Some(fold.latest_row_id()))? {
+    let entry = NewBoardEntry::new(
+        working.fold().project_id().clone(),
+        actor,
+        created_at,
+        facts,
+    )
+    .map_err(BoardLedgerStoreError::InvalidStoredEntry)?;
+    match append_entry_in_tx(tx, &entry, Some(working.fold().latest_row_id()))? {
         BoardLedgerAppendResult::Appended(committed) => {
-            fold.apply_entry(&committed)
+            working
+                .apply_entry(&committed)
                 .map_err(BoardLedgerStoreError::InvalidStoredEntry)?;
-            Ok(committed.row_id)
+            Ok(())
         }
         BoardLedgerAppendResult::Conflict {
             current_latest_row_id,
@@ -1470,13 +1648,13 @@ fn append_and_apply_in_tx(
 
 fn append_board_draft_in_tx(
     tx: &Transaction<'_>,
-    fold: &mut BoardFold,
+    working: &mut MutableBoardSnapshot,
     target: DraftTarget,
     input: &NewBoardDraft,
     actor: BoardEventActor,
     now: i64,
 ) -> Result<BoardDraft, StoreError> {
-    let project_id = fold.project_id().clone();
+    let project_id = working.fold().project_id().clone();
     let last_touched_conversation_id = match input.last_touched_conversation_id() {
         Some(conv_id) if is_project_manager_conversation(tx, conv_id, &project_id)? => {
             Some(conv_id)
@@ -1519,8 +1697,10 @@ fn append_board_draft_in_tx(
             conversation_id: Some(conv_id),
         });
     }
-    append_facts_in_tx(tx, fold, actor, now, facts)?;
-    fold.visible_draft(draft_id)
+    append_facts_in_tx(tx, working, actor, now, facts)?;
+    working
+        .fold()
+        .visible_draft(draft_id)
         .ok_or(StoreError::DraftNotFound {
             id: draft_id.as_i64(),
         })

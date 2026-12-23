@@ -9,7 +9,7 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::get;
 use beamshift_core::board::{BoardStore, NewTask, TaskId, TaskStatus, TaskTrack, TaskWriteGuard};
-use beamshift_core::board_event::BoardChangesStatus;
+use beamshift_core::board_event::{BoardChangesPage, BoardChangesStatus};
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject, McpTabScope};
@@ -655,5 +655,142 @@ async fn axum_handler_enforces_auth_forbidden_roles_query_clamping_and_filtered_
     shutdown.cancel();
     server.await?;
     credentials.shutdown().await;
+    Ok(())
+}
+
+fn seed_v47_legacy_cursor_ceiling(store: &SqliteStore, ceiling: i64) -> Result<(), ApiTestError> {
+    store.transact(move |tx| {
+        assert_eq!(
+            tx.execute(
+                "INSERT INTO board_ledger_meta (key, int_value)
+                 VALUES ('v47_legacy_cursor_ceiling', ?1);",
+                [ceiling],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "seed legacy cursor ceiling",
+                source,
+            })?,
+            1
+        );
+        let _cleared: usize = tx
+            .execute(
+                "DELETE FROM sqlite_sequence WHERE name = 'board_entries';",
+                [],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "clear board_entries seq",
+                source,
+            })?;
+        assert_eq!(
+            tx.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('board_entries', ?1);",
+                [ceiling + 1],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "seed board_entries seq",
+                source,
+            })?,
+            1
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn query_for_principal(
+    store: &SqliteStore,
+    principal: &McpPrincipal,
+    after_cursor: i64,
+) -> Result<BoardChangesPage, StoreError> {
+    query_board_changes_page(
+        store,
+        &ChangesQuery {
+            principal,
+            after_cursor: Some(after_cursor),
+            limit: 50,
+            filter_task_id: None,
+            exclude_self: false,
+        },
+    )
+}
+
+#[test]
+fn pre_v47_mcp_after_cursor_bootstraps_cleanly_without_replaying_baseline_or_skipping()
+-> Result<(), ApiTestError> {
+    let (dir, store, project_id) = setup_store("beamshift-board-events-v47-cursor")?;
+    assert!(dir.path.is_dir());
+
+    let empty_project = ProjectId::new("proj-empty-v47-cursor");
+    drop(store.create_project(&NewProject {
+        id: empty_project.clone(),
+        name: String::from("Empty V47"),
+        root_path: format!("/tmp/beamshift-test-empty-{}", Uuid::new_v4()),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?);
+    seed_v47_legacy_cursor_ceiling(&store, 50)?;
+
+    let baseline_task = create_task_on_track(
+        &store,
+        &project_id,
+        "Migrated baseline",
+        TaskTrack::Manual,
+        None,
+    )?;
+    assert!(baseline_task.as_i64() > 0);
+    let baseline_cursor = store.latest_board_event_cursor(&project_id)?;
+    assert!(baseline_cursor > 50);
+
+    let principal = McpPrincipal::for_role(
+        String::from("jti-legacy-agent"),
+        McpSubject::Vm(String::from("vm-legacy-agent")),
+        project_id.clone(),
+        McpRole::ManualSession,
+        String::from("legacy-agent"),
+    );
+
+    let lower_cursor_page = query_for_principal(&store, &principal, 12)?;
+    assert_eq!(lower_cursor_page.status, BoardChangesStatus::Bootstrap);
+    assert_eq!(lower_cursor_page.from_cursor, Some(12));
+    assert_eq!(lower_cursor_page.next_cursor, baseline_cursor);
+    assert_eq!(lower_cursor_page.latest_cursor, baseline_cursor);
+    assert!(lower_cursor_page.events.is_empty());
+
+    let new_task = create_task_on_track(
+        &store,
+        &project_id,
+        "Fresh post-v47",
+        TaskTrack::Manual,
+        None,
+    )?;
+    let next_page = query_for_principal(&store, &principal, lower_cursor_page.next_cursor)?;
+    assert_eq!(next_page.status, BoardChangesStatus::ChangesAvailable);
+    assert_eq!(next_page.events.len(), 1);
+    assert_eq!(next_page.events[0].task_id, Some(new_task));
+
+    let empty_principal = McpPrincipal::for_role(
+        String::from("jti-empty-agent"),
+        McpSubject::Vm(String::from("vm-empty-agent")),
+        empty_project.clone(),
+        McpRole::ManualSession,
+        String::from("empty-agent"),
+    );
+    let higher_cursor_page = query_for_principal(&store, &empty_principal, 50)?;
+    assert_eq!(higher_cursor_page.status, BoardChangesStatus::Bootstrap);
+    assert_eq!(higher_cursor_page.next_cursor, 0);
+    assert!(higher_cursor_page.events.is_empty());
+
+    let empty_new_task = create_task_on_track(
+        &store,
+        &empty_project,
+        "First after reset",
+        TaskTrack::Manual,
+        None,
+    )?;
+    let resumed_page =
+        query_for_principal(&store, &empty_principal, higher_cursor_page.next_cursor)?;
+    assert_eq!(resumed_page.status, BoardChangesStatus::ChangesAvailable);
+    assert_eq!(resumed_page.events.len(), 1);
+    assert_eq!(resumed_page.events[0].task_id, Some(empty_new_task));
     Ok(())
 }

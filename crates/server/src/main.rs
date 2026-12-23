@@ -381,9 +381,7 @@ async fn request_running_server_handoff(
 }
 
 struct SealedResources {
-    store: Arc<SqliteStore>,
     harnesses: Arc<HarnessPolicy>,
-    status: StoreStatus,
     tls_config: Option<Arc<ServerConfig>>,
     local_attachments: Arc<LocalAttachmentStore>,
     manager_attachments: Arc<ManagerAttachmentStore>,
@@ -391,6 +389,12 @@ struct SealedResources {
     guest_credentials: Arc<GuestCredentials>,
     mcp_signing_key: McpSigningKey,
     daemon: Arc<DaemonClient>,
+}
+
+fn open_store_with_status(data_dir: &Path) -> Result<(Arc<SqliteStore>, StoreStatus), ServerError> {
+    let store = Arc::new(SqliteStore::open(data_dir).map_err(ServerError::Store)?);
+    let status = store.status().map_err(ServerError::Store)?;
+    Ok((store, status))
 }
 
 async fn prepare_sealed_resources(
@@ -445,24 +449,8 @@ async fn prepare_sealed_resources(
             return Err(ServerError::Daemon(err));
         }
     };
-    let store = match SqliteStore::open(&paths.data_dir) {
-        Ok(store) => Arc::new(store),
-        Err(err) => {
-            guest_credentials.shutdown().await;
-            return Err(ServerError::Store(err));
-        }
-    };
-    let status = match store.status() {
-        Ok(status) => status,
-        Err(err) => {
-            guest_credentials.shutdown().await;
-            return Err(ServerError::Store(err));
-        }
-    };
     Ok(SealedResources {
-        store,
         harnesses,
-        status,
         tls_config,
         local_attachments,
         manager_attachments,
@@ -599,6 +587,13 @@ async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
     let tailscale_socket = tls::resolve_tailscale_socket(args.tailscale_socket.as_deref());
     let (listener, local_addr) = bind_tcp_listener(bind_addr).await?;
     let sealed = prepare_sealed_resources(&paths, args.tls, bind_addr.ip()).await?;
+    let (store, status) = match open_store_with_status(&paths.data_dir) {
+        Ok(opened) => opened,
+        Err(err) => {
+            sealed.guest_credentials.shutdown().await;
+            return Err(err);
+        }
+    };
     let shutdown = CancellationToken::new();
     let shutdown_runner = Arc::new(OnceLock::<Arc<ManagerRunner>>::new());
     let shutdown_watcher = spawn_shutdown_watcher(
@@ -619,6 +614,8 @@ async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
         tailscale_socket,
         server_lock,
         control_socket,
+        store,
+        status,
         sealed,
         shutdown,
         shutdown_runner,
@@ -649,16 +646,12 @@ async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), Se
         }
     };
     let prebound_vm_bridge =
-        if args.tls && hello.vm_bridge_addr.is_none() && needs_default_vm_bridge() {
-            match VmBridgeListener::bind(&paths.data_dir).map_err(ServerError::VmBridge) {
-                Ok(bridge) => Some(bridge),
-                Err(err) => {
-                    session.send_failed(format_error_chain(&err)).await;
-                    return Err(err);
-                }
+        match prebind_handoff_vm_bridge(args.tls, hello.vm_bridge_addr, &paths.data_dir) {
+            Ok(bridge) => bridge,
+            Err(err) => {
+                session.send_failed(format_error_chain(&err)).await;
+                return Err(err);
             }
-        } else {
-            None
         };
 
     let sealed =
@@ -705,6 +698,15 @@ async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), Se
         }
     };
 
+    let (store, status, shutdown_watcher) = open_handoff_store_or_cleanup(
+        &paths.data_dir,
+        &mut session,
+        &shutdown,
+        &sealed.guest_credentials,
+        shutdown_watcher,
+    )
+    .await?;
+
     unseal_and_serve(UnsealInputs {
         paths,
         run_dir,
@@ -716,6 +718,8 @@ async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), Se
         tailscale_socket,
         server_lock: received.server_lock,
         control_socket: received.control_socket,
+        store,
+        status,
         sealed,
         shutdown,
         shutdown_runner,
@@ -738,6 +742,39 @@ struct ReceivedHandoffResources {
     inherited_opening_tabs: Vec<TabId>,
     inherited_opening_scratch_dirs: Vec<PathBuf>,
     handoff_started_at_ms: Option<i64>,
+}
+
+fn prebind_handoff_vm_bridge(
+    tls_enabled: bool,
+    old_vm_bridge_addr: Option<SocketAddr>,
+    data_dir: &Path,
+) -> Result<Option<VmBridgeListener>, ServerError> {
+    if tls_enabled && old_vm_bridge_addr.is_none() && needs_default_vm_bridge() {
+        VmBridgeListener::bind(data_dir)
+            .map(Some)
+            .map_err(ServerError::VmBridge)
+    } else {
+        Ok(None)
+    }
+}
+
+async fn open_handoff_store_or_cleanup(
+    data_dir: &Path,
+    session: &mut HandoffChildSession,
+    shutdown: &CancellationToken,
+    guest_credentials: &GuestCredentials,
+    shutdown_watcher: task::JoinHandle<()>,
+) -> Result<(Arc<SqliteStore>, StoreStatus, task::JoinHandle<()>), ServerError> {
+    match open_store_with_status(data_dir) {
+        Ok((store, status)) => Ok((store, status, shutdown_watcher)),
+        Err(err) => {
+            shutdown.cancel();
+            guest_credentials.shutdown().await;
+            join_background_task(shutdown_watcher, "shutdown signal watcher").await;
+            session.send_failed(format_error_chain(&err)).await;
+            Err(err)
+        }
+    }
 }
 
 async fn receive_handoff_hello(
@@ -918,6 +955,8 @@ struct UnsealInputs {
     tailscale_socket: tls::TailscaleSocketConfig,
     server_lock: ServerLock,
     control_socket: ControlSocket,
+    store: Arc<SqliteStore>,
+    status: StoreStatus,
     sealed: SealedResources,
     shutdown: CancellationToken,
     shutdown_runner: Arc<OnceLock<Arc<ManagerRunner>>>,
@@ -973,7 +1012,7 @@ async fn unseal_and_serve(inputs: UnsealInputs) -> Result<(), ServerError> {
         inputs.local_addr,
         tls_enabled,
         &inputs.paths.data_dir,
-        &inputs.sealed.store,
+        &inputs.store,
         inputs.sealed.guest_credentials,
         inputs.sealed.mcp_signing_key,
         inputs.prepared_vm_bridge,
@@ -994,7 +1033,7 @@ async fn unseal_and_serve(inputs: UnsealInputs) -> Result<(), ServerError> {
     let component_rollouts = build_component_rollouts(&inputs.sealed.daemon);
     let initialized = initialize_runtime(StartupRuntimeInputs {
         paths: inputs.paths,
-        store: inputs.sealed.store,
+        store: inputs.store,
         harnesses: inputs.sealed.harnesses,
         local_attachments: inputs.sealed.local_attachments,
         manager_attachments: inputs.sealed.manager_attachments,
@@ -1049,7 +1088,7 @@ async fn unseal_and_serve(inputs: UnsealInputs) -> Result<(), ServerError> {
         inputs.sealed.tls_config,
         inputs.tailscale_socket,
         &context,
-        inputs.sealed.status,
+        inputs.status,
         lifecycle,
     )
     .await

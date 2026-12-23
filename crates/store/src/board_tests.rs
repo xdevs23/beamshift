@@ -1924,17 +1924,45 @@ fn migration_31_defaults_existing_tasks_to_todo_and_enforces_check() -> Result<(
     assert_eq!(loaded.task_type, TaskType::Todo);
 
     let invalid_insert = store.transact(|tx| {
+        let entry_row_id: i64 = tx
+            .query_row(
+                "SELECT MIN(row_id) FROM board_entries WHERE project_id = 'proj-m31';",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "find_entry_row_id_for_task_type_check",
+                source,
+            })?;
+        let inserted_fact = tx
+            .execute(
+                "INSERT INTO board_entry_facts
+                    (entry_row_id, fact_index, fact_kind, entity_kind, entity_id)
+                 VALUES (?1, 99, 'task_type', 'task', 41);",
+                params![entry_row_id],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "insert_parent_fact_for_task_type_check",
+                source,
+            })?;
+        assert_eq!(inserted_fact, 1);
         tx.execute(
             "INSERT INTO board_fact_task_type (entry_row_id, fact_index, task_id, task_type)
-             VALUES (1, 99, 41, 'invalid_kind');",
-            [],
+             VALUES (?1, 99, 41, 'invalid_kind');",
+            params![entry_row_id],
         )
         .map_err(|source| StoreError::Query {
             operation: "invalid_task_type_insert",
             source,
         })
     });
-    assert!(invalid_insert.is_err());
+    assert!(matches!(
+        invalid_insert,
+        Err(StoreError::Query {
+            source: rusqlite::Error::SqliteFailure(err, _),
+            ..
+        }) if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+    ));
 
     let updated = store.update_task(
         TaskId::new(41),

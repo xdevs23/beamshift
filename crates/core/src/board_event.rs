@@ -171,6 +171,16 @@ impl BoardEventActor {
     }
 
     #[must_use]
+    pub fn agent(label: impl Into<String>) -> Self {
+        Self {
+            kind: AuthorKind::Agent,
+            label: label.into(),
+            subject: None,
+            link_id: None,
+        }
+    }
+
+    #[must_use]
     pub fn from_author(author: &BoardAuthor, subject: Option<String>) -> Self {
         Self {
             kind: author.kind(),

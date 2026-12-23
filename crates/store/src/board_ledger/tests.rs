@@ -338,6 +338,10 @@ fn populate_rich_task_mutations_and_relations(
                     task_id: ids.older_task,
                     parent_task_id: Some(ids.parent),
                 },
+                BoardFact::TaskStoredStatus {
+                    task_id: ids.older_task,
+                    status: None,
+                },
                 BoardFact::TaskParent {
                     task_id: ids.sub_c,
                     parent_task_id: None,
@@ -1904,5 +1908,681 @@ fn migration_v47_migrates_legacy_board_data_cursors_and_drops_legacy_tables()
         None,
     )?;
     assert!(next_task.id.as_i64() > 250);
+    assert_eq!(store.board_legacy_cursor_ceiling()?, 9);
+    assert!(board.latest_cursor > 9);
     Ok(())
+}
+
+fn seed_v47_unread_pm_and_actors_db(db_path: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    let mut conn = Connection::open(db_path)?;
+    configure_connection(&conn)?;
+    let registry = build_permission_registry()?;
+    let pre_v47: Vec<Migration> = migrations::MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|migration| migration.version < SchemaVersion::new(47))
+        .collect();
+    apply_migrations(&mut conn, &pre_v47, &registry)?;
+
+    let stmts = [
+        "INSERT INTO projects (id, name, root_path, source_kind, created_at, updated_at)
+         VALUES ('proj-pm', 'PM Unread', '/tmp/proj-pm', 'local', 100, 100);",
+        "INSERT INTO roles (id, name, immutable, created_at, updated_at)
+         VALUES (80, 'pm-role', 0, 100, 100);",
+        "INSERT INTO access_links
+            (id, role_id, token_hash, label, single_use, created_at)
+         VALUES (81, 80, 'hash-pm-link', 'Owner Link', 0, 100);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+             created_at, board_notifications_enabled, board_notifications_cursor,
+             conversation_kind, owner_conversation_id)
+         VALUES (50, 'proj-pm', NULL, 0, 0, 110, 0, 200, 'manager', NULL);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+             created_at, board_notifications_enabled, board_notifications_cursor,
+             conversation_kind, owner_conversation_id)
+         VALUES (51, 'proj-pm', NULL, 0, 0, 111, 1, 102, 'manager', NULL);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+             created_at, board_notifications_enabled, board_notifications_cursor,
+             conversation_kind, owner_conversation_id)
+         VALUES (52, 'proj-pm', NULL, 0, 0, 112, 0, 105, 'manager', NULL);",
+        "INSERT INTO milestones (id, project_id, title, description, created_at, updated_at)
+         VALUES (1, 'proj-pm', 'M1', 'Desc', 200, 200);",
+        "INSERT INTO tasks
+            (id, project_id, parent_task_id, milestone_id, title, description, status,
+             track, task_type, actor_link_id, created_at, updated_at)
+         VALUES (10, 'proj-pm', NULL, 1, 'Baseline Task', 'Body', 'in_progress',
+                 'manual', 'feature', 81, 210, 210);",
+        "INSERT INTO tasks
+            (id, project_id, parent_task_id, milestone_id, title, description, status,
+             track, task_type, actor_link_id, created_at, updated_at)
+         VALUES (11, 'proj-pm', NULL, 1, 'Unread Task', 'Body', 'ready',
+                 'manual', 'bug', NULL, 230, 230);",
+        "INSERT INTO board_events
+            (seq, project_id, milestone_id, kind, actor_kind, actor_label, actor_subject, summary, created_at)
+         VALUES (101, 'proj-pm', 1, 'milestone_created', 'agent', 'Planner', 'manager:50', 'Created M1', 200);",
+        "INSERT INTO board_events
+            (seq, project_id, task_id, kind, actor_kind, actor_label, actor_link_id, summary, created_at)
+         VALUES (102, 'proj-pm', 10, 'task_created', 'user', 'User', 81, 'Created #10', 210);",
+        "INSERT INTO board_events
+            (seq, project_id, task_id, kind, actor_kind, actor_label, actor_subject, summary, created_at)
+         VALUES (103, 'proj-pm', 10, 'draft_attached', 'agent', 'Designer', 'vm:des-1', 'Attached Mockup', 220);",
+        "INSERT INTO board_events
+            (seq, project_id, task_id, kind, actor_kind, actor_label, actor_subject, summary, created_at)
+         VALUES (104, 'proj-pm', 11, 'task_created', 'agent', 'Builder', 'vm:bld-1', 'Created #11', 230);",
+        "INSERT INTO board_events
+            (seq, project_id, task_id, kind, actor_kind, actor_label, actor_link_id, summary, created_at)
+         VALUES (105, 'proj-pm', 10, 'draft_decided', 'user', 'User', 81, 'Rejected Mockup', 240);",
+        "INSERT INTO board_events
+            (seq, project_id, task_id, kind, actor_kind, actor_label, actor_subject, summary, created_at)
+         VALUES (106, 'proj-pm', 10, 'request_created', 'agent', 'Worker', 'vm:wrk-1', 'Opened request: Use WAL?', 225);",
+        "INSERT INTO board_events
+            (seq, project_id, task_id, kind, actor_kind, actor_label, actor_link_id, summary, created_at)
+         VALUES (107, 'proj-pm', 10, 'request_answered', 'user', 'User', 81, 'Answered request: Yes please', 250);",
+        "INSERT INTO board_drafts
+            (id, project_id, task_id, milestone_id, kind, title, file_path, stored_file,
+             author, status, feedback, created_at, updated_at, decided_at,
+             last_touched_conversation_id, pending_rejection_event_seq)
+         VALUES (20, 'proj-pm', 10, NULL, 'design', 'Mockup', 'mock.html', NULL,
+                 'Designer', 'rejected', 'Adjust padding', 220, 240, 240, 51, 105);",
+        "INSERT INTO task_requests
+            (id, task_id, question, status, answer, author_kind, author_label,
+             created_at, updated_at, resolved_at)
+         VALUES (30, 10, 'Use WAL?', 'answered', 'Yes please', 'agent', 'Worker',
+                 225, 250, 250);",
+        "UPDATE sqlite_sequence SET seq = 200 WHERE name = 'board_events';",
+    ];
+    for sql in stmts {
+        assert_eq!(conn.execute(sql, [])?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_v47_preserves_unread_pm_events_real_actors_and_sequence_floor()
+-> Result<(), Box<dyn Error>> {
+    use beamshift_core::board_event::BoardEventKind;
+
+    let dir = TempStoreDir::new("v47-unread-and-actors")?;
+    seed_v47_unread_pm_and_actors_db(&dir.path.join(crate::DATABASE_FILENAME))?;
+
+    let store = SqliteStore::open(&dir.path)?;
+    let proj = ProjectId::new("proj-pm");
+    assert_eq!(store.board_legacy_cursor_ceiling()?, 200);
+
+    let all_entries = store.read_all_entries(&proj)?;
+    assert!(!all_entries.is_empty());
+    assert!(all_entries.iter().all(|entry| entry.row_id.as_i64() > 200));
+
+    let all_events = store.list_board_events_since(&proj, 0, 100)?;
+    let ms_created = all_events
+        .iter()
+        .find(|ev| ev.kind == BoardEventKind::MilestoneCreated)
+        .ok_or("missing milestone created event")?;
+    assert_eq!(ms_created.actor_kind, AuthorKind::Agent);
+    assert_eq!(ms_created.actor_label, "Planner");
+    assert_eq!(ms_created.actor_subject.as_deref(), Some("manager:50"));
+
+    let req_created = all_events
+        .iter()
+        .find(|ev| ev.kind == BoardEventKind::RequestCreated)
+        .ok_or("missing request created event")?;
+    assert_eq!(req_created.actor_kind, AuthorKind::Agent);
+    assert_eq!(req_created.actor_label, "Worker");
+    assert_eq!(req_created.actor_subject.as_deref(), Some("vm:wrk-1"));
+
+    let req_answered = all_events
+        .iter()
+        .find(|ev| ev.kind == BoardEventKind::RequestAnswered)
+        .ok_or("missing request answered event")?;
+    assert_eq!(req_answered.actor_kind, AuthorKind::User);
+    assert_eq!(req_answered.actor_label, "User");
+    assert_eq!(req_answered.actor_link_id, Some(AccessLinkId::new(81)?));
+
+    let draft_attached = all_events
+        .iter()
+        .find(|ev| ev.kind == BoardEventKind::DraftAttached)
+        .ok_or("missing draft attached event")?;
+    assert_eq!(draft_attached.actor_kind, AuthorKind::Agent);
+    assert_eq!(draft_attached.actor_label, "Designer");
+
+    let draft_decided = all_events
+        .iter()
+        .find(|ev| ev.kind == BoardEventKind::DraftDecided)
+        .ok_or("missing draft decided event")?;
+    assert_eq!(draft_decided.actor_kind, AuthorKind::User);
+    assert_eq!(draft_decided.actor_link_id, Some(AccessLinkId::new(81)?));
+
+    let caught_up = store
+        .get_conversation(ConversationId::new(50))?
+        .ok_or("missing conv 50")?;
+    assert_eq!(
+        caught_up.board_notifications_cursor,
+        store.latest_board_event_cursor(&proj)?
+    );
+    assert!(
+        store
+            .list_board_events_since(&proj, caught_up.board_notifications_cursor, 50)?
+            .is_empty()
+    );
+
+    let behind_early = store
+        .get_conversation(ConversationId::new(51))?
+        .ok_or("missing conv 51")?;
+    assert!(behind_early.board_notifications_cursor > 200);
+    let unread_early =
+        store.list_board_events_since(&proj, behind_early.board_notifications_cursor, 50)?;
+    let unread_early_kinds: Vec<BoardEventKind> = unread_early.iter().map(|ev| ev.kind).collect();
+    assert_eq!(
+        unread_early_kinds,
+        vec![
+            BoardEventKind::DraftAttached,
+            BoardEventKind::TaskCreated,
+            BoardEventKind::DraftDecided,
+            BoardEventKind::RequestCreated,
+            BoardEventKind::RequestAnswered,
+        ]
+    );
+    assert_eq!(unread_early[1].task_id, Some(TaskId::new(11)));
+    assert_eq!(unread_early[1].actor_label, "Builder");
+
+    let behind_mid = store
+        .get_conversation(ConversationId::new(52))?
+        .ok_or("missing conv 52")?;
+    let unread_mid =
+        store.list_board_events_since(&proj, behind_mid.board_notifications_cursor, 50)?;
+    let unread_mid_kinds: Vec<BoardEventKind> = unread_mid.iter().map(|ev| ev.kind).collect();
+    assert_eq!(
+        unread_mid_kinds,
+        vec![
+            BoardEventKind::RequestCreated,
+            BoardEventKind::RequestAnswered,
+        ]
+    );
+    Ok(())
+}
+
+fn assert_invalid_attachment_storage_names_rejected(store: &SqliteStore) {
+    for bad_storage_name in ["", "a/b.png", "a\\b.png", ".", ".."] {
+        let bad_name = bad_storage_name.to_owned();
+        let res = store.transact(move |tx| {
+            let entry_row_id: i64 = tx
+                .query_row("SELECT MAX(row_id) FROM board_entries;", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|source| StoreError::Query {
+                    operation: "read entry_row_id",
+                    source,
+                })?;
+            assert_eq!(
+                tx.execute(
+                    "INSERT INTO board_entry_facts
+                        (entry_row_id, fact_index, fact_kind, entity_kind, entity_id)
+                     VALUES (?1, 90, 'comment_block', 'task_comment', 1);",
+                    params![entry_row_id],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "insert fact spine",
+                    source,
+                })?,
+                1
+            );
+            assert_eq!(
+                tx.execute(
+                    "INSERT INTO board_fact_comment_block
+                        (entry_row_id, fact_index, comment_id, position, kind)
+                     VALUES (?1, 90, 1, 9, 'attachment');",
+                    params![entry_row_id],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "insert comment block",
+                    source,
+                })?,
+                1
+            );
+            tx.execute(
+                "INSERT INTO board_fact_comment_block_attachment
+                    (entry_row_id, fact_index, attachment_id, storage_name, display_name, media_type, size_bytes)
+                 VALUES (?1, 90, 'att-bad-name', ?2, 'x.png', 'image/png', 10);",
+                params![entry_row_id, bad_name],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "insert bad storage_name",
+                source,
+            })
+        });
+        assert!(matches!(
+            res,
+            Err(StoreError::Query {
+                source: rusqlite::Error::SqliteFailure(err, _),
+                ..
+            }) if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+        ));
+    }
+}
+
+fn assert_invalid_draft_stored_files_rejected(store: &SqliteStore) {
+    let overlong = format!("{}.html", "a".repeat(125));
+    let bad_stored_files = [
+        "",
+        "   ",
+        "dir/file.html",
+        "dir\\file.html",
+        "..",
+        &overlong,
+    ];
+    for bad_file in bad_stored_files {
+        let bad_value = bad_file.to_owned();
+        let res = store.transact(move |tx| {
+            let entry_row_id: i64 = tx
+                .query_row("SELECT MAX(row_id) FROM board_entries;", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|source| StoreError::Query {
+                    operation: "read entry_row_id",
+                    source,
+                })?;
+            assert_eq!(
+                tx.execute(
+                    "INSERT INTO board_entry_facts
+                        (entry_row_id, fact_index, fact_kind, entity_kind, entity_id)
+                     VALUES (?1, 91, 'draft_stored_file', 'draft', 1);",
+                    params![entry_row_id],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "insert draft_stored_file spine",
+                    source,
+                })?,
+                1
+            );
+            tx.execute(
+                "INSERT INTO board_fact_draft_stored_file
+                    (entry_row_id, fact_index, draft_id, stored_file)
+                 VALUES (?1, 91, 1, ?2);",
+                params![entry_row_id, bad_value],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "insert bad draft_stored_file",
+                source,
+            })
+        });
+        assert!(matches!(
+            res,
+            Err(StoreError::Query {
+                source: rusqlite::Error::SqliteFailure(err, _),
+                ..
+            }) if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+        ));
+    }
+}
+
+#[test]
+fn board_fact_attachment_and_draft_stored_file_constraints_enforced() -> Result<(), Box<dyn Error>>
+{
+    use beamshift_core::board_comment::NewTaskComment;
+
+    let dir = TempStoreDir::new("fact-constraints")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let proj = create_test_project(&store, "proj-guards")?;
+    let task = store.create_task(
+        &NewTask {
+            project_id: proj,
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Guard target"),
+            description: String::new(),
+            status: None,
+            track: None,
+            task_type: None,
+        },
+        None,
+    )?;
+
+    let first_comment = store.create_task_comment(
+        task.id,
+        &NewTaskComment::from_parts(
+            None,
+            BoardAuthor::user(),
+            None,
+            vec![(
+                CommentAttachmentId::new("att-unique-1"),
+                StoredAttachment {
+                    storage_name: String::from("valid.png"),
+                    display_name: String::from("valid.png"),
+                    media_type: String::from("image/png"),
+                    size_bytes: 128,
+                },
+            )],
+        )?,
+        None,
+    )?;
+    assert!(first_comment.id.as_i64() > 0);
+
+    let duplicate_att = store.create_task_comment(
+        task.id,
+        &NewTaskComment::from_parts(
+            None,
+            BoardAuthor::user(),
+            None,
+            vec![(
+                CommentAttachmentId::new("att-unique-1"),
+                StoredAttachment {
+                    storage_name: String::from("other.png"),
+                    display_name: String::from("other.png"),
+                    media_type: String::from("image/png"),
+                    size_bytes: 64,
+                },
+            )],
+        )?,
+        None,
+    );
+    assert!(matches!(
+        duplicate_att,
+        Err(StoreError::Query {
+            source: rusqlite::Error::SqliteFailure(err, _),
+            ..
+        }) if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+    ));
+
+    assert_invalid_attachment_storage_names_rejected(&store);
+    assert_invalid_draft_stored_files_rejected(&store);
+    Ok(())
+}
+
+#[test]
+fn bookkeeping_entries_use_non_user_automated_actor() -> Result<(), Box<dyn Error>> {
+    use beamshift_core::board_draft::{DraftDecision, NewBoardDraft, PendingDraftRejectionRef};
+    use beamshift_core::ledger::{
+        BlockPayload, BoardNotificationAppendOutcome, BoardNotificationCursorUpdate, NewBlock,
+    };
+
+    let dir = TempStoreDir::new("bookkeeping-actor")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let proj_a = create_test_project(&store, "proj-book-a")?;
+    let proj_b = create_test_project(&store, "proj-book-b")?;
+
+    let conv_a = store.create_conversation(&proj_a)?;
+    let conv_b = store.create_conversation(&proj_a)?;
+    let task = store.create_task(
+        &NewTask {
+            project_id: proj_a.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Draft task"),
+            description: String::new(),
+            status: None,
+            track: None,
+            task_type: None,
+        },
+        None,
+    )?;
+
+    let draft_1 = store.create_board_draft(
+        DraftTarget::Task(task.id),
+        &NewBoardDraft::new(DraftKind::Design, "D1", "d1.html", "PM")?
+            .with_touched_conversation(conv_a.id),
+        &BoardEventActor::agent("PM"),
+    )?;
+    drop(store.decide_board_draft(
+        draft_1.id,
+        &DraftDecision::Reject {
+            feedback: String::from("Redo"),
+        },
+    )?);
+    let pending = store.list_pending_draft_rejections_for_conversation(conv_a.id)?;
+    assert_eq!(pending.len(), 1);
+    let append_outcome = store.try_append_board_notification(
+        conv_a.id,
+        BoardNotificationCursorUpdate::Unchanged,
+        &[PendingDraftRejectionRef {
+            draft_id: pending[0].draft.id,
+            event_seq: pending[0].event_seq,
+        }],
+        &NewBlock::visible(BlockPayload::BoardNotification {
+            from_cursor: 0,
+            to_cursor: pending[0].event_seq,
+            event_count: 1,
+            markdown: String::from("Rejected"),
+            delivered_at: 1_000,
+        }),
+        false,
+    )?;
+    assert!(matches!(
+        append_outcome,
+        BoardNotificationAppendOutcome::Appended(_)
+    ));
+
+    let entries_after_delivery = store.read_all_entries(&proj_a)?;
+    let delivery_clear = entries_after_delivery
+        .last()
+        .ok_or("missing delivery bookkeeping entry")?;
+    assert_eq!(delivery_clear.actor.kind, AuthorKind::Agent);
+    assert_eq!(delivery_clear.actor.label, "Beamshift");
+
+    let _draft_2 = store.create_board_draft(
+        DraftTarget::Task(task.id),
+        &NewBoardDraft::new(DraftKind::Technical, "D2", "d2.md", "PM")?
+            .with_touched_conversation(conv_b.id),
+        &BoardEventActor::agent("PM"),
+    )?;
+    let _moved = store.move_conversation(&proj_a, conv_b.id, &proj_b)?;
+    let entries_after_move = store.read_all_entries(&proj_a)?;
+    let move_clear = entries_after_move
+        .last()
+        .ok_or("missing move bookkeeping entry")?;
+    assert_eq!(move_clear.actor.kind, AuthorKind::Agent);
+    assert_eq!(move_clear.actor.label, "Beamshift");
+
+    assert!(store.delete_conversation(&proj_a, conv_a.id)?);
+    let entries_after_delete = store.read_all_entries(&proj_a)?;
+    let delete_clear = entries_after_delete
+        .last()
+        .ok_or("missing delete bookkeeping entry")?;
+    assert_eq!(delete_clear.actor.kind, AuthorKind::Agent);
+    assert_eq!(delete_clear.actor.label, "Beamshift");
+    Ok(())
+}
+
+fn assert_cache_external_writes_and_events(
+    store: &SqliteStore,
+    cache: &super::BoardFoldCache,
+    conn_1: &mut Connection,
+    conn_2: &mut Connection,
+    proj_a: &ProjectId,
+    proj_b: &ProjectId,
+    initial_alpha: &std::sync::Arc<BoardFold>,
+) -> Result<(), Box<dyn Error>> {
+    use std::sync::Arc;
+
+    use beamshift_core::board_event::BoardEventKind;
+
+    use super::write::append_entry_in_tx;
+
+    {
+        let tx2 = conn_2.transaction()?;
+        let t_ext = TaskId::new(4);
+        let ext_entry = NewBoardEntry::new(
+            proj_a.clone(),
+            BoardEventActor::agent("Ext"),
+            130,
+            task_creation_facts(t_ext, "External", None, None, Some(TaskStatus::InProgress)),
+        )?;
+        drop(append_entry_in_tx(&tx2, &ext_entry, None)?);
+        tx2.commit()?;
+    }
+    {
+        let tx = conn_1.transaction()?;
+        let alpha_after_ext = cache.sync_fold_in_tx(&tx, proj_a)?;
+        assert_eq!(alpha_after_ext.visible_tasks().len(), 2);
+        assert!(!Arc::ptr_eq(initial_alpha, &alpha_after_ext));
+
+        let all_events = cache.list_events_since_in_tx(&tx, proj_a, 0, 10)?;
+        assert_eq!(all_events.len(), 2);
+        assert_eq!(all_events[0].kind, BoardEventKind::TaskCreated);
+        assert_eq!(all_events[1].actor_label, "Ext");
+        let page_1 = cache.list_events_since_in_tx(&tx, proj_a, 0, 1)?;
+        assert_eq!(page_1, vec![all_events[0].clone()]);
+        let page_2 = cache.list_events_since_in_tx(&tx, proj_a, page_1[0].seq, 10)?;
+        assert_eq!(page_2, vec![all_events[1].clone()]);
+        let empty = cache.list_events_since_in_tx(&tx, proj_a, all_events[1].seq, 10)?;
+        assert!(empty.is_empty());
+
+        let entries = store.read_all_entries(proj_a)?;
+        let derived = derive_board_events_since(proj_a.clone(), &entries, BoardRowId::ZERO, 10)?;
+        assert_eq!(all_events, derived);
+    }
+
+    {
+        let tx2 = conn_2.transaction()?;
+        assert_eq!(
+            tx2.execute(
+                "DELETE FROM projects WHERE id = ?1;",
+                params![proj_b.as_str()]
+            )?,
+            1
+        );
+        tx2.commit()?;
+    }
+    {
+        let tx = conn_1.transaction()?;
+        let beta_deleted = cache.sync_fold_in_tx(&tx, proj_b)?;
+        assert!(beta_deleted.visible_tasks().is_empty());
+        assert_eq!(beta_deleted.latest_row_id(), BoardRowId::ZERO);
+    }
+    Ok(())
+}
+
+fn assert_cache_rollback_and_race(
+    cache: &super::BoardFoldCache,
+    conn_1: &mut Connection,
+    proj_a: &ProjectId,
+    proj_b: &ProjectId,
+    initial_beta: &std::sync::Arc<BoardFold>,
+) -> Result<(), Box<dyn Error>> {
+    use std::sync::Arc;
+
+    use super::write::append_entry_in_tx;
+
+    {
+        let tx = conn_1.transaction()?;
+        let rollback_entry = NewBoardEntry::new(
+            proj_a.clone(),
+            BoardEventActor::user(),
+            110,
+            task_creation_facts(
+                TaskId::new(99),
+                "Rolled Back",
+                None,
+                None,
+                Some(TaskStatus::Recorded),
+            ),
+        )?;
+        drop(append_entry_in_tx(&tx, &rollback_entry, None)?);
+        tx.rollback()?;
+    }
+    {
+        let tx = conn_1.transaction()?;
+        let alpha_after_rollback = cache.sync_fold_in_tx(&tx, proj_a)?;
+        assert_eq!(alpha_after_rollback.visible_tasks().len(), 1);
+        assert!(alpha_after_rollback.visible_task(TaskId::new(99)).is_none());
+    }
+
+    {
+        let tx = conn_1.transaction()?;
+        let mut stale_working = cache.checkout_mutable_in_tx(&tx, proj_a)?;
+        let t_race = TaskId::new(3);
+        let race_entry = NewBoardEntry::new(
+            proj_a.clone(),
+            BoardEventActor::user(),
+            120,
+            task_creation_facts(t_race, "Race Task", None, None, Some(TaskStatus::Ready)),
+        )?;
+        if let BoardLedgerAppendResult::Appended(committed) =
+            append_entry_in_tx(&tx, &race_entry, Some(stale_working.fold().latest_row_id()))?
+        {
+            stale_working.apply_entry(&committed)?;
+        }
+        tx.rollback()?;
+        cache.invalidate_project(proj_a);
+        cache.record_committed(proj_a, stale_working);
+
+        let tx_verify = conn_1.transaction()?;
+        let alpha_after_race = cache.sync_fold_in_tx(&tx_verify, proj_a)?;
+        assert_eq!(alpha_after_race.visible_tasks().len(), 1);
+        assert!(alpha_after_race.visible_task(t_race).is_none());
+        let beta_after_race = cache.sync_fold_in_tx(&tx_verify, proj_b)?;
+        assert!(Arc::ptr_eq(initial_beta, &beta_after_race));
+    }
+    Ok(())
+}
+
+#[test]
+fn board_fold_cache_handles_external_writes_rollbacks_races_multi_project_and_events()
+-> Result<(), Box<dyn Error>> {
+    use std::sync::Arc;
+
+    use super::BoardFoldCache;
+    use super::write::append_entry_in_tx;
+
+    let dir = TempStoreDir::new("fold-cache-direct")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let proj_a = create_test_project(&store, "proj-cache-a")?;
+    let proj_b = create_test_project(&store, "proj-cache-b")?;
+
+    let mut conn_1 = Connection::open(store.path())?;
+    configure_connection(&conn_1)?;
+    let mut conn_2 = Connection::open(store.path())?;
+    configure_connection(&conn_2)?;
+
+    let cache = BoardFoldCache::new();
+
+    {
+        let tx = conn_1.transaction()?;
+        let entry = NewBoardEntry::new(
+            proj_a.clone(),
+            BoardEventActor::user(),
+            100,
+            task_creation_facts(TaskId::new(1), "Alpha", None, None, Some(TaskStatus::Ready)),
+        )?;
+        drop(append_entry_in_tx(&tx, &entry, None)?);
+        let entry_b = NewBoardEntry::new(
+            proj_b.clone(),
+            BoardEventActor::user(),
+            105,
+            task_creation_facts(
+                TaskId::new(2),
+                "Beta",
+                None,
+                None,
+                Some(TaskStatus::InProgress),
+            ),
+        )?;
+        drop(append_entry_in_tx(&tx, &entry_b, None)?);
+        tx.commit()?;
+    }
+
+    let (initial_alpha, initial_beta) = {
+        let tx = conn_1.transaction()?;
+        let alpha_fold = cache.sync_fold_in_tx(&tx, &proj_a)?;
+        let alpha_hit = cache.sync_fold_in_tx(&tx, &proj_a)?;
+        assert!(Arc::ptr_eq(&alpha_fold, &alpha_hit));
+        let beta_fold = cache.sync_fold_in_tx(&tx, &proj_b)?;
+        let beta_hit = cache.sync_fold_in_tx(&tx, &proj_b)?;
+        assert!(Arc::ptr_eq(&beta_fold, &beta_hit));
+        (alpha_fold, beta_fold)
+    };
+    assert_eq!(initial_alpha.visible_tasks()[0].title, "Alpha");
+    assert_eq!(initial_beta.visible_tasks()[0].title, "Beta");
+
+    assert_cache_rollback_and_race(&cache, &mut conn_1, &proj_a, &proj_b, &initial_beta)?;
+    assert_cache_external_writes_and_events(
+        &store,
+        &cache,
+        &mut conn_1,
+        &mut conn_2,
+        &proj_a,
+        &proj_b,
+        &initial_alpha,
+    )
 }

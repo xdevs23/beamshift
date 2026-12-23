@@ -37,6 +37,24 @@ pub(crate) fn query_board_changes_page(
         });
     };
 
+    let legacy_cursor_ceiling = store.board_legacy_cursor_ceiling()?;
+    if after > 0 && after <= legacy_cursor_ceiling {
+        return Ok(BoardChangesPage {
+            status: BoardChangesStatus::Bootstrap,
+            from_cursor: Some(after),
+            next_cursor: latest_cursor,
+            latest_cursor,
+            returned_count: 0,
+            has_more: false,
+            remaining_count: 0,
+            filtered_out_count: 0,
+            summary: format!(
+                "Cursor #{after} predates the board ledger migration and was reset to #{latest_cursor}. No baseline rows were replayed. Pass after_cursor: {latest_cursor} on your next call to fetch new board changes."
+            ),
+            events: Vec::new(),
+        });
+    }
+
     if after >= latest_cursor {
         return Ok(BoardChangesPage {
             status: BoardChangesStatus::UpToDate,

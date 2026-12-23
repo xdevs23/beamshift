@@ -342,12 +342,18 @@ async fn run_control_server(
                             }
                             continue;
                         }
+                        let mut decision_rx = request.decision_rx;
                         let decision = tokio::select! {
+                            biased;
+                            decision = &mut decision_rx => decision.unwrap_or(ListenerHandoffDecision::Resume),
                             () = shutdown.cancelled() => {
-                                drop(paused);
+                                if matches!(decision_rx.try_recv(), Ok(ListenerHandoffDecision::Commit)) {
+                                    paused.commit();
+                                } else {
+                                    drop(paused);
+                                }
                                 break;
                             }
-                            decision = request.decision_rx => decision.unwrap_or(ListenerHandoffDecision::Resume),
                         };
                         match decision {
                             ListenerHandoffDecision::Commit => {

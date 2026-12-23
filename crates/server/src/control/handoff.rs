@@ -251,12 +251,18 @@ pub async fn handle_tcp_pause_request(
                 );
                 return resume_std_tcp_listener(std_listener, label);
             }
+            let mut decision_rx = request.decision_rx;
             let decision = tokio::select! {
+                biased;
+                decision = &mut decision_rx => decision.unwrap_or(ListenerHandoffDecision::Resume),
                 () = shutdown.cancelled() => {
                     drop(std_listener);
-                    return TcpPauseOutcome::Stopped;
+                    return if matches!(decision_rx.try_recv(), Ok(ListenerHandoffDecision::Commit)) {
+                        TcpPauseOutcome::Committed
+                    } else {
+                        TcpPauseOutcome::Stopped
+                    };
                 }
-                decision = request.decision_rx => decision.unwrap_or(ListenerHandoffDecision::Resume),
             };
             match decision {
                 ListenerHandoffDecision::Commit => {
@@ -275,9 +281,17 @@ pub async fn handle_tcp_pause_request(
                 );
                 return rebind_tcp_listener(bound_addr, label).await;
             }
+            let mut decision_rx = request.decision_rx;
             let decision = tokio::select! {
-                () = shutdown.cancelled() => return TcpPauseOutcome::Stopped,
-                decision = request.decision_rx => decision.unwrap_or(ListenerHandoffDecision::Resume),
+                biased;
+                decision = &mut decision_rx => decision.unwrap_or(ListenerHandoffDecision::Resume),
+                () = shutdown.cancelled() => {
+                    return if matches!(decision_rx.try_recv(), Ok(ListenerHandoffDecision::Commit)) {
+                        TcpPauseOutcome::Committed
+                    } else {
+                        TcpPauseOutcome::Stopped
+                    };
+                }
             };
             match decision {
                 ListenerHandoffDecision::Commit => TcpPauseOutcome::Committed,

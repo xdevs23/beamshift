@@ -16,16 +16,24 @@ struct PendingModelSwitch {
     config: ConversationConfig,
 }
 
+struct ExternalHandoffTarget {
+    block_id: BlockId,
+    created_at: i64,
+    previous: Option<ConversationConfig>,
+    next: ConversationConfig,
+}
+
 #[derive(Default)]
 pub(super) struct ModelSwitchTracker {
     committed: Option<ConversationConfig>,
     pending: Option<PendingModelSwitch>,
     saw_visible_block: bool,
     handoff_fold_index: Option<usize>,
+    external_handoff_target: Option<ExternalHandoffTarget>,
 }
 
 impl ModelSwitchTracker {
-    pub(super) fn from_seed(seed: &ModelSwitchSeed) -> Self {
+    pub(super) fn from_seed(seed: &ModelSwitchSeed, allow_external_handoff_fold: bool) -> Self {
         let committed = seed
             .committed
             .as_ref()
@@ -39,11 +47,30 @@ impl ModelSwitchTracker {
                 }
             })
         });
+        let external_handoff_target = if allow_external_handoff_fold {
+            seed.handoff_fold_target.as_ref().and_then(|target| {
+                let next =
+                    stored_config_to_conversation_config(target.switch_block.config.clone())?;
+                let previous = target
+                    .previous_config
+                    .as_ref()
+                    .and_then(|cfg| stored_config_to_conversation_config(cfg.clone()));
+                Some(ExternalHandoffTarget {
+                    block_id: target.switch_block.block_id,
+                    created_at: target.switch_block.created_at,
+                    previous,
+                    next,
+                })
+            })
+        } else {
+            None
+        };
         Self {
             committed,
             pending,
             saw_visible_block: seed.saw_visible_block,
             handoff_fold_index: None,
+            external_handoff_target,
         }
     }
 
@@ -64,14 +91,27 @@ impl ModelSwitchTracker {
         });
     }
 
+    pub(super) fn on_turn_retry(
+        &mut self,
+        catalog_models: &[CatalogModel],
+        out: &mut Vec<ManagerBlockDto>,
+    ) {
+        self.external_handoff_target = None;
+        if self.saw_visible_block {
+            self.flush_pending(catalog_models, out);
+        }
+    }
+
     pub(super) fn before_visible_dto(
         &mut self,
         payload: &ManagerBlockPayloadDto,
         catalog_models: &[CatalogModel],
         out: &mut Vec<ManagerBlockDto>,
+        updated_out: &mut Vec<ManagerBlockDto>,
     ) -> bool {
         self.saw_visible_block = true;
         if is_turn_trigger_payload(payload) {
+            self.external_handoff_target = None;
             self.flush_pending(catalog_models, out);
             return false;
         }
@@ -89,11 +129,24 @@ impl ModelSwitchTracker {
                 }) = out.get_mut(index)
             {
                 *compacted = true;
+                self.external_handoff_target = None;
+                return true;
+            }
+            if let Some(external) = self.external_handoff_target.take() {
+                updated_out.push(build_model_switch_dto(
+                    external.block_id,
+                    external.created_at,
+                    external.previous.as_ref(),
+                    &external.next,
+                    true,
+                    catalog_models,
+                ));
                 return true;
             }
             return false;
         }
         self.handoff_fold_index = None;
+        self.external_handoff_target = None;
         false
     }
 
@@ -107,6 +160,7 @@ impl ModelSwitchTracker {
             self.flush_pending(catalog_models, out);
         }
         self.handoff_fold_index = None;
+        self.external_handoff_target = None;
     }
 
     fn flush_pending(&mut self, catalog_models: &[CatalogModel], out: &mut Vec<ManagerBlockDto>) {
@@ -119,39 +173,53 @@ impl ModelSwitchTracker {
             None => true,
         };
         self.handoff_fold_index = if changed {
-            let (from_harness, from_model) = match &self.committed {
-                Some(prev) => (
-                    Some(prev.harness.clone()),
-                    Some(resolve_model_display_name(
-                        catalog_models,
-                        &prev.harness,
-                        &prev.model,
-                    )),
-                ),
-                None => (None, None),
-            };
-            let to_model = resolve_model_display_name(
-                catalog_models,
-                &next.config.harness,
-                &next.config.model,
-            );
             let index = out.len();
-            out.push(ManagerBlockDto {
-                id: next.block_id.as_i64(),
-                created_at: next.created_at,
-                payload: ManagerBlockPayloadDto::ModelSwitch {
-                    from_harness,
-                    from_model,
-                    to_harness: next.config.harness.clone(),
-                    to_model,
-                    compacted: false,
-                },
-            });
+            out.push(build_model_switch_dto(
+                next.block_id,
+                next.created_at,
+                self.committed.as_ref(),
+                &next.config,
+                false,
+                catalog_models,
+            ));
             Some(index)
         } else {
             None
         };
         self.committed = Some(next.config);
+    }
+}
+
+fn build_model_switch_dto(
+    block_id: BlockId,
+    created_at: i64,
+    previous: Option<&ConversationConfig>,
+    next: &ConversationConfig,
+    compacted: bool,
+    catalog_models: &[CatalogModel],
+) -> ManagerBlockDto {
+    let (from_harness, from_model) = match previous {
+        Some(prev) => (
+            Some(prev.harness.clone()),
+            Some(resolve_model_display_name(
+                catalog_models,
+                &prev.harness,
+                &prev.model,
+            )),
+        ),
+        None => (None, None),
+    };
+    let to_model = resolve_model_display_name(catalog_models, &next.harness, &next.model);
+    ManagerBlockDto {
+        id: block_id.as_i64(),
+        created_at,
+        payload: ManagerBlockPayloadDto::ModelSwitch {
+            from_harness,
+            from_model,
+            to_harness: next.harness.clone(),
+            to_model,
+            compacted,
+        },
     }
 }
 

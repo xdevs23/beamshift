@@ -13,6 +13,59 @@ const MAX_SCROLL_ENTRIES: usize = 64;
 const SCROLL_SAVE_DEBOUNCE_MS: u64 = 150;
 const REVERSE_PIN_THRESHOLD_PX: i32 = 48;
 const MAX_RESTORE_ATTEMPTS: u8 = 4;
+pub const MAX_AUTO_RESTORE_PAGES: u8 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollRestoreAxis {
+    Forward,
+    Reverse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeepRestorePageStatus {
+    Idle,
+    Loading,
+    Stalled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeepRestoreDecision {
+    RequestOlderPage,
+    WaitForInFlightPage,
+    ApplyAndFinish,
+}
+
+#[must_use]
+pub const fn decide_deep_restore_step(
+    axis: ScrollRestoreAxis,
+    target_offset: i32,
+    max_scroll: i32,
+    has_more_before: bool,
+    page_status: DeepRestorePageStatus,
+    pages_requested: u8,
+) -> DeepRestoreDecision {
+    let target_magnitude = match axis {
+        ScrollRestoreAxis::Reverse => target_offset.saturating_abs(),
+        ScrollRestoreAxis::Forward => {
+            if target_offset > 0 {
+                target_offset
+            } else {
+                0
+            }
+        }
+    };
+    if max_scroll >= target_magnitude
+        || !has_more_before
+        || matches!(page_status, DeepRestorePageStatus::Stalled)
+        || pages_requested >= MAX_AUTO_RESTORE_PAGES
+    {
+        return DeepRestoreDecision::ApplyAndFinish;
+    }
+    if matches!(page_status, DeepRestorePageStatus::Loading) {
+        return DeepRestoreDecision::WaitForInFlightPage;
+    }
+    DeepRestoreDecision::RequestOlderPage
+}
 
 #[must_use]
 pub const fn should_save_scroll_offset(offset: i32, reverse_column: bool) -> bool {
@@ -162,6 +215,23 @@ fn attach_unload_flush(flush: Callback<()>) -> Option<WindowUnloadGuard> {
 }
 
 #[derive(Clone, Copy)]
+pub struct ScrollRestorePagination {
+    pub has_more_before: Memo<bool>,
+    pub loading_older_blocks: RwSignal<bool>,
+    pub loaded_block_count: Memo<usize>,
+    pub on_request_older_page: Callback<()>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeepRestoreState {
+    generation: u64,
+    target_offset: i32,
+    pages_requested: u8,
+    blocks_before_request: usize,
+    awaiting_page: bool,
+}
+
+#[derive(Clone, Copy)]
 pub struct ScrollRestoreHandle {
     get_element: Callback<(), Option<Element>>,
     key: Memo<Option<String>>,
@@ -169,11 +239,18 @@ pub struct ScrollRestoreHandle {
     save_timer: StoredValue<Option<TimeoutHandle>, LocalStorage>,
     user_interacted: StoredValue<bool>,
     restoring: StoredValue<bool>,
+    restore_gen: StoredValue<u64>,
+    deep_restore: StoredValue<Option<DeepRestoreState>>,
 }
 
 impl ScrollRestoreHandle {
+    #[must_use]
+    pub fn is_restoring(self) -> bool {
+        self.restoring.try_get_value().unwrap_or(false)
+    }
+
     pub fn on_scroll(self) {
-        if self.restoring.try_get_value().unwrap_or(false) {
+        if self.is_restoring() {
             return;
         }
         if self.save_timer.is_disposed() {
@@ -199,9 +276,22 @@ impl ScrollRestoreHandle {
         if !self.user_interacted.is_disposed() {
             self.user_interacted.set_value(true);
         }
+        if !self.deep_restore.is_disposed() {
+            self.deep_restore.set_value(None);
+        }
+        if !self.restore_gen.is_disposed() {
+            self.restore_gen
+                .update_value(|slot| *slot = slot.wrapping_add(1));
+        }
+        if !self.restoring.is_disposed() {
+            self.restoring.set_value(false);
+        }
     }
 
     pub fn flush(self) {
+        if self.is_restoring() {
+            return;
+        }
         let Some(key) = self.key.try_get_untracked().flatten() else {
             return;
         };
@@ -219,11 +309,41 @@ pub fn setup_scroll_restore(
     reverse_column: bool,
     on_restored: Option<Callback<i32>>,
 ) -> ScrollRestoreHandle {
+    setup_scroll_restore_inner(get_element, key, ready, reverse_column, on_restored, None)
+}
+
+pub fn setup_paginated_scroll_restore(
+    get_element: Callback<(), Option<Element>>,
+    key: Memo<Option<String>>,
+    ready: Memo<bool>,
+    reverse_column: bool,
+    on_restored: Option<Callback<i32>>,
+    pagination: ScrollRestorePagination,
+) -> ScrollRestoreHandle {
+    setup_scroll_restore_inner(
+        get_element,
+        key,
+        ready,
+        reverse_column,
+        on_restored,
+        Some(pagination),
+    )
+}
+
+fn setup_scroll_restore_inner(
+    get_element: Callback<(), Option<Element>>,
+    key: Memo<Option<String>>,
+    ready: Memo<bool>,
+    reverse_column: bool,
+    on_restored: Option<Callback<i32>>,
+    pagination: Option<ScrollRestorePagination>,
+) -> ScrollRestoreHandle {
     let save_timer = StoredValue::new_local(Option::<TimeoutHandle>::None);
     let user_interacted = StoredValue::new(false);
     let restoring = StoredValue::new(false);
     let restored_key = StoredValue::new(Option::<String>::None);
     let restore_gen = StoredValue::new(0_u64);
+    let deep_restore = StoredValue::new(Option::<DeepRestoreState>::None);
 
     let handle = ScrollRestoreHandle {
         get_element,
@@ -232,16 +352,31 @@ pub fn setup_scroll_restore(
         save_timer,
         user_interacted,
         restoring,
+        restore_gen,
+        deep_restore,
     };
 
     let flush_cb = Callback::new(move |()| handle.flush());
     let unload_guard = StoredValue::new_local(attach_unload_flush(flush_cb));
+
+    let attempt_ctx = RestoreAttemptCtx {
+        get_element,
+        reverse_column,
+        user_interacted,
+        restoring,
+        restore_gen,
+        deep_restore,
+        on_restored,
+        pagination,
+    };
 
     let restore_effect = Effect::new(move |_| {
         let current_key = key.get();
         let is_ready = ready.get();
         let Some(target_key) = current_key else {
             restored_key.set_value(None);
+            deep_restore.set_value(None);
+            restoring.set_value(false);
             return;
         };
         if restored_key.with_value(|prev| prev.as_deref() == Some(target_key.as_str())) {
@@ -252,27 +387,34 @@ pub fn setup_scroll_restore(
         }
         user_interacted.set_value(false);
         restored_key.set_value(Some(target_key.clone()));
-        let Some(saved_offset) = load_scroll_position(&target_key, reverse_column) else {
-            return;
-        };
         let next_gen = restore_gen.get_value().wrapping_add(1);
         restore_gen.set_value(next_gen);
-        schedule_restore_attempt(
-            RestoreAttemptCtx {
-                get_element,
-                user_interacted,
-                restoring,
-                restore_gen,
-                on_restored,
-            },
-            next_gen,
-            saved_offset,
-            0,
-        );
+        deep_restore.set_value(None);
+        let Some(saved_offset) = load_scroll_position(&target_key, reverse_column) else {
+            restoring.set_value(false);
+            return;
+        };
+        if let Some(pag) = pagination {
+            restoring.set_value(true);
+            deep_restore.set_value(Some(DeepRestoreState {
+                generation: next_gen,
+                target_offset: saved_offset,
+                pages_requested: 0,
+                blocks_before_request: pag.loaded_block_count.get_untracked(),
+                awaiting_page: false,
+            }));
+        }
+        schedule_restore_attempt(attempt_ctx, next_gen, saved_offset, 0);
     });
+
+    let deep_continue_effect =
+        pagination.map(|pag| spawn_deep_restore_continuation(attempt_ctx, pag));
 
     on_cleanup(move || {
         restore_effect.stop();
+        if let Some(effect) = deep_continue_effect {
+            effect.stop();
+        }
         save_timer.update_value(|slot| {
             if let Some(timer) = slot.take() {
                 timer.clear();
@@ -284,13 +426,63 @@ pub fn setup_scroll_restore(
     handle
 }
 
+fn spawn_deep_restore_continuation(
+    attempt_ctx: RestoreAttemptCtx,
+    pag: ScrollRestorePagination,
+) -> Effect<LocalStorage> {
+    Effect::new(move |_| {
+        let loading = pag.loading_older_blocks.get();
+        let _count = pag.loaded_block_count.get();
+        let _has_more = pag.has_more_before.get();
+        if loading {
+            return;
+        }
+        let Some(state) = attempt_ctx.deep_restore.try_get_value().flatten() else {
+            return;
+        };
+        if !state.awaiting_page {
+            return;
+        }
+        if attempt_ctx.restore_gen.try_get_value() != Some(state.generation)
+            || attempt_ctx.user_interacted.try_get_value().unwrap_or(true)
+        {
+            attempt_ctx.deep_restore.set_value(None);
+            attempt_ctx.restoring.set_value(false);
+            return;
+        }
+        schedule_restore_attempt(attempt_ctx, state.generation, state.target_offset, 0);
+    })
+}
+
 #[derive(Clone, Copy)]
 struct RestoreAttemptCtx {
     get_element: Callback<(), Option<Element>>,
+    reverse_column: bool,
     user_interacted: StoredValue<bool>,
     restoring: StoredValue<bool>,
     restore_gen: StoredValue<u64>,
+    deep_restore: StoredValue<Option<DeepRestoreState>>,
     on_restored: Option<Callback<i32>>,
+    pagination: Option<ScrollRestorePagination>,
+}
+
+fn finish_scroll_restore(ctx: RestoreAttemptCtx, el: &Element, target_offset: i32) {
+    ctx.restoring.set_value(true);
+    if !ctx.deep_restore.is_disposed() {
+        ctx.deep_restore.set_value(None);
+    }
+    el.set_scroll_top(target_offset);
+    if let Some(cb) = ctx.on_restored {
+        cb.run(target_offset);
+    }
+    let clear_restoring = ctx.restoring;
+    let expected_gen = ctx.restore_gen.try_get_value();
+    let restore_gen = ctx.restore_gen;
+    request_animation_frame(move || {
+        if !clear_restoring.is_disposed() && restore_gen.try_get_value() == expected_gen {
+            clear_restoring.set_value(false);
+        }
+    });
 }
 
 fn schedule_restore_attempt(
@@ -304,36 +496,173 @@ fn schedule_restore_attempt(
             || ctx.restore_gen.try_get_value() != Some(generation)
             || ctx.user_interacted.try_get_value().unwrap_or(true)
         {
+            if !ctx.deep_restore.is_disposed() {
+                ctx.deep_restore.set_value(None);
+            }
+            if !ctx.restoring.is_disposed() {
+                ctx.restoring.set_value(false);
+            }
             return;
         }
         let Some(el) = ctx.get_element.run(()) else {
             if attempt + 1 < MAX_RESTORE_ATTEMPTS {
                 schedule_restore_attempt(ctx, generation, target_offset, attempt + 1);
+            } else {
+                if !ctx.deep_restore.is_disposed() {
+                    ctx.deep_restore.set_value(None);
+                }
+                if !ctx.restoring.is_disposed() {
+                    ctx.restoring.set_value(false);
+                }
             }
             return;
         };
-        let scrollable = el.scroll_height() > el.client_height();
+        let max_scroll = (el.scroll_height() - el.client_height()).max(0);
+        if let Some(pag) = ctx.pagination {
+            let Some(mut state) = ctx.deep_restore.try_get_value().flatten() else {
+                return;
+            };
+            if state.generation != generation {
+                return;
+            }
+            let has_more = pag.has_more_before.get_untracked();
+            let loading = pag.loading_older_blocks.get_untracked();
+            if max_scroll == 0 && !has_more && attempt + 1 < MAX_RESTORE_ATTEMPTS {
+                schedule_restore_attempt(ctx, generation, target_offset, attempt + 1);
+                return;
+            }
+            let current_blocks = pag.loaded_block_count.get_untracked();
+            let page_status = if loading {
+                DeepRestorePageStatus::Loading
+            } else if state.awaiting_page && current_blocks <= state.blocks_before_request {
+                DeepRestorePageStatus::Stalled
+            } else {
+                DeepRestorePageStatus::Idle
+            };
+            let axis = if ctx.reverse_column {
+                ScrollRestoreAxis::Reverse
+            } else {
+                ScrollRestoreAxis::Forward
+            };
+            match decide_deep_restore_step(
+                axis,
+                target_offset,
+                max_scroll,
+                has_more,
+                page_status,
+                state.pages_requested,
+            ) {
+                DeepRestoreDecision::RequestOlderPage => {
+                    state.pages_requested = state.pages_requested.saturating_add(1);
+                    state.blocks_before_request = current_blocks;
+                    state.awaiting_page = true;
+                    ctx.deep_restore.set_value(Some(state));
+                    ctx.restoring.set_value(true);
+                    if let Some(cb) = ctx.on_restored {
+                        cb.run(target_offset);
+                    }
+                    pag.on_request_older_page.run(());
+                    if !pag.loading_older_blocks.get_untracked() {
+                        finish_scroll_restore(ctx, &el, target_offset);
+                    }
+                }
+                DeepRestoreDecision::WaitForInFlightPage => {
+                    state.awaiting_page = true;
+                    ctx.deep_restore.set_value(Some(state));
+                }
+                DeepRestoreDecision::ApplyAndFinish => {
+                    finish_scroll_restore(ctx, &el, target_offset);
+                }
+            }
+            return;
+        }
+
+        let scrollable = max_scroll > 0;
         if !scrollable && attempt + 1 < MAX_RESTORE_ATTEMPTS {
             schedule_restore_attempt(ctx, generation, target_offset, attempt + 1);
             return;
         }
-        ctx.restoring.set_value(true);
-        if let Some(cb) = ctx.on_restored {
-            cb.run(target_offset);
-        }
-        el.set_scroll_top(target_offset);
-        let clear_restoring = ctx.restoring;
-        request_animation_frame(move || {
-            if !clear_restoring.is_disposed() {
-                clear_restoring.set_value(false);
-            }
-        });
+        finish_scroll_restore(ctx, &el, target_offset);
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SCROLL_ENTRIES, ScrollPositionStore, should_save_scroll_offset};
+    use super::{
+        DeepRestoreDecision, DeepRestorePageStatus, MAX_AUTO_RESTORE_PAGES, MAX_SCROLL_ENTRIES,
+        ScrollPositionStore, ScrollRestoreAxis, decide_deep_restore_step,
+        should_save_scroll_offset,
+    };
+
+    #[test]
+    fn deep_restore_pages_back_until_target_height_exhausted_capped_or_stalled() {
+        assert_eq!(
+            decide_deep_restore_step(
+                ScrollRestoreAxis::Reverse,
+                -8000,
+                2000,
+                true,
+                DeepRestorePageStatus::Idle,
+                0,
+            ),
+            DeepRestoreDecision::RequestOlderPage
+        );
+        assert_eq!(
+            decide_deep_restore_step(
+                ScrollRestoreAxis::Reverse,
+                -8000,
+                2000,
+                true,
+                DeepRestorePageStatus::Loading,
+                1,
+            ),
+            DeepRestoreDecision::WaitForInFlightPage
+        );
+        assert_eq!(
+            decide_deep_restore_step(
+                ScrollRestoreAxis::Reverse,
+                -8000,
+                8200,
+                true,
+                DeepRestorePageStatus::Idle,
+                2,
+            ),
+            DeepRestoreDecision::ApplyAndFinish
+        );
+        assert_eq!(
+            decide_deep_restore_step(
+                ScrollRestoreAxis::Reverse,
+                -8000,
+                2000,
+                false,
+                DeepRestorePageStatus::Idle,
+                2,
+            ),
+            DeepRestoreDecision::ApplyAndFinish
+        );
+        assert_eq!(
+            decide_deep_restore_step(
+                ScrollRestoreAxis::Reverse,
+                -8000,
+                2000,
+                true,
+                DeepRestorePageStatus::Idle,
+                MAX_AUTO_RESTORE_PAGES,
+            ),
+            DeepRestoreDecision::ApplyAndFinish
+        );
+        assert_eq!(
+            decide_deep_restore_step(
+                ScrollRestoreAxis::Reverse,
+                -8000,
+                2000,
+                true,
+                DeepRestorePageStatus::Stalled,
+                1,
+            ),
+            DeepRestoreDecision::ApplyAndFinish
+        );
+    }
 
     #[test]
     fn should_save_scroll_offset_respects_normal_and_reverse_pin_thresholds() {

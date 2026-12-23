@@ -3390,14 +3390,24 @@ fn paginated_queries_walk_multi_fork_history_and_detect_fork_reset() -> Result<(
 
     let inc_same = store.list_blocks_after(fork_2.id, fork_2_ids[1])?;
     assert!(inc_same.anchor_present);
+    assert!(!inc_same.exceeded_limit);
     assert_eq!(
         inc_same.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
         vec![fork_2_ids[2], fork_2_ids[3]]
     );
     assert_eq!(inc_same.newest_block_id, Some(fork_2_ids[3]));
 
+    let after_id = fork_2_ids[1];
+    let bounded_overflow = store
+        .read_ledger_snapshot(move |view| view.list_blocks_after_bounded(fork_2.id, after_id, 1))?;
+    assert!(bounded_overflow.anchor_present);
+    assert!(bounded_overflow.exceeded_limit);
+    assert!(bounded_overflow.blocks.is_empty());
+    assert_eq!(bounded_overflow.newest_block_id, Some(fork_2_ids[3]));
+
     let inc_missing_on_fork = store.list_blocks_after(fork_2.id, root_ids[4])?;
     assert!(!inc_missing_on_fork.anchor_present);
+    assert!(!inc_missing_on_fork.exceeded_limit);
     assert!(inc_missing_on_fork.blocks.is_empty());
     assert_eq!(inc_missing_on_fork.newest_block_id, Some(fork_2_ids[3]));
     Ok(())

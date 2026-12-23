@@ -18,11 +18,12 @@ use beamshift_contracts::{
     ApiErrorResponse, CreateManagerConversationRequest, CreateManagerConversationResponse,
     ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
     HarnessId, ImportedSessionOriginDto, ManagerCatalogResponse, ManagerConversationDto,
-    ManagerConversationResponse, ManagerConversationSettingsDto, MessageDeliveryMode,
-    SendManagerMessageRequest, SendManagerMessageResponse, SendSlashCommandRequest,
-    SendSlashCommandResponse, SetManagerBoardNotificationsRequest, SlashCommandDescriptor,
-    StopManagerConversationResponse, TerminalSessionImportModeWire, UpdateManagerSettingsRequest,
-    UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse, normalize_slash_command_name,
+    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHistoryWindowDto,
+    MessageDeliveryMode, SendManagerMessageRequest, SendManagerMessageResponse,
+    SendSlashCommandRequest, SendSlashCommandResponse, SetManagerBoardNotificationsRequest,
+    SlashCommandDescriptor, StopManagerConversationResponse, TerminalSessionImportModeWire,
+    UpdateManagerSettingsRequest, UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse,
+    normalize_slash_command_name,
 };
 use beamshift_core::access::Permission;
 use beamshift_core::attachment::StoredAttachment;
@@ -33,7 +34,7 @@ use beamshift_core::imported_terminal_session::{
 use beamshift_core::ledger::{
     Awaiting, Block, BlockId, BlockPayload, BlockRef, CasOutcome, Conversation, ConversationId,
     ConversationKind, DemotedQueuedMessage, ForkContinuation, LedgerStore, NewBlock, ObservedState,
-    Role, TitleRejection,
+    Role, StoredConversationConfig, StreamingTail, TitleRejection,
 };
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::ManagerSessionStore;
@@ -49,9 +50,7 @@ use tokio::task;
 use tracing::{error, warn};
 
 pub use pagination::pagination_routes;
-use pagination::{
-    DEFAULT_PAGE_TARGET_BLOCKS, DEFAULT_PAGE_TARGET_TURNS, load_turn_aligned_tail_dtos,
-};
+use pagination::read_consistent_active_tail;
 use recover::derive_conversation_recovery;
 pub use recover::recover_routes;
 pub use title::title_routes;
@@ -646,17 +645,124 @@ pub async fn get_session_conversation(
 }
 
 #[derive(Default)]
+pub(super) struct ActiveConversationState {
+    pub(super) streaming_tails: Vec<beamshift_contracts::ManagerStreamingTailDto>,
+    pub(super) queued_messages: Vec<beamshift_contracts::ManagerQueuedMessageDto>,
+    pub(super) queued_parked_by_stop: bool,
+    pub(super) settings: Option<ManagerConversationSettingsDto>,
+    pub(super) is_running: bool,
+    pub(super) has_background_work: bool,
+    pub(super) run_status: Option<beamshift_contracts::ManagerRunStatusDto>,
+    pub(super) subagents: Vec<beamshift_contracts::ManagerSubagentDto>,
+    pub(super) recovery: Option<beamshift_contracts::ManagerTurnRecoveryDto>,
+}
+
+#[derive(Default)]
 struct ActiveConversationPayload {
-    paged: pagination::PagedTailDtos,
-    streaming_tails: Vec<beamshift_contracts::ManagerStreamingTailDto>,
-    queued_messages: Vec<beamshift_contracts::ManagerQueuedMessageDto>,
-    queued_parked_by_stop: bool,
-    settings: Option<ManagerConversationSettingsDto>,
-    is_running: bool,
-    has_background_work: bool,
-    run_status: Option<beamshift_contracts::ManagerRunStatusDto>,
-    subagents: Vec<beamshift_contracts::ManagerSubagentDto>,
-    recovery: Option<beamshift_contracts::ManagerTurnRecoveryDto>,
+    conv: Option<Conversation>,
+    paged: pagination::PagedWindowDtos,
+    live: ActiveConversationState,
+}
+
+pub(super) struct LiveStateInputs<'a> {
+    pub(super) project_id: &'a ProjectId,
+    pub(super) conv: &'a Conversation,
+    pub(super) raw_tails: Vec<StreamingTail>,
+    pub(super) latest_config: Option<StoredConversationConfig>,
+    pub(super) agency_blocks: &'a [Block],
+    pub(super) is_running: bool,
+    pub(super) mcp_schema_prefixes: &'a [&'a str],
+}
+
+pub(super) fn assemble_conversation_live_state(
+    store: &SqliteStore,
+    manager_runner: &ManagerRunner,
+    inputs: LiveStateInputs<'_>,
+) -> Result<ActiveConversationState, ManagerApiError> {
+    let conv_id = inputs.conv.id;
+    let has_background_work = manager_runner.has_background_work(conv_id);
+    let run_status = if inputs.is_running {
+        manager_runner.run_status(conv_id)
+    } else {
+        None
+    };
+    let settings = inputs
+        .latest_config
+        .and_then(stored_config_to_conversation_config)
+        .map(config_to_dto);
+    let recovery = derive_conversation_recovery(
+        store,
+        inputs.conv,
+        inputs.agency_blocks,
+        settings.as_ref(),
+        !inputs.raw_tails.is_empty() || manager_runner.has_active_or_pending_turn(conv_id),
+    )?;
+    let queued = queued_state(inputs.conv, inputs.agency_blocks);
+    let queued_messages = queued.records().iter().map(queued_record_to_dto).collect();
+    let queued_parked_by_stop = queued.is_parked_by_stop();
+    let streaming_tails = inputs
+        .raw_tails
+        .into_iter()
+        .map(|tail| streaming_tail_to_dto(tail, inputs.mcp_schema_prefixes))
+        .collect();
+    let subagents = load_conversation_subagent_dtos(
+        store,
+        inputs.project_id,
+        conv_id,
+        inputs.mcp_schema_prefixes,
+    )?;
+    Ok(ActiveConversationState {
+        streaming_tails,
+        queued_messages,
+        queued_parked_by_stop,
+        settings,
+        is_running: inputs.is_running,
+        has_background_work,
+        run_status,
+        subagents,
+        recovery,
+    })
+}
+
+pub(super) struct ProjectMetadataQuery<'a> {
+    pub(super) project_id: &'a ProjectId,
+    pub(super) kind: ConversationKind,
+    pub(super) active_id: Option<ConversationId>,
+    pub(super) active_settings: Option<&'a ManagerConversationSettingsDto>,
+}
+
+pub(super) fn resolve_project_settings_and_commands(
+    store: &SqliteStore,
+    manager_runner: &ManagerRunner,
+    harnesses: &HarnessPolicy,
+    query: &ProjectMetadataQuery<'_>,
+) -> Result<
+    (
+        Option<ManagerConversationSettingsDto>,
+        Vec<SlashCommandDescriptor>,
+    ),
+    ManagerApiError,
+> {
+    let latest_project_settings = store
+        .latest_project_conversation_config_by_kind(query.project_id, query.kind)
+        .map_err(|err| ManagerApiError::from_store(&err))?
+        .and_then(stored_config_to_conversation_config)
+        .map(config_to_dto);
+    let available_commands = match query
+        .active_settings
+        .or(latest_project_settings.as_ref())
+        .map(|cfg| &cfg.harness)
+    {
+        Some(harness) => resolve_available_commands_for_harness(
+            store,
+            manager_runner,
+            harnesses,
+            query.active_id,
+            harness,
+        )?,
+        None => Vec::new(),
+    };
+    Ok((latest_project_settings, available_commands))
 }
 
 fn load_active_conversation_payload(
@@ -664,66 +770,42 @@ fn load_active_conversation_payload(
     manager_runner: &ManagerRunner,
     harnesses: &HarnessPolicy,
     project_id: &ProjectId,
-    conv: &Conversation,
+    conv_id: ConversationId,
 ) -> Result<ActiveConversationPayload, ManagerApiError> {
-    let raw_tails = store
-        .list_streaming_tails(conv.id)
-        .map_err(|err| ManagerApiError::from_store(&err))?;
-    let is_running = !raw_tails.is_empty() || manager_runner.is_turn_running(conv.id);
-    let has_background_work = manager_runner.has_background_work(conv.id);
-    let run_status = if is_running {
-        manager_runner.run_status(conv.id)
-    } else {
-        None
-    };
-    let settings = store
-        .latest_conversation_config(conv.id)
-        .map_err(|err| ManagerApiError::from_store(&err))?
-        .and_then(stored_config_to_conversation_config)
-        .map(config_to_dto);
-    let agency_blocks = store
-        .list_agency_tail_blocks(conv.id)
-        .map_err(|err| ManagerApiError::from_store(&err))?;
-    let recovery = derive_conversation_recovery(
-        store,
-        conv,
-        &agency_blocks,
-        settings.as_ref(),
-        !raw_tails.is_empty() || manager_runner.has_active_or_pending_turn(conv.id),
-    )?;
-    let queued = queued_state(conv, &agency_blocks);
-    let queued_messages = queued.records().iter().map(queued_record_to_dto).collect();
-    let queued_parked_by_stop = queued.is_parked_by_stop();
     let catalog_models = store
         .list_catalog_models()
         .map_err(|err| ManagerApiError::from_store(&err))?;
-    let mcp_schema_prefixes = harnesses.mcp_schema_path_prefixes();
-    let paged = load_turn_aligned_tail_dtos(
-        store,
-        conv.id,
-        &catalog_models,
-        &mcp_schema_prefixes,
-        is_running,
-        DEFAULT_PAGE_TARGET_TURNS,
-        DEFAULT_PAGE_TARGET_BLOCKS,
-    )?;
-    let streaming_tails = raw_tails
+    let mcp_schema_prefixes: Vec<String> = harnesses
+        .mcp_schema_path_prefixes()
         .into_iter()
-        .map(|tail| streaming_tail_to_dto(tail, &mcp_schema_prefixes))
+        .map(str::to_owned)
         .collect();
-    let subagents =
-        load_conversation_subagent_dtos(store, project_id, conv.id, &mcp_schema_prefixes)?;
+    let runner_is_running = manager_runner.is_turn_running(conv_id);
+    let read = read_consistent_active_tail(
+        store,
+        conv_id,
+        runner_is_running,
+        catalog_models,
+        mcp_schema_prefixes.clone(),
+    )?;
+    let prefix_refs: Vec<&str> = mcp_schema_prefixes.iter().map(String::as_str).collect();
+    let live = assemble_conversation_live_state(
+        store,
+        manager_runner,
+        LiveStateInputs {
+            project_id,
+            conv: &read.conv,
+            raw_tails: read.raw_tails,
+            latest_config: read.latest_config,
+            agency_blocks: &read.agency_blocks,
+            is_running: read.is_running,
+            mcp_schema_prefixes: &prefix_refs,
+        },
+    )?;
     Ok(ActiveConversationPayload {
-        paged,
-        streaming_tails,
-        queued_messages,
-        queued_parked_by_stop,
-        settings,
-        is_running,
-        has_background_work,
-        run_status,
-        subagents,
-        recovery,
+        conv: Some(read.conv),
+        paged: read.payload,
+        live,
     })
 }
 
@@ -755,43 +837,64 @@ pub(crate) async fn load_conversation_response_for_kind(
     Ok(response)
 }
 
+pub(super) struct ProjectConversationsQuery<'a> {
+    pub(super) project_id: &'a ProjectId,
+    pub(super) kind: ConversationKind,
+    pub(super) active_id: Option<ConversationId>,
+    pub(super) active_is_busy: bool,
+}
+
 pub(super) fn build_project_conversation_dtos(
     store: &SqliteStore,
     manager_runner: &ManagerRunner,
     harnesses: &HarnessPolicy,
-    project_id: &ProjectId,
-    kind: ConversationKind,
-    active_id: Option<ConversationId>,
-    active_is_busy: bool,
+    query: &ProjectConversationsQuery<'_>,
 ) -> Result<(Vec<ManagerConversationDto>, Option<ManagerConversationDto>), ManagerApiError> {
     let conversations = store
-        .list_conversations_by_kind(project_id, kind)
+        .list_conversations_by_kind(query.project_id, query.kind)
         .map_err(|err| ManagerApiError::from_store(&err))?;
+    build_project_conversation_dtos_from_list(
+        store,
+        manager_runner,
+        harnesses,
+        query,
+        conversations,
+    )
+}
+
+fn build_project_conversation_dtos_from_list(
+    store: &SqliteStore,
+    manager_runner: &ManagerRunner,
+    harnesses: &HarnessPolicy,
+    query: &ProjectConversationsQuery<'_>,
+    conversations: Vec<Conversation>,
+) -> Result<(Vec<ManagerConversationDto>, Option<ManagerConversationDto>), ManagerApiError> {
     let summaries: HashMap<_, _> = store
-        .list_conversation_summaries_by_kind(project_id, kind)
+        .list_conversation_summaries_by_kind(query.project_id, query.kind)
         .map_err(|err| ManagerApiError::from_store(&err))?
         .into_iter()
         .map(|summary| (summary.conversation_id, summary))
         .collect();
-    let worktree_branches: HashMap<WorktreeId, Option<String>> = if kind == ConversationKind::Coding
-    {
-        store
-            .list_worktrees(project_id)
-            .map_err(|err| ManagerApiError::from_store(&err))?
-            .into_iter()
-            .map(|worktree| (worktree.id, worktree.branch))
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    let imported_origins = load_imported_origins_map(store, harnesses, project_id, kind)?;
+    let worktree_branches: HashMap<WorktreeId, Option<String>> =
+        if query.kind == ConversationKind::Coding {
+            store
+                .list_worktrees(query.project_id)
+                .map_err(|err| ManagerApiError::from_store(&err))?
+                .into_iter()
+                .map(|worktree| (worktree.id, worktree.branch))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+    let imported_origins =
+        load_imported_origins_map(store, harnesses, query.project_id, query.kind)?;
     let mut active_dto = None;
     let mut dtos = Vec::with_capacity(conversations.len());
     for conv in conversations {
-        let is_active = active_id == Some(conv.id);
+        let is_active = query.active_id == Some(conv.id);
         let summary = summaries.get(&conv.id);
         let has_streaming_tails = summary.is_some_and(|item| item.has_streaming_tails);
-        let conv_running = (is_active && active_is_busy)
+        let conv_running = (is_active && query.active_is_busy)
             || has_streaming_tails
             || manager_runner.is_turn_running(conv.id)
             || manager_runner.has_background_work(conv.id);
@@ -826,72 +929,72 @@ fn load_conversation_response_sync(
     requested_conversation_id: Option<i64>,
 ) -> Result<ManagerConversationResponse, ManagerApiError> {
     ensure_project_exists(store, project_id)?;
-    let conversations = store
+    let mut conversations = store
         .list_conversations_by_kind(project_id, kind)
         .map_err(|err| ManagerApiError::from_store(&err))?;
-    let active = match requested_conversation_id {
+    let active_id = match requested_conversation_id {
         Some(requested_id) => conversations
             .iter()
             .find(|conv| conv.id.as_i64() == requested_id)
-            .cloned()
+            .map(|conv| conv.id)
             .ok_or(ManagerApiError::ConversationNotFound { id: requested_id })
             .map(Some)?,
-        None => conversations.last().cloned(),
+        None => conversations.last().map(|conv| conv.id),
     };
-    let payload = match &active {
-        Some(conv) => {
-            load_active_conversation_payload(store, manager_runner, harnesses, project_id, conv)?
+    let payload = match active_id {
+        Some(conv_id) => {
+            load_active_conversation_payload(store, manager_runner, harnesses, project_id, conv_id)?
         }
         None => ActiveConversationPayload::default(),
     };
-    let latest_project_settings = store
-        .latest_project_conversation_config_by_kind(project_id, kind)
-        .map_err(|err| ManagerApiError::from_store(&err))?
-        .and_then(stored_config_to_conversation_config)
-        .map(config_to_dto);
-    let active_id = active.as_ref().map(|conv| conv.id);
-    let available_commands = match payload
-        .settings
-        .as_ref()
-        .or(latest_project_settings.as_ref())
-        .map(|cfg| &cfg.harness)
+    if let Some(fresh_conv) = payload.conv
+        && let Some(slot) = conversations.iter_mut().find(|c| c.id == fresh_conv.id)
     {
-        Some(harness) => resolve_available_commands_for_harness(
-            store,
-            manager_runner,
-            harnesses,
-            active_id,
-            harness,
-        )?,
-        None => Vec::new(),
-    };
-    let (conversation_dtos, active_conversation) = build_project_conversation_dtos(
+        *slot = fresh_conv;
+    }
+    let (latest_project_settings, available_commands) = resolve_project_settings_and_commands(
         store,
         manager_runner,
         harnesses,
-        project_id,
-        kind,
-        active_id,
-        payload.is_running || payload.has_background_work,
+        &ProjectMetadataQuery {
+            project_id,
+            kind,
+            active_id,
+            active_settings: payload.live.settings.as_ref(),
+        },
+    )?;
+    let (conversation_dtos, active_conversation) = build_project_conversation_dtos_from_list(
+        store,
+        manager_runner,
+        harnesses,
+        &ProjectConversationsQuery {
+            project_id,
+            kind,
+            active_id,
+            active_is_busy: payload.live.is_running || payload.live.has_background_work,
+        },
+        conversations,
     )?;
     Ok(ManagerConversationResponse {
         conversations: conversation_dtos,
         active_conversation,
         blocks: payload.paged.blocks,
-        has_more_before: payload.paged.has_more_before,
-        oldest_loaded_block_id: payload.paged.oldest_loaded_block_id,
-        newest_loaded_block_id: payload.paged.newest_loaded_block_id,
-        streaming_tails: payload.streaming_tails,
-        queued_messages: payload.queued_messages,
-        queued_parked_by_stop: payload.queued_parked_by_stop,
-        settings: payload.settings,
+        history: ManagerHistoryWindowDto {
+            has_more_before: payload.paged.has_more_before,
+            oldest_loaded_block_id: payload.paged.oldest_loaded_block_id,
+            newest_loaded_block_id: payload.paged.newest_loaded_block_id,
+        },
+        streaming_tails: payload.live.streaming_tails,
+        queued_messages: payload.live.queued_messages,
+        queued_parked_by_stop: payload.live.queued_parked_by_stop,
+        settings: payload.live.settings,
         latest_project_settings,
         available_commands,
-        is_running: payload.is_running,
-        has_background_work: payload.has_background_work,
-        run_status: payload.run_status,
-        subagents: payload.subagents,
-        recovery: payload.recovery,
+        is_running: payload.live.is_running,
+        has_background_work: payload.live.has_background_work,
+        run_status: payload.live.run_status,
+        subagents: payload.live.subagents,
+        recovery: payload.live.recovery,
         owning_vm: None,
     })
 }

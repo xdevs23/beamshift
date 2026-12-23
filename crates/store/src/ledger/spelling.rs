@@ -142,10 +142,30 @@ const COMPACTION_AUTOMATIC: &str = "automatic";
 const COMPACTION_MANUAL: &str = "manual";
 const COMPACTION_HANDOFF_PREFIX: &str = "handoff:";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoredStatusKind {
+    Interrupted,
+    Compacted,
+}
+
+impl StoredStatusKind {
+    pub(crate) const fn spelling(self) -> &'static str {
+        match self {
+            Self::Interrupted => STATUS_INTERRUPTED,
+            Self::Compacted => STATUS_COMPACTED,
+        }
+    }
+}
+
 pub(crate) fn encode_status(kind: &StatusKind) -> (&'static str, Option<String>) {
     match kind {
-        StatusKind::Interrupted { detail } => (STATUS_INTERRUPTED, detail.clone()),
-        StatusKind::Compacted { cause } => (STATUS_COMPACTED, encode_compaction_cause(cause)),
+        StatusKind::Interrupted { detail } => {
+            (StoredStatusKind::Interrupted.spelling(), detail.clone())
+        }
+        StatusKind::Compacted { cause } => (
+            StoredStatusKind::Compacted.spelling(),
+            encode_compaction_cause(cause),
+        ),
     }
 }
 

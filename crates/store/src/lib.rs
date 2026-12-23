@@ -68,7 +68,7 @@ pub use error::{
     StoreError, StoredValueError, TaskWriteRefusal,
 };
 pub use host_command_error::HostCommandStoreError;
-pub use ledger::LedgerError;
+pub use ledger::{LedgerError, LedgerReadView};
 pub use permission_cache::{PermissionCache, PermissionCacheMode};
 pub use schedule::{ScheduleColumnParseError, ScheduleStoreError};
 pub use subagent::{SubagentStoreError, format_terminal_notification_summary};

@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockKind, BlockPage, BlockPayload, Conversation,
-    ConversationId, IncrementalBlocksPage, ModelSwitchSeed, ReasoningEffort, Role, StatusKind,
-    StoredConfigBlock, StoredConversationConfig,
+    ConversationId, HandoffFoldTarget, IncrementalBlocksPage, ModelSwitchSeed, ReasoningEffort,
+    Role, StatusKind, StoredConfigBlock, StoredConversationConfig,
 };
 use beamshift_ledger::agency::Agency;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -15,7 +15,7 @@ use crate::ledger::block_read::{
     RawBlockHeader, assemble_blocks, assemble_blocks_clustered, map_block_header,
 };
 use crate::ledger::rows::query_rows;
-use crate::ledger::spelling::StoredSpelling;
+use crate::ledger::spelling::{StoredSpelling, StoredStatusKind};
 
 pub fn read_blocks_tail(
     connection: &Connection,
@@ -125,10 +125,36 @@ pub fn read_blocks_before(
     })
 }
 
+pub fn read_latest_block_id(
+    connection: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Option<BlockId>, StoreError> {
+    let latest: Option<i64> = connection
+        .query_row(
+            "SELECT MAX(block_id) FROM conversation_blocks WHERE conversation_id = ?1;",
+            params![conversation_id.as_i64()],
+            |row| row.get(0),
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "read latest conversation block id",
+            source,
+        })?;
+    Ok(latest.map(BlockId::new))
+}
+
 pub fn read_blocks_after(
     connection: &Connection,
     conversation_id: ConversationId,
     after_block_id: BlockId,
+) -> Result<IncrementalBlocksPage, StoreError> {
+    read_blocks_after_bounded(connection, conversation_id, after_block_id, None)
+}
+
+pub fn read_blocks_after_bounded(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    after_block_id: BlockId,
+    max_blocks: Option<usize>,
 ) -> Result<IncrementalBlocksPage, StoreError> {
     let anchor_present: bool = connection
         .query_row(
@@ -144,39 +170,63 @@ pub fn read_blocks_after(
             source,
         })?;
     if !anchor_present {
-        let latest: Option<i64> = connection
-            .query_row(
-                "SELECT MAX(block_id) FROM conversation_blocks WHERE conversation_id = ?1;",
-                params![conversation_id.as_i64()],
-                |row| row.get(0),
-            )
-            .map_err(|source| StoreError::Query {
-                operation: "read latest conversation block id on anchor miss",
-                source,
-            })?;
+        let latest = read_latest_block_id(connection, conversation_id)?;
         return Ok(IncrementalBlocksPage {
             blocks: Vec::new(),
             anchor_present: false,
-            newest_block_id: latest.map(BlockId::new),
+            exceeded_limit: false,
+            newest_block_id: latest,
         });
     }
 
-    let headers = query_rows(
-        connection,
-        "list incremental tail block headers",
-        "SELECT b.id, b.block_type, b.frontend_visible, b.created_at
-         FROM conversation_blocks AS cb
-         JOIN blocks AS b ON b.id = cb.block_id
-         WHERE cb.conversation_id = ?1 AND cb.block_id > ?2
-         ORDER BY cb.block_id ASC;",
-        params![conversation_id.as_i64(), after_block_id.as_i64()],
-        map_block_header,
-    )?;
+    let headers = match max_blocks {
+        Some(limit) => {
+            let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+            let rows = query_rows(
+                connection,
+                "list bounded incremental tail block headers",
+                "SELECT b.id, b.block_type, b.frontend_visible, b.created_at
+                 FROM conversation_blocks AS cb
+                 JOIN blocks AS b ON b.id = cb.block_id
+                 WHERE cb.conversation_id = ?1 AND cb.block_id > ?2
+                 ORDER BY cb.block_id ASC
+                 LIMIT ?3;",
+                params![
+                    conversation_id.as_i64(),
+                    after_block_id.as_i64(),
+                    fetch_limit
+                ],
+                map_block_header,
+            )?;
+            if rows.len() > limit {
+                let latest = read_latest_block_id(connection, conversation_id)?;
+                return Ok(IncrementalBlocksPage {
+                    blocks: Vec::new(),
+                    anchor_present: true,
+                    exceeded_limit: true,
+                    newest_block_id: latest,
+                });
+            }
+            rows
+        }
+        None => query_rows(
+            connection,
+            "list incremental tail block headers",
+            "SELECT b.id, b.block_type, b.frontend_visible, b.created_at
+             FROM conversation_blocks AS cb
+             JOIN blocks AS b ON b.id = cb.block_id
+             WHERE cb.conversation_id = ?1 AND cb.block_id > ?2
+             ORDER BY cb.block_id ASC;",
+            params![conversation_id.as_i64(), after_block_id.as_i64()],
+            map_block_header,
+        )?,
+    };
     let blocks = assemble_blocks(connection, conversation_id, headers)?;
     let newest_block_id = blocks.last().map(|b| b.id).or(Some(after_block_id));
     Ok(IncrementalBlocksPage {
         blocks,
         anchor_present: true,
+        exceeded_limit: false,
         newest_block_id,
     })
 }
@@ -301,53 +351,34 @@ fn latest_turn_trigger_before(
     connection: &Connection,
     conversation_id: ConversationId,
     before_exclusive: i64,
-    visible_only: bool,
 ) -> Result<Option<i64>, StoreError> {
-    let sql = if visible_only {
-        "SELECT cb.block_id
-         FROM conversation_blocks AS cb
-         JOIN blocks AS b ON b.id = cb.block_id
-         LEFT JOIN block_text AS bt ON bt.block_id = cb.block_id
-         LEFT JOIN block_attachment AS ba ON ba.block_id = cb.block_id
-         WHERE cb.conversation_id = ?1
-           AND cb.block_id < ?2
-           AND b.frontend_visible = 1
-           AND (
-               (b.block_type = ?3 AND bt.role = ?4)
-               OR (b.block_type = ?5 AND ba.role = ?4)
-               OR b.block_type IN (?6, ?7, ?8, ?9)
-           )
-         ORDER BY cb.block_id DESC
-         LIMIT 1;"
-    } else {
-        "SELECT cb.block_id
-         FROM conversation_blocks AS cb
-         JOIN blocks AS b ON b.id = cb.block_id
-         LEFT JOIN block_text AS bt ON bt.block_id = cb.block_id
-         LEFT JOIN block_attachment AS ba ON ba.block_id = cb.block_id
-         WHERE cb.conversation_id = ?1
-           AND cb.block_id < ?2
-           AND (
-               (b.block_type = ?3 AND bt.role = ?4)
-               OR (b.block_type = ?5 AND ba.role = ?4)
-               OR b.block_type IN (?6, ?7, ?8, ?9)
-           )
-         ORDER BY cb.block_id DESC
-         LIMIT 1;"
-    };
+    let [t0, t1, t2, t3] = BlockKind::AUTONOMOUS_TURN_TRIGGERS;
     connection
         .query_row(
-            sql,
+            "SELECT cb.block_id
+             FROM conversation_blocks AS cb
+             JOIN blocks AS b ON b.id = cb.block_id
+             LEFT JOIN block_text AS bt ON bt.block_id = cb.block_id
+             LEFT JOIN block_attachment AS ba ON ba.block_id = cb.block_id
+             WHERE cb.conversation_id = ?1
+               AND cb.block_id < ?2
+               AND (
+                   (b.block_type = ?3 AND bt.role = ?4)
+                   OR (b.block_type = ?5 AND ba.role = ?4)
+                   OR b.block_type IN (?6, ?7, ?8, ?9)
+               )
+             ORDER BY cb.block_id DESC
+             LIMIT 1;",
             params![
                 conversation_id.as_i64(),
                 before_exclusive,
                 BlockKind::Text.spelling(),
                 Role::User.spelling(),
                 BlockKind::Attachment.spelling(),
-                BlockKind::ScheduledWake.spelling(),
-                BlockKind::BoardNotification.spelling(),
-                BlockKind::SubagentNotification.spelling(),
-                BlockKind::SlashCommand.spelling(),
+                t0.spelling(),
+                t1.spelling(),
+                t2.spelling(),
+                t3.spelling(),
             ],
             |row| row.get(0),
         )
@@ -356,6 +387,109 @@ fn latest_turn_trigger_before(
             operation: "read latest turn trigger before cursor",
             source,
         })
+}
+
+fn latest_model_switch_flush_before(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    before_exclusive: i64,
+) -> Result<Option<i64>, StoreError> {
+    let [t0, t1, t2, t3] = BlockKind::AUTONOMOUS_TURN_TRIGGERS;
+    connection
+        .query_row(
+            "SELECT cb.block_id
+             FROM conversation_blocks AS cb
+             JOIN blocks AS b ON b.id = cb.block_id
+             LEFT JOIN block_text AS bt ON bt.block_id = cb.block_id
+             LEFT JOIN block_attachment AS ba ON ba.block_id = cb.block_id
+             WHERE cb.conversation_id = ?1
+               AND cb.block_id < ?2
+               AND (
+                   (
+                       b.frontend_visible = 1
+                       AND (
+                           (b.block_type = ?3 AND bt.role = ?4)
+                           OR (b.block_type = ?5 AND ba.role = ?4)
+                           OR b.block_type IN (?6, ?7, ?8, ?9)
+                       )
+                   )
+                   OR b.block_type = ?10
+               )
+             ORDER BY cb.block_id DESC
+             LIMIT 1;",
+            params![
+                conversation_id.as_i64(),
+                before_exclusive,
+                BlockKind::Text.spelling(),
+                Role::User.spelling(),
+                BlockKind::Attachment.spelling(),
+                t0.spelling(),
+                t1.spelling(),
+                t2.spelling(),
+                t3.spelling(),
+                BlockKind::TurnRetry.spelling(),
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "read latest model switch flush trigger before cursor",
+            source,
+        })
+}
+
+fn resolve_handoff_fold_target(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    first_visible_id: i64,
+    trigger_id: i64,
+    upper: i64,
+) -> Result<Option<HandoffFoldTarget>, StoreError> {
+    if first_visible_id >= trigger_id {
+        return Ok(None);
+    }
+    let has_visible_after_trigger: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM conversation_blocks AS cb
+                JOIN blocks AS b ON b.id = cb.block_id
+                WHERE cb.conversation_id = ?1
+                  AND cb.block_id > ?2
+                  AND cb.block_id < ?3
+                  AND b.frontend_visible = 1
+            );",
+            params![conversation_id.as_i64(), trigger_id, upper],
+            |row| row.get(0),
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "check visible blocks after model switch flush trigger",
+            source,
+        })?;
+    if has_visible_after_trigger {
+        return Ok(None);
+    }
+    let prev_boundary = latest_model_switch_flush_before(connection, conversation_id, trigger_id)?
+        .unwrap_or(first_visible_id);
+    let Some(switch_block) = read_latest_config_block_in_bounds(
+        connection,
+        conversation_id,
+        Some(prev_boundary),
+        trigger_id,
+    )?
+    else {
+        return Ok(None);
+    };
+    let previous_config =
+        read_latest_config_block_in_bounds(connection, conversation_id, None, prev_boundary)?
+            .map(|entry| entry.config);
+    let changed = previous_config.as_ref().is_none_or(|prev| {
+        prev.harness != switch_block.config.harness || prev.model != switch_block.config.model
+    });
+    Ok(changed.then_some(HandoffFoldTarget {
+        switch_block,
+        previous_config,
+    }))
 }
 
 pub fn read_model_switch_seed_before(
@@ -391,10 +525,11 @@ pub fn read_model_switch_seed_before(
             saw_visible_block: false,
             committed,
             pending: None,
+            handoff_fold_target: None,
         });
     };
 
-    let last_trigger = latest_turn_trigger_before(connection, conversation_id, upper, true)?;
+    let last_trigger = latest_model_switch_flush_before(connection, conversation_id, upper)?;
     let flush_boundary = last_trigger.unwrap_or(first_visible_id);
     let committed =
         read_latest_config_block_in_bounds(connection, conversation_id, None, flush_boundary)?
@@ -405,11 +540,22 @@ pub fn read_model_switch_seed_before(
         Some(flush_boundary),
         upper,
     )?;
+    let handoff_fold_target = match (before_block_id, last_trigger) {
+        (Some(upper_id), Some(trigger_id)) => resolve_handoff_fold_target(
+            connection,
+            conversation_id,
+            first_visible_id,
+            trigger_id,
+            upper_id.as_i64(),
+        )?,
+        _ => None,
+    };
 
     Ok(ModelSwitchSeed {
         saw_visible_block: true,
         committed,
         pending,
+        handoff_fold_target,
     })
 }
 
@@ -510,10 +656,14 @@ fn collect_interrupt_ids(
              JOIN block_status AS bs ON bs.block_id = cb.block_id
              WHERE cb.conversation_id = ?1
                AND cb.block_id > ?2
-               AND bs.kind = 'interrupted'
+               AND bs.kind = ?3
              ORDER BY cb.block_id DESC
              LIMIT 1;",
-            params![conv_id.as_i64(), conversation.inherited_block_count],
+            params![
+                conv_id.as_i64(),
+                conversation.inherited_block_count,
+                StoredStatusKind::Interrupted.spelling(),
+            ],
             |row| row.get(0),
         )
         .optional()
@@ -560,8 +710,7 @@ fn collect_interrupt_ids(
     if let Some(resume_id) = resume_block {
         ids.extend([resume_id]);
     }
-    if let Some(trigger_id) = latest_turn_trigger_before(connection, conv_id, interrupt_id, false)?
-    {
+    if let Some(trigger_id) = latest_turn_trigger_before(connection, conv_id, interrupt_id)? {
         ids.extend([trigger_id]);
     }
     Ok(())
@@ -576,7 +725,7 @@ fn collect_frontier_and_anchor_ids(
     if let Some(frontier_block) = frontier {
         ids.extend([frontier_block.id.as_i64()]);
         if let Some(trigger_id) =
-            latest_turn_trigger_before(connection, conv_id, frontier_block.id.as_i64(), false)?
+            latest_turn_trigger_before(connection, conv_id, frontier_block.id.as_i64())?
         {
             ids.extend([trigger_id]);
         }
@@ -588,10 +737,14 @@ fn collect_frontier_and_anchor_ids(
                      JOIN block_status AS bs ON bs.block_id = cb.block_id
                      WHERE cb.conversation_id = ?1
                        AND cb.block_id > ?2
-                       AND bs.kind = 'compacted'
+                       AND bs.kind = ?3
                      ORDER BY cb.block_id ASC
                      LIMIT 1;",
-                    params![conv_id.as_i64(), frontier_block.id.as_i64()],
+                    params![
+                        conv_id.as_i64(),
+                        frontier_block.id.as_i64(),
+                        StoredStatusKind::Compacted.spelling(),
+                    ],
                     |row| row.get::<_, i64>(0),
                 )
                 .optional()

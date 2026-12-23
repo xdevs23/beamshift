@@ -184,6 +184,13 @@ pub fn slice_tail_on_turn_boundary(
 
     let boundaries = turn_boundary_indices(blocks);
     let mut chosen_boundary_pos = boundaries.len().saturating_sub(1);
+    while chosen_boundary_pos > 0
+        && blocks[boundaries[chosen_boundary_pos]..]
+            .iter()
+            .all(|block| is_standalone_boundary_payload(&block.payload))
+    {
+        chosen_boundary_pos -= 1;
+    }
     let mut turns_taken = 1_usize;
 
     while chosen_boundary_pos > 0 && turns_taken < max_turns {
@@ -228,9 +235,9 @@ pub fn slice_before_cursor_on_turn_boundary(
 pub fn oldest_cursor_block_id(blocks: &[ManagerBlockDto]) -> Option<i64> {
     blocks
         .iter()
-        .find(|block| !matches!(block.payload, ManagerBlockPayloadDto::ModelSwitch { .. }))
-        .or_else(|| blocks.first())
+        .filter(|block| !matches!(block.payload, ManagerBlockPayloadDto::ModelSwitch { .. }))
         .map(|block| block.id)
+        .min()
 }
 
 #[cfg(test)]
@@ -556,8 +563,9 @@ mod tests {
     }
 
     #[test]
-    fn oldest_cursor_falls_back_when_slice_only_contains_model_switch()
+    fn oldest_cursor_ignores_standalone_model_switch_and_tail_includes_long_preceding_turn()
     -> Result<(), InvalidHarnessId> {
+        let cc = HarnessId::parse("cc")?;
         let agy = HarnessId::parse("agy")?;
         let only_switch = vec![ManagerBlockDto {
             id: 42,
@@ -565,13 +573,43 @@ mod tests {
             payload: ManagerBlockPayloadDto::ModelSwitch {
                 from_harness: None,
                 from_model: None,
-                to_harness: agy,
+                to_harness: agy.clone(),
                 to_model: String::from("Beta"),
                 compacted: false,
             },
         }];
-        assert_eq!(oldest_cursor_block_id(&only_switch), Some(42));
+        assert_eq!(oldest_cursor_block_id(&only_switch), None);
         assert_eq!(oldest_cursor_block_id(&[]), None);
+
+        let mut blocks = vec![
+            text(1, ManagerRole::User, "earlier turn"),
+            text(2, ManagerRole::Assistant, "earlier reply"),
+            text(10, ManagerRole::User, "long turn"),
+        ];
+        for id in 11..=160 {
+            if id == 50 {
+                continue;
+            }
+            blocks.push(text(id, ManagerRole::Assistant, "chunk"));
+        }
+        blocks.push(ManagerBlockDto {
+            id: 50,
+            created_at: 50,
+            payload: ManagerBlockPayloadDto::ModelSwitch {
+                from_harness: Some(cc),
+                from_model: Some(String::from("Alpha")),
+                to_harness: agy,
+                to_model: String::from("Beta"),
+                compacted: false,
+            },
+        });
+
+        let tail = slice_tail_on_turn_boundary(&blocks, 20, 120);
+        assert_eq!(tail.blocks.first().map(|b| b.id), Some(10));
+        assert_eq!(tail.blocks.last().map(|b| b.id), Some(50));
+        assert_eq!(tail.blocks.len(), 151);
+        assert!(tail.has_more_before);
+        assert_eq!(oldest_cursor_block_id(tail.blocks), Some(10));
         Ok(())
     }
 }

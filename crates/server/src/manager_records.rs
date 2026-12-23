@@ -186,6 +186,11 @@ pub fn blocks_to_dtos(
     )
 }
 
+pub struct ProjectedIncrementalDtos {
+    pub blocks: Vec<ManagerBlockDto>,
+    pub updated_blocks: Vec<ManagerBlockDto>,
+}
+
 #[must_use]
 pub fn blocks_to_dtos_with_context(
     blocks: Vec<Block>,
@@ -195,6 +200,47 @@ pub fn blocks_to_dtos_with_context(
     mcp_schema_prefixes: &[&str],
     flush_trailing_switch: bool,
 ) -> Vec<ManagerBlockDto> {
+    project_blocks_with_context(
+        blocks,
+        extra_tool_calls,
+        seed,
+        catalog_models,
+        mcp_schema_prefixes,
+        flush_trailing_switch,
+        false,
+    )
+    .blocks
+}
+
+#[must_use]
+pub fn blocks_to_incremental_dtos_with_context(
+    blocks: Vec<Block>,
+    extra_tool_calls: &[Block],
+    seed: &ModelSwitchSeed,
+    catalog_models: &[CatalogModel],
+    mcp_schema_prefixes: &[&str],
+    flush_trailing_switch: bool,
+) -> ProjectedIncrementalDtos {
+    project_blocks_with_context(
+        blocks,
+        extra_tool_calls,
+        seed,
+        catalog_models,
+        mcp_schema_prefixes,
+        flush_trailing_switch,
+        true,
+    )
+}
+
+fn project_blocks_with_context(
+    blocks: Vec<Block>,
+    extra_tool_calls: &[Block],
+    seed: &ModelSwitchSeed,
+    catalog_models: &[CatalogModel],
+    mcp_schema_prefixes: &[&str],
+    flush_trailing_switch: bool,
+    incremental: bool,
+) -> ProjectedIncrementalDtos {
     let tool_names: HashMap<BlockId, String> = extra_tool_calls
         .iter()
         .chain(blocks.iter())
@@ -237,21 +283,48 @@ pub fn blocks_to_dtos_with_context(
         parsed_results,
         mcp_schema_prefixes,
     };
+    let mut updated_blocks = Vec::new();
+    if incremental {
+        for extra in extra_tool_calls {
+            if extra.frontend_visible
+                && result_enrichments.contains_key(&extra.id)
+                && let Some(dto) = block_to_dto(extra.clone(), &mut ctx)
+            {
+                updated_blocks.push(dto);
+            }
+        }
+    }
+
     let mut dtos = Vec::with_capacity(blocks.len());
-    let mut switches = ModelSwitchTracker::from_seed(seed);
+    let mut switches = ModelSwitchTracker::from_seed(seed, incremental);
     for block in blocks {
         if let Some(config) = config_from_block(&block) {
             switches.observe_config(block.id, block.created_at, config);
             continue;
         }
+        if matches!(block.payload, BlockPayload::TurnRetry { .. }) {
+            switches.on_turn_retry(catalog_models, &mut dtos);
+            if let Some(dto) = block_to_dto(block, &mut ctx) {
+                dtos.push(dto);
+            }
+            continue;
+        }
         if let Some(dto) = block_to_dto(block, &mut ctx)
-            && !switches.before_visible_dto(&dto.payload, catalog_models, &mut dtos)
+            && !switches.before_visible_dto(
+                &dto.payload,
+                catalog_models,
+                &mut dtos,
+                &mut updated_blocks,
+            )
         {
             dtos.push(dto);
         }
     }
     switches.finish(flush_trailing_switch, catalog_models, &mut dtos);
-    dtos
+    ProjectedIncrementalDtos {
+        blocks: dtos,
+        updated_blocks,
+    }
 }
 
 #[must_use]

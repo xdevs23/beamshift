@@ -9,6 +9,7 @@ use std::task::{Context, Poll, Waker};
 
 use beamshift_contracts::{
     ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
+    ManagerHistoryWindowDto,
 };
 use leptos::prelude::{LocalStorage, StoredValue, UpdateValue, WithValue};
 
@@ -230,9 +231,7 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
             }
             resp.active_conversation = Some(created);
             resp.blocks.clear();
-            resp.has_more_before = false;
-            resp.oldest_loaded_block_id = None;
-            resp.newest_loaded_block_id = None;
+            resp.history = ManagerHistoryWindowDto::default();
             resp.streaming_tails.clear();
             resp.queued_messages.clear();
             resp.queued_parked_by_stop = false;
@@ -253,9 +252,7 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
                 conversations: vec![created.clone()],
                 active_conversation: Some(created),
                 blocks: Vec::new(),
-                has_more_before: false,
-                oldest_loaded_block_id: None,
-                newest_loaded_block_id: None,
+                history: ManagerHistoryWindowDto::default(),
                 streaming_tails: Vec::new(),
                 queued_messages: Vec::new(),
                 queued_parked_by_stop: false,
@@ -726,7 +723,8 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use beamshift_contracts::{
-        ManagerConversationDto, ManagerConversationResponse, SlashCommandDescriptor,
+        ManagerConversationDto, ManagerConversationResponse, ManagerHistoryWindowDto,
+        SlashCommandDescriptor,
     };
 
     use super::{
@@ -1245,9 +1243,7 @@ mod tests {
             conversations: vec![sample_conversation(10)],
             active_conversation: Some(sample_conversation(10)),
             blocks: Vec::new(),
-            has_more_before: false,
-            oldest_loaded_block_id: None,
-            newest_loaded_block_id: None,
+            history: ManagerHistoryWindowDto::default(),
             streaming_tails: Vec::new(),
             queued_messages: Vec::new(),
             queued_parked_by_stop: false,

@@ -533,8 +533,8 @@ mod tests {
 
     use beamshift_contracts::{
         HarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerConversationDto,
-        ManagerConversationResponse, ManagerQueuedMessageDto, ManagerRole, ManagerSubagentDto,
-        ManagerSubagentStatus, ReasoningEffortLevel,
+        ManagerConversationResponse, ManagerHistoryWindowDto, ManagerQueuedMessageDto, ManagerRole,
+        ManagerSubagentDto, ManagerSubagentStatus, ReasoningEffortLevel,
     };
     use leptos::prelude::*;
 
@@ -570,9 +570,7 @@ mod tests {
             conversations: Vec::new(),
             active_conversation: None,
             blocks: Vec::new(),
-            has_more_before: false,
-            oldest_loaded_block_id: None,
-            newest_loaded_block_id: None,
+            history: ManagerHistoryWindowDto::default(),
             streaming_tails: Vec::new(),
             queued_messages: Vec::new(),
             queued_parked_by_stop: false,

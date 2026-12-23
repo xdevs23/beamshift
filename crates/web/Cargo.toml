@@ -89,6 +89,7 @@ web-sys = { workspace = true, features = [
     "Navigator",
     "Node",
     "NodeList",
+    "Performance",
     "PointerEvent",
     "ProgressEvent",
     "Range",

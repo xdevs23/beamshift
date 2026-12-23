@@ -21,7 +21,7 @@ const LATENCY_CHUNK_BASE_MS: f64 = 100.0;
 const LATENCY_CHUNK_SPAN_MS: f64 = 400.0;
 const LATENCY_CHUNK_MAX_BOOST: f64 = 0.35;
 const CHUNK_STEP_BLOCKS: usize = 10;
-const CHUNK_STEP_COUNT: u32 = 38;
+const CHUNK_STEP_COUNT: u16 = 38;
 
 const INITIAL_ERROR_BACKOFF_MS: f64 = 1000.0;
 const MAX_ERROR_BACKOFF_SHIFT: u32 = 4;
@@ -71,10 +71,23 @@ pub(super) enum PrefetchDecision {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ScrollSample {
+    scroll_top: f64,
     remaining_px: f64,
     scroll_height: f64,
     client_height: f64,
     timestamp_ms: f64,
+}
+
+impl ScrollSample {
+    const fn from_viewport(viewport: ScrollViewport, remaining_px: f64, timestamp_ms: f64) -> Self {
+        Self {
+            scroll_top: viewport.scroll_top,
+            remaining_px,
+            scroll_height: viewport.scroll_height,
+            client_height: viewport.client_height,
+            timestamp_ms,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +101,7 @@ enum FetchPhase {
 pub(super) struct ScrollPrefetchEstimator {
     last_sample: Option<ScrollSample>,
     velocity_px_per_ms: f64,
+    pending_upward_px: f64,
     has_upward_intent: bool,
     latency_ms: Option<f64>,
     phase: FetchPhase,
@@ -107,6 +121,7 @@ impl ScrollPrefetchEstimator {
         Self {
             last_sample: None,
             velocity_px_per_ms: 0.0,
+            pending_upward_px: 0.0,
             has_upward_intent: false,
             latency_ms: None,
             phase: FetchPhase::Idle,
@@ -118,6 +133,7 @@ impl ScrollPrefetchEstimator {
     pub(super) fn reset_for_thread(&mut self) {
         self.last_sample = None;
         self.velocity_px_per_ms = 0.0;
+        self.pending_upward_px = 0.0;
         self.has_upward_intent = false;
         self.phase = FetchPhase::Idle;
         self.consecutive_errors = 0;
@@ -127,7 +143,28 @@ impl ScrollPrefetchEstimator {
     pub(super) fn reset_motion(&mut self) {
         self.last_sample = None;
         self.velocity_px_per_ms = 0.0;
+        self.pending_upward_px = 0.0;
         self.has_upward_intent = false;
+    }
+
+    pub(super) fn seed_viewport_without_intent(
+        &mut self,
+        viewport: ScrollViewport,
+        timestamp_ms: f64,
+    ) {
+        if !timestamp_ms.is_finite() || !viewport.is_scrollable() {
+            return;
+        }
+        self.velocity_px_per_ms = 0.0;
+        self.pending_upward_px = 0.0;
+        self.has_upward_intent = false;
+        self.last_sample = Some(ScrollSample {
+            scroll_top: viewport.scroll_top,
+            remaining_px: viewport.remaining_to_top(),
+            scroll_height: viewport.scroll_height,
+            client_height: viewport.client_height,
+            timestamp_ms,
+        });
     }
 
     pub(super) fn cancel_in_flight(&mut self) {
@@ -146,6 +183,113 @@ impl ScrollPrefetchEstimator {
         }
     }
 
+    fn apply_upward_velocity(&mut self, upward_px: f64, dt_ms: f64) {
+        let inst_velocity = (upward_px / dt_ms).min(MAX_VELOCITY_PX_PER_MS);
+        self.velocity_px_per_ms = if self.velocity_px_per_ms <= 0.0 {
+            inst_velocity
+        } else {
+            VELOCITY_EWMA_ALPHA.mul_add(
+                inst_velocity,
+                (1.0 - VELOCITY_EWMA_ALPHA) * self.velocity_px_per_ms,
+            )
+        };
+    }
+
+    fn record_scroll_delta(
+        &mut self,
+        prev: ScrollSample,
+        viewport: ScrollViewport,
+        remaining_px: f64,
+        timestamp_ms: f64,
+    ) -> bool {
+        let dt_ms = timestamp_ms - prev.timestamp_ms;
+        if dt_ms < 0.0 {
+            return false;
+        }
+        let scroll_up_px = viewport.scroll_top.abs() - prev.scroll_top.abs();
+        let remaining_decrease_px = prev.remaining_px - remaining_px;
+        let upward_delta_px = if remaining_decrease_px > 0.0 && scroll_up_px > 0.0 {
+            remaining_decrease_px.min(scroll_up_px)
+        } else if remaining_decrease_px < 0.0 && scroll_up_px < 0.0 {
+            remaining_decrease_px.max(scroll_up_px)
+        } else {
+            0.0
+        };
+        let geometry_changed = (viewport.scroll_height - prev.scroll_height).abs() > 0.0
+            || (viewport.client_height - prev.client_height).abs() > 0.0;
+
+        if upward_delta_px.abs() <= SCROLL_JITTER_PX {
+            if dt_ms > STALE_SCROLL_GAP_MS {
+                self.velocity_px_per_ms = 0.0;
+                self.pending_upward_px = 0.0;
+                self.last_sample = Some(ScrollSample::from_viewport(
+                    viewport,
+                    remaining_px,
+                    timestamp_ms,
+                ));
+            } else if dt_ms > 0.0 && self.pending_upward_px > SCROLL_JITTER_PX {
+                let pending = self.pending_upward_px;
+                self.pending_upward_px = 0.0;
+                self.apply_upward_velocity(pending, dt_ms);
+                self.last_sample = Some(ScrollSample::from_viewport(
+                    viewport,
+                    remaining_px,
+                    timestamp_ms,
+                ));
+            } else if geometry_changed {
+                self.last_sample = Some(ScrollSample::from_viewport(
+                    viewport,
+                    remaining_px,
+                    prev.timestamp_ms,
+                ));
+            }
+        } else if dt_ms > STALE_SCROLL_GAP_MS {
+            self.velocity_px_per_ms = 0.0;
+            self.pending_upward_px = 0.0;
+            self.has_upward_intent = upward_delta_px > SCROLL_JITTER_PX;
+            if self.has_upward_intent && self.phase == FetchPhase::Stalled {
+                self.phase = FetchPhase::Idle;
+            }
+            self.last_sample = Some(ScrollSample::from_viewport(
+                viewport,
+                remaining_px,
+                timestamp_ms,
+            ));
+        } else if upward_delta_px < -SCROLL_JITTER_PX {
+            self.velocity_px_per_ms = 0.0;
+            self.pending_upward_px = 0.0;
+            self.has_upward_intent = false;
+            self.last_sample = Some(ScrollSample::from_viewport(
+                viewport,
+                remaining_px,
+                timestamp_ms,
+            ));
+        } else {
+            self.has_upward_intent = true;
+            if self.phase == FetchPhase::Stalled {
+                self.phase = FetchPhase::Idle;
+            }
+            if dt_ms == 0.0 {
+                self.pending_upward_px += upward_delta_px;
+                self.last_sample = Some(ScrollSample::from_viewport(
+                    viewport,
+                    remaining_px,
+                    prev.timestamp_ms,
+                ));
+            } else {
+                let total_upward_px = self.pending_upward_px + upward_delta_px;
+                self.pending_upward_px = 0.0;
+                self.apply_upward_velocity(total_upward_px, dt_ms);
+                self.last_sample = Some(ScrollSample::from_viewport(
+                    viewport,
+                    remaining_px,
+                    timestamp_ms,
+                ));
+            }
+        }
+        true
+    }
+
     #[must_use]
     pub(super) fn record_scroll(
         &mut self,
@@ -156,88 +300,24 @@ impl ScrollPrefetchEstimator {
         if !timestamp_ms.is_finite() || !viewport.is_scrollable() {
             return PrefetchDecision::Idle;
         }
-
         let remaining_px = viewport.remaining_to_top();
         match self.last_sample {
             None => {
                 self.velocity_px_per_ms = 0.0;
+                self.pending_upward_px = 0.0;
                 self.has_upward_intent = viewport.scroll_top.abs() > SCROLL_JITTER_PX;
-                self.last_sample = Some(ScrollSample {
+                self.last_sample = Some(ScrollSample::from_viewport(
+                    viewport,
                     remaining_px,
-                    scroll_height: viewport.scroll_height,
-                    client_height: viewport.client_height,
                     timestamp_ms,
-                });
+                ));
             }
             Some(prev) => {
-                let dt_ms = timestamp_ms - prev.timestamp_ms;
-                if dt_ms < 0.0 {
+                if !self.record_scroll_delta(prev, viewport, remaining_px, timestamp_ms) {
                     return PrefetchDecision::Idle;
-                }
-                let height_shift = (viewport.scroll_height - prev.scroll_height)
-                    - (viewport.client_height - prev.client_height);
-                let adjusted_prev_remaining = (prev.remaining_px + height_shift).max(0.0);
-                let upward_delta_px = adjusted_prev_remaining - remaining_px;
-
-                if upward_delta_px.abs() <= SCROLL_JITTER_PX {
-                    if dt_ms > STALE_SCROLL_GAP_MS {
-                        self.velocity_px_per_ms = 0.0;
-                        self.last_sample = Some(ScrollSample {
-                            remaining_px,
-                            scroll_height: viewport.scroll_height,
-                            client_height: viewport.client_height,
-                            timestamp_ms,
-                        });
-                    } else if height_shift.abs() > 0.0 {
-                        self.last_sample = Some(ScrollSample {
-                            remaining_px: adjusted_prev_remaining,
-                            scroll_height: viewport.scroll_height,
-                            client_height: viewport.client_height,
-                            timestamp_ms: prev.timestamp_ms,
-                        });
-                    }
-                } else {
-                    if dt_ms > STALE_SCROLL_GAP_MS {
-                        self.velocity_px_per_ms = 0.0;
-                        if upward_delta_px > SCROLL_JITTER_PX {
-                            self.has_upward_intent = true;
-                            if self.phase == FetchPhase::Stalled {
-                                self.phase = FetchPhase::Idle;
-                            }
-                        } else {
-                            self.has_upward_intent = false;
-                        }
-                    } else if upward_delta_px < -SCROLL_JITTER_PX {
-                        self.velocity_px_per_ms = 0.0;
-                        self.has_upward_intent = false;
-                    } else {
-                        self.has_upward_intent = true;
-                        if self.phase == FetchPhase::Stalled {
-                            self.phase = FetchPhase::Idle;
-                        }
-                        if dt_ms > 0.0 {
-                            let inst_velocity =
-                                (upward_delta_px / dt_ms).min(MAX_VELOCITY_PX_PER_MS);
-                            self.velocity_px_per_ms = if self.velocity_px_per_ms <= 0.0 {
-                                inst_velocity
-                            } else {
-                                VELOCITY_EWMA_ALPHA.mul_add(
-                                    inst_velocity,
-                                    (1.0 - VELOCITY_EWMA_ALPHA) * self.velocity_px_per_ms,
-                                )
-                            };
-                        }
-                    }
-                    self.last_sample = Some(ScrollSample {
-                        remaining_px,
-                        scroll_height: viewport.scroll_height,
-                        client_height: viewport.client_height,
-                        timestamp_ms,
-                    });
                 }
             }
         }
-
         self.evaluate_prefetch(viewport, timestamp_ms, has_more_before)
     }
 
@@ -301,15 +381,6 @@ impl ScrollPrefetchEstimator {
         let Some(viewport) = post_viewport else {
             return PrefetchDecision::Idle;
         };
-        if let Some(prev) = self.last_sample.as_mut() {
-            let height_shift = (viewport.scroll_height - prev.scroll_height)
-                - (viewport.client_height - prev.client_height);
-            if height_shift > 0.0 {
-                prev.remaining_px = (prev.remaining_px + height_shift).max(0.0);
-                prev.scroll_height = viewport.scroll_height;
-                prev.client_height = viewport.client_height;
-            }
-        }
         self.evaluate_prefetch(viewport, now_ms, has_more_before)
     }
 
@@ -376,7 +447,7 @@ impl ScrollPrefetchEstimator {
         for step in 1..=CHUNK_STEP_COUNT {
             let threshold = (f64::from(step) - 0.5) / total_steps;
             if scale >= threshold {
-                chosen_step = usize::try_from(step).unwrap_or(0);
+                chosen_step = usize::from(step);
             }
         }
         (DEFAULT_PREFETCH_LIMIT + chosen_step * CHUNK_STEP_BLOCKS)
@@ -532,12 +603,54 @@ mod tests {
         let after_explicit_v = estimator.effective_velocity_px_per_ms(40.0);
         assert!((after_explicit_v - 4.0).abs() < 0.05);
 
+        estimator.notify_prepend_height(4000.0);
         assert_eq!(
             estimator.record_scroll(vp(-2240.0, 17_500.0, 1000.0), 60.0, true),
             PrefetchDecision::Idle
         );
-        let after_implicit_v = estimator.effective_velocity_px_per_ms(60.0);
-        assert!((after_implicit_v - 4.0).abs() < 0.05);
+        let after_second_prepend_v = estimator.effective_velocity_px_per_ms(60.0);
+        assert!((after_second_prepend_v - 4.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn growth_below_viewport_with_scroll_anchoring_does_not_create_upward_velocity_or_intent() {
+        let mut estimator = ScrollPrefetchEstimator::new();
+        estimator.seed_viewport_without_intent(vp(-2000.0, 10_000.0, 1000.0), 0.0);
+        assert!(!estimator.has_upward_intent);
+
+        assert_eq!(
+            estimator.record_scroll(vp(-2300.0, 10_300.0, 1000.0), 20.0, true),
+            PrefetchDecision::Idle
+        );
+        assert!((estimator.effective_velocity_px_per_ms(20.0) - 0.0).abs() < f64::EPSILON);
+        assert!(!estimator.has_upward_intent);
+
+        assert_eq!(
+            estimator.record_scroll(vp(-2300.0, 10_600.0, 1000.0), 40.0, true),
+            PrefetchDecision::Idle
+        );
+        assert!((estimator.effective_velocity_px_per_ms(40.0) - 0.0).abs() < f64::EPSILON);
+        assert!(!estimator.has_upward_intent);
+    }
+
+    #[test]
+    fn zero_dt_scroll_events_accumulate_distance_without_dropping_velocity() {
+        let mut estimator = ScrollPrefetchEstimator::new();
+        assert_eq!(
+            estimator.record_scroll(vp(-100.0, 20_000.0, 1000.0), 100.0, true),
+            PrefetchDecision::Idle
+        );
+        assert_eq!(
+            estimator.record_scroll(vp(-180.0, 20_000.0, 1000.0), 100.0, true),
+            PrefetchDecision::Idle
+        );
+        assert!(estimator.has_upward_intent);
+        assert_eq!(
+            estimator.record_scroll(vp(-260.0, 20_000.0, 1000.0), 120.0, true),
+            PrefetchDecision::Idle
+        );
+        let velocity = estimator.effective_velocity_px_per_ms(120.0);
+        assert!((velocity - 8.0).abs() < 0.01);
     }
 
     #[test]

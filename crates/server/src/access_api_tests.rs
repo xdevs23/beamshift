@@ -2268,8 +2268,8 @@ async fn assert_blocks_and_tail_access(
     let tail_resp = server.req("GET", tail_path, Some(allowed_cookie)).await?;
     assert_eq!(tail_resp.status, StatusCode::OK);
     let tail: ManagerBlocksTailResponse = tail_resp.json()?;
-    assert!(!tail.reset_required);
-    assert_eq!(tail.blocks.len(), 1);
+    assert!(!tail.delta.reset_required);
+    assert_eq!(tail.delta.blocks.len(), 1);
     Ok(())
 }
 
@@ -2357,5 +2357,80 @@ async fn pagination_blocks_and_tail_routes_enforce_manager_and_coding_read_permi
     )
     .await?;
 
+    assert_cross_kind_and_cross_project_pagination_isolation(
+        &server,
+        &project_id,
+        (
+            mgr_conv.id.as_i64(),
+            mgr_ids[0].as_i64(),
+            mgr_ids[1].as_i64(),
+        ),
+        (
+            cod_conv.id.as_i64(),
+            cod_ids[0].as_i64(),
+            cod_ids[1].as_i64(),
+        ),
+    )
+    .await?;
+
     server.finish().await
+}
+
+async fn assert_cross_kind_and_cross_project_pagination_isolation(
+    server: &AccessApiTestServer,
+    project_id: &ProjectId,
+    (mgr_conv_id, mgr_first_id, mgr_second_id): (i64, i64, i64),
+    (cod_conv_id, cod_first_id, cod_second_id): (i64, i64, i64),
+) -> Result<(), Box<dyn Error>> {
+    let other_project_id = server.create_project("proj-page-other", "Other Page Project")?;
+    let both_role = server.store().create_role("Both Manager And VM Reader")?;
+    for scope_project in [project_id, &other_project_id] {
+        server.grant(
+            both_role.id,
+            Permission::ProjectManagerRead,
+            PermissionScope::Project(scope_project.clone()),
+        )?;
+        server.grant(
+            both_role.id,
+            Permission::ProjectVmRead,
+            PermissionScope::Project(scope_project.clone()),
+        )?;
+    }
+    let (_, both_cookie) = server.redeem_role_cookie(both_role.id, None).await?;
+    let pid = project_id.as_str();
+    let other_pid = other_project_id.as_str();
+
+    let mismatched_routes = [
+        format!(
+            "/api/projects/{pid}/manager/conversations/{cod_conv_id}/blocks?before_block_id={cod_second_id}"
+        ),
+        format!(
+            "/api/projects/{pid}/manager/conversations/{cod_conv_id}/tail?after_block_id={cod_first_id}"
+        ),
+        format!(
+            "/api/projects/{pid}/sessions/conversations/{mgr_conv_id}/blocks?before_block_id={mgr_second_id}"
+        ),
+        format!(
+            "/api/projects/{pid}/sessions/conversations/{mgr_conv_id}/tail?after_block_id={mgr_first_id}"
+        ),
+        format!(
+            "/api/projects/{other_pid}/manager/conversations/{mgr_conv_id}/blocks?before_block_id={mgr_second_id}"
+        ),
+        format!(
+            "/api/projects/{other_pid}/manager/conversations/{mgr_conv_id}/tail?after_block_id={mgr_first_id}"
+        ),
+        format!(
+            "/api/projects/{other_pid}/sessions/conversations/{cod_conv_id}/blocks?before_block_id={cod_second_id}"
+        ),
+        format!(
+            "/api/projects/{other_pid}/sessions/conversations/{cod_conv_id}/tail?after_block_id={cod_first_id}"
+        ),
+    ];
+    for path in &mismatched_routes {
+        let resp = server.req("GET", path, Some(&both_cookie)).await?;
+        assert_eq!(resp.status, StatusCode::NOT_FOUND, "path: {path}");
+        let err: ApiErrorResponse = resp.json()?;
+        assert_eq!(err.code, "conversation_not_found", "path: {path}");
+    }
+    Ok(())
 }

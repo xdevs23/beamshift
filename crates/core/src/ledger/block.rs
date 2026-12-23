@@ -138,11 +138,18 @@ pub struct StoredConfigBlock {
     pub config: StoredConversationConfig,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HandoffFoldTarget {
+    pub switch_block: StoredConfigBlock,
+    pub previous_config: Option<StoredConversationConfig>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ModelSwitchSeed {
     pub saw_visible_block: bool,
     pub committed: Option<StoredConversationConfig>,
     pub pending: Option<StoredConfigBlock>,
+    pub handoff_fold_target: Option<HandoffFoldTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +164,7 @@ pub struct BlockPage {
 pub struct IncrementalBlocksPage {
     pub blocks: Vec<Block>,
     pub anchor_present: bool,
+    pub exceeded_limit: bool,
     pub newest_block_id: Option<BlockId>,
 }
 
@@ -207,6 +215,15 @@ pub enum BlockKind {
     Title,
     SlashCommand,
     CommandOutput,
+}
+
+impl BlockKind {
+    pub const AUTONOMOUS_TURN_TRIGGERS: [Self; 4] = [
+        Self::ScheduledWake,
+        Self::BoardNotification,
+        Self::SubagentNotification,
+        Self::SlashCommand,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -385,6 +402,39 @@ impl<R> BlockPayload<R> {
             Self::Title { .. } => BlockKind::Title,
             Self::SlashCommand { .. } => BlockKind::SlashCommand,
             Self::CommandOutput { .. } => BlockKind::CommandOutput,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_turn_trigger(&self) -> bool {
+        matches!(
+            self,
+            Self::Text {
+                role: Role::User,
+                ..
+            } | Self::Attachment {
+                role: Role::User,
+                ..
+            } | Self::ScheduledWake { .. }
+                | Self::BoardNotification { .. }
+                | Self::SubagentNotification { .. }
+                | Self::SlashCommand { .. }
+        )
+    }
+
+    #[must_use]
+    pub const fn referenced_block_id(&self) -> Option<&R> {
+        match self {
+            Self::ToolResult {
+                source_block_id, ..
+            }
+            | Self::ToolError {
+                source_block_id, ..
+            } => Some(source_block_id),
+            Self::ApprovalRequest { call_block_id, .. } => Some(call_block_id),
+            Self::ApprovalDecision { for_block_id, .. } => Some(for_block_id),
+            Self::TurnRetry { for_error_block_id } => Some(for_error_block_id),
+            _ => None,
         }
     }
 

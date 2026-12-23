@@ -37,7 +37,7 @@ pub(super) fn resolve_incremental_tail_target(
     let active = resp.active_conversation.as_ref()?;
     Some(IncrementalTailTarget {
         conversation_id: active.id,
-        after_block_id: resp.newest_loaded_block_id,
+        after_block_id: resp.history.newest_loaded_block_id,
     })
 }
 
@@ -46,7 +46,7 @@ pub(super) fn tail_requires_full_reload(
     target_conv_id: i64,
     tail: &ManagerBlocksTailResponse,
 ) -> bool {
-    if tail.reset_required || tail.conversation_id != target_conv_id {
+    if tail.delta.reset_required || tail.conversation_id != target_conv_id {
         return true;
     }
     if context.target == ThreadTarget::Latest
@@ -64,7 +64,7 @@ pub(super) fn merge_incremental_tail_into_snapshot(
     existing: &mut ManagerConversationResponse,
     tail: ManagerBlocksTailResponse,
 ) -> bool {
-    if tail.reset_required
+    if tail.delta.reset_required
         || existing
             .active_conversation
             .as_ref()
@@ -73,14 +73,24 @@ pub(super) fn merge_incremental_tail_into_snapshot(
         return false;
     }
 
-    if !tail.blocks.is_empty() {
+    if !tail.delta.removed_block_ids.is_empty() {
+        let removed: HashSet<i64> = tail.delta.removed_block_ids.into_iter().collect();
+        existing.blocks.retain(|block| !removed.contains(&block.id));
+    }
+
+    if !tail.delta.updated_blocks.is_empty() || !tail.delta.blocks.is_empty() {
         let mut index_by_id: HashMap<i64, usize> = existing
             .blocks
             .iter()
             .enumerate()
             .map(|(idx, block)| (block.id, idx))
             .collect();
-        for incoming in tail.blocks {
+        for updated in tail.delta.updated_blocks {
+            if let Some(&existing_idx) = index_by_id.get(&updated.id) {
+                existing.blocks[existing_idx] = updated;
+            }
+        }
+        for incoming in tail.delta.blocks {
             if let Some(&existing_idx) = index_by_id.get(&incoming.id) {
                 existing.blocks[existing_idx] = incoming;
             } else {
@@ -91,11 +101,11 @@ pub(super) fn merge_incremental_tail_into_snapshot(
         }
     }
 
-    if tail.newest_loaded_block_id.is_some() {
-        existing.newest_loaded_block_id = tail.newest_loaded_block_id;
+    if tail.delta.newest_loaded_block_id.is_some() {
+        existing.history.newest_loaded_block_id = tail.delta.newest_loaded_block_id;
     }
-    if existing.oldest_loaded_block_id.is_none() && !existing.blocks.is_empty() {
-        existing.oldest_loaded_block_id = oldest_cursor_block_id(&existing.blocks);
+    if existing.history.oldest_loaded_block_id.is_none() && !existing.blocks.is_empty() {
+        existing.history.oldest_loaded_block_id = oldest_cursor_block_id(&existing.blocks);
     }
 
     existing.conversations = tail.conversations;
@@ -124,12 +134,14 @@ pub(super) struct PrependOlderOutcome {
 
 pub(super) fn prepend_older_blocks_into_snapshot(
     existing: &mut ManagerConversationResponse,
+    expected_before_block_id: i64,
     page: ManagerBlocksPageResponse,
 ) -> Option<PrependOlderOutcome> {
     if existing
         .active_conversation
         .as_ref()
         .is_none_or(|conv| conv.id != page.conversation_id)
+        || existing.history.oldest_loaded_block_id != Some(expected_before_block_id)
     {
         return None;
     }
@@ -144,25 +156,26 @@ pub(super) fn prepend_older_blocks_into_snapshot(
     let added_blocks = prepended.len();
     prepended.append(&mut existing.blocks);
     existing.blocks = prepended;
-    existing.has_more_before = page.has_more_before;
+    existing.history.has_more_before = page.has_more_before;
     if page.oldest_loaded_block_id.is_some() {
-        existing.oldest_loaded_block_id = page.oldest_loaded_block_id;
-    } else if existing.oldest_loaded_block_id.is_none() && !existing.blocks.is_empty() {
-        existing.oldest_loaded_block_id = oldest_cursor_block_id(&existing.blocks);
+        existing.history.oldest_loaded_block_id = page.oldest_loaded_block_id;
+    } else if existing.history.oldest_loaded_block_id.is_none() && !existing.blocks.is_empty() {
+        existing.history.oldest_loaded_block_id = oldest_cursor_block_id(&existing.blocks);
     }
     Some(PrependOlderOutcome {
         added_blocks,
-        has_more_before: existing.has_more_before,
-        oldest_loaded_block_id: existing.oldest_loaded_block_id,
+        has_more_before: existing.history.has_more_before,
+        oldest_loaded_block_id: existing.history.oldest_loaded_block_id,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use beamshift_contracts::{
-        HarnessId, InvalidHarnessId, ManagerBlockDto, ManagerBlockPayloadDto,
+        DraftKindWire, HarnessId, InvalidHarnessId, ManagerBlockDto, ManagerBlockPayloadDto,
         ManagerBlocksPageResponse, ManagerBlocksTailResponse, ManagerConversationDto,
-        ManagerConversationResponse, ManagerRole,
+        ManagerConversationResponse, ManagerHistoryWindowDto, ManagerRole, ManagerTailDeltaDto,
+        ManagerToolKind, ManagerToolPresentationDto,
     };
 
     use super::{
@@ -211,9 +224,11 @@ mod tests {
             conversations: vec![active.clone()],
             active_conversation: Some(active),
             blocks,
-            has_more_before: true,
-            oldest_loaded_block_id: oldest,
-            newest_loaded_block_id: newest,
+            history: ManagerHistoryWindowDto {
+                has_more_before: true,
+                oldest_loaded_block_id: oldest,
+                newest_loaded_block_id: newest,
+            },
             streaming_tails: Vec::new(),
             queued_messages: Vec::new(),
             queued_parked_by_stop: false,
@@ -233,9 +248,7 @@ mod tests {
         let active = conv(conv_id);
         ManagerBlocksTailResponse {
             conversation_id: conv_id,
-            reset_required: false,
-            blocks: Vec::new(),
-            newest_loaded_block_id: None,
+            delta: ManagerTailDeltaDto::default(),
             conversations: vec![active.clone()],
             active_conversation: Some(active),
             streaming_tails: Vec::new(),
@@ -254,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn incremental_tail_merge_appends_dedups_in_place_and_preserves_older_pages()
+    fn incremental_tail_merge_appends_updates_removes_and_preserves_older_pages()
     -> Result<(), InvalidHarnessId> {
         let cc = HarnessId::parse("cc")?;
         let agy = HarnessId::parse("agy")?;
@@ -262,7 +275,28 @@ mod tests {
             10,
             vec![
                 text(10, ManagerRole::User, "loaded older"),
-                text(11, ManagerRole::Assistant, "older reply"),
+                ManagerBlockDto {
+                    id: 11,
+                    created_at: 11,
+                    payload: ManagerBlockPayloadDto::ToolCall {
+                        call_id: String::from("c1"),
+                        name: String::from("board_create_task"),
+                        input: String::from("{}"),
+                        interactive: false,
+                        presentation: ManagerToolPresentationDto {
+                            kind: ManagerToolKind::BoardWrite,
+                            label: String::from("Created task"),
+                            summary: String::from("New task"),
+                            task_id: None,
+                            draft_id: None,
+                            draft_kind: None,
+                            draft_path: None,
+                            status_label: None,
+                            description: None,
+                            quotes: Vec::new(),
+                        },
+                    },
+                },
                 ManagerBlockDto {
                     id: 12,
                     created_at: 12,
@@ -276,15 +310,38 @@ mod tests {
                 },
             ],
         );
-        snapshot.has_more_before = true;
-        snapshot.oldest_loaded_block_id = Some(10);
-        snapshot.newest_loaded_block_id = Some(12);
+        snapshot.history.has_more_before = true;
+        snapshot.history.oldest_loaded_block_id = Some(10);
+        snapshot.history.newest_loaded_block_id = Some(12);
 
         let mut tail = empty_tail(10);
-        tail.blocks = vec![
+        tail.delta.removed_block_ids = vec![12];
+        tail.delta.updated_blocks = vec![ManagerBlockDto {
+            id: 11,
+            created_at: 11,
+            payload: ManagerBlockPayloadDto::ToolCall {
+                call_id: String::from("c1"),
+                name: String::from("board_create_task"),
+                input: String::from("{}"),
+                interactive: false,
+                presentation: ManagerToolPresentationDto {
+                    kind: ManagerToolKind::BoardWrite,
+                    label: String::from("Created #125"),
+                    summary: String::from("New task"),
+                    task_id: Some(125),
+                    draft_id: Some(7),
+                    draft_kind: Some(DraftKindWire::Design),
+                    draft_path: None,
+                    status_label: Some(String::from("Recorded")),
+                    description: None,
+                    quotes: Vec::new(),
+                },
+            },
+        }];
+        tail.delta.blocks = vec![
             ManagerBlockDto {
-                id: 12,
-                created_at: 12,
+                id: 13,
+                created_at: 13,
                 payload: ManagerBlockPayloadDto::ModelSwitch {
                     from_harness: Some(cc),
                     from_model: Some(String::from("Alpha")),
@@ -293,17 +350,25 @@ mod tests {
                     compacted: true,
                 },
             },
-            text(13, ManagerRole::User, "next question"),
-            text(14, ManagerRole::Assistant, "next answer"),
+            text(14, ManagerRole::User, "next question"),
+            text(15, ManagerRole::Assistant, "next answer"),
         ];
-        tail.newest_loaded_block_id = Some(14);
+        tail.delta.newest_loaded_block_id = Some(15);
         tail.is_running = true;
 
         assert!(merge_incremental_tail_into_snapshot(&mut snapshot, tail));
         assert_eq!(
             snapshot.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
-            vec![10, 11, 12, 13, 14]
+            vec![10, 11, 13, 14, 15]
         );
+        assert!(matches!(
+            &snapshot.blocks[1].payload,
+            ManagerBlockPayloadDto::ToolCall { presentation, .. }
+                if presentation.label == "Created #125"
+                    && presentation.task_id == Some(125)
+                    && presentation.draft_id == Some(7)
+                    && presentation.draft_kind == Some(DraftKindWire::Design)
+        ));
         assert!(matches!(
             snapshot.blocks[2].payload,
             ManagerBlockPayloadDto::ModelSwitch {
@@ -311,9 +376,9 @@ mod tests {
                 ..
             }
         ));
-        assert!(snapshot.has_more_before);
-        assert_eq!(snapshot.oldest_loaded_block_id, Some(10));
-        assert_eq!(snapshot.newest_loaded_block_id, Some(14));
+        assert!(snapshot.history.has_more_before);
+        assert_eq!(snapshot.history.oldest_loaded_block_id, Some(10));
+        assert_eq!(snapshot.history.newest_loaded_block_id, Some(15));
         assert!(snapshot.is_running);
         Ok(())
     }
@@ -323,7 +388,7 @@ mod tests {
         let mut snapshot = base_snapshot(10, vec![text(10, ManagerRole::User, "hi")]);
 
         let mut reset_tail = empty_tail(10);
-        reset_tail.reset_required = true;
+        reset_tail.delta.reset_required = true;
         assert!(!merge_incremental_tail_into_snapshot(
             &mut snapshot,
             reset_tail.clone()
@@ -346,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn older_page_prepend_dedups_updates_cursor_and_transitions_has_more_before() {
+    fn older_page_prepend_dedups_updates_cursor_and_rejects_stale_cursor_after_reset() {
         let mut snapshot = base_snapshot(
             10,
             vec![
@@ -354,9 +419,9 @@ mod tests {
                 text(21, ManagerRole::Assistant, "reply 2"),
             ],
         );
-        snapshot.has_more_before = true;
-        snapshot.oldest_loaded_block_id = Some(20);
-        snapshot.newest_loaded_block_id = Some(21);
+        snapshot.history.has_more_before = true;
+        snapshot.history.oldest_loaded_block_id = Some(20);
+        snapshot.history.newest_loaded_block_id = Some(21);
 
         let page_1 = ManagerBlocksPageResponse {
             conversation_id: 10,
@@ -369,7 +434,7 @@ mod tests {
             oldest_loaded_block_id: Some(10),
         };
         assert_eq!(
-            prepend_older_blocks_into_snapshot(&mut snapshot, page_1),
+            prepend_older_blocks_into_snapshot(&mut snapshot, 20, page_1),
             Some(PrependOlderOutcome {
                 added_blocks: 2,
                 has_more_before: true,
@@ -380,9 +445,9 @@ mod tests {
             snapshot.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
             vec![10, 11, 20, 21]
         );
-        assert!(snapshot.has_more_before);
-        assert_eq!(snapshot.oldest_loaded_block_id, Some(10));
-        assert_eq!(snapshot.newest_loaded_block_id, Some(21));
+        assert!(snapshot.history.has_more_before);
+        assert_eq!(snapshot.history.oldest_loaded_block_id, Some(10));
+        assert_eq!(snapshot.history.newest_loaded_block_id, Some(21));
 
         let page_0 = ManagerBlocksPageResponse {
             conversation_id: 10,
@@ -394,7 +459,7 @@ mod tests {
             oldest_loaded_block_id: Some(1),
         };
         assert_eq!(
-            prepend_older_blocks_into_snapshot(&mut snapshot, page_0),
+            prepend_older_blocks_into_snapshot(&mut snapshot, 10, page_0),
             Some(PrependOlderOutcome {
                 added_blocks: 2,
                 has_more_before: false,
@@ -405,8 +470,8 @@ mod tests {
             snapshot.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
             vec![1, 2, 10, 11, 20, 21]
         );
-        assert!(!snapshot.has_more_before);
-        assert_eq!(snapshot.oldest_loaded_block_id, Some(1));
+        assert!(!snapshot.history.has_more_before);
+        assert_eq!(snapshot.history.oldest_loaded_block_id, Some(1));
 
         let wrong_conv_page = ManagerBlocksPageResponse {
             conversation_id: 99,
@@ -415,9 +480,38 @@ mod tests {
             oldest_loaded_block_id: Some(0),
         };
         assert_eq!(
-            prepend_older_blocks_into_snapshot(&mut snapshot, wrong_conv_page),
+            prepend_older_blocks_into_snapshot(&mut snapshot, 1, wrong_conv_page),
             None
         );
         assert_eq!(snapshot.blocks.len(), 6);
+
+        let mut reloaded = base_snapshot(
+            10,
+            vec![
+                text(40, ManagerRole::User, "turn 4"),
+                text(41, ManagerRole::Assistant, "reply 4"),
+            ],
+        );
+        reloaded.history.has_more_before = true;
+        reloaded.history.oldest_loaded_block_id = Some(40);
+        let stale_older_page = ManagerBlocksPageResponse {
+            conversation_id: 10,
+            blocks: vec![
+                text(10, ManagerRole::User, "stale turn 1"),
+                text(11, ManagerRole::Assistant, "stale reply 1"),
+            ],
+            has_more_before: true,
+            oldest_loaded_block_id: Some(10),
+        };
+        assert_eq!(
+            prepend_older_blocks_into_snapshot(&mut reloaded, 20, stale_older_page),
+            None
+        );
+        assert_eq!(
+            reloaded.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![40, 41]
+        );
+        assert_eq!(reloaded.history.oldest_loaded_block_id, Some(40));
+        assert!(reloaded.history.has_more_before);
     }
 }

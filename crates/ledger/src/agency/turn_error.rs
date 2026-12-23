@@ -64,26 +64,10 @@ pub fn turn_retry_block(target_block_id: BlockId) -> NewBlock {
     })
 }
 
-fn is_turn_trigger(block: &Block) -> bool {
-    matches!(
-        block.payload,
-        BlockPayload::Text {
-            role: Role::User,
-            ..
-        } | BlockPayload::Attachment {
-            role: Role::User,
-            ..
-        } | BlockPayload::SlashCommand { .. }
-            | BlockPayload::ScheduledWake { .. }
-            | BlockPayload::BoardNotification { .. }
-            | BlockPayload::SubagentNotification { .. }
-    )
-}
-
 fn has_preceding_trigger(blocks: &[Block], before_id: BlockId) -> bool {
     blocks
         .iter()
-        .any(|candidate| candidate.id < before_id && is_turn_trigger(candidate))
+        .any(|candidate| candidate.id < before_id && candidate.payload.is_turn_trigger())
 }
 
 #[must_use]

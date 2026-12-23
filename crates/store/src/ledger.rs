@@ -31,6 +31,118 @@ use tracing::debug;
 pub use error::LedgerError;
 pub(crate) use spelling::StoredSpelling;
 
+pub struct LedgerReadView<'a> {
+    connection: &'a Connection,
+}
+
+impl<'a> LedgerReadView<'a> {
+    pub(crate) const fn new(connection: &'a Connection) -> Self {
+        Self { connection }
+    }
+
+    pub fn get_conversation(&self, id: ConversationId) -> Result<Option<Conversation>, StoreError> {
+        query_conversation(self.connection, id)
+    }
+
+    pub fn list_streaming_tails(
+        &self,
+        id: ConversationId,
+    ) -> Result<Vec<StreamingTail>, StoreError> {
+        ensure_conversation_exists(self.connection, id)?;
+        streaming::list_tails(self.connection, id)
+    }
+
+    pub fn latest_conversation_config(
+        &self,
+        id: ConversationId,
+    ) -> Result<Option<StoredConversationConfig>, StoreError> {
+        block_read::read_latest_conversation_config(self.connection, id)
+    }
+
+    pub fn list_agency_tail_blocks(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Vec<Block>, StoreError> {
+        block_page::read_agency_tail_blocks(self.connection, conversation)
+    }
+
+    pub fn latest_conversation_block_id(
+        &self,
+        id: ConversationId,
+    ) -> Result<Option<BlockId>, StoreError> {
+        block_page::read_latest_block_id(self.connection, id)
+    }
+
+    pub fn list_blocks_tail(
+        &self,
+        id: ConversationId,
+        limit: usize,
+    ) -> Result<BlockPage, StoreError> {
+        ensure_conversation_exists(self.connection, id)?;
+        block_page::read_blocks_tail(self.connection, id, limit)
+    }
+
+    pub fn list_blocks_before(
+        &self,
+        id: ConversationId,
+        before_block_id: BlockId,
+        limit: usize,
+    ) -> Result<BlockPage, StoreError> {
+        ensure_conversation_exists(self.connection, id)?;
+        block_page::read_blocks_before(self.connection, id, before_block_id, limit)
+    }
+
+    pub fn list_blocks_after_bounded(
+        &self,
+        id: ConversationId,
+        after_block_id: BlockId,
+        max_blocks: usize,
+    ) -> Result<IncrementalBlocksPage, StoreError> {
+        ensure_conversation_exists(self.connection, id)?;
+        block_page::read_blocks_after_bounded(self.connection, id, after_block_id, Some(max_blocks))
+    }
+
+    pub fn list_blocks_by_ids(
+        &self,
+        id: ConversationId,
+        block_ids: &[BlockId],
+    ) -> Result<Vec<Block>, StoreError> {
+        ensure_conversation_exists(self.connection, id)?;
+        block_page::read_blocks_by_ids(self.connection, id, block_ids)
+    }
+
+    pub fn has_visible_blocks_before(
+        &self,
+        id: ConversationId,
+        before_block_id: BlockId,
+    ) -> Result<bool, StoreError> {
+        ensure_conversation_exists(self.connection, id)?;
+        block_page::has_visible_blocks_before(self.connection, id, before_block_id)
+    }
+
+    pub fn model_switch_seed_before(
+        &self,
+        id: ConversationId,
+        before_block_id: Option<BlockId>,
+    ) -> Result<ModelSwitchSeed, StoreError> {
+        ensure_conversation_exists(self.connection, id)?;
+        block_page::read_model_switch_seed_before(self.connection, id, before_block_id)
+    }
+}
+
+impl SqliteStore {
+    pub fn read_ledger_snapshot<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&LedgerReadView<'_>) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.transact(move |tx| {
+            let view = LedgerReadView::new(tx);
+            work(&view)
+        })
+    }
+}
+
 use crate::board::ensure_project_exists;
 use crate::board_events::query_latest_board_event_cursor;
 use crate::ledger::rows::{execute, query_rows};
@@ -469,19 +581,7 @@ impl LedgerStore for SqliteStore {
         &self,
         id: ConversationId,
     ) -> Result<Option<BlockId>, Self::Error> {
-        self.with_connection(move |connection| {
-            let latest: Option<i64> = connection
-                .query_row(
-                    "SELECT MAX(block_id) FROM conversation_blocks WHERE conversation_id = ?1;",
-                    params![id.as_i64()],
-                    |row| row.get(0),
-                )
-                .map_err(|source| StoreError::Query {
-                    operation: "read latest conversation block id",
-                    source,
-                })?;
-            Ok(latest.map(BlockId::new))
-        })
+        self.with_connection(move |connection| block_page::read_latest_block_id(connection, id))
     }
 
     fn list_recent_blocks(

@@ -5,6 +5,7 @@ mod access;
 mod attachments;
 mod components;
 mod dashboard;
+mod drafts;
 mod git;
 mod harness;
 mod harness_consent;
@@ -43,6 +44,10 @@ pub use dashboard::{
     HostSystemPill, HostVitalsSnapshot, SubsystemStateWire, VitalsHistoryPoint, VitalsSourceWire,
     VmGuestProcess, VmHealthStatusWire, VmObservabilityRecord, VmSubsystemCheck,
     VmSubsystemKindWire, WorkspaceAttentionSummary,
+};
+pub use drafts::{
+    DraftScopeKindWire, GetServerDraftResponse, PutServerDraftRequest, PutServerDraftResponse,
+    ServerDraftDto, ServerDraftQuoteDto,
 };
 pub use git::{
     GitChangedFileDto, GitDiffHunkDto, GitDiffLineDto, GitDiffLineKindWire, GitDiffQuery,
@@ -133,6 +138,7 @@ pub enum ChangeTopic {
     Schedules,
     Access,
     HostTls,
+    Drafts,
     #[serde(other)]
     Unknown,
 }

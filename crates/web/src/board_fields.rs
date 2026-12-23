@@ -343,6 +343,22 @@ impl SyncedText {
         })
     }
 
+    pub fn synced_value(self) -> String {
+        self.server.get()
+    }
+
+    pub fn hydrate_draft(self, draft: String) {
+        if self.edit.is_disposed() {
+            return;
+        }
+        let is_clean = self
+            .edit
+            .with_untracked(|edit| matches!(edit, TextEdit::Synced));
+        if is_clean && self.server.get_untracked() != draft {
+            self.edit.set(TextEdit::Typing(draft));
+        }
+    }
+
     pub fn is_rejected(self) -> bool {
         self.edit.with(|edit| matches!(edit, TextEdit::Rejected(_)))
     }

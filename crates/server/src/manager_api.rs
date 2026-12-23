@@ -39,6 +39,7 @@ use beamshift_core::ledger::{
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::ManagerSessionStore;
 use beamshift_core::project::{Project, ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_core::server_draft::{DraftKey, DraftScopeKind, ServerDraftStore};
 use beamshift_core::worktree::{WorktreeId, WorktreeStore};
 use beamshift_harness::{COMPACT_COMMAND_NAME, normalize_slash_commands};
 use beamshift_ledger::agency::ratchet::{CursorPosition, evaluate as evaluate_ratchet};
@@ -1331,6 +1332,15 @@ async fn send_message_for_kind(
             )
             .await?
             {
+                clear_conversation_draft_best_effort(
+                    &context.store,
+                    &context.bus,
+                    &project_id,
+                    kind,
+                    Some(steered_response.conversation_id),
+                    false,
+                )
+                .await;
                 return Ok((StatusCode::CREATED, Json(steered_response)));
             }
         }
@@ -1345,6 +1355,7 @@ async fn send_message_for_kind(
             .has_in_flight_turn(ConversationId::new(raw_conv_id))
     });
 
+    let project_id_for_draft = project_id.clone();
     let response = run_storage(&context.store, move |store| {
         commit_send_message(
             store,
@@ -1363,6 +1374,16 @@ async fn send_message_for_kind(
         )
     })
     .await?;
+
+    clear_conversation_draft_best_effort(
+        &context.store,
+        &context.bus,
+        &project_id_for_draft,
+        kind,
+        Some(response.conversation_id),
+        conversation_id.is_none(),
+    )
+    .await;
 
     let conv_id = ConversationId::new(response.conversation_id);
     context
@@ -2932,6 +2953,7 @@ async fn delete_project_conversation_for_kind(
     })
     .await?;
 
+    let store_for_draft = Arc::clone(store);
     let store = Arc::clone(store);
     let manager_vms = Arc::clone(manager_vms);
     let runner_for_cleanup = Arc::clone(manager_runner);
@@ -2981,10 +3003,74 @@ async fn delete_project_conversation_for_kind(
     if kind == ConversationKind::Manager {
         bus.push(ChangeSignal::for_project(
             ChangeTopic::Schedules,
-            bus_project_id,
+            bus_project_id.clone(),
         ));
     }
+    clear_conversation_draft_best_effort(
+        &store_for_draft,
+        bus,
+        &bus_project_id,
+        kind,
+        Some(validated_conv_id.as_i64()),
+        false,
+    )
+    .await;
     Ok(())
+}
+
+async fn clear_conversation_draft_best_effort(
+    store: &Arc<SqliteStore>,
+    bus: &ChangeHub,
+    project_id: &ProjectId,
+    kind: ConversationKind,
+    conversation_id: Option<i64>,
+    clear_new_slot: bool,
+) {
+    let scope_kind = match kind {
+        ConversationKind::Manager => DraftScopeKind::ManagerChat,
+        ConversationKind::Coding => DraftScopeKind::CodingChat,
+        ConversationKind::Subagent => return,
+    };
+    let mut keys = Vec::new();
+    if let Some(cid) = conversation_id {
+        keys.push(DraftKey::new(
+            project_id.clone(),
+            scope_kind,
+            cid.to_string(),
+        ));
+    }
+    if clear_new_slot {
+        keys.push(DraftKey::new(project_id.clone(), scope_kind, "new"));
+    }
+    if keys.is_empty() {
+        return;
+    }
+    let store = Arc::clone(store);
+    let outcome = task::spawn_blocking(move || {
+        let mut any_deleted = false;
+        for key in keys {
+            if store.delete_draft(&key)? {
+                any_deleted = true;
+            }
+        }
+        Ok::<bool, StoreError>(any_deleted)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(true)) => {
+            bus.push(ChangeSignal::for_project(
+                ChangeTopic::Drafts,
+                project_id.clone(),
+            ));
+        }
+        Ok(Ok(false)) => {}
+        Ok(Err(err)) => {
+            warn!(%err, project_id = project_id.as_str(), "failed to clear conversation draft");
+        }
+        Err(err) => {
+            warn!(%err, project_id = project_id.as_str(), "conversation draft clear task failed");
+        }
+    }
 }
 
 enum ParsedForkPlan {

@@ -301,6 +301,25 @@ impl StagedAttachmentStore {
         })
     }
 
+    #[must_use]
+    pub fn inspect_pending(
+        &self,
+        project_id: &ProjectId,
+        attachment_id: &str,
+    ) -> Option<StagedAttachment> {
+        let opened = self.open_pending(project_id, attachment_id).ok()?;
+        let file = opened
+            .upload_dir
+            .open_regular_file_nofollow(OsStr::new(&opened.file_name))
+            .ok()?;
+        let size_bytes = file?.metadata().ok()?.len();
+        Some(StagedAttachment {
+            id: attachment_id.to_owned(),
+            name: opened.file_name,
+            size_bytes,
+        })
+    }
+
     pub fn claim_batch(
         &self,
         project_id: &ProjectId,

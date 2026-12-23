@@ -17,6 +17,7 @@ use beamshift_core::board_comment::{
 };
 use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
+use beamshift_core::server_draft::{DraftKey, DraftScopeKind, ServerDraftStore};
 use beamshift_store::SqliteStore;
 use tokio::task;
 use tracing::error;
@@ -52,13 +53,41 @@ pub async fn create_task_comment(
     )
     .await?;
     let actor_link_id = Some(session.session.link_id);
+    let parent_comment_id = payload.parent_comment_id;
     let store = Arc::clone(&context.store);
     let board_attachments = Arc::clone(&context.board_attachments);
-    let created = task::spawn_blocking(move || {
-        commit_create_task_comment(&store, &board_attachments, task_id, payload, actor_link_id)
+    let (created, project_id, cleared_draft) = task::spawn_blocking(move || {
+        let created = commit_create_task_comment(
+            &store,
+            &board_attachments,
+            task_id,
+            payload,
+            actor_link_id,
+        )?;
+        let project_id = store
+            .task_project_id(task_id)
+            .map_err(|err| BoardApiError::from_store(&err))?;
+        let mut cleared_draft = false;
+        if let Some(pid) = project_id.as_ref() {
+            let target_id = match parent_comment_id {
+                Some(parent_id) => format!("task:{}:reply:{parent_id}", task_id.as_i64()),
+                None => format!("task:{}", task_id.as_i64()),
+            };
+            let key = DraftKey::new(pid.clone(), DraftScopeKind::BoardComment, target_id);
+            if let Ok(deleted) = store.delete_draft(&key) {
+                cleared_draft = deleted;
+            }
+        }
+        Ok::<_, BoardApiError>((created, project_id, cleared_draft))
     })
     .await
     .map_err(|err| storage_task_failed(&err))??;
+
+    if cleared_draft && let Some(pid) = project_id {
+        context
+            .bus
+            .push(ChangeSignal::for_project(ChangeTopic::Drafts, pid));
+    }
 
     Ok((StatusCode::CREATED, Json(task_comment_to_record(created))))
 }

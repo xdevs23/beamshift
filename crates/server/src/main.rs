@@ -33,6 +33,7 @@ mod clock;
 mod daemon_events;
 mod dashboard;
 mod draft_storage;
+mod drafts_api;
 mod error;
 mod file_share;
 mod files_api;

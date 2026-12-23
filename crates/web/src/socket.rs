@@ -79,6 +79,7 @@ pub struct RevSignals {
     pub schedules: WriteSignal<u64>,
     pub access: WriteSignal<u64>,
     pub host_tls: WriteSignal<u64>,
+    pub drafts: WriteSignal<u64>,
     pub terminal_sync: WriteSignal<u64>,
 }
 
@@ -703,6 +704,7 @@ impl RevSignals {
         bump_rev(self.schedules);
         bump_rev(self.access);
         bump_rev(self.host_tls);
+        bump_rev(self.drafts);
     }
 
     fn bump_topic(self, topic: ChangeTopic) {
@@ -719,6 +721,7 @@ impl RevSignals {
             ChangeTopic::Schedules => bump_rev(self.schedules),
             ChangeTopic::Access => bump_rev(self.access),
             ChangeTopic::HostTls => bump_rev(self.host_tls),
+            ChangeTopic::Drafts => bump_rev(self.drafts),
             ChangeTopic::Unknown => {}
         }
     }
@@ -796,6 +799,7 @@ mod tests {
             let (schedules_rev, set_schedules_rev) = signal(1_u64);
             let (access_rev, set_access_rev) = signal(1_u64);
             let (host_tls_rev, set_host_tls_rev) = signal(1_u64);
+            let (drafts_rev, set_drafts_rev) = signal(1_u64);
             let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
             let revs = RevSignals {
                 projects: set_projects_rev,
@@ -809,6 +813,7 @@ mod tests {
                 schedules: set_schedules_rev,
                 access: set_access_rev,
                 host_tls: set_host_tls_rev,
+                drafts: set_drafts_rev,
                 terminal_sync: set_terminal_sync_rev,
             };
 
@@ -845,6 +850,7 @@ mod tests {
             assert_eq!(schedules_rev.get_untracked(), 3);
             assert_eq!(access_rev.get_untracked(), 3);
             assert_eq!(host_tls_rev.get_untracked(), 3);
+            assert_eq!(drafts_rev.get_untracked(), 3);
             assert_eq!(terminal_sync_rev.get_untracked(), 1);
 
             let second_restart = state.accept_greeting(

@@ -232,6 +232,17 @@ impl ManagerAttachmentStore {
             .open_pending(project_id, attachment_id)
     }
 
+    #[must_use]
+    pub fn inspect_pending(
+        &self,
+        surface: StagedAttachmentSurface,
+        project_id: &ProjectId,
+        attachment_id: &str,
+    ) -> Option<StagedManagerAttachment> {
+        self.surface_store(surface)
+            .inspect_pending(project_id, attachment_id)
+    }
+
     pub fn claim_batch(
         &self,
         surface: StagedAttachmentSurface,

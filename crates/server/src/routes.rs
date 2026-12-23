@@ -43,6 +43,7 @@ use crate::board_snippets_api;
 use crate::bus::ChangeHub;
 use crate::clipboard::{self, ClipboardBroker};
 use crate::dashboard::{self, DashboardHub};
+use crate::drafts_api;
 use crate::file_share::{self, FileShareBroker};
 use crate::files_api;
 use crate::guest_credentials::GuestCredentials;
@@ -165,6 +166,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/api/files/open", get(files_api::open_project_file))
         .route("/api/files/share", post(file_share::create_file_share_link))
         .merge(board_routes())
+        .merge(drafts_api::routes())
         .merge(manager_routes())
         .merge(session_routes())
         .merge(subagent_api::routes())

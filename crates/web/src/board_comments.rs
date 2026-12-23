@@ -17,6 +17,7 @@ use crate::attachment_drop::DragDropState;
 use crate::board_fields::{SaveError, SaveFailure, SaveIndicator, SaveState, run_save};
 use crate::board_form::{AuthorBadge, blur_event_target};
 use crate::board_state::BoardCtx;
+use crate::draft_sync::{DraftSyncController, DraftSyncTarget, SyncedTextarea};
 use crate::icons::{IconPaperclip, IconReply, IconTrash};
 use crate::markdown::{MarkdownFileScope, render_markdown};
 use crate::sessions::format_relative_age;
@@ -538,6 +539,7 @@ struct CommentSubmitContext {
     task_id: i64,
     parent_comment_id: Option<i64>,
     body: RwSignal<String>,
+    draft_sync: DraftSyncController,
     save: RwSignal<SaveState>,
     is_saving: Memo<bool>,
     send_block: Memo<Option<&'static str>>,
@@ -583,6 +585,7 @@ fn submit_comment(submit: &CommentSubmitContext) {
             Ok(_) => {
                 drop(staged);
                 submit.body.set(String::new());
+                submit.draft_sync.clear_now(false);
                 submit.save.set(SaveState::Idle);
                 if let Some(on_success) = submit.on_success {
                     on_success.run(());
@@ -611,14 +614,44 @@ fn TaskCommentComposer(
     let save = RwSignal::new(SaveState::Idle);
     let is_saving = Memo::new(move |_| save.with(SaveState::is_saving));
     let scope_id = Memo::new(move |_| ctx.project_id.get().unwrap_or_default());
-    let attachments =
-        StagedAttachmentController::new(scope_id, BOARD_ATTACHMENT_ENDPOINT, ctx.show_toast);
+    let attachments = StagedAttachmentController::new_persistent_single(
+        scope_id,
+        BOARD_ATTACHMENT_ENDPOINT,
+        ctx.show_toast,
+    );
+    let draft_target = Memo::new(move |_| {
+        ctx.project_id
+            .get()
+            .filter(|pid| !pid.is_empty())
+            .map(|pid| DraftSyncTarget::for_board_comment(&pid, task_id, parent_comment_id))
+    });
+    let draft_sync = DraftSyncController::new(draft_target);
+    draft_sync.set_on_remote(move |update| {
+        let next_body = update
+            .as_ref()
+            .map_or_else(String::new, |item| item.snapshot.body.clone());
+        if !body.is_disposed() && body.get_untracked() != next_body {
+            body.set(next_body);
+        }
+        let pid = scope_id.try_get_untracked().unwrap_or_default();
+        if !pid.is_empty() {
+            let remote_attachments = update.map_or_else(Vec::new, |item| item.attachments);
+            attachments.hydrate_single_server_attachments(&pid, remote_attachments);
+        }
+    });
+    let sync_attachments = Effect::new(move |_| {
+        let ready_ids = attachments.ready_attachment_ids();
+        draft_sync.set_attachment_ids(ready_ids);
+    });
     let promote_on_attach = Effect::new(move |_| {
         if attachments.has_any() {
             ctx.mark_edited();
         }
     });
-    on_cleanup(move || promote_on_attach.stop());
+    on_cleanup(move || {
+        sync_attachments.stop();
+        promote_on_attach.stop();
+    });
     let drop_state = DragDropState::new();
     let send_block = Memo::new(move |_| {
         send_block_reason(attachments.has_uploading(), attachments.has_failed())
@@ -632,6 +665,7 @@ fn TaskCommentComposer(
         task_id,
         parent_comment_id,
         body,
+        draft_sync,
         save,
         is_saving,
         send_block,
@@ -657,21 +691,26 @@ fn TaskCommentComposer(
         >
             <ComposerDropOverlay active=drop_state.active />
             <StagedAttachmentStrip attachments=attachments disabled=is_saving />
-            <textarea
-                class=format!("block w-full {} px-[11px] py-[7px] rounded-[9px] resize-y disabled:opacity-60 {FIELD}", style.textarea_min_height)
+            <SyncedTextarea
+                local_text=Signal::from(body)
+                synced_text=draft_sync.synced_body()
+                textarea_class=format!("block w-full {} px-[11px] py-[7px] rounded-[9px] resize-y disabled:opacity-60 {FIELD}", style.textarea_min_height)
+                mirror_class=format!("block w-full {} px-[11px] py-[7px] rounded-[9px] text-[13.5px] max-md:text-[15px] leading-[1.5]", style.textarea_min_height)
                 placeholder=style.placeholder
-                aria-label=style.aria_label
-                prop:disabled=move || is_saving.get()
-                prop:value=move || body.get()
-                on:input=move |event| {
+                aria_label=style.aria_label
+                disabled=Signal::from(is_saving)
+                on_input=Callback::new(move |next: String| {
                     ctx.mark_edited();
                     if save.with_untracked(|state| matches!(state, SaveState::Failed(_))) {
                         save.set(SaveState::Idle);
                     }
-                    body.set(event_target_value(&event));
-                }
-                on:paste=move |event| handle_staged_paste(attachments, is_saving, &event)
-                on:keydown=move |event: KeyboardEvent| match event.key().as_str() {
+                    body.set(next.clone());
+                    draft_sync.set_body(next);
+                })
+                on_blur=Callback::new(move |()| draft_sync.flush_now())
+                on_composing_change=Callback::new(move |composing| draft_sync.set_composing(composing))
+                on_paste=Callback::new(move |event| handle_staged_paste(attachments, is_saving, &event))
+                on_keydown=Callback::new(move |event: KeyboardEvent| match event.key().as_str() {
                     "Enter" if event.ctrl_key() || event.meta_key() => {
                         event.prevent_default();
                         submit_comment(&submit_ctx);
@@ -688,8 +727,8 @@ fn TaskCommentComposer(
                         }
                     }
                     _ => {}
-                }
-            ></textarea>
+                })
+            />
             <SaveError state=save />
             <ComposerFooter
                 attachments=attachments

@@ -26,6 +26,7 @@ use crate::board_state::{
 };
 use crate::board_subtasks::SubtaskSection;
 use crate::board_task_type::{TaskTypeBadge, TaskTypePicker};
+use crate::draft_sync::{DraftSnapshot, DraftSyncController, DraftSyncTarget};
 use crate::icons::{IconCheck, IconFlag, IconTrash};
 use crate::sessions::use_minute_clock;
 use crate::sidepane::{SidepaneCtx, SidepaneTab, TabSyncHooks};
@@ -331,6 +332,15 @@ fn EditTaskFields(
     let track = read_task(task, |task| task.track);
     let milestone_id = read_task(task, |task| task.milestone_id);
     let now_secs = use_minute_clock();
+    let draft_target = {
+        let pid = project_id.clone();
+        Memo::new(move |_| {
+            can_write
+                .get()
+                .then(|| DraftSyncTarget::for_board_task(&pid, Some(id)))
+        })
+    };
+    let draft_sync = DraftSyncController::new(draft_target);
 
     let title = {
         let pid = project_id.clone();
@@ -356,7 +366,10 @@ fn EditTaskFields(
                 }
             },
         )
-        .with_on_drained(move || sidepane.set_live_title(&drained_tab, None))
+        .with_on_drained(move || {
+            sidepane.set_live_title(&drained_tab, None);
+            draft_sync.clear_now(true);
+        })
         .with_on_error(move |err| sidepane.notify_background_save_error(&err_tab, &err))
     };
 
@@ -383,11 +396,56 @@ fn EditTaskFields(
                 }
             },
         )
+        .with_on_drained(move || draft_sync.clear_now(true))
         .with_on_error(move |err| sidepane.notify_background_save_error(&err_tab, &err))
     };
 
+    draft_sync.set_on_remote(move |update| {
+        if !can_write.get_untracked() {
+            return;
+        }
+        let Some(remote) = update else {
+            return;
+        };
+        if let Some(remote_title) = remote.snapshot.title {
+            title.hydrate_draft(remote_title);
+        }
+        if !remote.snapshot.body.is_empty() {
+            description.hydrate_draft(remote.snapshot.body);
+        }
+    });
+
     register_edit_pane_lifecycle(sidepane, &tab, title, description, saves, delete);
-    let (on_title_input, on_title_revert) = build_title_live_callbacks(sidepane, &tab, title);
+    let (base_title_input, base_title_revert) = build_title_live_callbacks(sidepane, &tab, title);
+    let on_title_input = Callback::new(move |value: String| {
+        base_title_input.run(value.clone());
+        let desc = description.shown();
+        draft_sync.apply_local_snapshot(DraftSnapshot {
+            body: desc,
+            title: (!value.is_empty()).then_some(value),
+            ..DraftSnapshot::default()
+        });
+    });
+    let on_title_revert = Callback::new(move |()| {
+        base_title_revert.run(());
+        draft_sync.clear_now(true);
+    });
+    let title_synced_override = Signal::derive(move || {
+        let draft_synced = draft_sync.synced_title().get();
+        if draft_synced.is_empty() {
+            title.synced_value()
+        } else {
+            draft_synced
+        }
+    });
+    let desc_synced_override = Signal::derive(move || {
+        let draft_synced = draft_sync.synced_body().get();
+        if draft_synced.is_empty() {
+            description.synced_value()
+        } else {
+            draft_synced
+        }
+    });
 
     let lane_label = Memo::new(move |_| {
         milestone_id.get().map_or_else(
@@ -462,6 +520,7 @@ fn EditTaskFields(
                 source=TextSource::Synced(title)
                 save=saves.title
                 placeholder=UNTITLED_TASK_LABEL
+                synced_override=title_synced_override
                 on_input_change=on_title_input
                 on_revert=on_title_revert
                 auto_focus=auto_focus
@@ -531,8 +590,18 @@ fn EditTaskFields(
                         source=TextSource::Synced(description)
                         save=saves.description
                         placeholder="Add task notes (Markdown)…"
+                        synced_override=desc_synced_override
                         input_id=format!("board-inspector-description-{suffix}")
-                        on_input_change=Callback::new(move |()| ctx.mark_edited())
+                        on_input_change=Callback::new(move |()| {
+                            ctx.mark_edited();
+                            let cur_title = title.shown();
+                            let cur_desc = description.shown();
+                            draft_sync.apply_local_snapshot(DraftSnapshot {
+                                body: cur_desc,
+                                title: (!cur_title.is_empty()).then_some(cur_title),
+                                ..DraftSnapshot::default()
+                            });
+                        })
                         read_only=read_only
                     />
                 </div>

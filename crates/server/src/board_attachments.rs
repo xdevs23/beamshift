@@ -185,6 +185,15 @@ impl BoardAttachmentStore {
         })
     }
 
+    #[must_use]
+    pub fn inspect_pending(
+        &self,
+        project_id: &ProjectId,
+        attachment_id: &str,
+    ) -> Option<StagedBoardAttachment> {
+        self.staged.inspect_pending(project_id, attachment_id)
+    }
+
     pub async fn delete_project(&self, project_id: &ProjectId) {
         self.staged.delete_project_pending(project_id).await;
         let Ok(project_uuid) = Uuid::parse_str(project_id.as_str()) else {

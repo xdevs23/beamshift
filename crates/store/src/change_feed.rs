@@ -46,6 +46,9 @@ impl TableChange {
             "roles" | "access_links" | "role_permission_ledger" | "project_permission_ledger" => {
                 Some(ChangeTopic::Access)
             }
+            "server_drafts" | "server_draft_attachments" | "server_draft_quotes" => {
+                Some(ChangeTopic::Drafts)
+            }
             table if table.starts_with("board_fact_") => Some(ChangeTopic::Board),
             table if table.starts_with("block_") => Some(ChangeTopic::Ledger),
             _ => None,

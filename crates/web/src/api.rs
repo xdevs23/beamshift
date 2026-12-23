@@ -11,20 +11,21 @@ use beamshift_contracts::{
     CreateMilestoneDependencyRequest, CreateMilestoneRequest, CreateProjectRequest,
     CreateRoleRequest, CreateScheduleRequest, CreateTaskCommentRequest, CreateTaskRelationRequest,
     CreateTaskRequest, CreateTaskSnippetRequest, CreateWorktreeRequest, DashboardSnapshot,
-    DecideBoardDraftRequest, DecideHostCommandRequest, FileShareLinkResponse,
+    DecideBoardDraftRequest, DecideHostCommandRequest, DraftScopeKindWire, FileShareLinkResponse,
     ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
-    GitFileDiffResponse, GitFileGroupWire, GitStatusResponse, GitSyncAction, GitSyncRequest,
-    GitSyncResponse, HarnessConsentResponse, HarnessId, HeadlessSessionSummary, HealthStatus,
-    HostCommandRecord, HostCommandSnapshotRecord, HostTlsStatusDto, ImportTerminalSessionRequest,
-    ImportTerminalSessionResponse, ManagerBlocksPageResponse, ManagerBlocksTailResponse,
-    ManagerCatalogResponse, ManagerConversationResponse, ManagerConversationSettingsDto,
-    ManagerSubagentDetailResponse, MeResponse, MilestoneDependencyRecord, MilestoneRecord,
-    MutateRolePermissionRequest, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse,
-    ProjectRecord, ProjectWorktreeRecord, RecoverManagerTurnRequest, RecoverManagerTurnResponse,
-    RegenerateManagerTitleResponse, RenameManagerConversationRequest,
+    GetServerDraftResponse, GitFileDiffResponse, GitFileGroupWire, GitStatusResponse,
+    GitSyncAction, GitSyncRequest, GitSyncResponse, HarnessConsentResponse, HarnessId,
+    HeadlessSessionSummary, HealthStatus, HostCommandRecord, HostCommandSnapshotRecord,
+    HostTlsStatusDto, ImportTerminalSessionRequest, ImportTerminalSessionResponse,
+    ManagerBlocksPageResponse, ManagerBlocksTailResponse, ManagerCatalogResponse,
+    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerSubagentDetailResponse,
+    MeResponse, MilestoneDependencyRecord, MilestoneRecord, MutateRolePermissionRequest,
+    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, ProjectWorktreeRecord,
+    PutServerDraftRequest, PutServerDraftResponse, RecoverManagerTurnRequest,
+    RecoverManagerTurnResponse, RegenerateManagerTitleResponse, RenameManagerConversationRequest,
     RenameManagerConversationResponse, ResolveTaskRequestRequest, RevokeAccessLinkResponse,
     RoleSummaryDto, ScheduleDto, ScheduleListResponse, SendManagerMessageRequest,
-    SendManagerMessageResponse, SendSlashCommandRequest, SendSlashCommandResponse,
+    SendManagerMessageResponse, SendSlashCommandRequest, SendSlashCommandResponse, ServerDraftDto,
     SetHarnessConsentRequest, SetManagerBoardNotificationsRequest,
     SetTitleGenerationSettingsRequest, StopManagerConversationResponse,
     StopManagerSubagentResponse, StopVmResponse, SupervisionResponse, TabSummary,
@@ -1229,6 +1230,50 @@ pub async fn import_terminal_session(
     let encoded_project = encode_path_segment(project_id);
     let url = format!("/api/projects/{encoded_project}/sessions/terminal-imports");
     receive_json("POST", &url, request).await
+}
+
+pub(crate) fn server_draft_query_url(
+    project_id: &str,
+    scope_kind: DraftScopeKindWire,
+    target_id: &str,
+) -> Option<String> {
+    let scope_str = scope_kind.as_str()?;
+    let encoded_project = encode_path_segment(project_id);
+    let encoded_target = encode_path_segment(target_id);
+    Some(format!(
+        "/api/projects/{encoded_project}/drafts?scope_kind={scope_str}&target_id={encoded_target}"
+    ))
+}
+
+pub async fn fetch_server_draft(
+    project_id: &str,
+    scope_kind: DraftScopeKindWire,
+    target_id: &str,
+) -> Result<Option<ServerDraftDto>, ClientApiError> {
+    let url = server_draft_query_url(project_id, scope_kind, target_id)
+        .ok_or(ClientApiError::RequestBuild)?;
+    let response: GetServerDraftResponse = get_json(&url).await?;
+    Ok(response.draft)
+}
+
+pub async fn put_server_draft(
+    project_id: &str,
+    payload: &PutServerDraftRequest,
+) -> Result<Option<ServerDraftDto>, ClientApiError> {
+    let encoded_project = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_project}/drafts");
+    let response: PutServerDraftResponse = receive_json("PUT", &url, payload).await?;
+    Ok(response.draft)
+}
+
+pub async fn delete_server_draft(
+    project_id: &str,
+    scope_kind: DraftScopeKindWire,
+    target_id: &str,
+) -> Result<(), ClientApiError> {
+    let url = server_draft_query_url(project_id, scope_kind, target_id)
+        .ok_or(ClientApiError::RequestBuild)?;
+    send_json::<()>("DELETE", &url, None).await
 }
 
 pub(crate) fn encode_path_segment(value: &str) -> String {

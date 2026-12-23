@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use serde::{Deserialize, Serialize};
+
+use crate::ManagerAttachmentUploadResponse;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftScopeKindWire {
+    ManagerChat,
+    CodingChat,
+    BoardTask,
+    BoardComment,
+    #[serde(other)]
+    Unknown,
+}
+
+impl DraftScopeKindWire {
+    #[must_use]
+    pub const fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::ManagerChat => Some("manager_chat"),
+            Self::CodingChat => Some("coding_chat"),
+            Self::BoardTask => Some("board_task"),
+            Self::BoardComment => Some("board_comment"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerDraftQuoteDto {
+    pub quote_id: String,
+    pub label: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerDraftDto {
+    pub project_id: String,
+    pub scope_kind: DraftScopeKindWire,
+    pub target_id: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ManagerAttachmentUploadResponse>,
+    #[serde(default)]
+    pub quotes: Vec<ServerDraftQuoteDto>,
+    pub revision: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by_link_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetServerDraftResponse {
+    pub draft: Option<ServerDraftDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutServerDraftRequest {
+    pub scope_kind: DraftScopeKindWire,
+    pub target_id: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
+    #[serde(default)]
+    pub quotes: Vec<ServerDraftQuoteDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutServerDraftResponse {
+    pub draft: Option<ServerDraftDto>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DraftScopeKindWire, GetServerDraftResponse, PutServerDraftRequest, PutServerDraftResponse,
+        ServerDraftDto, ServerDraftQuoteDto,
+    };
+    use crate::ChangeTopic;
+
+    #[test]
+    fn drafts_contracts_round_trip() -> Result<(), serde_json::Error> {
+        let req = PutServerDraftRequest {
+            scope_kind: DraftScopeKindWire::ManagerChat,
+            target_id: String::from("42"),
+            body: String::from("hello world"),
+            title: None,
+            attachment_ids: vec![String::from("att-1")],
+            quotes: vec![ServerDraftQuoteDto {
+                quote_id: String::from("q0"),
+                label: String::from("Quote"),
+                text: String::from("quoted text"),
+            }],
+        };
+        let raw = serde_json::to_string(&req)?;
+        let decoded: PutServerDraftRequest = serde_json::from_str(&raw)?;
+        assert_eq!(decoded, req);
+
+        let dto = ServerDraftDto {
+            project_id: String::from("p1"),
+            scope_kind: DraftScopeKindWire::BoardTask,
+            target_id: String::from("new"),
+            body: String::from("details"),
+            title: Some(String::from("Task title")),
+            attachment_ids: Vec::new(),
+            attachments: Vec::new(),
+            quotes: Vec::new(),
+            revision: 3,
+            updated_at: 1_700_000_000_000,
+            updated_by_link_id: Some(7),
+        };
+        let get_resp = GetServerDraftResponse {
+            draft: Some(dto.clone()),
+        };
+        let put_resp = PutServerDraftResponse { draft: Some(dto) };
+        assert_eq!(
+            serde_json::from_str::<GetServerDraftResponse>(&serde_json::to_string(&get_resp)?)?,
+            get_resp
+        );
+        assert_eq!(
+            serde_json::from_str::<PutServerDraftResponse>(&serde_json::to_string(&put_resp)?)?,
+            put_resp
+        );
+
+        let topic_raw = serde_json::to_string(&ChangeTopic::Drafts)?;
+        assert_eq!(topic_raw, "\"drafts\"");
+        assert_eq!(
+            serde_json::from_str::<ChangeTopic>(&topic_raw)?,
+            ChangeTopic::Drafts
+        );
+        assert_eq!(
+            serde_json::from_str::<DraftScopeKindWire>("\"future_scope\"")?,
+            DraftScopeKindWire::Unknown
+        );
+        Ok(())
+    }
+}

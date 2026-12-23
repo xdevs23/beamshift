@@ -487,7 +487,7 @@ mod tests {
         seed_v23_database(&dir.path.join("state.db"))?;
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(47));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(48));
 
         let cc = HarnessId::parse("cc")?;
         let codex = HarnessId::parse("codex")?;

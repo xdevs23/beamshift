@@ -15,9 +15,9 @@ use leptos::prelude::{LocalStorage, StoredValue, UpdateValue, WithValue};
 
 use super::{DraftKey, ThreadTarget};
 use crate::chat_role::ChatSurfaceRole;
-use crate::client_state::{
-    PersistedManagerTarget, PersistedStagedAttachment, load_chat_draft, load_chat_draft_extras,
-    save_chat_draft, update_chat_draft_extras,
+use crate::client_state::{PersistedManagerTarget, PersistedStagedAttachment};
+use crate::draft_sync::{
+    DraftSnapshot, DraftSyncTarget, delete_server_draft_bg, persist_server_draft_bg, quotes_to_dtos,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,55 +102,47 @@ pub(super) fn plan_quotes_migration(
     }
 }
 
-pub(super) fn migrate_new_chat_draft_storage(
-    role: ChatSurfaceRole,
-    project_id: &str,
-    conversation_id: i64,
-    live_draft: Option<&str>,
-    live_quotes: Option<&[String]>,
-    origin: &OriginDraftSnapshot,
-    clear_new_chat_slot: bool,
-) {
-    let existing_target = load_chat_draft(role, project_id, Some(conversation_id));
-    let migrated = if clear_new_chat_slot {
-        let stored_new = load_chat_draft(role, project_id, None);
-        let fallback = if stored_new.is_empty() {
-            origin.text.as_str()
-        } else {
-            &stored_new
-        };
-        plan_draft_migration(live_draft, fallback, &existing_target)
+pub(super) struct MigrateNewChatDraftArgs<'a> {
+    pub role: ChatSurfaceRole,
+    pub project_id: &'a str,
+    pub conversation_id: i64,
+    pub live_draft: Option<&'a str>,
+    pub live_quotes: Option<&'a [String]>,
+    pub attachment_ids: Vec<String>,
+    pub origin: &'a OriginDraftSnapshot,
+    pub clear_new_chat_slot: bool,
+}
+
+pub(super) fn migrate_new_chat_draft_storage(args: MigrateNewChatDraftArgs<'_>) {
+    let migrated_text = if args.clear_new_chat_slot {
+        plan_draft_migration(args.live_draft, &args.origin.text, "")
     } else {
-        plan_draft_migration(None, &origin.text, &existing_target)
+        plan_draft_migration(None, &args.origin.text, "")
+    }
+    .unwrap_or_default();
+
+    let migrated_quotes = if args.clear_new_chat_slot {
+        plan_quotes_migration(args.live_quotes, &args.origin.quotes, &[])
+    } else {
+        plan_quotes_migration(None, &args.origin.quotes, &[])
+    }
+    .unwrap_or_default();
+
+    let snapshot = DraftSnapshot {
+        body: migrated_text,
+        title: None,
+        attachment_ids: args.attachment_ids,
+        quotes: quotes_to_dtos(&migrated_quotes),
     };
-    if let Some(text) = migrated {
-        save_chat_draft(role, project_id, Some(conversation_id), &text);
+    if !snapshot.is_empty() {
+        persist_server_draft_bg(
+            DraftSyncTarget::for_chat(args.role, args.project_id, Some(args.conversation_id)),
+            snapshot,
+        );
     }
 
-    let existing_target_quotes =
-        load_chat_draft_extras(role, project_id, Some(conversation_id)).quotes;
-    let migrated_quotes = if clear_new_chat_slot {
-        let stored_new_quotes = load_chat_draft_extras(role, project_id, None).quotes;
-        let fallback_quotes = if stored_new_quotes.is_empty() {
-            origin.quotes.as_slice()
-        } else {
-            stored_new_quotes.as_slice()
-        };
-        plan_quotes_migration(live_quotes, fallback_quotes, &existing_target_quotes)
-    } else {
-        plan_quotes_migration(None, &origin.quotes, &existing_target_quotes)
-    };
-    if let Some(quotes) = migrated_quotes {
-        update_chat_draft_extras(role, project_id, Some(conversation_id), |extras| {
-            extras.quotes = quotes;
-        });
-    }
-
-    if clear_new_chat_slot {
-        save_chat_draft(role, project_id, None, "");
-        update_chat_draft_extras(role, project_id, None, |extras| {
-            extras.quotes.clear();
-        });
+    if args.clear_new_chat_slot {
+        delete_server_draft_bg(DraftSyncTarget::for_chat(args.role, args.project_id, None));
     }
 }
 

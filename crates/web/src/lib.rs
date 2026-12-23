@@ -39,6 +39,7 @@ mod client_state;
 mod clipboard;
 mod dashboard;
 mod dom_events;
+mod draft_sync;
 mod drawer_shell;
 mod float_convert;
 mod git_panel;
@@ -182,6 +183,7 @@ fn App() -> impl IntoView {
     let (schedules_rev, set_schedules_rev) = signal(1_u64);
     let (access_rev, set_access_rev) = signal(1_u64);
     let (host_tls_rev, set_host_tls_rev) = signal(1_u64);
+    let (drafts_rev, set_drafts_rev) = signal(1_u64);
     let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
     let (projects, set_projects) = signal(Vec::<ProjectRecord>::new());
     let (projects_loaded, set_projects_loaded) = signal(false);
@@ -217,9 +219,12 @@ fn App() -> impl IntoView {
             schedules: set_schedules_rev,
             access: set_access_rev,
             host_tls: set_host_tls_rev,
+            drafts: set_drafts_rev,
             terminal_sync: set_terminal_sync_rev,
         },
     ));
+
+    provide_context(draft_sync::DraftsRev(drafts_rev));
 
     let show_toast = build_toast_callback(toast, toast_seq, set_toast, set_toast_seq);
     let access = AccessCtx::new(set_access_rev);

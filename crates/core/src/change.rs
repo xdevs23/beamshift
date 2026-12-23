@@ -17,6 +17,7 @@ pub enum ChangeTopic {
     Schedules,
     Access,
     HostTls,
+    Drafts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

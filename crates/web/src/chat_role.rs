@@ -36,14 +36,6 @@ impl ChatSurfaceRole {
     }
 
     #[must_use]
-    pub const fn draft_key_prefix(self) -> &'static str {
-        match self {
-            Self::Manager => "beamshift:manager-draft:",
-            Self::CodingSession => "beamshift:session-draft:",
-        }
-    }
-
-    #[must_use]
     pub const fn railbar_aria_label(self) -> &'static str {
         match self {
             Self::Manager => "Project Manager chats",
@@ -111,9 +103,5 @@ mod tests {
         assert!(!ChatSurfaceRole::CodingSession.supports_transfer());
         assert!(ChatSurfaceRole::CodingSession.supports_worktree_selector());
         assert!(ChatSurfaceRole::CodingSession.syncs_url_conversation_id());
-        assert_ne!(
-            ChatSurfaceRole::Manager.draft_key_prefix(),
-            ChatSurfaceRole::CodingSession.draft_key_prefix()
-        );
     }
 }

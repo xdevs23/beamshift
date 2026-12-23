@@ -1488,6 +1488,44 @@ fn ws_access_signal_scoping_separates_roles_and_links() -> Result<(), Box<dyn Er
     Ok(())
 }
 
+#[test]
+fn ws_drafts_signal_scoping_enforces_project_read_permissions() -> Result<(), Box<dyn Error>> {
+    let registry = PermissionRegistry::build_builtin()?;
+    let subject = SocketSubject {
+        role_id: RoleId::new(1)?,
+        link_id: AccessLinkId::new(1)?,
+    };
+    let bare_perms = fold_role_permissions(&registry, [])?;
+    let project_one = ProjectId::new("proj-ws-drafts-1");
+    let project_two = ProjectId::new("proj-ws-drafts-2");
+    let board_reader_p1 = fold_role_permissions(
+        &registry,
+        [PermissionLedgerEvent {
+            permission: Permission::ProjectBoardRead,
+            scope: PermissionScope::Project(project_one.clone()),
+            event_type: LedgerEventType::Granted,
+        }],
+    )?;
+    let drafts_p1 = ChangeSignal::for_project(ChangeTopic::Drafts, project_one);
+    let drafts_p2 = ChangeSignal::for_project(ChangeTopic::Drafts, project_two);
+    assert!(signal_allowed_for_permissions(
+        &drafts_p1,
+        &board_reader_p1,
+        subject
+    ));
+    assert!(!signal_allowed_for_permissions(
+        &drafts_p2,
+        &board_reader_p1,
+        subject
+    ));
+    assert!(!signal_allowed_for_permissions(
+        &drafts_p1,
+        &bare_perms,
+        subject
+    ));
+    Ok(())
+}
+
 #[tokio::test]
 async fn board_attribution_tracks_requests_relations_snippets_and_drafts()
 -> Result<(), Box<dyn Error>> {

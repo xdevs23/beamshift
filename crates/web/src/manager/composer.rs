@@ -17,6 +17,9 @@ use crate::chat_role::ChatSurfaceRole;
 use crate::attachment_drop::DragDropState;
 use crate::client_state::ManagerModelPrefs;
 use crate::dom_events::update_rim_pointer;
+use crate::draft_sync::{
+    DraftSyncController, DraftSyncMirror, draft_sync_textarea_class, has_unsynced_text,
+};
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconChevronDown, IconClock, IconClose, IconMic, IconPaperclip, IconQuote,
@@ -69,6 +72,7 @@ pub struct ComposerSignals {
     pub pending_select_harness: RwSignal<Option<HarnessId>>,
     pub model_prefs: RwSignal<ManagerModelPrefs>,
     pub draft_text: RwSignal<String>,
+    pub draft_sync: DraftSyncController,
     pub quotes: RwSignal<Vec<String>>,
     pub attachments: StagedAttachmentController,
     pub open_popover: RwSignal<ComposerPopover>,
@@ -497,7 +501,13 @@ pub fn ManagerComposer(
     let sig = signals.get_value();
     let shell_ref = NodeRef::<Div>::new();
     let textarea_ref = NodeRef::<Textarea>::new();
-    install_textarea_sync(textarea_ref, sig.draft_text, actions.dictation);
+    let mirror_sync_tick = RwSignal::new(0_u64);
+    install_textarea_sync(
+        textarea_ref,
+        sig.draft_text,
+        actions.dictation,
+        mirror_sync_tick,
+    );
     let focus_guard = ComposerFocusGuard::new(shell_ref, actions.composer_blur);
 
     let active_model = derive_active_model(&sig);
@@ -571,6 +581,8 @@ pub fn ManagerComposer(
                 role=role
                 textarea_ref=textarea_ref
                 draft_text=sig.draft_text
+                draft_sync=sig.draft_sync
+                mirror_sync_tick=mirror_sync_tick
                 command_error=sig.command_error
                 dom_ids=slash_menu.dom_ids
                 slash_popover_open=slash_menu.popover_open
@@ -581,20 +593,39 @@ pub fn ManagerComposer(
                 on_keydown=on_keydown
             />
 
-            <div class="flex items-center justify-between gap-2 max-sm:gap-1.5 px-2.5 pt-1.5 pb-2.5 max-sm:px-2 max-sm:pb-2 min-w-0">
-                <ComposerLeftBar
-                    signals=signals
-                    actions=actions
-                    active_model=active_model
-                    textarea_ref=textarea_ref
-                />
-                <ComposerRightBar
-                    signals=signals
-                    readiness=readiness
-                    on_send=actions.send
-                    on_stop=actions.stop
-                />
-            </div>
+            <ComposerFooterBar
+                signals=signals
+                actions=actions
+                active_model=active_model
+                readiness=readiness
+                textarea_ref=textarea_ref
+            />
+        </div>
+    }
+}
+
+#[component]
+fn ComposerFooterBar(
+    signals: StoredValue<ComposerSignals>,
+    actions: ComposerActions,
+    active_model: Memo<Option<ManagerModelDto>>,
+    readiness: ComposerReadiness,
+    textarea_ref: NodeRef<Textarea>,
+) -> impl IntoView {
+    view! {
+        <div class="flex items-center justify-between gap-2 max-sm:gap-1.5 px-2.5 pt-1.5 pb-2.5 max-sm:px-2 max-sm:pb-2 min-w-0">
+            <ComposerLeftBar
+                signals=signals
+                actions=actions
+                active_model=active_model
+                textarea_ref=textarea_ref
+            />
+            <ComposerRightBar
+                signals=signals
+                readiness=readiness
+                on_send=actions.send
+                on_stop=actions.stop
+            />
         </div>
     }
 }
@@ -640,6 +671,8 @@ fn ComposerTextarea(
     role: ChatSurfaceRole,
     textarea_ref: NodeRef<Textarea>,
     draft_text: RwSignal<String>,
+    draft_sync: DraftSyncController,
+    mirror_sync_tick: RwSignal<u64>,
     command_error: RwSignal<Option<String>>,
     dom_ids: SlashMenuDomIds,
     slash_popover_open: Memo<bool>,
@@ -649,8 +682,14 @@ fn ComposerTextarea(
     deleting_active: Memo<bool>,
     on_keydown: Callback<KeyboardEvent>,
 ) -> impl IntoView {
+    let synced_body = draft_sync.synced_body();
+    let is_composing = draft_sync.is_composing();
+    let mirror_active = Memo::new(move |_| {
+        !is_composing.get() && has_unsynced_text(&synced_body.get(), &draft_text.get())
+    });
+
     view! {
-        <div class="flex flex-col min-w-0">
+        <div class="bs-draft-sync-wrap flex flex-col min-w-0">
             <textarea
                 node_ref=textarea_ref
                 data-manager-composer-input="true"
@@ -668,9 +707,23 @@ fn ComposerTextarea(
                         role.composer_placeholder()
                     }
                 }
-                class="block w-full min-h-[46px] max-h-[150px] border-0 outline-none resize-none bg-transparent text-text-strong placeholder:text-text-muted text-[14px] leading-[1.55] px-4 pt-3 pb-2 overflow-y-auto disabled:opacity-55 disabled:cursor-default"
+                class=move || {
+                    draft_sync_textarea_class(
+                        "block w-full min-h-[46px] max-h-[150px] border-0 outline-none resize-none bg-transparent text-text-strong placeholder:text-text-muted text-[14px] leading-[1.55] px-4 pt-3 pb-2 overflow-y-auto disabled:opacity-55 disabled:cursor-default",
+                        mirror_active.get(),
+                    )
+                }
                 disabled=move || deleting_active.get()
                 prop:value=move || draft_text.get()
+                on:compositionstart=move |_| draft_sync.set_composing(true)
+                on:compositionend=move |_| {
+                    draft_sync.set_composing(false);
+                    mirror_sync_tick.update(|tick| *tick = tick.wrapping_add(1));
+                }
+                on:blur=move |_| draft_sync.flush_now()
+                on:scroll=move |_| {
+                    mirror_sync_tick.update(|tick| *tick = tick.wrapping_add(1));
+                }
                 on:input=move |event| {
                     if deleting_active.get_untracked() {
                         return;
@@ -678,6 +731,7 @@ fn ComposerTextarea(
                     command_error.set(None);
                     draft_text.set(event_target_value(&event));
                     sync_insert_offset_from_textarea(&textarea_ref, dictation, true);
+                    mirror_sync_tick.update(|tick| *tick = tick.wrapping_add(1));
                 }
                 on:paste=move |event| handle_staged_paste(attachments, deleting_active, &event)
                 on:select=move |_| {
@@ -691,6 +745,14 @@ fn ComposerTextarea(
                 }
                 on:keydown=move |event| on_keydown.run(event)
             ></textarea>
+            <DraftSyncMirror
+                textarea_ref=textarea_ref
+                synced_text=synced_body
+                local_text=Signal::from(draft_text)
+                is_composing=is_composing
+                mirror_class=String::from("text-[14px] leading-[1.55] px-4 pt-3 pb-2")
+                sync_tick=Some(mirror_sync_tick.read_only())
+            />
         </div>
     }
 }
@@ -699,6 +761,7 @@ fn install_textarea_sync(
     textarea_ref: NodeRef<Textarea>,
     draft_text: RwSignal<String>,
     dictation: ManagerDictation,
+    mirror_sync_tick: RwSignal<u64>,
 ) {
     let frame_slot = StoredValue::new_local(Option::<AnimationFrameRequestHandle>::None);
     let sync_height = Effect::new(move |_| {
@@ -710,6 +773,9 @@ fn install_textarea_sync(
         schedule_animation_frame(frame_slot, "composer textarea", move || {
             if let Some(el) = textarea_ref.try_get_untracked().flatten() {
                 sync_textarea_layout(&el, dictation);
+                if !mirror_sync_tick.is_disposed() {
+                    mirror_sync_tick.update(|tick| *tick = tick.wrapping_add(1));
+                }
             }
         });
     });

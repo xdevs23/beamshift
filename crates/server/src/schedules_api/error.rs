@@ -98,6 +98,9 @@ impl SchedulesApiError {
             | StoreError::Access(_)
             | StoreError::BlankTurnId { .. }
             | StoreError::BlankTitleGenerationModel
+            | StoreError::InvalidDraftTargetId
+            | StoreError::BlankDraftAttachmentId
+            | StoreError::DraftPositionOverflow { .. }
             | StoreError::TurnEventSeqOverflow { .. }) => Self::log_store_failure(err),
         }
     }

@@ -125,6 +125,7 @@
   --text-strong: var(--base-994);
   --text-muted: var(--base-600);
   --text-faint: var(--base-460);
+  --draft-unsynced-text: color-mix(in srgb, var(--text-strong) 58%, var(--text-muted));
   --brand: var(--base-890);
   --brand-text: var(--base-890);
   --brand-bg: var(--active);
@@ -3499,5 +3500,56 @@ body[data-dragging-project] * {
     .bs-settings-btn-primary {
       transition: none;
     }
+  }
+
+  .bs-draft-sync-wrap {
+    position: relative;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .bs-draft-sync-active {
+    color: transparent !important;
+    -webkit-text-fill-color: transparent;
+    caret-color: var(--text-strong);
+  }
+
+  .bs-draft-sync-active::placeholder {
+    color: var(--text-muted);
+    -webkit-text-fill-color: var(--text-muted);
+  }
+
+  .bs-draft-sync-active::selection {
+    background: color-mix(in oklch, var(--info) 34%, transparent);
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+  }
+
+  .bs-draft-sync-mirror {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 1;
+    margin: 0 !important;
+    pointer-events: none;
+    user-select: none;
+    overflow: hidden;
+    background: transparent !important;
+    border-color: transparent !important;
+    box-shadow: none !important;
+    outline: none !important;
+    resize: none !important;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    word-break: break-word;
+    color: var(--text-strong);
+  }
+
+  .bs-draft-sync-run-synced {
+    color: var(--text-strong);
+  }
+
+  .bs-draft-sync-run-unsynced {
+    color: var(--draft-unsynced-text);
   }
 }

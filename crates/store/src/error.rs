@@ -14,6 +14,7 @@ use beamshift_core::namespace::{
     NamespaceId, NamespaceParseError, NamespaceSegment, NamespaceTreeError,
 };
 use beamshift_core::project::UnknownProjectSourceKind;
+use beamshift_core::server_draft::UnknownDraftScopeKind;
 use beamshift_core::{HarnessId, InvalidHarnessId};
 
 use crate::access_error::AccessStoreError;
@@ -130,6 +131,9 @@ pub enum StoredValueError {
     ImportedTurnCount { raw: i64 },
     TerminalSessionImportMode(UnknownTerminalSessionImportMode),
     ProjectSourceKind(UnknownProjectSourceKind),
+    DraftScopeKind(UnknownDraftScopeKind),
+    DraftRevision { raw: i64 },
+    DraftLinkId { raw: i64 },
     HarnessId(InvalidHarnessId),
     VmId(VmIdError),
     Namespace(NamespaceParseError),
@@ -211,6 +215,18 @@ impl fmt::Display for StoredValueError {
             Self::ProjectSourceKind(err) => {
                 write!(formatter, "stored {err}")
             }
+            Self::DraftScopeKind(err) => {
+                write!(formatter, "stored {err}")
+            }
+            Self::DraftRevision { raw } => {
+                write!(formatter, "stored server draft revision is invalid: {raw}")
+            }
+            Self::DraftLinkId { raw } => {
+                write!(
+                    formatter,
+                    "stored server draft actor link id is invalid: {raw}"
+                )
+            }
             Self::HarnessId(err) => {
                 write!(formatter, "stored {err}")
             }
@@ -231,6 +247,7 @@ impl Error for StoredValueError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::ProjectSourceKind(source) => Some(source),
+            Self::DraftScopeKind(source) => Some(source),
             Self::HarnessId(source) => Some(source),
             Self::VmId(source) => Some(source),
             Self::TerminalSessionImportMode(source) => Some(source),
@@ -254,6 +271,8 @@ impl Error for StoredValueError {
             | Self::PendingForkFlag { .. }
             | Self::HistoryTruncatedFlag { .. }
             | Self::ImportedTurnCount { .. }
+            | Self::DraftRevision { .. }
+            | Self::DraftLinkId { .. }
             | Self::TitleGenerationSettings => None,
         }
     }
@@ -444,6 +463,11 @@ pub enum StoreError {
         operation: &'static str,
     },
     BlankTitleGenerationModel,
+    InvalidDraftTargetId,
+    BlankDraftAttachmentId,
+    DraftPositionOverflow {
+        raw: usize,
+    },
     TurnEventSeqOverflow {
         operation: &'static str,
         raw: u64,
@@ -554,6 +578,13 @@ impl fmt::Display for StoreError {
             }
             Self::BlankTitleGenerationModel => {
                 f.write_str("title generation override model cannot be blank")
+            }
+            Self::InvalidDraftTargetId => f.write_str("server draft target id is invalid"),
+            Self::BlankDraftAttachmentId => {
+                f.write_str("server draft attachment id cannot be blank")
+            }
+            Self::DraftPositionOverflow { raw } => {
+                write!(f, "server draft item position {raw} exceeds SQLite range")
             }
             Self::TurnEventSeqOverflow { operation, raw, .. } => {
                 fmt_turn_seq_overflow(f, operation, *raw)
@@ -733,7 +764,10 @@ impl Error for StoreError {
             | Self::CommentBlockPositionOverflow { .. }
             | Self::CommentAttachmentSizeOverflow { .. }
             | Self::BlankTurnId { .. }
-            | Self::BlankTitleGenerationModel => None,
+            | Self::BlankTitleGenerationModel
+            | Self::InvalidDraftTargetId
+            | Self::BlankDraftAttachmentId
+            | Self::DraftPositionOverflow { .. } => None,
         }
     }
 }

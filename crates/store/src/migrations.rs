@@ -2039,4 +2039,40 @@ pub const MIGRATIONS: &[Migration] = &[
         DROP TABLE board_events;",
         disables_foreign_keys: true,
     },
+    Migration {
+        version: SchemaVersion::new(48),
+        name: "create_server_drafts",
+        sql: "CREATE TABLE server_drafts (
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            scope_kind TEXT NOT NULL CHECK (scope_kind IN ('manager_chat', 'coding_chat', 'board_task', 'board_comment')),
+            target_id TEXT NOT NULL,
+            body TEXT NOT NULL DEFAULT '',
+            title TEXT,
+            revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+            updated_at INTEGER NOT NULL,
+            updated_by_link_id INTEGER REFERENCES access_links(id) ON DELETE SET NULL,
+            PRIMARY KEY (project_id, scope_kind, target_id)
+        ) STRICT;
+        CREATE TABLE server_draft_attachments (
+            project_id TEXT NOT NULL,
+            scope_kind TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            position INTEGER NOT NULL CHECK (position >= 0),
+            attachment_id TEXT NOT NULL CHECK (length(trim(attachment_id)) > 0),
+            PRIMARY KEY (project_id, scope_kind, target_id, position),
+            FOREIGN KEY (project_id, scope_kind, target_id) REFERENCES server_drafts(project_id, scope_kind, target_id) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE server_draft_quotes (
+            project_id TEXT NOT NULL,
+            scope_kind TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            position INTEGER NOT NULL CHECK (position >= 0),
+            quote_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            text TEXT NOT NULL,
+            PRIMARY KEY (project_id, scope_kind, target_id, position),
+            FOREIGN KEY (project_id, scope_kind, target_id) REFERENCES server_drafts(project_id, scope_kind, target_id) ON DELETE CASCADE
+        ) STRICT;",
+        disables_foreign_keys: false,
+    },
 ];

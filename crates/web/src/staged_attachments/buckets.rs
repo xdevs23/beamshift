@@ -31,6 +31,7 @@ pub(super) struct ServerAttachmentCheck {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BucketMode {
     Single,
+    PersistentSingle,
     PersistentChat,
 }
 
@@ -61,9 +62,21 @@ pub(super) struct StagedAttachmentBucketStore {
 }
 
 impl StagedAttachmentBucketStore {
+    #[cfg(test)]
     pub(super) fn new_single(endpoint: StagedAttachmentEndpoint) -> Self {
         Self {
             mode: BucketMode::Single,
+            endpoint,
+            active_bucket: Some(AttachmentBucketKey::Single),
+            buckets: HashMap::new(),
+            in_flight_bucket: HashMap::new(),
+            next_id: 0,
+        }
+    }
+
+    pub(super) fn new_persistent_single(endpoint: StagedAttachmentEndpoint) -> Self {
+        Self {
+            mode: BucketMode::PersistentSingle,
             endpoint,
             active_bucket: Some(AttachmentBucketKey::Single),
             buckets: HashMap::new(),
@@ -605,12 +618,73 @@ impl StagedAttachmentBucketStore {
         effects
     }
 
+    pub(super) fn hydrate_server_attachments(
+        &mut self,
+        target: &AttachmentBucketKey,
+        scope_id: &str,
+        attachments: Vec<ManagerAttachmentUploadResponse>,
+    ) -> BucketMutationEffects {
+        let mut effects = BucketMutationEffects::default();
+        let current_ids: Vec<String> = self
+            .buckets
+            .get(target)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|item| item.status.server_id().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let incoming_ids: Vec<&str> = attachments.iter().map(|att| att.id.as_str()).collect();
+        if current_ids.len() == incoming_ids.len()
+            && current_ids
+                .iter()
+                .zip(incoming_ids.iter())
+                .all(|(left, right)| left.as_str() == *right)
+        {
+            return effects;
+        }
+        let mut next_items = Vec::new();
+        if let Some(existing) = self.buckets.remove(target) {
+            for item in existing {
+                if item.status.is_uploading() {
+                    next_items.push(item);
+                } else {
+                    collect_blob_url(&item, &mut effects.revoke_blob_urls);
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        for att in attachments {
+            if att.id.is_empty() || !seen.insert(att.id.clone()) {
+                continue;
+            }
+            let Some(local_id) = self.alloc_local_id() else {
+                break;
+            };
+            next_items.push(build_ready_server_attachment(
+                local_id,
+                scope_id,
+                att,
+                self.endpoint.preview,
+            ));
+        }
+        if !next_items.is_empty() {
+            drop(self.buckets.insert(target.clone(), next_items));
+        }
+        if self.active_bucket.as_ref() == Some(target) {
+            effects.active_items_changed = true;
+        }
+        effects
+    }
+
     pub(super) fn reset_for_project_switch(
         &mut self,
         next_project_id: &str,
     ) -> BucketMutationEffects {
         match self.mode {
-            BucketMode::Single => self.reset_single_for_project_switch(next_project_id),
+            BucketMode::Single | BucketMode::PersistentSingle => {
+                self.reset_single_for_project_switch(next_project_id)
+            }
             BucketMode::PersistentChat => self.reset_persistent_for_project_switch(next_project_id),
         }
     }

@@ -7,9 +7,10 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api::{self, ClientApiError};
 use crate::board_fields::{SaveFailure, SaveState, TextRule};
 use crate::board_form::{
-    BODY, DescriptionField, FieldSaves, HEADER, HEADER_KIND, TextSource, TitleField,
+    BODY, DescriptionField, DraftFieldKind, FieldSaves, HEADER, HEADER_KIND, TextSource, TitleField,
 };
 use crate::board_state::{BoardCtx, UNTITLED_MILESTONE_LABEL};
+use crate::draft_sync::{DraftSyncController, DraftSyncTarget};
 use crate::icons::IconFlag;
 use crate::styles::{BTN, BTN_PRIMARY};
 
@@ -19,8 +20,13 @@ pub fn CreateMilestoneForm(
     desc_id: String,
     on_created: Callback<MilestoneRecord>,
 ) -> impl IntoView {
-    let title = RwSignal::new(String::new());
-    let description = RwSignal::new(String::new());
+    let draft_target = Memo::new(move |_| {
+        ctx.project_id
+            .get()
+            .filter(|pid| !pid.is_empty())
+            .map(|pid| DraftSyncTarget::for_board_task(&pid, None))
+    });
+    let draft_sync = DraftSyncController::new(draft_target);
     let saves = FieldSaves::new();
     let submitting = RwSignal::new(false);
     let error = RwSignal::new(Option::<ClientApiError>::None);
@@ -29,7 +35,8 @@ pub fn CreateMilestoneForm(
         if submitting.get_untracked() {
             return;
         }
-        let Some(normalized_title) = TextRule::RequiredTitle.normalize(&title.get_untracked())
+        let Some(normalized_title) =
+            TextRule::RequiredTitle.normalize(&draft_sync.local_title().get_untracked())
         else {
             saves.title.set(SaveState::Failed(SaveFailure::EmptyTitle));
             return;
@@ -39,13 +46,16 @@ pub fn CreateMilestoneForm(
         };
         let request = CreateMilestoneRequest {
             title: normalized_title,
-            description: description.get_untracked(),
+            description: draft_sync.local_body().get_untracked(),
         };
         submitting.set(true);
         error.set(None);
         spawn_local(async move {
             match api::create_milestone(&project_id, &request).await {
-                Ok(created) => on_created.run(created),
+                Ok(created) => {
+                    draft_sync.clear_now(true);
+                    on_created.run(created);
+                }
                 Err(err) if !submitting.is_disposed() => {
                     submitting.set(false);
                     error.set(Some(err));
@@ -64,13 +74,19 @@ pub fn CreateMilestoneForm(
         </header>
         <div class=BODY>
             <TitleField
-                source=TextSource::Draft(title)
+                source=TextSource::ServerDraft {
+                    controller: draft_sync,
+                    field: DraftFieldKind::Title,
+                }
                 save=saves.title
                 placeholder=UNTITLED_MILESTONE_LABEL
                 on_enter=submit
             />
             <DescriptionField
-                source=TextSource::Draft(description)
+                source=TextSource::ServerDraft {
+                    controller: draft_sync,
+                    field: DraftFieldKind::Body,
+                }
                 save=saves.description
                 placeholder="Add milestone notes (Markdown)"
                 input_id=desc_id

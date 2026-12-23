@@ -12,6 +12,7 @@ use crate::board_state::{
     BOARD_COLUMNS, BoardCtx, BoardMenu, TASK_TRACKS, TrackIcon, can_transition_top_level_status,
     status_label, status_short_label, track_label,
 };
+use crate::draft_sync::{DraftSyncController, SyncedTextarea};
 use crate::icons::{IconBot, IconCheck, IconChevronDown, IconLink, IconUser};
 use crate::styles::{FIELD, MENU_OPTION, PICKER, POP_SHEET, SEGMENT_GROUP, SEGMENT_OPTION};
 
@@ -26,22 +27,44 @@ pub fn blur_event_target(event: &KeyboardEvent) {
 }
 
 #[derive(Clone, Copy)]
+pub enum DraftFieldKind {
+    Title,
+    Body,
+}
+
+#[derive(Clone, Copy)]
 pub enum TextSource {
-    Draft(RwSignal<String>),
+    ServerDraft {
+        controller: DraftSyncController,
+        field: DraftFieldKind,
+    },
     Synced(SyncedText),
 }
 
 impl TextSource {
     fn shown(self) -> String {
         match self {
-            Self::Draft(value) => value.get(),
+            Self::ServerDraft { controller, field } => match field {
+                DraftFieldKind::Title => controller.local_title().get(),
+                DraftFieldKind::Body => controller.local_body().get(),
+            },
             Self::Synced(text) => text.shown(),
+        }
+    }
+
+    fn synced_text(self) -> Signal<String> {
+        match self {
+            Self::ServerDraft { controller, field } => match field {
+                DraftFieldKind::Title => controller.synced_title(),
+                DraftFieldKind::Body => controller.synced_body(),
+            },
+            Self::Synced(text) => Signal::derive(move || text.synced_value()),
         }
     }
 
     fn is_rejected(self) -> bool {
         match self {
-            Self::Draft(_) => false,
+            Self::ServerDraft { .. } => false,
             Self::Synced(text) => text.is_rejected(),
         }
     }
@@ -54,7 +77,10 @@ impl TextSource {
 
     fn input(self, value: String) {
         match self {
-            Self::Draft(draft) => draft.set(value),
+            Self::ServerDraft { controller, field } => match field {
+                DraftFieldKind::Title => controller.set_title(value),
+                DraftFieldKind::Body => controller.set_body(value),
+            },
             Self::Synced(text) => {
                 text.input(value);
                 text.schedule_autosave();
@@ -63,8 +89,15 @@ impl TextSource {
     }
 
     fn commit(self) {
-        if let Self::Synced(text) = self {
-            text.commit();
+        match self {
+            Self::ServerDraft { controller, .. } => controller.flush_now(),
+            Self::Synced(text) => text.commit(),
+        }
+    }
+
+    fn set_composing(self, composing: bool) {
+        if let Self::ServerDraft { controller, .. } = self {
+            controller.set_composing(composing);
         }
     }
 
@@ -154,6 +187,7 @@ pub fn TitleField(
     source: TextSource,
     save: RwSignal<SaveState>,
     placeholder: &'static str,
+    #[prop(optional)] synced_override: Option<Signal<String>>,
     #[prop(optional)] on_enter: Option<Callback<()>>,
     #[prop(optional)] on_input_change: Option<Callback<String>>,
     #[prop(optional)] on_revert: Option<Callback<()>>,
@@ -176,42 +210,49 @@ pub fn TitleField(
         });
         on_cleanup(move || focus_effect.stop());
     }
+    let local_text = Signal::derive(move || source.shown());
+    let synced_text = synced_override.unwrap_or_else(|| source.synced_text());
+    let invalid = Signal::derive(move || {
+        source.is_rejected() || save.with(|state| state.failure_message().is_some())
+    });
 
     view! {
         <div class="flex flex-col gap-1.5">
-            <textarea
-                node_ref=textarea_ref
-                class="block w-[calc(100%+12px)] -mx-1.5 -mt-1 px-1.5 py-1.5 rounded-lg resize-none field-sizing-content overflow-hidden bg-transparent font-display text-[18px] leading-[1.3] font-[640] tracking-[-0.014em] text-text-strong placeholder:text-text-faint placeholder:font-medium hover:bg-hover focus:outline-none focus:bg-field focus:shadow-[inset_0_0_0_1px_var(--focus)] aria-[invalid=true]:shadow-[inset_0_0_0_1px_var(--danger-text)] read-only:hover:bg-transparent read-only:cursor-default"
+            <SyncedTextarea
+                textarea_ref=textarea_ref
+                local_text=local_text
+                synced_text=synced_text
+                textarea_class=String::from("block w-[calc(100%+12px)] -mx-1.5 -mt-1 px-1.5 py-1.5 rounded-lg resize-none field-sizing-content overflow-hidden bg-transparent font-display text-[18px] leading-[1.3] font-[640] tracking-[-0.014em] text-text-strong placeholder:text-text-faint placeholder:font-medium hover:bg-hover focus:outline-none focus:bg-field focus:shadow-[inset_0_0_0_1px_var(--focus)] aria-[invalid=true]:shadow-[inset_0_0_0_1px_var(--danger-text)] read-only:hover:bg-transparent read-only:cursor-default")
+                mirror_class=String::from("px-1.5 py-1.5 rounded-lg font-display text-[18px] leading-[1.3] font-[640] tracking-[-0.014em]")
                 rows="1"
-                aria-label="Title"
+                aria_label="Title"
                 placeholder=placeholder
-                readonly=move || read_only.get()
-                aria-invalid=move || if source.is_rejected() || save.with(|state| state.failure_message().is_some()) { "true" } else { "false" }
-                prop:value=move || source.shown()
-                on:focus=move |_| {
+                read_only=read_only
+                invalid=invalid
+                on_focus=Callback::new(move |()| {
                     if !read_only.get_untracked() {
                         source.focus();
                     }
-                }
-                on:input=move |event| {
+                })
+                on_input=Callback::new(move |next: String| {
                     if read_only.get_untracked() {
                         return;
                     }
                     if save.with_untracked(|state| matches!(state, SaveState::Failed(_))) {
                         save.set(SaveState::Idle);
                     }
-                    let next = event_target_value(&event);
                     if let Some(cb) = on_input_change {
                         cb.run(next.clone());
                     }
                     source.input(next);
-                }
-                on:blur=move |_| {
+                })
+                on_blur=Callback::new(move |()| {
                     if !read_only.get_untracked() {
                         source.commit();
                     }
-                }
-                on:keydown=move |event: KeyboardEvent| {
+                })
+                on_composing_change=Callback::new(move |composing| source.set_composing(composing))
+                on_keydown=Callback::new(move |event: KeyboardEvent| {
                     if read_only.get_untracked() {
                         return;
                     }
@@ -232,8 +273,8 @@ pub fn TitleField(
                         }
                         _ => {}
                     }
-                }
-            ></textarea>
+                })
+            />
             <SaveError state=save />
         </div>
     }
@@ -244,11 +285,14 @@ pub fn DescriptionField(
     source: TextSource,
     save: RwSignal<SaveState>,
     placeholder: &'static str,
+    #[prop(optional)] synced_override: Option<Signal<String>>,
     #[prop(default = String::from("board-inspector-description"))] input_id: String,
     #[prop(optional)] on_input_change: Option<Callback<()>>,
     #[prop(default = Signal::stored(false))] read_only: Signal<bool>,
 ) -> impl IntoView {
     let is_synced = source.is_synced();
+    let local_text = Signal::derive(move || source.shown());
+    let synced_text = synced_override.unwrap_or_else(|| source.synced_text());
     view! {
         <section class="flex flex-col gap-2">
             <div class="flex items-center gap-2 min-h-[22px]">
@@ -259,37 +303,40 @@ pub fn DescriptionField(
                     <span class="text-[11.2px] text-text-faint">"Auto-saves on pause & blur"</span>
                 })}
             </div>
-            <textarea
-                id=input_id
-                class=format!("block w-full min-h-[96px] px-[11px] py-2 rounded-[9px] resize-none field-sizing-content {FIELD} read-only:cursor-default")
+            <SyncedTextarea
+                input_id=input_id
+                local_text=local_text
+                synced_text=synced_text
+                textarea_class=format!("block w-full min-h-[96px] px-[11px] py-2 rounded-[9px] resize-none field-sizing-content {FIELD} read-only:cursor-default")
+                mirror_class=String::from("px-[11px] py-2 rounded-[9px] text-[13.5px] max-md:text-[15px] leading-[1.5]")
                 placeholder=placeholder
-                readonly=move || read_only.get()
-                prop:value=move || source.shown()
-                on:focus=move |_| {
+                read_only=read_only
+                on_focus=Callback::new(move |()| {
                     if !read_only.get_untracked() {
                         source.focus();
                     }
-                }
-                on:input=move |event| {
+                })
+                on_input=Callback::new(move |next: String| {
                     if !read_only.get_untracked() {
                         if let Some(cb) = on_input_change {
                             cb.run(());
                         }
-                        source.input(event_target_value(&event));
+                        source.input(next);
                     }
-                }
-                on:blur=move |_| {
+                })
+                on_blur=Callback::new(move |()| {
                     if !read_only.get_untracked() {
                         source.commit();
                     }
-                }
-                on:keydown=move |event: KeyboardEvent| {
+                })
+                on_composing_change=Callback::new(move |composing| source.set_composing(composing))
+                on_keydown=Callback::new(move |event: KeyboardEvent| {
                     if !read_only.get_untracked() && event.key() == "Escape" && source.is_synced() {
                         event.stop_propagation();
                         source.revert();
                     }
-                }
-            ></textarea>
+                })
+            />
             <SaveError state=save />
         </section>
     }

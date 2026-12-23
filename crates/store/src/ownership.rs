@@ -247,6 +247,13 @@ fn project_id_sql_for_table(table: &str) -> Option<&'static str> {
         "projects" => Some("SELECT id FROM projects WHERE rowid = ?1;"),
         "project_worktrees" => Some("SELECT project_id FROM project_worktrees WHERE rowid = ?1;"),
         "schedules" => Some("SELECT project_id FROM schedules WHERE rowid = ?1;"),
+        "server_drafts" => Some("SELECT project_id FROM server_drafts WHERE rowid = ?1;"),
+        "server_draft_attachments" => {
+            Some("SELECT project_id FROM server_draft_attachments WHERE rowid = ?1;")
+        }
+        "server_draft_quotes" => {
+            Some("SELECT project_id FROM server_draft_quotes WHERE rowid = ?1;")
+        }
         _ => board_table_project_id_sql(table).or_else(|| ledger_table_project_id_sql(table)),
     }
 }

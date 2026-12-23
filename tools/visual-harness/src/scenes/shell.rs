@@ -350,7 +350,6 @@ pub fn empty_board(project_id: &str) -> BoardSnapshot {
 
 pub fn clean_git_status() -> GitStatusResponse {
     GitStatusResponse {
-        repo_path_display: String::from("/workspace/beamshift"),
         is_primary_worktree: true,
         repo: GitRepoStatus::Repo(GitRepoSnapshot {
             head: GitHeadState::Branch {

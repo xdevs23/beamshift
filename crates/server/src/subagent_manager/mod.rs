@@ -49,8 +49,8 @@ use crate::agentd_bridge::AgentdBroker;
 use crate::bus::{ChangeHub, push_conversation_ledger};
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
-    ConversationConfig, config_block, effort_to_wire, filter_allowed_models,
-    load_effective_catalog_models, resolve_config,
+    CatalogSelectionContext, CatalogSelectionError, ConversationConfig, config_block,
+    effort_to_wire, filter_allowed_models, load_catalog_curation_data, resolve_config,
 };
 use crate::manager_records::active_conversation_config;
 use crate::manager_runner::{
@@ -840,9 +840,8 @@ impl SubagentManager {
             let allowed = harnesses
                 .allowed_harnesses(&store)
                 .map_err(SubagentRuntimeError::Store)?;
-            let (all_models, _) =
-                load_effective_catalog_models(&store).map_err(SubagentRuntimeError::Store)?;
-            let models = filter_allowed_models(&harnesses, all_models, &allowed);
+            let data = load_catalog_curation_data(&store).map_err(SubagentRuntimeError::Store)?;
+            let models = filter_allowed_models(&harnesses, data.effective, &allowed);
             let consented_harnesses = harnesses
                 .manager_harness_dtos(&allowed, &[])
                 .into_iter()
@@ -1946,23 +1945,67 @@ impl SubagentManager {
                 if let Some(ref requested) = req_harness {
                     ensure_harness_usable(&harnesses, &allowed, requested)?;
                 }
-                let (all_models, curation) =
-                    load_effective_catalog_models(&store).map_err(SubagentRuntimeError::Store)?;
-                let allowed_models = filter_allowed_models(&harnesses, all_models, &allowed);
+                let data =
+                    load_catalog_curation_data(&store).map_err(SubagentRuntimeError::Store)?;
+                let allowed_models =
+                    filter_allowed_models(&harnesses, data.effective.clone(), &allowed);
                 let parent_blocks = store
                     .list_blocks(parent_conv_id)
                     .map_err(SubagentRuntimeError::Store)?;
                 let parent_config = active_conversation_config(&parent_blocks);
-                let resolved = resolve_config(
-                    &harnesses,
-                    &allowed_models,
-                    &curation,
+                if req_harness.is_none() {
+                    if let Some(raw_model) = req_model.as_deref()
+                        && let Some(slug) =
+                            beamshift_contracts::normalize_custom_model_slug(raw_model)
+                        && !allowed_models.iter().any(|model| model.id == slug)
+                        && let Some(unconsented) = data
+                            .effective
+                            .iter()
+                            .chain(data.discovered.iter())
+                            .find(|model| {
+                                model.id == slug
+                                    && harnesses.is_registered(&model.harness)
+                                    && !allowed.contains(&model.harness)
+                            })
+                            .map(|model| &model.harness)
+                    {
+                        ensure_harness_usable(&harnesses, &allowed, unconsented)?;
+                    } else if req_model.is_none()
+                        && let Some(ref parent) = parent_config
+                    {
+                        ensure_harness_usable(&harnesses, &allowed, &parent.harness)?;
+                    }
+                }
+                let selection_ctx = CatalogSelectionContext {
+                    harnesses: &harnesses,
+                    models: &allowed_models,
+                    uncurated_models: &data.discovered,
+                    curation: &data.curation,
+                };
+                let resolved = match resolve_config(
+                    &selection_ctx,
                     parent_config.as_ref(),
                     req_harness.as_ref(),
                     req_model.as_deref(),
                     reasoning_effort,
-                )
-                .map_err(|source| SubagentRuntimeError::ConfigSelection { source })?;
+                ) {
+                    Ok(config) => config,
+                    Err(CatalogSelectionError::ModelNotAllowed)
+                        if req_harness.is_none()
+                            && req_model.is_none()
+                            && let Some(ref parent) = parent_config =>
+                    {
+                        resolve_config(
+                            &selection_ctx,
+                            None,
+                            Some(&parent.harness),
+                            None,
+                            reasoning_effort,
+                        )
+                        .map_err(|source| SubagentRuntimeError::ConfigSelection { source })?
+                    }
+                    Err(source) => return Err(SubagentRuntimeError::ConfigSelection { source }),
+                };
                 ensure_harness_usable(&harnesses, &allowed, &resolved.harness)?;
                 Ok(resolved)
             },

@@ -21,8 +21,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
-    CatalogSelectionError, ConversationConfig, config_block, filter_allowed_models,
-    load_effective_catalog_models, resolve_config, validate_selection,
+    CatalogSelectionContext, CatalogSelectionError, ConversationConfig, config_block,
+    filter_allowed_models, load_catalog_curation_data, resolve_config, validate_existing_config,
+    validate_selection,
 };
 use crate::manager_records::stored_config_to_conversation_config;
 
@@ -45,12 +46,28 @@ pub(crate) struct AllowedCatalog<'a> {
     pub(crate) harnesses: &'a HarnessPolicy,
     pub(crate) allowed: &'a [HarnessId],
     pub(crate) models: &'a [CatalogModel],
+    pub(crate) all_effective_models: &'a [CatalogModel],
+    pub(crate) discovered: &'a [CatalogModel],
     pub(crate) curation: &'a ModelCurationConfig,
+}
+
+impl AllowedCatalog<'_> {
+    #[must_use]
+    pub(crate) fn selection_ctx(&self) -> CatalogSelectionContext<'_> {
+        CatalogSelectionContext {
+            harnesses: self.harnesses,
+            models: self.models,
+            uncurated_models: self.discovered,
+            curation: self.curation,
+        }
+    }
 }
 
 pub(crate) struct LoadedAllowedCatalog {
     pub(crate) allowed: Vec<HarnessId>,
     pub(crate) models: Vec<CatalogModel>,
+    pub(crate) all_effective_models: Vec<CatalogModel>,
+    pub(crate) discovered: Vec<CatalogModel>,
     pub(crate) curation: ModelCurationConfig,
 }
 
@@ -60,6 +77,8 @@ impl LoadedAllowedCatalog {
             harnesses,
             allowed: &self.allowed,
             models: &self.models,
+            all_effective_models: &self.all_effective_models,
+            discovered: &self.discovered,
             curation: &self.curation,
         }
     }
@@ -170,13 +189,43 @@ pub(crate) fn load_allowed_catalog_models(
     let allowed = harnesses
         .allowed_harnesses(store)
         .map_err(ConversationServiceError::Store)?;
-    let (models, curation) =
-        load_effective_catalog_models(store).map_err(ConversationServiceError::Store)?;
+    let data = load_catalog_curation_data(store).map_err(ConversationServiceError::Store)?;
+    let models = filter_allowed_models(harnesses, data.effective.clone(), &allowed);
     Ok(LoadedAllowedCatalog {
-        models: filter_allowed_models(harnesses, models, &allowed),
         allowed,
-        curation,
+        models,
+        all_effective_models: data.effective,
+        discovered: data.discovered,
+        curation: data.curation,
     })
+}
+
+fn find_unconsented_model_harness<'a>(
+    catalog: &'a AllowedCatalog<'_>,
+    slug: &str,
+) -> Option<&'a HarnessId> {
+    catalog
+        .all_effective_models
+        .iter()
+        .chain(catalog.discovered.iter())
+        .find(|model| {
+            model.id == slug
+                && catalog.harnesses.is_registered(&model.harness)
+                && !catalog.allowed.contains(&model.harness)
+        })
+        .map(|model| &model.harness)
+        .or_else(|| {
+            catalog
+                .curation
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.model_id == slug
+                        && catalog.harnesses.is_registered(&entry.harness)
+                        && !catalog.allowed.contains(&entry.harness)
+                })
+                .map(|entry| &entry.harness)
+        })
 }
 
 pub(crate) fn validate_selection_override(
@@ -185,16 +234,69 @@ pub(crate) fn validate_selection_override(
 ) -> Result<(), ConversationServiceError> {
     if let Some(requested_harness) = selection.harness.as_ref() {
         ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, requested_harness)?;
+    } else if let Some(raw_model) = selection.model.as_deref()
+        && let Some(slug) = normalize_custom_model_slug(raw_model)
+        && !catalog.models.iter().any(|model| model.id == slug)
+        && let Some(unconsented) = find_unconsented_model_harness(catalog, slug)
+    {
+        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, unconsented)?;
     }
     validate_selection(
-        catalog.harnesses,
-        catalog.models,
-        catalog.curation,
+        &catalog.selection_ctx(),
         selection.harness.as_ref(),
         selection.model.as_deref(),
         selection.reasoning_effort,
     )
     .map_err(ConversationServiceError::InvalidSelection)
+}
+
+pub(crate) fn ensure_existing_config_allowed(
+    catalog: &AllowedCatalog<'_>,
+    existing: &ConversationConfig,
+) -> Result<ConversationConfig, ConversationServiceError> {
+    ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &existing.harness)?;
+    validate_existing_config(&catalog.selection_ctx(), existing)
+        .map_err(ConversationServiceError::InvalidSelection)
+}
+
+pub(crate) fn ensure_session_harness_usable(
+    catalog: &AllowedCatalog<'_>,
+    harness: &HarnessId,
+) -> Result<(), ConversationServiceError> {
+    ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, harness)?;
+    let resolved = resolve_config(&catalog.selection_ctx(), None, Some(harness), None, None)
+        .map_err(ConversationServiceError::InvalidSelection)?;
+    ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &resolved.harness)
+}
+
+pub(crate) fn resolve_selection_for_existing(
+    catalog: &AllowedCatalog<'_>,
+    existing: Option<&ConversationConfig>,
+    selection: &SelectionOverride,
+) -> Result<ConversationConfig, ConversationServiceError> {
+    if let Some(requested_harness) = selection.harness.as_ref() {
+        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, requested_harness)?;
+    } else if selection.model.is_none()
+        && let Some(active) = existing
+    {
+        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &active.harness)?;
+    } else if let Some(raw_model) = selection.model.as_deref()
+        && let Some(slug) = normalize_custom_model_slug(raw_model)
+        && !catalog.models.iter().any(|model| model.id == slug)
+        && let Some(unconsented) = find_unconsented_model_harness(catalog, slug)
+    {
+        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, unconsented)?;
+    }
+    let resolved = resolve_config(
+        &catalog.selection_ctx(),
+        existing,
+        selection.harness.as_ref(),
+        selection.model.as_deref(),
+        selection.reasoning_effort,
+    )
+    .map_err(ConversationServiceError::InvalidSelection)?;
+    ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &resolved.harness)?;
+    Ok(resolved)
 }
 
 fn latest_allowed_project_config(
@@ -230,11 +332,10 @@ pub(crate) fn resolve_initial_config(
     } else {
         None
     };
+    let selection_ctx = catalog.selection_ctx();
     let resolve_with = |existing: Option<&ConversationConfig>| {
         resolve_config(
-            catalog.harnesses,
-            catalog.models,
-            catalog.curation,
+            &selection_ctx,
             existing,
             selection.harness.as_ref(),
             selection.model.as_deref(),
@@ -246,7 +347,8 @@ pub(crate) fn resolve_initial_config(
             Some(_),
             Err(
                 CatalogSelectionError::UnsupportedReasoningEffort
-                | CatalogSelectionError::ModelNotAllowed,
+                | CatalogSelectionError::ModelNotAllowed
+                | CatalogSelectionError::AllowlistEmpty,
             ),
         ) => resolve_with(None).map_err(ConversationServiceError::InvalidSelection)?,
         (_, outcome) => outcome.map_err(ConversationServiceError::InvalidSelection)?,

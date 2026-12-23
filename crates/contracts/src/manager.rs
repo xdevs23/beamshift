@@ -1121,11 +1121,30 @@ pub struct ManagerModelDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisabledCatalogModelDto {
+    pub harness: HarnessId,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerCatalogResponse {
     pub harnesses: Vec<ManagerHarnessDto>,
     pub models: Vec<ManagerModelDto>,
     #[serde(default)]
     pub discovering_harnesses: Vec<HarnessId>,
+    #[serde(default)]
+    pub enforce_allowlist: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_models: Vec<DisabledCatalogModelDto>,
+}
+
+impl ManagerCatalogResponse {
+    #[must_use]
+    pub fn is_model_disabled(&self, harness: &HarnessId, model_id: &str) -> bool {
+        self.disabled_models
+            .iter()
+            .any(|entry| entry.harness == *harness && entry.id == model_id)
+    }
 }
 
 #[cfg(test)]

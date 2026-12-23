@@ -2088,13 +2088,14 @@ pub const MIGRATIONS: &[Migration] = &[
             harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
             model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
             source TEXT NOT NULL CHECK (source IN ('discovered_override', 'custom')),
-            enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+            enabled INTEGER CHECK (enabled IS NULL OR enabled IN (0, 1)),
             display_name TEXT CHECK (display_name IS NULL OR length(trim(display_name)) > 0),
             provider TEXT CHECK (provider IS NULL OR length(trim(provider)) > 0),
             context TEXT CHECK (context IS NULL OR length(trim(context)) > 0),
             default_effort TEXT CHECK (default_effort IS NULL OR default_effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum')),
             updated_at INTEGER NOT NULL,
-            PRIMARY KEY (harness, model_id)
+            PRIMARY KEY (harness, model_id),
+            CHECK (source != 'custom' OR enabled IS NOT NULL)
         ) STRICT;
         CREATE TABLE model_curation_efforts (
             harness TEXT NOT NULL,

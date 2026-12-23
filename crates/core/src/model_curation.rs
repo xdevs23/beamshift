@@ -64,13 +64,26 @@ pub struct ModelCurationEntry {
     pub harness: HarnessId,
     pub model_id: String,
     pub source: ModelCurationSource,
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     pub display_name: Option<String>,
     pub provider: Option<String>,
     pub context: Option<String>,
     pub default_effort: Option<ReasoningEffort>,
     pub supported_efforts: Vec<ReasoningEffort>,
     pub updated_at: i64,
+}
+
+impl ModelCurationEntry {
+    #[must_use]
+    pub const fn effective_enabled(&self, enforce_allowlist: bool) -> bool {
+        match self.source {
+            ModelCurationSource::DiscoveredOverride => match self.enabled {
+                Some(value) => value,
+                None => !enforce_allowlist,
+            },
+            ModelCurationSource::Custom => matches!(self.enabled, Some(true)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -90,13 +103,28 @@ impl ModelCurationConfig {
     #[must_use]
     pub fn is_explicitly_disabled(&self, harness: &HarnessId, model_id: &str) -> bool {
         self.find_entry(harness, model_id)
-            .is_some_and(|entry| !entry.enabled)
+            .is_some_and(|entry| entry.enabled == Some(false))
+    }
+
+    #[must_use]
+    pub fn is_explicitly_enabled(&self, harness: &HarnessId, model_id: &str) -> bool {
+        self.find_entry(harness, model_id)
+            .is_some_and(|entry| entry.enabled == Some(true))
+    }
+
+    #[must_use]
+    pub fn has_explicitly_disabled_model_id(&self, model_id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.enabled == Some(false) && entry.model_id == model_id)
     }
 
     #[must_use]
     pub fn is_discovered_enabled(&self, harness: &HarnessId, model_id: &str) -> bool {
         self.find_entry(harness, model_id)
-            .map_or(!self.enforce_allowlist, |entry| entry.enabled)
+            .map_or(!self.enforce_allowlist, |entry| {
+                entry.effective_enabled(self.enforce_allowlist)
+            })
     }
 }
 
@@ -104,7 +132,7 @@ impl ModelCurationConfig {
 pub struct DiscoveredModelOverrideSpec {
     pub harness: HarnessId,
     pub model_id: String,
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     pub display_name: Option<String>,
 }
 
@@ -134,6 +162,12 @@ pub trait ModelCurationStore: Send + Sync {
         &self,
         spec: &DiscoveredModelOverrideSpec,
     ) -> Result<ModelCurationConfig, Self::Error>;
+
+    fn delete_discovered_model_override(
+        &self,
+        harness: &HarnessId,
+        model_id: &str,
+    ) -> Result<bool, Self::Error>;
 
     fn upsert_custom_model_entry(
         &self,
@@ -172,6 +206,58 @@ fn fallback_default_effort(
         .unwrap_or(ReasoningEffort::Medium)
 }
 
+fn merge_discovered_with_entry(
+    model: &CatalogModel,
+    entry: Option<&ModelCurationEntry>,
+) -> CatalogModel {
+    let mut merged = model.clone();
+    if let Some(item) = entry {
+        if let Some(label) = non_empty_trimmed(item.display_name.as_deref()) {
+            merged.name = label;
+        }
+        if item.source == ModelCurationSource::Custom {
+            if let Some(provider) = non_empty_trimmed(item.provider.as_deref()) {
+                merged.provider = Some(provider);
+            }
+            if let Some(context) = non_empty_trimmed(item.context.as_deref()) {
+                merged.context = Some(context);
+            }
+            if !item.supported_efforts.is_empty() {
+                merged.supported_efforts.clone_from(&item.supported_efforts);
+                merged.default_effort = fallback_default_effort(
+                    item.default_effort.or(Some(merged.default_effort)),
+                    &merged.supported_efforts,
+                );
+            } else if let Some(default_effort) = item.default_effort
+                && merged.supported_efforts.contains(&default_effort)
+            {
+                merged.default_effort = default_effort;
+            }
+        }
+    }
+    merged
+}
+
+fn catalog_model_from_entry(entry: &ModelCurationEntry) -> CatalogModel {
+    let supported_efforts = if entry.supported_efforts.is_empty() {
+        ReasoningEffort::ALL.to_vec()
+    } else {
+        entry.supported_efforts.clone()
+    };
+    let default_effort = fallback_default_effort(entry.default_effort, &supported_efforts);
+    let name =
+        non_empty_trimmed(entry.display_name.as_deref()).unwrap_or_else(|| entry.model_id.clone());
+    CatalogModel {
+        harness: entry.harness.clone(),
+        id: entry.model_id.clone(),
+        name,
+        provider: non_empty_trimmed(entry.provider.as_deref()),
+        context: non_empty_trimmed(entry.context.as_deref()),
+        default_effort,
+        supported_efforts,
+    }
+}
+
 #[must_use]
 pub fn apply_model_curation(
     discovered: &[CatalogModel],
@@ -191,67 +277,65 @@ pub fn apply_model_curation(
         if !seen.insert(key) {
             continue;
         }
-        let entry = entries_by_key.get(&key).copied();
-        let enabled = entry.map_or(!config.enforce_allowlist, |item| item.enabled);
-        if !enabled {
+        if !config.is_discovered_enabled(&model.harness, &model.id) {
             continue;
         }
-        let mut merged = model.clone();
-        if let Some(item) = entry {
-            if let Some(label) = non_empty_trimmed(item.display_name.as_deref()) {
-                merged.name = label;
-            }
-            if item.source == ModelCurationSource::Custom {
-                if let Some(provider) = non_empty_trimmed(item.provider.as_deref()) {
-                    merged.provider = Some(provider);
-                }
-                if let Some(context) = non_empty_trimmed(item.context.as_deref()) {
-                    merged.context = Some(context);
-                }
-                if !item.supported_efforts.is_empty() {
-                    merged.supported_efforts.clone_from(&item.supported_efforts);
-                    merged.default_effort = fallback_default_effort(
-                        item.default_effort.or(Some(merged.default_effort)),
-                        &merged.supported_efforts,
-                    );
-                } else if let Some(default_effort) = item.default_effort
-                    && merged.supported_efforts.contains(&default_effort)
-                {
-                    merged.default_effort = default_effort;
-                }
-            }
-        }
-        effective.push(merged);
+        let entry = entries_by_key.get(&key).copied();
+        effective.push(merge_discovered_with_entry(model, entry));
     }
 
     for entry in &config.entries {
-        if entry.source != ModelCurationSource::Custom || !entry.enabled {
+        if entry.source != ModelCurationSource::Custom
+            || !entry.effective_enabled(config.enforce_allowlist)
+        {
             continue;
         }
         let key = (&entry.harness, entry.model_id.as_str());
         if !seen.insert(key) {
             continue;
         }
-        let supported_efforts = if entry.supported_efforts.is_empty() {
-            ReasoningEffort::ALL.to_vec()
-        } else {
-            entry.supported_efforts.clone()
-        };
-        let default_effort = fallback_default_effort(entry.default_effort, &supported_efforts);
-        let name = non_empty_trimmed(entry.display_name.as_deref())
-            .unwrap_or_else(|| entry.model_id.clone());
-        effective.push(CatalogModel {
-            harness: entry.harness.clone(),
-            id: entry.model_id.clone(),
-            name,
-            provider: non_empty_trimmed(entry.provider.as_deref()),
-            context: non_empty_trimmed(entry.context.as_deref()),
-            default_effort,
-            supported_efforts,
-        });
+        effective.push(catalog_model_from_entry(entry));
     }
 
     effective
+}
+
+#[must_use]
+pub fn apply_model_display_metadata(
+    discovered: &[CatalogModel],
+    config: &ModelCurationConfig,
+) -> Vec<CatalogModel> {
+    let entries_by_key: HashMap<(&HarnessId, &str), &ModelCurationEntry> = config
+        .entries
+        .iter()
+        .map(|entry| ((&entry.harness, entry.model_id.as_str()), entry))
+        .collect();
+
+    let mut seen: HashSet<(&HarnessId, &str)> = HashSet::with_capacity(discovered.len());
+    let mut display_models = Vec::with_capacity(discovered.len() + config.entries.len());
+
+    for model in discovered {
+        let key = (&model.harness, model.id.as_str());
+        if !seen.insert(key) {
+            continue;
+        }
+        let entry = entries_by_key.get(&key).copied();
+        display_models.push(merge_discovered_with_entry(model, entry));
+    }
+
+    for entry in &config.entries {
+        let key = (&entry.harness, entry.model_id.as_str());
+        if !seen.insert(key) {
+            continue;
+        }
+        if entry.source == ModelCurationSource::Custom
+            || non_empty_trimmed(entry.display_name.as_deref()).is_some()
+        {
+            display_models.push(catalog_model_from_entry(entry));
+        }
+    }
+
+    display_models
 }
 
 #[cfg(test)]
@@ -260,6 +344,7 @@ mod tests {
 
     use super::{
         ModelCurationConfig, ModelCurationEntry, ModelCurationSource, apply_model_curation,
+        apply_model_display_metadata,
     };
     use crate::ledger::ReasoningEffort;
     use crate::manager_catalog::CatalogModel;
@@ -292,7 +377,7 @@ mod tests {
                     harness: cc.clone(),
                     model_id: String::from("claude-sonnet-4-6"),
                     source: ModelCurationSource::DiscoveredOverride,
-                    enabled: false,
+                    enabled: Some(false),
                     display_name: None,
                     provider: None,
                     context: None,
@@ -304,7 +389,7 @@ mod tests {
                     harness: cc.clone(),
                     model_id: String::from("claude-opus-4-6"),
                     source: ModelCurationSource::DiscoveredOverride,
-                    enabled: true,
+                    enabled: None,
                     display_name: Some(String::from("Opus Primary")),
                     provider: None,
                     context: None,
@@ -330,6 +415,48 @@ mod tests {
         assert_eq!(effective[1].name, "Claude Haiku 4.5");
         assert!(config.is_explicitly_disabled(&cc, "claude-sonnet-4-6"));
         assert!(!config.is_explicitly_disabled(&cc, "claude-opus-4-6"));
+
+        let display = apply_model_display_metadata(&discovered, &config);
+        assert_eq!(display.len(), 3);
+        assert_eq!(display[0].name, "Opus Primary");
+        assert_eq!(display[1].name, "Claude Sonnet 4.6");
+        Ok(())
+    }
+
+    #[test]
+    fn rename_only_override_follows_allowlist_policy_switch() -> Result<(), InvalidHarnessId> {
+        let cc = HarnessId::parse("cc")?;
+        let discovered = vec![discovered_model(&cc, "claude-opus-4-6", "Claude Opus 4.6")];
+        let rename_only = ModelCurationEntry {
+            harness: cc.clone(),
+            model_id: String::from("claude-opus-4-6"),
+            source: ModelCurationSource::DiscoveredOverride,
+            enabled: None,
+            display_name: Some(String::from("Opus Alias")),
+            provider: None,
+            context: None,
+            default_effort: None,
+            supported_efforts: Vec::new(),
+            updated_at: 100,
+        };
+
+        let open = ModelCurationConfig {
+            enforce_allowlist: false,
+            entries: vec![rename_only.clone()],
+        };
+        assert!(open.is_discovered_enabled(&cc, "claude-opus-4-6"));
+        assert_eq!(apply_model_curation(&discovered, &open).len(), 1);
+
+        let allowlist = ModelCurationConfig {
+            enforce_allowlist: true,
+            entries: vec![rename_only],
+        };
+        assert!(!allowlist.is_discovered_enabled(&cc, "claude-opus-4-6"));
+        assert!(apply_model_curation(&discovered, &allowlist).is_empty());
+
+        let display = apply_model_display_metadata(&discovered, &allowlist);
+        assert_eq!(display.len(), 1);
+        assert_eq!(display[0].name, "Opus Alias");
         Ok(())
     }
 
@@ -345,7 +472,7 @@ mod tests {
                     harness: pi.clone(),
                     model_id: String::from("openai/gpt-5"),
                     source: ModelCurationSource::Custom,
-                    enabled: true,
+                    enabled: Some(true),
                     display_name: Some(String::from("Curated GPT-5")),
                     provider: Some(String::from("openai")),
                     context: Some(String::from("1M")),
@@ -357,7 +484,7 @@ mod tests {
                     harness: pi.clone(),
                     model_id: String::from("deepseek/deepseek-r2"),
                     source: ModelCurationSource::Custom,
-                    enabled: true,
+                    enabled: Some(true),
                     display_name: Some(String::from("DeepSeek R2")),
                     provider: Some(String::from("deepseek")),
                     context: Some(String::from("128K")),
@@ -369,7 +496,7 @@ mod tests {
                     harness: pi.clone(),
                     model_id: String::from("disabled/custom"),
                     source: ModelCurationSource::Custom,
-                    enabled: false,
+                    enabled: Some(false),
                     display_name: Some(String::from("Disabled Custom")),
                     provider: None,
                     context: None,
@@ -396,6 +523,14 @@ mod tests {
         assert_eq!(effective[1].provider.as_deref(), Some("deepseek"));
         assert_eq!(effective[1].context.as_deref(), Some("128K"));
         assert_eq!(effective[1].default_effort, ReasoningEffort::Medium);
+
+        let display = apply_model_display_metadata(&discovered, &config);
+        assert_eq!(display.len(), 3);
+        assert!(
+            display
+                .iter()
+                .any(|m| m.id == "disabled/custom" && m.name == "Disabled Custom")
+        );
         Ok(())
     }
 
@@ -414,7 +549,7 @@ mod tests {
                     harness: cc.clone(),
                     model_id: String::from("claude-opus-4-6"),
                     source: ModelCurationSource::DiscoveredOverride,
-                    enabled: true,
+                    enabled: Some(true),
                     display_name: None,
                     provider: None,
                     context: None,
@@ -426,7 +561,7 @@ mod tests {
                     harness: cc.clone(),
                     model_id: String::from("custom/model"),
                     source: ModelCurationSource::Custom,
-                    enabled: true,
+                    enabled: Some(true),
                     display_name: None,
                     provider: None,
                     context: None,

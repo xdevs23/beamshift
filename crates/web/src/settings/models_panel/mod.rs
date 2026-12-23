@@ -24,6 +24,7 @@ use state::ModelsPanelState;
 pub(super) fn ModelsPanel(ctx: SettingsCtx) -> impl IntoView {
     let state = ModelsPanelState::new(ctx);
     state.setup_loader();
+    state.register_escape_handler();
 
     let busy = Signal::derive(move || state.loading().get() || state.mutating().get());
     let enabled_count = Memo::new(move |_| state.models().with(|list| count_enabled_models(list)));
@@ -61,6 +62,7 @@ pub(super) fn ModelsPanel(ctx: SettingsCtx) -> impl IntoView {
 
                     <Show when=move || state.has_loaded().get()>
                         <ModelsPolicyRow state=state />
+                        <ModelsAllowlistEmptyBanner state=state enabled_count=enabled_count />
                         <ModelsFilterBar state=state />
                         <CustomModelForm state=state />
                         <ModelsList state=state filtered_models=filtered_models />
@@ -171,26 +173,34 @@ fn ModelsList(
             >
                 <For
                     each=move || filtered_models.get()
-                    key=|item| {
-                        (
-                            item.harness.as_str().to_owned(),
-                            item.id.clone(),
-                            item.enabled,
-                            item.name.clone(),
-                            item.display_name_override.clone(),
-                            item.provider.clone(),
-                            item.context.clone(),
-                            item.default_effort,
-                            item.supported_efforts.len(),
-                            item.source,
-                        )
-                    }
+                    key=|item| (item.harness.as_str().to_owned(), item.id.clone())
                     let:entry
                 >
-                    <ModelEntryRow state=state entry=entry />
+                    <ModelEntryRow state=state harness=entry.harness model_id=entry.id />
                 </For>
             </Show>
         </div>
+    }
+}
+
+#[component]
+fn ModelsAllowlistEmptyBanner(
+    state: ModelsPanelState,
+    enabled_count: Memo<usize>,
+) -> impl IntoView {
+    view! {
+        <Show when=move || state.enforce_allowlist().get() && enabled_count.get() == 0>
+            <div
+                class="bs-rim-left flex items-center gap-2.5 px-3 py-2 text-[12.2px] text-warn max-w-[740px]"
+                data-tone=RimTone::Warn.as_data_tone()
+                role="status"
+                on:pointermove=move |event| update_rim_pointer(&event)
+            >
+                <span>
+                    "Allowlist mode is active with no enabled models. Enable at least one model below so chats, subagents, and title generation can run."
+                </span>
+            </div>
+        </Show>
     }
 }
 

@@ -14,11 +14,15 @@ use crate::settings::popover_placement::{
 };
 use crate::styles::RimTone;
 
-use super::logic::{CustomModelFormMode, effort_label};
+use super::logic::{CustomModelFormMode, CustomModelSubmitRequest, effort_label};
 use super::state::ModelsPanelState;
 
 #[component]
 pub(super) fn CustomModelForm(state: ModelsPanelState) -> impl IntoView {
+    let form_ref = NodeRef::<html::Div>::new();
+    let slug_input_ref = NodeRef::<html::Input>::new();
+    let label_input_ref = NodeRef::<html::Input>::new();
+
     let is_edit = Memo::new(move |_| {
         state.form().with(|form| {
             form.as_ref()
@@ -26,24 +30,58 @@ pub(super) fn CustomModelForm(state: ModelsPanelState) -> impl IntoView {
         })
     });
     let validation = Memo::new(move |_| {
-        state.form().with(|form| {
-            form.as_ref()
-                .map(super::logic::CustomModelFormDraft::build_request)
+        state.models().with(|existing| {
+            state
+                .form()
+                .with(|form| form.as_ref().map(|draft| draft.build_request(existing)))
         })
     });
     let controls_disabled = Memo::new(move |_| !state.can_manage().get() || state.mutating().get());
     let identity_disabled = Memo::new(move |_| controls_disabled.get() || is_edit.get());
 
+    let focus_form = Effect::new(move |_| {
+        let tick = state.form_focus_tick().get();
+        if tick == 0 || !state.form().with_untracked(Option::is_some) {
+            return;
+        }
+        let edit_mode = is_edit.get_untracked();
+        request_animation_frame(move || {
+            if let Some(card) = form_ref.try_get_untracked().flatten() {
+                card.scroll_into_view();
+            }
+            let target = if edit_mode {
+                label_input_ref.try_get_untracked().flatten()
+            } else {
+                slug_input_ref.try_get_untracked().flatten()
+            };
+            if let Some(input) = target
+                && let Err(err) = input.focus()
+            {
+                web_sys::console::warn_2(&"custom model form focus failed".into(), &err);
+            }
+        });
+    });
+    on_cleanup(move || focus_form.stop());
+
     view! {
         <Show when=move || state.form().with(Option::is_some)>
             <div
+                node_ref=form_ref
                 class="bs-rim-row bs-settings-row !flex-col !items-stretch gap-3 max-w-[740px]"
                 data-tone=RimTone::Info.as_data_tone()
                 on:pointermove=move |event| update_rim_pointer(&event)
             >
                 <FormHeader state=state is_edit=is_edit />
-                <FormIdentityFields state=state disabled=identity_disabled />
-                <FormMetadataFields state=state disabled=controls_disabled />
+                <FormIdentityFields
+                    state=state
+                    disabled=identity_disabled
+                    slug_input_ref=slug_input_ref
+                />
+                <FormMetadataFields
+                    state=state
+                    disabled=controls_disabled
+                    label_input_ref=label_input_ref
+                />
                 <FormSupportedEfforts state=state disabled=controls_disabled />
                 <FormFooter
                     state=state
@@ -81,7 +119,11 @@ fn FormHeader(state: ModelsPanelState, is_edit: Memo<bool>) -> impl IntoView {
 }
 
 #[component]
-fn FormIdentityFields(state: ModelsPanelState, disabled: Memo<bool>) -> impl IntoView {
+fn FormIdentityFields(
+    state: ModelsPanelState,
+    disabled: Memo<bool>,
+    slug_input_ref: NodeRef<html::Input>,
+) -> impl IntoView {
     view! {
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <FormHarnessPicker state=state disabled=disabled />
@@ -93,6 +135,7 @@ fn FormIdentityFields(state: ModelsPanelState, disabled: Memo<bool>) -> impl Int
                     "Model slug"
                 </label>
                 <input
+                    node_ref=slug_input_ref
                     id="bs-custom-model-slug"
                     type="text"
                     class="bs-settings-field font-mono !text-[12.2px]"
@@ -125,7 +168,11 @@ fn FormIdentityFields(state: ModelsPanelState, disabled: Memo<bool>) -> impl Int
 }
 
 #[component]
-fn FormMetadataFields(state: ModelsPanelState, disabled: Memo<bool>) -> impl IntoView {
+fn FormMetadataFields(
+    state: ModelsPanelState,
+    disabled: Memo<bool>,
+    label_input_ref: NodeRef<html::Input>,
+) -> impl IntoView {
     view! {
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             <div class="flex flex-col gap-1 min-w-0">
@@ -136,6 +183,7 @@ fn FormMetadataFields(state: ModelsPanelState, disabled: Memo<bool>) -> impl Int
                     "Display label"
                 </label>
                 <input
+                    node_ref=label_input_ref
                     id="bs-custom-model-label"
                     type="text"
                     class="bs-settings-field"
@@ -266,14 +314,7 @@ fn FormSupportedEfforts(state: ModelsPanelState, disabled: Memo<bool>) -> impl I
 fn FormFooter(
     state: ModelsPanelState,
     disabled: Memo<bool>,
-    validation: Memo<
-        Option<
-            Result<
-                beamshift_contracts::UpsertCustomModelRequest,
-                super::logic::CustomModelFormError,
-            >,
-        >,
-    >,
+    validation: Memo<Option<Result<CustomModelSubmitRequest, super::logic::CustomModelFormError>>>,
 ) -> impl IntoView {
     view! {
         <div class="flex items-end justify-between gap-3 flex-wrap">

@@ -83,6 +83,7 @@ struct SettingsExtra {
     newly_minted_id: RwSignal<Option<i64>>,
     open_popover: RwSignal<SettingsPopover>,
     confirm_action: RwSignal<Option<ConfirmAction>>,
+    section_escape_handler: RwSignal<Option<Callback<(), bool>>>,
     new_role_open: RwSignal<bool>,
     new_role_name: RwSignal<String>,
     roles_req_seq: RwSignal<u64>,
@@ -158,6 +159,7 @@ impl SettingsCtx {
             newly_minted_id: RwSignal::new(None),
             open_popover: RwSignal::new(SettingsPopover::None),
             confirm_action: RwSignal::new(None),
+            section_escape_handler: RwSignal::new(None),
             new_role_open: RwSignal::new(false),
             new_role_name: RwSignal::new(String::new()),
             roles_req_seq: RwSignal::new(0),
@@ -219,6 +221,21 @@ impl SettingsCtx {
 
     pub(super) fn confirm_action(self) -> RwSignal<Option<ConfirmAction>> {
         self.extra.with_value(|e| e.confirm_action)
+    }
+
+    pub(super) fn set_section_escape_handler(self, handler: Option<Callback<(), bool>>) {
+        let slot = self.extra.with_value(|e| e.section_escape_handler);
+        if !slot.is_disposed() {
+            slot.set(handler);
+        }
+    }
+
+    pub(super) fn run_section_escape_handler(self) -> bool {
+        let slot = self.extra.with_value(|e| e.section_escape_handler);
+        if slot.is_disposed() {
+            return false;
+        }
+        slot.get_untracked().is_some_and(|handler| handler.run(()))
     }
 
     pub(super) fn new_role_open(self) -> RwSignal<bool> {
@@ -774,6 +791,9 @@ fn build_settings_escape_handler(ctx: SettingsCtx) -> Callback<(), bool> {
         if had_popover || had_confirm {
             ctx.open_popover().set(SettingsPopover::None);
             ctx.confirm_action().set(None);
+            return true;
+        }
+        if ctx.run_section_escape_handler() {
             return true;
         }
         if ctx.new_role_open().get_untracked() {

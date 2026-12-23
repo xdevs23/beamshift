@@ -11,7 +11,6 @@ use beamshift_core::ledger::{
     Awaiting, Block, BlockId, BlockPayload, ConversationId, ConversationKind, LedgerStore, Role,
     StatusKind,
 };
-use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::project::{Project, ProjectSourceKind};
 use beamshift_core::schedule::{DEFAULT_VM_TIMEZONE, MIN_RECURRING_INTERVAL_SECS, ScheduleId};
 use beamshift_core::subagent::{SubagentId, SubagentRun, SubagentStatus};
@@ -24,12 +23,14 @@ use tracing::{debug, warn};
 
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
-use crate::manager_catalog::{ConversationConfig, effort_to_wire, resolve_config};
+use crate::manager_catalog::{
+    CatalogSelectionContext, ConversationConfig, effort_to_wire, resolve_config,
+    validate_existing_config,
+};
 use crate::manager_records::{active_conversation_config, latest_conversation_config_for_harness};
 use crate::manager_vm::{MANAGER_PROJECT_MOUNT_PATH, ProjectMountDir, VmLaunchMode};
 use crate::mcp_tools::BoardTool;
 use crate::worktrees_api::select_default_session_worktree;
-use beamshift_core::model_curation::ModelCurationConfig;
 
 use super::TurnContext;
 use super::error::ManagerRunnerError;
@@ -143,16 +144,31 @@ fn ensure_turn_harness_usable(
     Ok(())
 }
 
+fn turn_selection_ctx<'a>(
+    harnesses: &'a HarnessPolicy,
+    ctx: &'a TurnContext,
+) -> CatalogSelectionContext<'a> {
+    CatalogSelectionContext {
+        harnesses,
+        models: &ctx.models,
+        uncurated_models: &ctx.discovered_models,
+        curation: &ctx.curation,
+    }
+}
+
 pub(super) fn resolve_turn_config(
     harnesses: &HarnessPolicy,
     ctx: &TurnContext,
 ) -> Result<ResolvedTurnConfig, ManagerRunnerError> {
+    let selection_ctx = turn_selection_ctx(harnesses, ctx);
     if let Some(cfg) = active_conversation_config(&ctx.blocks) {
         ensure_turn_harness_usable(harnesses, &ctx.allowed_harnesses, &cfg.harness)?;
+        let validated = validate_existing_config(&selection_ctx, &cfg)
+            .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
         return Ok(ResolvedTurnConfig {
-            harness: cfg.harness,
-            model: cfg.model,
-            effort: effort_to_wire(cfg.reasoning_effort),
+            harness: validated.harness,
+            model: validated.model,
+            effort: effort_to_wire(validated.reasoning_effort),
         });
     }
     let pinned_harness = match ctx
@@ -166,16 +182,8 @@ pub(super) fn resolve_turn_config(
         }
         None => None,
     };
-    let config = resolve_config(
-        harnesses,
-        &ctx.models,
-        &ctx.curation,
-        None,
-        pinned_harness,
-        None,
-        None,
-    )
-    .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
+    let config = resolve_config(&selection_ctx, None, pinned_harness, None, None)
+        .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
     ensure_turn_harness_usable(harnesses, &ctx.allowed_harnesses, &config.harness)?;
     Ok(ResolvedTurnConfig {
         harness: config.harness,
@@ -189,11 +197,10 @@ pub(super) fn resolve_prior_harness_config(
     ctx: &TurnContext,
     harness: &HarnessId,
 ) -> Option<ResolvedTurnConfig> {
+    let selection_ctx = turn_selection_ctx(harnesses, ctx);
     let config = if let Some(cfg) = latest_conversation_config_for_harness(&ctx.blocks, harness) {
         match resolve_config(
-            harnesses,
-            &ctx.models,
-            &ctx.curation,
+            &selection_ctx,
             Some(&cfg),
             Some(harness),
             Some(&cfg.model),
@@ -207,15 +214,7 @@ pub(super) fn resolve_prior_harness_config(
                     error = &err as &dyn Error,
                     "prior harness model and effort rejected; retrying with default effort"
                 );
-                match resolve_config(
-                    harnesses,
-                    &ctx.models,
-                    &ctx.curation,
-                    None,
-                    Some(harness),
-                    Some(&cfg.model),
-                    None,
-                ) {
+                match resolve_config(&selection_ctx, None, Some(harness), Some(&cfg.model), None) {
                     Ok(resolved) => resolved,
                     Err(model_err) => {
                         warn!(
@@ -224,18 +223,13 @@ pub(super) fn resolve_prior_harness_config(
                             error = &model_err as &dyn Error,
                             "prior harness model unavailable in catalog; falling back to default harness model"
                         );
-                        resolve_default_harness_config(
-                            harnesses,
-                            &ctx.models,
-                            &ctx.curation,
-                            harness,
-                        )?
+                        resolve_default_harness_config(&selection_ctx, harness)?
                     }
                 }
             }
         }
     } else {
-        resolve_default_harness_config(harnesses, &ctx.models, &ctx.curation, harness)?
+        resolve_default_harness_config(&selection_ctx, harness)?
     };
     Some(ResolvedTurnConfig {
         harness: config.harness,
@@ -245,12 +239,10 @@ pub(super) fn resolve_prior_harness_config(
 }
 
 fn resolve_default_harness_config(
-    harnesses: &HarnessPolicy,
-    models: &[CatalogModel],
-    curation: &ModelCurationConfig,
+    selection_ctx: &CatalogSelectionContext<'_>,
     harness: &HarnessId,
 ) -> Option<ConversationConfig> {
-    match resolve_config(harnesses, models, curation, None, Some(harness), None, None) {
+    match resolve_config(selection_ctx, None, Some(harness), None, None) {
         Ok(resolved) => Some(resolved),
         Err(err) => {
             warn!(
@@ -1756,6 +1748,7 @@ mod tests {
                 default_effort: ReasoningEffort::Medium,
                 supported_efforts: vec![ReasoningEffort::Medium],
             }],
+            discovered_models: Vec::new(),
             curation: beamshift_core::model_curation::ModelCurationConfig::default(),
         };
 
@@ -2445,6 +2438,7 @@ mod tests {
             parent_last_block_id: None,
             allowed_harnesses: vec![cc.clone()],
             models: Vec::new(),
+            discovered_models: Vec::new(),
             curation: beamshift_core::model_curation::ModelCurationConfig::default(),
         };
 
@@ -2460,6 +2454,44 @@ mod tests {
                 if cfg.harness == cc
                     && cfg.model == slug
                     && cfg.effort == ReasoningEffortLevel::High
+        ));
+
+        let disabled_ctx = TurnContext {
+            curation: beamshift_core::model_curation::ModelCurationConfig {
+                enforce_allowlist: false,
+                entries: vec![beamshift_core::model_curation::ModelCurationEntry {
+                    harness: cc.clone(),
+                    model_id: slug.to_owned(),
+                    source: beamshift_core::model_curation::ModelCurationSource::DiscoveredOverride,
+                    enabled: Some(false),
+                    display_name: None,
+                    provider: None,
+                    context: None,
+                    default_effort: None,
+                    supported_efforts: Vec::new(),
+                    updated_at: 100,
+                }],
+            },
+            ..ctx
+        };
+        assert!(matches!(
+            resolve_turn_config(&harnesses, &disabled_ctx),
+            Err(ManagerRunnerError::ConfigSelection {
+                source: crate::manager_catalog::CatalogSelectionError::ModelNotAllowed,
+            })
+        ));
+
+        let allowlist_revoked_ctx = TurnContext {
+            allowed_harnesses: Vec::new(),
+            curation: beamshift_core::model_curation::ModelCurationConfig {
+                enforce_allowlist: true,
+                entries: Vec::new(),
+            },
+            ..disabled_ctx
+        };
+        assert!(matches!(
+            resolve_turn_config(&harnesses, &allowlist_revoked_ctx),
+            Err(ManagerRunnerError::HarnessConsentRequired { ref harness, .. }) if harness == &cc
         ));
         Ok(())
     }

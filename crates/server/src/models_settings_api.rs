@@ -6,16 +6,16 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::HeaderValue;
 use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use beamshift_contracts::{
-    CuratedModelEntryDto, DeleteCustomModelRequest, HarnessId, ModelEntrySourceWire,
-    ModelsSettingsHarnessDto, ModelsSettingsResponse, ReasoningEffortLevel,
-    UpdateDiscoveredModelRequest, UpdateModelsPolicyRequest, UpsertCustomModelRequest,
-    normalize_custom_model_slug,
+    CuratedModelEntryDto, DeleteCustomModelRequest, DeleteDiscoveredModelOverrideRequest,
+    HarnessId, ModelEntrySourceWire, ModelsSettingsHarnessDto, ModelsSettingsResponse,
+    ReasoningEffortLevel, UpdateCustomModelRequest, UpdateDiscoveredModelRequest,
+    UpdateModelsPolicyRequest, UpsertCustomModelRequest, normalize_custom_model_slug,
 };
 use beamshift_core::access::Permission;
 use beamshift_core::ledger::ReasoningEffort;
@@ -40,11 +40,14 @@ pub fn routes() -> Router<Arc<ServerContext>> {
         .route("/api/settings/models/policy", put(set_models_policy))
         .route(
             "/api/settings/models/discovered",
-            put(update_discovered_model),
+            put(update_discovered_model).delete(delete_discovered_model_override),
         )
         .route(
             "/api/settings/models/custom",
-            put(upsert_custom_model).delete(delete_custom_model),
+            post(create_custom_model)
+                .put(upsert_custom_model)
+                .patch(update_custom_model)
+                .delete(delete_custom_model),
         )
         .layer(middleware::from_fn(attach_no_store_header))
 }
@@ -108,21 +111,31 @@ pub async fn update_discovered_model(
             ));
         }
         let discovered = store.list_catalog_models().map_err(ApiError::from_store)?;
-        if !discovered
-            .iter()
-            .any(|model| model.harness == payload.harness && model.id == model_id)
+        let existing_curation = store
+            .get_model_curation_config()
+            .map_err(ApiError::from_store)?;
+        if existing_curation
+            .find_entry(&payload.harness, model_id)
+            .is_some_and(|entry| entry.source == ModelCurationSource::Custom)
         {
+            return Err(ApiError::conflict(
+                "custom_model_conflict",
+                "Model is configured as a custom entry; edit or delete the custom entry instead.",
+            ));
+        }
+        let is_discovered = discovered
+            .iter()
+            .any(|model| model.harness == payload.harness && model.id == model_id);
+        let has_override = existing_curation
+            .find_entry(&payload.harness, model_id)
+            .is_some_and(|entry| entry.source == ModelCurationSource::DiscoveredOverride);
+        if !is_discovered && !has_override {
             return Err(ApiError::not_found(
                 "unknown_model",
                 "Discovered model not found.",
             ));
         }
-        let display_name = payload
-            .display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
+        let display_name = trim_optional(payload.display_name.as_deref());
         let curation = store
             .upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
                 harness: payload.harness,
@@ -137,6 +150,73 @@ pub async fn update_discovered_model(
     Ok(Json(snapshot))
 }
 
+pub async fn delete_discovered_model_override(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Json(payload): Json<DeleteDiscoveredModelOverrideRequest>,
+) -> Result<Json<ModelsSettingsResponse>, ApiError> {
+    session.require_untargeted(Permission::HostHarnessesManage)?;
+    let harnesses = Arc::clone(&context.harnesses);
+    let snapshot = run_storage(&context.store, move |store| {
+        if !harnesses.is_registered(&payload.harness) {
+            return Err(ApiError::bad_request("unknown_harness", "Unknown harness."));
+        }
+        let model_id = payload.model_id.trim();
+        if model_id.is_empty() {
+            return Err(ApiError::bad_request(
+                "invalid_model",
+                "Invalid model identifier.",
+            ));
+        }
+        let deleted = store
+            .delete_discovered_model_override(&payload.harness, model_id)
+            .map_err(ApiError::from_store)?;
+        if !deleted {
+            return Err(ApiError::not_found(
+                "discovered_override_not_found",
+                "Discovered model override not found.",
+            ));
+        }
+        build_snapshot(store, &harnesses)
+    })
+    .await?;
+    Ok(Json(snapshot))
+}
+
+pub async fn create_custom_model(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Json(payload): Json<UpsertCustomModelRequest>,
+) -> Result<(StatusCode, Json<ModelsSettingsResponse>), ApiError> {
+    session.require_untargeted(Permission::HostHarnessesManage)?;
+    let harnesses = Arc::clone(&context.harnesses);
+    let snapshot = run_storage(&context.store, move |store| {
+        let spec = validate_custom_model_request(&harnesses, payload)?;
+        let discovered = store.list_catalog_models().map_err(ApiError::from_store)?;
+        let existing_curation = store
+            .get_model_curation_config()
+            .map_err(ApiError::from_store)?;
+        let exists_as_discovered = discovered
+            .iter()
+            .any(|model| model.harness == spec.harness && model.id == spec.model_id);
+        let exists_in_curation = existing_curation
+            .find_entry(&spec.harness, &spec.model_id)
+            .is_some();
+        if exists_as_discovered || exists_in_curation {
+            return Err(ApiError::conflict(
+                "model_already_exists",
+                "A model with that harness and slug already exists. Edit the existing entry instead.",
+            ));
+        }
+        let curation = store
+            .upsert_custom_model_entry(&spec)
+            .map_err(ApiError::from_store)?;
+        build_snapshot_with_curation(store, &harnesses, &curation)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(snapshot)))
+}
+
 pub async fn upsert_custom_model(
     session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
@@ -146,6 +226,60 @@ pub async fn upsert_custom_model(
     let harnesses = Arc::clone(&context.harnesses);
     let snapshot = run_storage(&context.store, move |store| {
         let spec = validate_custom_model_request(&harnesses, payload)?;
+        let curation = store
+            .upsert_custom_model_entry(&spec)
+            .map_err(ApiError::from_store)?;
+        build_snapshot_with_curation(store, &harnesses, &curation)
+    })
+    .await?;
+    Ok(Json(snapshot))
+}
+
+pub async fn update_custom_model(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Json(payload): Json<UpdateCustomModelRequest>,
+) -> Result<Json<ModelsSettingsResponse>, ApiError> {
+    session.require_untargeted(Permission::HostHarnessesManage)?;
+    let harnesses = Arc::clone(&context.harnesses);
+    let snapshot = run_storage(&context.store, move |store| {
+        if !harnesses.is_registered(&payload.harness) {
+            return Err(ApiError::bad_request("unknown_harness", "Unknown harness."));
+        }
+        let Some(slug) = normalize_custom_model_slug(&payload.model_id) else {
+            return Err(ApiError::bad_request(
+                "invalid_model",
+                "Invalid model identifier.",
+            ));
+        };
+        let existing_curation = store
+            .get_model_curation_config()
+            .map_err(ApiError::from_store)?;
+        let Some(existing) = existing_curation
+            .find_entry(&payload.harness, slug)
+            .filter(|entry| entry.source == ModelCurationSource::Custom)
+        else {
+            return Err(ApiError::not_found(
+                "custom_model_not_found",
+                "Custom model entry not found.",
+            ));
+        };
+        let enabled = payload
+            .enabled
+            .unwrap_or_else(|| existing.enabled.unwrap_or(true));
+        let spec = validate_custom_model_request(
+            &harnesses,
+            UpsertCustomModelRequest {
+                harness: payload.harness,
+                model_id: slug.to_owned(),
+                enabled,
+                display_name: payload.display_name,
+                provider: payload.provider,
+                context: payload.context,
+                default_effort: payload.default_effort,
+                supported_efforts: payload.supported_efforts,
+            },
+        )?;
         let curation = store
             .upsert_custom_model_entry(&spec)
             .map_err(ApiError::from_store)?;
@@ -303,52 +437,11 @@ fn assemble_settings_models(
         if !seen.insert(key) {
             continue;
         }
-        let entry = entries_by_key.get(&key).copied();
-        let dto = match entry {
+        let dto = match entries_by_key.get(&key).copied() {
             Some(item) if item.source == ModelCurationSource::Custom => {
                 custom_entry_dto(item, Some(model))
             }
-            Some(item) => CuratedModelEntryDto {
-                harness: model.harness.clone(),
-                id: model.id.clone(),
-                name: item
-                    .display_name
-                    .clone()
-                    .unwrap_or_else(|| model.name.clone()),
-                discovered_name: Some(model.name.clone()),
-                display_name_override: item.display_name.clone(),
-                provider: model.provider.clone(),
-                context: model.context.clone(),
-                default_effort: effort_to_wire(model.default_effort),
-                supported_efforts: model
-                    .supported_efforts
-                    .iter()
-                    .copied()
-                    .map(effort_to_wire)
-                    .collect(),
-                source: ModelEntrySourceWire::Discovered,
-                enabled: item.enabled,
-                has_override: true,
-            },
-            None => CuratedModelEntryDto {
-                harness: model.harness.clone(),
-                id: model.id.clone(),
-                name: model.name.clone(),
-                discovered_name: Some(model.name.clone()),
-                display_name_override: None,
-                provider: model.provider.clone(),
-                context: model.context.clone(),
-                default_effort: effort_to_wire(model.default_effort),
-                supported_efforts: model
-                    .supported_efforts
-                    .iter()
-                    .copied()
-                    .map(effort_to_wire)
-                    .collect(),
-                source: ModelEntrySourceWire::Discovered,
-                enabled: !config.enforce_allowlist,
-                has_override: false,
-            },
+            entry => discovered_entry_dto(model, entry, config.enforce_allowlist),
         };
         out.push(dto);
     }
@@ -367,12 +460,92 @@ fn assemble_settings_models(
             entry.model_id.as_str(),
         )
     });
-
     for entry in custom_only {
         out.push(custom_entry_dto(entry, None));
     }
 
+    let mut undiscovered_overrides: Vec<&ModelCurationEntry> = config
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.source == ModelCurationSource::DiscoveredOverride
+                && !seen.contains(&(&entry.harness, entry.model_id.as_str()))
+        })
+        .collect();
+    undiscovered_overrides.sort_by_key(|entry| {
+        (
+            harnesses.sort_index(&entry.harness),
+            entry.model_id.as_str(),
+        )
+    });
+    for entry in undiscovered_overrides {
+        out.push(undiscovered_override_dto(entry, config.enforce_allowlist));
+    }
+
     out
+}
+
+fn discovered_entry_dto(
+    model: &CatalogModel,
+    override_entry: Option<&ModelCurationEntry>,
+    enforce_allowlist: bool,
+) -> CuratedModelEntryDto {
+    let display_name_override = override_entry.and_then(|item| item.display_name.clone());
+    let enabled_override = override_entry.and_then(|item| item.enabled);
+    CuratedModelEntryDto {
+        harness: model.harness.clone(),
+        id: model.id.clone(),
+        name: display_name_override
+            .clone()
+            .unwrap_or_else(|| model.name.clone()),
+        discovered_name: Some(model.name.clone()),
+        display_name_override,
+        provider: model.provider.clone(),
+        context: model.context.clone(),
+        provider_override: None,
+        context_override: None,
+        default_effort: effort_to_wire(model.default_effort),
+        supported_efforts: model
+            .supported_efforts
+            .iter()
+            .copied()
+            .map(effort_to_wire)
+            .collect(),
+        source: ModelEntrySourceWire::Discovered,
+        enabled: override_entry.map_or(!enforce_allowlist, |item| {
+            item.effective_enabled(enforce_allowlist)
+        }),
+        enabled_override,
+        has_override: override_entry.is_some(),
+        undiscovered: false,
+    }
+}
+
+fn undiscovered_override_dto(
+    entry: &ModelCurationEntry,
+    enforce_allowlist: bool,
+) -> CuratedModelEntryDto {
+    CuratedModelEntryDto {
+        harness: entry.harness.clone(),
+        id: entry.model_id.clone(),
+        name: entry
+            .display_name
+            .clone()
+            .unwrap_or_else(|| entry.model_id.clone()),
+        discovered_name: None,
+        display_name_override: entry.display_name.clone(),
+        provider: None,
+        context: None,
+        provider_override: None,
+        context_override: None,
+        default_effort: effort_to_wire(ReasoningEffort::Medium),
+        supported_efforts: Vec::new(),
+        source: ModelEntrySourceWire::Discovered,
+        enabled: entry.effective_enabled(enforce_allowlist),
+        enabled_override: entry.enabled,
+        has_override: true,
+        undiscovered: true,
+    }
 }
 
 fn custom_entry_dto(
@@ -415,6 +588,7 @@ fn custom_entry_dto(
         .context
         .clone()
         .or_else(|| discovered.and_then(|model| model.context.clone()));
+    let enabled = entry.enabled.unwrap_or(true);
 
     CuratedModelEntryDto {
         harness: entry.harness.clone(),
@@ -424,14 +598,18 @@ fn custom_entry_dto(
         display_name_override: entry.display_name.clone(),
         provider,
         context,
+        provider_override: entry.provider.clone(),
+        context_override: entry.context.clone(),
         default_effort: effort_to_wire(default_core),
         supported_efforts: supported_core
             .into_iter()
             .map(effort_to_wire)
             .collect::<Vec<ReasoningEffortLevel>>(),
         source: ModelEntrySourceWire::Custom,
-        enabled: entry.enabled,
+        enabled,
+        enabled_override: Some(enabled),
         has_override: true,
+        undiscovered: false,
     }
 }
 
@@ -455,10 +633,11 @@ mod tests {
 
     use axum::http::StatusCode;
     use beamshift_contracts::{
-        ApiErrorResponse, DeleteCustomModelRequest, HarnessId, ManagerCatalogResponse,
-        ModelEntrySourceWire, ModelsSettingsResponse, ReasoningEffortLevel,
-        SetTitleGenerationSettingsRequest, TitleGenerationTargetDto, UpdateDiscoveredModelRequest,
-        UpdateModelsPolicyRequest, UpsertCustomModelRequest,
+        ApiErrorResponse, DeleteCustomModelRequest, DeleteDiscoveredModelOverrideRequest,
+        HarnessId, ManagerCatalogResponse, ModelEntrySourceWire, ModelsSettingsResponse,
+        ReasoningEffortLevel, SetTitleGenerationSettingsRequest, TitleGenerationTargetDto,
+        UpdateCustomModelRequest, UpdateDiscoveredModelRequest, UpdateModelsPolicyRequest,
+        UpsertCustomModelRequest,
     };
     use beamshift_core::access::{
         AccessStore, AppendPermissionEventSpec, CreateAccessLinkSpec, LedgerEventType, Permission,
@@ -647,8 +826,32 @@ mod tests {
                 Some(serde_json::to_string(&UpdateDiscoveredModelRequest {
                     harness: pi.clone(),
                     model_id: String::from("pi-fast"),
-                    enabled: false,
+                    enabled: Some(false),
                     display_name: None,
+                })?),
+            ),
+            (
+                "DELETE",
+                "/api/settings/models/discovered",
+                Some(serde_json::to_string(
+                    &DeleteDiscoveredModelOverrideRequest {
+                        harness: pi.clone(),
+                        model_id: String::from("pi-fast"),
+                    },
+                )?),
+            ),
+            (
+                "POST",
+                "/api/settings/models/custom",
+                Some(serde_json::to_string(&UpsertCustomModelRequest {
+                    harness: pi.clone(),
+                    model_id: String::from("openai/gpt-5"),
+                    enabled: true,
+                    display_name: None,
+                    provider: None,
+                    context: None,
+                    default_effort: ReasoningEffortLevel::Medium,
+                    supported_efforts: vec![ReasoningEffortLevel::Medium],
                 })?),
             ),
             (
@@ -658,6 +861,20 @@ mod tests {
                     harness: pi.clone(),
                     model_id: String::from("openai/gpt-5"),
                     enabled: true,
+                    display_name: None,
+                    provider: None,
+                    context: None,
+                    default_effort: ReasoningEffortLevel::Medium,
+                    supported_efforts: vec![ReasoningEffortLevel::Medium],
+                })?),
+            ),
+            (
+                "PATCH",
+                "/api/settings/models/custom",
+                Some(serde_json::to_string(&UpdateCustomModelRequest {
+                    harness: pi.clone(),
+                    model_id: String::from("openai/gpt-5"),
+                    enabled: None,
                     display_name: None,
                     provider: None,
                     context: None,
@@ -793,7 +1010,7 @@ mod tests {
             Some(&serde_json::to_string(&UpdateDiscoveredModelRequest {
                 harness: pi.clone(),
                 model_id: String::from("not-discovered"),
-                enabled: false,
+                enabled: Some(false),
                 display_name: None,
             })?),
         )
@@ -923,7 +1140,7 @@ mod tests {
                 &UpdateDiscoveredModelRequest {
                     harness: pi.clone(),
                     model_id: String::from("pi-deep"),
-                    enabled: false,
+                    enabled: Some(false),
                     display_name: None,
                 },
             )
@@ -938,7 +1155,7 @@ mod tests {
                 &UpdateDiscoveredModelRequest {
                     harness: pi.clone(),
                     model_id: String::from("pi-fast"),
-                    enabled: true,
+                    enabled: Some(true),
                     display_name: Some(String::from("Pi Turbo")),
                 },
             )
@@ -983,6 +1200,8 @@ mod tests {
         assert_eq!(ids, vec!["pi-fast", "openrouter/deepseek/r2"]);
         assert_eq!(catalog.models[0].name, "Pi Turbo");
         assert_eq!(catalog.models[1].name, "DeepSeek R2");
+        assert!(!catalog.enforce_allowlist);
+        assert!(catalog.is_model_disabled(&pi, "pi-deep"));
 
         assert_title_generation_rejects_disallowed(server.addr, &manager_cookie, &pi).await?;
 
@@ -999,6 +1218,270 @@ mod tests {
         .await?;
         let after_delete: ModelsSettingsResponse = serde_json::from_str(&delete_resp.body)?;
         assert_eq!(after_delete.models.len(), 2);
+
+        server.finish().await
+    }
+
+    #[tokio::test]
+    async fn models_settings_api_decouples_rename_and_surfaces_undiscovered_overrides()
+    -> Result<(), Box<dyn Error>> {
+        let server = ModelsSettingsTestServer::start("bs-models-rename-undisc").await?;
+        let pi = HarnessId::parse("pi")?;
+        seed_pi_discovered_models(&server.fixture.context.store, &pi)?;
+        let (_, _, manager_cookie) = setup_roles(&server).await?;
+
+        let renamed_resp = send_json_ok(
+            server.addr,
+            "PUT",
+            "/api/settings/models/discovered",
+            &manager_cookie,
+            &UpdateDiscoveredModelRequest {
+                harness: pi.clone(),
+                model_id: String::from("pi-fast"),
+                enabled: None,
+                display_name: Some(String::from("Pi Alias")),
+            },
+        )
+        .await?;
+        let renamed_snapshot: ModelsSettingsResponse = serde_json::from_str(&renamed_resp.body)?;
+        let fast = renamed_snapshot
+            .models
+            .iter()
+            .find(|m| m.id == "pi-fast")
+            .ok_or("missing pi-fast")?;
+        assert!(fast.enabled);
+        assert_eq!(fast.enabled_override, None);
+        assert_eq!(fast.display_name_override.as_deref(), Some("Pi Alias"));
+
+        let allowlist_resp = send_json_ok(
+            server.addr,
+            "PUT",
+            "/api/settings/models/policy",
+            &manager_cookie,
+            &UpdateModelsPolicyRequest {
+                enforce_allowlist: true,
+            },
+        )
+        .await?;
+        let allowlist_snapshot: ModelsSettingsResponse =
+            serde_json::from_str(&allowlist_resp.body)?;
+        let fast_under_allowlist = allowlist_snapshot
+            .models
+            .iter()
+            .find(|m| m.id == "pi-fast")
+            .ok_or("missing pi-fast under allowlist")?;
+        assert!(!fast_under_allowlist.enabled);
+        assert_eq!(fast_under_allowlist.enabled_override, None);
+
+        assert!(
+            server
+                .fixture
+                .context
+                .store
+                .replace_harness_models_if_allowed(
+                    &pi,
+                    CatalogWriteGate::Unconditional,
+                    &[CatalogModel {
+                        harness: pi.clone(),
+                        id: String::from("pi-deep"),
+                        name: String::from("Pi Deep"),
+                        provider: Some(String::from("pi-cloud")),
+                        context: Some(String::from("1M")),
+                        default_effort: ReasoningEffort::High,
+                        supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
+                    }],
+                )?
+        );
+        let get_after_drop = http_request(
+            server.addr,
+            "GET",
+            "/api/settings/models",
+            Some(&manager_cookie),
+            None,
+        )
+        .await?;
+        assert_eq!(get_after_drop.status, StatusCode::OK);
+        let dropped_snapshot: ModelsSettingsResponse = serde_json::from_str(&get_after_drop.body)?;
+        let undiscovered = dropped_snapshot
+            .models
+            .iter()
+            .find(|m| m.id == "pi-fast")
+            .ok_or("undiscovered override should still be visible")?;
+        assert!(undiscovered.undiscovered);
+        assert!(undiscovered.has_override);
+
+        let cleared_resp = send_json_ok(
+            server.addr,
+            "DELETE",
+            "/api/settings/models/discovered",
+            &manager_cookie,
+            &DeleteDiscoveredModelOverrideRequest {
+                harness: pi,
+                model_id: String::from("pi-fast"),
+            },
+        )
+        .await?;
+        let cleared_snapshot: ModelsSettingsResponse = serde_json::from_str(&cleared_resp.body)?;
+        assert!(!cleared_snapshot.models.iter().any(|m| m.id == "pi-fast"));
+
+        server.finish().await
+    }
+
+    #[tokio::test]
+    async fn models_settings_api_rejects_duplicate_custom_slugs() -> Result<(), Box<dyn Error>> {
+        let server = ModelsSettingsTestServer::start("bs-models-dups").await?;
+        let pi = HarnessId::parse("pi")?;
+        seed_pi_discovered_models(&server.fixture.context.store, &pi)?;
+        let (_, _, manager_cookie) = setup_roles(&server).await?;
+
+        let dup_discovered = http_request(
+            server.addr,
+            "POST",
+            "/api/settings/models/custom",
+            Some(&manager_cookie),
+            Some(&serde_json::to_string(&UpsertCustomModelRequest {
+                harness: pi.clone(),
+                model_id: String::from("pi-deep"),
+                enabled: true,
+                display_name: None,
+                provider: None,
+                context: None,
+                default_effort: ReasoningEffortLevel::High,
+                supported_efforts: vec![ReasoningEffortLevel::High],
+            })?),
+        )
+        .await?;
+        assert_eq!(dup_discovered.status, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_str::<ApiErrorResponse>(&dup_discovered.body)?.code,
+            "model_already_exists"
+        );
+
+        let created = http_request(
+            server.addr,
+            "POST",
+            "/api/settings/models/custom",
+            Some(&manager_cookie),
+            Some(&serde_json::to_string(&UpsertCustomModelRequest {
+                harness: pi.clone(),
+                model_id: String::from("custom/r2"),
+                enabled: false,
+                display_name: Some(String::from("R2")),
+                provider: None,
+                context: None,
+                default_effort: ReasoningEffortLevel::Medium,
+                supported_efforts: vec![ReasoningEffortLevel::Medium, ReasoningEffortLevel::High],
+            })?),
+        )
+        .await?;
+        assert_eq!(created.status, StatusCode::CREATED);
+
+        let dup_custom = http_request(
+            server.addr,
+            "POST",
+            "/api/settings/models/custom",
+            Some(&manager_cookie),
+            Some(&serde_json::to_string(&UpsertCustomModelRequest {
+                harness: pi,
+                model_id: String::from("custom/r2"),
+                enabled: true,
+                display_name: None,
+                provider: None,
+                context: None,
+                default_effort: ReasoningEffortLevel::Medium,
+                supported_efforts: vec![ReasoningEffortLevel::Medium],
+            })?),
+        )
+        .await?;
+        assert_eq!(dup_custom.status, StatusCode::CONFLICT);
+
+        server.finish().await
+    }
+
+    #[tokio::test]
+    async fn models_settings_api_patch_preserves_enabled_and_rejects_deleted()
+    -> Result<(), Box<dyn Error>> {
+        let server = ModelsSettingsTestServer::start("bs-models-patch").await?;
+        let pi = HarnessId::parse("pi")?;
+        seed_pi_discovered_models(&server.fixture.context.store, &pi)?;
+        let (_, _, manager_cookie) = setup_roles(&server).await?;
+
+        let created = http_request(
+            server.addr,
+            "POST",
+            "/api/settings/models/custom",
+            Some(&manager_cookie),
+            Some(&serde_json::to_string(&UpsertCustomModelRequest {
+                harness: pi.clone(),
+                model_id: String::from("custom/r2"),
+                enabled: false,
+                display_name: Some(String::from("R2")),
+                provider: None,
+                context: None,
+                default_effort: ReasoningEffortLevel::Medium,
+                supported_efforts: vec![ReasoningEffortLevel::Medium, ReasoningEffortLevel::High],
+            })?),
+        )
+        .await?;
+        assert_eq!(created.status, StatusCode::CREATED);
+
+        let patched = send_json_ok(
+            server.addr,
+            "PATCH",
+            "/api/settings/models/custom",
+            &manager_cookie,
+            &UpdateCustomModelRequest {
+                harness: pi.clone(),
+                model_id: String::from("custom/r2"),
+                enabled: None,
+                display_name: Some(String::from("R2 Updated")),
+                provider: None,
+                context: None,
+                default_effort: ReasoningEffortLevel::High,
+                supported_efforts: vec![ReasoningEffortLevel::Medium, ReasoningEffortLevel::High],
+            },
+        )
+        .await?;
+        let patched_snapshot: ModelsSettingsResponse = serde_json::from_str(&patched.body)?;
+        let r2 = patched_snapshot
+            .models
+            .iter()
+            .find(|m| m.id == "custom/r2")
+            .ok_or("missing custom/r2")?;
+        assert!(!r2.enabled);
+        assert_eq!(r2.name, "R2 Updated");
+
+        drop(
+            send_json_ok(
+                server.addr,
+                "DELETE",
+                "/api/settings/models/custom",
+                &manager_cookie,
+                &DeleteCustomModelRequest {
+                    harness: pi.clone(),
+                    model_id: String::from("custom/r2"),
+                },
+            )
+            .await?,
+        );
+        let patch_deleted = http_request(
+            server.addr,
+            "PATCH",
+            "/api/settings/models/custom",
+            Some(&manager_cookie),
+            Some(&serde_json::to_string(&UpdateCustomModelRequest {
+                harness: pi,
+                model_id: String::from("custom/r2"),
+                enabled: None,
+                display_name: Some(String::from("Resurrected")),
+                provider: None,
+                context: None,
+                default_effort: ReasoningEffortLevel::Medium,
+                supported_efforts: vec![ReasoningEffortLevel::Medium],
+            })?),
+        )
+        .await?;
+        assert_eq!(patch_deleted.status, StatusCode::NOT_FOUND);
 
         server.finish().await
     }

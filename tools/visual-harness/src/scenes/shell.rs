@@ -336,6 +336,8 @@ pub fn default_catalog() -> HarnessResult<ManagerCatalogResponse> {
             },
         ],
         discovering_harnesses: Vec::new(),
+        enforce_allowlist: false,
+        disabled_models: Vec::new(),
     })
 }
 

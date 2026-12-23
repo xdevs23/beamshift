@@ -5,7 +5,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::manager_catalog::load_effective_catalog_models;
+use crate::manager_catalog::load_catalog_curation_data;
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -645,16 +645,25 @@ fn resolve_import_model_and_effort(
     discovered_model: Option<&str>,
     discovered_effort: Option<ReasoningEffortLevel>,
 ) -> Result<Option<(String, ReasoningEffort)>, ApiError> {
-    let (catalog_models, _) = load_effective_catalog_models(store).map_err(ApiError::from_store)?;
-    let harness_models: Vec<_> = catalog_models
+    let data = load_catalog_curation_data(store).map_err(ApiError::from_store)?;
+    let effective_harness_models: Vec<_> = data
+        .effective
         .into_iter()
         .filter(|model| model.harness == *harness)
         .collect();
-    Ok(resolve_import_model_and_effort_from_catalog(
-        &harness_models,
+    let discovered_harness_models: Vec<_> = data
+        .discovered
+        .into_iter()
+        .filter(|model| model.harness == *harness)
+        .collect();
+    resolve_import_model_and_effort_with_curation(
+        harness,
+        &effective_harness_models,
+        &discovered_harness_models,
+        &data.curation,
         discovered_model,
         discovered_effort,
-    ))
+    )
 }
 
 fn pick_catalog_effort(
@@ -682,50 +691,105 @@ fn find_catalog_model<'a>(
         })
 }
 
-fn resolve_import_model_and_effort_from_catalog(
-    harness_models: &[CatalogModel],
+fn match_model_or_effort_suffix<'a>(
+    harness_models: &'a [CatalogModel],
+    raw_model: &str,
+    explicit_effort: Option<ReasoningEffort>,
+) -> Option<(&'a CatalogModel, ReasoningEffort)> {
+    if let Some(matched) = find_catalog_model(harness_models, raw_model) {
+        return Some((matched, pick_catalog_effort(matched, explicit_effort, None)));
+    }
+    if let Some((base, suffix)) = raw_model.rsplit_once(['-', ':'])
+        && !base.is_empty()
+        && let Some(parsed_level) = parse_effort_token(suffix)
+        && let Ok(parsed_effort) = wire_to_effort(parsed_level)
+        && let Some(matched) = find_catalog_model(harness_models, base)
+    {
+        return Some((
+            matched,
+            pick_catalog_effort(matched, Some(parsed_effort), explicit_effort),
+        ));
+    }
+    None
+}
+
+fn resolve_import_model_and_effort_with_curation(
+    harness: &HarnessId,
+    effective_harness_models: &[CatalogModel],
+    discovered_harness_models: &[CatalogModel],
+    curation: &beamshift_core::model_curation::ModelCurationConfig,
     discovered_model: Option<&str>,
     discovered_effort: Option<ReasoningEffortLevel>,
-) -> Option<(String, ReasoningEffort)> {
+) -> Result<Option<(String, ReasoningEffort)>, ApiError> {
     let explicit_effort = discovered_effort.and_then(|level| wire_to_effort(level).ok());
+    let mut preferred_effort = explicit_effort;
+    let mut rejected_by_curation = false;
 
     if let Some(raw_model) = discovered_model
         .map(str::trim)
         .filter(|model| !model.is_empty())
     {
-        if let Some(matched) = find_catalog_model(harness_models, raw_model) {
-            return Some((
-                matched.id.clone(),
-                pick_catalog_effort(matched, explicit_effort, None),
-            ));
-        }
-
-        if let Some((base, suffix)) = raw_model.rsplit_once(['-', ':'])
-            && !base.is_empty()
-            && let Some(parsed_level) = parse_effort_token(suffix)
-            && let Ok(parsed_effort) = wire_to_effort(parsed_level)
-            && let Some(matched) = find_catalog_model(harness_models, base)
+        if let Some((matched, effort)) =
+            match_model_or_effort_suffix(effective_harness_models, raw_model, explicit_effort)
         {
-            return Some((
-                matched.id.clone(),
-                pick_catalog_effort(matched, Some(parsed_effort), explicit_effort),
-            ));
+            return Ok(Some((matched.id.clone(), effort)));
         }
 
-        if let Some(slug) = normalize_custom_model_slug(raw_model) {
-            return Some((
-                slug.to_owned(),
-                explicit_effort.unwrap_or(ReasoningEffort::Medium),
-            ));
+        if let Some((_, parsed_effort)) =
+            match_model_or_effort_suffix(discovered_harness_models, raw_model, explicit_effort)
+        {
+            preferred_effort = Some(parsed_effort);
+            rejected_by_curation = true;
+        } else if let Some(slug) = normalize_custom_model_slug(raw_model) {
+            let blocked = curation.is_explicitly_disabled(harness, slug)
+                || (curation.enforce_allowlist && !curation.is_explicitly_enabled(harness, slug));
+            if !blocked {
+                return Ok(Some((
+                    slug.to_owned(),
+                    explicit_effort.unwrap_or(ReasoningEffort::Medium),
+                )));
+            }
+            rejected_by_curation = true;
         }
     }
 
-    harness_models.first().map(|first| {
-        (
+    if let Some(first) = effective_harness_models.first() {
+        return Ok(Some((
             first.id.clone(),
-            pick_catalog_effort(first, explicit_effort, None),
-        )
-    })
+            pick_catalog_effort(first, preferred_effort, explicit_effort),
+        )));
+    }
+
+    if curation.enforce_allowlist || rejected_by_curation {
+        return Err(ApiError::bad_request(
+            "model_not_allowed",
+            "No enabled models are available for this harness under global model settings.",
+        ));
+    }
+
+    Ok(None)
+}
+
+#[cfg(test)]
+fn resolve_import_model_and_effort_from_catalog(
+    harness_models: &[CatalogModel],
+    discovered_model: Option<&str>,
+    discovered_effort: Option<ReasoningEffortLevel>,
+) -> Option<(String, ReasoningEffort)> {
+    let fallback_harness = harness_models
+        .first()
+        .map(|model| model.harness.clone())
+        .or_else(|| HarnessId::parse("pi").ok())?;
+    resolve_import_model_and_effort_with_curation(
+        &fallback_harness,
+        harness_models,
+        harness_models,
+        &beamshift_core::model_curation::ModelCurationConfig::default(),
+        discovered_model,
+        discovered_effort,
+    )
+    .ok()
+    .flatten()
 }
 
 fn pair_resolved_tool_blocks(
@@ -1862,6 +1926,78 @@ mod tests {
         }
 
         fixture.shutdown_context().await;
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_import_model_and_effort_respects_curation_and_allowlist() -> Result<(), ApiTestError>
+    {
+        use beamshift_core::model_curation::{
+            ModelCurationConfig, ModelCurationEntry, ModelCurationSource,
+        };
+
+        let agy = HarnessId::parse("agy")?;
+        let discovered = vec![
+            make_catalog_model(
+                &agy,
+                "gemini-4-neon",
+                ReasoningEffort::Medium,
+                vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                ],
+            ),
+            make_catalog_model(
+                &agy,
+                "gemini-4-carbon",
+                ReasoningEffort::Medium,
+                vec![ReasoningEffort::Medium, ReasoningEffort::High],
+            ),
+        ];
+        let effective = vec![discovered[1].clone()];
+        let disabled_neon = ModelCurationConfig {
+            enforce_allowlist: false,
+            entries: vec![ModelCurationEntry {
+                harness: agy.clone(),
+                model_id: String::from("gemini-4-neon"),
+                source: ModelCurationSource::DiscoveredOverride,
+                enabled: Some(false),
+                display_name: None,
+                provider: None,
+                context: None,
+                default_effort: None,
+                supported_efforts: Vec::new(),
+                updated_at: 100,
+            }],
+        };
+
+        let fallback = super::resolve_import_model_and_effort_with_curation(
+            &agy,
+            &effective,
+            &discovered,
+            &disabled_neon,
+            Some("gemini-4-neon-high"),
+            None,
+        )?;
+        assert_eq!(
+            fallback,
+            Some((String::from("gemini-4-carbon"), ReasoningEffort::High))
+        );
+
+        let empty_allowlist = ModelCurationConfig {
+            enforce_allowlist: true,
+            entries: Vec::new(),
+        };
+        let blocked = super::resolve_import_model_and_effort_with_curation(
+            &agy,
+            &[],
+            &discovered,
+            &empty_allowlist,
+            Some("gemini-4-neon-high"),
+            None,
+        );
+        assert!(matches!(blocked, Err(ref err) if err.error_code() == "model_not_allowed"));
         Ok(())
     }
 }

@@ -69,7 +69,7 @@ use crate::bus::{ChangeHub, push_conversation_ledger, spawn_push_conversation_le
 use crate::clock::current_unix_millis;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
-    ConversationConfig, filter_allowed_models, load_effective_catalog_models, wire_to_effort,
+    ConversationConfig, filter_allowed_models, load_catalog_curation_data, wire_to_effort,
 };
 use crate::manager_records::active_conversation_config;
 use crate::manager_vm::{
@@ -208,6 +208,7 @@ struct TurnContext {
     parent_last_block_id: Option<BlockId>,
     allowed_harnesses: Vec<HarnessId>,
     models: Vec<CatalogModel>,
+    discovered_models: Vec<CatalogModel>,
     curation: ModelCurationConfig,
 }
 
@@ -4085,9 +4086,10 @@ impl ManagerRunner {
             let allowed_harnesses = harnesses
                 .allowed_harnesses(&store)
                 .map_err(|source| ManagerRunnerError::LoadConsent { source })?;
-            let (raw_models, curation) = load_effective_catalog_models(&store)
+            let catalog_data = load_catalog_curation_data(&store)
                 .map_err(|source| ManagerRunnerError::LoadCatalog { source })?;
-            let models = filter_allowed_models(&harnesses, raw_models, &allowed_harnesses);
+            let models =
+                filter_allowed_models(&harnesses, catalog_data.effective, &allowed_harnesses);
             Ok(Some(TurnContext {
                 conversation,
                 blocks,
@@ -4098,7 +4100,8 @@ impl ManagerRunner {
                 parent_last_block_id,
                 allowed_harnesses,
                 models,
-                curation,
+                discovered_models: catalog_data.discovered,
+                curation: catalog_data.curation,
             }))
         })
         .await

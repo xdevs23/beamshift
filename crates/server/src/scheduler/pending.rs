@@ -129,30 +129,8 @@ impl Scheduler {
                 .await
             {
                 PendingWakeCommit::Committed => {
-                    self.manager_runner
-                        .manager_vms()
-                        .bind_conversation_from_schedule(conv_id, pending.schedule_id)
+                    self.finish_committed_pending_wake(conv_id, pending, resolved.project_id)
                         .await;
-                    self.manager_runner.wake(conv_id);
-                    let outcome_kind = if pending.was_coalesced {
-                        ScheduleOutcomeKind::Coalesced
-                    } else {
-                        ScheduleOutcomeKind::Succeeded
-                    };
-                    self.record_outcome(
-                        pending.schedule_id,
-                        &pending.run_id,
-                        ScheduleOutcome::new(outcome_kind, None),
-                    )
-                    .await;
-                    self.bus.push(ChangeSignal::for_project(
-                        ChangeTopic::Ledger,
-                        resolved.project_id.clone(),
-                    ));
-                    self.bus.push(ChangeSignal::for_project(
-                        ChangeTopic::Schedules,
-                        resolved.project_id,
-                    ));
                     return false;
                 }
                 PendingWakeCommit::ConversationDeleted => {
@@ -177,6 +155,18 @@ impl Scheduler {
                         .await;
                     return false;
                 }
+                PendingWakeCommit::ConfigNotAllowed(detail) => {
+                    self.record_outcome(
+                        pending.schedule_id,
+                        &pending.run_id,
+                        ScheduleOutcome::new(ScheduleOutcomeKind::Failed, Some(detail)),
+                    )
+                    .await;
+                    self.bus.push(ChangeSignal::for_project(
+                        ChangeTopic::Schedules,
+                        resolved.project_id,
+                    ));
+                }
                 PendingWakeCommit::Busy => {
                     self.push_front_pending_wake(conv_id, pending);
                     return false;
@@ -188,6 +178,38 @@ impl Scheduler {
             }
         }
         false
+    }
+
+    async fn finish_committed_pending_wake(
+        &self,
+        conv_id: ConversationId,
+        pending: PendingWake,
+        project_id: ProjectId,
+    ) {
+        self.manager_runner
+            .manager_vms()
+            .bind_conversation_from_schedule(conv_id, pending.schedule_id)
+            .await;
+        self.manager_runner.wake(conv_id);
+        let outcome_kind = if pending.was_coalesced {
+            ScheduleOutcomeKind::Coalesced
+        } else {
+            ScheduleOutcomeKind::Succeeded
+        };
+        self.record_outcome(
+            pending.schedule_id,
+            &pending.run_id,
+            ScheduleOutcome::new(outcome_kind, None),
+        )
+        .await;
+        self.bus.push(ChangeSignal::for_project(
+            ChangeTopic::Ledger,
+            project_id.clone(),
+        ));
+        self.bus.push(ChangeSignal::for_project(
+            ChangeTopic::Schedules,
+            project_id,
+        ));
     }
 
     async fn resolve_pending_wake(

@@ -1301,3 +1301,89 @@ async fn title_override_handles_unregistered_harness_and_conversations_without_c
     shutdown.cancel();
     Ok(())
 }
+
+#[tokio::test]
+async fn title_fallback_respects_model_curation_and_allowlist() -> Result<(), TitleTestError> {
+    use beamshift_core::model_curation::{DiscoveredModelOverrideSpec, ModelCurationStore};
+
+    let fixture = TestFixture::open("curation-fallback")?;
+    let deriver = MockTitleDeriver::new(vec![
+        MockReply::Ready(Ok(String::from("Fallback Allowed Title"))),
+        MockReply::Ready(Ok(String::from("Should Not Be Used"))),
+    ]);
+    let (generator, shutdown) = fixture.generator(Arc::clone(&deriver) as Arc<dyn TitleDeriver>);
+
+    let blocks = vec![
+        NewBlock::hidden(BlockPayload::ConversationConfig {
+            harness: fixture.pi.as_str().to_owned(),
+            model: String::from("pi-standard"),
+            reasoning_effort: ReasoningEffort::High,
+        }),
+        NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: String::from("Audit curation fallback"),
+            queued_from: None,
+        }),
+        NewBlock::visible(BlockPayload::Text {
+            role: Role::Assistant,
+            content: String::from("Done auditing."),
+            queued_from: None,
+        }),
+    ];
+
+    let (conv, _) = fixture
+        .store
+        .create_conversation_with_settled_blocks(&fixture.project_id, &blocks)?;
+
+    let disabled =
+        fixture
+            .store
+            .upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+                harness: fixture.pi.clone(),
+                model_id: String::from("pi-standard"),
+                enabled: Some(false),
+                display_name: None,
+            })?;
+    assert!(disabled.is_explicitly_disabled(&fixture.pi, "pi-standard"));
+
+    let title = generator
+        .regenerate_title(
+            &fixture.project_id,
+            conv.id,
+            beamshift_core::ledger::ConversationKind::Manager,
+        )
+        .await?;
+    assert_eq!(title, "Fallback Allowed Title");
+
+    let requests = deriver.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_derive_request(
+        &requests[0],
+        conv.id,
+        &fixture.pi,
+        "pi-compact",
+        ReasoningEffortLevel::None,
+        false,
+    );
+
+    let strict = fixture.store.set_model_curation_enforce_allowlist(true)?;
+    assert!(strict.enforce_allowlist);
+    let blocked = generator
+        .regenerate_title(
+            &fixture.project_id,
+            conv.id,
+            beamshift_core::ledger::ConversationKind::Manager,
+        )
+        .await;
+    assert!(matches!(
+        blocked,
+        Err(TitleRegenerateError::InvalidSelection(
+            crate::manager_catalog::CatalogSelectionError::AllowlistEmpty
+        ))
+    ));
+    assert!(deriver.take_requests().is_empty());
+
+    generator.shutdown().await;
+    shutdown.cancel();
+    Ok(())
+}

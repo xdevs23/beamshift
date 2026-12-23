@@ -599,6 +599,8 @@ fn override_options_enforce_consent_and_derive_default_model_efforts()
             },
         ],
         discovering_harnesses: Vec::new(),
+        enforce_allowlist: false,
+        disabled_models: Vec::new(),
     };
 
     let live_revoked_cc = derive_override_options(Some(&catalog), |h| h.id != cc, "", "");

@@ -71,6 +71,25 @@ impl ModelCurationStore for SqliteStore {
         let now = unix_millis_now()?;
 
         self.transact(move |tx| {
+            if enabled.is_none() && display_name.is_none() {
+                let deleted = tx
+                    .execute(
+                        "DELETE FROM model_curation_entries
+                         WHERE harness = ?1 AND model_id = ?2 AND source = 'discovered_override';",
+                        params![harness.as_str(), model_id.as_str()],
+                    )
+                    .map_err(|source| StoreError::Query {
+                        operation: "clear_discovered_model_override",
+                        source,
+                    })?;
+                tracing::debug!(
+                    harness = harness.as_str(),
+                    model_id = model_id.as_str(),
+                    deleted,
+                    "cleared empty discovered model override"
+                );
+                return query_model_curation_config(tx);
+            }
             let affected = tx
                 .execute(
                     "INSERT INTO model_curation_entries
@@ -83,7 +102,7 @@ impl ModelCurationStore for SqliteStore {
                     params![
                         harness.as_str(),
                         model_id.as_str(),
-                        i64::from(enabled),
+                        enabled.map(i64::from),
                         display_name.as_deref(),
                         now,
                     ],
@@ -100,6 +119,35 @@ impl ModelCurationStore for SqliteStore {
                 });
             }
             query_model_curation_config(tx)
+        })
+    }
+
+    fn delete_discovered_model_override(
+        &self,
+        harness: &HarnessId,
+        model_id: &str,
+    ) -> Result<bool, Self::Error> {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return Err(CatalogStoreError::BlankModelId {
+                harness: harness.clone(),
+            }
+            .into());
+        }
+        let harness = harness.clone();
+        let model_id = trimmed.to_owned();
+        self.transact(move |tx| {
+            let deleted = tx
+                .execute(
+                    "DELETE FROM model_curation_entries
+                     WHERE harness = ?1 AND model_id = ?2 AND source = 'discovered_override';",
+                    params![harness.as_str(), model_id.as_str()],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "delete_discovered_model_override",
+                    source,
+                })?;
+            Ok(deleted > 0)
         })
     }
 
@@ -325,7 +373,7 @@ struct RawCurationEntryRow {
     harness: String,
     model_id: String,
     source: String,
-    enabled: i64,
+    enabled: Option<i64>,
     display_name: Option<String>,
     provider: Option<String>,
     context: Option<String>,
@@ -389,7 +437,10 @@ fn query_model_curation_config(tx: &Transaction<'_>) -> Result<ModelCurationConf
         let harness = HarnessId::from_str(&raw.harness).map_err(StoredValueError::HarnessId)?;
         let source = ModelCurationSource::from_str(&raw.source)
             .map_err(StoredValueError::ModelCurationSource)?;
-        let enabled = parse_bool_flag(raw.enabled)?;
+        let enabled = raw.enabled.map(parse_bool_flag).transpose()?;
+        if source == ModelCurationSource::Custom && enabled.is_none() {
+            return Err(StoredValueError::ModelCurationFlag { raw: -1 }.into());
+        }
         let default_effort = raw
             .default_effort
             .as_deref()
@@ -544,6 +595,8 @@ mod tests {
             "INSERT INTO model_curation_entries (harness, model_id, source, enabled, updated_at) VALUES ('   ', 'm', 'custom', 1, 100);",
             "INSERT INTO model_curation_entries (harness, model_id, source, enabled, updated_at) VALUES ('pi', 'm', 'invalid', 1, 100);",
             "INSERT INTO model_curation_entries (harness, model_id, source, enabled, default_effort, updated_at) VALUES ('pi', 'm', 'custom', 1, 'ultra', 100);",
+            "INSERT INTO model_curation_entries (harness, model_id, source, enabled, updated_at) VALUES ('pi', 'm', 'custom', NULL, 100);",
+            "INSERT INTO model_curation_entries (harness, model_id, source, enabled, updated_at) VALUES ('pi', 'm', 'discovered_override', 2, 100);",
         ] {
             assert!(
                 db.execute(invalid_sql, []).is_err(),
@@ -568,7 +621,7 @@ mod tests {
                 store.upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
                     harness: cc.clone(),
                     model_id: String::from("  claude-opus-4-6  "),
-                    enabled: false,
+                    enabled: Some(false),
                     display_name: Some(String::from("  Opus 4.6  ")),
                 })?;
             assert_eq!(after_override.entries.len(), 1);
@@ -577,7 +630,7 @@ mod tests {
                 after_override.entries[0].source,
                 ModelCurationSource::DiscoveredOverride
             );
-            assert!(!after_override.entries[0].enabled);
+            assert_eq!(after_override.entries[0].enabled, Some(false));
             assert_eq!(
                 after_override.entries[0].display_name.as_deref(),
                 Some("Opus 4.6")
@@ -603,7 +656,7 @@ mod tests {
                 .find_entry(&pi, "openrouter/deepseek/r2")
                 .ok_or("missing custom model entry")?;
             assert_eq!(custom.source, ModelCurationSource::Custom);
-            assert!(custom.enabled);
+            assert_eq!(custom.enabled, Some(true));
             assert_eq!(custom.display_name.as_deref(), Some("DeepSeek R2"));
             assert_eq!(custom.provider.as_deref(), Some("openrouter"));
             assert_eq!(custom.context.as_deref(), Some("1M"));
@@ -641,12 +694,16 @@ mod tests {
         assert_eq!(config.entries.len(), 2);
 
         assert!(!reopened.delete_custom_model_entry(&cc, "claude-opus-4-6")?);
+        assert!(!reopened.delete_discovered_model_override(&pi, "openrouter/deepseek/r2")?);
         assert!(reopened.delete_custom_model_entry(&pi, "openrouter/deepseek/r2")?);
         assert!(!reopened.delete_custom_model_entry(&pi, "openrouter/deepseek/r2")?);
 
         let after_delete = reopened.get_model_curation_config()?;
         assert_eq!(after_delete.entries.len(), 1);
         assert!(after_delete.find_entry(&cc, "claude-opus-4-6").is_some());
+        assert!(reopened.delete_discovered_model_override(&cc, "claude-opus-4-6")?);
+        assert!(!reopened.delete_discovered_model_override(&cc, "claude-opus-4-6")?);
+        assert!(reopened.get_model_curation_config()?.entries.is_empty());
         drop(reopened);
 
         let db = Connection::open(dir.path.join("state.db"))?;
@@ -655,6 +712,39 @@ mod tests {
                 row.get(0)
             })?;
         assert_eq!(orphan_efforts, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn discovered_override_rename_only_and_auto_clear() -> Result<(), Box<dyn Error>> {
+        let dir = TempDirGuard::new("beamshift-model-curation-rename-only")?;
+        let cc = HarnessId::parse("cc")?;
+        let store = SqliteStore::open(&dir.path)?;
+
+        let rename_only = store.upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+            harness: cc.clone(),
+            model_id: String::from("claude-sonnet-4-6"),
+            enabled: None,
+            display_name: Some(String::from("Sonnet Alias")),
+        })?;
+        let sonnet = rename_only
+            .find_entry(&cc, "claude-sonnet-4-6")
+            .ok_or("missing rename-only override")?;
+        assert_eq!(sonnet.enabled, None);
+        assert_eq!(sonnet.display_name.as_deref(), Some("Sonnet Alias"));
+
+        let after_auto_clear =
+            store.upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+                harness: cc.clone(),
+                model_id: String::from("claude-sonnet-4-6"),
+                enabled: None,
+                display_name: None,
+            })?;
+        assert!(
+            after_auto_clear
+                .find_entry(&cc, "claude-sonnet-4-6")
+                .is_none()
+        );
         Ok(())
     }
 

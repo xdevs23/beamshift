@@ -25,7 +25,7 @@ use crate::auth::AuthenticatedSession;
 use crate::bus::ChangeHub;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::resolve_config;
-use crate::manager_conversation::{MAX_CAS_ATTEMPTS, observed_state};
+use crate::manager_conversation::{self, MAX_CAS_ATTEMPTS, observed_state};
 use crate::manager_records::active_conversation_config;
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::ManagerVmPool;
@@ -249,24 +249,22 @@ fn ensure_recovery_harness_allowed(
     conv_id: ConversationId,
     active_cfg: Option<&crate::manager_catalog::ConversationConfig>,
 ) -> Result<(), ManagerApiError> {
+    let catalog = loaded.as_ref(harnesses);
     if let Some(cfg) = active_cfg {
-        ensure_manager_harness_allowed(harnesses, &loaded.allowed, &cfg.harness)
+        drop(
+            manager_conversation::ensure_existing_config_allowed(&catalog, cfg)
+                .map_err(ManagerApiError::from_service)?,
+        );
+        Ok(())
     } else if let Some(session) = store
         .get_manager_session(conv_id)
         .map_err(|err| ManagerApiError::from_store(&err))?
     {
-        ensure_manager_harness_allowed(harnesses, &loaded.allowed, &session.harness)
+        manager_conversation::ensure_session_harness_usable(&catalog, &session.harness)
+            .map_err(ManagerApiError::from_service)
     } else {
-        let resolved = resolve_config(
-            harnesses,
-            &loaded.models,
-            &loaded.curation,
-            None,
-            None,
-            None,
-            None,
-        )
-        .map_err(ManagerApiError::InvalidSelection)?;
+        let resolved = resolve_config(&catalog.selection_ctx(), None, None, None, None)
+            .map_err(ManagerApiError::InvalidSelection)?;
         ensure_manager_harness_allowed(harnesses, &loaded.allowed, &resolved.harness)
     }
 }
@@ -1179,6 +1177,102 @@ mod tests {
         .await?;
         assert_eq!(prefixed_snap.blocks.len(), 2);
         assert_eq!(prefixed_snap.recovery, None);
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recover_rejects_disabled_model_and_prefers_consent_error_under_allowlist()
+    -> Result<(), DeleteTestError> {
+        use beamshift_core::model_curation::{DiscoveredModelOverrideSpec, ModelCurationStore};
+
+        let fixture = TestManagerFixture::new("beamshift-recover-curation").await?;
+        let pi = HarnessId::parse("pi")?;
+        let cc = HarnessId::parse("cc")?;
+        seed_pi_catalog(&fixture, &pi)?;
+        let project_id = create_test_project(&fixture.store, "proj-rec-cur", &fixture.dir.path)?;
+        let (pi_conv, pi_ids) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[
+                NewBlock::hidden(BlockPayload::ConversationConfig {
+                    harness: pi.as_str().to_owned(),
+                    model: String::from("pi-default"),
+                    reasoning_effort: ReasoningEffort::Medium,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("retry me"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::TurnError {
+                    message: String::from("transient error"),
+                }),
+            ],
+        )?;
+        let disabled =
+            fixture
+                .store
+                .upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+                    harness: pi.clone(),
+                    model_id: String::from("pi-default"),
+                    enabled: Some(false),
+                    display_name: None,
+                })?;
+        assert!(disabled.is_explicitly_disabled(&pi, "pi-default"));
+
+        let state = recover_state(&fixture);
+        let pi_err = recover_project_conversation(
+            &state,
+            project_id.clone(),
+            pi_conv.id,
+            RecoverManagerTurnRequest {
+                mode: RecoverManagerTurnMode::Retry,
+                target_block_id: pi_ids[2].as_i64(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            pi_err,
+            Err(ManagerApiError::InvalidSelection(
+                crate::manager_catalog::CatalogSelectionError::ModelNotAllowed
+            ))
+        ));
+
+        let strict = fixture.store.set_model_curation_enforce_allowlist(true)?;
+        assert!(strict.enforce_allowlist);
+        let (cc_conv, cc_ids) = fixture.store.create_conversation_with_blocks(
+            &project_id,
+            &[
+                NewBlock::hidden(BlockPayload::ConversationConfig {
+                    harness: cc.as_str().to_owned(),
+                    model: String::from("claude-opus-4-6"),
+                    reasoning_effort: ReasoningEffort::High,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("retry cc"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::TurnError {
+                    message: String::from("failed"),
+                }),
+            ],
+        )?;
+        let cc_err = recover_project_conversation(
+            &state,
+            project_id,
+            cc_conv.id,
+            RecoverManagerTurnRequest {
+                mode: RecoverManagerTurnMode::Retry,
+                target_block_id: cc_ids[2].as_i64(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            cc_err,
+            Err(ManagerApiError::HarnessConsentRequired { ref harness, .. }) if harness == &cc
+        ));
 
         fixture.finish().await;
         Ok(())

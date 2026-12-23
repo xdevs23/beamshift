@@ -232,7 +232,8 @@ impl SchedulesApiError {
 const fn selection_status(err: CatalogSelectionError) -> StatusCode {
     match err {
         CatalogSelectionError::CatalogUnavailable => StatusCode::SERVICE_UNAVAILABLE,
-        CatalogSelectionError::UnknownHarness
+        CatalogSelectionError::AllowlistEmpty
+        | CatalogSelectionError::UnknownHarness
         | CatalogSelectionError::UnknownModel
         | CatalogSelectionError::InvalidModel
         | CatalogSelectionError::ModelNotAllowed

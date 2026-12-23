@@ -12,31 +12,33 @@ use beamshift_contracts::{
     CreateRoleRequest, CreateScheduleRequest, CreateTaskCommentRequest, CreateTaskRelationRequest,
     CreateTaskRequest, CreateTaskSnippetRequest, CreateWorktreeRequest, DashboardSnapshot,
     DecideBoardDraftRequest, DecideHostCommandRequest, DeleteCustomModelRequest,
-    DraftScopeKindWire, FileShareLinkResponse, ForkManagerContinuationRequest,
-    ForkManagerConversationResponse, FsBrowseResponse, GetServerDraftResponse, GitFileDiffResponse,
-    GitFileGroupWire, GitStatusResponse, GitSyncAction, GitSyncRequest, GitSyncResponse,
-    HarnessConsentResponse, HarnessId, HeadlessSessionSummary, HealthStatus, HostCommandRecord,
-    HostCommandSnapshotRecord, HostTlsStatusDto, ImportTerminalSessionRequest,
-    ImportTerminalSessionResponse, ManagerBlocksPageResponse, ManagerBlocksTailResponse,
-    ManagerCatalogResponse, ManagerConversationResponse, ManagerConversationSettingsDto,
-    ManagerSubagentDetailResponse, MeResponse, MilestoneDependencyRecord, MilestoneRecord,
-    ModelsSettingsResponse, MutateRolePermissionRequest, OpenScratchTabRequest, OpenTabRequest,
-    OpenTabResponse, ProjectRecord, ProjectWorktreeRecord, PutServerDraftRequest,
-    PutServerDraftResponse, RecoverManagerTurnRequest, RecoverManagerTurnResponse,
-    RegenerateManagerTitleResponse, RenameManagerConversationRequest,
-    RenameManagerConversationResponse, ResolveTaskRequestRequest, RevokeAccessLinkResponse,
-    RoleSummaryDto, ScheduleDto, ScheduleListResponse, SendManagerMessageRequest,
-    SendManagerMessageResponse, SendSlashCommandRequest, SendSlashCommandResponse,
-    ServerDraftConflictResponse, SetHarnessConsentRequest, SetManagerBoardNotificationsRequest,
-    SetTitleGenerationSettingsRequest, StopManagerConversationResponse,
-    StopManagerSubagentResponse, StopVmResponse, SupervisionResponse, TabSummary,
-    TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
-    TerminalSessionListResponse, TerminalSessionPreviewResponse, TitleGenerationSettingsResponse,
+    DeleteDiscoveredModelOverrideRequest, DraftScopeKindWire, FileShareLinkResponse,
+    ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
+    GetServerDraftResponse, GitFileDiffResponse, GitFileGroupWire, GitStatusResponse,
+    GitSyncAction, GitSyncRequest, GitSyncResponse, HarnessConsentResponse, HarnessId,
+    HeadlessSessionSummary, HealthStatus, HostCommandRecord, HostCommandSnapshotRecord,
+    HostTlsStatusDto, ImportTerminalSessionRequest, ImportTerminalSessionResponse,
+    ManagerBlocksPageResponse, ManagerBlocksTailResponse, ManagerCatalogResponse,
+    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerSubagentDetailResponse,
+    MeResponse, MilestoneDependencyRecord, MilestoneRecord, ModelsSettingsResponse,
+    MutateRolePermissionRequest, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse,
+    ProjectRecord, ProjectWorktreeRecord, PutServerDraftRequest, PutServerDraftResponse,
+    RecoverManagerTurnRequest, RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
+    RenameManagerConversationRequest, RenameManagerConversationResponse, ResolveTaskRequestRequest,
+    RevokeAccessLinkResponse, RoleSummaryDto, ScheduleDto, ScheduleListResponse,
+    SendManagerMessageRequest, SendManagerMessageResponse, SendSlashCommandRequest,
+    SendSlashCommandResponse, ServerDraftConflictResponse, SetHarnessConsentRequest,
+    SetManagerBoardNotificationsRequest, SetTitleGenerationSettingsRequest,
+    StopManagerConversationResponse, StopManagerSubagentResponse, StopVmResponse,
+    SupervisionResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
+    TaskRequestRecord, TaskSnippetRecord, TerminalSessionListResponse,
+    TerminalSessionPreviewResponse, TitleGenerationSettingsResponse,
     TransferManagerConversationRequest, TransferManagerConversationResponse,
-    UpdateAccessLinkRequest, UpdateDiscoveredModelRequest, UpdateManagerSettingsRequest,
-    UpdateMilestoneRequest, UpdateModelsPolicyRequest, UpdateProjectRequest, UpdateRoleRequest,
-    UpdateScheduleRequest, UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse,
-    UpdateTaskRequest, UpsertCustomModelRequest, VmCatalogResponse, VoiceStatusResponse,
+    UpdateAccessLinkRequest, UpdateCustomModelRequest, UpdateDiscoveredModelRequest,
+    UpdateManagerSettingsRequest, UpdateMilestoneRequest, UpdateModelsPolicyRequest,
+    UpdateProjectRequest, UpdateRoleRequest, UpdateScheduleRequest, UpdateSessionWorktreeRequest,
+    UpdateSessionWorktreeResponse, UpdateTaskRequest, UpsertCustomModelRequest, VmCatalogResponse,
+    VoiceStatusResponse,
 };
 use http::StatusCode;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -500,10 +502,22 @@ pub async fn update_discovered_model(
     receive_json("PUT", "/api/settings/models/discovered", payload).await
 }
 
-pub async fn upsert_custom_model(
+pub async fn delete_discovered_model_override(
+    payload: &DeleteDiscoveredModelOverrideRequest,
+) -> Result<ModelsSettingsResponse, ClientApiError> {
+    receive_json("DELETE", "/api/settings/models/discovered", payload).await
+}
+
+pub async fn create_custom_model(
     payload: &UpsertCustomModelRequest,
 ) -> Result<ModelsSettingsResponse, ClientApiError> {
-    receive_json("PUT", "/api/settings/models/custom", payload).await
+    receive_json("POST", "/api/settings/models/custom", payload).await
+}
+
+pub async fn update_custom_model(
+    payload: &UpdateCustomModelRequest,
+) -> Result<ModelsSettingsResponse, ClientApiError> {
+    receive_json("PATCH", "/api/settings/models/custom", payload).await
 }
 
 pub async fn delete_custom_model(

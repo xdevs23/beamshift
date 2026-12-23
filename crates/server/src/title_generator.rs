@@ -39,8 +39,8 @@ use crate::agentd_bridge::AgentdBridgeError;
 use crate::bus::ChangeHub;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
-    CatalogSelectionError, effort_to_wire, filter_allowed_models, load_effective_catalog_models,
-    resolve_config,
+    CatalogSelectionContext, CatalogSelectionError, effort_to_wire, filter_allowed_models,
+    load_catalog_curation_data, resolve_config,
 };
 use crate::manager_conversation::{
     ConversationServiceError, ensure_manager_harness_allowed, ensure_project_exists,
@@ -657,9 +657,10 @@ impl TitleGenerator {
             let allowed = harnesses
                 .allowed_harnesses(&store)
                 .map_err(TitleDeriveError::Store)?;
-            let (catalog_models, curation) =
-                load_effective_catalog_models(&store).map_err(TitleDeriveError::Store)?;
-            let allowed_models = filter_allowed_models(&harnesses, catalog_models, &allowed);
+            let catalog_data =
+                load_catalog_curation_data(&store).map_err(TitleDeriveError::Store)?;
+            let allowed_models =
+                filter_allowed_models(&harnesses, catalog_data.effective, &allowed);
             let override_target = store
                 .get_title_generation_override()
                 .map_err(TitleDeriveError::Store)?;
@@ -686,7 +687,8 @@ impl TitleGenerator {
                     harnesses: &harnesses,
                     allowed: &allowed,
                     allowed_models: &allowed_models,
-                    curation: &curation,
+                    discovered_models: &catalog_data.discovered,
+                    curation: &catalog_data.curation,
                 };
                 let (harness, model, reasoning_effort) = match resolve_derivation_target(
                     &store,
@@ -949,9 +951,10 @@ impl TitleGenerator {
             let allowed = harnesses
                 .allowed_harnesses(&store)
                 .map_err(TitleRegenerateError::Store)?;
-            let (catalog_models, curation) =
-                load_effective_catalog_models(&store).map_err(TitleRegenerateError::Store)?;
-            let allowed_models = filter_allowed_models(&harnesses, catalog_models, &allowed);
+            let catalog_data =
+                load_catalog_curation_data(&store).map_err(TitleRegenerateError::Store)?;
+            let allowed_models =
+                filter_allowed_models(&harnesses, catalog_data.effective, &allowed);
             let override_target = store
                 .get_title_generation_override()
                 .map_err(TitleRegenerateError::Store)?;
@@ -959,7 +962,8 @@ impl TitleGenerator {
                 harnesses: &harnesses,
                 allowed: &allowed,
                 allowed_models: &allowed_models,
-                curation: &curation,
+                discovered_models: &catalog_data.discovered,
+                curation: &catalog_data.curation,
             };
             let (harness, model, reasoning_effort) = resolve_derivation_target(
                 &store,
@@ -1005,7 +1009,26 @@ struct TitleCatalogContext<'a> {
     harnesses: &'a HarnessPolicy,
     allowed: &'a [HarnessId],
     allowed_models: &'a [CatalogModel],
+    discovered_models: &'a [CatalogModel],
     curation: &'a ModelCurationConfig,
+}
+
+fn is_title_model_permitted(
+    allowed_models: &[CatalogModel],
+    curation: &ModelCurationConfig,
+    harness: &HarnessId,
+    model_id: &str,
+) -> bool {
+    if allowed_models
+        .iter()
+        .any(|candidate| candidate.harness == *harness && candidate.id == model_id)
+    {
+        return true;
+    }
+    if curation.is_explicitly_disabled(harness, model_id) {
+        return false;
+    }
+    !curation.enforce_allowlist || curation.is_explicitly_enabled(harness, model_id)
 }
 
 fn resolve_derivation_target(
@@ -1019,14 +1042,21 @@ fn resolve_derivation_target(
     let allowed = catalog.allowed;
     let allowed_models = catalog.allowed_models;
     let curation = catalog.curation;
+    let selection_ctx = CatalogSelectionContext {
+        harnesses,
+        models: allowed_models,
+        uncurated_models: catalog.discovered_models,
+        curation,
+    };
     if let Some(override_target) = override_target {
-        let model_permitted = allowed_models.iter().any(|candidate| {
-            candidate.harness == override_target.harness && candidate.id == override_target.model
-        }) || (!curation.enforce_allowlist
-            && !curation.is_explicitly_disabled(&override_target.harness, &override_target.model));
         if harnesses.is_registered(&override_target.harness)
             && allowed.contains(&override_target.harness)
-            && model_permitted
+            && is_title_model_permitted(
+                allowed_models,
+                curation,
+                &override_target.harness,
+                &override_target.model,
+            )
         {
             let effort = effort_for_title_model(
                 allowed_models,
@@ -1050,8 +1080,21 @@ fn resolve_derivation_target(
     if let Some(active) = active_conversation_config(blocks) {
         ensure_manager_harness_allowed(harnesses, allowed, &active.harness)
             .map_err(map_service_error)?;
-        let effort = effort_for_title_model(allowed_models, &active.harness, &active.model);
-        return Ok((active.harness, active.model, effort));
+        if is_title_model_permitted(allowed_models, curation, &active.harness, &active.model) {
+            let effort = effort_for_title_model(allowed_models, &active.harness, &active.model);
+            return Ok((active.harness, active.model, effort));
+        }
+        if let Some((model, effort)) =
+            select_title_model_and_effort(allowed_models, &active.harness, None)
+        {
+            return Ok((active.harness, model, effort));
+        }
+        debug!(
+            conversation_id = conv_id.as_i64(),
+            harness = active.harness.as_str(),
+            model = active.model.as_str(),
+            "conversation model is disallowed by curation and harness has no allowed models; falling back to catalog"
+        );
     }
 
     if let Some(session) = store
@@ -1060,14 +1103,14 @@ fn resolve_derivation_target(
     {
         ensure_manager_harness_allowed(harnesses, allowed, &session.harness)
             .map_err(map_service_error)?;
-        let (model, effort) = select_title_model_and_effort(allowed_models, &session.harness, None)
-            .ok_or(TitleRegenerateError::InvalidSelection(
-                CatalogSelectionError::CatalogUnavailable,
-            ))?;
-        return Ok((session.harness, model, effort));
+        if let Some((model, effort)) =
+            select_title_model_and_effort(allowed_models, &session.harness, None)
+        {
+            return Ok((session.harness, model, effort));
+        }
     }
 
-    let fallback = resolve_config(harnesses, allowed_models, curation, None, None, None, None)
+    let fallback = resolve_config(&selection_ctx, None, None, None, None)
         .map_err(TitleRegenerateError::InvalidSelection)?;
     ensure_manager_harness_allowed(harnesses, allowed, &fallback.harness)
         .map_err(map_service_error)?;

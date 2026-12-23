@@ -23,7 +23,7 @@ use serde::Deserialize;
 
 use crate::auth::AuthenticatedSession;
 use crate::harness_policy::HarnessPolicy;
-use crate::manager_catalog::load_effective_catalog_models;
+use crate::manager_catalog::load_display_catalog_models;
 use crate::manager_records::{
     blocks_to_dtos_with_context, blocks_to_incremental_dtos_with_context,
 };
@@ -541,8 +541,8 @@ pub(crate) async fn load_conversation_blocks_for_kind(
     run_storage(store, move |store| {
         ensure_project_exists(store, &project_id)?;
         let conv = load_project_conversation_by_kind(store, &project_id, kind, conv_id)?;
-        let (catalog_models, _) = load_effective_catalog_models(store)
-            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let catalog_models =
+            load_display_catalog_models(store).map_err(|err| ManagerApiError::from_store(&err))?;
         let mcp_schema_prefixes: Vec<String> = harnesses
             .mcp_schema_path_prefixes()
             .into_iter()
@@ -651,8 +651,8 @@ fn load_conversation_tail_sync(
         request.kind,
         request.conv_id,
     )?;
-    let (catalog_models, _) =
-        load_effective_catalog_models(store).map_err(|err| ManagerApiError::from_store(&err))?;
+    let catalog_models =
+        load_display_catalog_models(store).map_err(|err| ManagerApiError::from_store(&err))?;
     let mcp_schema_prefixes: Vec<String> = harnesses
         .mcp_schema_path_prefixes()
         .into_iter()

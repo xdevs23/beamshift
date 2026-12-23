@@ -3164,14 +3164,14 @@ fn seed_subagent_model_curation_fixture(
     let disabled_cfg = store.upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
         harness: pi.clone(),
         model_id: String::from("pi-disabled"),
-        enabled: false,
+        enabled: Some(false),
         display_name: None,
     })?;
     assert!(disabled_cfg.is_explicitly_disabled(pi, "pi-disabled"));
     let renamed_cfg = store.upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
         harness: pi.clone(),
         model_id: String::from("pi-default"),
-        enabled: true,
+        enabled: Some(true),
         display_name: Some(String::from("Pi Renamed")),
     })?;
     assert!(renamed_cfg.is_discovered_enabled(pi, "pi-default"));
@@ -3234,6 +3234,24 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
         })
     ));
 
+    let appended = fx.store.append_blocks(
+        fx.conv_id,
+        &[NewBlock::hidden(BlockPayload::ConversationConfig {
+            harness: pi.as_str().to_owned(),
+            model: String::from("pi-disabled"),
+            reasoning_effort: ReasoningEffort::High,
+        })],
+    )?;
+    assert_eq!(appended.len(), 1);
+    let fallback_cfg = fx
+        .runtime
+        .subagents
+        .resolve_subagent_config(fx.conv_id, None, None, None)
+        .await
+        .map_err(|err| SubagentTestError::Subagent(Box::new(err)))?;
+    assert_eq!(fallback_cfg.harness, pi);
+    assert_eq!(fallback_cfg.model, "pi-default");
+
     let strict_cfg = fx.store.set_model_curation_enforce_allowlist(true)?;
     assert!(strict_cfg.enforce_allowlist);
     let unlisted_err = fx
@@ -3257,6 +3275,41 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
         Err(SubagentRuntimeError::ConfigSelection {
             source: crate::manager_catalog::CatalogSelectionError::ModelNotAllowed,
         })
+    ));
+
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn subagent_spawn_prefers_consent_error_over_allowlist() -> Result<(), SubagentTestError> {
+    use beamshift_core::model_curation::ModelCurationStore;
+
+    let fx = SubagentFixture::new("beamshift-subagent-consent-allowlist").await?;
+    let cc = HarnessId::parse("cc")?;
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &cc,
+        CatalogWriteGate::Unconditional,
+        &[CatalogModel {
+            harness: cc.clone(),
+            id: String::from("claude-opus-4-6"),
+            name: String::from("Claude Opus 4.6"),
+            provider: None,
+            context: None,
+            default_effort: ReasoningEffort::High,
+            supported_efforts: vec![ReasoningEffort::High],
+        }],
+    )?);
+    let strict_cfg = fx.store.set_model_curation_enforce_allowlist(true)?;
+    assert!(strict_cfg.enforce_allowlist);
+
+    let consent_err = fx
+        .runtime
+        .subagents
+        .resolve_subagent_config(fx.conv_id, None, Some("claude-opus-4-6"), None)
+        .await;
+    assert!(matches!(
+        consent_err,
+        Err(SubagentRuntimeError::HarnessConsentRequired { ref harness, .. }) if harness == &cc
     ));
 
     fx.finish().await

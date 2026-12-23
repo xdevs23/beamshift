@@ -1091,3 +1091,63 @@ async fn browser_auth_middleware_rejects_unauthenticated_requests_and_allows_val
 
     server.stop().await
 }
+
+#[tokio::test]
+async fn create_wake_schedule_rejects_conversation_with_disabled_model()
+-> Result<(), SchedulesApiTestError> {
+    use beamshift_core::ledger::{BlockPayload, NewBlock};
+    use beamshift_core::model_curation::{DiscoveredModelOverrideSpec, ModelCurationStore};
+
+    let server = TestServer::start("beamshift-sched-api-curation").await?;
+    let pi = HarnessId::parse("pi")?;
+    let seeded = server.store.replace_harness_models_if_allowed(
+        &pi,
+        CatalogWriteGate::Unconditional,
+        &[CatalogModel {
+            harness: pi.clone(),
+            id: String::from("pi-fast"),
+            name: String::from("Pi Fast"),
+            provider: None,
+            context: None,
+            default_effort: ReasoningEffort::Medium,
+            supported_efforts: vec![ReasoningEffort::Medium],
+        }],
+    )?;
+    assert!(seeded);
+    let appended = server.store.append_blocks(
+        server.primary_chat,
+        &[NewBlock::hidden(BlockPayload::ConversationConfig {
+            harness: pi.as_str().to_owned(),
+            model: String::from("pi-fast"),
+            reasoning_effort: ReasoningEffort::Medium,
+        })],
+    )?;
+    assert_eq!(appended.len(), 1);
+
+    let disabled = server
+        .store
+        .upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+            harness: pi.clone(),
+            model_id: String::from("pi-fast"),
+            enabled: Some(false),
+            display_name: None,
+        })?;
+    assert!(disabled.is_explicitly_disabled(&pi, "pi-fast"));
+
+    let (status, err): (u16, ApiErrorResponse) = server
+        .send_json(
+            "POST",
+            &format!("/api/projects/{}/schedules", server.project_id),
+            &wake_request(
+                server.primary_chat,
+                Some("Disabled model wake"),
+                "Check",
+                CreateScheduleTriggerRequest::Interval { every_secs: 60 },
+            ),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST.as_u16());
+    assert_eq!(err.code, "model_not_allowed");
+
+    server.stop().await
+}

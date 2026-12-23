@@ -1491,3 +1491,76 @@ async fn latched_runner_skips_scheduled_wake_without_incrementing_failures()
 
     fx.finish().await
 }
+
+#[tokio::test]
+async fn scheduled_wake_fails_without_appending_when_conversation_model_is_disabled()
+-> Result<(), SchedulerTestError> {
+    use beamshift_core::model_curation::{DiscoveredModelOverrideSpec, ModelCurationStore};
+
+    let mut fx = SchedulerFixture::new("beamshift-sched-disabled-model").await?;
+    let pi = HarnessId::parse("pi")?;
+    let seeded = fx.store.replace_harness_models_if_allowed(
+        &pi,
+        CatalogWriteGate::Unconditional,
+        &[CatalogModel {
+            harness: pi.clone(),
+            id: String::from("pi-fast"),
+            name: String::from("Pi Fast"),
+            provider: None,
+            context: None,
+            default_effort: ReasoningEffort::Medium,
+            supported_efforts: vec![ReasoningEffort::Medium],
+        }],
+    )?;
+    assert!(seeded);
+    let conv_id = fx.create_idle_conversation()?;
+    let appended = fx.store.append_blocks(
+        conv_id,
+        &[NewBlock::hidden(BlockPayload::ConversationConfig {
+            harness: pi.as_str().to_owned(),
+            model: String::from("pi-fast"),
+            reasoning_effort: ReasoningEffort::Medium,
+        })],
+    )?;
+    assert_eq!(appended.len(), 1);
+    let disabled = fx
+        .store
+        .upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+            harness: pi.clone(),
+            model_id: String::from("pi-fast"),
+            enabled: Some(false),
+            display_name: None,
+        })?;
+    assert!(disabled.is_explicitly_disabled(&pi, "pi-fast"));
+
+    let fire_at = fx.clock.now_ms() + 60_000;
+    let sched = fx.store.create_schedule(&wake_schedule(
+        &fx.project_id,
+        conv_id,
+        "Blocked wake",
+        "Should not append",
+        ScheduleTrigger::Once { fire_at },
+        MisfirePolicy::FireOnce,
+        OverlapPolicy::Coalesce,
+    ))?;
+
+    fx.start_scheduler();
+    fx.advance_and_notify(fire_at + 1_000);
+    fx.recv_expected_topic(ChangeTopic::Schedules).await?;
+
+    let blocks = fx.store.list_blocks(conv_id)?;
+    assert_eq!(blocks.len(), 1);
+    let final_state = fx
+        .store
+        .get_schedule(sched.id)?
+        .ok_or(SchedulerTestError::MissingSchedule)?;
+    assert_eq!(
+        final_state
+            .last_outcome
+            .as_ref()
+            .map(|outcome| outcome.kind),
+        Some(ScheduleOutcomeKind::Failed)
+    );
+
+    fx.finish().await
+}

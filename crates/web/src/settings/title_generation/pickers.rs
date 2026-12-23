@@ -151,14 +151,10 @@ fn TitleHarnessMenu(
                                 class="bs-settings-menu-opt"
                                 aria-selected=if is_cur { "true" } else { "false" }
                                 on:click=move |_| {
-                                    let models = state.catalog_models().get_untracked();
-                                    let catalog_loaded = state.catalog_loaded().get_untracked();
-                                    state.draft().update(|d| {
-                                        d.select_harness(
-                                            harness_id.clone(),
-                                            &models,
-                                            catalog_loaded,
-                                        );
+                                    state.with_policy_untracked(|policy| {
+                                        state.draft().update(|d| {
+                                            d.select_harness(harness_id.clone(), policy);
+                                        });
                                     });
                                     state.error().set(None);
                                     state.ctx().open_popover().set(SettingsPopover::None);
@@ -172,6 +168,29 @@ fn TitleHarnessMenu(
                     .collect_view()
             }}
         </div>
+    }
+}
+
+fn format_selected_title_model_label(
+    models: &[ManagerModelDto],
+    selected_id: Option<String>,
+) -> String {
+    match selected_id {
+        Some(id) => models
+            .iter()
+            .find(|model| model.id == id)
+            .map_or(id, |model| {
+                match model
+                    .provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    Some(provider) => format!("{} ({provider})", model.name),
+                    None => model.name.clone(),
+                }
+            }),
+        None => String::from("Select model"),
     }
 }
 
@@ -191,31 +210,16 @@ pub(super) fn TitleModelPickerRows(
             None => Vec::new(),
         })
     });
-    let use_custom = Memo::new(move |_| state.draft().with(|d| d.use_custom_model));
+    let allowlist_enforced = Memo::new(move |_| state.enforce_allowlist().get());
+    let model_blocked = Memo::new(move |_| state.is_selected_model_blocked());
+    let use_custom =
+        Memo::new(move |_| !allowlist_enforced.get() && state.draft().with(|d| d.use_custom_model));
     let selected_model_label = Memo::new(move |_| {
         if use_custom.get() {
             return String::from("Custom model…");
         }
         let selected_id = state.draft().with(|d| d.catalog_model.clone());
-        match selected_id {
-            Some(id) => harness_models.with(|models| {
-                models
-                    .iter()
-                    .find(|model| model.id == id)
-                    .map_or(id, |model| {
-                        match model
-                            .provider
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                        {
-                            Some(provider) => format!("{} ({provider})", model.name),
-                            None => model.name.clone(),
-                        }
-                    })
-            }),
-            None => String::from("Select model"),
-        }
+        harness_models.with(|models| format_selected_title_model_label(models, selected_id))
     });
 
     let anchor_ref = NodeRef::<html::Div>::new();
@@ -223,13 +227,28 @@ pub(super) fn TitleModelPickerRows(
     view! {
         <div
             class="bs-rim-row bs-settings-row flex-wrap"
-            data-tone=RimTone::Neutral.as_data_tone()
+            data-tone=move || {
+                if model_blocked.get() {
+                    RimTone::Warn
+                } else {
+                    RimTone::Neutral
+                }
+                .as_data_tone()
+            }
             on:pointermove=move |event| update_rim_pointer(&event)
         >
             <div class="bs-settings-row-copy">
                 <span class="text-[13px] font-[580] text-text-strong">"Model"</span>
                 <span class="text-[11.6px] text-text-muted">
-                    "Catalog model for this harness or a custom model slug"
+                    {move || {
+                        if model_blocked.get() {
+                            "Blocked by Models policy — currently falling back to the conversation's model"
+                        } else if allowlist_enforced.get() {
+                            "Enabled model for this harness"
+                        } else {
+                            "Catalog model for this harness or a custom model slug"
+                        }
+                    }}
                 </span>
             </div>
 
@@ -302,9 +321,11 @@ fn TitleModelMenu(
             on:click=move |event| event.stop_propagation()
         >
             {move || {
-                let current_custom = use_custom.get();
+                let allow_custom = !state.enforce_allowlist().get();
+                let current_custom = allow_custom && use_custom.get();
                 let current_id = state.draft().with(|d| d.catalog_model.clone());
                 let models = harness_models.get();
+                let empty_allowlist_models = !allow_custom && models.is_empty();
                 view! {
                     {models.into_iter().map(|model| {
                         let is_cur = !current_custom && current_id.as_deref() == Some(model.id.as_str());
@@ -335,20 +356,27 @@ fn TitleModelMenu(
                             </button>
                         }
                     }).collect_view()}
-                    <button
-                        type="button"
-                        role="menuitem"
-                        class="bs-settings-menu-opt"
-                        aria-selected=if current_custom { "true" } else { "false" }
-                        on:click=move |_| {
-                            state.draft().update(TitleGenDraft::select_custom_model);
-                            state.error().set(None);
-                            state.ctx().open_popover().set(SettingsPopover::None);
-                        }
-                    >
-                        <span class="flex-1 truncate">"Custom model…"</span>
-                        {current_custom.then(|| view! { <IconCheck class="!w-3 !h-3 flex-none" /> })}
-                    </button>
+                    {empty_allowlist_models.then(|| view! {
+                        <div class="px-2.5 py-2 text-[11.5px] text-text-muted">
+                            "No models enabled for this harness"
+                        </div>
+                    })}
+                    {allow_custom.then(|| view! {
+                        <button
+                            type="button"
+                            role="menuitem"
+                            class="bs-settings-menu-opt"
+                            aria-selected=if current_custom { "true" } else { "false" }
+                            on:click=move |_| {
+                                state.draft().update(TitleGenDraft::select_custom_model);
+                                state.error().set(None);
+                                state.ctx().open_popover().set(SettingsPopover::None);
+                            }
+                        >
+                            <span class="flex-1 truncate">"Custom model…"</span>
+                            {current_custom.then(|| view! { <IconCheck class="!w-3 !h-3 flex-none" /> })}
+                        </button>
+                    })}
                 }
             }}
         </div>

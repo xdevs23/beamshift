@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    HarnessConsentEntryDto, HarnessId, ManagerModelDto, SetTitleGenerationSettingsRequest,
-    TitleGenerationTargetDto,
+    DisabledCatalogModelDto, HarnessConsentEntryDto, HarnessId, ManagerModelDto,
+    SetTitleGenerationSettingsRequest, TitleGenerationTargetDto,
 };
 use futures_util::future::join;
 use leptos::prelude::*;
@@ -11,7 +11,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api;
 use crate::settings::{SettingsCtx, SettingsPopover, flash_saved_indicator};
 
-use super::logic::{TitleGenDraft, TitleGenDraftError, allowed_harness_ids};
+use super::logic::{TitleCatalogPolicy, TitleGenDraft, TitleGenDraftError, allowed_harness_ids};
 
 #[derive(Clone, Copy)]
 struct TitleGenData {
@@ -21,10 +21,12 @@ struct TitleGenData {
     allowed_harnesses: Memo<Vec<HarnessId>>,
     has_loaded: RwSignal<bool>,
     catalog_loaded: RwSignal<bool>,
+    enforce_allowlist: RwSignal<bool>,
     loading: RwSignal<bool>,
     saving: RwSignal<bool>,
     saved_target: RwSignal<Option<TitleGenerationTargetDto>>,
     catalog_models: RwSignal<Vec<ManagerModelDto>>,
+    disabled_models: RwSignal<Vec<DisabledCatalogModelDto>>,
     draft: RwSignal<TitleGenDraft>,
     error: RwSignal<Option<String>>,
     saved_hint: RwSignal<Option<i64>>,
@@ -50,10 +52,12 @@ impl TitleGenState {
             allowed_harnesses,
             has_loaded: RwSignal::new(false),
             catalog_loaded: RwSignal::new(false),
+            enforce_allowlist: RwSignal::new(false),
             loading: RwSignal::new(true),
             saving: RwSignal::new(false),
             saved_target: RwSignal::new(Option::<TitleGenerationTargetDto>::None),
             catalog_models: RwSignal::new(Vec::<ManagerModelDto>::new()),
+            disabled_models: RwSignal::new(Vec::<DisabledCatalogModelDto>::new()),
             draft: RwSignal::new(TitleGenDraft::default()),
             error: RwSignal::new(Option::<String>::None),
             saved_hint: RwSignal::new(Option::<i64>::None),
@@ -86,6 +90,10 @@ impl TitleGenState {
         self.0.with_value(|d| d.catalog_loaded)
     }
 
+    pub(super) fn enforce_allowlist(self) -> RwSignal<bool> {
+        self.0.with_value(|d| d.enforce_allowlist)
+    }
+
     pub(super) fn loading(self) -> RwSignal<bool> {
         self.0.with_value(|d| d.loading)
     }
@@ -100,6 +108,10 @@ impl TitleGenState {
 
     pub(super) fn catalog_models(self) -> RwSignal<Vec<ManagerModelDto>> {
         self.0.with_value(|d| d.catalog_models)
+    }
+
+    pub(super) fn disabled_models(self) -> RwSignal<Vec<DisabledCatalogModelDto>> {
+        self.0.with_value(|d| d.disabled_models)
     }
 
     pub(super) fn draft(self) -> RwSignal<TitleGenDraft> {
@@ -122,6 +134,48 @@ impl TitleGenState {
         self.0.with_value(|d| d.retry_rev)
     }
 
+    pub(super) fn with_policy<R>(self, f: impl FnOnce(&TitleCatalogPolicy<'_>) -> R) -> R {
+        let catalog_loaded = self.catalog_loaded().get();
+        let enforce_allowlist = self.enforce_allowlist().get();
+        self.allowed_harnesses().with(|allowed_harnesses| {
+            self.catalog_models().with(|catalog_models| {
+                self.disabled_models().with(|disabled_models| {
+                    let policy = TitleCatalogPolicy {
+                        catalog_models,
+                        disabled_models,
+                        allowed_harnesses,
+                        catalog_loaded,
+                        enforce_allowlist,
+                    };
+                    f(&policy)
+                })
+            })
+        })
+    }
+
+    pub(super) fn with_policy_untracked<R>(
+        self,
+        f: impl FnOnce(&TitleCatalogPolicy<'_>) -> R,
+    ) -> R {
+        let catalog_loaded = self.catalog_loaded().get_untracked();
+        let enforce_allowlist = self.enforce_allowlist().get_untracked();
+        self.allowed_harnesses()
+            .with_untracked(|allowed_harnesses| {
+                self.catalog_models().with_untracked(|catalog_models| {
+                    self.disabled_models().with_untracked(|disabled_models| {
+                        let policy = TitleCatalogPolicy {
+                            catalog_models,
+                            disabled_models,
+                            allowed_harnesses,
+                            catalog_loaded,
+                            enforce_allowlist,
+                        };
+                        f(&policy)
+                    })
+                })
+            })
+    }
+
     pub(super) fn is_dirty(self) -> bool {
         self.draft().with(|draft| {
             self.saved_target()
@@ -139,22 +193,18 @@ impl TitleGenState {
     pub(super) fn validation(
         self,
     ) -> Result<SetTitleGenerationSettingsRequest, TitleGenDraftError> {
-        self.draft().with(|draft| {
-            self.allowed_harnesses().with(|allowed| {
-                self.catalog_models()
-                    .with(|models| draft.build_request(allowed, models))
-            })
-        })
+        self.draft()
+            .with(|draft| self.with_policy(|policy| draft.build_request(policy)))
+    }
+
+    pub(super) fn is_selected_model_blocked(self) -> bool {
+        self.draft()
+            .with(|draft| self.with_policy(|policy| draft.is_selected_model_blocked(policy)))
     }
 
     fn sync_draft_from_saved(self) {
-        let catalog_loaded = self.catalog_loaded().get_untracked();
         let next = self.saved_target().with_untracked(|saved| {
-            self.catalog_models().with_untracked(|models| {
-                self.allowed_harnesses().with_untracked(|allowed| {
-                    TitleGenDraft::from_saved(saved.as_ref(), models, allowed, catalog_loaded)
-                })
-            })
+            self.with_policy_untracked(|policy| TitleGenDraft::from_saved(saved.as_ref(), policy))
         });
         self.draft().set(next);
     }
@@ -242,6 +292,8 @@ impl TitleGenState {
                 let mut load_error = Option::<String>::None;
                 match catalog_outcome {
                     Ok(catalog) => {
+                        self.enforce_allowlist().set(catalog.enforce_allowlist);
+                        self.disabled_models().set(catalog.disabled_models);
                         self.catalog_models().set(catalog.models);
                         self.catalog_loaded().set(true);
                     }

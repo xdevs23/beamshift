@@ -30,7 +30,7 @@ use crate::harness_policy::HarnessPolicy;
 use crate::manager_api::{
     ManagerApiError, ensure_project_exists, load_project_conversation_by_kind, run_storage,
 };
-use crate::manager_catalog::{effort_to_wire, load_effective_catalog_models};
+use crate::manager_catalog::{effort_to_wire, load_display_catalog_models};
 use crate::manager_records::{blocks_to_dtos, streaming_tail_to_dto, subagent_status_to_dto};
 use crate::routes::ServerContext;
 use crate::subagent_manager::{SubagentManager, SubagentRuntimeError};
@@ -269,8 +269,8 @@ async fn get_subagent_detail_for_kind(
         let raw_tails = store
             .list_streaming_tails(run.ledger_conversation_id)
             .map_err(|err| ManagerApiError::from_store(&err))?;
-        let (catalog_models, _) = load_effective_catalog_models(store)
-            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let catalog_models =
+            load_display_catalog_models(store).map_err(|err| ManagerApiError::from_store(&err))?;
         let mcp_schema_prefixes = harnesses.mcp_schema_path_prefixes();
         let is_running = run.status == SubagentStatus::Running;
         let blocks = blocks_to_dtos(

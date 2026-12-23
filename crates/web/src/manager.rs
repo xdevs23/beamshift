@@ -2844,6 +2844,8 @@ fn apply_conversation_snapshot(
         if !apply_model_selection(ctx.model_state, Some(next)) {
             return false;
         }
+    } else if plan.clear_selection && !apply_model_selection(ctx.model_state, None) {
+        return false;
     }
     if ctx.set_snapshot.is_disposed() {
         return false;

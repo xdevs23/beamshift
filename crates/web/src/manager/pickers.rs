@@ -252,6 +252,7 @@ pub fn ModelPickerPopover(
             />
             <div class="flex-1 min-w-0 flex flex-col min-h-0">
                 <ModelPickerSearch
+                    catalog=catalog
                     search_ref=search_ref
                     rail=rail
                     query=query
@@ -519,6 +520,7 @@ fn ModelPickerRail(
 
 #[component]
 fn ModelPickerSearch(
+    catalog: ReadSignal<Option<ManagerCatalogResponse>>,
     search_ref: NodeRef<Input>,
     rail: RwSignal<RailFilter>,
     query: RwSignal<String>,
@@ -526,6 +528,9 @@ fn ModelPickerSearch(
     catalog_refreshing: ReadSignal<bool>,
     on_refresh: Callback<()>,
 ) -> impl IntoView {
+    let allowlist_enforced = Memo::new(move |_| {
+        catalog.with(|cat| cat.as_ref().is_some_and(|item| item.enforce_allowlist))
+    });
     view! {
         <div class="flex-none flex items-center gap-2 px-3.5 py-2.5 max-md:px-3 border-b border-divider text-text-muted focus-within:text-text-strong transition-colors">
             <IconSearch class="!w-3.5 !h-3.5 flex-none" />
@@ -535,7 +540,9 @@ fn ModelPickerSearch(
                 autocomplete="off"
                 aria-label="Filter models"
                 placeholder=move || {
-                    if rail.with(|active| matches!(active, RailFilter::Harness(_))) {
+                    if !allowlist_enforced.get()
+                        && rail.with(|active| matches!(active, RailFilter::Harness(_)))
+                    {
                         "Filter or enter model slug…"
                     } else {
                         "Filter models…"
@@ -705,7 +712,20 @@ fn ModelPickerList(
                 when=move || !is_empty.get()
                 fallback=move || {
                     let empty_text = move || {
-                        if !catalog_has_models.get() {
+                        let allowlist_empty = catalog.with(|cat| {
+                            cat.as_ref()
+                                .is_some_and(|item| item.enforce_allowlist && item.models.is_empty())
+                        });
+                        let all_disabled = catalog.with(|cat| {
+                            cat.as_ref().is_some_and(|item| {
+                                item.models.is_empty() && !item.disabled_models.is_empty()
+                            })
+                        });
+                        if allowlist_empty {
+                            "No models are enabled under the current Models allowlist policy"
+                        } else if all_disabled {
+                            "All discovered models are currently hidden in Settings > Models"
+                        } else if !catalog_has_models.get() {
                             "No models discovered yet"
                         } else if rail.get() == RailFilter::Starred
                             && query.with(|q| q.trim().is_empty())
@@ -716,7 +736,8 @@ fn ModelPickerList(
                         }
                     };
                     let show_custom_hint = move || {
-                        matches!(rail.get(), RailFilter::All | RailFilter::Starred)
+                        !catalog.with(|cat| cat.as_ref().is_some_and(|item| item.enforce_allowlist))
+                            && matches!(rail.get(), RailFilter::All | RailFilter::Starred)
                             && query.with(|q| normalize_custom_model_slug(q).is_some())
                     };
                     view! {
@@ -1542,12 +1563,19 @@ fn resolve_recent_models(
         {
             continue;
         }
+        let allow_custom_recent = !catalog.is_some_and(|cat| cat.enforce_allowlist);
         let candidate = all
             .iter()
             .find(|model| recent_key.matches(&model.harness, &model.id))
             .cloned()
             .or_else(|| {
+                if !allow_custom_recent {
+                    return None;
+                }
                 let slug = normalize_custom_model_slug(&recent_key.id)?;
+                if catalog.is_some_and(|cat| cat.is_model_disabled(&recent_key.harness, slug)) {
+                    return None;
+                }
                 Some(custom_model_dto(catalog, &recent_key.harness, slug))
             });
         if let Some(model) = candidate
@@ -1623,17 +1651,23 @@ fn filter_model_sections(
         _ => None,
     };
 
-    let custom = unlocked_rail_harness.and_then(|harness_id| {
-        let slug = normalize_custom_model_slug(query)?;
-        let exact_exists = catalog.is_some_and(|cat| {
-            cat.models
+    let allow_custom = !catalog.is_some_and(|cat| cat.enforce_allowlist);
+    let custom = unlocked_rail_harness
+        .filter(|_| allow_custom)
+        .and_then(|harness_id| {
+            let slug = normalize_custom_model_slug(query)?;
+            if catalog.is_some_and(|cat| cat.is_model_disabled(harness_id, slug)) {
+                return None;
+            }
+            let exact_exists = catalog.is_some_and(|cat| {
+                cat.models
+                    .iter()
+                    .any(|model| model.harness == *harness_id && model.id == slug)
+            }) || recent
                 .iter()
-                .any(|model| model.harness == *harness_id && model.id == slug)
-        }) || recent
-            .iter()
-            .any(|model| model.harness == *harness_id && model.id == slug);
-        (!exact_exists).then(|| custom_model_dto(catalog, harness_id, slug))
-    });
+                .any(|model| model.harness == *harness_id && model.id == slug);
+            (!exact_exists).then(|| custom_model_dto(catalog, harness_id, slug))
+        });
 
     ModelSections {
         recent,
@@ -1825,6 +1859,8 @@ mod tests {
                 ),
             ],
             discovering_harnesses: Vec::new(),
+            enforce_allowlist: false,
+            disabled_models: Vec::new(),
         };
         let prefs = ManagerModelPrefs::default();
 
@@ -1964,6 +2000,8 @@ mod tests {
                 ),
             ],
             discovering_harnesses: Vec::new(),
+            enforce_allowlist: false,
+            disabled_models: Vec::new(),
         };
         let prefs: ManagerModelPrefs = serde_json::from_str(
             r#"{
@@ -2134,6 +2172,8 @@ mod tests {
                 },
             ],
             discovering_harnesses: Vec::new(),
+            enforce_allowlist: false,
+            disabled_models: Vec::new(),
         };
         let prefs = ManagerModelPrefs::default();
 
@@ -2156,6 +2196,86 @@ mod tests {
         );
         assert_eq!(by_openrouter.all.len(), 1);
         assert_eq!(by_openrouter.all[0].id, "openrouter/minimax/minimax-m2.5");
+        Ok(())
+    }
+
+    #[test]
+    fn allowlist_hides_custom_slug_row_and_absent_recent_fallback() -> Result<(), PickerTestError> {
+        use beamshift_contracts::DisabledCatalogModelDto;
+
+        let cc = HarnessId::parse("cc")?;
+        let pi = HarnessId::parse("pi")?;
+        let unlocked = vec![cc.clone(), pi.clone()];
+        let allowlist_catalog = ManagerCatalogResponse {
+            harnesses: vec![
+                make_harness(&cc, "Claude Code", true, true),
+                make_harness(&pi, "Pi", false, true),
+            ],
+            models: vec![make_model(
+                &pi,
+                "pi-default",
+                "Pi Default",
+                ReasoningEffortLevel::Medium,
+                vec![ReasoningEffortLevel::Medium],
+            )],
+            discovering_harnesses: Vec::new(),
+            enforce_allowlist: true,
+            disabled_models: Vec::new(),
+        };
+        let prefs: ManagerModelPrefs = serde_json::from_str(
+            r#"{
+                "recent": [
+                    {"harness": "cc", "id": "deepseek/deepseek-v4.1-flash-1214"},
+                    {"harness": "pi", "id": "pi-default"}
+                ]
+            }"#,
+        )?;
+
+        let sections = filter_model_sections(
+            Some(&allowlist_catalog),
+            &RailFilter::Harness(cc.clone()),
+            &unlocked,
+            "deepseek/deepseek-v4.1-flash-1214",
+            &prefs,
+        );
+        assert_eq!(sections.custom, None);
+        assert_eq!(sections.total_rows(), 0);
+
+        let recent_all = filter_model_sections(
+            Some(&allowlist_catalog),
+            &RailFilter::All,
+            &unlocked,
+            "",
+            &prefs,
+        );
+        assert_eq!(recent_all.recent.len(), 1);
+        assert_eq!(recent_all.recent[0].id, "pi-default");
+
+        let open_disabled_catalog = ManagerCatalogResponse {
+            enforce_allowlist: false,
+            disabled_models: vec![DisabledCatalogModelDto {
+                harness: cc.clone(),
+                id: String::from("deepseek/deepseek-v4.1-flash-1214"),
+            }],
+            ..allowlist_catalog
+        };
+        let open_disabled_sections = filter_model_sections(
+            Some(&open_disabled_catalog),
+            &RailFilter::Harness(cc),
+            &unlocked,
+            "deepseek/deepseek-v4.1-flash-1214",
+            &prefs,
+        );
+        assert_eq!(open_disabled_sections.custom, None);
+        let open_disabled_recent = filter_model_sections(
+            Some(&open_disabled_catalog),
+            &RailFilter::All,
+            &unlocked,
+            "",
+            &prefs,
+        );
+        assert_eq!(open_disabled_recent.recent.len(), 1);
+        assert_eq!(open_disabled_recent.recent[0].id, "pi-default");
         Ok(())
     }
 }

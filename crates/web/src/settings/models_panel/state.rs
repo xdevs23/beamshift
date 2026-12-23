@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    CuratedModelEntryDto, DeleteCustomModelRequest, HarnessId, ModelsSettingsHarnessDto,
-    ModelsSettingsResponse, UpdateDiscoveredModelRequest, UpdateModelsPolicyRequest,
-    UpsertCustomModelRequest,
+    CuratedModelEntryDto, DeleteCustomModelRequest, DeleteDiscoveredModelOverrideRequest,
+    HarnessId, ModelsSettingsHarnessDto, ModelsSettingsResponse, UpdateCustomModelRequest,
+    UpdateDiscoveredModelRequest, UpdateModelsPolicyRequest, UpsertCustomModelRequest,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -11,7 +11,11 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api;
 use crate::settings::{SettingsCtx, SettingsPopover, flash_saved_indicator};
 
-use super::logic::{CustomModelFormDraft, HarnessFilter};
+use super::logic::{
+    CustomModelFormDraft, CustomModelFormMode, CustomModelSubmitRequest, HarnessFilter,
+    ModelsPanelEscapeAction, build_toggle_custom_request, reconcile_open_form_after_snapshot,
+    resolve_models_panel_escape,
+};
 
 #[derive(Clone, Copy)]
 struct ModelsPanelData {
@@ -28,6 +32,7 @@ struct ModelsPanelData {
     harness_filter: RwSignal<HarnessFilter>,
     search_query: RwSignal<String>,
     form: RwSignal<Option<CustomModelFormDraft>>,
+    form_focus_tick: RwSignal<u64>,
     renaming_discovered: RwSignal<Option<(HarnessId, String)>>,
     rename_draft: RwSignal<String>,
     confirm_delete: RwSignal<Option<(HarnessId, String)>>,
@@ -55,6 +60,7 @@ impl ModelsPanelState {
             harness_filter: RwSignal::new(HarnessFilter::All),
             search_query: RwSignal::new(String::new()),
             form: RwSignal::new(None),
+            form_focus_tick: RwSignal::new(0_u64),
             renaming_discovered: RwSignal::new(None),
             rename_draft: RwSignal::new(String::new()),
             confirm_delete: RwSignal::new(None),
@@ -115,6 +121,10 @@ impl ModelsPanelState {
         self.0.with_value(|d| d.form)
     }
 
+    pub(super) fn form_focus_tick(self) -> RwSignal<u64> {
+        self.0.with_value(|d| d.form_focus_tick)
+    }
+
     pub(super) fn renaming_discovered(self) -> RwSignal<Option<(HarnessId, String)>> {
         self.0.with_value(|d| d.renaming_discovered)
     }
@@ -125,6 +135,30 @@ impl ModelsPanelState {
 
     pub(super) fn confirm_delete(self) -> RwSignal<Option<(HarnessId, String)>> {
         self.0.with_value(|d| d.confirm_delete)
+    }
+
+    pub(super) fn find_model(
+        self,
+        harness: &HarnessId,
+        model_id: &str,
+    ) -> Option<CuratedModelEntryDto> {
+        self.models().with(|list| {
+            list.iter()
+                .find(|item| item.harness == *harness && item.id == model_id)
+                .cloned()
+        })
+    }
+
+    pub(super) fn find_model_untracked(
+        self,
+        harness: &HarnessId,
+        model_id: &str,
+    ) -> Option<CuratedModelEntryDto> {
+        self.models().with_untracked(|list| {
+            list.iter()
+                .find(|item| item.harness == *harness && item.id == model_id)
+                .cloned()
+        })
     }
 
     pub(super) fn harness_short_label(self, id: &HarnessId) -> String {
@@ -144,6 +178,37 @@ impl ModelsPanelState {
         })
     }
 
+    pub(super) fn register_escape_handler(self) {
+        let handler = Callback::new(move |()| {
+            if self.form().is_disposed() {
+                return false;
+            }
+            match resolve_models_panel_escape(
+                self.confirm_delete().with_untracked(Option::is_some),
+                self.renaming_discovered().with_untracked(Option::is_some),
+                self.form().with_untracked(Option::is_some),
+            ) {
+                ModelsPanelEscapeAction::DismissConfirmDelete => {
+                    self.confirm_delete().set(None);
+                    true
+                }
+                ModelsPanelEscapeAction::CancelRename => {
+                    self.cancel_discovered_rename();
+                    true
+                }
+                ModelsPanelEscapeAction::CloseForm => {
+                    self.close_form();
+                    true
+                }
+                ModelsPanelEscapeAction::PassThrough => false,
+            }
+        });
+        self.ctx().set_section_escape_handler(Some(handler));
+        on_cleanup(move || {
+            self.ctx().set_section_escape_handler(None);
+        });
+    }
+
     pub(super) fn retry(self) {
         self.error().set(None);
         self.0
@@ -157,6 +222,8 @@ impl ModelsPanelState {
         }
         self.enforce_allowlist().set(response.enforce_allowlist);
         self.harnesses().set(response.harnesses);
+        self.form()
+            .update(|form| reconcile_open_form_after_snapshot(form, &response.models));
         self.models().set(response.models);
         self.has_loaded().set(true);
     }
@@ -231,7 +298,7 @@ impl ModelsPanelState {
         self,
         harness: HarnessId,
         model_id: String,
-        enabled: bool,
+        enabled: Option<bool>,
         display_name: Option<String>,
         close_rename: bool,
     ) {
@@ -270,21 +337,43 @@ impl ModelsPanelState {
         });
     }
 
+    pub(super) fn reset_discovered_override(self, harness: HarnessId, model_id: String) {
+        if !self.can_manage().get_untracked() || self.mutating().get_untracked() {
+            return;
+        }
+        self.error().set(None);
+        self.confirm_delete().set(None);
+        self.mutating().set(true);
+        let payload = DeleteDiscoveredModelOverrideRequest { harness, model_id };
+        spawn_local(async move {
+            let outcome = api::delete_discovered_model_override(&payload).await;
+            if !self.mutating().is_disposed() {
+                self.mutating().set(false);
+            }
+            match outcome {
+                Ok(response) => {
+                    self.apply_snapshot(response);
+                    if !self.renaming_discovered().is_disposed() {
+                        self.renaming_discovered().set(None);
+                        self.rename_draft().set(String::new());
+                    }
+                    flash_saved_indicator(self.saved_hint(), 1);
+                }
+                Err(err) => {
+                    if !self.error().is_disposed() {
+                        self.error().set(Some(err.to_string()));
+                    }
+                }
+            }
+        });
+    }
+
     pub(super) fn toggle_custom_enabled(self, entry: &CuratedModelEntryDto) {
         if !self.can_manage().get_untracked() || self.mutating().get_untracked() {
             return;
         }
-        let payload = UpsertCustomModelRequest {
-            harness: entry.harness.clone(),
-            model_id: entry.id.clone(),
-            enabled: !entry.enabled,
-            display_name: entry.display_name_override.clone(),
-            provider: entry.provider.clone(),
-            context: entry.context.clone(),
-            default_effort: entry.default_effort,
-            supported_efforts: entry.supported_efforts.clone(),
-        };
-        self.run_upsert_custom(payload, false);
+        let payload = build_toggle_custom_request(entry);
+        self.run_update_custom(payload, false);
     }
 
     pub(super) fn open_create_form(self) {
@@ -306,6 +395,8 @@ impl ModelsPanelState {
         };
         self.form()
             .set(Some(CustomModelFormDraft::new_create(default_harness)));
+        self.form_focus_tick()
+            .update(|tick| *tick = tick.wrapping_add(1));
     }
 
     pub(super) fn open_edit_form(self, entry: &CuratedModelEntryDto) {
@@ -318,6 +409,8 @@ impl ModelsPanelState {
         self.ctx().open_popover().set(SettingsPopover::None);
         self.form()
             .set(Some(CustomModelFormDraft::from_entry(entry)));
+        self.form_focus_tick()
+            .update(|tick| *tick = tick.wrapping_add(1));
     }
 
     pub(super) fn close_form(self) {
@@ -332,19 +425,50 @@ impl ModelsPanelState {
         let Some(draft) = self.form().get_untracked() else {
             return;
         };
-        match draft.build_request() {
-            Ok(payload) => self.run_upsert_custom(payload, true),
+        let built = self
+            .models()
+            .with_untracked(|existing| draft.build_request(existing));
+        match built {
+            Ok(CustomModelSubmitRequest::Create(payload)) => self.run_create_custom(payload),
+            Ok(CustomModelSubmitRequest::Update(payload)) => self.run_update_custom(payload, true),
             Err(err) => self.error().set(Some(String::from(err.message()))),
         }
     }
 
-    fn run_upsert_custom(self, payload: UpsertCustomModelRequest, close_form: bool) {
+    fn run_create_custom(self, payload: UpsertCustomModelRequest) {
         self.error().set(None);
         self.confirm_delete().set(None);
         self.ctx().open_popover().set(SettingsPopover::None);
         self.mutating().set(true);
         spawn_local(async move {
-            let outcome = api::upsert_custom_model(&payload).await;
+            let outcome = api::create_custom_model(&payload).await;
+            if !self.mutating().is_disposed() {
+                self.mutating().set(false);
+            }
+            match outcome {
+                Ok(response) => {
+                    self.apply_snapshot(response);
+                    if !self.form().is_disposed() {
+                        self.form().set(None);
+                    }
+                    flash_saved_indicator(self.saved_hint(), 1);
+                }
+                Err(err) => {
+                    if !self.error().is_disposed() {
+                        self.error().set(Some(err.to_string()));
+                    }
+                }
+            }
+        });
+    }
+
+    fn run_update_custom(self, payload: UpdateCustomModelRequest, close_form: bool) {
+        self.error().set(None);
+        self.confirm_delete().set(None);
+        self.ctx().open_popover().set(SettingsPopover::None);
+        self.mutating().set(true);
+        spawn_local(async move {
+            let outcome = api::update_custom_model(&payload).await;
             if !self.mutating().is_disposed() {
                 self.mutating().set(false);
             }
@@ -390,6 +514,16 @@ impl ModelsPanelState {
         }
         self.error().set(None);
         self.confirm_delete().set(None);
+        let editing_deleted = self.form().with_untracked(|form| {
+            form.as_ref().is_some_and(|draft| {
+                draft.mode == CustomModelFormMode::Edit
+                    && draft.harness.as_ref() == Some(&harness)
+                    && draft.model_id == model_id
+            })
+        });
+        if editing_deleted {
+            self.close_form();
+        }
         self.mutating().set(true);
         let payload = DeleteCustomModelRequest { harness, model_id };
         spawn_local(async move {

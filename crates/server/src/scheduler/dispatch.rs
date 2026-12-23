@@ -13,12 +13,16 @@ use beamshift_core::schedule::{
 };
 use tracing::{debug, error, warn};
 
-use crate::manager_catalog::effort_to_wire;
+use crate::manager_catalog::{effort_to_wire, resolve_config};
 use crate::manager_conversation::{
     SelectionOverride, WakeAppendAttempt, append_scheduled_wake_cas,
-    create_conversation_with_initial_wake,
+    create_conversation_with_initial_wake, ensure_existing_config_allowed,
+    ensure_session_harness_usable, load_allowed_catalog_models,
 };
+use crate::manager_records::active_conversation_config;
 use crate::manager_runner::WakeEligibility;
+use beamshift_core::ledger::LedgerStore;
+use beamshift_core::manager_session::ManagerSessionStore;
 
 use super::pending::PendingBufferMode;
 use super::{PendingWake, Scheduler, scheduled_wake_block};
@@ -40,6 +44,7 @@ pub(super) enum PendingWakeCommit {
     ConversationDeleted,
     ConversationStopped,
     ConversationLatched,
+    ConfigNotAllowed(String),
     Busy,
     TransientRetry,
 }
@@ -50,6 +55,7 @@ enum WakeAppendOutcome {
     ConversationMissing,
     ConversationStopped,
     ConversationLatched,
+    ConfigNotAllowed(String),
     Conflict,
     StorageFailed,
 }
@@ -146,6 +152,10 @@ impl Scheduler {
                     Some(CONVERSATION_LATCHED_DETAIL),
                 )
                 .await
+            }
+            WakeAppendOutcome::ConfigNotAllowed(detail) => {
+                self.finish_wake_outcome(&claimed, ScheduleOutcomeKind::Failed, Some(&detail))
+                    .await
             }
             WakeAppendOutcome::Conflict => {
                 warn!(
@@ -251,9 +261,63 @@ impl Scheduler {
             WakeAppendOutcome::ConversationMissing => PendingWakeCommit::ConversationDeleted,
             WakeAppendOutcome::ConversationStopped => PendingWakeCommit::ConversationStopped,
             WakeAppendOutcome::ConversationLatched => PendingWakeCommit::ConversationLatched,
+            WakeAppendOutcome::ConfigNotAllowed(detail) => {
+                PendingWakeCommit::ConfigNotAllowed(detail)
+            }
             WakeAppendOutcome::Busy => PendingWakeCommit::Busy,
             WakeAppendOutcome::Conflict | WakeAppendOutcome::StorageFailed => {
                 PendingWakeCommit::TransientRetry
+            }
+        }
+    }
+
+    async fn validate_wake_conversation_config(
+        &self,
+        conversation_id: ConversationId,
+        schedule_id: ScheduleId,
+    ) -> Option<WakeAppendOutcome> {
+        let harnesses = Arc::clone(&self.harnesses);
+        let validation = self
+            .run_store("validate_wake_conversation_config", move |store| {
+                let loaded = match load_allowed_catalog_models(store, &harnesses) {
+                    Ok(loaded) => loaded,
+                    Err(crate::manager_conversation::ConversationServiceError::Store(err)) => {
+                        return Err(err);
+                    }
+                    Err(err) => return Ok(Err(err.to_string())),
+                };
+                let catalog = loaded.as_ref(&harnesses);
+                let blocks = store.list_blocks(conversation_id)?;
+                if let Some(active_cfg) = active_conversation_config(&blocks) {
+                    return Ok(ensure_existing_config_allowed(&catalog, &active_cfg)
+                        .map(|_| ())
+                        .map_err(|err| err.to_string()));
+                }
+                if let Some(session) = store.get_manager_session(conversation_id)? {
+                    return Ok(ensure_session_harness_usable(&catalog, &session.harness)
+                        .map_err(|err| err.to_string()));
+                }
+                if catalog.curation.enforce_allowlist {
+                    return Ok(
+                        resolve_config(&catalog.selection_ctx(), None, None, None, None)
+                            .map(|_| ())
+                            .map_err(|err| err.user_message().to_owned()),
+                    );
+                }
+                Ok(Ok(()))
+            })
+            .await;
+        match validation {
+            Ok(Ok(())) => None,
+            Ok(Err(detail)) => Some(WakeAppendOutcome::ConfigNotAllowed(detail)),
+            Err(err) => {
+                error!(
+                    schedule_id = schedule_id.as_i64(),
+                    conversation_id = conversation_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to validate conversation model curation before scheduled wake"
+                );
+                Some(WakeAppendOutcome::StorageFailed)
             }
         }
     }
@@ -291,6 +355,12 @@ impl Scheduler {
                         );
                         return WakeAppendOutcome::StorageFailed;
                     }
+                }
+                if let Some(outcome) = self
+                    .validate_wake_conversation_config(conversation_id, schedule_id)
+                    .await
+                {
+                    return outcome;
                 }
                 let result = self
                     .run_store("append_scheduled_wake", move |store| {

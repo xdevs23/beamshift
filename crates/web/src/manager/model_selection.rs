@@ -12,6 +12,7 @@ use super::pickers::derive_harness_efforts;
 pub(super) struct SnapshotSelectionPlan {
     pub selection: Option<ManagerConversationSettingsDto>,
     pub persist_to_project: bool,
+    pub clear_selection: bool,
 }
 
 fn resolve_effort_for_supported(
@@ -74,6 +75,9 @@ pub(super) fn resolve_candidate_selection(
             });
         }
         let slug = normalize_custom_model_slug(&candidate.model)?;
+        if loaded.enforce_allowlist || loaded.is_model_disabled(&candidate.harness, slug) {
+            return None;
+        }
         let (default_effort, supported_efforts) =
             derive_harness_efforts(Some(loaded), &candidate.harness);
         let reasoning_effort = resolve_effort_for_supported(
@@ -201,6 +205,7 @@ pub(super) fn plan_snapshot_selection(
                 })
             });
         return SnapshotSelectionPlan {
+            clear_selection: selection.is_none(),
             selection,
             persist_to_project: false,
         };
@@ -213,6 +218,7 @@ pub(super) fn plan_snapshot_selection(
         return SnapshotSelectionPlan {
             selection: None,
             persist_to_project: false,
+            clear_selection: false,
         };
     }
 
@@ -222,14 +228,23 @@ pub(super) fn plan_snapshot_selection(
         .or(resp.settings.as_ref());
     match server_fallback
         .and_then(|candidate| resolve_candidate_selection(candidate, catalog, &consent_allows))
-    {
+        .or_else(|| {
+            catalog.and_then(|loaded| {
+                stored
+                    .is_some()
+                    .then(|| pick_allowed_catalog_fallback(loaded, &consent_allows, None))
+                    .flatten()
+            })
+        }) {
         Some(resolved) => SnapshotSelectionPlan {
             selection: Some(resolved),
             persist_to_project: stored.is_none(),
+            clear_selection: false,
         },
         None => SnapshotSelectionPlan {
             selection: None,
             persist_to_project: false,
+            clear_selection: stored.is_some() && catalog.is_some(),
         },
     }
 }
@@ -359,6 +374,8 @@ mod tests {
             ],
             models,
             discovering_harnesses: Vec::new(),
+            enforce_allowlist: false,
+            disabled_models: Vec::new(),
         })
     }
 
@@ -627,6 +644,7 @@ mod tests {
             SnapshotSelectionPlan {
                 selection: Some(server_latest.clone()),
                 persist_to_project: true,
+                clear_selection: false,
             }
         );
 
@@ -648,6 +666,7 @@ mod tests {
             SnapshotSelectionPlan {
                 selection: None,
                 persist_to_project: false,
+                clear_selection: false,
             }
         );
 
@@ -703,6 +722,7 @@ mod tests {
                 SnapshotSelectionPlan {
                     selection: Some(older_conv_y.clone()),
                     persist_to_project: false,
+                    clear_selection: false,
                 }
             );
         }
@@ -724,6 +744,7 @@ mod tests {
             SnapshotSelectionPlan {
                 selection: Some(remembered_x.clone()),
                 persist_to_project: false,
+                clear_selection: false,
             }
         );
 
@@ -765,6 +786,105 @@ mod tests {
                 harness: agy,
                 model: String::from("gemini-4-neon"),
                 reasoning_effort: ReasoningEffortLevel::Medium,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn allowlist_and_disabled_models_fall_back_instead_of_treating_absent_slug_as_custom()
+    -> Result<(), InvalidHarnessId> {
+        use beamshift_contracts::DisabledCatalogModelDto;
+
+        let pi = HarnessId::parse("pi")?;
+        let cc = HarnessId::parse("cc")?;
+
+        let mut allowlist_catalog = sample_catalog(true, true)?;
+        allowlist_catalog.enforce_allowlist = true;
+        allowlist_catalog
+            .models
+            .retain(|model| model.id == "kimi-k3");
+
+        let hidden_cc = ManagerConversationSettingsDto {
+            harness: cc.clone(),
+            model: String::from("claude-opus-4-6"),
+            reasoning_effort: ReasoningEffortLevel::High,
+        };
+        let fallback_new_chat =
+            resolve_new_chat_selection(Some(&hidden_cc), None, Some(&allowlist_catalog), |_| None);
+        assert_eq!(
+            fallback_new_chat,
+            Some(ManagerConversationSettingsDto {
+                harness: pi.clone(),
+                model: String::from("kimi-k3"),
+                reasoning_effort: ReasoningEffortLevel::Medium,
+            })
+        );
+
+        let snapshot_plan = plan_snapshot_selection(
+            ThreadTarget::Selected(1),
+            &sample_snapshot("proj-a", Some(hidden_cc.clone()), None),
+            None,
+            ReasoningEffortLevel::High,
+            Some(&allowlist_catalog),
+            |_| None,
+        );
+        assert_eq!(
+            snapshot_plan,
+            SnapshotSelectionPlan {
+                selection: Some(ManagerConversationSettingsDto {
+                    harness: pi.clone(),
+                    model: String::from("kimi-k3"),
+                    reasoning_effort: ReasoningEffortLevel::High,
+                }),
+                persist_to_project: false,
+                clear_selection: false,
+            }
+        );
+
+        let mut empty_allowlist = allowlist_catalog.clone();
+        empty_allowlist.models.clear();
+        let empty_plan = plan_snapshot_selection(
+            ThreadTarget::Selected(1),
+            &sample_snapshot("proj-a", Some(hidden_cc.clone()), None),
+            None,
+            ReasoningEffortLevel::High,
+            Some(&empty_allowlist),
+            |_| None,
+        );
+        assert_eq!(
+            empty_plan,
+            SnapshotSelectionPlan {
+                selection: None,
+                persist_to_project: false,
+                clear_selection: true,
+            }
+        );
+
+        let mut open_disabled_catalog = sample_catalog(true, true)?;
+        open_disabled_catalog
+            .models
+            .retain(|model| model.id != "claude-opus-4-6");
+        open_disabled_catalog
+            .disabled_models
+            .push(DisabledCatalogModelDto {
+                harness: cc,
+                id: String::from("claude-opus-4-6"),
+            });
+        let open_reconciled = reconcile_catalog_selection(
+            Some(&hidden_cc.harness),
+            &hidden_cc.model,
+            hidden_cc.reasoning_effort,
+            Some(&hidden_cc),
+            &open_disabled_catalog,
+            |_| None,
+        );
+        assert_eq!(
+            open_reconciled,
+            Some(ManagerConversationSettingsDto {
+                harness: pi,
+                model: String::from("kimi-k3"),
+                reasoning_effort: ReasoningEffortLevel::High,
             })
         );
         Ok(())

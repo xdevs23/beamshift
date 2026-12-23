@@ -1,9 +1,42 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    HarnessConsentEntryDto, HarnessId, ManagerModelDto, SetTitleGenerationSettingsRequest,
-    TitleGenerationTargetDto, normalize_custom_model_slug,
+    DisabledCatalogModelDto, HarnessConsentEntryDto, HarnessId, ManagerModelDto,
+    SetTitleGenerationSettingsRequest, TitleGenerationTargetDto, normalize_custom_model_slug,
 };
+
+#[derive(Clone, Copy)]
+pub struct TitleCatalogPolicy<'a> {
+    pub catalog_models: &'a [ManagerModelDto],
+    pub disabled_models: &'a [DisabledCatalogModelDto],
+    pub allowed_harnesses: &'a [HarnessId],
+    pub catalog_loaded: bool,
+    pub enforce_allowlist: bool,
+}
+
+impl TitleCatalogPolicy<'_> {
+    fn is_in_catalog(&self, harness: &HarnessId, model_id: &str) -> bool {
+        self.catalog_models
+            .iter()
+            .any(|model| model.harness == *harness && model.id == model_id)
+    }
+
+    fn is_disabled(&self, harness: &HarnessId, model_id: &str) -> bool {
+        self.disabled_models
+            .iter()
+            .any(|entry| entry.harness == *harness && entry.id == model_id)
+    }
+
+    pub fn is_model_blocked(&self, harness: &HarnessId, model_id: &str) -> bool {
+        if !self.catalog_loaded {
+            return false;
+        }
+        if self.is_in_catalog(harness, model_id) {
+            return false;
+        }
+        self.enforce_allowlist || self.is_disabled(harness, model_id)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TitleGenMode {
@@ -18,6 +51,7 @@ pub enum TitleGenDraftError {
     HarnessNotAllowed,
     MissingModel,
     InvalidCustomModel,
+    ModelNotAllowed,
 }
 
 impl TitleGenDraftError {
@@ -28,9 +62,12 @@ impl TitleGenDraftError {
             Self::HarnessNotAllowed => {
                 "Selected harness is blocked. Allow it above or pick another harness."
             }
-            Self::MissingModel => "Select a model or enter a custom model slug.",
+            Self::MissingModel => "Select an enabled model.",
             Self::InvalidCustomModel => {
                 "Custom model slug must be non-empty, contain no spaces or control characters, and not start with '-'."
+            }
+            Self::ModelNotAllowed => {
+                "Selected model is disabled or not allowed by Models settings. Enable it in Models or pick another model."
             }
         }
     }
@@ -49,20 +86,20 @@ impl TitleGenDraft {
     #[must_use]
     pub fn from_saved(
         saved: Option<&TitleGenerationTargetDto>,
-        catalog_models: &[ManagerModelDto],
-        allowed_harnesses: &[HarnessId],
-        catalog_loaded: bool,
+        policy: &TitleCatalogPolicy<'_>,
     ) -> Self {
         match saved {
             None => {
-                let harness = allowed_harnesses.first().cloned();
+                let harness = policy.allowed_harnesses.first().cloned();
                 let catalog_model = harness.as_ref().and_then(|id| {
-                    catalog_models
+                    policy
+                        .catalog_models
                         .iter()
                         .find(|model| model.harness == *id)
                         .map(|model| model.id.clone())
                 });
-                let use_custom_model = catalog_loaded && catalog_model.is_none();
+                let use_custom_model =
+                    policy.catalog_loaded && !policy.enforce_allowlist && catalog_model.is_none();
                 Self {
                     mode: TitleGenMode::SameAsConversation,
                     harness,
@@ -72,15 +109,20 @@ impl TitleGenDraft {
                 }
             }
             Some(target) => {
-                let harness_allowed = allowed_harnesses.contains(&target.harness);
-                let matches_catalog = catalog_loaded
+                let harness_allowed = policy.allowed_harnesses.contains(&target.harness);
+                let matches_catalog = policy.catalog_loaded
                     && harness_allowed
-                    && catalog_models
-                        .iter()
-                        .any(|model| model.harness == target.harness && model.id == target.model);
-                let treat_as_custom = catalog_loaded && harness_allowed && !matches_catalog;
+                    && policy.is_in_catalog(&target.harness, &target.model);
+                let is_blocked =
+                    harness_allowed && policy.is_model_blocked(&target.harness, &target.model);
+                let treat_as_custom = policy.catalog_loaded
+                    && harness_allowed
+                    && !matches_catalog
+                    && !policy.enforce_allowlist
+                    && !is_blocked;
                 if treat_as_custom {
-                    let first_catalog = catalog_models
+                    let first_catalog = policy
+                        .catalog_models
                         .iter()
                         .find(|model| model.harness == target.harness)
                         .map(|model| model.id.clone());
@@ -104,34 +146,29 @@ impl TitleGenDraft {
         }
     }
 
-    pub fn switch_to_specific_model(
-        &mut self,
-        allowed_harnesses: &[HarnessId],
-        catalog_models: &[ManagerModelDto],
-        catalog_loaded: bool,
-    ) {
+    pub fn switch_to_specific_model(&mut self, policy: &TitleCatalogPolicy<'_>) {
         self.mode = TitleGenMode::SpecificModel;
         let current_allowed = self
             .harness
             .as_ref()
-            .is_some_and(|id| allowed_harnesses.contains(id));
-        if !current_allowed && let Some(first) = allowed_harnesses.first().cloned() {
-            self.select_harness(first, catalog_models, catalog_loaded);
+            .is_some_and(|id| policy.allowed_harnesses.contains(id));
+        if !current_allowed && let Some(first) = policy.allowed_harnesses.first().cloned() {
+            self.select_harness(first, policy);
+        } else if policy.enforce_allowlist && self.use_custom_model {
+            self.use_custom_model = false;
+            self.custom_model.clear();
         }
     }
 
-    pub fn select_harness(
-        &mut self,
-        harness: HarnessId,
-        catalog_models: &[ManagerModelDto],
-        catalog_loaded: bool,
-    ) {
-        let first_catalog = catalog_models
+    pub fn select_harness(&mut self, harness: HarnessId, policy: &TitleCatalogPolicy<'_>) {
+        let first_catalog = policy
+            .catalog_models
             .iter()
             .find(|model| model.harness == harness)
             .map(|model| model.id.clone());
         self.harness = Some(harness);
-        self.use_custom_model = catalog_loaded && first_catalog.is_none();
+        self.use_custom_model =
+            policy.catalog_loaded && !policy.enforce_allowlist && first_catalog.is_none();
         self.catalog_model = first_catalog;
         self.custom_model.clear();
     }
@@ -143,6 +180,33 @@ impl TitleGenDraft {
 
     pub const fn select_custom_model(&mut self) {
         self.use_custom_model = true;
+    }
+
+    #[must_use]
+    pub fn active_model_id(&self) -> Option<&str> {
+        let raw = if self.use_custom_model {
+            self.custom_model.trim()
+        } else {
+            self.catalog_model.as_deref().map_or("", str::trim)
+        };
+        (!raw.is_empty()).then_some(raw)
+    }
+
+    #[must_use]
+    pub fn is_selected_model_blocked(&self, policy: &TitleCatalogPolicy<'_>) -> bool {
+        if self.mode != TitleGenMode::SpecificModel {
+            return false;
+        }
+        let Some(harness) = self.harness.as_ref() else {
+            return false;
+        };
+        if !policy.allowed_harnesses.contains(harness) {
+            return false;
+        }
+        let Some(model_id) = self.active_model_id() else {
+            return false;
+        };
+        policy.is_model_blocked(harness, model_id)
     }
 
     #[must_use]
@@ -165,8 +229,7 @@ impl TitleGenDraft {
 
     pub fn build_request(
         &self,
-        allowed_harnesses: &[HarnessId],
-        catalog_models: &[ManagerModelDto],
+        policy: &TitleCatalogPolicy<'_>,
     ) -> Result<SetTitleGenerationSettingsRequest, TitleGenDraftError> {
         if self.mode == TitleGenMode::SameAsConversation {
             return Ok(SetTitleGenerationSettingsRequest { target: None });
@@ -174,15 +237,18 @@ impl TitleGenDraft {
         let Some(harness) = self.harness.as_ref() else {
             return Err(TitleGenDraftError::MissingHarness);
         };
-        if !allowed_harnesses.contains(harness) {
+        if !policy.allowed_harnesses.contains(harness) {
             return Err(TitleGenDraftError::HarnessNotAllowed);
+        }
+        if self.use_custom_model && policy.enforce_allowlist {
+            return Err(TitleGenDraftError::ModelNotAllowed);
         }
         let model = if self.use_custom_model {
             let trimmed = self.custom_model.trim();
             if trimmed.is_empty() {
                 return Err(TitleGenDraftError::MissingModel);
             }
-            resolve_model_for_harness(catalog_models, harness, &self.custom_model)?
+            resolve_model_for_harness(policy, harness, &self.custom_model)?
         } else {
             let Some(selected) = self
                 .catalog_model
@@ -192,7 +258,7 @@ impl TitleGenDraft {
             else {
                 return Err(TitleGenDraftError::MissingModel);
             };
-            resolve_model_for_harness(catalog_models, harness, selected)?
+            resolve_model_for_harness(policy, harness, selected)?
         };
         Ok(SetTitleGenerationSettingsRequest {
             target: Some(TitleGenerationTargetDto {
@@ -204,11 +270,12 @@ impl TitleGenDraft {
 }
 
 fn resolve_model_for_harness(
-    catalog_models: &[ManagerModelDto],
+    policy: &TitleCatalogPolicy<'_>,
     harness: &HarnessId,
     raw_model: &str,
 ) -> Result<String, TitleGenDraftError> {
-    if let Some(found) = catalog_models
+    if let Some(found) = policy
+        .catalog_models
         .iter()
         .find(|entry| entry.harness == *harness && entry.id == raw_model)
     {
@@ -216,11 +283,15 @@ fn resolve_model_for_harness(
     }
     let slug =
         normalize_custom_model_slug(raw_model).ok_or(TitleGenDraftError::InvalidCustomModel)?;
-    if let Some(found) = catalog_models
+    if let Some(found) = policy
+        .catalog_models
         .iter()
         .find(|entry| entry.harness == *harness && entry.id == slug)
     {
         return Ok(found.id.clone());
+    }
+    if policy.is_model_blocked(harness, slug) {
+        return Err(TitleGenDraftError::ModelNotAllowed);
     }
     Ok(slug.to_owned())
 }

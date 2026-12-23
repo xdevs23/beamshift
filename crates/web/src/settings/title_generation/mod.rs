@@ -140,7 +140,11 @@ fn TitleGenerationActions(
             is_specific.get()
                 && matches!(
                     validation.get(),
-                    Err(TitleGenDraftError::HarnessNotAllowed | TitleGenDraftError::InvalidCustomModel)
+                    Err(
+                        TitleGenDraftError::HarnessNotAllowed
+                            | TitleGenDraftError::InvalidCustomModel
+                            | TitleGenDraftError::ModelNotAllowed
+                    )
                 )
         }>
             <span class="text-[11.8px] text-warn px-0.5">
@@ -221,11 +225,10 @@ fn TitleModelSourceRow(
                     aria-checked=move || if is_specific.get() { "true" } else { "false" }
                     on:click=move |_| {
                         state.error().set(None);
-                        let allowed = state.allowed_harnesses().get_untracked();
-                        let models = state.catalog_models().get_untracked();
-                        let catalog_loaded = state.catalog_loaded().get_untracked();
-                        state.draft().update(|d| {
-                            d.switch_to_specific_model(&allowed, &models, catalog_loaded);
+                        state.with_policy_untracked(|policy| {
+                            state.draft().update(|d| {
+                                d.switch_to_specific_model(policy);
+                            });
                         });
                     }
                 >

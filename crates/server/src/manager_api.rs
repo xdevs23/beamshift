@@ -71,7 +71,7 @@ use crate::manager_attachments::{
 };
 use crate::manager_catalog::{
     CatalogSelectionError, ConversationConfig, catalog_response, config_block,
-    load_effective_catalog_models, resolve_config,
+    load_display_catalog_models, resolve_config,
 };
 use crate::manager_conversation::{
     self, AllowedCatalog, ConversationServiceError, LoadedAllowedCatalog, MAX_CAS_ATTEMPTS,
@@ -527,7 +527,8 @@ const fn selection_error_details(
 ) -> (StatusCode, &'static str, &'static str) {
     let status = match err {
         CatalogSelectionError::CatalogUnavailable => StatusCode::SERVICE_UNAVAILABLE,
-        CatalogSelectionError::UnknownHarness
+        CatalogSelectionError::AllowlistEmpty
+        | CatalogSelectionError::UnknownHarness
         | CatalogSelectionError::UnknownModel
         | CatalogSelectionError::InvalidModel
         | CatalogSelectionError::ModelNotAllowed
@@ -541,19 +542,20 @@ pub async fn get_catalog(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
     let harnesses = Arc::clone(&context.harnesses);
-    let (allowed, models, commands) = run_storage(&context.store, move |store| {
+    let (loaded, commands) = run_storage(&context.store, move |store| {
         let loaded = load_allowed_catalog_models(store, &harnesses)?;
         let commands = store
             .list_catalog_commands()
             .map_err(|err| ManagerApiError::from_store(&err))?;
-        Ok((loaded.allowed, loaded.models, commands))
+        Ok((loaded, commands))
     })
     .await?;
     let discovering = context.manager_vms.in_flight_discovery_harnesses();
     Ok(Json(catalog_response(
         &context.harnesses,
-        &allowed,
-        &models,
+        &loaded.allowed,
+        &loaded.models,
+        &loaded.curation,
         &commands,
         discovering,
     )))
@@ -593,19 +595,20 @@ pub async fn refresh_catalog(
         return Err(ManagerApiError::CatalogRefreshFailed);
     }
     let harnesses = Arc::clone(&context.harnesses);
-    let (allowed, models, commands) = run_storage(&context.store, move |store| {
+    let (loaded, commands) = run_storage(&context.store, move |store| {
         let loaded = load_allowed_catalog_models(store, &harnesses)?;
         let commands = store
             .list_catalog_commands()
             .map_err(|err| ManagerApiError::from_store(&err))?;
-        Ok((loaded.allowed, loaded.models, commands))
+        Ok((loaded, commands))
     })
     .await?;
     let discovering = context.manager_vms.in_flight_discovery_harnesses();
     Ok(Json(catalog_response(
         &context.harnesses,
-        &allowed,
-        &models,
+        &loaded.allowed,
+        &loaded.models,
+        &loaded.curation,
         &commands,
         discovering,
     )))
@@ -785,8 +788,8 @@ fn load_active_conversation_payload(
     project_id: &ProjectId,
     conv_id: ConversationId,
 ) -> Result<ActiveConversationPayload, ManagerApiError> {
-    let (catalog_models, _) =
-        load_effective_catalog_models(store).map_err(|err| ManagerApiError::from_store(&err))?;
+    let catalog_models =
+        load_display_catalog_models(store).map_err(|err| ManagerApiError::from_store(&err))?;
     let mcp_schema_prefixes: Vec<String> = harnesses
         .mcp_schema_path_prefixes()
         .into_iter()
@@ -1926,30 +1929,27 @@ fn resolve_existing_command_harness(
 ) -> Result<HarnessId, ManagerApiError> {
     let existing_config = active_conversation_config(blocks);
     if input.selection.is_present() {
-        let resolved = resolve_config(
-            catalog.harnesses,
-            catalog.models,
-            catalog.curation,
+        let resolved = manager_conversation::resolve_selection_for_existing(
+            catalog,
             existing_config.as_ref(),
-            input.selection.harness.as_ref(),
-            input.selection.model.as_deref(),
-            input.selection.reasoning_effort,
+            input.selection,
         )
-        .map_err(ManagerApiError::InvalidSelection)?;
-        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &resolved.harness)?;
+        .map_err(ManagerApiError::from_service)?;
         let harness = resolved.harness.clone();
         batch.push(config_block(resolved));
         return Ok(harness);
     }
     if let Some(active_cfg) = existing_config.as_ref() {
-        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &active_cfg.harness)?;
-        return Ok(active_cfg.harness.clone());
+        let validated = manager_conversation::ensure_existing_config_allowed(catalog, active_cfg)
+            .map_err(ManagerApiError::from_service)?;
+        return Ok(validated.harness);
     }
     if let Some(session) = store
         .get_manager_session(conv_id)
         .map_err(|err| ManagerApiError::from_store(&err))?
     {
-        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &session.harness)?;
+        manager_conversation::ensure_session_harness_usable(catalog, &session.harness)
+            .map_err(ManagerApiError::from_service)?;
         return Ok(session.harness);
     }
     let resolved = manager_conversation::resolve_initial_config(
@@ -2504,11 +2504,10 @@ async fn update_settings_for_kind(
 
     let dto = run_storage(&context.store, move |store| {
         let loaded = load_allowed_catalog_models(store, &harnesses)?;
+        let catalog = loaded.as_ref(&harnesses);
         ensure_manager_harness_allowed(&harnesses, &loaded.allowed, &payload.harness)?;
         let validated = resolve_config(
-            &harnesses,
-            &loaded.models,
-            &loaded.curation,
+            &catalog.selection_ctx(),
             None,
             Some(&payload.harness),
             Some(&payload.model),
@@ -3344,29 +3343,27 @@ fn build_fork_continuation(
 
     let mut blocks = Vec::new();
     if selection.is_present() {
-        let resolved = resolve_config(
-            catalog.harnesses,
-            catalog.models,
-            catalog.curation,
+        let resolved = manager_conversation::resolve_selection_for_existing(
+            catalog,
             existing_config.as_ref(),
-            selection.harness.as_ref(),
-            selection.model.as_deref(),
-            selection.reasoning_effort,
+            selection,
         )
-        .map_err(ManagerApiError::InvalidSelection)?;
-        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &resolved.harness)?;
+        .map_err(ManagerApiError::from_service)?;
         blocks.push(config_block(resolved));
     } else {
         let fires_turn = !matches!(plan, ParsedForkPlan::NewThread { content: None, .. });
-        let inherited_harness = existing_config.as_ref().map(|cfg| &cfg.harness).or(
-            if matches!(plan, ParsedForkPlan::NewThread { .. }) {
-                None
-            } else {
-                parent_session_harness
-            },
-        );
-        if fires_turn && let Some(inherited_harness) = inherited_harness {
-            ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, inherited_harness)?;
+        if fires_turn {
+            if let Some(active_cfg) = existing_config.as_ref() {
+                drop(
+                    manager_conversation::ensure_existing_config_allowed(catalog, active_cfg)
+                        .map_err(ManagerApiError::from_service)?,
+                );
+            } else if !matches!(plan, ParsedForkPlan::NewThread { .. })
+                && let Some(inherited_harness) = parent_session_harness
+            {
+                manager_conversation::ensure_session_harness_usable(catalog, inherited_harness)
+                    .map_err(ManagerApiError::from_service)?;
+            }
         }
     }
 
@@ -3471,17 +3468,12 @@ fn prepare_direct_steer(
         return Ok(PreparedDirectSteer::FallbackToQueue);
     }
     let effective_harness = if input.selection.is_present() {
-        let resolved = resolve_config(
-            catalog.harnesses,
-            catalog.models,
-            catalog.curation,
+        let resolved = manager_conversation::resolve_selection_for_existing(
+            &catalog,
             baseline_config,
-            input.selection.harness.as_ref(),
-            input.selection.model.as_deref(),
-            input.selection.reasoning_effort,
+            input.selection,
         )
-        .map_err(ManagerApiError::InvalidSelection)?;
-        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &resolved.harness)?;
+        .map_err(ManagerApiError::from_service)?;
         if let Some(active) = baseline_config
             && resolved != *active
         {
@@ -3492,13 +3484,15 @@ fn prepare_direct_steer(
         }
         Some(resolved.harness)
     } else if let Some(active_cfg) = baseline_config {
-        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &active_cfg.harness)?;
-        Some(active_cfg.harness.clone())
+        let validated = manager_conversation::ensure_existing_config_allowed(&catalog, active_cfg)
+            .map_err(ManagerApiError::from_service)?;
+        Some(validated.harness)
     } else if let Some(session) = store
         .get_manager_session(input.conv_id)
         .map_err(|err| ManagerApiError::from_store(&err))?
     {
-        ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &session.harness)?;
+        manager_conversation::ensure_session_harness_usable(&catalog, &session.harness)
+            .map_err(ManagerApiError::from_service)?;
         Some(session.harness)
     } else {
         None
@@ -3543,20 +3537,22 @@ fn load_waiting_queued_record(
     target_block_id: BlockId,
 ) -> Result<QueuedRecord, ManagerApiError> {
     let loaded = load_allowed_catalog_models(store, harnesses)?;
-    let allowed = loaded.allowed;
+    let catalog = loaded.as_ref(harnesses);
     ensure_project_exists(store, project_id)?;
     let conversation = load_project_conversation_by_kind(store, project_id, kind, conv_id)?;
     let blocks = store
         .list_blocks(conv_id)
         .map_err(|err| ManagerApiError::from_store(&err))?;
     let effective_harness = if let Some(active_cfg) = active_conversation_config(&blocks) {
-        ensure_manager_harness_allowed(harnesses, &allowed, &active_cfg.harness)?;
-        Some(active_cfg.harness)
+        let validated = manager_conversation::ensure_existing_config_allowed(&catalog, &active_cfg)
+            .map_err(ManagerApiError::from_service)?;
+        Some(validated.harness)
     } else if let Some(session) = store
         .get_manager_session(conv_id)
         .map_err(|err| ManagerApiError::from_store(&err))?
     {
-        ensure_manager_harness_allowed(harnesses, &allowed, &session.harness)?;
+        manager_conversation::ensure_session_harness_usable(&catalog, &session.harness)
+            .map_err(ManagerApiError::from_service)?;
         Some(session.harness)
     } else {
         None
@@ -3632,29 +3628,24 @@ fn append_or_queue_user_message(
         let mut batch = Vec::new();
         let has_config_override = selection.is_present();
         if has_config_override {
-            let resolved = resolve_config(
-                catalog.harnesses,
-                catalog.models,
-                catalog.curation,
+            let resolved = manager_conversation::resolve_selection_for_existing(
+                catalog,
                 existing_config.as_ref(),
-                selection.harness.as_ref(),
-                selection.model.as_deref(),
-                selection.reasoning_effort,
+                selection,
             )
-            .map_err(ManagerApiError::InvalidSelection)?;
-            ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &resolved.harness)?;
+            .map_err(ManagerApiError::from_service)?;
             batch.push(config_block(resolved));
         } else if let Some(active_cfg) = existing_config.as_ref() {
-            ensure_manager_harness_allowed(
-                catalog.harnesses,
-                catalog.allowed,
-                &active_cfg.harness,
-            )?;
+            drop(
+                manager_conversation::ensure_existing_config_allowed(catalog, active_cfg)
+                    .map_err(ManagerApiError::from_service)?,
+            );
         } else if let Some(session) = store
             .get_manager_session(conv_id)
             .map_err(|err| ManagerApiError::from_store(&err))?
         {
-            ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &session.harness)?;
+            manager_conversation::ensure_session_harness_usable(catalog, &session.harness)
+                .map_err(ManagerApiError::from_service)?;
         }
         let (queued, outcome) = if !input.has_active_turn && send_admissible(&conversation, &blocks)
         {
@@ -3902,6 +3893,8 @@ mod harness_consent_tests {
             harnesses: &harnesses,
             allowed: &allowed,
             models: &models,
+            all_effective_models: &models,
+            discovered: &models,
             curation: &curation,
         };
         let selection = SelectionOverride {
@@ -4061,6 +4054,8 @@ mod harness_consent_tests {
             harnesses: &harnesses,
             allowed: &allowed,
             models: &models,
+            all_effective_models: &models,
+            discovered: &models,
             curation: &curation,
         };
         let selection = SelectionOverride {
@@ -4820,7 +4815,7 @@ mod send_message_attachment_tests {
         assert!(matches!(starting_err, Err(ManagerApiError::TurnStarting)));
 
         let changed_effort = SelectionOverride {
-            harness: Some(pi),
+            harness: Some(pi.clone()),
             model: Some(String::from("pi-fast")),
             reasoning_effort: Some(ReasoningEffortLevel::High),
         };
@@ -4844,6 +4839,57 @@ mod send_message_attachment_tests {
         assert!(matches!(
             config_change_err,
             Err(ManagerApiError::SteerConfigChangeNotSupported)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_direct_steer_rejects_disabled_active_model() -> Result<(), String> {
+        use beamshift_core::ledger::ConversationKind;
+        use beamshift_core::model_curation::{DiscoveredModelOverrideSpec, ModelCurationStore};
+
+        use super::{
+            ActiveSteerState, DirectSteerInput, ManagerApiError, SelectionOverride,
+            prepare_direct_steer,
+        };
+
+        let (env, pi, conv_id, _, _) = setup_steer_conversation("steer-curation")?;
+        let disabled = env
+            .store
+            .upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+                harness: pi.clone(),
+                model_id: String::from("pi-fast"),
+                enabled: Some(false),
+                display_name: None,
+            })
+            .map_err(|err| err.to_string())?;
+        assert!(disabled.is_explicitly_disabled(&pi, "pi-fast"));
+        let disabled_err = prepare_direct_steer(
+            &env.store,
+            &env.harnesses,
+            &env.attachments,
+            |cid| env.workspace_dir(cid),
+            &DirectSteerInput {
+                project_id: &env.project_id,
+                kind: ConversationKind::Manager,
+                conv_id,
+                delivery_mode: beamshift_contracts::MessageDeliveryMode::Steer,
+                steer_state: ActiveSteerState::Ready,
+                running_config: None,
+                message_text: "steer prompt",
+                attachment_ids: &[],
+                selection: &SelectionOverride {
+                    harness: None,
+                    model: None,
+                    reasoning_effort: None,
+                },
+            },
+        );
+        assert!(matches!(
+            disabled_err,
+            Err(ManagerApiError::InvalidSelection(
+                crate::manager_catalog::CatalogSelectionError::ModelNotAllowed
+            ))
         ));
         Ok(())
     }
@@ -11505,6 +11551,288 @@ mod session_routes_tests {
             saw_close_session,
         )
         .await?;
+
+        fx.finish().await;
+        Ok(())
+    }
+
+    fn seed_pi_pair_for_curation_tests(
+        store: &SqliteStore,
+        pi: &HarnessId,
+    ) -> Result<(), Box<dyn Error>> {
+        use beamshift_core::ledger::ReasoningEffort;
+
+        assert!(store.replace_harness_models_if_allowed(
+            pi,
+            CatalogWriteGate::Unconditional,
+            &[
+                CatalogModel {
+                    harness: pi.clone(),
+                    id: String::from("pi-alpha"),
+                    name: String::from("Pi Alpha Display"),
+                    provider: None,
+                    context: None,
+                    default_effort: ReasoningEffort::Medium,
+                    supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
+                },
+                CatalogModel {
+                    harness: pi.clone(),
+                    id: String::from("pi-beta"),
+                    name: String::from("Pi Beta Display"),
+                    provider: None,
+                    context: None,
+                    default_effort: ReasoningEffort::Medium,
+                    supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
+                },
+            ],
+        )?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn continuation_paths_enforce_curation_on_existing_conversations()
+    -> Result<(), Box<dyn Error>> {
+        use beamshift_contracts::{
+            ApiErrorResponse, ForkManagerContinuationKind, ForkManagerContinuationRequest,
+            MessageDeliveryMode, SendManagerMessageRequest, SendSlashCommandRequest,
+        };
+        use beamshift_core::ledger::{BlockPayload, LedgerStore, NewBlock, ReasoningEffort, Role};
+        use beamshift_core::model_curation::{DiscoveredModelOverrideSpec, ModelCurationStore};
+
+        let fx = SessionRouteFixture::new("bs-mgr-curation-paths").await?;
+        let pi = HarnessId::parse("pi")?;
+        seed_pi_pair_for_curation_tests(&fx.store, &pi)?;
+
+        let (project, _) = fx.create_managed_project("proj-cur", "main")?;
+        let (conv, ids) = fx.store.create_conversation_with_settled_blocks(
+            &project.id,
+            &[
+                NewBlock::hidden(BlockPayload::ConversationConfig {
+                    harness: pi.as_str().to_owned(),
+                    model: String::from("pi-beta"),
+                    reasoning_effort: ReasoningEffort::Medium,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("hello beta"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("reply beta"),
+                    queued_from: None,
+                }),
+            ],
+        )?;
+
+        let disabled = fx
+            .store
+            .upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+                harness: pi.clone(),
+                model_id: String::from("pi-beta"),
+                enabled: Some(false),
+                display_name: Some(String::from("Pi Beta Renamed")),
+            })?;
+        assert!(disabled.is_explicitly_disabled(&pi, "pi-beta"));
+
+        let send_path = format!("/api/projects/{}/manager/messages", project.id.as_str());
+        let send_body = serde_json::to_string(&SendManagerMessageRequest {
+            conversation_id: Some(conv.id.as_i64()),
+            content: String::from("continue on hidden model"),
+            attachment_ids: Vec::new(),
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+            delivery_mode: MessageDeliveryMode::Queue,
+            draft_target_id: None,
+            draft_revision: None,
+        })?;
+        let (send_status, send_resp) = fx.request("POST", &send_path, Some(&send_body)).await?;
+        assert_eq!(send_status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_str::<ApiErrorResponse>(&send_resp)?.code,
+            "model_not_allowed"
+        );
+
+        let cmd_path = format!("/api/projects/{}/manager/commands", project.id.as_str());
+        let cmd_body = serde_json::to_string(&SendSlashCommandRequest {
+            conversation_id: Some(conv.id.as_i64()),
+            name: String::from("compact"),
+            args: String::new(),
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        })?;
+        let (cmd_status, cmd_resp) = fx.request("POST", &cmd_path, Some(&cmd_body)).await?;
+        assert_eq!(cmd_status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_str::<ApiErrorResponse>(&cmd_resp)?.code,
+            "model_not_allowed"
+        );
+
+        let fork_path = format!(
+            "/api/projects/{}/manager/conversations/{}/fork",
+            project.id.as_str(),
+            conv.id.as_i64()
+        );
+        let fork_body = serde_json::to_string(&ForkManagerContinuationRequest {
+            kind: ForkManagerContinuationKind::Rerun {
+                up_to_block_id: ids[1].as_i64(),
+            },
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+        })?;
+        let (fork_status, fork_resp) = fx.request("POST", &fork_path, Some(&fork_body)).await?;
+        assert_eq!(fork_status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_str::<ApiErrorResponse>(&fork_resp)?.code,
+            "model_not_allowed"
+        );
+
+        fx.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_keeps_hidden_display_names_under_allowlist() -> Result<(), Box<dyn Error>> {
+        use beamshift_contracts::{ManagerBlockPayloadDto, ManagerConversationResponse};
+        use beamshift_core::ledger::{BlockPayload, LedgerStore, NewBlock, ReasoningEffort, Role};
+        use beamshift_core::model_curation::{DiscoveredModelOverrideSpec, ModelCurationStore};
+
+        let fx = SessionRouteFixture::new("bs-mgr-curation-history").await?;
+        let pi = HarnessId::parse("pi")?;
+        seed_pi_pair_for_curation_tests(&fx.store, &pi)?;
+
+        let (project, _) = fx.create_managed_project("proj-hist", "main")?;
+        let (conv, _) = fx.store.create_conversation_with_settled_blocks(
+            &project.id,
+            &[
+                NewBlock::hidden(BlockPayload::ConversationConfig {
+                    harness: pi.as_str().to_owned(),
+                    model: String::from("pi-alpha"),
+                    reasoning_effort: ReasoningEffort::Medium,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("hello alpha"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("reply alpha"),
+                    queued_from: None,
+                }),
+                NewBlock::hidden(BlockPayload::ConversationConfig {
+                    harness: pi.as_str().to_owned(),
+                    model: String::from("pi-beta"),
+                    reasoning_effort: ReasoningEffort::Medium,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("hello beta"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("reply beta"),
+                    queued_from: None,
+                }),
+            ],
+        )?;
+
+        let disabled = fx
+            .store
+            .upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+                harness: pi,
+                model_id: String::from("pi-beta"),
+                enabled: Some(false),
+                display_name: Some(String::from("Pi Beta Renamed")),
+            })?;
+        assert_eq!(disabled.entries.len(), 1);
+        let strict = fx.store.set_model_curation_enforce_allowlist(true)?;
+        assert!(strict.enforce_allowlist);
+
+        let get_path = format!(
+            "/api/projects/{}/manager?conversation_id={}",
+            project.id.as_str(),
+            conv.id.as_i64()
+        );
+        let (get_status, get_body) = fx.request("GET", &get_path, None).await?;
+        assert_eq!(get_status, StatusCode::OK);
+        let snapshot: ManagerConversationResponse = serde_json::from_str(&get_body)?;
+        let switch_block = snapshot
+            .blocks
+            .iter()
+            .find_map(|block| match &block.payload {
+                ManagerBlockPayloadDto::ModelSwitch {
+                    from_model,
+                    to_model,
+                    ..
+                } => Some((from_model.clone(), to_model.clone())),
+                _ => None,
+            })
+            .ok_or("expected ModelSwitch block in history")?;
+        assert_eq!(
+            switch_block,
+            (
+                Some(String::from("Pi Alpha Display")),
+                String::from("Pi Beta Renamed"),
+            )
+        );
+
+        fx.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allowlist_prefers_consent_error_for_unconsented_harness() -> Result<(), Box<dyn Error>>
+    {
+        use beamshift_contracts::{
+            ApiErrorResponse, MessageDeliveryMode, SendManagerMessageRequest,
+        };
+        use beamshift_core::ledger::ReasoningEffort;
+        use beamshift_core::model_curation::ModelCurationStore;
+
+        let fx = SessionRouteFixture::new("bs-mgr-curation-consent").await?;
+        let cc = HarnessId::parse("cc")?;
+        assert!(fx.store.replace_harness_models_if_allowed(
+            &cc,
+            CatalogWriteGate::Unconditional,
+            &[CatalogModel {
+                harness: cc.clone(),
+                id: String::from("claude-opus-4-6"),
+                name: String::from("Claude Opus 4.6"),
+                provider: None,
+                context: None,
+                default_effort: ReasoningEffort::High,
+                supported_efforts: vec![ReasoningEffort::High],
+            }],
+        )?);
+        let strict = fx.store.set_model_curation_enforce_allowlist(true)?;
+        assert!(strict.enforce_allowlist);
+
+        let (project, _) = fx.create_managed_project("proj-consent", "main")?;
+        let send_path = format!("/api/projects/{}/manager/messages", project.id.as_str());
+        let unconsented_body = serde_json::to_string(&SendManagerMessageRequest {
+            conversation_id: None,
+            content: String::from("use revoked cc model"),
+            attachment_ids: Vec::new(),
+            harness: None,
+            model: Some(String::from("claude-opus-4-6")),
+            reasoning_effort: None,
+            delivery_mode: MessageDeliveryMode::Queue,
+            draft_target_id: None,
+            draft_revision: None,
+        })?;
+        let (consent_status, consent_resp) = fx
+            .request("POST", &send_path, Some(&unconsented_body))
+            .await?;
+        assert_eq!(consent_status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_str::<ApiErrorResponse>(&consent_resp)?.code,
+            "harness_consent_required"
+        );
 
         fx.finish().await;
         Ok(())

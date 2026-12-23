@@ -34,7 +34,11 @@ use tracing::error;
 use crate::auth::AuthenticatedSession;
 use crate::bus::ChangeHub;
 use crate::harness_policy::HarnessPolicy;
-use crate::manager_conversation::{SelectionOverride, resolve_project_conversation_config};
+use crate::manager_conversation::{
+    SelectionOverride, ensure_existing_config_allowed, load_allowed_catalog_models,
+    resolve_project_conversation_config,
+};
+use crate::manager_records::active_conversation_config;
 use crate::routes::ServerContext;
 
 pub use error::SchedulesApiError;
@@ -201,6 +205,18 @@ fn resolve_schedule_owner_and_action(
         } => {
             let cid = ConversationId::new(conversation_id);
             ensure_conversation_in_project(store, &project_id, cid)?;
+            let blocks = store
+                .list_blocks(cid)
+                .map_err(SchedulesApiError::from_store)?;
+            if let Some(active_cfg) = active_conversation_config(&blocks) {
+                let loaded = load_allowed_catalog_models(store, harnesses)
+                    .map_err(SchedulesApiError::from_service)?;
+                let catalog = loaded.as_ref(harnesses);
+                drop(
+                    ensure_existing_config_allowed(&catalog, &active_cfg)
+                        .map_err(SchedulesApiError::from_service)?,
+                );
+            }
             Ok((
                 ScheduleOwner::Conversation {
                     project_id,

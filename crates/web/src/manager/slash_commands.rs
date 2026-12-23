@@ -723,6 +723,8 @@ mod tests {
             ],
             models: Vec::new(),
             discovering_harnesses: Vec::new(),
+            enforce_allowlist: false,
+            disabled_models: Vec::new(),
         };
         let snapshot = make_snapshot(&cc, live_cc.clone());
 

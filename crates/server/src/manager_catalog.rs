@@ -4,25 +4,48 @@ use std::error::Error;
 use std::fmt;
 
 use beamshift_contracts::{
-    CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, HarnessId, ManagerCatalogResponse,
-    ManagerModelDto, ReasoningEffortLevel, normalize_custom_model_slug,
+    CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, DisabledCatalogModelDto, HarnessId,
+    ManagerCatalogResponse, ManagerModelDto, ReasoningEffortLevel, normalize_custom_model_slug,
 };
 use beamshift_core::ledger::{BlockPayload, NewBlock, ReasoningEffort};
 use beamshift_core::manager_catalog::{CatalogCommand, CatalogModel, ManagerCatalogStore};
 use beamshift_core::model_curation::{
-    ModelCurationConfig, ModelCurationStore, apply_model_curation,
+    ModelCurationConfig, ModelCurationStore, apply_model_curation, apply_model_display_metadata,
 };
 use beamshift_store::{SqliteStore, StoreError};
 
 use crate::harness_policy::HarnessPolicy;
 
-pub fn load_effective_catalog_models(
-    store: &SqliteStore,
-) -> Result<(Vec<CatalogModel>, ModelCurationConfig), StoreError> {
+#[derive(Debug, Clone)]
+pub struct CatalogCurationData {
+    pub discovered: Vec<CatalogModel>,
+    pub effective: Vec<CatalogModel>,
+    pub curation: ModelCurationConfig,
+}
+
+pub fn load_catalog_curation_data(store: &SqliteStore) -> Result<CatalogCurationData, StoreError> {
     let discovered = store.list_catalog_models()?;
     let curation = store.get_model_curation_config()?;
     let effective = apply_model_curation(&discovered, &curation);
-    Ok((effective, curation))
+    Ok(CatalogCurationData {
+        discovered,
+        effective,
+        curation,
+    })
+}
+
+pub fn load_display_catalog_models(store: &SqliteStore) -> Result<Vec<CatalogModel>, StoreError> {
+    let discovered = store.list_catalog_models()?;
+    let curation = store.get_model_curation_config()?;
+    Ok(apply_model_display_metadata(&discovered, &curation))
+}
+
+#[derive(Clone, Copy)]
+pub struct CatalogSelectionContext<'a> {
+    pub harnesses: &'a HarnessPolicy,
+    pub models: &'a [CatalogModel],
+    pub uncurated_models: &'a [CatalogModel],
+    pub curation: &'a ModelCurationConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +72,7 @@ pub fn filter_allowed_models(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogSelectionError {
     CatalogUnavailable,
+    AllowlistEmpty,
     UnknownHarness,
     UnknownModel,
     InvalidModel,
@@ -62,6 +86,7 @@ impl CatalogSelectionError {
     pub const fn api_code(self) -> &'static str {
         match self {
             Self::CatalogUnavailable => "catalog_unavailable",
+            Self::AllowlistEmpty => "allowlist_empty",
             Self::UnknownHarness => "unknown_harness",
             Self::UnknownModel => "unknown_model",
             Self::InvalidModel => "invalid_model",
@@ -76,6 +101,9 @@ impl CatalogSelectionError {
         match self {
             Self::CatalogUnavailable => {
                 "No manager models are available yet. Start a VM or refresh the model catalog."
+            }
+            Self::AllowlistEmpty => {
+                "All models are hidden by the Models allowlist policy. Enable at least one model in Settings > Models."
             }
             Self::UnknownHarness => "Unknown manager harness.",
             Self::UnknownModel => "Unknown manager model.",
@@ -95,6 +123,7 @@ impl fmt::Display for CatalogSelectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
             Self::CatalogUnavailable => "manager model catalog is unavailable",
+            Self::AllowlistEmpty => "all models are hidden by the Models allowlist policy",
             Self::UnknownHarness => "unknown manager harness",
             Self::UnknownModel => "unknown manager model",
             Self::InvalidModel => "invalid manager model identifier",
@@ -143,9 +172,19 @@ pub fn catalog_response(
     harnesses: &HarnessPolicy,
     allowed: &[HarnessId],
     models: &[CatalogModel],
+    curation: &ModelCurationConfig,
     commands: &[CatalogCommand],
     discovering_harnesses: Vec<HarnessId>,
 ) -> ManagerCatalogResponse {
+    let disabled_models = curation
+        .entries
+        .iter()
+        .filter(|entry| entry.enabled == Some(false) && allowed.contains(&entry.harness))
+        .map(|entry| DisabledCatalogModelDto {
+            harness: entry.harness.clone(),
+            id: entry.model_id.clone(),
+        })
+        .collect();
     ManagerCatalogResponse {
         harnesses: harnesses.manager_harness_dtos(allowed, commands),
         models: models
@@ -166,6 +205,8 @@ pub fn catalog_response(
             })
             .collect(),
         discovering_harnesses,
+        enforce_allowlist: curation.enforce_allowlist,
+        disabled_models,
     }
 }
 
@@ -237,48 +278,75 @@ fn custom_model_spec(
     }
 }
 
+fn empty_catalog_error(
+    ctx: &CatalogSelectionContext<'_>,
+    harness: Option<&HarnessId>,
+) -> CatalogSelectionError {
+    if ctx.curation.enforce_allowlist {
+        return CatalogSelectionError::AllowlistEmpty;
+    }
+    let had_discovered = match harness {
+        Some(harness_id) => ctx
+            .uncurated_models
+            .iter()
+            .any(|model| model.harness == *harness_id),
+        None => !ctx.uncurated_models.is_empty(),
+    };
+    if had_discovered {
+        CatalogSelectionError::ModelNotAllowed
+    } else {
+        CatalogSelectionError::CatalogUnavailable
+    }
+}
+
 fn resolve_model_spec(
-    models: &[CatalogModel],
-    curation: &ModelCurationConfig,
+    ctx: &CatalogSelectionContext<'_>,
     harness: Option<&HarnessId>,
     raw_model: &str,
 ) -> Result<ResolvedModelSpec, CatalogSelectionError> {
     if let Some(harness_id) = harness {
         let slug =
             normalize_custom_model_slug(raw_model).ok_or(CatalogSelectionError::InvalidModel)?;
-        if let Some(found) = models
+        if let Some(found) = ctx
+            .models
             .iter()
             .find(|spec| spec.harness == *harness_id && spec.id == slug)
         {
             return Ok(ResolvedModelSpec::from_catalog(found));
         }
-        if curation.enforce_allowlist || curation.is_explicitly_disabled(harness_id, slug) {
+        if ctx.curation.is_explicitly_disabled(harness_id, slug) {
             return Err(CatalogSelectionError::ModelNotAllowed);
         }
-        Ok(custom_model_spec(models, harness_id, slug))
+        if ctx.curation.enforce_allowlist && !ctx.curation.is_explicitly_enabled(harness_id, slug) {
+            return Err(CatalogSelectionError::ModelNotAllowed);
+        }
+        let effort_source = if ctx
+            .uncurated_models
+            .iter()
+            .any(|spec| spec.harness == *harness_id)
+        {
+            ctx.uncurated_models
+        } else {
+            ctx.models
+        };
+        Ok(custom_model_spec(effort_source, harness_id, slug))
     } else {
-        if models.is_empty() {
+        if ctx.models.is_empty() {
             if let Some(slug) = normalize_custom_model_slug(raw_model)
-                && (curation.enforce_allowlist
-                    || curation
-                        .entries
-                        .iter()
-                        .any(|entry| !entry.enabled && entry.model_id == slug))
+                && (ctx.curation.enforce_allowlist
+                    || ctx.curation.has_explicitly_disabled_model_id(slug))
             {
                 return Err(CatalogSelectionError::ModelNotAllowed);
             }
-            return Err(CatalogSelectionError::CatalogUnavailable);
+            return Err(empty_catalog_error(ctx, None));
         }
         let slug =
             normalize_custom_model_slug(raw_model).ok_or(CatalogSelectionError::UnknownModel)?;
-        match find_model(models, None, slug) {
+        match find_model(ctx.models, None, slug) {
             Ok(found) => Ok(ResolvedModelSpec::from_catalog(found)),
             Err(_) => {
-                if curation.enforce_allowlist
-                    || curation
-                        .entries
-                        .iter()
-                        .any(|entry| !entry.enabled && entry.model_id == slug)
+                if ctx.curation.enforce_allowlist
+                    || ctx.curation.has_explicitly_disabled_model_id(slug)
                 {
                     Err(CatalogSelectionError::ModelNotAllowed)
                 } else {
@@ -290,21 +358,17 @@ fn resolve_model_spec(
 }
 
 fn resolve_existing_spec(
-    harnesses: &HarnessPolicy,
-    models: &[CatalogModel],
-    curation: &ModelCurationConfig,
+    ctx: &CatalogSelectionContext<'_>,
     current: &ConversationConfig,
 ) -> Result<ResolvedModelSpec, CatalogSelectionError> {
-    if !harnesses.is_registered(&current.harness) {
+    if !ctx.harnesses.is_registered(&current.harness) {
         return Err(CatalogSelectionError::UnknownHarness);
     }
-    resolve_model_spec(models, curation, Some(&current.harness), &current.model)
+    resolve_model_spec(ctx, Some(&current.harness), &current.model)
 }
 
 pub fn validate_selection(
-    harnesses: &HarnessPolicy,
-    models: &[CatalogModel],
-    curation: &ModelCurationConfig,
+    ctx: &CatalogSelectionContext<'_>,
     harness: Option<&HarnessId>,
     model: Option<&str>,
     reasoning_effort: Option<ReasoningEffortLevel>,
@@ -313,13 +377,13 @@ pub fn validate_selection(
         return Ok(());
     }
     if let Some(harness_id) = harness
-        && !harnesses.is_registered(harness_id)
+        && !ctx.harnesses.is_registered(harness_id)
     {
         return Err(CatalogSelectionError::UnknownHarness);
     }
 
     let selected_model = match model {
-        Some(model_id) => Some(resolve_model_spec(models, curation, harness, model_id)?),
+        Some(model_id) => Some(resolve_model_spec(ctx, harness, model_id)?),
         None => None,
     };
 
@@ -335,42 +399,38 @@ pub fn validate_selection(
     Ok(())
 }
 
+pub fn validate_existing_config(
+    ctx: &CatalogSelectionContext<'_>,
+    existing: &ConversationConfig,
+) -> Result<ConversationConfig, CatalogSelectionError> {
+    resolve_config(ctx, Some(existing), None, None, None)
+}
+
 pub fn resolve_config(
-    harnesses: &HarnessPolicy,
-    models: &[CatalogModel],
-    curation: &ModelCurationConfig,
+    ctx: &CatalogSelectionContext<'_>,
     existing: Option<&ConversationConfig>,
     harness: Option<&HarnessId>,
     model: Option<&str>,
     reasoning_effort: Option<ReasoningEffortLevel>,
 ) -> Result<ConversationConfig, CatalogSelectionError> {
-    validate_selection(
-        harnesses,
-        models,
-        curation,
-        harness,
-        model,
-        reasoning_effort,
-    )?;
+    validate_selection(ctx, harness, model, reasoning_effort)?;
     let spec = match (model, harness) {
-        (Some(model_id), req_harness) => {
-            resolve_model_spec(models, curation, req_harness, model_id)?
-        }
+        (Some(model_id), req_harness) => resolve_model_spec(ctx, req_harness, model_id)?,
         (None, Some(harness_id)) => existing
             .filter(|current| current.harness == *harness_id)
-            .and_then(|current| {
-                resolve_model_spec(models, curation, Some(harness_id), &current.model).ok()
-            })
+            .and_then(|current| resolve_model_spec(ctx, Some(harness_id), &current.model).ok())
             .or_else(|| {
-                default_model_for_harness(models, harness_id).map(ResolvedModelSpec::from_catalog)
+                default_model_for_harness(ctx.models, harness_id)
+                    .map(ResolvedModelSpec::from_catalog)
             })
-            .ok_or(CatalogSelectionError::CatalogUnavailable)?,
+            .ok_or_else(|| empty_catalog_error(ctx, Some(harness_id)))?,
         (None, None) => match existing {
-            Some(current) => resolve_existing_spec(harnesses, models, curation, current)?,
-            None => models
+            Some(current) => resolve_existing_spec(ctx, current)?,
+            None => ctx
+                .models
                 .first()
                 .map(ResolvedModelSpec::from_catalog)
-                .ok_or(CatalogSelectionError::CatalogUnavailable)?,
+                .ok_or_else(|| empty_catalog_error(ctx, None))?,
         },
     };
     let effort = match reasoning_effort {
@@ -440,10 +500,24 @@ mod tests {
     use beamshift_harness::HarnessLayerError;
 
     use super::{
-        CatalogSelectionError, ConversationConfig, resolve_config, validate_selection,
-        wire_to_effort,
+        CatalogSelectionContext, CatalogSelectionError, ConversationConfig, resolve_config,
+        validate_selection, wire_to_effort,
     };
     use crate::harness_policy::test_support::test_harness_policy;
+
+    fn selection_ctx<'a>(
+        harnesses: &'a crate::harness_policy::HarnessPolicy,
+        models: &'a [CatalogModel],
+        uncurated_models: &'a [CatalogModel],
+        curation: &'a ModelCurationConfig,
+    ) -> CatalogSelectionContext<'a> {
+        CatalogSelectionContext {
+            harnesses,
+            models,
+            uncurated_models,
+            curation,
+        }
+    }
 
     #[derive(Debug)]
     enum CatalogTestError {
@@ -516,15 +590,8 @@ mod tests {
         let custom_slug = "deepseek/deepseek-v4.1-flash-1214";
 
         let default_curation = ModelCurationConfig::default();
-        let empty_resolved = resolve_config(
-            &harnesses,
-            &[],
-            &default_curation,
-            None,
-            Some(&cc),
-            Some(custom_slug),
-            None,
-        )?;
+        let empty_ctx = selection_ctx(&harnesses, &[], &[], &default_curation);
+        let empty_resolved = resolve_config(&empty_ctx, None, Some(&cc), Some(custom_slug), None)?;
         assert_eq!(
             empty_resolved,
             ConversationConfig {
@@ -536,9 +603,7 @@ mod tests {
 
         for &effort in CUSTOM_MODEL_FALLBACK_EFFORTS {
             let resolved = resolve_config(
-                &harnesses,
-                &[],
-                &default_curation,
+                &empty_ctx,
                 None,
                 Some(&cc),
                 Some("  openai/gpt-5:free  "),
@@ -574,15 +639,8 @@ mod tests {
             ),
         ];
 
-        let cross_harness = resolve_config(
-            &harnesses,
-            &models,
-            &default_curation,
-            None,
-            Some(&cc),
-            Some(custom_slug),
-            None,
-        )?;
+        let ctx = selection_ctx(&harnesses, &models, &models, &default_curation);
+        let cross_harness = resolve_config(&ctx, None, Some(&cc), Some(custom_slug), None)?;
         assert_eq!(
             cross_harness,
             ConversationConfig {
@@ -593,9 +651,7 @@ mod tests {
         );
 
         let union_effort = resolve_config(
-            &harnesses,
-            &models,
-            &default_curation,
+            &ctx,
             None,
             Some(&cc),
             Some(custom_slug),
@@ -605,9 +661,7 @@ mod tests {
 
         assert_eq!(
             resolve_config(
-                &harnesses,
-                &models,
-                &default_curation,
+                &ctx,
                 None,
                 Some(&cc),
                 Some(custom_slug),
@@ -649,10 +703,9 @@ mod tests {
         };
 
         let default_curation = ModelCurationConfig::default();
+        let ctx = selection_ctx(&harnesses, &models, &models, &default_curation);
         let effort_update = resolve_config(
-            &harnesses,
-            &models,
-            &default_curation,
+            &ctx,
             Some(&existing),
             None,
             None,
@@ -667,21 +720,12 @@ mod tests {
             }
         );
 
-        let same_harness = resolve_config(
-            &harnesses,
-            &models,
-            &default_curation,
-            Some(&existing),
-            Some(&cc),
-            None,
-            None,
-        )?;
+        let same_harness = resolve_config(&ctx, Some(&existing), Some(&cc), None, None)?;
         assert_eq!(same_harness, existing);
 
+        let empty_ctx = selection_ctx(&harnesses, &[], &[], &default_curation);
         let same_with_empty_catalog = resolve_config(
-            &harnesses,
-            &[],
-            &default_curation,
+            &empty_ctx,
             Some(&existing),
             None,
             None,
@@ -696,15 +740,7 @@ mod tests {
             }
         );
 
-        let switched_harness = resolve_config(
-            &harnesses,
-            &models,
-            &default_curation,
-            Some(&existing),
-            Some(&pi),
-            None,
-            None,
-        )?;
+        let switched_harness = resolve_config(&ctx, Some(&existing), Some(&pi), None, None)?;
         assert_eq!(
             switched_harness,
             ConversationConfig {
@@ -730,6 +766,7 @@ mod tests {
         )];
 
         let default_curation = ModelCurationConfig::default();
+        let ctx = selection_ctx(&harnesses, &models, &models, &default_curation);
         for invalid in [
             "",
             "   ",
@@ -741,35 +778,18 @@ mod tests {
             "bad\0slug",
         ] {
             assert_eq!(
-                validate_selection(
-                    &harnesses,
-                    &models,
-                    &default_curation,
-                    Some(&cc),
-                    Some(invalid),
-                    None
-                ),
+                validate_selection(&ctx, Some(&cc), Some(invalid), None),
                 Err(CatalogSelectionError::InvalidModel)
             );
             assert_eq!(
-                resolve_config(
-                    &harnesses,
-                    &models,
-                    &default_curation,
-                    None,
-                    Some(&cc),
-                    Some(invalid),
-                    None
-                ),
+                resolve_config(&ctx, None, Some(&cc), Some(invalid), None),
                 Err(CatalogSelectionError::InvalidModel)
             );
         }
 
         assert_eq!(
             resolve_config(
-                &harnesses,
-                &models,
-                &default_curation,
+                &ctx,
                 None,
                 None,
                 Some("deepseek/deepseek-v4.1-flash-1214"),
@@ -777,11 +797,10 @@ mod tests {
             ),
             Err(CatalogSelectionError::UnknownModel)
         );
+        let empty_ctx = selection_ctx(&harnesses, &[], &[], &default_curation);
         assert_eq!(
             resolve_config(
-                &harnesses,
-                &[],
-                &default_curation,
+                &empty_ctx,
                 None,
                 None,
                 Some("deepseek/deepseek-v4.1-flash-1214"),
@@ -791,9 +810,7 @@ mod tests {
         );
         assert_eq!(
             resolve_config(
-                &harnesses,
-                &models,
-                &default_curation,
+                &ctx,
                 None,
                 Some(&unknown),
                 Some("deepseek/deepseek-v4.1-flash-1214"),
@@ -805,22 +822,32 @@ mod tests {
     }
 
     #[test]
-    fn curation_rejects_disabled_models_and_enforces_allowlist() -> Result<(), CatalogTestError> {
+    fn curation_rejects_disabled_models_and_uses_uncurated_efforts() -> Result<(), CatalogTestError>
+    {
         let harnesses = test_harness_policy()?;
         let cc = HarnessId::parse("cc")?;
-        let allowed_models = vec![make_model(
-            &cc,
-            "claude-opus-4-6",
-            ReasoningEffort::High,
-            vec![ReasoningEffort::Medium, ReasoningEffort::High],
-        )];
+        let discovered = vec![
+            make_model(
+                &cc,
+                "claude-opus-4-6",
+                ReasoningEffort::High,
+                vec![ReasoningEffort::Medium, ReasoningEffort::High],
+            ),
+            make_model(
+                &cc,
+                "claude-sonnet-4-6",
+                ReasoningEffort::High,
+                vec![ReasoningEffort::High, ReasoningEffort::Maximum],
+            ),
+        ];
+        let allowed_models = vec![discovered[0].clone()];
         let disabled_curation = ModelCurationConfig {
             enforce_allowlist: false,
             entries: vec![ModelCurationEntry {
                 harness: cc.clone(),
                 model_id: String::from("claude-sonnet-4-6"),
                 source: ModelCurationSource::DiscoveredOverride,
-                enabled: false,
+                enabled: Some(false),
                 display_name: None,
                 provider: None,
                 context: None,
@@ -829,39 +856,48 @@ mod tests {
                 updated_at: 100,
             }],
         };
+        let disabled_ctx =
+            selection_ctx(&harnesses, &allowed_models, &discovered, &disabled_curation);
 
         assert_eq!(
             resolve_config(
-                &harnesses,
-                &allowed_models,
-                &disabled_curation,
+                &disabled_ctx,
                 None,
                 Some(&cc),
                 Some("claude-sonnet-4-6"),
-                None,
+                None
             ),
             Err(CatalogSelectionError::ModelNotAllowed)
         );
-        assert!(
-            resolve_config(
-                &harnesses,
-                &allowed_models,
-                &disabled_curation,
-                None,
-                Some(&cc),
-                Some("arbitrary/custom-slug"),
-                None,
-            )
-            .is_ok()
-        );
+        let custom_max = resolve_config(
+            &disabled_ctx,
+            None,
+            Some(&cc),
+            Some("arbitrary/custom-slug"),
+            Some(ReasoningEffortLevel::Maximum),
+        )?;
+        assert_eq!(custom_max.reasoning_effort, ReasoningEffort::Maximum);
+        Ok(())
+    }
 
+    #[test]
+    fn curation_enforces_allowlist_and_distinguishes_allowlist_empty()
+    -> Result<(), CatalogTestError> {
+        let harnesses = test_harness_policy()?;
+        let cc = HarnessId::parse("cc")?;
+        let discovered = vec![make_model(
+            &cc,
+            "claude-opus-4-6",
+            ReasoningEffort::High,
+            vec![ReasoningEffort::Medium, ReasoningEffort::High],
+        )];
         let allowlist_curation = ModelCurationConfig {
             enforce_allowlist: true,
             entries: vec![ModelCurationEntry {
                 harness: cc.clone(),
                 model_id: String::from("claude-opus-4-6"),
                 source: ModelCurationSource::DiscoveredOverride,
-                enabled: true,
+                enabled: Some(true),
                 display_name: None,
                 provider: None,
                 context: None,
@@ -870,35 +906,48 @@ mod tests {
                 updated_at: 100,
             }],
         };
+        let allowlist_ctx =
+            selection_ctx(&harnesses, &discovered, &discovered, &allowlist_curation);
         assert!(
             resolve_config(
-                &harnesses,
-                &allowed_models,
-                &allowlist_curation,
+                &allowlist_ctx,
                 None,
                 Some(&cc),
                 Some("claude-opus-4-6"),
-                None,
+                None
             )
             .is_ok()
         );
         assert_eq!(
             resolve_config(
-                &harnesses,
-                &allowed_models,
-                &allowlist_curation,
+                &allowlist_ctx,
                 None,
                 Some(&cc),
                 Some("arbitrary/custom-slug"),
-                None,
+                None
             ),
             Err(CatalogSelectionError::ModelNotAllowed)
+        );
+
+        let empty_allowlist = ModelCurationConfig {
+            enforce_allowlist: true,
+            entries: Vec::new(),
+        };
+        let empty_allowlist_ctx = selection_ctx(&harnesses, &[], &discovered, &empty_allowlist);
+        assert_eq!(
+            resolve_config(&empty_allowlist_ctx, None, None, None, None),
+            Err(CatalogSelectionError::AllowlistEmpty)
+        );
+        assert_eq!(
+            resolve_config(&empty_allowlist_ctx, None, Some(&cc), None, None),
+            Err(CatalogSelectionError::AllowlistEmpty)
         );
         Ok(())
     }
 
     #[test]
-    fn catalog_response_forwards_optional_provider() -> Result<(), CatalogTestError> {
+    fn catalog_response_forwards_optional_provider_and_curation_flags()
+    -> Result<(), CatalogTestError> {
         let harnesses = test_harness_policy()?;
         let pi = HarnessId::parse("pi")?;
         let mut with_provider = make_model(
@@ -914,16 +963,35 @@ mod tests {
             ReasoningEffort::Medium,
             vec![ReasoningEffort::Medium],
         );
+        let curation = ModelCurationConfig {
+            enforce_allowlist: true,
+            entries: vec![ModelCurationEntry {
+                harness: pi.clone(),
+                model_id: String::from("hidden-model"),
+                source: ModelCurationSource::DiscoveredOverride,
+                enabled: Some(false),
+                display_name: None,
+                provider: None,
+                context: None,
+                default_effort: None,
+                supported_efforts: Vec::new(),
+                updated_at: 100,
+            }],
+        };
         let response = super::catalog_response(
             &harnesses,
             std::slice::from_ref(&pi),
             &[with_provider, without_provider],
+            &curation,
             &[],
             Vec::new(),
         );
         assert_eq!(response.models.len(), 2);
         assert_eq!(response.models[0].provider.as_deref(), Some("openrouter"));
         assert_eq!(response.models[1].provider, None);
+        assert!(response.enforce_allowlist);
+        assert!(response.is_model_disabled(&pi, "hidden-model"));
+        assert!(!response.is_model_disabled(&pi, "standalone"));
         Ok(())
     }
 }

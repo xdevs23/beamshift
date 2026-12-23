@@ -1090,6 +1090,11 @@ fn resolve_active_model(
     }) {
         return Some(found);
     }
+    if catalog.is_some_and(|cat| {
+        cat.enforce_allowlist || cat.is_model_disabled(wanted_harness, trimmed_id)
+    }) {
+        return None;
+    }
     normalize_custom_model_slug(selected_model_id)
         .map(|slug| custom_model_dto(catalog, wanted_harness, slug))
 }
@@ -2093,6 +2098,8 @@ mod tests {
                 ],
             }],
             discovering_harnesses: Vec::new(),
+            enforce_allowlist: false,
+            disabled_models: Vec::new(),
         };
 
         let custom = resolve_active_model(

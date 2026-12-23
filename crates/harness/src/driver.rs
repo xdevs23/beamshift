@@ -193,6 +193,8 @@ impl Error for DriverError {
 pub struct HarnessModel {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(default)]
     pub context: Option<String>,
     pub default_effort: ReasoningEffortLevel,

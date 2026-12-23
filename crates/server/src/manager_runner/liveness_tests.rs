@@ -715,6 +715,7 @@ async fn prepare_fork_session_copy_skips_parent_with_background_work()
         id: String::from("pi-model"),
         name: String::from("Pi Model"),
         harness: pi.clone(),
+        provider: None,
         context: None,
         default_effort: beamshift_core::ledger::ReasoningEffort::Medium,
         supported_efforts: vec![beamshift_core::ledger::ReasoningEffort::Medium],

@@ -570,6 +570,7 @@ fn override_options_enforce_consent_and_derive_default_model_efforts()
                 id: String::from("pi-default"),
                 name: String::from("Pi Default"),
                 harness: pi.clone(),
+                provider: None,
                 context: None,
                 default_effort: ReasoningEffortLevel::Medium,
                 supported_efforts: vec![
@@ -582,6 +583,7 @@ fn override_options_enforce_consent_and_derive_default_model_efforts()
                 id: String::from("cc-locked"),
                 name: String::from("CC Locked"),
                 harness: cc.clone(),
+                provider: None,
                 context: None,
                 default_effort: ReasoningEffortLevel::High,
                 supported_efforts: vec![ReasoningEffortLevel::High, ReasoningEffortLevel::Maximum],
@@ -590,6 +592,7 @@ fn override_options_enforce_consent_and_derive_default_model_efforts()
                 id: String::from("agy-disallowed"),
                 name: String::from("AGY Disallowed"),
                 harness: agy,
+                provider: None,
                 context: None,
                 default_effort: ReasoningEffortLevel::High,
                 supported_efforts: vec![ReasoningEffortLevel::High],

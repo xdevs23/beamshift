@@ -277,6 +277,7 @@ impl TestServer {
                 harness: pi.clone(),
                 id: String::from("pi-pro"),
                 name: String::from("Pi Pro"),
+                provider: None,
                 context: None,
                 default_effort: ReasoningEffort::Medium,
                 supported_efforts: vec![ReasoningEffort::Low, ReasoningEffort::Medium],

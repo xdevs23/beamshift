@@ -133,6 +133,7 @@ pub fn catalog_response(
                 id: model.id.clone(),
                 name: model.name.clone(),
                 harness: model.harness.clone(),
+                provider: model.provider.clone(),
                 context: model.context.clone(),
                 default_effort: effort_to_wire(model.default_effort),
                 supported_efforts: model
@@ -434,6 +435,7 @@ mod tests {
             harness: harness.clone(),
             id: id.to_owned(),
             name: id.to_owned(),
+            provider: None,
             context: None,
             default_effort,
             supported_efforts,
@@ -691,6 +693,36 @@ mod tests {
             ),
             Err(CatalogSelectionError::UnknownHarness)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_response_forwards_optional_provider() -> Result<(), CatalogTestError> {
+        let harnesses = test_harness_policy()?;
+        let pi = HarnessId::parse("pi")?;
+        let mut with_provider = make_model(
+            &pi,
+            "openrouter/minimax/minimax-m2.5",
+            ReasoningEffort::High,
+            vec![ReasoningEffort::High],
+        );
+        with_provider.provider = Some(String::from("openrouter"));
+        let without_provider = make_model(
+            &pi,
+            "standalone",
+            ReasoningEffort::Medium,
+            vec![ReasoningEffort::Medium],
+        );
+        let response = super::catalog_response(
+            &harnesses,
+            std::slice::from_ref(&pi),
+            &[with_provider, without_provider],
+            &[],
+            Vec::new(),
+        );
+        assert_eq!(response.models.len(), 2);
+        assert_eq!(response.models[0].provider.as_deref(), Some("openrouter"));
+        assert_eq!(response.models[1].provider, None);
         Ok(())
     }
 }

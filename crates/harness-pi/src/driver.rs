@@ -541,6 +541,11 @@ async fn wait_pi_response(
     }
 }
 
+fn non_empty_trimmed(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
 async fn discover_pi(program: OsString) -> Result<HarnessDiscovery, DriverError> {
     let mut command = Command::new(program);
     let configured = command.args([
@@ -596,10 +601,10 @@ async fn discover_pi(program: OsString) -> Result<HarnessDiscovery, DriverError>
         .into_iter()
         .map(|entry| {
             let (supported_efforts, default_effort) = derive_pi_efforts(&entry);
-            let full_id = if entry.provider.is_empty() {
-                entry.id.clone()
-            } else {
-                format!("{}/{}", entry.provider, entry.id)
+            let provider = non_empty_trimmed(&entry.provider).map(str::to_owned);
+            let full_id = match provider.as_deref() {
+                Some(provider) => format!("{provider}/{}", entry.id),
+                None => entry.id.clone(),
             };
             let name = if entry.name.is_empty() {
                 entry.id
@@ -610,6 +615,7 @@ async fn discover_pi(program: OsString) -> Result<HarnessDiscovery, DriverError>
             HarnessModel {
                 id: full_id,
                 name,
+                provider,
                 context,
                 default_effort,
                 supported_efforts,
@@ -2284,7 +2290,46 @@ done
 
         let discovery = super::discover_pi(script.into_os_string()).await?;
         assert_eq!(discovery.models.len(), 1);
+        assert_eq!(discovery.models[0].id, "demo/m1");
+        assert_eq!(discovery.models[0].provider.as_deref(), Some("demo"));
         assert_eq!(discovery.commands, None);
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pi_discovery_populates_trimmed_provider_and_omits_blank_provider()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("beamshift-pi-provider-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let script = dir.join("fake-pi");
+        write_executable_test_script(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_available_models"'*)
+      printf '%s\n' '{"type":"response","id":"discover-1","success":true,"data":{"models":[{"id":"minimax/minimax-m2.5","name":"MiniMax M2.5","provider":" openrouter ","reasoning":true,"contextWindow":1000000},{"id":"MiniMax-M2.5","name":"MiniMax M2.5","provider":"minimax","reasoning":true,"contextWindow":1000000},{"id":"local-empty","name":"Local Empty","provider":"","reasoning":false,"contextWindow":64000},{"id":"local-blank","name":"Local Blank","provider":"   ","reasoning":false,"contextWindow":64000}]}}'
+      ;;
+    *'"type":"get_commands"'*)
+      printf '%s\n' '{"type":"response","id":"commands-2","success":true,"data":{"commands":[]}}'
+      ;;
+  esac
+done
+"#,
+        )?;
+
+        let discovery = super::discover_pi(script.into_os_string()).await?;
+        assert_eq!(discovery.models.len(), 4);
+        assert_eq!(discovery.models[0].id, "openrouter/minimax/minimax-m2.5");
+        assert_eq!(discovery.models[0].provider.as_deref(), Some("openrouter"));
+        assert_eq!(discovery.models[1].id, "minimax/MiniMax-M2.5");
+        assert_eq!(discovery.models[1].provider.as_deref(), Some("minimax"));
+        assert_eq!(discovery.models[2].id, "local-empty");
+        assert_eq!(discovery.models[2].provider, None);
+        assert_eq!(discovery.models[3].id, "local-blank");
+        assert_eq!(discovery.models[3].provider, None);
 
         fs::remove_dir_all(&dir)?;
         Ok(())

@@ -316,7 +316,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(44));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(45));
         assert_eq!(store.get_title_generation_override()?, None);
 
         let override_target = TitleGenerationOverride {

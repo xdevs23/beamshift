@@ -393,7 +393,17 @@ fn ModelOverrideFields(
                         key=|m| format!("{}:{}", m.harness, m.id)
                         let:model
                     >
-                        <option value=model.id.clone()>{model.name}</option>
+                        <option value=model.id.clone()>
+                            {match model
+                                .provider
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                            {
+                                Some(provider) => format!("{} ({provider})", model.name),
+                                None => model.name,
+                            }}
+                        </option>
                     </For>
                 </select>
                 <select

@@ -107,6 +107,7 @@ async fn discover_protocol_harnesses(
                     id: model.id,
                     name: model.name,
                     harness: id.clone(),
+                    provider: model.provider,
                     context: model.context,
                     default_effort: model.default_effort,
                     supported_efforts: model.supported_efforts,
@@ -899,6 +900,7 @@ mod tests {
                     models: vec![HarnessModel {
                         id: format!("{}-default", descriptor.id),
                         name: descriptor.display_name.to_owned(),
+                        provider: None,
                         context: Some(String::from("200K")),
                         default_effort: ReasoningEffortLevel::High,
                         supported_efforts: vec![

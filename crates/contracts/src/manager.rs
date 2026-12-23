@@ -1044,6 +1044,8 @@ pub struct ManagerModelDto {
     pub id: String,
     pub name: String,
     pub harness: HarnessId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(default)]
     pub context: Option<String>,
     pub default_effort: ReasoningEffortLevel,

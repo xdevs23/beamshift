@@ -12,6 +12,7 @@ fn sample_catalog_model(harness: &HarnessId, id: &str, name: &str) -> ManagerMod
         id: id.to_owned(),
         name: name.to_owned(),
         harness: harness.clone(),
+        provider: None,
         context: None,
         default_effort: ReasoningEffortLevel::Medium,
         supported_efforts: vec![ReasoningEffortLevel::Low, ReasoningEffortLevel::Medium],

@@ -49,6 +49,7 @@ pub struct CatalogModel {
     pub harness: HarnessId,
     pub id: String,
     pub name: String,
+    pub provider: Option<String>,
     pub context: Option<String>,
     pub default_effort: ReasoningEffort,
     pub supported_efforts: Vec<ReasoningEffort>,

@@ -1137,6 +1137,7 @@ fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<HarnessModel> 
         models.push(HarnessModel {
             id: choice.value.clone(),
             name,
+            provider: None,
             context: None,
             default_effort,
             supported_efforts,

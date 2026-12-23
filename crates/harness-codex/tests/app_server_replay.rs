@@ -33,6 +33,7 @@ async fn replay_model_list_paginates_filters_hidden_and_orders_default_first()
             HarnessModel {
                 id: "gpt-6.1-sol".to_owned(),
                 name: "GPT-6.1-Sol".to_owned(),
+                provider: None,
                 context: None,
                 default_effort: ReasoningEffortLevel::High,
                 supported_efforts: vec![
@@ -46,6 +47,7 @@ async fn replay_model_list_paginates_filters_hidden_and_orders_default_first()
             HarnessModel {
                 id: "gpt-6-astra".to_owned(),
                 name: "GPT-6-Astra".to_owned(),
+                provider: None,
                 context: None,
                 default_effort: ReasoningEffortLevel::Low,
                 supported_efforts: vec![
@@ -59,6 +61,7 @@ async fn replay_model_list_paginates_filters_hidden_and_orders_default_first()
             HarnessModel {
                 id: "gpt-5.5".to_owned(),
                 name: "GPT-5.5".to_owned(),
+                provider: None,
                 context: None,
                 default_effort: ReasoningEffortLevel::Medium,
                 supported_efforts: vec![

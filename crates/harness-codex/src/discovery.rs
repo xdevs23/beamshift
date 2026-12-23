@@ -117,6 +117,7 @@ pub(crate) fn parse_discovered_models(models: Vec<CodexModel>) -> Vec<HarnessMod
         let model = HarnessModel {
             id,
             name,
+            provider: None,
             context: None,
             default_effort,
             supported_efforts,

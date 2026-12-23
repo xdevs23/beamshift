@@ -325,6 +325,7 @@ mod tests {
             harness: harness.clone(),
             id: id.to_owned(),
             name: id.to_owned(),
+            provider: None,
             context: None,
             default_effort: ReasoningEffort::Medium,
             supported_efforts: vec![ReasoningEffort::Medium],
@@ -486,7 +487,7 @@ mod tests {
         seed_v23_database(&dir.path.join("state.db"))?;
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(44));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(45));
 
         let cc = HarnessId::parse("cc")?;
         let codex = HarnessId::parse("codex")?;

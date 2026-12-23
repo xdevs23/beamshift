@@ -201,6 +201,7 @@ mod tests {
             harness: harness.clone(),
             id: id.to_owned(),
             name: name.to_owned(),
+            provider: None,
             context: None,
             default_effort: ReasoningEffort::High,
             supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],

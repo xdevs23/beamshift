@@ -1113,10 +1113,9 @@ fn ModelPickerRow(
                     {move || {
                         let label = harness_label.get();
                         live_model.with(|m| {
-                            match m.as_ref().and_then(|item| item.context.as_deref()) {
-                                Some(ctx) => format!("{label} · {ctx} context"),
-                                None => label,
-                            }
+                            let provider = m.as_ref().and_then(|item| item.provider.as_deref());
+                            let context = m.as_ref().and_then(|item| item.context.as_deref());
+                            model_row_subtitle(&label, provider, context)
                         })
                     }}
                 </span>
@@ -1191,6 +1190,25 @@ pub(in crate::manager) const fn model_row_class(selected: bool, highlighted: boo
     } else {
         "group w-full px-2.5 py-2 max-md:px-2 max-md:py-2 rounded-[10px] flex items-center gap-2.5 max-md:gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors"
     }
+}
+
+fn model_row_subtitle(
+    harness_label: &str,
+    provider: Option<&str>,
+    context: Option<&str>,
+) -> String {
+    let mut parts = Vec::with_capacity(3);
+    let harness_label = harness_label.trim();
+    if !harness_label.is_empty() {
+        parts.push(harness_label.to_owned());
+    }
+    if let Some(provider) = provider.map(str::trim).filter(|value| !value.is_empty()) {
+        parts.push(provider.to_owned());
+    }
+    if let Some(ctx) = context.map(str::trim).filter(|value| !value.is_empty()) {
+        parts.push(format!("{ctx} context"));
+    }
+    parts.join(" · ")
 }
 
 #[component]
@@ -1381,6 +1399,7 @@ pub(in crate::manager) fn custom_model_dto(
         id: slug.to_owned(),
         name: slug.to_owned(),
         harness: harness.clone(),
+        provider: None,
         context: None,
         default_effort,
         supported_efforts,
@@ -1570,6 +1589,10 @@ fn filter_model_sections(
                     model.name.to_lowercase().contains(&q)
                         || model.id.to_lowercase().contains(&q)
                         || model.harness.as_str().contains(&q)
+                        || model
+                            .provider
+                            .as_deref()
+                            .is_some_and(|provider| provider.to_lowercase().contains(&q))
                         || meta.is_some_and(|harness| harness_matches_query(harness, &q))
                         || model
                             .context
@@ -1669,7 +1692,8 @@ mod tests {
     };
 
     use super::{
-        RailFilter, custom_model_dto, filter_model_sections, match_count_label, safe_accent_css_var,
+        RailFilter, custom_model_dto, filter_model_sections, match_count_label, model_row_subtitle,
+        safe_accent_css_var,
     };
     use crate::client_state::ManagerModelPrefs;
 
@@ -1739,6 +1763,7 @@ mod tests {
             id: id.to_owned(),
             name: name.to_owned(),
             harness: harness.clone(),
+            provider: None,
             context: Some(String::from("200k")),
             default_effort,
             supported_efforts,
@@ -1820,6 +1845,7 @@ mod tests {
                 id: String::from("deepseek/deepseek-v4.1-flash-1214"),
                 name: String::from("deepseek/deepseek-v4.1-flash-1214"),
                 harness: cc.clone(),
+                provider: None,
                 context: None,
                 default_effort: ReasoningEffortLevel::High,
                 supported_efforts: vec![
@@ -1959,6 +1985,7 @@ mod tests {
                 id: String::from("deepseek/deepseek-v4.1-flash-1214"),
                 name: String::from("deepseek/deepseek-v4.1-flash-1214"),
                 harness: cc.clone(),
+                provider: None,
                 context: None,
                 default_effort: ReasoningEffortLevel::High,
                 supported_efforts: vec![
@@ -2055,6 +2082,80 @@ mod tests {
             searching_same_slug.model_at(0).map(|m| m.id),
             Some(String::from("deepseek/deepseek-v4.1-flash-1214"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn model_row_subtitle_formats_harness_provider_and_context() {
+        assert_eq!(
+            model_row_subtitle("Pi", Some("openrouter"), Some("1M")),
+            "Pi · openrouter · 1M context"
+        );
+        assert_eq!(
+            model_row_subtitle("Pi", Some("minimax"), Some("1M")),
+            "Pi · minimax · 1M context"
+        );
+        assert_eq!(
+            model_row_subtitle("Pi", Some("openrouter"), None),
+            "Pi · openrouter"
+        );
+        assert_eq!(
+            model_row_subtitle("Claude Code", None, Some("200k")),
+            "Claude Code · 200k context"
+        );
+        assert_eq!(model_row_subtitle("Codex", None, None), "Codex");
+        assert_eq!(model_row_subtitle("Pi", Some("   "), Some("  ")), "Pi");
+    }
+
+    #[test]
+    fn filter_model_sections_matches_provider_queries() -> Result<(), InvalidHarnessId> {
+        let pi = HarnessId::parse("pi")?;
+        let unlocked = vec![pi.clone()];
+        let catalog = ManagerCatalogResponse {
+            harnesses: vec![make_harness(&pi, "Pi", false, true)],
+            models: vec![
+                ManagerModelDto {
+                    id: String::from("openrouter/minimax/minimax-m2.5"),
+                    name: String::from("MiniMax M2.5"),
+                    harness: pi.clone(),
+                    provider: Some(String::from("openrouter")),
+                    context: Some(String::from("1M")),
+                    default_effort: ReasoningEffortLevel::High,
+                    supported_efforts: vec![ReasoningEffortLevel::High],
+                },
+                ManagerModelDto {
+                    id: String::from("provider-two/alpha"),
+                    name: String::from("Alpha"),
+                    harness: pi.clone(),
+                    provider: Some(String::from("Gateway")),
+                    context: Some(String::from("200k")),
+                    default_effort: ReasoningEffortLevel::Medium,
+                    supported_efforts: vec![ReasoningEffortLevel::Medium],
+                },
+            ],
+            discovering_harnesses: Vec::new(),
+        };
+        let prefs = ManagerModelPrefs::default();
+
+        let by_provider = filter_model_sections(
+            Some(&catalog),
+            &RailFilter::All,
+            &unlocked,
+            "gateway",
+            &prefs,
+        );
+        assert_eq!(by_provider.all.len(), 1);
+        assert_eq!(by_provider.all[0].id, "provider-two/alpha");
+
+        let by_openrouter = filter_model_sections(
+            Some(&catalog),
+            &RailFilter::Harness(pi),
+            &unlocked,
+            "OPENROUTER",
+            &prefs,
+        );
+        assert_eq!(by_openrouter.all.len(), 1);
+        assert_eq!(by_openrouter.all[0].id, "openrouter/minimax/minimax-m2.5");
         Ok(())
     }
 }

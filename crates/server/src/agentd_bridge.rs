@@ -2433,10 +2433,17 @@ fn build_catalog_updates(
                     fallback_effort
                 }
             };
+            let provider = model
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
             models.push(CatalogModel {
                 harness: harness_id.clone(),
                 id: model_id,
                 name,
+                provider,
                 context: model.context,
                 default_effort,
                 supported_efforts,
@@ -3985,6 +3992,46 @@ mod tests {
         credentials.shutdown().await;
         server_task.await?;
         drop(temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn build_catalog_updates_normalizes_discovered_provider() -> Result<(), Box<dyn Error>> {
+        use beamshift_agent_protocol::{DiscoveredHarness, DiscoveredModel};
+
+        let harnesses = crate::harness_policy::test_support::test_harness_policy()?;
+        let pi = HarnessId::parse("pi")?;
+        let updates = super::build_catalog_updates(
+            &harnesses,
+            vec![DiscoveredHarness {
+                id: pi.clone(),
+                models: vec![
+                    DiscoveredModel {
+                        id: String::from("openrouter/minimax/minimax-m2.5"),
+                        name: String::from("MiniMax M2.5"),
+                        harness: pi.clone(),
+                        provider: Some(String::from("  openrouter  ")),
+                        context: Some(String::from("1M")),
+                        default_effort: ReasoningEffortLevel::High,
+                        supported_efforts: vec![ReasoningEffortLevel::High],
+                    },
+                    DiscoveredModel {
+                        id: String::from("local-blank"),
+                        name: String::from("Local Blank"),
+                        harness: pi.clone(),
+                        provider: Some(String::from("   ")),
+                        context: None,
+                        default_effort: ReasoningEffortLevel::Medium,
+                        supported_efforts: vec![ReasoningEffortLevel::Medium],
+                    },
+                ],
+                commands: None,
+            }],
+        );
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].1.len(), 2);
+        assert_eq!(updates[0].1[0].provider.as_deref(), Some("openrouter"));
+        assert_eq!(updates[0].1[1].provider, None);
         Ok(())
     }
 }

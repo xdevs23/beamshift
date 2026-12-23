@@ -1319,6 +1319,44 @@ fn DictateButton(
     }
 }
 
+fn model_trigger_meta(provider: Option<&str>, context: Option<&str>) -> Option<String> {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(provider) = provider.map(str::trim).filter(|value| !value.is_empty()) {
+        parts.push(provider);
+    }
+    if let Some(ctx) = context.map(str::trim).filter(|value| !value.is_empty()) {
+        parts.push(ctx);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("· {}", parts.join(" · ")))
+    }
+}
+
+fn model_trigger_aria_label(model: Option<&ManagerModelDto>) -> String {
+    match model {
+        Some(item) => match item
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(provider) => format!("Select model: {} ({provider})", item.name),
+            None => format!("Select model: {}", item.name),
+        },
+        None => String::from("Select model"),
+    }
+}
+
+fn model_trigger_title(model: Option<&ManagerModelDto>) -> Option<String> {
+    let item = model?;
+    match model_trigger_meta(item.provider.as_deref(), item.context.as_deref()) {
+        Some(meta) => Some(format!("{} {meta}", item.name)),
+        None => Some(item.name.clone()),
+    }
+}
+
 #[component]
 fn ModelTriggerButton(
     signals: StoredValue<ComposerSignals>,
@@ -1347,13 +1385,8 @@ fn ModelTriggerButton(
                 disabled=move || signals.deleting_active.get()
                 aria-haspopup="listbox"
                 aria-expanded=move || if signals.open_popover.get() == ComposerPopover::Model { "true" } else { "false" }
-                aria-label=move || {
-                    let name = active_model.with(|m| {
-                        m.as_ref()
-                            .map_or_else(|| String::from("Select model"), |item| item.name.clone())
-                    });
-                    format!("Select model: {name}")
-                }
+                aria-label=move || active_model.with(|m| model_trigger_aria_label(m.as_ref()))
+                title=move || active_model.with(|m| model_trigger_title(m.as_ref()))
                 class=move || trigger_class(signals.open_popover.get() == ComposerPopover::Model)
                 on:click=move |_| on_toggle.run(())
             >
@@ -1375,16 +1408,16 @@ fn ModelTriggerButton(
                 </span>
                 {move || {
                     active_model.with(|m| {
-                        m.as_ref()
-                            .and_then(|item| item.context.as_deref())
-                            .map(|ctx| {
-                                let label = format!("· {ctx}");
-                                view! {
-                                    <span class="text-[11.5px] text-text-muted whitespace-nowrap flex-none max-sm:hidden">
-                                        {label}
-                                    </span>
-                                }
-                            })
+                        let item = m.as_ref()?;
+                        let label = model_trigger_meta(
+                            item.provider.as_deref(),
+                            item.context.as_deref(),
+                        )?;
+                        Some(view! {
+                            <span class="text-[11.5px] text-text-muted whitespace-nowrap flex-none max-sm:hidden">
+                                {label}
+                            </span>
+                        })
                     })
                 }}
                 <IconChevronDown class="!w-[13px] !h-[13px] text-text-muted flex-none" />
@@ -1651,9 +1684,82 @@ mod tests {
     };
 
     use super::{
-        ComposerSubmitLayout, composer_submit_layout, is_steer_shortcut, resolve_active_model,
+        ComposerSubmitLayout, composer_submit_layout, is_steer_shortcut, model_trigger_aria_label,
+        model_trigger_meta, model_trigger_title, resolve_active_model,
         steer_shortcut_label_for_platform,
     };
+
+    #[test]
+    fn model_trigger_helpers_include_provider_and_context() -> Result<(), InvalidHarnessId> {
+        assert_eq!(
+            model_trigger_meta(Some("openrouter"), Some("1M")).as_deref(),
+            Some("· openrouter · 1M")
+        );
+        assert_eq!(
+            model_trigger_meta(Some("openrouter"), None).as_deref(),
+            Some("· openrouter")
+        );
+        assert_eq!(
+            model_trigger_meta(None, Some("1M")).as_deref(),
+            Some("· 1M")
+        );
+        assert_eq!(model_trigger_meta(None, None), None);
+        assert_eq!(model_trigger_meta(Some("   "), Some("")), None);
+
+        let pi = HarnessId::parse("pi")?;
+        let with_provider = ManagerModelDto {
+            id: String::from("openrouter/minimax/minimax-m2.5"),
+            name: String::from("MiniMax M2.5"),
+            harness: pi.clone(),
+            provider: Some(String::from("openrouter")),
+            context: Some(String::from("1M")),
+            default_effort: ReasoningEffortLevel::High,
+            supported_efforts: vec![ReasoningEffortLevel::High],
+        };
+        assert_eq!(
+            model_trigger_aria_label(Some(&with_provider)),
+            "Select model: MiniMax M2.5 (openrouter)"
+        );
+        assert_eq!(
+            model_trigger_title(Some(&with_provider)).as_deref(),
+            Some("MiniMax M2.5 · openrouter · 1M")
+        );
+
+        let without_provider = ManagerModelDto {
+            id: String::from("gemini-neon"),
+            name: String::from("Gemini Neon"),
+            harness: pi.clone(),
+            provider: None,
+            context: Some(String::from("1M")),
+            default_effort: ReasoningEffortLevel::Medium,
+            supported_efforts: vec![ReasoningEffortLevel::Medium],
+        };
+        assert_eq!(
+            model_trigger_aria_label(Some(&without_provider)),
+            "Select model: Gemini Neon"
+        );
+        assert_eq!(
+            model_trigger_title(Some(&without_provider)).as_deref(),
+            Some("Gemini Neon · 1M")
+        );
+
+        let minimal = ManagerModelDto {
+            id: String::from("codex"),
+            name: String::from("Codex"),
+            harness: pi,
+            provider: None,
+            context: None,
+            default_effort: ReasoningEffortLevel::Medium,
+            supported_efforts: vec![ReasoningEffortLevel::Medium],
+        };
+        assert_eq!(
+            model_trigger_title(Some(&minimal)).as_deref(),
+            Some("Codex")
+        );
+        assert_eq!(model_trigger_aria_label(None), "Select model");
+        assert_eq!(model_trigger_title(None), None);
+        Ok(())
+    }
 
     #[test]
     fn resolves_custom_model_slug_with_harness_derived_efforts() -> Result<(), InvalidHarnessId> {
@@ -1664,6 +1770,7 @@ mod tests {
                 id: String::from("claude-sonnet-4-6"),
                 name: String::from("Claude Sonnet 4.6"),
                 harness: cc.clone(),
+                provider: None,
                 context: Some(String::from("200k")),
                 default_effort: ReasoningEffortLevel::High,
                 supported_efforts: vec![
@@ -1686,6 +1793,7 @@ mod tests {
                 id: String::from("deepseek/deepseek-v4.1-flash-1214"),
                 name: String::from("deepseek/deepseek-v4.1-flash-1214"),
                 harness: cc.clone(),
+                provider: None,
                 context: None,
                 default_effort: ReasoningEffortLevel::High,
                 supported_efforts: vec![
@@ -1704,6 +1812,7 @@ mod tests {
                 id: String::from("deepseek/deepseek-v4.1-flash-1214"),
                 name: String::from("deepseek/deepseek-v4.1-flash-1214"),
                 harness: cc.clone(),
+                provider: None,
                 context: None,
                 default_effort: CUSTOM_MODEL_DEFAULT_EFFORT,
                 supported_efforts: CUSTOM_MODEL_FALLBACK_EFFORTS.to_vec(),

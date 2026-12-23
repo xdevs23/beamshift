@@ -202,7 +202,17 @@ pub(super) fn TitleModelPickerRows(
                 models
                     .iter()
                     .find(|model| model.id == id)
-                    .map_or(id, |model| model.name.clone())
+                    .map_or(id, |model| {
+                        match model
+                            .provider
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                        {
+                            Some(provider) => format!("{} ({provider})", model.name),
+                            None => model.name.clone(),
+                        }
+                    })
             }),
             None => String::from("Select model"),
         }

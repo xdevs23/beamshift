@@ -483,6 +483,7 @@ mod tests {
                 harness: pi.clone(),
                 id: String::from("pi-fast"),
                 name: String::from("Pi Fast"),
+                provider: None,
                 context: None,
                 default_effort: ReasoningEffort::Low,
                 supported_efforts: vec![ReasoningEffort::None, ReasoningEffort::Low],

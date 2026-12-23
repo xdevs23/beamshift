@@ -624,6 +624,7 @@ fn finalize_claude_model(entry: DiscoveredClaudeModel) -> HarnessModel {
     HarnessModel {
         id: entry.id,
         name: entry.name,
+        provider: None,
         context: None,
         default_effort,
         supported_efforts,
@@ -2302,6 +2303,7 @@ mod tests {
                 HarnessModel {
                     id: String::from("claude-opus-5-6"),
                     name: String::from("Opus 5.6"),
+                    provider: None,
                     context: None,
                     default_effort: ReasoningEffortLevel::High,
                     supported_efforts: all_efforts.clone(),
@@ -2309,6 +2311,7 @@ mod tests {
                 HarnessModel {
                     id: String::from("claude-sonnet-5-6"),
                     name: String::from("Sonnet 5.6"),
+                    provider: None,
                     context: None,
                     default_effort: ReasoningEffortLevel::High,
                     supported_efforts: all_efforts.clone(),
@@ -2316,6 +2319,7 @@ mod tests {
                 HarnessModel {
                     id: String::from("claude-haiku-5-5"),
                     name: String::from("Haiku 5.5"),
+                    provider: None,
                     context: None,
                     default_effort: ReasoningEffortLevel::High,
                     supported_efforts: all_efforts.clone(),
@@ -2323,6 +2327,7 @@ mod tests {
                 HarnessModel {
                     id: String::from("claude-opus-5-5"),
                     name: String::from("Claude Opus 5.5"),
+                    provider: None,
                     context: None,
                     default_effort: ReasoningEffortLevel::High,
                     supported_efforts: all_efforts,
@@ -2330,6 +2335,7 @@ mod tests {
                 HarnessModel {
                     id: String::from("anthropic/claude-haiku-5.5"),
                     name: String::from("anthropic/claude-haiku-5.5"),
+                    provider: None,
                     context: None,
                     default_effort: ReasoningEffortLevel::None,
                     supported_efforts: vec![ReasoningEffortLevel::None],
@@ -2393,6 +2399,7 @@ mod tests {
                 HarnessModel {
                     id: String::from("claude-sonnet-5-6"),
                     name: String::from("Sonnet 5.6"),
+                    provider: None,
                     context: None,
                     default_effort: ReasoningEffortLevel::High,
                     supported_efforts: vec![
@@ -2406,6 +2413,7 @@ mod tests {
                 HarnessModel {
                     id: String::from("claude-opus-5-6"),
                     name: String::from("Claude Opus 5.6"),
+                    provider: None,
                     context: None,
                     default_effort: ReasoningEffortLevel::High,
                     supported_efforts: vec![
@@ -2456,6 +2464,7 @@ mod tests {
                 HarnessModel {
                     id: String::from("claude-sonnet-4-6"),
                     name: String::from("Claude 4.6 Sonnet"),
+                    provider: None,
                     context: None,
                     default_effort: ReasoningEffortLevel::High,
                     supported_efforts: vec![ReasoningEffortLevel::Low, ReasoningEffortLevel::High,],
@@ -2463,6 +2472,7 @@ mod tests {
                 HarnessModel {
                     id: String::from("claude-haiku-4-5"),
                     name: String::from("claude-haiku-4-5"),
+                    provider: None,
                     context: None,
                     default_effort: ReasoningEffortLevel::None,
                     supported_efforts: vec![ReasoningEffortLevel::None],

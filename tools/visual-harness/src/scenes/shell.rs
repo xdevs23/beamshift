@@ -271,6 +271,7 @@ pub fn default_catalog() -> HarnessResult<ManagerCatalogResponse> {
                 id: String::from("gemini-neon"),
                 name: String::from("Gemini Neon"),
                 harness: agy.clone(),
+                provider: None,
                 context: Some(String::from("1M")),
                 default_effort: ReasoningEffortLevel::Medium,
                 supported_efforts: vec![
@@ -284,6 +285,7 @@ pub fn default_catalog() -> HarnessResult<ManagerCatalogResponse> {
                 id: String::from("gemini-helium"),
                 name: String::from("Gemini Helium"),
                 harness: agy,
+                provider: None,
                 context: Some(String::from("1M")),
                 default_effort: ReasoningEffortLevel::Medium,
                 supported_efforts: vec![
@@ -296,6 +298,7 @@ pub fn default_catalog() -> HarnessResult<ManagerCatalogResponse> {
                 id: String::from("claude-opus-5-5"),
                 name: String::from("Claude Opus 5.5"),
                 harness: cc.clone(),
+                provider: None,
                 context: Some(String::from("200K")),
                 default_effort: ReasoningEffortLevel::High,
                 supported_efforts: vec![
@@ -308,6 +311,7 @@ pub fn default_catalog() -> HarnessResult<ManagerCatalogResponse> {
                 id: String::from("claude-sonnet-4-5"),
                 name: String::from("Claude Sonnet 4.5"),
                 harness: cc,
+                provider: None,
                 context: Some(String::from("200K")),
                 default_effort: ReasoningEffortLevel::Medium,
                 supported_efforts: vec![ReasoningEffortLevel::Low, ReasoningEffortLevel::Medium],
@@ -316,6 +320,7 @@ pub fn default_catalog() -> HarnessResult<ManagerCatalogResponse> {
                 id: String::from("gpt-5-codex"),
                 name: String::from("GPT-5 Codex"),
                 harness: codex,
+                provider: None,
                 context: Some(String::from("256K")),
                 default_effort: ReasoningEffortLevel::Medium,
                 supported_efforts: vec![ReasoningEffortLevel::Medium, ReasoningEffortLevel::High],
@@ -324,6 +329,7 @@ pub fn default_catalog() -> HarnessResult<ManagerCatalogResponse> {
                 id: String::from("pi-compact"),
                 name: String::from("Pi Compact"),
                 harness: pi,
+                provider: None,
                 context: Some(String::from("128K")),
                 default_effort: ReasoningEffortLevel::Low,
                 supported_efforts: vec![ReasoningEffortLevel::Low, ReasoningEffortLevel::Medium],

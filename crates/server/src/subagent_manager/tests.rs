@@ -303,6 +303,7 @@ impl SubagentFixture {
                 harness: harness.clone(),
                 id: String::from("pi-fast"),
                 name: String::from("Pi Fast"),
+                provider: None,
                 context: Some(String::from("200k")),
                 default_effort: ReasoningEffort::Medium,
                 supported_efforts: vec![

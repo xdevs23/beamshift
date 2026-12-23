@@ -1431,4 +1431,18 @@ pub const MIGRATIONS: &[Migration] = &[
         DROP TABLE IF EXISTS auth_tokens;",
         disables_foreign_keys: true,
     },
+    Migration {
+        version: SchemaVersion::new(45),
+        name: "add_manager_catalog_model_provider",
+        sql: "ALTER TABLE manager_catalog_models
+            ADD COLUMN provider TEXT
+            CHECK (provider IS NULL OR length(trim(provider)) > 0);
+        UPDATE manager_catalog_models
+        SET provider = trim(substr(model_id, 1, instr(model_id, '/') - 1))
+        WHERE harness = 'pi'
+          AND provider IS NULL
+          AND instr(model_id, '/') > 1
+          AND length(trim(substr(model_id, 1, instr(model_id, '/') - 1))) > 0;",
+        disables_foreign_keys: false,
+    },
 ];

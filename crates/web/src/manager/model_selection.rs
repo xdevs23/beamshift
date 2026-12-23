@@ -281,6 +281,7 @@ mod tests {
             id: String::from("kimi-k3"),
             name: String::from("Kimi K3"),
             harness: pi.clone(),
+            provider: None,
             context: Some(String::from("256k")),
             default_effort: ReasoningEffortLevel::Medium,
             supported_efforts: vec![
@@ -294,6 +295,7 @@ mod tests {
                 id: String::from("claude-opus-4-6"),
                 name: String::from("Claude Opus 4.6"),
                 harness: cc.clone(),
+                provider: None,
                 context: Some(String::from("200k")),
                 default_effort: ReasoningEffortLevel::High,
                 supported_efforts: vec![
@@ -309,6 +311,7 @@ mod tests {
                 id: String::from("gemini-4-neon"),
                 name: String::from("Gemini 4 Neon"),
                 harness: agy.clone(),
+                provider: None,
                 context: Some(String::from("1M")),
                 default_effort: ReasoningEffortLevel::Medium,
                 supported_efforts: vec![

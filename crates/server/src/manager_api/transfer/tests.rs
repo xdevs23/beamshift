@@ -48,6 +48,7 @@ fn seed_pi_catalog(store: &SqliteStore) -> Result<(), DeleteTestError> {
             harness: pi.clone(),
             id: String::from("pi-default"),
             name: String::from("Pi Default"),
+            provider: None,
             context: None,
             default_effort: ReasoningEffort::Medium,
             supported_efforts: vec![ReasoningEffort::Medium],

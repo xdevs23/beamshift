@@ -80,6 +80,8 @@ pub(super) struct SubagentModelOutput {
     id: String,
     name: String,
     harness: HarnessId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
     context: Option<String>,
     default_effort: ReasoningEffortLevel,
     supported_efforts: Vec<ReasoningEffortLevel>,
@@ -110,6 +112,7 @@ impl From<CatalogListing> for ListModelsOutput {
                     id: model.id,
                     name: model.name,
                     harness: model.harness,
+                    provider: model.provider,
                     context: model.context,
                     default_effort: effort_to_wire(model.default_effort),
                     supported_efforts: model
@@ -368,4 +371,47 @@ pub(in crate::mcp_tools) fn schema_subagent_submit_result() -> Value {
         },
         "additionalProperties": false
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::HarnessId;
+    use beamshift_core::ledger::ReasoningEffort;
+    use beamshift_core::manager_catalog::CatalogModel;
+
+    use super::ListModelsOutput;
+    use crate::subagent_manager::CatalogListing;
+
+    #[test]
+    fn list_models_output_serializes_present_provider_and_omits_none()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pi = HarnessId::parse("pi")?;
+        let output = ListModelsOutput::from(CatalogListing {
+            harnesses: Vec::new(),
+            models: vec![
+                CatalogModel {
+                    harness: pi.clone(),
+                    id: String::from("openrouter/minimax/minimax-m2.5"),
+                    name: String::from("MiniMax M2.5"),
+                    provider: Some(String::from("openrouter")),
+                    context: Some(String::from("1M")),
+                    default_effort: ReasoningEffort::High,
+                    supported_efforts: vec![ReasoningEffort::High],
+                },
+                CatalogModel {
+                    harness: pi,
+                    id: String::from("standalone"),
+                    name: String::from("Standalone"),
+                    provider: None,
+                    context: None,
+                    default_effort: ReasoningEffort::Medium,
+                    supported_efforts: vec![ReasoningEffort::Medium],
+                },
+            ],
+        });
+        let value = serde_json::to_value(&output)?;
+        assert_eq!(value["models"][0]["provider"], "openrouter");
+        assert!(value["models"][1].get("provider").is_none());
+        Ok(())
+    }
 }

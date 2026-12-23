@@ -500,6 +500,7 @@ mod tests {
                     models: vec![HarnessModel {
                         id: format!("{}-model", descriptor.id),
                         name: descriptor.display_name.to_owned(),
+                        provider: None,
                         context: None,
                         default_effort: ReasoningEffortLevel::Medium,
                         supported_efforts: vec![ReasoningEffortLevel::Medium],
@@ -600,6 +601,7 @@ mod tests {
                     models: vec![HarnessModel {
                         id: format!("{}-model", descriptor.id),
                         name: descriptor.display_name.to_owned(),
+                        provider: None,
                         context: None,
                         default_effort: ReasoningEffortLevel::Medium,
                         supported_efforts: vec![ReasoningEffortLevel::Medium],

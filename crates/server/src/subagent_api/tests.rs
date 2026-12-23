@@ -1138,6 +1138,7 @@ fn seed_live_test_harness(
             harness: harness.clone(),
             id: String::from("test-model"),
             name: String::from("Test Model"),
+            provider: None,
             context: Some(String::from("200k")),
             default_effort: ReasoningEffort::Medium,
             supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],

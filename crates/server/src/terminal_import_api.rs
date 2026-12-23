@@ -1488,6 +1488,7 @@ mod tests {
             harness: harness.clone(),
             id: id.to_owned(),
             name: id.to_owned(),
+            provider: None,
             context: None,
             default_effort,
             supported_efforts,

@@ -79,6 +79,7 @@ struct RawCatalogModelRow {
     harness: String,
     id: String,
     name: String,
+    provider: Option<String>,
     context: Option<String>,
     default_effort: String,
 }
@@ -87,7 +88,7 @@ fn query_catalog_models(tx: &Transaction<'_>) -> Result<Vec<CatalogModel>, Store
     let mut efforts = query_model_efforts(tx)?;
     let mut stmt = tx
         .prepare(
-            "SELECT harness, model_id, name, context, default_effort
+            "SELECT harness, model_id, name, provider, context, default_effort
              FROM manager_catalog_models
              ORDER BY harness ASC, sort_order ASC, model_id ASC;",
         )
@@ -101,8 +102,9 @@ fn query_catalog_models(tx: &Transaction<'_>) -> Result<Vec<CatalogModel>, Store
                 harness: row.get(0)?,
                 id: row.get(1)?,
                 name: row.get(2)?,
-                context: row.get(3)?,
-                default_effort: row.get(4)?,
+                provider: row.get(3)?,
+                context: row.get(4)?,
+                default_effort: row.get(5)?,
             })
         })
         .map_err(|source| StoreError::Query {
@@ -125,6 +127,7 @@ fn query_catalog_models(tx: &Transaction<'_>) -> Result<Vec<CatalogModel>, Store
             harness,
             id: raw.id,
             name: raw.name,
+            provider: raw.provider,
             context: raw.context,
             default_effort,
             supported_efforts,
@@ -196,8 +199,8 @@ fn replace_harness_models_tx(
     let mut insert_model = tx
         .prepare(
             "INSERT INTO manager_catalog_models
-                (harness, model_id, name, context, default_effort, sort_order, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+                (harness, model_id, name, provider, context, default_effort, sort_order, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
         )
         .map_err(|source| StoreError::Query {
             operation: "prepare insert catalog model",
@@ -217,6 +220,11 @@ fn replace_harness_models_tx(
     let mut seen_models = HashSet::new();
     for (sort_order, model) in (0_i64..).zip(models.iter()) {
         let (model_id, name) = validate_catalog_model(harness, model, &mut seen_models)?;
+        let provider = model
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
         let context = model
             .context
             .as_deref()
@@ -227,6 +235,7 @@ fn replace_harness_models_tx(
                 harness_str,
                 model_id,
                 name,
+                provider,
                 context,
                 model.default_effort.spelling(),
                 sort_order,
@@ -469,4 +478,165 @@ fn replace_harness_commands_tx(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fmt::Write as _;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use beamshift_core::HarnessId;
+    use beamshift_core::ledger::ReasoningEffort;
+    use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
+    use beamshift_core::store::{Database, SchemaVersion};
+    use rusqlite::Connection;
+
+    use crate::{SqliteStore, apply_migrations, configure_connection, migrations::MIGRATIONS};
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let mut random = [0_u8; 8];
+            getrandom::fill(&mut random)
+                .map_err(|err| std::io::Error::other(format!("getrandom failed: {err}")))?;
+            let mut suffix = String::with_capacity(random.len() * 2);
+            for byte in random {
+                write!(&mut suffix, "{byte:02x}").map_err(std::io::Error::other)?;
+            }
+            let path = std::env::temp_dir().join(format!("{prefix}-{suffix}"));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.path) {
+                tracing::debug!(
+                    path = %self.path.display(),
+                    %err,
+                    "failed to clean up catalog store test temp directory"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_models_round_trip_and_normalize_provider() -> Result<(), Box<dyn Error>> {
+        let dir = TempDirGuard::new("beamshift-catalog-provider")?;
+        let store = SqliteStore::open(&dir.path)?;
+        let pi = HarnessId::parse("pi")?;
+
+        let wrote = store.replace_harness_models_if_allowed(
+            &pi,
+            CatalogWriteGate::Unconditional,
+            &[
+                CatalogModel {
+                    harness: pi.clone(),
+                    id: String::from("openrouter/minimax/minimax-m2.5"),
+                    name: String::from("MiniMax M2.5"),
+                    provider: Some(String::from("  openrouter  ")),
+                    context: Some(String::from(" 1M ")),
+                    default_effort: ReasoningEffort::High,
+                    supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
+                },
+                CatalogModel {
+                    harness: pi.clone(),
+                    id: String::from("local-model"),
+                    name: String::from("Local Model"),
+                    provider: Some(String::from("   ")),
+                    context: Some(String::from("   ")),
+                    default_effort: ReasoningEffort::None,
+                    supported_efforts: vec![ReasoningEffort::None],
+                },
+                CatalogModel {
+                    harness: pi.clone(),
+                    id: String::from("plain-model"),
+                    name: String::from("Plain Model"),
+                    provider: None,
+                    context: None,
+                    default_effort: ReasoningEffort::Low,
+                    supported_efforts: vec![ReasoningEffort::Low],
+                },
+            ],
+        )?;
+        assert!(wrote);
+
+        let models = store.list_catalog_models()?;
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "openrouter/minimax/minimax-m2.5");
+        assert_eq!(models[0].provider.as_deref(), Some("openrouter"));
+        assert_eq!(models[0].context.as_deref(), Some("1M"));
+        assert_eq!(models[1].id, "local-model");
+        assert_eq!(models[1].provider, None);
+        assert_eq!(models[1].context, None);
+        assert_eq!(models[2].id, "plain-model");
+        assert_eq!(models[2].provider, None);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v45_backfills_pi_model_providers_only() -> Result<(), Box<dyn Error>> {
+        let dir = TempDirGuard::new("beamshift-migration-v45")?;
+        let db_path = dir.path.join("state.db");
+        {
+            let mut connection = Connection::open(&db_path)?;
+            configure_connection(&connection)?;
+            let pre_v45: Vec<_> = MIGRATIONS
+                .iter()
+                .copied()
+                .filter(|migration| migration.version < SchemaVersion::new(45))
+                .collect();
+            apply_migrations(
+                &mut connection,
+                &pre_v45,
+                &crate::build_permission_registry()?,
+            )?;
+
+            for sql in [
+                "INSERT INTO manager_catalog_models
+                    (harness, model_id, name, context, default_effort, sort_order, updated_at)
+                 VALUES ('pi', 'openrouter/minimax/minimax-m2.5', 'MiniMax M2.5', '1M', 'high', 0, 100);",
+                "INSERT INTO manager_catalog_models
+                    (harness, model_id, name, context, default_effort, sort_order, updated_at)
+                 VALUES ('pi', 'minimax/MiniMax-M2.5', 'MiniMax M2.5', '1M', 'high', 1, 100);",
+                "INSERT INTO manager_catalog_models
+                    (harness, model_id, name, context, default_effort, sort_order, updated_at)
+                 VALUES ('pi', 'standalone', 'Standalone', NULL, 'none', 2, 100);",
+                "INSERT INTO manager_catalog_models
+                    (harness, model_id, name, context, default_effort, sort_order, updated_at)
+                 VALUES ('pi', '   /blank-prefix', 'Blank Prefix', NULL, 'none', 3, 100);",
+                "INSERT INTO manager_catalog_models
+                    (harness, model_id, name, context, default_effort, sort_order, updated_at)
+                 VALUES ('cc', 'anthropic/claude-opus-5-6', 'Claude Opus 5.6', '200K', 'high', 0, 100);",
+            ] {
+                assert_eq!(connection.execute(sql, [])?, 1);
+            }
+        }
+
+        let store = SqliteStore::open(&dir.path)?;
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(45));
+
+        let models = store.list_catalog_models()?;
+        let by_key = |harness: &str, id: &str| {
+            models
+                .iter()
+                .find(|model| model.harness.as_str() == harness && model.id == id)
+                .map(|model| model.provider.as_deref())
+        };
+        assert_eq!(
+            by_key("pi", "openrouter/minimax/minimax-m2.5"),
+            Some(Some("openrouter"))
+        );
+        assert_eq!(by_key("pi", "minimax/MiniMax-M2.5"), Some(Some("minimax")));
+        assert_eq!(by_key("pi", "standalone"), Some(None));
+        assert_eq!(by_key("pi", "   /blank-prefix"), Some(None));
+        assert_eq!(by_key("cc", "anthropic/claude-opus-5-6"), Some(None));
+        Ok(())
+    }
 }

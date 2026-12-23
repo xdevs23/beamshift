@@ -544,6 +544,7 @@ mod tests {
                     harness: pi.clone(),
                     id: String::from("pi-standard"),
                     name: String::from("Pi Standard"),
+                    provider: None,
                     context: None,
                     default_effort: ReasoningEffort::None,
                     supported_efforts: vec![ReasoningEffort::None, ReasoningEffort::Medium],

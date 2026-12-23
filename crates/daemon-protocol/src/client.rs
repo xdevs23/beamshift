@@ -12,7 +12,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use beamshift_actor::lock_unpoison;
-use beamshift_contracts::ClipboardOp;
+use beamshift_contracts::{
+    ClipboardOp, ComponentUpdateDecision, compare_component_hash, normalize_component_hash,
+};
 use beamshift_core::host_command::{HostCommandDecision, HostCommandId};
 use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{LaunchSpec, TabId, TabMeta, TerminalSize};
@@ -41,6 +43,7 @@ pub struct DaemonClient {
     daemon_bin: PathBuf,
     toolchain: VmToolchainWire,
     capabilities: Mutex<DaemonCapabilities>,
+    daemon_build_hash: Mutex<Option<String>>,
 }
 
 impl DaemonClient {
@@ -55,6 +58,7 @@ impl DaemonClient {
             daemon_bin,
             toolchain,
             capabilities: Mutex::new(DaemonCapabilities::legacy_baseline()),
+            daemon_build_hash: Mutex::new(None),
         };
         client.ensure_running().await?;
         Ok(client)
@@ -66,12 +70,31 @@ impl DaemonClient {
     }
 
     #[must_use]
+    pub fn daemon_build_hash(&self) -> Option<String> {
+        lock_unpoison(&self.daemon_build_hash).clone()
+    }
+
+    #[must_use]
+    pub fn compare_daemon_build_hash(
+        &self,
+        expected_daemon_hash: Option<&str>,
+    ) -> ComponentUpdateDecision {
+        let running = self.daemon_build_hash();
+        compare_component_hash(running.as_deref(), expected_daemon_hash)
+    }
+
+    #[must_use]
     pub fn supports(&self, cap: impl Borrow<DaemonCapability>) -> bool {
         lock_unpoison(&self.capabilities).supports(cap.borrow())
     }
 
     pub(super) fn record_capabilities(&self, capabilities: DaemonCapabilities) {
         *lock_unpoison(&self.capabilities) = capabilities;
+    }
+
+    pub(super) fn record_build_hash(&self, build_hash: Option<&str>) {
+        let normalized = normalize_component_hash(build_hash).map(ToOwned::to_owned);
+        *lock_unpoison(&self.daemon_build_hash) = normalized;
     }
 
     fn require_capability(&self, cap: DaemonCapability) -> Result<(), DaemonClientError> {
@@ -291,6 +314,7 @@ impl DaemonClient {
         )
         .await?;
         self.record_capabilities(attachment.capabilities.clone());
+        self.record_build_hash(attachment.daemon_build_hash.as_deref());
         Ok(attachment)
     }
 
@@ -300,10 +324,12 @@ impl DaemonClient {
                 protocol_version,
                 daemon_pid,
                 capabilities,
+                build_hash,
             } => {
                 let negotiated =
                     DaemonCapabilities::from_handshake(capabilities, protocol_version, daemon_pid)?;
                 self.record_capabilities(negotiated);
+                self.record_build_hash(build_hash.as_deref());
                 Ok(())
             }
             other => Err(unexpected_reply(other)),
@@ -411,5 +437,120 @@ async fn within<T>(
 fn unexpected_reply(reply: RpcResponse) -> DaemonClientError {
     DaemonClientError::UnexpectedReply {
         reply: Box::new(reply),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use beamshift_contracts::ComponentUpdateDecision;
+    use tokio::net::UnixListener;
+    use uuid::Uuid;
+
+    use super::DaemonClient;
+    use crate::frame::{FrameReader, FrameWriter};
+    use crate::protocol::{
+        ClientHello, DaemonCapabilities, LEGACY_WIRE_COMPAT_VERSION, RpcRequest, RpcResponse,
+        VmToolchainWire,
+    };
+    use crate::run_dir::RunDirectory;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn create(label: &str) -> Result<Self, Box<dyn Error>> {
+            let path =
+                std::env::temp_dir().join(format!("beamshift-dproto-{label}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.0)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed for {}: {err}", self.0.display());
+            }
+        }
+    }
+
+    fn test_toolchain() -> VmToolchainWire {
+        VmToolchainWire {
+            agentic_vm_flake: None,
+            vm_flake_attr: None,
+            launcher_bin: None,
+            attach_bin: None,
+            manager_bin: None,
+            nix_bin: PathBuf::from("nix"),
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_client_records_build_hash_and_compares_uniformly() -> Result<(), Box<dyn Error>>
+    {
+        let temp = TempDir::create("build-hash")?;
+        let run_dir = RunDirectory::new(&temp.0);
+        run_dir.create()?;
+        let listener = UnixListener::bind(run_dir.socket_path())?;
+
+        let server_task = tokio::spawn(async move {
+            for hash in [Some("daemon-v1"), None] {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (read_half, write_half) = stream.split();
+                let mut reader = FrameReader::new(read_half);
+                let mut writer = FrameWriter::new(write_half);
+                if matches!(
+                    reader.read::<ClientHello>().await,
+                    Ok(Some(ClientHello::Rpc(RpcRequest::Ping)))
+                ) {
+                    let pong = RpcResponse::Pong {
+                        protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
+                        daemon_pid: std::process::id(),
+                        capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
+                        build_hash: hash.map(ToOwned::to_owned),
+                    };
+                    if let Err(err) = writer.write(&pong).await {
+                        eprintln!("fake daemon pong write failed: {err}");
+                    }
+                }
+            }
+        });
+
+        let client = DaemonClient::connect_or_spawn(
+            temp.0.clone(),
+            PathBuf::from("/nonexistent/beamshift-daemon"),
+            test_toolchain(),
+        )
+        .await?;
+        assert_eq!(client.daemon_build_hash().as_deref(), Some("daemon-v1"));
+        assert_eq!(
+            client.compare_daemon_build_hash(Some("daemon-v1")),
+            ComponentUpdateDecision::Unchanged
+        );
+        assert_eq!(
+            client.compare_daemon_build_hash(Some("daemon-v2")),
+            ComponentUpdateDecision::UpdateRequired
+        );
+        assert_eq!(
+            client.compare_daemon_build_hash(None),
+            ComponentUpdateDecision::Missing
+        );
+
+        assert!(client.is_ready().await?);
+        assert_eq!(client.daemon_build_hash(), None);
+        assert_eq!(
+            client.compare_daemon_build_hash(Some("daemon-v2")),
+            ComponentUpdateDecision::Missing
+        );
+
+        server_task.await?;
+        Ok(())
     }
 }

@@ -238,6 +238,7 @@
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
         '' else if name == "daemon" then ''
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
+          printf 'fn main() {}\n' > "$out/crates/${name}/build.rs"
         '' else ''
           : > "$out/crates/${name}/src/lib.rs"
         ''}
@@ -246,6 +247,37 @@
       cargoVendorFor = pkgs: pkgs.rustPlatform.importCargoLock {
         lockFile = ./Cargo.lock;
       };
+
+      shortNixHash = value:
+        builtins.substring 0 16 (builtins.hashString "sha256" (builtins.unsafeDiscardStringContext (toString value)));
+
+      daemonSrcFor = pkgs:
+        let
+          fs = pkgs.lib.fileset;
+          daemonCrates = [
+            "actor"
+            "contracts"
+            "core"
+            "daemon"
+            "daemon-protocol"
+            "guest-wire"
+            "isolated-vm"
+            "pty"
+          ];
+        in
+        fs.toSource {
+          root = ./.;
+          fileset = fs.unions ([
+            ./Cargo.toml
+            ./Cargo.lock
+          ] ++ map (c: ./crates + "/${c}") daemonCrates);
+        };
+
+      daemonBuildHashFor = pkgs:
+        shortNixHash "${daemonSrcFor pkgs}:${pkgs.rustc.drvPath}:${(cargoVendorFor pkgs).drvPath}";
+
+      agentdBuildHashFor = pkgs:
+        shortNixHash "${(agentdSrcFor pkgs).drvPath}:${(beamshiftAgentdDepsFor pkgs).drvPath}";
 
       cargoConfigFor = pkgs: (pkgs.formats.toml { }).generate "beamshift-cargo-config.toml" {
         source.crates-io.replace-with = "vendored-sources";
@@ -752,6 +784,7 @@ font.save(sys.argv[2])
         let
           agentdDeps = beamshiftAgentdDepsFor pkgs;
           agentdSrc = agentdSrcFor pkgs;
+          agentdBuildHash = shortNixHash "${agentdSrc.drvPath}:${agentdDeps.drvPath}";
         in
         pkgs.stdenv.mkDerivation {
           pname = "beamshift-agentd";
@@ -759,6 +792,7 @@ font.save(sys.argv[2])
           dontUnpack = true;
           CARGO_HOME = "/build/cargo-home";
           CARGO_TARGET_DIR = "/build/target";
+          BEAMSHIFT_AGENTD_BUILD_HASH = agentdBuildHash;
           nativeBuildInputs = [
             pkgs.cargo
             pkgs.rustc
@@ -820,6 +854,9 @@ font.save(sys.argv[2])
           beamshiftWeb = beamshiftWebFor pkgs;
           beamshiftFonts = beamshiftFontsFor pkgs;
           sherpaLibDir = sherpaOnnxLibDirFor pkgs;
+          serverBuildHash = shortNixHash "${nativeSrc.drvPath}:${beamshiftWeb.drvPath}:${sherpaLibDir.drvPath}:${serverDeps.drvPath}";
+          daemonBuildHash = daemonBuildHashFor pkgs;
+          agentdBuildHash = agentdBuildHashFor pkgs;
           hasVmLib = builtins.hasAttr system agentic-vm.lib.perSystem;
           hasVmPkgs = builtins.hasAttr system agentic-vm.packages;
           hostHarnessManifest = hostHarnessManifestFor system pkgs;
@@ -831,6 +868,9 @@ font.save(sys.argv[2])
           CARGO_HOME = "/build/cargo-home";
           CARGO_TARGET_DIR = "/build/target";
           BEAMSHIFT_WEB_DIST = "${beamshiftWeb}";
+          BEAMSHIFT_SERVER_BUILD_HASH = serverBuildHash;
+          BEAMSHIFT_DAEMON_BUILD_HASH = daemonBuildHash;
+          BEAMSHIFT_AGENTD_BUILD_HASH = agentdBuildHash;
           SHERPA_ONNX_LIB_DIR = "${sherpaLibDir}/lib";
           nativeBuildInputs = [
             pkgs.cargo

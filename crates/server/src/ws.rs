@@ -14,6 +14,7 @@ use beamshift_core::access::{
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::store::Database;
 use beamshift_ledger::bus::AttachOutcome;
+use beamshift_server::build_info;
 use beamshift_store::SqliteStore;
 use futures_util::{SinkExt, StreamExt};
 use tracing::{debug, warn};
@@ -81,6 +82,8 @@ async fn serve_socket(
         protocol_version: PROTOCOL_VERSION,
         schema_version,
         boot_id: Some(context.boot_id.clone()),
+        web_assets_hash: Some(build_info::WEB_ASSETS_HASH.to_owned()),
+        components: build_info::component_versions(),
     };
     if send_message(&mut sink, &hello).await.is_err() {
         return;

@@ -476,3 +476,15 @@ async fn font_endpoint_serves_woff2_with_cache_etag_handles_io_errors_and_reject
     }
     Ok(())
 }
+
+#[test]
+fn build_time_web_assets_hash_is_hex_and_matches_build_info() {
+    let hash = super::web_assets_hash();
+    assert_eq!(hash.len(), 16);
+    assert!(
+        hash.bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
+    assert_eq!(hash, super::WEB_ASSETS_HASH);
+    assert_eq!(hash, beamshift_server::build_info::WEB_ASSETS_HASH);
+}

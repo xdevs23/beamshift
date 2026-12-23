@@ -12,6 +12,7 @@ use crate::protocol::{DaemonCapabilities, HostCommandRequestWire, ServerEvent};
 pub struct ServerAttachment {
     pub daemon_pid: u32,
     pub capabilities: DaemonCapabilities,
+    pub daemon_build_hash: Option<String>,
     pub live_tabs: Vec<TabMeta>,
     pub background_boots: Vec<TabMeta>,
     pub pending_host_commands: Vec<NewHostCommandRequest>,
@@ -48,6 +49,7 @@ impl ServerAttachment {
                 protocol_version,
                 daemon_pid,
                 capabilities,
+                build_hash,
                 live_tabs,
                 background_boots,
                 pending_host_commands,
@@ -57,6 +59,7 @@ impl ServerAttachment {
                 Ok(Self {
                     daemon_pid,
                     capabilities,
+                    daemon_build_hash: build_hash,
                     live_tabs: live_tabs.into_iter().map(TabMeta::from).collect(),
                     background_boots: background_boots.into_iter().map(TabMeta::from).collect(),
                     pending_host_commands: pending_host_commands

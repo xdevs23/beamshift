@@ -739,6 +739,11 @@ async fn hold_ws_connection(
             protocol_version: PROTOCOL_VERSION,
             schema_version: 1,
             boot_id: Some(String::from("vh-boot-deterministic")),
+            web_assets_hash: Some(String::from("vh-web-assets-deterministic")),
+            components: beamshift_contracts::ComponentVersions::new().with_known(
+                beamshift_contracts::ComponentKind::WebAssets,
+                "vh-web-assets-deterministic",
+            ),
         };
         match serde_json::to_string(&hello) {
             Ok(text) => {

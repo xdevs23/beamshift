@@ -50,9 +50,11 @@ fn decodes_legacy_v5_payloads_and_infers_legacy_baseline() -> Result<(), Box<dyn
             protocol_version,
             daemon_pid,
             capabilities,
+            build_hash,
         } => {
             assert_eq!(protocol_version, Some(5));
             assert_eq!(daemon_pid, 4242);
+            assert_eq!(build_hash, None);
             assert_eq!(
                 DaemonCapabilities::from_handshake(capabilities, protocol_version, daemon_pid)?,
                 DaemonCapabilities::legacy_baseline()
@@ -69,12 +71,14 @@ fn decodes_legacy_v5_payloads_and_infers_legacy_baseline() -> Result<(), Box<dyn
             protocol_version,
             daemon_pid,
             capabilities,
+            build_hash,
             live_tabs,
             background_boots,
             pending_host_commands,
         } => {
             assert_eq!(protocol_version, Some(5));
             assert_eq!(daemon_pid, 4242);
+            assert_eq!(build_hash, None);
             assert_eq!(
                 DaemonCapabilities::from_handshake(capabilities, protocol_version, daemon_pid)?,
                 DaemonCapabilities::legacy_baseline()
@@ -89,6 +93,10 @@ fn decodes_legacy_v5_payloads_and_infers_legacy_baseline() -> Result<(), Box<dyn
     let legacy_open_tab: RpcRequest = serde_json::from_str(
         r#"{"OpenTab":{"tab_id":"t1","spec":{"LaunchVm":{"owner":{"Project":{"project_id":"p1"}},"workdir":"/work","git_repo_dir":null,"entrypoint":null,"label":"vm"}},"cols":80,"rows":24,"clipboard_host_file":"/tmp/cb","mcp_host_file":"/tmp/mcp","agentd_host_file":"/tmp/agentd","toolchain":{"agentic_vm_flake":null,"vm_flake_attr":null,"launcher_bin":null,"attach_bin":null,"manager_bin":null,"nix_bin":"nix"}}}"#,
     )?;
+    assert_legacy_open_tab_host_files(legacy_open_tab)
+}
+
+fn assert_legacy_open_tab_host_files(legacy_open_tab: RpcRequest) -> Result<(), Box<dyn Error>> {
     match legacy_open_tab {
         RpcRequest::OpenTab {
             host_files,
@@ -426,4 +434,38 @@ fn refuses_to_serialize_unknown_wire_variants() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn daemon_build_hash_roundtrips_in_ready_pong_and_welcome() -> Result<(), Box<dyn Error>> {
+    let ready = DaemonReady {
+        protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
+        daemon_pid: 77,
+        capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
+        build_hash: Some(String::from("daemon-hash-1")),
+    };
+    let ready_json = serde_json::to_string(&ready)?;
+    assert_eq!(serde_json::from_str::<DaemonReady>(&ready_json)?, ready);
+
+    let pong = RpcResponse::Pong {
+        protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
+        daemon_pid: 77,
+        capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
+        build_hash: Some(String::from("daemon-hash-1")),
+    };
+    let pong_json = serde_json::to_string(&pong)?;
+    assert_eq!(serde_json::from_str::<RpcResponse>(&pong_json)?, pong);
+
+    let welcome = ServerEvent::Welcome {
+        protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
+        daemon_pid: 77,
+        capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
+        build_hash: Some(String::from("daemon-hash-1")),
+        live_tabs: Vec::new(),
+        background_boots: Vec::new(),
+        pending_host_commands: Vec::new(),
+    };
+    let welcome_json = serde_json::to_string(&welcome)?;
+    assert_eq!(serde_json::from_str::<ServerEvent>(&welcome_json)?, welcome);
+    Ok(())
 }

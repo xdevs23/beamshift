@@ -101,6 +101,7 @@ fn announce_readiness() -> Result<(), DaemonError> {
         protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
         daemon_pid: process::id(),
         capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
+        build_hash: Some(crate::DAEMON_BUILD_HASH.to_owned()),
     };
     let mut line =
         serde_json::to_vec(&ready).map_err(|source| DaemonError::EncodeReadiness { source })?;

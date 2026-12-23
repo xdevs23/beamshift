@@ -2167,3 +2167,74 @@ async fn assert_archived_role_audit_and_name_reuse(
     assert_ne!(recreated.id, archived_role_id);
     Ok(())
 }
+
+#[tokio::test]
+async fn health_and_ws_hello_expose_non_empty_component_hashes() -> Result<(), Box<dyn Error>> {
+    let server = AccessApiTestServer::start("component-hashes").await?;
+    let owner_role = server.owner_role_id()?;
+    let (_owner_link_id, owner_cookie) = server.redeem_role_cookie(owner_role, None).await?;
+
+    let health_resp = server.req("GET", "/health", None).await?;
+    assert_eq!(health_resp.status, StatusCode::OK);
+    let health: beamshift_contracts::HealthStatus = health_resp.json()?;
+    assert_eq!(
+        health.web_assets_hash.as_deref(),
+        Some(beamshift_server::build_info::WEB_ASSETS_HASH)
+    );
+    assert!(!beamshift_server::build_info::WEB_ASSETS_HASH.is_empty());
+    assert_eq!(
+        health
+            .components
+            .get_known(beamshift_contracts::ComponentKind::WebAssets),
+        Some(beamshift_server::build_info::WEB_ASSETS_HASH)
+    );
+    assert_eq!(
+        health
+            .components
+            .get_known(beamshift_contracts::ComponentKind::Server),
+        Some(beamshift_server::build_info::SERVER_BUILD_HASH)
+    );
+    assert_eq!(
+        health
+            .components
+            .get_known(beamshift_contracts::ComponentKind::Daemon),
+        Some(beamshift_server::build_info::DAEMON_BUILD_HASH)
+    );
+    assert_eq!(
+        health
+            .components
+            .get_known(beamshift_contracts::ComponentKind::Agentd),
+        Some(beamshift_server::build_info::AGENTD_BUILD_HASH)
+    );
+    assert!(!beamshift_server::build_info::SERVER_BUILD_HASH.is_empty());
+    assert!(!beamshift_server::build_info::DAEMON_BUILD_HASH.is_empty());
+    assert!(!beamshift_server::build_info::AGENTD_BUILD_HASH.is_empty());
+
+    let mut request = format!("ws://{}/ws", server.addr).into_client_request()?;
+    let previous = request
+        .headers_mut()
+        .insert("Cookie", HeaderValue::from_str(&owner_cookie)?);
+    assert!(previous.is_none());
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await?;
+    let hello = recv_server_message(&mut ws).await?;
+    match hello {
+        ServerMessage::Hello {
+            protocol_version,
+            boot_id,
+            web_assets_hash,
+            components,
+            ..
+        } => {
+            assert_eq!(protocol_version, beamshift_contracts::PROTOCOL_VERSION);
+            assert!(boot_id.is_some());
+            assert_eq!(
+                web_assets_hash.as_deref(),
+                Some(beamshift_server::build_info::WEB_ASSETS_HASH)
+            );
+            assert_eq!(components, health.components);
+        }
+        other => return Err(format!("expected Hello, got {other:?}").into()),
+    }
+    drop(ws);
+    server.finish().await
+}

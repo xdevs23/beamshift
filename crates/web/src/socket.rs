@@ -5,7 +5,9 @@ use std::error::Error;
 use std::fmt;
 use std::rc::Rc;
 
-use beamshift_contracts::{ChangeTopic, ClientMessage, ServerMessage};
+use beamshift_contracts::{
+    ChangeTopic, ClientMessage, ServerMessage, effective_web_assets_hash, normalize_component_hash,
+};
 use js_sys::Reflect;
 use leptos::prelude::{Set, Update, WriteSignal};
 use wasm_bindgen::closure::Closure;
@@ -13,7 +15,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{CloseEvent, Event, EventTarget, MessageEvent, WebSocket, Window};
 
-use crate::server_identity::{check_server_identity, is_same_server};
+use crate::server_identity::{check_server_identity, requires_frontend_reload};
 use crate::timer::BrowserTimer;
 
 // Product decision: interactive browser reconnect waits start at 500 ms and cap at 15 s.
@@ -121,8 +123,7 @@ impl SocketHandle {
                 attempts: 0,
                 ping_seq: 0,
                 socket_gen: 0,
-                has_connected_once: false,
-                initial_boot_id: None,
+                identity: ServerIdentityState::default(),
                 identity_check_in_flight: false,
                 paused: false,
                 active: None,
@@ -416,17 +417,20 @@ impl SocketHandle {
     }
 
     fn verify_server_identity(&self) {
-        let expected_boot_id = {
+        let (expected_boot_id, expected_web_assets_hash) = {
             let mut ctrl = self.controller.borrow_mut();
-            if !ctrl.has_connected_once || ctrl.identity_check_in_flight {
+            if !ctrl.identity.has_connected_once() || ctrl.identity_check_in_flight {
                 return;
             }
             ctrl.identity_check_in_flight = true;
-            ctrl.initial_boot_id.clone()
+            (
+                ctrl.identity.boot_id().map(ToOwned::to_owned),
+                ctrl.identity.web_assets_hash().map(ToOwned::to_owned),
+            )
         };
         let handle = self.clone();
         spawn_local(async move {
-            let check = check_server_identity(expected_boot_id).await;
+            let check = check_server_identity(expected_boot_id, expected_web_assets_hash).await;
             handle.controller.borrow_mut().identity_check_in_flight = false;
             if check.requires_page_reload() {
                 handle.reload_page();
@@ -452,7 +456,57 @@ impl SocketHandle {
 enum ServerGreeting {
     FirstConnection,
     Reconnected,
-    ServerRestarted,
+    ReloadRequired,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ServerIdentityState {
+    has_connected_once: bool,
+    boot_id: Option<String>,
+    web_assets_hash: Option<String>,
+}
+
+impl ServerIdentityState {
+    const fn has_connected_once(&self) -> bool {
+        self.has_connected_once
+    }
+
+    fn boot_id(&self) -> Option<&str> {
+        self.boot_id.as_deref()
+    }
+
+    fn web_assets_hash(&self) -> Option<&str> {
+        self.web_assets_hash.as_deref()
+    }
+
+    fn accept_greeting(
+        &mut self,
+        boot_id: Option<String>,
+        web_assets_hash: Option<&str>,
+        protocol_version: u32,
+    ) -> ServerGreeting {
+        let normalized_hash = normalize_component_hash(web_assets_hash).map(ToOwned::to_owned);
+        if self.has_connected_once {
+            if requires_frontend_reload(
+                self.boot_id.as_deref(),
+                self.web_assets_hash.as_deref(),
+                boot_id.as_deref(),
+                normalized_hash.as_deref(),
+                protocol_version,
+            ) {
+                return ServerGreeting::ReloadRequired;
+            }
+            self.boot_id = boot_id;
+            if normalized_hash.is_some() {
+                self.web_assets_hash = normalized_hash;
+            }
+            return ServerGreeting::Reconnected;
+        }
+        self.has_connected_once = true;
+        self.boot_id = boot_id;
+        self.web_assets_hash = normalized_hash;
+        ServerGreeting::FirstConnection
+    }
 }
 
 struct SocketController {
@@ -463,8 +517,7 @@ struct SocketController {
     attempts: u32,
     ping_seq: u64,
     socket_gen: u64,
-    has_connected_once: bool,
-    initial_boot_id: Option<String>,
+    identity: ServerIdentityState,
     identity_check_in_flight: bool,
     paused: bool,
     active: Option<LiveSocket>,
@@ -495,27 +548,20 @@ impl SocketController {
     fn accept_greeting(
         &mut self,
         boot_id: Option<String>,
+        web_assets_hash: Option<&str>,
         protocol_version: u32,
     ) -> ServerGreeting {
-        if self.has_connected_once
-            && !is_same_server(
-                self.initial_boot_id.as_deref(),
-                boot_id.as_deref(),
-                protocol_version,
-            )
-        {
-            return ServerGreeting::ServerRestarted;
+        let greeting = self
+            .identity
+            .accept_greeting(boot_id, web_assets_hash, protocol_version);
+        if greeting == ServerGreeting::ReloadRequired {
+            return greeting;
         }
         if let Some(live) = self.active.as_mut() {
             live.greeted = true;
         }
         self.attempts = 0;
-        if self.has_connected_once {
-            return ServerGreeting::Reconnected;
-        }
-        self.has_connected_once = true;
-        self.initial_boot_id = boot_id;
-        ServerGreeting::FirstConnection
+        greeting
     }
 
     fn clear_liveness_timers(&mut self) {
@@ -613,13 +659,18 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             protocol_version,
             schema_version,
             boot_id,
+            web_assets_hash,
+            components,
         } => {
+            let resolved_web_assets_hash =
+                effective_web_assets_hash(web_assets_hash.as_deref(), &components);
             let (greeting, current_url, set_state, revs) = {
                 let mut ctrl = handle.controller.borrow_mut();
-                let greeting = ctrl.accept_greeting(boot_id, protocol_version);
+                let greeting =
+                    ctrl.accept_greeting(boot_id, resolved_web_assets_hash, protocol_version);
                 (greeting, ctrl.url.clone(), ctrl.set_state, ctrl.revs)
             };
-            if greeting == ServerGreeting::ServerRestarted {
+            if greeting == ServerGreeting::ReloadRequired {
                 handle.reload_page();
                 return;
             }
@@ -629,10 +680,7 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
                 protocol_version,
                 schema_version,
             });
-            revs.bump_all();
-            if greeting == ServerGreeting::Reconnected {
-                bump_rev(revs.terminal_sync);
-            }
+            apply_greeting_revs(greeting, revs);
         }
         ServerMessage::Changed { topic } => {
             let revs = handle.controller.borrow().revs;
@@ -676,6 +724,16 @@ impl RevSignals {
     }
 }
 
+fn apply_greeting_revs(greeting: ServerGreeting, revs: RevSignals) {
+    if greeting == ServerGreeting::ReloadRequired {
+        return;
+    }
+    revs.bump_all();
+    if greeting == ServerGreeting::Reconnected {
+        bump_rev(revs.terminal_sync);
+    }
+}
+
 fn bump_rev(signal: WriteSignal<u64>) {
     signal.update(|rev| *rev = rev.wrapping_add(1));
 }
@@ -712,4 +770,170 @@ fn random_byte(window: &Window) -> u8 {
         return buf[0];
     }
     u8::MAX / 2
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::{
+        ComponentKind, ComponentVersions, PROTOCOL_VERSION, effective_web_assets_hash,
+    };
+    use leptos::prelude::{GetUntracked, Owner, signal};
+
+    use super::{RevSignals, ServerGreeting, ServerIdentityState, apply_greeting_revs};
+
+    #[test]
+    fn backend_only_restart_updates_boot_id_and_resyncs_without_reload() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let (projects_rev, set_projects_rev) = signal(1_u64);
+            let (tabs_rev, set_tabs_rev) = signal(1_u64);
+            let (board_rev, set_board_rev) = signal(1_u64);
+            let (ledger_rev, set_ledger_rev) = signal(1_u64);
+            let (catalog_rev, set_catalog_rev) = signal(1_u64);
+            let (title_settings_rev, set_title_settings_rev) = signal(1_u64);
+            let (hostdo_rev, set_hostdo_rev) = signal(1_u64);
+            let (voice_rev, set_voice_rev) = signal(1_u64);
+            let (schedules_rev, set_schedules_rev) = signal(1_u64);
+            let (access_rev, set_access_rev) = signal(1_u64);
+            let (host_tls_rev, set_host_tls_rev) = signal(1_u64);
+            let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
+            let revs = RevSignals {
+                projects: set_projects_rev,
+                tabs: set_tabs_rev,
+                board: set_board_rev,
+                ledger: set_ledger_rev,
+                catalog: set_catalog_rev,
+                title_settings: set_title_settings_rev,
+                hostdo: set_hostdo_rev,
+                voice: set_voice_rev,
+                schedules: set_schedules_rev,
+                access: set_access_rev,
+                host_tls: set_host_tls_rev,
+                terminal_sync: set_terminal_sync_rev,
+            };
+
+            let mut state = ServerIdentityState::default();
+            let first = state.accept_greeting(
+                Some(String::from("boot-1")),
+                Some("assets-aaa"),
+                PROTOCOL_VERSION,
+            );
+            assert_eq!(first, ServerGreeting::FirstConnection);
+            assert_eq!(state.boot_id(), Some("boot-1"));
+            assert_eq!(state.web_assets_hash(), Some("assets-aaa"));
+            apply_greeting_revs(first, revs);
+            assert_eq!(projects_rev.get_untracked(), 2);
+            assert_eq!(terminal_sync_rev.get_untracked(), 0);
+
+            let restarted = state.accept_greeting(
+                Some(String::from("boot-2")),
+                Some("assets-aaa"),
+                PROTOCOL_VERSION,
+            );
+            assert_eq!(restarted, ServerGreeting::Reconnected);
+            assert_eq!(state.boot_id(), Some("boot-2"));
+            assert_eq!(state.web_assets_hash(), Some("assets-aaa"));
+            apply_greeting_revs(restarted, revs);
+            assert_eq!(projects_rev.get_untracked(), 3);
+            assert_eq!(tabs_rev.get_untracked(), 3);
+            assert_eq!(board_rev.get_untracked(), 3);
+            assert_eq!(ledger_rev.get_untracked(), 3);
+            assert_eq!(catalog_rev.get_untracked(), 3);
+            assert_eq!(title_settings_rev.get_untracked(), 3);
+            assert_eq!(hostdo_rev.get_untracked(), 3);
+            assert_eq!(voice_rev.get_untracked(), 3);
+            assert_eq!(schedules_rev.get_untracked(), 3);
+            assert_eq!(access_rev.get_untracked(), 3);
+            assert_eq!(host_tls_rev.get_untracked(), 3);
+            assert_eq!(terminal_sync_rev.get_untracked(), 1);
+
+            let second_restart = state.accept_greeting(
+                Some(String::from("boot-3")),
+                Some("assets-aaa"),
+                PROTOCOL_VERSION,
+            );
+            assert_eq!(second_restart, ServerGreeting::Reconnected);
+            assert_eq!(state.boot_id(), Some("boot-3"));
+        });
+    }
+
+    #[test]
+    fn frontend_asset_change_triggers_reload() {
+        let mut state = ServerIdentityState::default();
+        assert_eq!(
+            state.accept_greeting(
+                Some(String::from("boot-1")),
+                Some("assets-aaa"),
+                PROTOCOL_VERSION,
+            ),
+            ServerGreeting::FirstConnection
+        );
+        assert_eq!(
+            state.accept_greeting(
+                Some(String::from("boot-2")),
+                Some("assets-bbb"),
+                PROTOCOL_VERSION,
+            ),
+            ServerGreeting::ReloadRequired
+        );
+        assert_eq!(
+            state.accept_greeting(
+                Some(String::from("boot-1")),
+                Some("assets-bbb"),
+                PROTOCOL_VERSION,
+            ),
+            ServerGreeting::ReloadRequired
+        );
+    }
+
+    #[test]
+    fn protocol_version_change_triggers_reload_even_with_matching_assets() {
+        let mut state = ServerIdentityState::default();
+        assert_eq!(
+            state.accept_greeting(
+                Some(String::from("boot-1")),
+                Some("assets-aaa"),
+                PROTOCOL_VERSION,
+            ),
+            ServerGreeting::FirstConnection
+        );
+        assert_eq!(
+            state.accept_greeting(
+                Some(String::from("boot-1")),
+                Some("assets-aaa"),
+                PROTOCOL_VERSION + 1,
+            ),
+            ServerGreeting::ReloadRequired
+        );
+    }
+
+    #[test]
+    fn missing_web_assets_hash_falls_back_to_boot_id_and_component_map() {
+        let components =
+            ComponentVersions::new().with_known(ComponentKind::WebAssets, "from-components");
+        let resolved = effective_web_assets_hash(None, &components);
+        assert_eq!(resolved, Some("from-components"));
+
+        let mut legacy = ServerIdentityState::default();
+        assert_eq!(
+            legacy.accept_greeting(Some(String::from("boot-1")), None, PROTOCOL_VERSION),
+            ServerGreeting::FirstConnection
+        );
+        assert_eq!(
+            legacy.accept_greeting(Some(String::from("boot-1")), None, PROTOCOL_VERSION),
+            ServerGreeting::Reconnected
+        );
+        assert_eq!(
+            legacy.accept_greeting(Some(String::from("boot-2")), None, PROTOCOL_VERSION),
+            ServerGreeting::ReloadRequired
+        );
+        assert_eq!(
+            legacy.accept_greeting(
+                Some(String::from("boot-1")),
+                Some("assets-new"),
+                PROTOCOL_VERSION,
+            ),
+            ServerGreeting::ReloadRequired
+        );
+    }
 }

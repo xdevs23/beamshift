@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod access_links;
+pub mod build_info;
 pub mod control;
 pub mod private_files;
 pub mod server_urls;

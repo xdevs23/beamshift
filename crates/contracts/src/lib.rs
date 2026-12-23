@@ -3,6 +3,7 @@
 
 mod access;
 mod attachments;
+mod components;
 mod dashboard;
 mod git;
 mod harness;
@@ -31,6 +32,10 @@ pub use attachments::{
     AttachmentBlockDto, MODEL_INLINE_IMAGE_MEDIA_TYPES, SAFE_INLINE_IMAGE_MEDIA_TYPES,
     SNIFF_HEADER_BYTES, is_model_inline_image, is_safe_inline_image, sniff_attachment_media_type,
     sniff_draft_media_type,
+};
+pub use components::{
+    ComponentKind, ComponentUpdateDecision, ComponentVersions, compare_component_hash,
+    effective_web_assets_hash, normalize_component_hash,
 };
 pub use dashboard::{
     DashboardSnapshot, HostCpuVitals, HostDiskVitals, HostMemoryVitals, HostNetworkVitals,
@@ -140,6 +145,10 @@ pub enum ServerMessage {
         schema_version: u32,
         #[serde(default)]
         boot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        web_assets_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "ComponentVersions::is_empty")]
+        components: ComponentVersions,
     },
     Pong {
         seq: u64,
@@ -160,6 +169,10 @@ pub struct HealthStatus {
     pub foreign_keys_enabled: bool,
     #[serde(default)]
     pub boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_assets_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "ComponentVersions::is_empty")]
+    pub components: ComponentVersions,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1433,7 +1446,8 @@ impl fmt::Debug for DecideHostCommandRequest {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChangeTopic, CreateTaskRequest, SubTaskRecord, TaskCommentRecord, TaskRecord,
+        ChangeTopic, ComponentKind, ComponentVersions, CreateTaskRequest, HealthStatus,
+        PROTOCOL_VERSION, ServerMessage, SubTaskRecord, TaskCommentRecord, TaskRecord,
         TaskStatusWire, TaskTrackWire, TaskTypeWire, TermClientMessage, TermColor, TermHistoryRow,
         TermServerMessage, TermSpan, UpdateTaskRequest,
     };
@@ -1626,6 +1640,66 @@ mod tests {
         let encoded = serde_json::to_string(&attributed)?;
         let decoded: TaskCommentRecord = serde_json::from_str(&encoded)?;
         assert_eq!(decoded, attributed);
+        Ok(())
+    }
+
+    #[test]
+    fn hello_and_health_component_hashes_roundtrip_and_accept_legacy_json()
+    -> Result<(), serde_json::Error> {
+        let legacy_hello: ServerMessage = serde_json::from_str(
+            r#"{"type":"hello","server_version":"0.1.0","protocol_version":2,"schema_version":1,"boot_id":"b1"}"#,
+        )?;
+        assert_eq!(
+            legacy_hello,
+            ServerMessage::Hello {
+                server_version: String::from("0.1.0"),
+                protocol_version: 2,
+                schema_version: 1,
+                boot_id: Some(String::from("b1")),
+                web_assets_hash: None,
+                components: ComponentVersions::new(),
+            }
+        );
+
+        let components = ComponentVersions::new()
+            .with_known(ComponentKind::WebAssets, "web123")
+            .with_known(ComponentKind::Server, "srv123")
+            .with_known(ComponentKind::Daemon, "dmn123");
+        let hello = ServerMessage::Hello {
+            server_version: String::from("0.1.0"),
+            protocol_version: PROTOCOL_VERSION,
+            schema_version: 1,
+            boot_id: Some(String::from("b2")),
+            web_assets_hash: Some(String::from("web123")),
+            components: components.clone(),
+        };
+        let encoded_hello = serde_json::to_string(&hello)?;
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&encoded_hello)?,
+            hello
+        );
+
+        let legacy_health: HealthStatus = serde_json::from_str(
+            r#"{"server_version":"0.1.0","protocol_version":2,"schema_version":1,"wal_enabled":true,"foreign_keys_enabled":true,"boot_id":"b1"}"#,
+        )?;
+        assert_eq!(legacy_health.web_assets_hash, None);
+        assert!(legacy_health.components.is_empty());
+
+        let health = HealthStatus {
+            server_version: String::from("0.1.0"),
+            protocol_version: PROTOCOL_VERSION,
+            schema_version: 1,
+            wal_enabled: true,
+            foreign_keys_enabled: true,
+            boot_id: Some(String::from("b2")),
+            web_assets_hash: Some(String::from("web123")),
+            components,
+        };
+        let encoded_health = serde_json::to_string(&health)?;
+        assert_eq!(
+            serde_json::from_str::<HealthStatus>(&encoded_health)?,
+            health
+        );
         Ok(())
     }
 }

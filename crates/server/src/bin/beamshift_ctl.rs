@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use beamshift_contracts::{ComponentKind, ComponentUpdateDecision, compare_component_hash};
 use beamshift_core::access::SEEDED_OWNER_ROLE_NAME;
 use beamshift_daemon_protocol::run_dir::default_data_dir;
 use beamshift_server::access_links::{MAX_TTL_MINS, MIN_TTL_MINS};
@@ -389,9 +390,38 @@ fn format_status_text(status: &ServerStatus) -> String {
         String::from("  Health: ok"),
         format!("  Version: {}", status.version),
         format!("  Web assets: {}", status.web_assets_hash),
-        format!("  Boot ID: {}", status.boot_id),
-        format!("  Started: {}", format_started_at(status.started_at_ms)),
     ];
+    if !status.components.is_empty() {
+        lines.push(String::from("  Components:"));
+        for (name, hash) in status.components.iter() {
+            if name == ComponentKind::Daemon.as_str()
+                && let Some(running) = status.running_daemon_hash.as_deref()
+            {
+                match compare_component_hash(Some(running), Some(hash)) {
+                    ComponentUpdateDecision::UpdateRequired => {
+                        lines.push(format!(
+                            "    {name}: {hash} (running: {running}, update available)"
+                        ));
+                    }
+                    ComponentUpdateDecision::Unchanged | ComponentUpdateDecision::Missing => {
+                        lines.push(format!("    {name}: {hash}"));
+                    }
+                }
+            } else {
+                lines.push(format!("    {name}: {hash}"));
+            }
+        }
+    }
+    if status.components.get_known(ComponentKind::Daemon).is_none()
+        && let Some(running) = status.running_daemon_hash.as_deref()
+    {
+        lines.push(format!("  Running daemon: {running}"));
+    }
+    lines.push(format!("  Boot ID: {}", status.boot_id));
+    lines.push(format!(
+        "  Started: {}",
+        format_started_at(status.started_at_ms)
+    ));
     if status.bind_addr == status.bound_addr {
         lines.push(format!("  Bound: {}", status.bound_addr));
     } else {
@@ -477,6 +507,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
+    use beamshift_contracts::{ComponentKind, ComponentVersions};
     use beamshift_core::access::AccessStore;
     use beamshift_server::control::{
         ControlExchangeStage, ControlRuntime, ControlRuntimeConfig, ControlServer, ServerLock,
@@ -535,6 +566,12 @@ mod tests {
                 pid: process::id(),
                 version: String::from("0.1.0-ctl-test"),
                 web_assets_hash: String::from("abcdef0123456789"),
+                components: ComponentVersions::new()
+                    .with_known(ComponentKind::WebAssets, "abcdef0123456789")
+                    .with_known(ComponentKind::Server, "srv-ctl-hash")
+                    .with_known(ComponentKind::Daemon, "dmn-ctl-hash")
+                    .with_known(ComponentKind::Agentd, "agd-ctl-hash"),
+                running_daemon_hash: Some(Arc::new(|| Some(String::from("dmn-ctl-hash")))),
                 boot_id: String::from("boot-ctl-1"),
                 started_at_ms: 1_700_000_000_000,
                 bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -764,6 +801,12 @@ mod tests {
             pid: 4242,
             version: String::from("0.1.0"),
             web_assets_hash: String::from("deadbeef1234"),
+            components: ComponentVersions::new()
+                .with_known(ComponentKind::WebAssets, "deadbeef1234")
+                .with_known(ComponentKind::Server, "srv-abc123")
+                .with_known(ComponentKind::Daemon, "dmn-new456")
+                .with_known(ComponentKind::Agentd, "agd-7890ab"),
+            running_daemon_hash: Some(String::from("dmn-old111")),
             boot_id: String::from("boot-42"),
             started_at_ms: 1_700_000_000_000,
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787),
@@ -780,6 +823,13 @@ mod tests {
         assert!(rendered.contains("Health: ok"));
         assert!(rendered.contains("Version: 0.1.0"));
         assert!(rendered.contains("Web assets: deadbeef1234"));
+        assert!(rendered.contains("Components:"));
+        assert!(rendered.contains("    web_assets: deadbeef1234"));
+        assert!(rendered.contains("    server: srv-abc123"));
+        assert!(
+            rendered.contains("    daemon: dmn-new456 (running: dmn-old111, update available)")
+        );
+        assert!(rendered.contains("    agentd: agd-7890ab"));
         assert!(rendered.contains("Boot ID: boot-42"));
         assert!(rendered.contains("Started: 2023-11-14T22:13:20Z"));
         assert!(rendered.contains("Bound: 127.0.0.1:8787\n"));
@@ -923,6 +973,10 @@ mod tests {
         );
         assert!(status_out.stdout.contains("Version: 0.1.0-ctl-test"));
         assert!(status_out.stdout.contains("Web assets: abcdef0123456789"));
+        assert!(status_out.stdout.contains("Components:"));
+        assert!(status_out.stdout.contains("    server: srv-ctl-hash"));
+        assert!(status_out.stdout.contains("    daemon: dmn-ctl-hash\n"));
+        assert!(status_out.stdout.contains("    agentd: agd-ctl-hash"));
         assert!(
             status_out
                 .stdout
@@ -946,6 +1000,18 @@ mod tests {
         let parsed_status: ServerStatus = serde_json::from_str(&status_json.stdout)?;
         assert_eq!(parsed_status.pid, process::id());
         assert_eq!(parsed_status.web_assets_hash, "abcdef0123456789");
+        assert_eq!(
+            parsed_status.components.get_known(ComponentKind::Server),
+            Some("srv-ctl-hash")
+        );
+        assert_eq!(
+            parsed_status.components.get_known(ComponentKind::Daemon),
+            Some("dmn-ctl-hash")
+        );
+        assert_eq!(
+            parsed_status.running_daemon_hash.as_deref(),
+            Some("dmn-ctl-hash")
+        );
 
         let stop_out = execute(
             Cli::try_parse_from(["beamshift-ctl", "--data-dir", &data_dir_arg, "stop"])?,

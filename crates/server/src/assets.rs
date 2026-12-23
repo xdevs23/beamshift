@@ -402,30 +402,11 @@ fn if_none_match_matches(headers: &HeaderMap, target_etag: &str) -> bool {
         .any(|raw| etag_matches_if_none_match(raw, target_etag))
 }
 
+pub const WEB_ASSETS_HASH: &str = embedded::WEB_ASSETS_HASH;
+
 #[must_use]
-pub fn web_assets_hash() -> String {
-    let mut hasher = Sha256::new();
-    for (name, hash) in [
-        ("index.html", embedded::INDEX_HTML.hash),
-        ("style.css", embedded::STYLE_CSS.hash),
-        ("beamshift_web.js", embedded::WASM_JS.hash),
-        ("beamshift_web_bg.wasm", embedded::WASM_BG.hash),
-        ("lucide-sprite.svg", embedded::LUCIDE_SPRITE.hash),
-        ("lucide-LICENSE", embedded::LUCIDE_LICENSE.hash),
-        ("voice_worklet.js", embedded::VOICE_WORKLET_JS.hash),
-    ] {
-        hasher.update(name.as_bytes());
-        hasher.update(b":");
-        hasher.update(hash.as_bytes());
-        hasher.update(b"\n");
-    }
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(16);
-    for byte in &digest[..8] {
-        out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-        out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
-    }
-    out
+pub const fn web_assets_hash() -> &'static str {
+    WEB_ASSETS_HASH
 }
 
 fn short_sha256_hex(bytes: &[u8]) -> String {

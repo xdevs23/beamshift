@@ -17,6 +17,7 @@ use beamshift_guest_wire::{
     VM_FILES_DONE_SUBPATH, VM_FILES_POLL_SUBPATH, VM_FILES_RECEIVE_SUBPATH, VM_FILES_STAT_SUBPATH,
     VM_FILES_STREAM_SUBPATH, VM_FILES_TELEMETRY_SUBPATH,
 };
+use beamshift_server::build_info;
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
 use tokio::sync::{Mutex, Notify};
@@ -573,5 +574,7 @@ async fn health(
         wal_enabled: status.wal_enabled,
         foreign_keys_enabled: status.foreign_keys_enabled,
         boot_id: Some(context.boot_id.clone()),
+        web_assets_hash: Some(build_info::WEB_ASSETS_HASH.to_owned()),
+        components: build_info::component_versions(),
     }))
 }

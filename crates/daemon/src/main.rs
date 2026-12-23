@@ -21,6 +21,8 @@ use clap::Parser;
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 
+pub(crate) const DAEMON_BUILD_HASH: &str = env!("BEAMSHIFT_DAEMON_BUILD_HASH");
+
 #[derive(Debug, Parser)]
 #[command(name = "beamshift-daemon", version)]
 struct Args {

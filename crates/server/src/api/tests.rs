@@ -403,6 +403,7 @@ pub(crate) async fn connect_ping_only_daemon(
                     protocol_version: Some(beamshift_contracts::PROTOCOL_VERSION),
                     daemon_pid: std::process::id(),
                     capabilities: Some(vec![DaemonCapability::Tabs, DaemonCapability::StopVm]),
+                    build_hash: Some(beamshift_server::build_info::DAEMON_BUILD_HASH.to_owned()),
                 }),
                 Ok(Some(ClientHello::Rpc(RpcRequest::ListTabs { .. }))) => {
                     Some(RpcResponse::Tabs(Vec::new()))

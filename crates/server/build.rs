@@ -310,8 +310,48 @@ fn verify_required_assets(dist_dir: &Path, index_path: &Path) -> Result<(), WebA
     }
 }
 
+fn combined_web_assets_hash(prepared: &[PreparedAsset]) -> String {
+    let mut hasher = Sha256::new();
+    for (const_name, canonical_name) in [
+        ("INDEX_HTML", INDEX_FILE_NAME),
+        ("STYLE_CSS", STYLE_FILE_NAME),
+        ("WASM_JS", JS_FILE_NAME),
+        ("WASM_BG", WASM_FILE_NAME),
+        ("LUCIDE_SPRITE", LUCIDE_SPRITE_FILE_NAME),
+        ("LUCIDE_LICENSE", LUCIDE_LICENSE_FILE_NAME),
+        ("VOICE_WORKLET_JS", "voice_worklet.js"),
+    ] {
+        if let Some(asset) = prepared.iter().find(|item| item.const_name == const_name) {
+            hasher.update(canonical_name.as_bytes());
+            hasher.update(b":");
+            hasher.update(asset.hash.as_bytes());
+            hasher.update(b"\n");
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+fn resolve_component_hash(env_var: &str, fallback: &str) -> String {
+    if let Ok(value) = env::var(env_var) {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    fallback.to_owned()
+}
+
 fn main() -> Result<(), WebAssetsBuildError> {
     println!("cargo:rerun-if-env-changed=BEAMSHIFT_WEB_DIST");
+    println!("cargo:rerun-if-env-changed=BEAMSHIFT_SERVER_BUILD_HASH");
+    println!("cargo:rerun-if-env-changed=BEAMSHIFT_DAEMON_BUILD_HASH");
+    println!("cargo:rerun-if-env-changed=BEAMSHIFT_AGENTD_BUILD_HASH");
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let dist_dir = resolve_absolute(
@@ -371,7 +411,34 @@ fn main() -> Result<(), WebAssetsBuildError> {
         hash: short_sha256_hex(&voice_worklet_bytes),
     });
 
+    let web_assets_hash = combined_web_assets_hash(&prepared);
+    let version = env!("CARGO_PKG_VERSION");
+    let profile = env::var("PROFILE").unwrap_or_else(|_| String::from("unknown"));
+    let target = env::var("TARGET").unwrap_or_else(|_| String::from("unknown"));
+    let server_build_hash = resolve_component_hash(
+        "BEAMSHIFT_SERVER_BUILD_HASH",
+        &format!("dev-server-{version}-{profile}-{target}-{web_assets_hash}"),
+    );
+    let daemon_build_hash = resolve_component_hash(
+        "BEAMSHIFT_DAEMON_BUILD_HASH",
+        &format!("dev-daemon-{version}-{profile}-{target}"),
+    );
+    let agentd_build_hash = resolve_component_hash(
+        "BEAMSHIFT_AGENTD_BUILD_HASH",
+        &format!("dev-agentd-{version}-{profile}-{target}"),
+    );
+
+    println!("cargo:rustc-env=BEAMSHIFT_WEB_ASSETS_HASH={web_assets_hash}");
+    println!("cargo:rustc-env=BEAMSHIFT_SERVER_BUILD_HASH={server_build_hash}");
+    println!("cargo:rustc-env=BEAMSHIFT_DAEMON_BUILD_HASH={daemon_build_hash}");
+    println!("cargo:rustc-env=BEAMSHIFT_AGENTD_BUILD_HASH={agentd_build_hash}");
+
     let mut generated = String::new();
+    writeln!(
+        &mut generated,
+        "pub const WEB_ASSETS_HASH: &str = {web_assets_hash:?};"
+    )
+    .map_err(WebAssetsBuildError::FormatModule)?;
     for asset in &prepared {
         emit_asset_const(&mut generated, asset)?;
     }

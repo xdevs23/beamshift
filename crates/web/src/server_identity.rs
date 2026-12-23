@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::PROTOCOL_VERSION;
+use beamshift_contracts::{
+    ComponentUpdateDecision, PROTOCOL_VERSION, compare_component_hash, effective_web_assets_hash,
+    normalize_component_hash,
+};
 
 use crate::api::{self, ClientApiError};
 
@@ -32,21 +35,44 @@ impl ServerIdentityCheck {
     }
 }
 
-pub fn is_same_server(
+#[must_use]
+pub fn requires_frontend_reload(
     expected_boot_id: Option<&str>,
-    boot_id: Option<&str>,
+    expected_web_assets_hash: Option<&str>,
+    incoming_boot_id: Option<&str>,
+    incoming_web_assets_hash: Option<&str>,
     protocol_version: u32,
 ) -> bool {
-    boot_id == expected_boot_id && protocol_version == PROTOCOL_VERSION
+    if protocol_version != PROTOCOL_VERSION {
+        return true;
+    }
+    let expected_hash = normalize_component_hash(expected_web_assets_hash);
+    let incoming_hash = normalize_component_hash(incoming_web_assets_hash);
+    match compare_component_hash(expected_hash, incoming_hash) {
+        ComponentUpdateDecision::Unchanged => false,
+        ComponentUpdateDecision::UpdateRequired => true,
+        ComponentUpdateDecision::Missing => {
+            expected_hash.is_some()
+                || incoming_hash.is_some()
+                || expected_boot_id != incoming_boot_id
+        }
+    }
 }
 
-pub async fn check_server_identity(expected_boot_id: Option<String>) -> ServerIdentityCheck {
+pub async fn check_server_identity(
+    expected_boot_id: Option<String>,
+    expected_web_assets_hash: Option<String>,
+) -> ServerIdentityCheck {
     let Ok(health) = api::fetch_health().await else {
         return ServerIdentityCheck::ServerUnreachable;
     };
-    if !is_same_server(
+    let incoming_web_assets_hash =
+        effective_web_assets_hash(health.web_assets_hash.as_deref(), &health.components);
+    if requires_frontend_reload(
         expected_boot_id.as_deref(),
+        expected_web_assets_hash.as_deref(),
         health.boot_id.as_deref(),
+        incoming_web_assets_hash,
         health.protocol_version,
     ) {
         return ServerIdentityCheck::ServerReplaced;

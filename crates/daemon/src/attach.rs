@@ -132,6 +132,7 @@ impl AttachedSession<'_> {
             protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
             daemon_pid: process::id(),
             capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
+            build_hash: Some(crate::DAEMON_BUILD_HASH.to_owned()),
             live_tabs: live_tabs.into_iter().map(TabMetaWire::from).collect(),
             background_boots: background_boots
                 .into_iter()
@@ -280,6 +281,7 @@ mod tests {
         let Some(ServerEvent::Welcome {
             protocol_version,
             capabilities,
+            build_hash,
             ..
         }) = live.reader.read::<ServerEvent>().await?
         else {
@@ -290,6 +292,8 @@ mod tests {
             capabilities,
             Some(DaemonCapabilities::current_daemon().to_wire())
         );
+        assert_eq!(build_hash.as_deref(), Some(crate::DAEMON_BUILD_HASH));
+        assert!(!crate::DAEMON_BUILD_HASH.is_empty());
 
         let mut old = spawn_attach(&context, Some(4), "old-srv", &shutdown)?;
         old.task.await??;

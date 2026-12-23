@@ -7333,6 +7333,9 @@ mod session_routes_tests {
                         protocol_version: Some(beamshift_contracts::PROTOCOL_VERSION),
                         daemon_pid: std::process::id(),
                         capabilities: Some(vec![DaemonCapability::Tabs]),
+                        build_hash: Some(
+                            beamshift_server::build_info::DAEMON_BUILD_HASH.to_owned(),
+                        ),
                     };
                     if let Err(err) = writer.write(&pong).await {
                         eprintln!("fake daemon pong write failed: {err}");

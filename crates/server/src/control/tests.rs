@@ -10,6 +10,7 @@ use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use beamshift_contracts::{ComponentKind, ComponentVersions};
 use beamshift_core::access::{AccessStore, SEEDED_OWNER_ROLE_NAME};
 use beamshift_store::SqliteStore;
 use tokio::io::{AsyncWriteExt, duplex};
@@ -61,6 +62,12 @@ fn build_test_runtime(
         pid: process::id(),
         version: String::from("0.1.0-test"),
         web_assets_hash: String::from("0123456789abcdef"),
+        components: ComponentVersions::new()
+            .with_known(ComponentKind::WebAssets, "0123456789abcdef")
+            .with_known(ComponentKind::Server, "server-test-hash")
+            .with_known(ComponentKind::Daemon, "daemon-test-hash")
+            .with_known(ComponentKind::Agentd, "agentd-test-hash"),
+        running_daemon_hash: Some(Arc::new(|| Some(String::from("daemon-test-hash")))),
         boot_id: String::from("boot-test-1"),
         started_at_ms: 1_700_000_000_000,
         bind_addr,
@@ -212,6 +219,26 @@ async fn control_status_and_stop_round_trip() -> Result<(), Box<dyn Error>> {
     assert_eq!(status.pid, process::id());
     assert_eq!(status.version, "0.1.0-test");
     assert_eq!(status.web_assets_hash, "0123456789abcdef");
+    assert_eq!(
+        status.components.get_known(ComponentKind::WebAssets),
+        Some("0123456789abcdef")
+    );
+    assert_eq!(
+        status.components.get_known(ComponentKind::Server),
+        Some("server-test-hash")
+    );
+    assert_eq!(
+        status.components.get_known(ComponentKind::Daemon),
+        Some("daemon-test-hash")
+    );
+    assert_eq!(
+        status.components.get_known(ComponentKind::Agentd),
+        Some("agentd-test-hash")
+    );
+    assert_eq!(
+        status.running_daemon_hash.as_deref(),
+        Some("daemon-test-hash")
+    );
     assert_eq!(status.boot_id, "boot-test-1");
     assert_eq!(status.started_at_ms, 1_700_000_000_000);
     assert_eq!(

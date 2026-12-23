@@ -30,6 +30,8 @@ pub struct DaemonReady {
     pub daemon_pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<DaemonCapability>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +123,8 @@ define_wire_enum! {
             daemon_pid: u32,
             #[wire(default, skip_if = Option::is_none)]
             capabilities: Option<Vec<DaemonCapability>>,
+            #[wire(default, skip_if = Option::is_none)]
+            build_hash: Option<String>,
         },
         Tabs(Vec<TabMetaWire>),
         Tab(Option<TabMetaWire>),
@@ -183,6 +187,8 @@ define_wire_enum! {
             daemon_pid: u32,
             #[wire(default, skip_if = Option::is_none)]
             capabilities: Option<Vec<DaemonCapability>>,
+            #[wire(default, skip_if = Option::is_none)]
+            build_hash: Option<String>,
             #[wire(default)]
             live_tabs: Vec<TabMetaWire>,
             #[wire(default)]

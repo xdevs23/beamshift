@@ -26,6 +26,7 @@ pub async fn answer(context: &DaemonContext, request: RpcRequest) -> RpcResponse
             protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
             daemon_pid: process::id(),
             capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
+            build_hash: Some(crate::DAEMON_BUILD_HASH.to_owned()),
         },
         RpcRequest::ListTabs { project_id } => respond(
             pty.list_tabs(project_id.map(ProjectId::new).as_ref()),

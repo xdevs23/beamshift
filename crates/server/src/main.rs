@@ -320,27 +320,17 @@ async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
     else {
         return Ok(());
     };
-    let manager_runner_for_stop = Arc::clone(&context.manager_runner);
-    let control_runtime = Arc::new(ControlRuntime::new(ControlRuntimeConfig {
-        pid: process::id(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        web_assets_hash: assets::web_assets_hash(),
-        boot_id: context.boot_id.clone(),
+    let control_runtime = build_control_runtime(ControlRuntimeInputs {
+        context: &context,
         started_at_ms,
         bind_addr: args.bind,
         bound_addr: local_addr,
         vm_bridge_addr,
         tls_enabled: tls_config.is_some(),
         tailscale_socket: tailscale_socket.path.clone(),
-        data_dir: context.data_dir.clone(),
         control_socket_path: control_socket.path().to_path_buf(),
         log_path: run_dir.log_path(),
-        store: Arc::clone(&context.store),
-        shutdown: context.shutdown.clone(),
-        on_stop: Some(Arc::new(move || {
-            manager_runner_for_stop.begin_detach_for_shutdown();
-        })),
-    }));
+    });
     let control_server = ControlServer::spawn(control_socket, Arc::clone(&control_runtime));
     serve_and_shutdown(
         listener,
@@ -358,6 +348,45 @@ async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
         },
     )
     .await
+}
+
+struct ControlRuntimeInputs<'a> {
+    context: &'a Arc<ServerContext>,
+    started_at_ms: i64,
+    bind_addr: SocketAddr,
+    bound_addr: SocketAddr,
+    vm_bridge_addr: Option<SocketAddr>,
+    tls_enabled: bool,
+    tailscale_socket: PathBuf,
+    control_socket_path: PathBuf,
+    log_path: PathBuf,
+}
+
+fn build_control_runtime(inputs: ControlRuntimeInputs<'_>) -> Arc<ControlRuntime> {
+    let manager_runner_for_stop = Arc::clone(&inputs.context.manager_runner);
+    let daemon_for_status = Arc::clone(&inputs.context.daemon);
+    Arc::new(ControlRuntime::new(ControlRuntimeConfig {
+        pid: process::id(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        web_assets_hash: assets::web_assets_hash().to_owned(),
+        components: beamshift_server::build_info::component_versions(),
+        running_daemon_hash: Some(Arc::new(move || daemon_for_status.daemon_build_hash())),
+        boot_id: inputs.context.boot_id.clone(),
+        started_at_ms: inputs.started_at_ms,
+        bind_addr: inputs.bind_addr,
+        bound_addr: inputs.bound_addr,
+        vm_bridge_addr: inputs.vm_bridge_addr,
+        tls_enabled: inputs.tls_enabled,
+        tailscale_socket: inputs.tailscale_socket,
+        data_dir: inputs.context.data_dir.clone(),
+        control_socket_path: inputs.control_socket_path,
+        log_path: inputs.log_path,
+        store: Arc::clone(&inputs.context.store),
+        shutdown: inputs.context.shutdown.clone(),
+        on_stop: Some(Arc::new(move || {
+            manager_runner_for_stop.begin_detach_for_shutdown();
+        })),
+    }))
 }
 
 struct StartupRuntimeInputs {

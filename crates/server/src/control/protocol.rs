@@ -5,6 +5,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use beamshift_contracts::ComponentVersions;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +31,10 @@ pub struct ServerStatus {
     pub pid: u32,
     pub version: String,
     pub web_assets_hash: String,
+    #[serde(default, skip_serializing_if = "ComponentVersions::is_empty")]
+    pub components: ComponentVersions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_daemon_hash: Option<String>,
     pub boot_id: String,
     pub started_at_ms: i64,
     pub bind_addr: SocketAddr,

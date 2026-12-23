@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use beamshift_actor::lock_unpoison;
+use beamshift_contracts::compare_component_hash;
 use beamshift_core::access::{AccessStore, McpSubjectKind};
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::terminal::{TabExitHook, TabId, TabMeta, TabOwner, TabState};
@@ -159,14 +160,22 @@ impl DaemonEventHandler {
         let ServerAttachment {
             daemon_pid,
             capabilities,
+            daemon_build_hash,
             live_tabs,
             background_boots,
             pending_host_commands,
             events,
         } = daemon.attach_server(&self.server_id).await?;
+        let daemon_update = compare_component_hash(
+            daemon_build_hash.as_deref(),
+            Some(beamshift_server::build_info::DAEMON_BUILD_HASH),
+        );
         info!(
             daemon_pid,
             ?capabilities,
+            daemon_build_hash = daemon_build_hash.as_deref().unwrap_or("unknown"),
+            expected_daemon_hash = beamshift_server::build_info::DAEMON_BUILD_HASH,
+            ?daemon_update,
             live_tabs = live_tabs.len(),
             background_boots = background_boots.len(),
             pending_host_commands = pending_host_commands.len(),

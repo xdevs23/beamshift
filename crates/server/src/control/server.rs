@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use beamshift_contracts::ComponentVersions;
 use beamshift_store::SqliteStore;
 use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
@@ -31,6 +32,8 @@ pub struct ControlRuntimeConfig {
     pub pid: u32,
     pub version: String,
     pub web_assets_hash: String,
+    pub components: ComponentVersions,
+    pub running_daemon_hash: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     pub boot_id: String,
     pub started_at_ms: i64,
     pub bind_addr: SocketAddr,
@@ -50,6 +53,8 @@ pub struct ControlRuntime {
     pid: u32,
     version: String,
     web_assets_hash: String,
+    components: ComponentVersions,
+    running_daemon_hash: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     boot_id: String,
     started_at_ms: i64,
     bind_addr: SocketAddr,
@@ -72,6 +77,8 @@ impl ControlRuntime {
             pid: config.pid,
             version: config.version,
             web_assets_hash: config.web_assets_hash,
+            components: config.components,
+            running_daemon_hash: config.running_daemon_hash,
             boot_id: config.boot_id,
             started_at_ms: config.started_at_ms,
             bind_addr: config.bind_addr,
@@ -91,10 +98,16 @@ impl ControlRuntime {
     pub async fn build_status(&self) -> ServerStatus {
         let discovered = self.discover_urls().await;
         let tls_mode = derive_tls_mode(self.tls_enabled, &discovered);
+        let running_daemon_hash = self
+            .running_daemon_hash
+            .as_ref()
+            .and_then(|provider| provider());
         ServerStatus {
             pid: self.pid,
             version: self.version.clone(),
             web_assets_hash: self.web_assets_hash.clone(),
+            components: self.components.clone(),
+            running_daemon_hash,
             boot_id: self.boot_id.clone(),
             started_at_ms: self.started_at_ms,
             bind_addr: self.bind_addr,

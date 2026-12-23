@@ -725,6 +725,22 @@ mod tests {
         .await?
     }
 
+    async fn recv_non_access_ws_message(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    ) -> Result<ServerMessage, Box<dyn Error>> {
+        loop {
+            let msg = recv_ws_message(ws).await?;
+            if !matches!(
+                msg,
+                ServerMessage::Changed {
+                    topic: WireTopic::Access,
+                }
+            ) {
+                return Ok(msg);
+            }
+        }
+    }
+
     async fn http_request(
         addr: SocketAddr,
         method: &str,
@@ -896,7 +912,7 @@ mod tests {
         assert_eq!(first_dto.revision, 1);
         assert_eq!(first_dto.body, "draft body");
         assert_eq!(
-            recv_ws_message(&mut ws).await?,
+            recv_non_access_ws_message(&mut ws).await?,
             ServerMessage::Changed {
                 topic: WireTopic::ManagerDrafts
             }
@@ -946,7 +962,7 @@ mod tests {
         .json::<PutServerDraftResponse>()?;
         assert_eq!(saved.revision, Some(1));
         assert_eq!(
-            recv_ws_message(&mut ws).await?,
+            recv_non_access_ws_message(&mut ws).await?,
             ServerMessage::Changed {
                 topic: WireTopic::ManagerDrafts
             }
@@ -961,7 +977,7 @@ mod tests {
             .await?;
         assert_eq!(del_resp.status, StatusCode::NO_CONTENT);
         assert_eq!(
-            recv_ws_message(&mut ws).await?,
+            recv_non_access_ws_message(&mut ws).await?,
             ServerMessage::Changed {
                 topic: WireTopic::ManagerDrafts
             }

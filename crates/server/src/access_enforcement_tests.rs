@@ -614,7 +614,7 @@ async fn websocket_filters_scoped_signals_and_disconnects_on_link_revocation()
     ));
     let ping_text = serde_json::to_string(&ClientMessage::Ping { seq: 1 })?;
     ws.send(WsMessage::Text(ping_text.into())).await?;
-    let first_reply = recv_server_message(&mut ws).await?;
+    let first_reply = recv_non_access_server_message(&mut ws).await?;
     assert_eq!(first_reply, ServerMessage::Pong { seq: 1 });
 
     server
@@ -622,7 +622,7 @@ async fn websocket_filters_scoped_signals_and_disconnects_on_link_revocation()
         .context
         .bus
         .push(ChangeSignal::for_project(ChangeTopic::Board, p1.clone()));
-    let changed = recv_server_message(&mut ws).await?;
+    let changed = recv_non_access_server_message(&mut ws).await?;
     match changed {
         ServerMessage::Changed { topic, .. } => {
             assert_eq!(topic, WireTopic::Board);
@@ -690,6 +690,23 @@ where
     match frame {
         WsMessage::Text(text) => Ok(serde_json::from_str(text.as_str())?),
         other => Err(format!("expected text WS frame, got {other:?}").into()),
+    }
+}
+
+async fn recv_non_access_server_message<S>(ws: &mut S) -> Result<ServerMessage, Box<dyn Error>>
+where
+    S: StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        let msg = recv_server_message(ws).await?;
+        if !matches!(
+            msg,
+            ServerMessage::Changed {
+                topic: WireTopic::Access,
+            }
+        ) {
+            return Ok(msg);
+        }
     }
 }
 
@@ -2545,7 +2562,7 @@ async fn websocket_observes_external_sqlite_permission_mutations_without_http_re
         .bus
         .push(ChangeSignal::for_project(ChangeTopic::Board, p1.clone()));
     assert_eq!(
-        recv_server_message(&mut ws).await?,
+        recv_non_access_server_message(&mut ws).await?,
         ServerMessage::Changed {
             topic: WireTopic::Board,
         }

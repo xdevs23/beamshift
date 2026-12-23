@@ -7,8 +7,8 @@ use beamshift_contracts::{
     AgentSessionStatusWire, HeadlessSessionSummary, HostCommandSnapshotRecord,
     ImportedSessionOriginDto, ManagerBlockDto, ManagerBlockPayloadDto, ManagerConversationDto,
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHistoryWindowDto,
-    ManagerRole, ManagerToolKind,
-    ManagerToolPresentationDto, ReasoningEffortLevel, TerminalSessionImportModeWire,
+    ManagerRole, ManagerToolKind, ManagerToolPresentationDto, ReasoningEffortLevel,
+    TerminalSessionImportModeWire,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;

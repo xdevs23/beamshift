@@ -3,10 +3,11 @@
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    AttachmentBlockDto, ForkManagerContinuationKind, HarnessId, ManagerApprovalDecisionKind,
-    ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason, ManagerRecoveryTargetKind,
-    ManagerRole, ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind,
-    ManagerStreamingTailDto, ManagerSubagentStatus, ManagerTurnRecoveryDto, RecoverManagerTurnMode,
+    AttachmentBlockDto, BlockTurnRole, ForkManagerContinuationKind, HarnessId,
+    ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason,
+    ManagerRecoveryTargetKind, ManagerRole, ManagerRunStatusDto, ManagerStatusKind,
+    ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentStatus, ManagerTurnRecoveryDto,
+    RecoverManagerTurnMode, classify_block_turn_role, is_turn_trigger_payload,
 };
 use leptos::html::Textarea;
 use leptos::prelude::*;
@@ -2438,29 +2439,38 @@ impl TurnBuilder {
         index: &BlockOutcomeIndex,
         liveness: &TurnLivenessWindow,
     ) {
-        if let Some(boundary) = boundary_turn_item(block) {
-            self.push_boundary(block.id, boundary);
-            return;
-        }
-        match &block.payload {
-            ManagerBlockPayloadDto::Attachment {
-                role: ManagerRole::User,
-                attachment,
-                queued_from,
-            } => {
-                self.push_user_attachment(
-                    block.id,
-                    prev_block_id,
-                    attachment.clone(),
-                    *queued_from,
-                );
+        match classify_block_turn_role(&block.payload) {
+            BlockTurnRole::TurnTrigger | BlockTurnRole::StandaloneBoundary => {
+                if let Some(boundary) = boundary_turn_item(block) {
+                    self.push_boundary(block.id, boundary);
+                    return;
+                }
+                match &block.payload {
+                    ManagerBlockPayloadDto::Attachment {
+                        role: ManagerRole::User,
+                        attachment,
+                        queued_from,
+                    } => {
+                        self.push_user_attachment(
+                            block.id,
+                            prev_block_id,
+                            attachment.clone(),
+                            *queued_from,
+                        );
+                    }
+                    ManagerBlockPayloadDto::Text {
+                        role: ManagerRole::User,
+                        content,
+                        queued_from,
+                    } => {
+                        self.push_user_text(block.id, prev_block_id, content.clone(), *queued_from);
+                    }
+                    _ => {}
+                }
             }
-            ManagerBlockPayloadDto::Text {
-                role: ManagerRole::User,
-                content,
-                queued_from,
-            } => self.push_user_text(block.id, prev_block_id, content.clone(), *queued_from),
-            _ => self.push_assistant_block(block_idx, block, index, liveness),
+            BlockTurnRole::AssistantContinuation => {
+                self.push_assistant_block(block_idx, block, index, liveness);
+            }
         }
     }
 
@@ -2720,19 +2730,7 @@ fn boundary_turn_item(block: &ManagerBlockDto) -> Option<TurnItem> {
 }
 
 pub(super) fn is_turn_boundary_block(payload: &ManagerBlockPayloadDto) -> bool {
-    matches!(
-        payload,
-        ManagerBlockPayloadDto::Text {
-            role: ManagerRole::User,
-            ..
-        } | ManagerBlockPayloadDto::Attachment {
-            role: ManagerRole::User,
-            ..
-        } | ManagerBlockPayloadDto::ScheduledWake { .. }
-            | ManagerBlockPayloadDto::BoardNotification { .. }
-            | ManagerBlockPayloadDto::SubagentNotification { .. }
-            | ManagerBlockPayloadDto::SlashCommand { .. }
-    )
+    is_turn_trigger_payload(payload)
 }
 
 fn build_tool_execution(

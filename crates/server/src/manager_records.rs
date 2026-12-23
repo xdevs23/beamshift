@@ -14,8 +14,8 @@ use beamshift_contracts::{
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockPayload, CompactionCause, Conversation,
-    ConversationId, ConversationSummary, Role, StatusKind, StoredConversationConfig, StreamingKind,
-    StreamingTail,
+    ConversationId, ConversationSummary, ModelSwitchSeed, Role, StatusKind,
+    StoredConversationConfig, StreamingKind, StreamingTail,
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::schedule::ScheduleId;
@@ -176,8 +176,28 @@ pub fn blocks_to_dtos(
     mcp_schema_prefixes: &[&str],
     is_running: bool,
 ) -> Vec<ManagerBlockDto> {
-    let tool_names: HashMap<BlockId, String> = blocks
+    blocks_to_dtos_with_context(
+        blocks,
+        &[],
+        &ModelSwitchSeed::default(),
+        catalog_models,
+        mcp_schema_prefixes,
+        !is_running,
+    )
+}
+
+#[must_use]
+pub fn blocks_to_dtos_with_context(
+    blocks: Vec<Block>,
+    extra_tool_calls: &[Block],
+    seed: &ModelSwitchSeed,
+    catalog_models: &[CatalogModel],
+    mcp_schema_prefixes: &[&str],
+    flush_trailing_switch: bool,
+) -> Vec<ManagerBlockDto> {
+    let tool_names: HashMap<BlockId, String> = extra_tool_calls
         .iter()
+        .chain(blocks.iter())
         .filter_map(|block| match &block.payload {
             BlockPayload::ToolCall { name, input, .. } => {
                 Some((block.id, resolve_effective_tool_name(name, input)))
@@ -218,7 +238,7 @@ pub fn blocks_to_dtos(
         mcp_schema_prefixes,
     };
     let mut dtos = Vec::with_capacity(blocks.len());
-    let mut switches = ModelSwitchTracker::default();
+    let mut switches = ModelSwitchTracker::from_seed(seed);
     for block in blocks {
         if let Some(config) = config_from_block(&block) {
             switches.observe_config(block.id, block.created_at, config);
@@ -230,7 +250,7 @@ pub fn blocks_to_dtos(
             dtos.push(dto);
         }
     }
-    switches.finish(is_running, catalog_models, &mut dtos);
+    switches.finish(flush_trailing_switch, catalog_models, &mut dtos);
     dtos
 }
 

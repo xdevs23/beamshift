@@ -230,6 +230,9 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
             }
             resp.active_conversation = Some(created);
             resp.blocks.clear();
+            resp.has_more_before = false;
+            resp.oldest_loaded_block_id = None;
+            resp.newest_loaded_block_id = None;
             resp.streaming_tails.clear();
             resp.queued_messages.clear();
             resp.queued_parked_by_stop = false;
@@ -250,6 +253,9 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
                 conversations: vec![created.clone()],
                 active_conversation: Some(created),
                 blocks: Vec::new(),
+                has_more_before: false,
+                oldest_loaded_block_id: None,
+                newest_loaded_block_id: None,
                 streaming_tails: Vec::new(),
                 queued_messages: Vec::new(),
                 queued_parked_by_stop: false,
@@ -1239,6 +1245,9 @@ mod tests {
             conversations: vec![sample_conversation(10)],
             active_conversation: Some(sample_conversation(10)),
             blocks: Vec::new(),
+            has_more_before: false,
+            oldest_loaded_block_id: None,
+            newest_loaded_block_id: None,
             streaming_tails: Vec::new(),
             queued_messages: Vec::new(),
             queued_parked_by_stop: false,

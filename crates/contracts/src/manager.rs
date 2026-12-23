@@ -836,11 +836,61 @@ pub struct ManagerOwningVmDto {
     pub state: ManagerOwningVmState,
 }
 
+#[expect(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerConversationResponse {
     pub conversations: Vec<ManagerConversationDto>,
     pub active_conversation: Option<ManagerConversationDto>,
     pub blocks: Vec<ManagerBlockDto>,
+    #[serde(default)]
+    pub has_more_before: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_loaded_block_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_loaded_block_id: Option<i64>,
+    pub streaming_tails: Vec<ManagerStreamingTailDto>,
+    pub queued_messages: Vec<ManagerQueuedMessageDto>,
+    pub queued_parked_by_stop: bool,
+    pub settings: Option<ManagerConversationSettingsDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_project_settings: Option<ManagerConversationSettingsDto>,
+    pub is_running: bool,
+    #[serde(default)]
+    pub has_background_work: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_status: Option<ManagerRunStatusDto>,
+    #[serde(default)]
+    pub subagents: Vec<ManagerSubagentDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<ManagerTurnRecoveryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owning_vm: Option<ManagerOwningVmDto>,
+    #[serde(default)]
+    pub available_commands: Vec<SlashCommandDescriptor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerBlocksPageResponse {
+    pub conversation_id: i64,
+    pub blocks: Vec<ManagerBlockDto>,
+    #[serde(default)]
+    pub has_more_before: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_loaded_block_id: Option<i64>,
+}
+
+#[expect(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerBlocksTailResponse {
+    pub conversation_id: i64,
+    #[serde(default)]
+    pub reset_required: bool,
+    pub blocks: Vec<ManagerBlockDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_loaded_block_id: Option<i64>,
+    #[serde(default)]
+    pub conversations: Vec<ManagerConversationDto>,
+    pub active_conversation: Option<ManagerConversationDto>,
     pub streaming_tails: Vec<ManagerStreamingTailDto>,
     pub queued_messages: Vec<ManagerQueuedMessageDto>,
     pub queued_parked_by_stop: bool,

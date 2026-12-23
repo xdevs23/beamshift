@@ -3219,3 +3219,244 @@ fn catalog_commands_round_trip_and_respect_consent_gate() -> Result<(), LedgerTe
     assert_eq!(store.list_harness_catalog_commands(&cc)?.len(), 2);
     Ok(())
 }
+
+struct MultiForkSeed {
+    fork_2: Conversation,
+    root_ids: Vec<BlockId>,
+    fork_1_ids: Vec<BlockId>,
+    fork_2_ids: Vec<BlockId>,
+}
+
+fn seed_multi_fork_conversation(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+) -> Result<MultiForkSeed, LedgerTestError> {
+    use beamshift_core::ledger::ForkContinuation;
+
+    let (root, root_ids) = store.create_conversation_with_settled_blocks(
+        project_id,
+        &[
+            NewBlock::hidden(BlockPayload::ConversationConfig {
+                harness: String::from("cc"),
+                model: String::from("alpha"),
+                reasoning_effort: ReasoningEffort::Medium,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("root q1"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("root a1"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("root q2"),
+                queued_from: None,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::Assistant,
+                content: String::from("root a2"),
+                queued_from: None,
+            }),
+        ],
+    )?;
+
+    let (fork_1, fork_1_ids) = store.fork_continuation(
+        root.id,
+        ForkContinuation::Rerun {
+            up_to_block_id: root_ids[2],
+            blocks: vec![
+                NewBlock::hidden(BlockPayload::ConversationConfig {
+                    harness: String::from("agy"),
+                    model: String::from("beta"),
+                    reasoning_effort: ReasoningEffort::High,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("fork1 q2"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("fork1 a2"),
+                    queued_from: None,
+                }),
+            ],
+        },
+    )?;
+    assert_eq!(
+        store.advance_cursor(fork_1.id, fork_1_ids[2])?,
+        CursorAdvance::Advanced
+    );
+
+    let (fork_2, fork_2_ids) = store.fork_continuation(
+        fork_1.id,
+        ForkContinuation::Rerun {
+            up_to_block_id: fork_1_ids[2],
+            blocks: vec![
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("fork2 q3"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("fork2 a3"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("fork2 q4"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::TurnError {
+                    message: String::from("503 upstream"),
+                }),
+            ],
+        },
+    )?;
+    assert_eq!(
+        store.advance_cursor(fork_2.id, fork_2_ids[3])?,
+        CursorAdvance::Advanced
+    );
+    Ok(MultiForkSeed {
+        fork_2,
+        root_ids,
+        fork_1_ids,
+        fork_2_ids,
+    })
+}
+
+#[test]
+fn paginated_queries_walk_multi_fork_history_and_detect_fork_reset() -> Result<(), LedgerTestError>
+{
+    let dir = TempDirGuard::new("ledger-pagination-forks")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-page-store")?;
+    let MultiForkSeed {
+        fork_2,
+        root_ids,
+        fork_1_ids,
+        fork_2_ids,
+    } = seed_multi_fork_conversation(&store, &project_id)?;
+
+    let full_blocks = store.list_blocks(fork_2.id)?;
+    assert_eq!(full_blocks.len(), 10);
+
+    let first_tail = store.list_blocks_tail(fork_2.id, 3)?;
+    assert!(first_tail.has_more_before);
+    assert_eq!(first_tail.blocks.len(), 3);
+    assert_eq!(first_tail.oldest_block_id, Some(first_tail.blocks[0].id));
+    assert_eq!(
+        first_tail.newest_block_id,
+        first_tail.blocks.last().map(|b| b.id)
+    );
+
+    let mut walked = first_tail.blocks;
+    let mut cursor = first_tail.oldest_block_id;
+    let mut has_more = first_tail.has_more_before;
+    while has_more {
+        let before = cursor.ok_or(LedgerTestError::MissingConversation(fork_2.id))?;
+        let page = store.list_blocks_before(fork_2.id, before, 3)?;
+        assert!(!page.blocks.is_empty());
+        let mut next = page.blocks;
+        next.extend(walked);
+        walked = next;
+        cursor = page.oldest_block_id;
+        has_more = page.has_more_before;
+    }
+    assert_eq!(walked, full_blocks);
+
+    let seed_before_fork1_user = store.model_switch_seed_before(fork_2.id, Some(fork_1_ids[1]))?;
+    assert!(seed_before_fork1_user.saw_visible_block);
+    assert_eq!(
+        seed_before_fork1_user
+            .committed
+            .as_ref()
+            .map(|c| (c.harness.as_str(), c.model.as_str())),
+        Some(("cc", "alpha"))
+    );
+    assert_eq!(
+        seed_before_fork1_user.pending.as_ref().map(|p| (
+            p.block_id,
+            p.config.harness.as_str(),
+            p.config.model.as_str()
+        )),
+        Some((fork_1_ids[0], "agy", "beta"))
+    );
+
+    let inc_same = store.list_blocks_after(fork_2.id, fork_2_ids[1])?;
+    assert!(inc_same.anchor_present);
+    assert_eq!(
+        inc_same.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
+        vec![fork_2_ids[2], fork_2_ids[3]]
+    );
+    assert_eq!(inc_same.newest_block_id, Some(fork_2_ids[3]));
+
+    let inc_missing_on_fork = store.list_blocks_after(fork_2.id, root_ids[4])?;
+    assert!(!inc_missing_on_fork.anchor_present);
+    assert!(inc_missing_on_fork.blocks.is_empty());
+    assert_eq!(inc_missing_on_fork.newest_block_id, Some(fork_2_ids[3]));
+    Ok(())
+}
+
+#[test]
+fn agency_tail_blocks_match_full_history_for_queue_and_recovery() -> Result<(), LedgerTestError> {
+    use beamshift_core::ledger::StatusKind;
+    use beamshift_ledger::agency::{queued_state, recoverable_tail};
+
+    let dir = TempDirGuard::new("ledger-pagination-agency")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-agency-store")?;
+    let MultiForkSeed { fork_2, .. } = seed_multi_fork_conversation(&store, &project_id)?;
+
+    let queued_ids = store.append_blocks(
+        fork_2.id,
+        &[NewBlock::hidden(BlockPayload::QueuedUserMessage {
+            content: String::from("queued msg"),
+            attachments: Vec::new(),
+        })],
+    )?;
+    assert_eq!(queued_ids.len(), 1);
+    let refreshed_conv = store
+        .get_conversation(fork_2.id)?
+        .ok_or(LedgerTestError::MissingConversation(fork_2.id))?;
+    let full_after_queue = store.list_blocks(fork_2.id)?;
+    let agency_after_queue = store.list_agency_tail_blocks(fork_2.id)?;
+    assert_eq!(
+        queued_state(&refreshed_conv, &agency_after_queue),
+        queued_state(&refreshed_conv, &full_after_queue)
+    );
+    assert_eq!(
+        recoverable_tail(&refreshed_conv, &agency_after_queue),
+        recoverable_tail(&refreshed_conv, &full_after_queue)
+    );
+
+    let interrupt_ids = store.append_blocks(
+        fork_2.id,
+        &[NewBlock::visible(BlockPayload::Status {
+            kind: StatusKind::Interrupted { detail: None },
+        })],
+    )?;
+    assert_eq!(
+        store.advance_cursor(fork_2.id, interrupt_ids[0])?,
+        CursorAdvance::Advanced
+    );
+    let conv_after_interrupt = store
+        .get_conversation(fork_2.id)?
+        .ok_or(LedgerTestError::MissingConversation(fork_2.id))?;
+    let full_after_interrupt = store.list_blocks(fork_2.id)?;
+    let agency_after_interrupt = store.list_agency_tail_blocks(fork_2.id)?;
+    assert_eq!(
+        queued_state(&conv_after_interrupt, &agency_after_interrupt),
+        queued_state(&conv_after_interrupt, &full_after_interrupt)
+    );
+    assert_eq!(
+        recoverable_tail(&conv_after_interrupt, &agency_after_interrupt),
+        recoverable_tail(&conv_after_interrupt, &full_after_interrupt)
+    );
+    Ok(())
+}

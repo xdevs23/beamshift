@@ -131,6 +131,35 @@ pub struct StoredConversationConfig {
     pub reasoning_effort: ReasoningEffort,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StoredConfigBlock {
+    pub block_id: BlockId,
+    pub created_at: i64,
+    pub config: StoredConversationConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct ModelSwitchSeed {
+    pub saw_visible_block: bool,
+    pub committed: Option<StoredConversationConfig>,
+    pub pending: Option<StoredConfigBlock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockPage {
+    pub blocks: Vec<Block>,
+    pub has_more_before: bool,
+    pub oldest_block_id: Option<BlockId>,
+    pub newest_block_id: Option<BlockId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncrementalBlocksPage {
+    pub blocks: Vec<Block>,
+    pub anchor_present: bool,
+    pub newest_block_id: Option<BlockId>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TitleSource {
     Auto,

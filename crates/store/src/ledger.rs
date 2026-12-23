@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod block_insert;
+mod block_page;
 mod block_read;
 mod error;
 mod rows;
@@ -11,12 +12,13 @@ mod tests;
 
 use beamshift_core::board_draft::PendingDraftRejectionRef;
 use beamshift_core::ledger::{
-    Block, BlockId, BlockKind, BlockPayload, BlockRef, BoardNotificationAppendOutcome,
+    Block, BlockId, BlockKind, BlockPage, BlockPayload, BlockRef, BoardNotificationAppendOutcome,
     BoardNotificationCursorUpdate, CasOutcome, Conversation, ConversationId, ConversationKind,
-    ConversationSummary, CursorAdvance, DemotedQueuedMessage, ForkContinuation, LedgerStore,
-    MovedConversation, NewBlock, ObservedState, Role, StandingGrant, StandingMode,
-    StoredConversationConfig, StreamId, StreamableBlockKind, StreamingDelta, StreamingTail,
-    TitleSource, TitleWriteGuard, TitleWriteOutcome,
+    ConversationSummary, CursorAdvance, DemotedQueuedMessage, ForkContinuation,
+    IncrementalBlocksPage, LedgerStore, ModelSwitchSeed, MovedConversation, NewBlock,
+    ObservedState, Role, StandingGrant, StandingMode, StoredConversationConfig, StreamId,
+    StreamableBlockKind, StreamingDelta, StreamingTail, TitleSource, TitleWriteGuard,
+    TitleWriteOutcome,
 };
 use beamshift_core::project::ProjectId;
 use beamshift_core::worktree::WorktreeId;
@@ -490,6 +492,78 @@ impl LedgerStore for SqliteStore {
         self.with_connection(move |connection| {
             ensure_conversation_exists(connection, id)?;
             block_read::read_recent_blocks(connection, id, limit)
+        })
+    }
+
+    fn list_blocks_tail(&self, id: ConversationId, limit: usize) -> Result<BlockPage, Self::Error> {
+        self.with_connection(move |connection| {
+            ensure_conversation_exists(connection, id)?;
+            block_page::read_blocks_tail(connection, id, limit)
+        })
+    }
+
+    fn list_blocks_before(
+        &self,
+        id: ConversationId,
+        before_block_id: BlockId,
+        limit: usize,
+    ) -> Result<BlockPage, Self::Error> {
+        self.with_connection(move |connection| {
+            ensure_conversation_exists(connection, id)?;
+            block_page::read_blocks_before(connection, id, before_block_id, limit)
+        })
+    }
+
+    fn list_blocks_after(
+        &self,
+        id: ConversationId,
+        after_block_id: BlockId,
+    ) -> Result<IncrementalBlocksPage, Self::Error> {
+        self.with_connection(move |connection| {
+            ensure_conversation_exists(connection, id)?;
+            block_page::read_blocks_after(connection, id, after_block_id)
+        })
+    }
+
+    fn list_blocks_by_ids(
+        &self,
+        id: ConversationId,
+        block_ids: &[BlockId],
+    ) -> Result<Vec<Block>, Self::Error> {
+        let block_ids = block_ids.to_vec();
+        self.with_connection(move |connection| {
+            ensure_conversation_exists(connection, id)?;
+            block_page::read_blocks_by_ids(connection, id, &block_ids)
+        })
+    }
+
+    fn has_visible_blocks_before(
+        &self,
+        id: ConversationId,
+        before_block_id: BlockId,
+    ) -> Result<bool, Self::Error> {
+        self.with_connection(move |connection| {
+            ensure_conversation_exists(connection, id)?;
+            block_page::has_visible_blocks_before(connection, id, before_block_id)
+        })
+    }
+
+    fn model_switch_seed_before(
+        &self,
+        id: ConversationId,
+        before_block_id: Option<BlockId>,
+    ) -> Result<ModelSwitchSeed, Self::Error> {
+        self.with_connection(move |connection| {
+            ensure_conversation_exists(connection, id)?;
+            block_page::read_model_switch_seed_before(connection, id, before_block_id)
+        })
+    }
+
+    fn list_agency_tail_blocks(&self, id: ConversationId) -> Result<Vec<Block>, Self::Error> {
+        self.with_connection(move |connection| {
+            let conversation = query_conversation(connection, id)?
+                .ok_or(LedgerError::ConversationNotFound { id: id.as_i64() })?;
+            block_page::read_agency_tail_blocks(connection, &conversation)
         })
     }
 

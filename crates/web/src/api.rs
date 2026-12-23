@@ -16,15 +16,16 @@ use beamshift_contracts::{
     GitFileDiffResponse, GitFileGroupWire, GitStatusResponse, GitSyncAction, GitSyncRequest,
     GitSyncResponse, HarnessConsentResponse, HarnessId, HeadlessSessionSummary, HealthStatus,
     HostCommandRecord, HostCommandSnapshotRecord, HostTlsStatusDto, ImportTerminalSessionRequest,
-    ImportTerminalSessionResponse, ManagerCatalogResponse, ManagerConversationResponse,
-    ManagerConversationSettingsDto, ManagerSubagentDetailResponse, MeResponse,
-    MilestoneDependencyRecord, MilestoneRecord, MutateRolePermissionRequest, OpenScratchTabRequest,
-    OpenTabRequest, OpenTabResponse, ProjectRecord, ProjectWorktreeRecord,
-    RecoverManagerTurnRequest, RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
-    RenameManagerConversationRequest, RenameManagerConversationResponse, ResolveTaskRequestRequest,
-    RevokeAccessLinkResponse, RoleSummaryDto, ScheduleDto, ScheduleListResponse,
-    SendManagerMessageRequest, SendManagerMessageResponse, SendSlashCommandRequest,
-    SendSlashCommandResponse, SetHarnessConsentRequest, SetManagerBoardNotificationsRequest,
+    ImportTerminalSessionResponse, ManagerBlocksPageResponse, ManagerBlocksTailResponse,
+    ManagerCatalogResponse, ManagerConversationResponse, ManagerConversationSettingsDto,
+    ManagerSubagentDetailResponse, MeResponse, MilestoneDependencyRecord, MilestoneRecord,
+    MutateRolePermissionRequest, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse,
+    ProjectRecord, ProjectWorktreeRecord, RecoverManagerTurnRequest, RecoverManagerTurnResponse,
+    RegenerateManagerTitleResponse, RenameManagerConversationRequest,
+    RenameManagerConversationResponse, ResolveTaskRequestRequest, RevokeAccessLinkResponse,
+    RoleSummaryDto, ScheduleDto, ScheduleListResponse, SendManagerMessageRequest,
+    SendManagerMessageResponse, SendSlashCommandRequest, SendSlashCommandResponse,
+    SetHarnessConsentRequest, SetManagerBoardNotificationsRequest,
     SetTitleGenerationSettingsRequest, StopManagerConversationResponse,
     StopManagerSubagentResponse, StopVmResponse, SupervisionResponse, TabSummary,
     TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
@@ -623,12 +624,57 @@ pub(crate) fn chat_conversation_attachments_base_url(
     )
 }
 
+pub(crate) fn chat_conversation_blocks_url(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    conv_id: i64,
+    before_block_id: i64,
+) -> String {
+    format!(
+        "{}/blocks?before_block_id={before_block_id}",
+        chat_conversation_url(role, project_id, conv_id)
+    )
+}
+
+pub(crate) fn chat_conversation_tail_url(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    conv_id: i64,
+    after_block_id: Option<i64>,
+) -> String {
+    let base = format!("{}/tail", chat_conversation_url(role, project_id, conv_id));
+    match after_block_id {
+        Some(block_id) => format!("{base}?after_block_id={block_id}"),
+        None => base,
+    }
+}
+
 pub async fn fetch_conversation(
     role: ChatSurfaceRole,
     project_id: &str,
     conversation_id: Option<i64>,
 ) -> Result<ManagerConversationResponse, ClientApiError> {
     let url = chat_snapshot_url(role, project_id, conversation_id);
+    get_json(&url).await
+}
+
+pub async fn fetch_conversation_blocks(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    conv_id: i64,
+    before_block_id: i64,
+) -> Result<ManagerBlocksPageResponse, ClientApiError> {
+    let url = chat_conversation_blocks_url(role, project_id, conv_id, before_block_id);
+    get_json(&url).await
+}
+
+pub async fn fetch_conversation_tail(
+    role: ChatSurfaceRole,
+    project_id: &str,
+    conv_id: i64,
+    after_block_id: Option<i64>,
+) -> Result<ManagerBlocksTailResponse, ClientApiError> {
+    let url = chat_conversation_tail_url(role, project_id, conv_id, after_block_id);
     get_json(&url).await
 }
 

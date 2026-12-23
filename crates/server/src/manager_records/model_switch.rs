@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    HarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason, ManagerRole,
+    HarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason,
+    is_turn_trigger_payload,
 };
-use beamshift_core::ledger::BlockId;
+use beamshift_core::ledger::{BlockId, ModelSwitchSeed};
 use beamshift_core::manager_catalog::CatalogModel;
 
 use crate::manager_catalog::{ConversationConfig, find_model};
+use crate::manager_records::stored_config_to_conversation_config;
 
 struct PendingModelSwitch {
     block_id: BlockId,
@@ -23,6 +25,28 @@ pub(super) struct ModelSwitchTracker {
 }
 
 impl ModelSwitchTracker {
+    pub(super) fn from_seed(seed: &ModelSwitchSeed) -> Self {
+        let committed = seed
+            .committed
+            .as_ref()
+            .and_then(|cfg| stored_config_to_conversation_config(cfg.clone()));
+        let pending = seed.pending.as_ref().and_then(|entry| {
+            stored_config_to_conversation_config(entry.config.clone()).map(|config| {
+                PendingModelSwitch {
+                    block_id: entry.block_id,
+                    created_at: entry.created_at,
+                    config,
+                }
+            })
+        });
+        Self {
+            committed,
+            pending,
+            saw_visible_block: seed.saw_visible_block,
+            handoff_fold_index: None,
+        }
+    }
+
     pub(super) fn observe_config(
         &mut self,
         block_id: BlockId,
@@ -47,51 +71,39 @@ impl ModelSwitchTracker {
         out: &mut Vec<ManagerBlockDto>,
     ) -> bool {
         self.saw_visible_block = true;
-        match payload {
-            ManagerBlockPayloadDto::Text {
-                role: ManagerRole::User,
-                ..
-            }
-            | ManagerBlockPayloadDto::Attachment {
-                role: ManagerRole::User,
-                ..
-            }
-            | ManagerBlockPayloadDto::ScheduledWake { .. }
-            | ManagerBlockPayloadDto::BoardNotification { .. }
-            | ManagerBlockPayloadDto::SubagentNotification { .. }
-            | ManagerBlockPayloadDto::SlashCommand { .. } => {
-                self.flush_pending(catalog_models, out);
-                false
-            }
+        if is_turn_trigger_payload(payload) {
+            self.flush_pending(catalog_models, out);
+            return false;
+        }
+        if matches!(
+            payload,
             ManagerBlockPayloadDto::Compacted {
                 reason: ManagerCompactionReason::Handoff { .. },
-            } => {
-                let fold_target = self.handoff_fold_index.take();
-                if let Some(index) = fold_target
-                    && let Some(ManagerBlockDto {
-                        payload: ManagerBlockPayloadDto::ModelSwitch { compacted, .. },
-                        ..
-                    }) = out.get_mut(index)
-                {
-                    *compacted = true;
-                    return true;
-                }
-                false
             }
-            _ => {
-                self.handoff_fold_index = None;
-                false
+        ) {
+            let fold_target = self.handoff_fold_index.take();
+            if let Some(index) = fold_target
+                && let Some(ManagerBlockDto {
+                    payload: ManagerBlockPayloadDto::ModelSwitch { compacted, .. },
+                    ..
+                }) = out.get_mut(index)
+            {
+                *compacted = true;
+                return true;
             }
+            return false;
         }
+        self.handoff_fold_index = None;
+        false
     }
 
     pub(super) fn finish(
         &mut self,
-        is_running: bool,
+        flush_trailing: bool,
         catalog_models: &[CatalogModel],
         out: &mut Vec<ManagerBlockDto>,
     ) {
-        if !is_running {
+        if flush_trailing {
             self.flush_pending(catalog_models, out);
         }
         self.handoff_fold_index = None;

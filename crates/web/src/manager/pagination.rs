@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{HashMap, HashSet};
+
+use beamshift_contracts::{
+    ManagerBlocksPageResponse, ManagerBlocksTailResponse, ManagerConversationResponse,
+    oldest_cursor_block_id,
+};
+
+use super::ThreadTarget;
+use super::loading_state::{
+    ConversationLoadContext, ConversationLoadState, snapshot_for_active_target,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct IncrementalTailTarget {
+    pub(super) conversation_id: i64,
+    pub(super) after_block_id: Option<i64>,
+}
+
+pub(super) fn resolve_incremental_tail_target(
+    context: &ConversationLoadContext,
+    foreground: bool,
+    snapshot: Option<&ManagerConversationResponse>,
+    load_state: &ConversationLoadState,
+) -> Option<IncrementalTailTarget> {
+    if foreground || context.target == ThreadTarget::NewChat {
+        return None;
+    }
+    let resp = snapshot_for_active_target(
+        &context.project_id,
+        context.target,
+        context.epoch,
+        snapshot,
+        load_state,
+    )?;
+    let active = resp.active_conversation.as_ref()?;
+    Some(IncrementalTailTarget {
+        conversation_id: active.id,
+        after_block_id: resp.newest_loaded_block_id,
+    })
+}
+
+pub(super) fn tail_requires_full_reload(
+    context: &ConversationLoadContext,
+    target_conv_id: i64,
+    tail: &ManagerBlocksTailResponse,
+) -> bool {
+    if tail.reset_required || tail.conversation_id != target_conv_id {
+        return true;
+    }
+    if context.target == ThreadTarget::Latest
+        && tail
+            .conversations
+            .last()
+            .is_some_and(|latest| latest.id != target_conv_id)
+    {
+        return true;
+    }
+    false
+}
+
+pub(super) fn merge_incremental_tail_into_snapshot(
+    existing: &mut ManagerConversationResponse,
+    tail: ManagerBlocksTailResponse,
+) -> bool {
+    if tail.reset_required
+        || existing
+            .active_conversation
+            .as_ref()
+            .is_none_or(|conv| conv.id != tail.conversation_id)
+    {
+        return false;
+    }
+
+    if !tail.blocks.is_empty() {
+        let mut index_by_id: HashMap<i64, usize> = existing
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(idx, block)| (block.id, idx))
+            .collect();
+        for incoming in tail.blocks {
+            if let Some(&existing_idx) = index_by_id.get(&incoming.id) {
+                existing.blocks[existing_idx] = incoming;
+            } else {
+                let next_idx = existing.blocks.len();
+                let _: Option<usize> = index_by_id.insert(incoming.id, next_idx);
+                existing.blocks.push(incoming);
+            }
+        }
+    }
+
+    if tail.newest_loaded_block_id.is_some() {
+        existing.newest_loaded_block_id = tail.newest_loaded_block_id;
+    }
+    if existing.oldest_loaded_block_id.is_none() && !existing.blocks.is_empty() {
+        existing.oldest_loaded_block_id = oldest_cursor_block_id(&existing.blocks);
+    }
+
+    existing.conversations = tail.conversations;
+    existing.active_conversation = tail.active_conversation;
+    existing.streaming_tails = tail.streaming_tails;
+    existing.queued_messages = tail.queued_messages;
+    existing.queued_parked_by_stop = tail.queued_parked_by_stop;
+    existing.settings = tail.settings;
+    existing.latest_project_settings = tail.latest_project_settings;
+    existing.is_running = tail.is_running;
+    existing.has_background_work = tail.has_background_work;
+    existing.run_status = tail.run_status;
+    existing.subagents = tail.subagents;
+    existing.recovery = tail.recovery;
+    existing.owning_vm = tail.owning_vm;
+    existing.available_commands = tail.available_commands;
+    true
+}
+
+pub(super) fn prepend_older_blocks_into_snapshot(
+    existing: &mut ManagerConversationResponse,
+    page: ManagerBlocksPageResponse,
+) -> bool {
+    if existing
+        .active_conversation
+        .as_ref()
+        .is_none_or(|conv| conv.id != page.conversation_id)
+    {
+        return false;
+    }
+
+    let mut seen: HashSet<i64> = existing.blocks.iter().map(|block| block.id).collect();
+    let mut prepended = Vec::with_capacity(page.blocks.len() + existing.blocks.len());
+    for block in page.blocks {
+        if seen.insert(block.id) {
+            prepended.push(block);
+        }
+    }
+    prepended.append(&mut existing.blocks);
+    existing.blocks = prepended;
+    existing.has_more_before = page.has_more_before;
+    if page.oldest_loaded_block_id.is_some() {
+        existing.oldest_loaded_block_id = page.oldest_loaded_block_id;
+    } else if existing.oldest_loaded_block_id.is_none() && !existing.blocks.is_empty() {
+        existing.oldest_loaded_block_id = oldest_cursor_block_id(&existing.blocks);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::{
+        HarnessId, InvalidHarnessId, ManagerBlockDto, ManagerBlockPayloadDto,
+        ManagerBlocksPageResponse, ManagerBlocksTailResponse, ManagerConversationDto,
+        ManagerConversationResponse, ManagerRole,
+    };
+
+    use super::{
+        merge_incremental_tail_into_snapshot, prepend_older_blocks_into_snapshot,
+        tail_requires_full_reload,
+    };
+    use crate::manager::ThreadTarget;
+    use crate::manager::loading_state::ConversationLoadContext;
+
+    fn conv(id: i64) -> ManagerConversationDto {
+        ManagerConversationDto {
+            id,
+            project_id: String::from("proj-1"),
+            parent_id: None,
+            inherited_block_count: 0,
+            last_processed_block_id: 0,
+            created_at: 100,
+            board_notifications_enabled: false,
+            title: Some(format!("Chat {id}")),
+            preview: String::new(),
+            last_activity_at: Some(100),
+            is_running: false,
+            worktree_id: None,
+            worktree_branch: None,
+            imported_origin: None,
+        }
+    }
+
+    fn text(id: i64, role: ManagerRole, content: &str) -> ManagerBlockDto {
+        ManagerBlockDto {
+            id,
+            created_at: id,
+            payload: ManagerBlockPayloadDto::Text {
+                role,
+                content: content.to_owned(),
+                queued_from: None,
+            },
+        }
+    }
+
+    fn base_snapshot(conv_id: i64, blocks: Vec<ManagerBlockDto>) -> ManagerConversationResponse {
+        let active = conv(conv_id);
+        let oldest = blocks.first().map(|b| b.id);
+        let newest = blocks.last().map(|b| b.id);
+        ManagerConversationResponse {
+            conversations: vec![active.clone()],
+            active_conversation: Some(active),
+            blocks,
+            has_more_before: true,
+            oldest_loaded_block_id: oldest,
+            newest_loaded_block_id: newest,
+            streaming_tails: Vec::new(),
+            queued_messages: Vec::new(),
+            queued_parked_by_stop: false,
+            settings: None,
+            latest_project_settings: None,
+            is_running: false,
+            has_background_work: false,
+            run_status: None,
+            subagents: Vec::new(),
+            recovery: None,
+            owning_vm: None,
+            available_commands: Vec::new(),
+        }
+    }
+
+    fn empty_tail(conv_id: i64) -> ManagerBlocksTailResponse {
+        let active = conv(conv_id);
+        ManagerBlocksTailResponse {
+            conversation_id: conv_id,
+            reset_required: false,
+            blocks: Vec::new(),
+            newest_loaded_block_id: None,
+            conversations: vec![active.clone()],
+            active_conversation: Some(active),
+            streaming_tails: Vec::new(),
+            queued_messages: Vec::new(),
+            queued_parked_by_stop: false,
+            settings: None,
+            latest_project_settings: None,
+            is_running: false,
+            has_background_work: false,
+            run_status: None,
+            subagents: Vec::new(),
+            recovery: None,
+            owning_vm: None,
+            available_commands: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn incremental_tail_merge_appends_dedups_in_place_and_preserves_older_pages()
+    -> Result<(), InvalidHarnessId> {
+        let cc = HarnessId::parse("cc")?;
+        let agy = HarnessId::parse("agy")?;
+        let mut snapshot = base_snapshot(
+            10,
+            vec![
+                text(10, ManagerRole::User, "loaded older"),
+                text(11, ManagerRole::Assistant, "older reply"),
+                ManagerBlockDto {
+                    id: 12,
+                    created_at: 12,
+                    payload: ManagerBlockPayloadDto::ModelSwitch {
+                        from_harness: Some(cc.clone()),
+                        from_model: Some(String::from("Alpha")),
+                        to_harness: agy.clone(),
+                        to_model: String::from("Beta"),
+                        compacted: false,
+                    },
+                },
+            ],
+        );
+        snapshot.has_more_before = true;
+        snapshot.oldest_loaded_block_id = Some(10);
+        snapshot.newest_loaded_block_id = Some(12);
+
+        let mut tail = empty_tail(10);
+        tail.blocks = vec![
+            ManagerBlockDto {
+                id: 12,
+                created_at: 12,
+                payload: ManagerBlockPayloadDto::ModelSwitch {
+                    from_harness: Some(cc),
+                    from_model: Some(String::from("Alpha")),
+                    to_harness: agy,
+                    to_model: String::from("Beta"),
+                    compacted: true,
+                },
+            },
+            text(13, ManagerRole::User, "next question"),
+            text(14, ManagerRole::Assistant, "next answer"),
+        ];
+        tail.newest_loaded_block_id = Some(14);
+        tail.is_running = true;
+
+        assert!(merge_incremental_tail_into_snapshot(&mut snapshot, tail));
+        assert_eq!(
+            snapshot.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![10, 11, 12, 13, 14]
+        );
+        assert!(matches!(
+            snapshot.blocks[2].payload,
+            ManagerBlockPayloadDto::ModelSwitch {
+                compacted: true,
+                ..
+            }
+        ));
+        assert!(snapshot.has_more_before);
+        assert_eq!(snapshot.oldest_loaded_block_id, Some(10));
+        assert_eq!(snapshot.newest_loaded_block_id, Some(14));
+        assert!(snapshot.is_running);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_tail_merge_rejects_reset_required_and_conversation_mismatch() {
+        let mut snapshot = base_snapshot(10, vec![text(10, ManagerRole::User, "hi")]);
+
+        let mut reset_tail = empty_tail(10);
+        reset_tail.reset_required = true;
+        assert!(!merge_incremental_tail_into_snapshot(
+            &mut snapshot,
+            reset_tail.clone()
+        ));
+        let ctx =
+            ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Selected(10), 0);
+        assert!(tail_requires_full_reload(&ctx, 10, &reset_tail));
+
+        let wrong_conv_tail = empty_tail(20);
+        assert!(!merge_incremental_tail_into_snapshot(
+            &mut snapshot,
+            wrong_conv_tail
+        ));
+
+        let latest_ctx =
+            ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Latest, 0);
+        let mut newer_conv_tail = empty_tail(10);
+        newer_conv_tail.conversations = vec![conv(10), conv(11)];
+        assert!(tail_requires_full_reload(&latest_ctx, 10, &newer_conv_tail));
+    }
+
+    #[test]
+    fn older_page_prepend_dedups_updates_cursor_and_transitions_has_more_before() {
+        let mut snapshot = base_snapshot(
+            10,
+            vec![
+                text(20, ManagerRole::User, "turn 2"),
+                text(21, ManagerRole::Assistant, "reply 2"),
+            ],
+        );
+        snapshot.has_more_before = true;
+        snapshot.oldest_loaded_block_id = Some(20);
+        snapshot.newest_loaded_block_id = Some(21);
+
+        let page_1 = ManagerBlocksPageResponse {
+            conversation_id: 10,
+            blocks: vec![
+                text(10, ManagerRole::User, "turn 1"),
+                text(11, ManagerRole::Assistant, "reply 1"),
+                text(20, ManagerRole::User, "duplicate should be skipped"),
+            ],
+            has_more_before: true,
+            oldest_loaded_block_id: Some(10),
+        };
+        assert!(prepend_older_blocks_into_snapshot(&mut snapshot, page_1));
+        assert_eq!(
+            snapshot.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![10, 11, 20, 21]
+        );
+        assert!(snapshot.has_more_before);
+        assert_eq!(snapshot.oldest_loaded_block_id, Some(10));
+        assert_eq!(snapshot.newest_loaded_block_id, Some(21));
+
+        let page_0 = ManagerBlocksPageResponse {
+            conversation_id: 10,
+            blocks: vec![
+                text(1, ManagerRole::User, "turn 0"),
+                text(2, ManagerRole::Assistant, "reply 0"),
+            ],
+            has_more_before: false,
+            oldest_loaded_block_id: Some(1),
+        };
+        assert!(prepend_older_blocks_into_snapshot(&mut snapshot, page_0));
+        assert_eq!(
+            snapshot.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![1, 2, 10, 11, 20, 21]
+        );
+        assert!(!snapshot.has_more_before);
+        assert_eq!(snapshot.oldest_loaded_block_id, Some(1));
+
+        let wrong_conv_page = ManagerBlocksPageResponse {
+            conversation_id: 99,
+            blocks: vec![text(0, ManagerRole::User, "wrong")],
+            has_more_before: false,
+            oldest_loaded_block_id: Some(0),
+        };
+        assert!(!prepend_older_blocks_into_snapshot(
+            &mut snapshot,
+            wrong_conv_page
+        ));
+        assert_eq!(snapshot.blocks.len(), 6);
+    }
+}

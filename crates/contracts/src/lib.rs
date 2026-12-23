@@ -14,6 +14,7 @@ mod schedules;
 mod supervision;
 mod terminal_import;
 mod title_settings;
+mod turn_boundaries;
 
 use std::fmt;
 use std::str::FromStr;
@@ -61,16 +62,17 @@ pub use manager::{
     CreateManagerConversationResponse, ForkManagerContinuationKind, ForkManagerContinuationRequest,
     ForkManagerConversationResponse, MANAGER_PROJECT_MOUNT_PATH, MAX_CONVERSATION_TITLE_CHARS,
     MAX_CUSTOM_MODEL_SLUG_LEN, ManagerApprovalDecisionKind, ManagerAttachmentUploadResponse,
-    ManagerBlockDto, ManagerBlockPayloadDto, ManagerCatalogResponse, ManagerCompactionReason,
-    ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
-    ManagerHarnessDto, ManagerModelDto, ManagerNixProgressDto, ManagerOwningVmDto,
-    ManagerOwningVmState, ManagerQueuedMessageDto, ManagerRecoveryTargetKind, ManagerRole,
-    ManagerRunStage, ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind,
-    ManagerStreamingTailDto, ManagerSubagentDetailResponse, ManagerSubagentDto,
-    ManagerSubagentListResponse, ManagerSubagentStatus, ManagerToolCategory, ManagerToolKind,
-    ManagerToolPresentationDto, ManagerTransferModeWire, ManagerTurnRecoveryDto,
-    MessageDeliveryMode, ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
-    RecoverManagerTurnResponse, RegenerateManagerTitleResponse, RenameManagerConversationRequest,
+    ManagerBlockDto, ManagerBlockPayloadDto, ManagerBlocksPageResponse, ManagerBlocksTailResponse,
+    ManagerCatalogResponse, ManagerCompactionReason, ManagerConversationDto,
+    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHarnessDto,
+    ManagerModelDto, ManagerNixProgressDto, ManagerOwningVmDto, ManagerOwningVmState,
+    ManagerQueuedMessageDto, ManagerRecoveryTargetKind, ManagerRole, ManagerRunStage,
+    ManagerRunStatusDto, ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto,
+    ManagerSubagentDetailResponse, ManagerSubagentDto, ManagerSubagentListResponse,
+    ManagerSubagentStatus, ManagerToolCategory, ManagerToolKind, ManagerToolPresentationDto,
+    ManagerTransferModeWire, ManagerTurnRecoveryDto, MessageDeliveryMode, ReasoningEffortLevel,
+    RecoverManagerTurnMode, RecoverManagerTurnRequest, RecoverManagerTurnResponse,
+    RegenerateManagerTitleResponse, RenameManagerConversationRequest,
     RenameManagerConversationResponse, SendManagerMessageRequest, SendManagerMessageResponse,
     SendSlashCommandRequest, SendSlashCommandResponse, SetManagerBoardNotificationsRequest,
     SlashCommandDescriptor, StopManagerConversationResponse, StopManagerSubagentResponse,
@@ -98,6 +100,11 @@ pub use terminal_import::{
 };
 pub use title_settings::{
     SetTitleGenerationSettingsRequest, TitleGenerationSettingsResponse, TitleGenerationTargetDto,
+};
+pub use turn_boundaries::{
+    BlockTurnRole, BoundarySlice, classify_block_turn_role, is_standalone_boundary_payload,
+    is_turn_trigger_payload, oldest_cursor_block_id, slice_before_cursor_on_turn_boundary,
+    slice_tail_on_turn_boundary, turn_boundary_indices,
 };
 
 // Product contract: bumped whenever wire messages change incompatibly between server and web client.

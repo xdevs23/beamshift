@@ -11,6 +11,7 @@ mod loading_state;
 mod model_selection;
 mod new_chat;
 mod owning_vm;
+mod pagination;
 mod pickers;
 mod railbar;
 mod rich_copy;
@@ -84,6 +85,10 @@ use crate::manager::new_chat::{
     plan_unmounted_send_persistence, seed_optimistic_sent_conversation, should_materialize_on_blur,
 };
 use crate::manager::owning_vm::OwningVmControlCtx;
+use crate::manager::pagination::{
+    merge_incremental_tail_into_snapshot, prepend_older_blocks_into_snapshot,
+    resolve_incremental_tail_target, tail_requires_full_reload,
+};
 pub(crate) use crate::manager::railbar::focus_composer_input;
 use crate::manager::railbar::{
     RailbarActions, RailbarCtx, RailbarDockAndDrawer, RailbarOverlayCtx, RailbarState,
@@ -119,6 +124,7 @@ use crate::project_display::worktree_branch_label;
 use crate::scroll_restore::setup_scroll_restore;
 use crate::session_import::format_imported_origin_banner;
 use crate::sidepane::SidepaneCtx;
+use crate::spinner::Spinner;
 use crate::staged_attachments::{
     StagedAttachmentController, StagedSendAttachments, send_block_reason,
 };
@@ -241,6 +247,7 @@ struct ThreadSignals {
     selected_conversation_id: Memo<Option<i64>>,
     conversations: Memo<Vec<ManagerConversationDto>>,
     blocks: Memo<Vec<ManagerBlockDto>>,
+    has_more_before: Memo<bool>,
     streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
     queued_messages: Memo<Vec<ManagerQueuedMessageDto>>,
     queued_parked_by_stop: Memo<bool>,
@@ -318,6 +325,8 @@ impl ChatSurfaceProps {
 struct ResetTargets {
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     load_controller: ConversationLoadController,
+    loading_older_blocks: RwSignal<bool>,
+    older_blocks_generation: StoredValue<u64>,
     set_stopping: WriteSignal<bool>,
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     attachments: StagedAttachmentController,
@@ -354,6 +363,8 @@ struct ActionCtx {
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     load_controller: ConversationLoadController,
+    loading_older_blocks: RwSignal<bool>,
+    older_blocks_generation: StoredValue<u64>,
     retry_load_seq: RwSignal<u64>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
@@ -714,6 +725,8 @@ impl ActionCtx {
             snapshot: parts.snapshot,
             set_snapshot: parts.set_snapshot,
             load_controller: parts.load_controller,
+            loading_older_blocks: RwSignal::new(false),
+            older_blocks_generation: StoredValue::new(0_u64),
             retry_load_seq: parts.retry_load_seq,
             thread_target: parts.thread_target,
             thread_epoch: parts.thread_epoch,
@@ -764,6 +777,8 @@ impl ActionCtx {
         let reset_targets = ResetTargets {
             set_snapshot: self.set_snapshot,
             load_controller: self.load_controller,
+            loading_older_blocks: self.loading_older_blocks,
+            older_blocks_generation: self.older_blocks_generation,
             set_stopping: self.set_stopping,
             awaiting_run_snapshot: self.awaiting_run_snapshot,
             attachments: self.composer.attachments,
@@ -798,6 +813,10 @@ impl ActionCtx {
             model_state: self.model,
             show_toast: self.show_toast,
         };
+        let older_blocks_reset = OlderBlocksReset {
+            loading_older_blocks: self.loading_older_blocks,
+            older_blocks_generation: self.older_blocks_generation,
+        };
         setup_catalog_loader(self, catalog_rev);
         setup_pending_harness_selection(self);
         setup_consent_model_fallback(self.composer.catalog, self.model, self.consent);
@@ -808,7 +827,13 @@ impl ActionCtx {
             self.composer.open_popover,
             dictation,
         );
-        setup_conversation_loader(loader, ledger_rev, self.local_refresh, self.retry_load_seq);
+        setup_conversation_loader(
+            loader,
+            older_blocks_reset,
+            ledger_rev,
+            self.local_refresh,
+            self.retry_load_seq,
+        );
         setup_draft_sync(
             self.role,
             self.draft_key,
@@ -1159,6 +1184,100 @@ impl ActionCtx {
         }
     }
 
+    fn load_older_blocks(&self, scroll_ref: NodeRef<Div>) {
+        if self.loading_older_blocks.get_untracked() {
+            return;
+        }
+        let pid = self.thread.project_id.get_untracked();
+        if pid.is_empty() {
+            return;
+        }
+        let target = self.thread_target.get_untracked();
+        let epoch = self.thread_epoch.get_untracked();
+        let load_state = self.load_controller.state_signal();
+        let cursor = self.snapshot.with_untracked(|snap| {
+            load_state.with_untracked(|state| {
+                let resp = snapshot_for_active_target(&pid, target, epoch, snap.as_ref(), state)?;
+                if !resp.has_more_before {
+                    return None;
+                }
+                let conv_id = resp.active_conversation.as_ref()?.id;
+                let before_block_id = resp.oldest_loaded_block_id?;
+                Some((conv_id, before_block_id))
+            })
+        });
+        let Some((conv_id, before_block_id)) = cursor else {
+            return;
+        };
+
+        let Some(generation) = self.older_blocks_generation.try_update_value(|slot| {
+            *slot = slot.wrapping_add(1);
+            *slot
+        }) else {
+            return;
+        };
+        self.loading_older_blocks.set(true);
+
+        let role = self.role;
+        let project_id = self.thread.project_id;
+        let set_snapshot = self.set_snapshot;
+        let loading_older_blocks = self.loading_older_blocks;
+        let older_blocks_generation = self.older_blocks_generation;
+        let show_toast = self.show_toast;
+
+        spawn_local(async move {
+            let outcome =
+                api::fetch_conversation_blocks(role, &pid, conv_id, before_block_id).await;
+            let still_current = older_blocks_generation
+                .try_get_value()
+                .is_some_and(|current| current == generation)
+                && project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+            if !still_current {
+                return;
+            }
+            if !loading_older_blocks.is_disposed() {
+                loading_older_blocks.set(false);
+            }
+            match outcome {
+                Ok(page) => {
+                    if set_snapshot.is_disposed() {
+                        return;
+                    }
+                    let prev_scroll_top = scroll_ref
+                        .try_get_untracked()
+                        .flatten()
+                        .map(|el| el.scroll_top());
+                    let mut prepended = false;
+                    set_snapshot.update(|maybe_snap| {
+                        if let Some(snap) = maybe_snap.as_mut() {
+                            prepended = prepend_older_blocks_into_snapshot(snap, page);
+                        }
+                    });
+                    if prepended
+                        && let Some(saved_top) = prev_scroll_top
+                        && saved_top != 0
+                    {
+                        request_animation_frame(move || {
+                            if let Some(el) = scroll_ref.try_get_untracked().flatten() {
+                                el.set_scroll_top(saved_top);
+                            }
+                        });
+                    }
+                }
+                Err(err) => {
+                    show_toast.run((err.to_string(), true));
+                }
+            }
+        });
+    }
+
+    fn build_load_older_blocks_callback(&self, scroll_ref: NodeRef<Div>) -> Callback<()> {
+        let ctx = *self;
+        Callback::new(move |()| {
+            ctx.load_older_blocks(scroll_ref);
+        })
+    }
+
     fn build_transfer_modal_ctx(
         &self,
         projects: Memo<Vec<ProjectRecord>>,
@@ -1408,6 +1527,8 @@ fn ChatSessionView(
             ctx.retry_load_seq.update(|seq| *seq = seq.wrapping_add(1));
         }
     });
+    let scroll_ref = NodeRef::<Div>::new();
+    let on_load_older = ctx.build_load_older_blocks_callback(scroll_ref);
 
     let stage_cls = move || manager_stage_class(railbar_state.collapsed.get());
 
@@ -1431,6 +1552,7 @@ fn ChatSessionView(
             <StageUtilityBar ctx=railbar_ctx state=railbar_state owning_vm=owning_vm_ctx />
             <ScrollableThreadPane
                 role=role
+                scroll_ref=scroll_ref
                 active_project=active_project
                 thread=ctx.thread
                 thread_epoch=ctx.thread_epoch
@@ -1443,6 +1565,8 @@ fn ChatSessionView(
                 spine_callbacks=spine_callbacks
                 recovering_mode=recovering_mode
                 subagent_spine_ctx=subagent_spine_ctx
+                loading_older_blocks=ctx.loading_older_blocks
+                on_load_older=on_load_older
                 on_retry=on_retry_load
                 on_edit_project=on_edit_project
             />
@@ -2107,6 +2231,10 @@ fn setup_project_reset_and_launch(
             dictation.cancel();
             targets.set_snapshot.set(None);
             targets.load_controller.reset_for_project_switch();
+            let _: Option<()> = targets
+                .older_blocks_generation
+                .try_update_value(|slot| *slot = slot.wrapping_add(1));
+            targets.loading_older_blocks.set(false);
             targets.set_stopping.set(false);
             targets.awaiting_run_snapshot.maybe_update(|pending| {
                 let had_entries = !pending.is_empty();
@@ -2504,6 +2632,21 @@ impl Drop for FetchInFlightGuard {
 }
 
 #[derive(Clone, Copy)]
+struct OlderBlocksReset {
+    loading_older_blocks: RwSignal<bool>,
+    older_blocks_generation: StoredValue<u64>,
+}
+
+impl OlderBlocksReset {
+    fn reset(self) {
+        let _: Option<()> = self
+            .older_blocks_generation
+            .try_update_value(|slot| *slot = slot.wrapping_add(1));
+        self.loading_older_blocks.set(false);
+    }
+}
+
+#[derive(Clone, Copy)]
 struct ConversationLoaderCtx {
     role: ChatSurfaceRole,
     project_id: Memo<String>,
@@ -2520,10 +2663,132 @@ struct ConversationLoaderCtx {
     show_toast: Callback<(String, bool)>,
 }
 
+fn apply_incremental_tail_update(
+    context: &ConversationLoadContext,
+    tail: beamshift_contracts::ManagerBlocksTailResponse,
+    ctx: ConversationLoaderCtx,
+) -> Option<bool> {
+    let mut merged = ctx.snapshot.try_with_untracked(Clone::clone).flatten()?;
+    if !merge_incremental_tail_into_snapshot(&mut merged, tail) {
+        return None;
+    }
+    Some(apply_conversation_snapshot(context, merged, ctx))
+}
+
+enum ConversationFetchStep {
+    AppliedTail,
+    Aborted,
+    FullSnapshot(Box<ManagerConversationResponse>),
+    Error(ClientApiError),
+}
+
+fn full_fetch_step(
+    result: Result<ManagerConversationResponse, ClientApiError>,
+) -> ConversationFetchStep {
+    match result {
+        Ok(resp) => ConversationFetchStep::FullSnapshot(Box::new(resp)),
+        Err(err) => ConversationFetchStep::Error(err),
+    }
+}
+
+async fn fetch_conversation_or_tail_step(
+    ctx: ConversationLoaderCtx,
+    context: &ConversationLoadContext,
+    generation: u64,
+    requested_id: Option<i64>,
+    foreground: bool,
+) -> ConversationFetchStep {
+    let incremental_target = ctx
+        .snapshot
+        .try_with_untracked(|snap| {
+            ctx.controller.state_signal().with_untracked(|state| {
+                resolve_incremental_tail_target(context, foreground, snap.as_ref(), state)
+            })
+        })
+        .flatten();
+    let Some(target) = incremental_target else {
+        return full_fetch_step(
+            api::fetch_conversation(ctx.role, &context.project_id, requested_id).await,
+        );
+    };
+    match api::fetch_conversation_tail(
+        ctx.role,
+        &context.project_id,
+        target.conversation_id,
+        target.after_block_id,
+    )
+    .await
+    {
+        Ok(tail) => {
+            if !ctx.controller.is_current_generation(generation)
+                || ctx.project_id.try_get_untracked().as_deref()
+                    != Some(context.project_id.as_str())
+            {
+                return ConversationFetchStep::Aborted;
+            }
+            if tail_requires_full_reload(context, target.conversation_id, &tail) {
+                return full_fetch_step(
+                    api::fetch_conversation(ctx.role, &context.project_id, requested_id).await,
+                );
+            }
+            match apply_incremental_tail_update(context, tail, ctx) {
+                Some(true) => ConversationFetchStep::AppliedTail,
+                Some(false) => ConversationFetchStep::Aborted,
+                None => full_fetch_step(
+                    api::fetch_conversation(ctx.role, &context.project_id, requested_id).await,
+                ),
+            }
+        }
+        Err(ClientApiError::Server { status: 404, .. }) if requested_id.is_none() => {
+            full_fetch_step(api::fetch_conversation(ctx.role, &context.project_id, None).await)
+        }
+        Err(err) => ConversationFetchStep::Error(err),
+    }
+}
+
+fn handle_conversation_fetch_error(
+    ctx: ConversationLoaderCtx,
+    context: &ConversationLoadContext,
+    generation: u64,
+    requested_id: Option<i64>,
+    err: &ClientApiError,
+) {
+    clear_awaiting_snapshot(
+        ctx.awaiting_run_snapshot,
+        &context.project_id,
+        context.target,
+        requested_id,
+    );
+    let message = err.to_string();
+    ctx.controller
+        .record_fetch_error(generation, context.clone(), message.clone());
+    let has_matching_snapshot = ctx
+        .snapshot
+        .try_with_untracked(|snap| {
+            ctx.controller.state_signal().with_untracked(|state| {
+                snapshot_for_project(&context.project_id, snap.as_ref(), state).is_some()
+                    && (context.target == ThreadTarget::NewChat
+                        || snapshot_for_active_target(
+                            &context.project_id,
+                            context.target,
+                            context.epoch,
+                            snap.as_ref(),
+                            state,
+                        )
+                        .is_some())
+            })
+        })
+        .unwrap_or(false);
+    if has_matching_snapshot && !ctx.set_snapshot.is_disposed() {
+        ctx.show_toast.run((message, true));
+    }
+}
+
 fn spawn_conversation_fetch_loop(
     ctx: ConversationLoaderCtx,
     context: ConversationLoadContext,
     generation: u64,
+    initial_foreground: bool,
 ) {
     let requested_id = match context.target {
         ThreadTarget::Selected(id) => Some(id),
@@ -2535,22 +2800,44 @@ fn spawn_conversation_fetch_loop(
             generation,
             context: context.clone(),
         };
+        let mut foreground = initial_foreground;
         loop {
-            let outcome =
-                api::fetch_conversation(ctx.role, &context.project_id, requested_id).await;
-            if !ctx.controller.is_current_generation(generation)
-                || ctx.project_id.try_get_untracked().as_deref()
-                    != Some(context.project_id.as_str())
-            {
-                break;
-            }
-            match outcome {
-                Ok(resp) => {
-                    if !apply_conversation_snapshot(&context, resp, ctx) {
+            let step = fetch_conversation_or_tail_step(
+                ctx,
+                &context,
+                generation,
+                requested_id,
+                foreground,
+            )
+            .await;
+            foreground = false;
+
+            match step {
+                ConversationFetchStep::AppliedTail => {
+                    if !ctx.controller.take_dirty_or_finish(generation, &context) {
+                        break;
+                    }
+                    continue;
+                }
+                ConversationFetchStep::Aborted => break,
+                ConversationFetchStep::FullSnapshot(resp) => {
+                    if !ctx.controller.is_current_generation(generation)
+                        || ctx.project_id.try_get_untracked().as_deref()
+                            != Some(context.project_id.as_str())
+                        || !apply_conversation_snapshot(&context, *resp, ctx)
+                    {
                         break;
                     }
                 }
-                Err(ClientApiError::Server { status: 404, .. }) if requested_id.is_some() => {
+                ConversationFetchStep::Error(ClientApiError::Server { status: 404, .. })
+                    if requested_id.is_some() =>
+                {
+                    if !ctx.controller.is_current_generation(generation)
+                        || ctx.project_id.try_get_untracked().as_deref()
+                            != Some(context.project_id.as_str())
+                    {
+                        break;
+                    }
                     clear_awaiting_snapshot(
                         ctx.awaiting_run_snapshot,
                         &context.project_id,
@@ -2569,37 +2856,14 @@ fn spawn_conversation_fetch_loop(
                     }
                     break;
                 }
-                Err(err) => {
-                    clear_awaiting_snapshot(
-                        ctx.awaiting_run_snapshot,
-                        &context.project_id,
-                        context.target,
-                        requested_id,
-                    );
-                    let message = err.to_string();
-                    ctx.controller
-                        .record_fetch_error(generation, context.clone(), message.clone());
-                    let has_matching_snapshot = ctx
-                        .snapshot
-                        .try_with_untracked(|snap| {
-                            ctx.controller.state_signal().with_untracked(|state| {
-                                snapshot_for_project(&context.project_id, snap.as_ref(), state)
-                                    .is_some()
-                                    && (context.target == ThreadTarget::NewChat
-                                        || snapshot_for_active_target(
-                                            &context.project_id,
-                                            context.target,
-                                            context.epoch,
-                                            snap.as_ref(),
-                                            state,
-                                        )
-                                        .is_some())
-                            })
-                        })
-                        .unwrap_or(false);
-                    if has_matching_snapshot && !ctx.set_snapshot.is_disposed() {
-                        ctx.show_toast.run((message, true));
+                ConversationFetchStep::Error(err) => {
+                    if !ctx.controller.is_current_generation(generation)
+                        || ctx.project_id.try_get_untracked().as_deref()
+                            != Some(context.project_id.as_str())
+                    {
+                        break;
                     }
+                    handle_conversation_fetch_error(ctx, &context, generation, requested_id, &err);
                 }
             }
             if !ctx.controller.take_dirty_or_finish(generation, &context) {
@@ -2612,6 +2876,7 @@ fn spawn_conversation_fetch_loop(
 
 fn setup_conversation_loader(
     loader: ConversationLoaderCtx,
+    older_blocks_reset: OlderBlocksReset,
     ledger_rev: ReadSignal<u64>,
     local_refresh: ReadSignal<u64>,
     retry_load_seq: RwSignal<u64>,
@@ -2622,6 +2887,7 @@ fn setup_conversation_loader(
             let retry_seq = retry_load_seq.get();
             if pid.is_empty() {
                 loader.controller.reset_for_empty_project();
+                older_blocks_reset.reset();
                 loader.set_snapshot.set(None);
                 loader.awaiting_run_snapshot.maybe_update(|pending| {
                     let had_entries = !pending.is_empty();
@@ -2644,13 +2910,16 @@ fn setup_conversation_loader(
                 .as_ref()
                 .is_some_and(|(_, prev_retry)| *prev_retry != retry_seq);
             let foreground = context_changed || retry_changed;
+            if context_changed {
+                older_blocks_reset.reset();
+            }
             let Some(generation) = loader
                 .controller
                 .begin_fetch(current_context.clone(), foreground)
             else {
                 return Some((current_context, retry_seq));
             };
-            spawn_conversation_fetch_loop(loader, current_context.clone(), generation);
+            spawn_conversation_fetch_loop(loader, current_context.clone(), generation, foreground);
 
             Some((current_context, retry_seq))
         },
@@ -2897,6 +3166,7 @@ fn derive_thread_signals(
         })
     });
     let blocks = inputs.memo(|_, resp| resp.map_or_else(Vec::new, |item| item.blocks.clone()));
+    let has_more_before = inputs.memo(|_, resp| resp.is_some_and(|item| item.has_more_before));
     let streaming_tails =
         inputs.memo(|_, resp| resp.map_or_else(Vec::new, |item| item.streaming_tails.clone()));
     let queued_messages =
@@ -2940,6 +3210,7 @@ fn derive_thread_signals(
         selected_conversation_id,
         conversations,
         blocks,
+        has_more_before,
         streaming_tails,
         queued_messages,
         queued_parked_by_stop,
@@ -3946,6 +4217,9 @@ fn apply_transferred_conversation(
 fn clear_snapshot_active_fields(resp: &mut ManagerConversationResponse) {
     resp.active_conversation = None;
     resp.blocks.clear();
+    resp.has_more_before = false;
+    resp.oldest_loaded_block_id = None;
+    resp.newest_loaded_block_id = None;
     resp.streaming_tails.clear();
     resp.queued_messages.clear();
     resp.queued_parked_by_stop = false;
@@ -5450,6 +5724,7 @@ fn attach_selection_listener(on_change: Callback<()>) {
 #[component]
 fn ScrollableThreadPane(
     role: ChatSurfaceRole,
+    scroll_ref: NodeRef<Div>,
     active_project: Memo<Option<ProjectRecord>>,
     thread: ThreadSignals,
     thread_epoch: RwSignal<u64>,
@@ -5462,10 +5737,11 @@ fn ScrollableThreadPane(
     spine_callbacks: SpineCallbacks,
     recovering_mode: Memo<Option<RecoverManagerTurnMode>>,
     subagent_spine_ctx: SubagentSpineContext,
+    loading_older_blocks: RwSignal<bool>,
+    on_load_older: Callback<()>,
     on_retry: Callback<()>,
     on_edit_project: Option<Callback<ProjectRecord>>,
 ) -> impl IntoView {
-    let scroll_ref = NodeRef::<Div>::new();
     let thread_ref = NodeRef::<Div>::new();
 
     let scroll_key = Memo::new(move |_| {
@@ -5643,6 +5919,34 @@ fn ScrollableThreadPane(
                         }
                     >
                         <div node_ref=thread_ref class="min-w-0">
+                            <Show when=move || thread.has_more_before.get()>
+                                <div class="w-[min(780px,calc(100%-48px))] max-sm:w-[calc(100%-24px)] mx-auto pt-4 flex justify-center">
+                                    <button
+                                        type="button"
+                                        disabled=move || loading_older_blocks.get()
+                                        class=format!("{BTN} h-8 min-h-8 px-3 rounded-full text-[12.5px]")
+                                        on:click=move |event| {
+                                            event.stop_propagation();
+                                            on_load_older.run(());
+                                        }
+                                    >
+                                        {move || {
+                                            if loading_older_blocks.get() {
+                                                view! {
+                                                    <Spinner class="!w-3.5 !h-3.5" />
+                                                    <span>"Loading earlier messages\u{2026}"</span>
+                                                }
+                                                .into_any()
+                                            } else {
+                                                view! {
+                                                    <span>"Load earlier messages"</span>
+                                                }
+                                                .into_any()
+                                            }
+                                        }}
+                                    </button>
+                                </div>
+                            </Show>
                             {move || {
                                 thread
                                     .active_conversation
@@ -6098,6 +6402,9 @@ mod tests {
             conversations: vec![conv.clone()],
             active_conversation: Some(conv),
             blocks: Vec::new(),
+            has_more_before: false,
+            oldest_loaded_block_id: None,
+            newest_loaded_block_id: None,
             streaming_tails: Vec::new(),
             queued_messages: Vec::new(),
             queued_parked_by_stop: false,
@@ -6215,6 +6522,9 @@ mod tests {
             conversations: vec![sample_conv(1, None), sample_conv(2, None)],
             active_conversation: Some(sample_conv(1, None)),
             blocks: Vec::new(),
+            has_more_before: false,
+            oldest_loaded_block_id: None,
+            newest_loaded_block_id: None,
             streaming_tails: Vec::new(),
             queued_messages: Vec::new(),
             queued_parked_by_stop: false,

@@ -4,7 +4,8 @@ use std::error::Error;
 
 use crate::board_draft::PendingDraftRejectionRef;
 use crate::ledger::block::{
-    Block, BlockId, NewBlock, StoredConversationConfig, StreamableBlockKind, TitleSource,
+    Block, BlockId, BlockPage, IncrementalBlocksPage, ModelSwitchSeed, NewBlock,
+    StoredConversationConfig, StreamableBlockKind, TitleSource,
 };
 use crate::ledger::conversation::{
     BoardNotificationAppendOutcome, BoardNotificationCursorUpdate, CasOutcome, Conversation,
@@ -181,6 +182,41 @@ pub trait LedgerStore: Send + Sync {
         id: ConversationId,
         limit: usize,
     ) -> Result<Vec<Block>, Self::Error>;
+
+    fn list_blocks_tail(&self, id: ConversationId, limit: usize) -> Result<BlockPage, Self::Error>;
+
+    fn list_blocks_before(
+        &self,
+        id: ConversationId,
+        before_block_id: BlockId,
+        limit: usize,
+    ) -> Result<BlockPage, Self::Error>;
+
+    fn list_blocks_after(
+        &self,
+        id: ConversationId,
+        after_block_id: BlockId,
+    ) -> Result<IncrementalBlocksPage, Self::Error>;
+
+    fn list_blocks_by_ids(
+        &self,
+        id: ConversationId,
+        block_ids: &[BlockId],
+    ) -> Result<Vec<Block>, Self::Error>;
+
+    fn has_visible_blocks_before(
+        &self,
+        id: ConversationId,
+        before_block_id: BlockId,
+    ) -> Result<bool, Self::Error>;
+
+    fn model_switch_seed_before(
+        &self,
+        id: ConversationId,
+        before_block_id: Option<BlockId>,
+    ) -> Result<ModelSwitchSeed, Self::Error>;
+
+    fn list_agency_tail_blocks(&self, id: ConversationId) -> Result<Vec<Block>, Self::Error>;
 
     fn latest_conversation_config(
         &self,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod pagination;
 mod recover;
 mod title;
 mod transfer;
@@ -47,6 +48,10 @@ use tokio::sync::Mutex;
 use tokio::task;
 use tracing::{error, warn};
 
+pub use pagination::pagination_routes;
+use pagination::{
+    DEFAULT_PAGE_TARGET_BLOCKS, DEFAULT_PAGE_TARGET_TURNS, load_turn_aligned_tail_dtos,
+};
 use recover::derive_conversation_recovery;
 pub use recover::recover_routes;
 pub use title::title_routes;
@@ -70,9 +75,9 @@ use crate::manager_conversation::{
     commit_create_conversation_for_kind, observed_state,
 };
 use crate::manager_records::{
-    active_conversation_config, blocks_to_dtos, config_to_dto, conversation_to_dto,
-    conversation_to_dto_full, conversation_to_dto_with_details, conversation_to_dto_with_worktree,
-    queued_record_to_dto, stored_config_to_conversation_config, streaming_tail_to_dto,
+    active_conversation_config, config_to_dto, conversation_to_dto, conversation_to_dto_full,
+    conversation_to_dto_with_details, conversation_to_dto_with_worktree, queued_record_to_dto,
+    stored_config_to_conversation_config, streaming_tail_to_dto,
 };
 use crate::manager_runner::{
     ActiveSteerState, ManagerRunner, SteerActiveTurnError, SteerAttemptMode,
@@ -642,7 +647,7 @@ pub async fn get_session_conversation(
 
 #[derive(Default)]
 struct ActiveConversationPayload {
-    blocks: Vec<beamshift_contracts::ManagerBlockDto>,
+    paged: pagination::PagedTailDtos,
     streaming_tails: Vec<beamshift_contracts::ManagerStreamingTailDto>,
     queued_messages: Vec<beamshift_contracts::ManagerQueuedMessageDto>,
     queued_parked_by_stop: bool,
@@ -661,9 +666,6 @@ fn load_active_conversation_payload(
     project_id: &ProjectId,
     conv: &Conversation,
 ) -> Result<ActiveConversationPayload, ManagerApiError> {
-    let raw_blocks = store
-        .list_blocks(conv.id)
-        .map_err(|err| ManagerApiError::from_store(&err))?;
     let raw_tails = store
         .list_streaming_tails(conv.id)
         .map_err(|err| ManagerApiError::from_store(&err))?;
@@ -674,27 +676,37 @@ fn load_active_conversation_payload(
     } else {
         None
     };
-    let settings = active_conversation_config(&raw_blocks).map(config_to_dto);
+    let settings = store
+        .latest_conversation_config(conv.id)
+        .map_err(|err| ManagerApiError::from_store(&err))?
+        .and_then(stored_config_to_conversation_config)
+        .map(config_to_dto);
+    let agency_blocks = store
+        .list_agency_tail_blocks(conv.id)
+        .map_err(|err| ManagerApiError::from_store(&err))?;
     let recovery = derive_conversation_recovery(
         store,
         conv,
-        &raw_blocks,
+        &agency_blocks,
         settings.as_ref(),
         !raw_tails.is_empty() || manager_runner.has_active_or_pending_turn(conv.id),
     )?;
-    let queued = queued_state(conv, &raw_blocks);
+    let queued = queued_state(conv, &agency_blocks);
     let queued_messages = queued.records().iter().map(queued_record_to_dto).collect();
     let queued_parked_by_stop = queued.is_parked_by_stop();
     let catalog_models = store
         .list_catalog_models()
         .map_err(|err| ManagerApiError::from_store(&err))?;
     let mcp_schema_prefixes = harnesses.mcp_schema_path_prefixes();
-    let blocks = blocks_to_dtos(
-        raw_blocks,
+    let paged = load_turn_aligned_tail_dtos(
+        store,
+        conv.id,
         &catalog_models,
         &mcp_schema_prefixes,
         is_running,
-    );
+        DEFAULT_PAGE_TARGET_TURNS,
+        DEFAULT_PAGE_TARGET_BLOCKS,
+    )?;
     let streaming_tails = raw_tails
         .into_iter()
         .map(|tail| streaming_tail_to_dto(tail, &mcp_schema_prefixes))
@@ -702,7 +714,7 @@ fn load_active_conversation_payload(
     let subagents =
         load_conversation_subagent_dtos(store, project_id, conv.id, &mcp_schema_prefixes)?;
     Ok(ActiveConversationPayload {
-        blocks,
+        paged,
         streaming_tails,
         queued_messages,
         queued_parked_by_stop,
@@ -743,15 +755,15 @@ pub(crate) async fn load_conversation_response_for_kind(
     Ok(response)
 }
 
-fn load_conversation_response_sync(
+pub(super) fn build_project_conversation_dtos(
     store: &SqliteStore,
     manager_runner: &ManagerRunner,
     harnesses: &HarnessPolicy,
     project_id: &ProjectId,
     kind: ConversationKind,
-    requested_conversation_id: Option<i64>,
-) -> Result<ManagerConversationResponse, ManagerApiError> {
-    ensure_project_exists(store, project_id)?;
+    active_id: Option<ConversationId>,
+    active_is_busy: bool,
+) -> Result<(Vec<ManagerConversationDto>, Option<ManagerConversationDto>), ManagerApiError> {
     let conversations = store
         .list_conversations_by_kind(project_id, kind)
         .map_err(|err| ManagerApiError::from_store(&err))?;
@@ -772,6 +784,51 @@ fn load_conversation_response_sync(
     } else {
         HashMap::new()
     };
+    let imported_origins = load_imported_origins_map(store, harnesses, project_id, kind)?;
+    let mut active_dto = None;
+    let mut dtos = Vec::with_capacity(conversations.len());
+    for conv in conversations {
+        let is_active = active_id == Some(conv.id);
+        let summary = summaries.get(&conv.id);
+        let has_streaming_tails = summary.is_some_and(|item| item.has_streaming_tails);
+        let conv_running = (is_active && active_is_busy)
+            || has_streaming_tails
+            || manager_runner.is_turn_running(conv.id)
+            || manager_runner.has_background_work(conv.id);
+        let worktree_branch = conv
+            .worktree_id
+            .as_ref()
+            .and_then(|wt_id| worktree_branches.get(wt_id))
+            .cloned()
+            .flatten();
+        let imported_origin = imported_origins.get(&conv.id).cloned();
+        let dto = conversation_to_dto_full(
+            conv,
+            summary,
+            conv_running,
+            worktree_branch,
+            imported_origin,
+        );
+        if is_active {
+            active_dto = Some(dto.clone());
+        }
+        dtos.push(dto);
+    }
+    Ok((dtos, active_dto))
+}
+
+fn load_conversation_response_sync(
+    store: &SqliteStore,
+    manager_runner: &ManagerRunner,
+    harnesses: &HarnessPolicy,
+    project_id: &ProjectId,
+    kind: ConversationKind,
+    requested_conversation_id: Option<i64>,
+) -> Result<ManagerConversationResponse, ManagerApiError> {
+    ensure_project_exists(store, project_id)?;
+    let conversations = store
+        .list_conversations_by_kind(project_id, kind)
+        .map_err(|err| ManagerApiError::from_store(&err))?;
     let active = match requested_conversation_id {
         Some(requested_id) => conversations
             .iter()
@@ -808,35 +865,22 @@ fn load_conversation_response_sync(
         )?,
         None => Vec::new(),
     };
-    let imported_origins = load_imported_origins_map(store, harnesses, project_id, kind)?;
-    let to_dto = |conv: Conversation| {
-        let summary = summaries.get(&conv.id);
-        let has_streaming_tails = summary.is_some_and(|item| item.has_streaming_tails);
-        let active_running =
-            active_id == Some(conv.id) && (payload.is_running || payload.has_background_work);
-        let conv_running = active_running
-            || has_streaming_tails
-            || manager_runner.is_turn_running(conv.id)
-            || manager_runner.has_background_work(conv.id);
-        let worktree_branch = conv
-            .worktree_id
-            .as_ref()
-            .and_then(|wt_id| worktree_branches.get(wt_id))
-            .cloned()
-            .flatten();
-        let imported_origin = imported_origins.get(&conv.id).cloned();
-        conversation_to_dto_full(
-            conv,
-            summary,
-            conv_running,
-            worktree_branch,
-            imported_origin,
-        )
-    };
+    let (conversation_dtos, active_conversation) = build_project_conversation_dtos(
+        store,
+        manager_runner,
+        harnesses,
+        project_id,
+        kind,
+        active_id,
+        payload.is_running || payload.has_background_work,
+    )?;
     Ok(ManagerConversationResponse {
-        conversations: conversations.into_iter().map(&to_dto).collect(),
-        active_conversation: active.map(&to_dto),
-        blocks: payload.blocks,
+        conversations: conversation_dtos,
+        active_conversation,
+        blocks: payload.paged.blocks,
+        has_more_before: payload.paged.has_more_before,
+        oldest_loaded_block_id: payload.paged.oldest_loaded_block_id,
+        newest_loaded_block_id: payload.paged.newest_loaded_block_id,
         streaming_tails: payload.streaming_tails,
         queued_messages: payload.queued_messages,
         queued_parked_by_stop: payload.queued_parked_by_stop,

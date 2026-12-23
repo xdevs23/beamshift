@@ -2238,3 +2238,124 @@ async fn health_and_ws_hello_expose_non_empty_component_hashes() -> Result<(), B
     drop(ws);
     server.finish().await
 }
+
+async fn assert_blocks_and_tail_access(
+    server: &AccessApiTestServer,
+    blocks_path: &str,
+    tail_path: &str,
+    conv_id: i64,
+    allowed_cookie: &str,
+    denied_cookie: &str,
+) -> Result<(), Box<dyn Error>> {
+    use beamshift_contracts::{ManagerBlocksPageResponse, ManagerBlocksTailResponse};
+
+    let denied_blocks = server.req("GET", blocks_path, Some(denied_cookie)).await?;
+    assert_eq!(denied_blocks.status, StatusCode::NOT_FOUND);
+    let denied_blocks_err: ApiErrorResponse = denied_blocks.json()?;
+    assert_eq!(denied_blocks_err.code, "not_found");
+
+    let denied_tail = server.req("GET", tail_path, Some(denied_cookie)).await?;
+    assert_eq!(denied_tail.status, StatusCode::NOT_FOUND);
+    let denied_tail_err: ApiErrorResponse = denied_tail.json()?;
+    assert_eq!(denied_tail_err.code, "not_found");
+
+    let blocks_resp = server.req("GET", blocks_path, Some(allowed_cookie)).await?;
+    assert_eq!(blocks_resp.status, StatusCode::OK);
+    let page: ManagerBlocksPageResponse = blocks_resp.json()?;
+    assert_eq!(page.conversation_id, conv_id);
+    assert_eq!(page.blocks.len(), 1);
+
+    let tail_resp = server.req("GET", tail_path, Some(allowed_cookie)).await?;
+    assert_eq!(tail_resp.status, StatusCode::OK);
+    let tail: ManagerBlocksTailResponse = tail_resp.json()?;
+    assert!(!tail.reset_required);
+    assert_eq!(tail.blocks.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pagination_blocks_and_tail_routes_enforce_manager_and_coding_read_permissions()
+-> Result<(), Box<dyn Error>> {
+    use beamshift_core::ledger::{BlockPayload, ConversationKind, LedgerStore, NewBlock, Role};
+
+    let server = AccessApiTestServer::start("bs-acc-page").await?;
+    let project_id = server.create_project("proj-page-rbac", "Page RBAC")?;
+    let sample_pair = [
+        NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: String::from("q1"),
+            queued_from: None,
+        }),
+        NewBlock::visible(BlockPayload::Text {
+            role: Role::Assistant,
+            content: String::from("a1"),
+            queued_from: None,
+        }),
+    ];
+    let (mgr_conv, mgr_ids) = server
+        .store()
+        .create_conversation_with_settled_blocks(&project_id, &sample_pair)?;
+    let (cod_conv, cod_ids) = server
+        .store()
+        .create_conversation_with_settled_blocks_for_kind(
+            &project_id,
+            ConversationKind::Coding,
+            None,
+            &sample_pair,
+        )?;
+
+    let mgr_role = server.store().create_role("Manager Reader")?;
+    server.grant(
+        mgr_role.id,
+        Permission::ProjectManagerRead,
+        PermissionScope::Project(project_id.clone()),
+    )?;
+    let (_, mgr_cookie) = server.redeem_role_cookie(mgr_role.id, None).await?;
+
+    let vm_role = server.store().create_role("VM Reader")?;
+    server.grant(
+        vm_role.id,
+        Permission::ProjectVmRead,
+        PermissionScope::Project(project_id.clone()),
+    )?;
+    let (_, vm_cookie) = server.redeem_role_cookie(vm_role.id, None).await?;
+
+    let pid = project_id.as_str();
+    assert_blocks_and_tail_access(
+        &server,
+        &format!(
+            "/api/projects/{pid}/manager/conversations/{}/blocks?before_block_id={}",
+            mgr_conv.id.as_i64(),
+            mgr_ids[1].as_i64()
+        ),
+        &format!(
+            "/api/projects/{pid}/manager/conversations/{}/tail?after_block_id={}",
+            mgr_conv.id.as_i64(),
+            mgr_ids[0].as_i64()
+        ),
+        mgr_conv.id.as_i64(),
+        &mgr_cookie,
+        &vm_cookie,
+    )
+    .await?;
+
+    assert_blocks_and_tail_access(
+        &server,
+        &format!(
+            "/api/projects/{pid}/sessions/conversations/{}/blocks?before_block_id={}",
+            cod_conv.id.as_i64(),
+            cod_ids[1].as_i64()
+        ),
+        &format!(
+            "/api/projects/{pid}/sessions/conversations/{}/tail?after_block_id={}",
+            cod_conv.id.as_i64(),
+            cod_ids[0].as_i64()
+        ),
+        cod_conv.id.as_i64(),
+        &vm_cookie,
+        &mgr_cookie,
+    )
+    .await?;
+
+    server.finish().await
+}

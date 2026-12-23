@@ -6,10 +6,11 @@ mod store;
 mod streaming;
 
 pub use block::{
-    ApprovalDecisionKind, Awaiting, Block, BlockId, BlockKind, BlockPayload, BlockRef,
-    CompactionCause, GateOutcome, MAX_CONVERSATION_TITLE_CHARS, NewBlock, ReasoningEffort,
-    RenderVersion, Role, StatusKind, StoredConversationConfig, StreamableBlockKind, TitleRejection,
-    TitleSource, normalize_auto_conversation_title, normalize_manual_conversation_title,
+    ApprovalDecisionKind, Awaiting, Block, BlockId, BlockKind, BlockPage, BlockPayload, BlockRef,
+    CompactionCause, GateOutcome, IncrementalBlocksPage, MAX_CONVERSATION_TITLE_CHARS,
+    ModelSwitchSeed, NewBlock, ReasoningEffort, RenderVersion, Role, StatusKind, StoredConfigBlock,
+    StoredConversationConfig, StreamableBlockKind, TitleRejection, TitleSource,
+    normalize_auto_conversation_title, normalize_manual_conversation_title,
 };
 pub use conversation::{
     BoardNotificationAppendOutcome, BoardNotificationCursorUpdate, CasOutcome, Conversation,

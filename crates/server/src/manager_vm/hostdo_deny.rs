@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,6 +20,12 @@ use super::ManagerVmError;
 
 pub(super) const HOSTDO_DENY_SOCKET_NAME: &str = "manager-hostdo-deny.sock";
 const HOSTDO_DENY_REASON: &str = "Host commands are disabled in Project Manager VMs.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SocketIdentity {
+    dev: u64,
+    ino: u64,
+}
 
 pub(super) fn spawn_hostdo_deny_socket(
     data_dir: &Path,
@@ -45,13 +51,19 @@ pub(super) fn spawn_hostdo_deny_socket(
             source,
         }
     })?;
+    let identity = fs::symlink_metadata(deny_socket_path)
+        .ok()
+        .map(|metadata| SocketIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        });
     let reply_bytes = encode_refusal_line(HOSTDO_DENY_REASON)
         .map_err(|source| ManagerVmError::EncodeDenyReply { source })?;
     let reply_bytes = Arc::<[u8]>::from(reply_bytes);
 
     let socket_path = deny_socket_path.to_path_buf();
     Ok(tokio::spawn(async move {
-        run_hostdo_deny_loop(listener, reply_bytes, socket_path, shutdown).await;
+        run_hostdo_deny_loop(listener, reply_bytes, socket_path, identity, shutdown).await;
     }))
 }
 
@@ -67,10 +79,33 @@ pub(super) fn remove_socket_file(path: &Path) {
     }
 }
 
+fn remove_owned_socket_file(path: &Path, expected: Option<SocketIdentity>) {
+    if let Some(identity) = expected {
+        match fs::symlink_metadata(path) {
+            Ok(metadata)
+                if metadata.file_type().is_socket()
+                    && metadata.dev() == identity.dev
+                    && metadata.ino() == identity.ino => {}
+            Ok(_) => return,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    %err,
+                    "failed to inspect manager hostdo deny socket during shutdown"
+                );
+                return;
+            }
+        }
+    }
+    remove_socket_file(path);
+}
+
 async fn run_hostdo_deny_loop(
     listener: UnixListener,
     reply_bytes: Arc<[u8]>,
     socket_path: PathBuf,
+    identity: Option<SocketIdentity>,
     shutdown: CancellationToken,
 ) {
     let connections = TaskTracker::new();
@@ -108,7 +143,7 @@ async fn run_hostdo_deny_loop(
         debug!("manager hostdo deny task tracker was already closed");
     }
     connections.wait().await;
-    remove_socket_file(&socket_path);
+    remove_owned_socket_file(&socket_path, identity);
 }
 
 async fn handle_accept_error(

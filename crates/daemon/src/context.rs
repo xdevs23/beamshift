@@ -8,6 +8,7 @@ use beamshift_core::terminal::{ClipboardLifecycle, TabExitHook};
 use beamshift_daemon_protocol::protocol::VmToolchainWire;
 use beamshift_isolated_vm::VmToolchain;
 use beamshift_pty::PtyRuntime;
+use tokio_util::sync::CancellationToken;
 
 use crate::events::ServerEventRelay;
 use crate::hostdo::HostdoQueue;
@@ -17,6 +18,7 @@ pub struct DaemonContext {
     pub relay: Arc<ServerEventRelay>,
     pub hostdo: Arc<HostdoQueue>,
     pub approval_socket: PathBuf,
+    pub stop_signal: CancellationToken,
 }
 
 impl DaemonContext {
@@ -41,6 +43,7 @@ impl DaemonContext {
             relay,
             hostdo,
             approval_socket,
+            stop_signal: CancellationToken::new(),
         }
     }
 

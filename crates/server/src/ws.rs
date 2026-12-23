@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
     ChangeTopic as WireTopic, ClientMessage, PROTOCOL_VERSION, ServerMessage,
@@ -66,24 +66,9 @@ async fn serve_socket(
     let stop = socket_guard.token().clone();
     let (mut sink, mut stream) = socket.split();
 
-    let schema_version = match context.store.status() {
-        Ok(status) => status.schema_version.as_u32(),
-        Err(error) => {
-            warn!(%error, "failed to read store status for WebSocket handshake");
-            if let Err(err) = sink.send(Message::Close(None)).await {
-                debug!(%err, "failed to send WebSocket close frame after handshake error");
-            }
-            return;
-        }
-    };
-
-    let hello = ServerMessage::Hello {
-        server_version: env!("CARGO_PKG_VERSION").to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        schema_version,
-        boot_id: Some(context.boot_id.clone()),
-        web_assets_hash: Some(build_info::WEB_ASSETS_HASH.to_owned()),
-        components: build_info::component_versions(),
+    let Some(hello) = build_initial_hello(&context) else {
+        send_plain_close(&mut sink, "handshake error").await;
+        return;
     };
     if send_message(&mut sink, &hello).await.is_err() {
         return;
@@ -94,18 +79,19 @@ async fn serve_socket(
     let expiry = wait_until_unix_millis(expires_at);
     tokio::pin!(expiry);
 
+    let handoff_notice = context.handoff_notice.clone();
     loop {
         tokio::select! {
+            () = handoff_notice.cancelled() => {
+                send_restart_close(&mut sink).await;
+                break;
+            }
             () = stop.cancelled() => {
-                if let Err(err) = sink.send(Message::Close(None)).await {
-                    debug!(%err, "failed to send WebSocket close frame on cancellation");
-                }
+                send_plain_close(&mut sink, "cancellation").await;
                 break;
             }
             () = &mut expiry => {
-                if let Err(err) = sink.send(Message::Close(None)).await {
-                    debug!(%err, "failed to send WebSocket close frame on session expiry");
-                }
+                send_plain_close(&mut sink, "session expiry").await;
                 break;
             }
             incoming = stream.next() => {
@@ -282,6 +268,49 @@ async fn handle_client_text(
     };
     match message {
         ClientMessage::Ping { seq } => send_message(sink, &ServerMessage::Pong { seq }).await,
+    }
+}
+
+fn build_initial_hello(context: &ServerContext) -> Option<ServerMessage> {
+    let schema_version = match context.store.status() {
+        Ok(status) => status.schema_version.as_u32(),
+        Err(error) => {
+            warn!(%error, "failed to read store status for WebSocket handshake");
+            return None;
+        }
+    };
+    Some(ServerMessage::Hello {
+        server_version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        schema_version,
+        boot_id: Some(context.boot_id.clone()),
+        web_assets_hash: Some(build_info::WEB_ASSETS_HASH.to_owned()),
+        components: build_info::component_versions(),
+    })
+}
+
+async fn send_restart_close(sink: &mut futures_util::stream::SplitSink<WebSocket, Message>) {
+    if send_message(sink, &ServerMessage::ServerRestarting)
+        .await
+        .is_err()
+    {
+        debug!("failed to send server restarting notice on WebSocket");
+    }
+    let close = CloseFrame {
+        code: 1012,
+        reason: "server restarting".into(),
+    };
+    if let Err(err) = sink.send(Message::Close(Some(close))).await {
+        debug!(%err, "failed to send WebSocket restart close frame");
+    }
+}
+
+async fn send_plain_close(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    reason: &'static str,
+) {
+    if let Err(err) = sink.send(Message::Close(None)).await {
+        debug!(%err, reason, "failed to send WebSocket close frame");
     }
 }
 

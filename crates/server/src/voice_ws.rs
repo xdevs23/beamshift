@@ -6,7 +6,7 @@ use std::pin::pin;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -157,7 +157,8 @@ async fn serve_voice(
         DictationEnd::Finished
         | DictationEnd::Cancelled
         | DictationEnd::ClientLeft
-        | DictationEnd::ServerShutdown => {}
+        | DictationEnd::ServerShutdown
+        | DictationEnd::ServerRestarting => {}
     }
     if !end.can_reach_client() {
         return;
@@ -168,7 +169,15 @@ async fn serve_voice(
         debug!(%target, %error, "failed to send final voice status");
         return;
     }
-    if let Err(error) = sink.send(Message::Close(None)).await {
+    let close_frame = if matches!(end, DictationEnd::ServerRestarting) {
+        Some(CloseFrame {
+            code: 1012,
+            reason: "server restarting".into(),
+        })
+    } else {
+        None
+    };
+    if let Err(error) = sink.send(Message::Close(close_frame)).await {
         debug!(%target, %error, "failed to close voice WebSocket");
     }
     drop(socket_guard);
@@ -181,8 +190,9 @@ async fn run_dictation(
     context: &ServerContext,
     stop: &CancellationToken,
 ) -> DictationEnd {
+    let restart = &context.handoff_notice;
     let started = async {
-        let sample_rate = await_start(sink, stream, stop).await?;
+        let sample_rate = await_start(sink, stream, stop, restart).await?;
         let lease = prepare_recognizer(sink, stream, context, stop).await?;
         let session = lease.start_session(sample_rate);
         if let Err(end) = send_status(sink, &VoiceServerMessage::Listening).await {
@@ -201,9 +211,11 @@ async fn await_start(
     sink: &mut VoiceSink,
     stream: &mut VoiceStream,
     stop: &CancellationToken,
+    restart: &CancellationToken,
 ) -> Result<SampleRate, DictationEnd> {
     loop {
         tokio::select! {
+            () = restart.cancelled() => return Err(DictationEnd::ServerRestarting),
             () = stop.cancelled() => return Err(DictationEnd::ServerShutdown),
             frame = stream.next() => match read_frame(frame) {
                 ClientFrame::Control(VoiceClientMessage::Start { sample_rate }) => {
@@ -234,6 +246,7 @@ async fn prepare_recognizer(
     }));
     loop {
         tokio::select! {
+            () = context.handoff_notice.cancelled() => return Err(DictationEnd::ServerRestarting),
             () = stop.cancelled() => return Err(DictationEnd::ServerShutdown),
             prepared = &mut preparing => {
                 return prepared.map_err(|error| DictationEnd::Failed(DictationFailure::Voice(error)));
@@ -268,6 +281,10 @@ async fn listen(
 ) -> DictationEnd {
     loop {
         tokio::select! {
+            () = context.handoff_notice.cancelled() => {
+                session.cancel();
+                return DictationEnd::ServerRestarting;
+            }
             () = stop.cancelled() => {
                 session.cancel();
                 return DictationEnd::ServerShutdown;
@@ -324,6 +341,10 @@ async fn finish_dictation(
     }
     loop {
         tokio::select! {
+            () = context.handoff_notice.cancelled() => {
+                session.cancel();
+                return DictationEnd::ServerRestarting;
+            }
             () = stop.cancelled() => {
                 session.cancel();
                 return DictationEnd::ServerShutdown;
@@ -486,6 +507,7 @@ enum DictationEnd {
     Cancelled,
     ClientLeft,
     ServerShutdown,
+    ServerRestarting,
     SocketFailed(VoiceSocketError),
     Failed(DictationFailure),
 }
@@ -498,6 +520,10 @@ impl DictationEnd {
     fn farewell(&self) -> Option<VoiceServerMessage> {
         match self {
             Self::Finished => Some(VoiceServerMessage::Done),
+            Self::ServerRestarting => Some(VoiceServerMessage::Error {
+                code: VoiceErrorCode::ServerRestarting,
+                message: client_message(VoiceErrorCode::ServerRestarting).to_owned(),
+            }),
             Self::Failed(failure) => {
                 let (code, message) = failure.client_error();
                 Some(VoiceServerMessage::Error {
@@ -555,6 +581,7 @@ fn client_message(code: VoiceErrorCode) -> &'static str {
         VoiceErrorCode::ModelLoadFailed => "Unable to load speech model",
         VoiceErrorCode::TerminalClosed => "Terminal closed",
         VoiceErrorCode::RecognizerOverloaded => "Speech recognizer fell behind",
+        VoiceErrorCode::ServerRestarting => "Server is restarting; dictation paused",
         VoiceErrorCode::SessionFailed | VoiceErrorCode::Unknown => "Dictation stopped unexpectedly",
     }
 }

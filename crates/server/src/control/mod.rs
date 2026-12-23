@@ -3,6 +3,7 @@
 mod client;
 mod daemon;
 mod frame;
+mod handoff;
 mod protocol;
 mod run_dir;
 mod server;
@@ -17,12 +18,25 @@ pub use daemon::{
 pub use frame::{
     ControlFrameError, ControlFrameReader, ControlFrameWriter, MAX_CONTROL_FRAME_BYTES,
 };
+pub use handoff::{
+    ChildToParent, FOREGROUND_FLAG, HANDOFF_ACTIVE_TIMEOUT, HANDOFF_DRAIN_GRACE,
+    HANDOFF_SEALED_READY_TIMEOUT, HANDOFF_SOCKET_FLAG, HANDOFF_TRANSFER_TIMEOUT,
+    HandoffChildSession, HandoffError, HandoffFdKind, HandoffFuture, HandoffHandler,
+    HandoffParentListener, HandoffTransferMetadata, HandoffTransferredFds, ParentToChild,
+    TcpListenerHandoff, TcpListenerHandoffReceiver, await_child_sealed_ready,
+    format_handoff_summary, recv_fds, sanitize_handoff_args, send_fds, spawn_handoff_child,
+    transfer_fds_and_await_active, validate_handoff_binary_path,
+};
 pub use protocol::{
-    AuthorizeRequest, AuthorizeResponse, ControlErrorWire, ControlRequest, ControlResponse,
-    HandoffRequest, ServerReady, ServerStatus, TlsMode,
+    AuthorizeRequest, AuthorizeResponse, ComponentRolloutReport, ComponentRolloutState,
+    ControlErrorWire, ControlRequest, ControlResponse, HandoffRequest, ServerReady, ServerStatus,
+    TlsMode,
 };
 pub use run_dir::{
     AcceptControlError, ControlSocket, ControlSocketError, ServerLock, ServerRunDirectory,
     UnauthorizedPeerError, control_socket_path, verify_peer_uid,
 };
-pub use server::{ControlRuntime, ControlRuntimeConfig, ControlServer};
+pub use server::{
+    ControlListenerHandoff, ControlListenerHandoffReceiver, ControlRuntime, ControlRuntimeConfig,
+    ControlServer,
+};

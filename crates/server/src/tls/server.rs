@@ -21,6 +21,8 @@ use tokio_rustls::LazyConfigAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
+use crate::control::{HANDOFF_DRAIN_GRACE, TcpListenerHandoffReceiver};
+
 use super::tailscale::{ResolveOutcome, TailscaleTlsResolver, normalize_tailscale_domain};
 
 // Product choice: cap reading ClientHello and completing the TLS handshake after config
@@ -39,10 +41,38 @@ pub async fn serve(
     router: Router,
     shutdown: CancellationToken,
 ) {
+    serve_with_handoff(listener, fallback_config, tailscale, router, shutdown, None).await;
+}
+
+pub async fn serve_with_handoff(
+    listener: TcpListener,
+    fallback_config: Arc<ServerConfig>,
+    tailscale: TailscaleTlsResolver,
+    router: Router,
+    shutdown: CancellationToken,
+    mut handoff_rx: Option<TcpListenerHandoffReceiver>,
+) {
     let mut connections = FuturesUnordered::new();
+    let mut handed_off = false;
     loop {
         tokio::select! {
-            () = shutdown.cancelled() => break,
+            () = shutdown.cancelled() => {
+                drop(listener);
+                break;
+            }
+            Some(reply_tx) = async {
+                match handoff_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let extracted = listener.into_std();
+                if reply_tx.send(extracted).is_err() {
+                    warn!("HTTPS listener handoff requester dropped before receiving listener");
+                }
+                handed_off = true;
+                break;
+            }
             Some(finished) = connections.next() => report_connection_task_end(finished),
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => connections.push(tokio::spawn(serve_connection(
@@ -59,7 +89,23 @@ pub async fn serve(
                 Err(err) => {
                     warn!(%err, "failed to accept TCP connection, retrying");
                     tokio::select! {
-                        () = shutdown.cancelled() => break,
+                        () = shutdown.cancelled() => {
+                            drop(listener);
+                            break;
+                        }
+                        Some(reply_tx) = async {
+                            match handoff_rx.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            let extracted = listener.into_std();
+                            if reply_tx.send(extracted).is_err() {
+                                warn!("HTTPS listener handoff requester dropped before receiving listener");
+                            }
+                            handed_off = true;
+                            break;
+                        }
                         Some(finished) = connections.next() => report_connection_task_end(finished),
                         () = sleep(ACCEPT_RETRY_DELAY) => {}
                     }
@@ -67,9 +113,25 @@ pub async fn serve(
             },
         }
     }
-    drop(listener);
-    while let Some(finished) = connections.next().await {
-        report_connection_task_end(finished);
+    if handed_off {
+        shutdown.cancelled().await;
+        if timeout(HANDOFF_DRAIN_GRACE, async {
+            while let Some(finished) = connections.next().await {
+                report_connection_task_end(finished);
+            }
+        })
+        .await
+        .is_err()
+        {
+            warn!(
+                remaining = connections.len(),
+                "HTTPS handoff drain grace window expired"
+            );
+        }
+    } else {
+        while let Some(finished) = connections.next().await {
+            report_connection_task_end(finished);
+        }
     }
     tailscale.shutdown().await;
 }

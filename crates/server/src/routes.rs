@@ -115,6 +115,7 @@ pub struct ServerContext {
     pub host_tls: Arc<TailscaleTlsState>,
     pub tls_enabled: bool,
     pub boot_id: String,
+    pub handoff_notice: CancellationToken,
     pub shutdown: CancellationToken,
 }
 

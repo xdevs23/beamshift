@@ -19,6 +19,7 @@ pub enum DaemonCapability {
     HostCommands,
     GenericHostFiles,
     TabHistorySlice,
+    GracefulStop,
     Unknown(String),
 }
 
@@ -34,6 +35,7 @@ impl DaemonCapability {
             Self::HostCommands => "host_commands",
             Self::GenericHostFiles => "generic_host_files",
             Self::TabHistorySlice => "tab_history_slice",
+            Self::GracefulStop => "graceful_stop",
             Self::Unknown(name) => name.as_str(),
         }
     }
@@ -48,6 +50,7 @@ impl DaemonCapability {
             "host_commands" => Some(Self::HostCommands),
             "generic_host_files" => Some(Self::GenericHostFiles),
             "tab_history_slice" => Some(Self::TabHistorySlice),
+            "graceful_stop" => Some(Self::GracefulStop),
             _ => None,
         }
     }
@@ -116,6 +119,7 @@ impl DaemonCapabilities {
             .chain([
                 DaemonCapability::GenericHostFiles,
                 DaemonCapability::TabHistorySlice,
+                DaemonCapability::GracefulStop,
             ])
             .collect()
     }

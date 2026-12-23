@@ -156,6 +156,7 @@ pub enum ServerMessage {
     Changed {
         topic: ChangeTopic,
     },
+    ServerRestarting,
     #[serde(other)]
     Unknown,
 }
@@ -823,6 +824,7 @@ pub enum VoiceErrorCode {
     TerminalClosed,
     RecognizerOverloaded,
     SessionFailed,
+    ServerRestarting,
     #[serde(other)]
     Unknown,
 }

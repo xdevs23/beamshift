@@ -72,6 +72,7 @@ pub(super) async fn start_daemon(client: &DaemonClient) -> Result<(), DaemonClie
             DaemonCapabilities::from_handshake(capabilities, protocol_version, daemon_pid)?;
         client.record_capabilities(negotiated);
         client.record_build_hash(build_hash.as_deref());
+        client.record_daemon_pid(daemon_pid);
         Ok(())
     } else {
         let status = match timeout(EXIT_WAIT, child.wait()).await {

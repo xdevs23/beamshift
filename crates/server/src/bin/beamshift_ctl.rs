@@ -13,8 +13,8 @@ use beamshift_core::access::SEEDED_OWNER_ROLE_NAME;
 use beamshift_daemon_protocol::run_dir::default_data_dir;
 use beamshift_server::access_links::{MAX_TTL_MINS, MIN_TTL_MINS};
 use beamshift_server::control::{
-    AuthorizeRequest, AuthorizeResponse, ControlClient, ControlClientError, ControlErrorWire,
-    ServerStatus, TlsMode, control_socket_path,
+    AuthorizeRequest, AuthorizeResponse, ComponentRolloutState, ControlClient, ControlClientError,
+    ControlErrorWire, ServerStatus, TlsMode, control_socket_path,
 };
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
@@ -339,7 +339,10 @@ fn format_server_error(
                 "{wire}. Check the beamshift-server log for details."
             )
         }
-        ControlErrorWire::InvalidBinaryPath { .. } | ControlErrorWire::NotImplemented { .. } => {
+        ControlErrorWire::InvalidBinaryPath { .. }
+        | ControlErrorWire::HandoffInProgress
+        | ControlErrorWire::HandoffFailed { .. }
+        | ControlErrorWire::NotImplemented { .. } => {
             write!(formatter, "{wire}.")
         }
     }
@@ -416,6 +419,35 @@ fn format_status_text(status: &ServerStatus) -> String {
         && let Some(running) = status.running_daemon_hash.as_deref()
     {
         lines.push(format!("  Running daemon: {running}"));
+    }
+    for rollout in &status.component_rollouts {
+        match &rollout.status {
+            ComponentRolloutState::Deferred {
+                active_sessions, ..
+            } => lines.push(format!(
+                "  Rollout ({}): deferred ({active_sessions} active session(s))",
+                rollout.component
+            )),
+            ComponentRolloutState::Applying { .. } => {
+                lines.push(format!("  Rollout ({}): applying", rollout.component));
+            }
+            ComponentRolloutState::BackedOff {
+                attempts,
+                exhausted,
+                ..
+            } => {
+                let suffix = if *exhausted {
+                    "exhausted"
+                } else {
+                    "backing off"
+                };
+                lines.push(format!(
+                    "  Rollout ({}): {suffix} after {attempts} attempt(s)",
+                    rollout.component
+                ));
+            }
+            ComponentRolloutState::UpToDate | ComponentRolloutState::MissingHash => {}
+        }
     }
     lines.push(format!("  Boot ID: {}", status.boot_id));
     lines.push(format!(
@@ -572,6 +604,7 @@ mod tests {
                     .with_known(ComponentKind::Daemon, "dmn-ctl-hash")
                     .with_known(ComponentKind::Agentd, "agd-ctl-hash"),
                 running_daemon_hash: Some(Arc::new(|| Some(String::from("dmn-ctl-hash")))),
+                component_rollouts: None,
                 boot_id: String::from("boot-ctl-1"),
                 started_at_ms: 1_700_000_000_000,
                 bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -587,6 +620,7 @@ mod tests {
                 on_stop: Some(Arc::new(move || {
                     stop_flag.store(true, Ordering::SeqCst);
                 })),
+                handoff_handler: None,
             }));
             let server_task = ControlServer::spawn(socket, runtime);
             Ok(Self {
@@ -807,6 +841,7 @@ mod tests {
                 .with_known(ComponentKind::Daemon, "dmn-new456")
                 .with_known(ComponentKind::Agentd, "agd-7890ab"),
             running_daemon_hash: Some(String::from("dmn-old111")),
+            component_rollouts: Vec::new(),
             boot_id: String::from("boot-42"),
             started_at_ms: 1_700_000_000_000,
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787),

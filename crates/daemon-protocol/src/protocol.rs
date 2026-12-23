@@ -111,6 +111,7 @@ define_wire_enum! {
             id: String,
             decision: HostCommandDecisionWire,
         },
+        StopIfIdle,
     }
     unknown = named;
 }
@@ -133,6 +134,10 @@ define_wire_enum! {
         Unit,
         Delivered(usize),
         Resolved(bool),
+        StopIfIdle {
+            stopped: bool,
+            active_sessions: usize,
+        },
         Failed(DaemonErrorWire),
     }
     unknown = named;

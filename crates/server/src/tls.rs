@@ -32,7 +32,7 @@ use crate::private_files::{
     PreviousAccess, create_private_dir, read_private_file, write_private_file,
 };
 
-pub use server::serve;
+pub use server::{serve, serve_with_handoff};
 pub use subject_names::{
     LocalHostAddresses, SubjectNameLookupError, discover_local_host_addresses,
 };

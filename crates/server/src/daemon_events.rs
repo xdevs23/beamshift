@@ -72,6 +72,7 @@ pub struct DaemonEventHandlerConfig {
     pub opening_tabs: Arc<OpeningTabs>,
     pub bus: Arc<ChangeHub>,
     pub host_command_conclusions: Arc<Mutex<()>>,
+    pub on_rollout_check: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub struct DaemonEventHandler {
@@ -85,6 +86,7 @@ pub struct DaemonEventHandler {
     opening_tabs: Arc<OpeningTabs>,
     bus: Arc<ChangeHub>,
     host_command_conclusions: Arc<Mutex<()>>,
+    on_rollout_check: Option<Arc<dyn Fn() + Send + Sync>>,
     tab_snapshots: StdMutex<HashMap<TabId, TabSnapshot>>,
 }
 
@@ -102,7 +104,14 @@ impl DaemonEventHandler {
             opening_tabs: config.opening_tabs,
             bus: config.bus,
             host_command_conclusions: config.host_command_conclusions,
+            on_rollout_check: config.on_rollout_check,
             tab_snapshots: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn trigger_rollout_check(&self) {
+        if let Some(callback) = &self.on_rollout_check {
+            callback();
         }
     }
 }
@@ -189,6 +198,7 @@ impl DaemonEventHandler {
             pending_host_commands,
         )
         .await;
+        self.trigger_rollout_check();
         Ok(events)
     }
 
@@ -412,6 +422,7 @@ impl DaemonEventHandler {
                         scope_for_tab_owner(&snapshot.owner),
                     ));
                 }
+                self.trigger_rollout_check();
             }
             DaemonEvent::TabExited { meta } => {
                 if let Some(vm_id) = meta.vm_id.as_deref() {
@@ -441,6 +452,7 @@ impl DaemonEventHandler {
                     scratch_cleanup.tab_exited(&meta);
                 })
                 .await;
+                self.trigger_rollout_check();
             }
             DaemonEvent::HostCommandPending(request) => {
                 hostdo_reconcile::record_waiting_request(&self.store, daemon, *request).await;

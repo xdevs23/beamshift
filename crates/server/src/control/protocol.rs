@@ -27,6 +27,38 @@ impl fmt::Display for TlsMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ComponentRolloutState {
+    UpToDate,
+    MissingHash,
+    Deferred {
+        running_hash: String,
+        target_hash: String,
+        active_sessions: usize,
+    },
+    Applying {
+        running_hash: String,
+        target_hash: String,
+    },
+    BackedOff {
+        running_hash: String,
+        target_hash: String,
+        attempts: u32,
+        exhausted: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentRolloutReport {
+    pub component: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_hash: Option<String>,
+    pub status: ComponentRolloutState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub pid: u32,
     pub version: String,
@@ -35,6 +67,8 @@ pub struct ServerStatus {
     pub components: ComponentVersions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_daemon_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub component_rollouts: Vec<ComponentRolloutReport>,
     pub boot_id: String,
     pub started_at_ms: i64,
     pub bind_addr: SocketAddr,
@@ -114,6 +148,8 @@ pub enum ControlErrorWire {
     InvalidTtlMinutes { ttl_mins: i64 },
     ConflictingLifetime,
     InvalidBinaryPath { message: String },
+    HandoffInProgress,
+    HandoffFailed { message: String },
     NotImplemented { operation: String },
     ShuttingDown,
     Internal { message: String },
@@ -132,6 +168,12 @@ impl fmt::Display for ControlErrorWire {
             }
             Self::InvalidBinaryPath { message } => {
                 write!(formatter, "invalid handoff binary path: {message}")
+            }
+            Self::HandoffInProgress => {
+                formatter.write_str("a server handoff is already in progress")
+            }
+            Self::HandoffFailed { message } => {
+                write!(formatter, "server handoff failed: {message}")
             }
             Self::NotImplemented { operation } => {
                 write!(formatter, "{operation} is not implemented yet")

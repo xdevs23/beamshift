@@ -20,6 +20,7 @@ use super::run_dir::control_socket_path;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDOFF_REPLY_TIMEOUT: Duration = Duration::from_secs(75);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlExchangeStage {
@@ -157,13 +158,24 @@ impl ControlClient {
     }
 
     pub async fn handoff(&self, request: HandoffRequest) -> Result<u32, ControlClientError> {
-        match self.call(&ControlRequest::Handoff(request)).await? {
+        match self
+            .call_with_timeout(&ControlRequest::Handoff(request), HANDOFF_REPLY_TIMEOUT)
+            .await?
+        {
             ControlResponse::HandoffAccepted { new_pid } => Ok(new_pid),
             other => Err(unexpected_reply(other)),
         }
     }
 
     async fn call(&self, request: &ControlRequest) -> Result<ControlResponse, ControlClientError> {
+        self.call_with_timeout(request, REPLY_TIMEOUT).await
+    }
+
+    async fn call_with_timeout(
+        &self,
+        request: &ControlRequest,
+        reply_timeout: Duration,
+    ) -> Result<ControlResponse, ControlClientError> {
         let mut stream = within(ControlExchangeStage::Connect, CONNECT_TIMEOUT, async {
             UnixStream::connect(&self.socket_path)
                 .await
@@ -182,7 +194,7 @@ impl ControlClient {
         })
         .await?;
 
-        let response = within(ControlExchangeStage::AwaitReply, REPLY_TIMEOUT, async {
+        let response = within(ControlExchangeStage::AwaitReply, reply_timeout, async {
             ControlFrameReader::new(&mut stream)
                 .read::<ControlResponse>()
                 .await

@@ -47,6 +47,7 @@ pub async fn run(data_dir: &Path) -> Result<(), DaemonError> {
     loop {
         tokio::select! {
             () = &mut termination => break,
+            () = context.stop_signal.cancelled() => break,
             accepted = daemon_socket.accept() => match accepted {
                 Ok(stream) => drop(connections.spawn(serve_connection(
                     stream,
@@ -141,8 +142,13 @@ async fn answer_connection(
     match hello {
         ClientHello::Rpc(request) => shutdown
             .run_until_cancelled(async {
-                let response = rpc::answer(context, request).await;
-                writer.write(&response).await
+                let outcome = rpc::answer(context, request).await;
+                let written = writer.write(&outcome.response).await;
+                if outcome.trigger_stop {
+                    info!("graceful idle stop requested over daemon RPC");
+                    context.stop_signal.cancel();
+                }
+                written
             })
             .await
             .unwrap_or(Ok(())),

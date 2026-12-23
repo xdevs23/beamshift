@@ -3,7 +3,6 @@
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::future::IntoFuture;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
@@ -11,13 +10,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use beamshift_daemon_protocol::run_dir::RunDirectory;
+use beamshift_server::control::{TcpListenerHandoff, TcpListenerHandoffReceiver};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::private_files::{create_private_dir, write_private_file_atomic};
 use crate::routes::{ServerContext, build_vm_bridge_router};
+use crate::tcp_listener::serve_http_with_handoff;
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const LOOPBACK_ANY_PORT: SocketAddr = SocketAddr::new(LOOPBACK, 0);
@@ -122,15 +123,26 @@ impl VmBridgeListener {
         self.address
     }
 
-    pub fn spawn(self, context: Arc<ServerContext>, shutdown: CancellationToken) -> JoinHandle<()> {
+    pub fn spawn_with_handoff(
+        self,
+        context: Arc<ServerContext>,
+        shutdown: CancellationToken,
+    ) -> (JoinHandle<()>, TcpListenerHandoff) {
+        let (handoff, handoff_rx) = TcpListenerHandoff::pair();
+        let handle = self.spawn_inner(context, shutdown, Some(handoff_rx));
+        (handle, handoff)
+    }
+
+    fn spawn_inner(
+        self,
+        context: Arc<ServerContext>,
+        shutdown: CancellationToken,
+        handoff_rx: Option<TcpListenerHandoffReceiver>,
+    ) -> JoinHandle<()> {
         info!(address = %self.address, "VM bridge listening over plain HTTP");
-        let server = axum::serve(self.listener, build_vm_bridge_router(context))
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .into_future();
+        let router = build_vm_bridge_router(context);
         tokio::spawn(async move {
-            if let Err(err) = server.await {
-                error!(%err, "VM bridge server terminated with an error");
-            }
+            serve_http_with_handoff(self.listener, router, shutdown, handoff_rx, "vm-bridge").await;
         })
     }
 }

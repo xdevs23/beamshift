@@ -37,6 +37,12 @@ const DAEMON_BINARY_NAME: &str = "beamshift-daemon";
 const QUICK_EXCHANGE_LIMIT: Duration = Duration::from_secs(5);
 const EXTERNAL_TOOL_REPLY_LIMIT: Duration = Duration::from_secs(30);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonStopOutcome {
+    Stopped,
+    Busy { active_sessions: usize },
+}
+
 pub struct DaemonClient {
     data_dir: PathBuf,
     run_dir: RunDirectory,
@@ -44,6 +50,7 @@ pub struct DaemonClient {
     toolchain: VmToolchainWire,
     capabilities: Mutex<DaemonCapabilities>,
     daemon_build_hash: Mutex<Option<String>>,
+    daemon_pid: Mutex<Option<u32>>,
 }
 
 impl DaemonClient {
@@ -59,6 +66,7 @@ impl DaemonClient {
             toolchain,
             capabilities: Mutex::new(DaemonCapabilities::legacy_baseline()),
             daemon_build_hash: Mutex::new(None),
+            daemon_pid: Mutex::new(None),
         };
         client.ensure_running().await?;
         Ok(client)
@@ -72,6 +80,11 @@ impl DaemonClient {
     #[must_use]
     pub fn daemon_build_hash(&self) -> Option<String> {
         lock_unpoison(&self.daemon_build_hash).clone()
+    }
+
+    #[must_use]
+    pub fn daemon_pid(&self) -> Option<u32> {
+        *lock_unpoison(&self.daemon_pid)
     }
 
     #[must_use]
@@ -95,6 +108,10 @@ impl DaemonClient {
     pub(super) fn record_build_hash(&self, build_hash: Option<&str>) {
         let normalized = normalize_component_hash(build_hash).map(ToOwned::to_owned);
         *lock_unpoison(&self.daemon_build_hash) = normalized;
+    }
+
+    pub(super) fn record_daemon_pid(&self, pid: u32) {
+        *lock_unpoison(&self.daemon_pid) = Some(pid);
     }
 
     fn require_capability(&self, cap: DaemonCapability) -> Result<(), DaemonClientError> {
@@ -267,6 +284,18 @@ impl DaemonClient {
         }
     }
 
+    pub async fn stop_if_idle(&self) -> Result<DaemonStopOutcome, DaemonClientError> {
+        self.require_capability(DaemonCapability::GracefulStop)?;
+        match self.call(RpcRequest::StopIfIdle).await? {
+            RpcResponse::StopIfIdle { stopped: true, .. } => Ok(DaemonStopOutcome::Stopped),
+            RpcResponse::StopIfIdle {
+                stopped: false,
+                active_sessions,
+            } => Ok(DaemonStopOutcome::Busy { active_sessions }),
+            other => Err(unexpected_reply(other)),
+        }
+    }
+
     pub async fn subscribe_tab(
         &self,
         tab_id: &TabId,
@@ -315,6 +344,7 @@ impl DaemonClient {
         .await?;
         self.record_capabilities(attachment.capabilities.clone());
         self.record_build_hash(attachment.daemon_build_hash.as_deref());
+        self.record_daemon_pid(attachment.daemon_pid);
         Ok(attachment)
     }
 
@@ -330,6 +360,7 @@ impl DaemonClient {
                     DaemonCapabilities::from_handshake(capabilities, protocol_version, daemon_pid)?;
                 self.record_capabilities(negotiated);
                 self.record_build_hash(build_hash.as_deref());
+                self.record_daemon_pid(daemon_pid);
                 Ok(())
             }
             other => Err(unexpected_reply(other)),
@@ -410,6 +441,7 @@ fn reply_limit(request: &RpcRequest) -> Duration {
         | RpcRequest::Scroll { .. }
         | RpcRequest::SendClipboardRequest { .. }
         | RpcRequest::ResolveHostCommand { .. }
+        | RpcRequest::StopIfIdle
         | RpcRequest::Unknown { .. } => QUICK_EXCHANGE_LIMIT,
     }
 }

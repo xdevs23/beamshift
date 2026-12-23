@@ -612,6 +612,7 @@ impl StopVmRouteFixture {
             host_tls,
             tls_enabled: false,
             boot_id: Uuid::new_v4().to_string(),
+            handoff_notice: CancellationToken::new(),
             shutdown,
         });
         Ok((

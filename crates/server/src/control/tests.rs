@@ -3,7 +3,8 @@
 use std::env;
 use std::error::Error;
 use std::fs::{self, Permissions};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -13,17 +14,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use beamshift_contracts::{ComponentKind, ComponentVersions};
 use beamshift_core::access::{AccessStore, SEEDED_OWNER_ROLE_NAME};
 use beamshift_store::SqliteStore;
-use tokio::io::{AsyncWriteExt, duplex};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
     AuthorizeRequest, ControlClient, ControlClientError, ControlErrorWire, ControlFrameError,
     ControlFrameReader, ControlFrameWriter, ControlResponse, ControlRuntime, ControlRuntimeConfig,
-    ControlServer, ControlSocketError, HandoffRequest, MAX_CONTROL_FRAME_BYTES, ServerLock,
-    ServerReady, ServerRunDirectory, TlsMode, UnauthorizedPeerError, format_startup_summary,
-    verify_peer_uid,
+    ControlServer, ControlSocketError, HandoffFdKind, HandoffFuture, HandoffHandler,
+    HandoffRequest, HandoffTransferredFds, MAX_CONTROL_FRAME_BYTES, ServerLock, ServerReady,
+    ServerRunDirectory, TlsMode, UnauthorizedPeerError, format_startup_summary, recv_fds,
+    sanitize_handoff_args, send_fds, verify_peer_uid,
 };
 
 struct TempDataDir {
@@ -68,6 +71,7 @@ fn build_test_runtime(
             .with_known(ComponentKind::Daemon, "daemon-test-hash")
             .with_known(ComponentKind::Agentd, "agentd-test-hash"),
         running_daemon_hash: Some(Arc::new(|| Some(String::from("daemon-test-hash")))),
+        component_rollouts: None,
         boot_id: String::from("boot-test-1"),
         started_at_ms: 1_700_000_000_000,
         bind_addr,
@@ -83,6 +87,7 @@ fn build_test_runtime(
         on_stop: Some(Arc::new(move || {
             on_stop_called.store(true, Ordering::SeqCst);
         })),
+        handoff_handler: None,
     }))
 }
 
@@ -460,9 +465,25 @@ async fn control_handoff_validates_path_and_returns_not_implemented() -> Result<
         ))
     ));
 
+    let non_exec_path = temp.path.join("not-executable");
+    fs::write(&non_exec_path, b"plain file")?;
+    fs::set_permissions(&non_exec_path, Permissions::from_mode(0o600))?;
+    let non_exec_handoff = client
+        .handoff(HandoffRequest {
+            binary_path: non_exec_path,
+            args: Vec::new(),
+        })
+        .await;
+    assert!(matches!(
+        non_exec_handoff,
+        Err(ControlClientError::Server(
+            ControlErrorWire::InvalidBinaryPath { .. }
+        ))
+    ));
+
     let unsupported_handoff = client
         .handoff(HandoffRequest {
-            binary_path: PathBuf::from("/usr/bin/beamshift-server"),
+            binary_path: env::current_exe()?,
             args: vec![String::from("--tls")],
         })
         .await;
@@ -475,6 +496,226 @@ async fn control_handoff_validates_path_and_returns_not_implemented() -> Result<
     client.stop().await?;
     server_task.await?;
     drop(lock);
+    Ok(())
+}
+
+struct BlockingHandoffHandler {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    should_succeed: Arc<AtomicBool>,
+}
+
+impl HandoffHandler for BlockingHandoffHandler {
+    fn handle_handoff(&self, _request: HandoffRequest) -> HandoffFuture<'_> {
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        let should_succeed = Arc::clone(&self.should_succeed);
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            if should_succeed.load(Ordering::SeqCst) {
+                Ok(42_424)
+            } else {
+                Err(ControlErrorWire::HandoffFailed {
+                    message: String::from("simulated sealed boot failure"),
+                })
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn control_handoff_rejects_concurrent_and_shutting_down_requests()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("conc")?;
+    let run_dir = ServerRunDirectory::new(&temp.path);
+    let lock = ServerLock::acquire(&run_dir)?;
+    let socket = lock.bind_control_socket()?;
+    let store = Arc::new(SqliteStore::open(&temp.path)?);
+    let shutdown = CancellationToken::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let should_succeed = Arc::new(AtomicBool::new(false));
+    let handler: Arc<dyn HandoffHandler> = Arc::new(BlockingHandoffHandler {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        should_succeed: Arc::clone(&should_succeed),
+    });
+    let runtime = Arc::new(ControlRuntime::new(ControlRuntimeConfig {
+        pid: process::id(),
+        version: String::from("0.1.0-test"),
+        web_assets_hash: String::from("0123456789abcdef"),
+        components: ComponentVersions::new(),
+        running_daemon_hash: None,
+        component_rollouts: None,
+        boot_id: String::from("boot-conc-1"),
+        started_at_ms: 1_700_000_000_000,
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        bound_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18_787),
+        vm_bridge_addr: None,
+        tls_enabled: false,
+        tailscale_socket: temp.path.join("missing-tailscaled.sock"),
+        data_dir: temp.path.clone(),
+        control_socket_path: run_dir.control_socket_path(),
+        log_path: run_dir.log_path(),
+        store,
+        shutdown: shutdown.clone(),
+        on_stop: None,
+        handoff_handler: Some(handler),
+    }));
+    let server_task = ControlServer::spawn(socket, runtime);
+    let client = ControlClient::for_data_dir(&temp.path);
+    let exe = env::current_exe()?;
+
+    let client_first = client.clone();
+    let exe_first = exe.clone();
+    let first_task = tokio::spawn(async move {
+        client_first
+            .handoff(HandoffRequest {
+                binary_path: exe_first,
+                args: Vec::new(),
+            })
+            .await
+    });
+    entered.notified().await;
+
+    let concurrent = client
+        .handoff(HandoffRequest {
+            binary_path: exe.clone(),
+            args: Vec::new(),
+        })
+        .await;
+    assert!(matches!(
+        concurrent,
+        Err(ControlClientError::Server(
+            ControlErrorWire::HandoffInProgress
+        ))
+    ));
+
+    release.notify_one();
+    let first_outcome = first_task.await?;
+    assert!(matches!(
+        first_outcome,
+        Err(ControlClientError::Server(
+            ControlErrorWire::HandoffFailed { .. }
+        ))
+    ));
+
+    should_succeed.store(true, Ordering::SeqCst);
+    let client_second = client.clone();
+    let exe_second = exe.clone();
+    let second_task = tokio::spawn(async move {
+        client_second
+            .handoff(HandoffRequest {
+                binary_path: exe_second,
+                args: Vec::new(),
+            })
+            .await
+    });
+    entered.notified().await;
+    release.notify_one();
+    let new_pid = second_task.await??;
+    assert_eq!(new_pid, 42_424);
+    assert!(shutdown.is_cancelled());
+
+    server_task.await?;
+    drop(lock);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scm_rights_transfers_tcp_listener_and_server_lock_without_refusal()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("scm-rights")?;
+    let run_dir = ServerRunDirectory::new(&temp.path);
+    let lock = ServerLock::acquire(&run_dir)?;
+    let listener = StdTcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
+    let bound_addr = listener.local_addr()?;
+
+    let (sender_stream, receiver_stream) = UnixStream::pair()?;
+    let lock_file = lock
+        .into_file_for_handoff()
+        .ok_or("server lock file unexpectedly missing")?;
+    let kinds = vec![HandoffFdKind::HttpListener, HandoffFdKind::ServerLock];
+
+    let send_fut = async {
+        let borrowed = [listener.as_fd(), lock_file.as_fd()];
+        send_fds(&sender_stream, &borrowed).await
+    };
+    let recv_fut = recv_fds(&receiver_stream, kinds.len());
+    let (send_res, recv_res) = tokio::join!(send_fut, recv_fut);
+    send_res?;
+    let received_fds = recv_res?;
+    let transferred = HandoffTransferredFds::from_kinds_and_fds(&kinds, received_fds)?;
+
+    drop(listener);
+    drop(lock_file);
+
+    assert!(matches!(
+        ServerLock::acquire(&run_dir),
+        Err(ControlSocketError::AlreadyRunning { .. })
+    ));
+
+    let inherited_tcp = transferred
+        .http_listener
+        .ok_or("missing transferred TCP listener")?;
+    inherited_tcp.set_nonblocking(true)?;
+    let tokio_listener = TcpListener::from_std(inherited_tcp)?;
+
+    let client_connect = TcpStream::connect(bound_addr);
+    let server_accept = tokio_listener.accept();
+    let (client_res, accept_res) = tokio::join!(client_connect, server_accept);
+    let mut client_stream = client_res?;
+    let (mut server_stream, _) = accept_res?;
+
+    client_stream.write_all(b"ping").await?;
+    let mut buf = [0_u8; 4];
+    let bytes_read = server_stream.read_exact(&mut buf).await?;
+    assert_eq!(bytes_read, buf.len());
+    assert_eq!(&buf, b"ping");
+
+    drop((client_stream, server_stream, tokio_listener));
+    let inherited_lock_file = transferred
+        .server_lock
+        .ok_or("missing transferred server lock file")?;
+    let inherited_lock = ServerLock::from_inherited(inherited_lock_file, run_dir.clone());
+    assert!(matches!(
+        ServerLock::acquire(&run_dir),
+        Err(ControlSocketError::AlreadyRunning { .. })
+    ));
+    drop(inherited_lock);
+
+    let reacquired = ServerLock::acquire(&run_dir)?;
+    drop(reacquired);
+    Ok(())
+}
+
+#[test]
+fn sanitize_handoff_args_strips_internal_flags_and_preserves_config() -> Result<(), Box<dyn Error>>
+{
+    let raw = [
+        "--foreground",
+        "--bind",
+        "127.0.0.1:9123",
+        "--daemon-child",
+        "--handoff-socket",
+        "/tmp/old.sock",
+        "--handoff-socket=/tmp/other.sock",
+        "--tls",
+        "--data-dir",
+        "/tmp/beamshift-data",
+    ];
+    let sanitized = sanitize_handoff_args(&raw)?;
+    assert_eq!(
+        sanitized,
+        vec![
+            "--bind",
+            "127.0.0.1:9123",
+            "--tls",
+            "--data-dir",
+            "/tmp/beamshift-data",
+        ]
+    );
     Ok(())
 }
 

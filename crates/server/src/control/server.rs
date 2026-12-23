@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::io;
 use std::net::SocketAddr;
+use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use beamshift_actor::lock_unpoison;
 use beamshift_contracts::ComponentVersions;
 use beamshift_store::SqliteStore;
 use tokio::net::UnixStream;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -18,9 +22,10 @@ use crate::access_links::{LinkLifetime, MintAccessLinkError, mint_access_link, r
 use crate::server_urls::{DiscoveredUrls, discover_server_urls, format_redeem_url};
 
 use super::frame::{ControlFrameError, ControlFrameReader, ControlFrameWriter};
+use super::handoff::{HandoffHandler, validate_handoff_binary_path};
 use super::protocol::{
-    AuthorizeRequest, AuthorizeResponse, ControlErrorWire, ControlRequest, ControlResponse,
-    HandoffRequest, ServerReady, ServerStatus, TlsMode,
+    AuthorizeRequest, AuthorizeResponse, ComponentRolloutReport, ControlErrorWire, ControlRequest,
+    ControlResponse, HandoffRequest, ServerReady, ServerStatus, TlsMode,
 };
 use super::run_dir::{AcceptControlError, ControlSocket};
 
@@ -34,6 +39,7 @@ pub struct ControlRuntimeConfig {
     pub web_assets_hash: String,
     pub components: ComponentVersions,
     pub running_daemon_hash: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    pub component_rollouts: Option<Arc<dyn Fn() -> Vec<ComponentRolloutReport> + Send + Sync>>,
     pub boot_id: String,
     pub started_at_ms: i64,
     pub bind_addr: SocketAddr,
@@ -47,6 +53,37 @@ pub struct ControlRuntimeConfig {
     pub store: Arc<SqliteStore>,
     pub shutdown: CancellationToken,
     pub on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub handoff_handler: Option<Arc<dyn HandoffHandler>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandoffGate {
+    Idle,
+    InProgress,
+    Completed,
+}
+
+struct HandoffGateGuard<'a> {
+    gate: &'a StdMutex<HandoffGate>,
+    completed: bool,
+}
+
+impl HandoffGateGuard<'_> {
+    fn mark_completed(&mut self) {
+        self.completed = true;
+        *lock_unpoison(self.gate) = HandoffGate::Completed;
+    }
+}
+
+impl Drop for HandoffGateGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut guard = lock_unpoison(self.gate);
+            if *guard == HandoffGate::InProgress {
+                *guard = HandoffGate::Idle;
+            }
+        }
+    }
 }
 
 pub struct ControlRuntime {
@@ -55,6 +92,7 @@ pub struct ControlRuntime {
     web_assets_hash: String,
     components: ComponentVersions,
     running_daemon_hash: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    component_rollouts: Option<Arc<dyn Fn() -> Vec<ComponentRolloutReport> + Send + Sync>>,
     boot_id: String,
     started_at_ms: i64,
     bind_addr: SocketAddr,
@@ -68,6 +106,8 @@ pub struct ControlRuntime {
     store: Arc<SqliteStore>,
     shutdown: CancellationToken,
     on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
+    handoff_handler: Option<Arc<dyn HandoffHandler>>,
+    handoff_gate: StdMutex<HandoffGate>,
 }
 
 impl ControlRuntime {
@@ -79,6 +119,7 @@ impl ControlRuntime {
             web_assets_hash: config.web_assets_hash,
             components: config.components,
             running_daemon_hash: config.running_daemon_hash,
+            component_rollouts: config.component_rollouts,
             boot_id: config.boot_id,
             started_at_ms: config.started_at_ms,
             bind_addr: config.bind_addr,
@@ -92,6 +133,26 @@ impl ControlRuntime {
             store: config.store,
             shutdown: config.shutdown,
             on_stop: config.on_stop,
+            handoff_handler: config.handoff_handler,
+            handoff_gate: StdMutex::new(HandoffGate::Idle),
+        }
+    }
+
+    fn try_begin_handoff(&self) -> Result<HandoffGateGuard<'_>, ControlErrorWire> {
+        if self.shutdown.is_cancelled() {
+            return Err(ControlErrorWire::ShuttingDown);
+        }
+        let mut guard = lock_unpoison(&self.handoff_gate);
+        match *guard {
+            HandoffGate::Idle => {
+                *guard = HandoffGate::InProgress;
+                Ok(HandoffGateGuard {
+                    gate: &self.handoff_gate,
+                    completed: false,
+                })
+            }
+            HandoffGate::InProgress => Err(ControlErrorWire::HandoffInProgress),
+            HandoffGate::Completed => Err(ControlErrorWire::ShuttingDown),
         }
     }
 
@@ -102,12 +163,17 @@ impl ControlRuntime {
             .running_daemon_hash
             .as_ref()
             .and_then(|provider| provider());
+        let component_rollouts = self
+            .component_rollouts
+            .as_ref()
+            .map_or_else(Vec::new, |provider| provider());
         ServerStatus {
             pid: self.pid,
             version: self.version.clone(),
             web_assets_hash: self.web_assets_hash.clone(),
             components: self.components.clone(),
             running_daemon_hash,
+            component_rollouts,
             boot_id: self.boot_id.clone(),
             started_at_ms: self.started_at_ms,
             bind_addr: self.bind_addr,
@@ -150,16 +216,64 @@ impl ControlRuntime {
     }
 }
 
+type ControlExtractRequest = oneshot::Sender<io::Result<StdUnixListener>>;
+
+pub struct ControlListenerHandoff {
+    tx: StdMutex<Option<oneshot::Sender<ControlExtractRequest>>>,
+}
+
+pub struct ControlListenerHandoffReceiver {
+    rx: oneshot::Receiver<ControlExtractRequest>,
+}
+
+impl ControlListenerHandoff {
+    #[must_use]
+    pub fn pair() -> (Self, ControlListenerHandoffReceiver) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Self {
+                tx: StdMutex::new(Some(tx)),
+            },
+            ControlListenerHandoffReceiver { rx },
+        )
+    }
+
+    pub async fn extract(&self) -> io::Result<StdUnixListener> {
+        let tx = lock_unpoison(&self.tx)
+            .take()
+            .ok_or_else(|| io::Error::other("control listener handoff already extracted"))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(reply_tx)
+            .map_err(|_| io::Error::other("control server stopped before handoff extraction"))?;
+        reply_rx
+            .await
+            .map_err(|_| io::Error::other("control server dropped handoff reply"))?
+    }
+}
+
 pub struct ControlServer;
 
 impl ControlServer {
     #[must_use]
     pub fn spawn(socket: ControlSocket, runtime: Arc<ControlRuntime>) -> JoinHandle<()> {
-        tokio::spawn(run_control_server(socket, runtime))
+        tokio::spawn(run_control_server(socket, runtime, None))
+    }
+
+    #[must_use]
+    pub fn spawn_with_handoff(
+        socket: ControlSocket,
+        runtime: Arc<ControlRuntime>,
+        handoff_rx: ControlListenerHandoffReceiver,
+    ) -> JoinHandle<()> {
+        tokio::spawn(run_control_server(socket, runtime, Some(handoff_rx.rx)))
     }
 }
 
-async fn run_control_server(socket: ControlSocket, runtime: Arc<ControlRuntime>) {
+async fn run_control_server(
+    socket: ControlSocket,
+    runtime: Arc<ControlRuntime>,
+    mut handoff_rx: Option<oneshot::Receiver<ControlExtractRequest>>,
+) {
     info!(
         socket = %socket.path().display(),
         expected_uid = socket.expected_uid(),
@@ -169,7 +283,22 @@ async fn run_control_server(socket: ControlSocket, runtime: Arc<ControlRuntime>)
     let shutdown = runtime.shutdown.clone();
     loop {
         tokio::select! {
-            () = shutdown.cancelled() => break,
+            () = shutdown.cancelled() => {
+                drop(socket);
+                break;
+            }
+            Some(reply_tx) = async {
+                match handoff_rx.as_mut() {
+                    Some(rx) => rx.await.ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                let extracted = socket.into_std_for_handoff();
+                if reply_tx.send(extracted).is_err() {
+                    warn!("control socket handoff requester dropped before receiving listener");
+                }
+                break;
+            }
             accepted = socket.accept_authenticated() => match accepted {
                 Ok(stream) => {
                     drop(connections.spawn(serve_connection(stream, Arc::clone(&runtime))));
@@ -183,14 +312,16 @@ async fn run_control_server(socket: ControlSocket, runtime: Arc<ControlRuntime>)
                 Err(AcceptControlError::Accept(err)) => {
                     warn!(%err, "failed to accept control socket connection");
                     tokio::select! {
-                        () = shutdown.cancelled() => break,
+                        () = shutdown.cancelled() => {
+                            drop(socket);
+                            break;
+                        }
                         () = sleep(ACCEPT_RETRY_DELAY) => {}
                     }
                 }
             },
         }
     }
-    drop(socket);
     if connections.close() {
         connections.wait().await;
     }
@@ -257,7 +388,7 @@ async fn dispatch_request(
         ),
         ControlRequest::Stop => (ControlResponse::Stopping, true),
         ControlRequest::Authorize(authorize) => (handle_authorize(runtime, authorize).await, false),
-        ControlRequest::Handoff(handoff) => (handle_handoff(&handoff), false),
+        ControlRequest::Handoff(handoff) => handle_handoff(runtime, handoff).await,
     }
 }
 
@@ -319,20 +450,32 @@ async fn handle_authorize(runtime: &ControlRuntime, request: AuthorizeRequest) -
     }))
 }
 
-fn handle_handoff(request: &HandoffRequest) -> ControlResponse {
-    if request.binary_path.as_os_str().is_empty() {
-        return ControlResponse::Error(ControlErrorWire::InvalidBinaryPath {
-            message: String::from("binary_path must not be empty"),
-        });
+async fn handle_handoff(
+    runtime: &ControlRuntime,
+    request: HandoffRequest,
+) -> (ControlResponse, bool) {
+    if let Err(err) = validate_handoff_binary_path(&request.binary_path) {
+        return (ControlResponse::Error(err), false);
     }
-    if !request.binary_path.is_absolute() {
-        return ControlResponse::Error(ControlErrorWire::InvalidBinaryPath {
-            message: String::from("binary_path must be an absolute path"),
-        });
+    let mut gate_guard = match runtime.try_begin_handoff() {
+        Ok(guard) => guard,
+        Err(err) => return (ControlResponse::Error(err), false),
+    };
+    let Some(handler) = runtime.handoff_handler.as_ref() else {
+        return (
+            ControlResponse::Error(ControlErrorWire::NotImplemented {
+                operation: String::from("handoff"),
+            }),
+            false,
+        );
+    };
+    match handler.handle_handoff(request).await {
+        Ok(new_pid) => {
+            gate_guard.mark_completed();
+            (ControlResponse::HandoffAccepted { new_pid }, true)
+        }
+        Err(err) => (ControlResponse::Error(err), false),
     }
-    ControlResponse::Error(ControlErrorWire::NotImplemented {
-        operation: String::from("handoff"),
-    })
 }
 
 fn derive_tls_mode(tls_enabled: bool, discovered: &DiscoveredUrls) -> TlsMode {

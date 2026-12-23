@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 
 use beamshift_daemon_protocol::client::DaemonClientError;
 use beamshift_harness::{HarnessLayerError, HarnessManifestError};
-use beamshift_server::control::{ControlSocketError, DaemonLaunchError};
+use beamshift_server::control::{ControlSocketError, DaemonLaunchError, HandoffError};
 use beamshift_store::StoreError;
 
 use crate::board_attachments::BoardAttachmentOpenError;
@@ -35,11 +35,9 @@ pub enum ServerError {
     Daemon(DaemonClientError),
     ControlSocket(ControlSocketError),
     DaemonLaunch(DaemonLaunchError),
+    Handoff(HandoffError),
     Bind {
         address: SocketAddr,
-        source: io::Error,
-    },
-    Serve {
         source: io::Error,
     },
     SignalHandler {
@@ -85,10 +83,10 @@ impl fmt::Display for ServerError {
             Self::Daemon(error) => write!(formatter, "terminal daemon unavailable: {error}"),
             Self::ControlSocket(error) => write!(formatter, "control socket setup failed: {error}"),
             Self::DaemonLaunch(error) => write!(formatter, "{error}"),
+            Self::Handoff(error) => write!(formatter, "server handoff failed: {error}"),
             Self::Bind { address, .. } => {
                 write!(formatter, "failed to bind HTTP listener on {address}")
             }
-            Self::Serve { .. } => write!(formatter, "HTTP server terminated with an error"),
             Self::SignalHandler { .. } => {
                 write!(formatter, "failed to install shutdown signal handler")
             }
@@ -112,9 +110,8 @@ impl Error for ServerError {
             Self::Daemon(source) => Some(source),
             Self::ControlSocket(source) => Some(source),
             Self::DaemonLaunch(source) => Some(source),
-            Self::Bind { source, .. } | Self::Serve { source } | Self::SignalHandler { source } => {
-                Some(source)
-            }
+            Self::Handoff(source) => Some(source),
+            Self::Bind { source, .. } | Self::SignalHandler { source } => Some(source),
         }
     }
 }

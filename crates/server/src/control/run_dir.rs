@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 
 use nix::unistd::geteuid;
@@ -260,7 +261,7 @@ impl Error for AcceptControlError {
 }
 
 pub struct ServerLock {
-    file: File,
+    file: Option<File>,
     run_dir: ServerRunDirectory,
 }
 
@@ -281,7 +282,7 @@ impl ServerLock {
             })?;
         match file.try_lock() {
             Ok(()) => Ok(Self {
-                file,
+                file: Some(file),
                 run_dir: run_dir.clone(),
             }),
             Err(TryLockError::WouldBlock) => Err(ControlSocketError::AlreadyRunning {
@@ -296,6 +297,19 @@ impl ServerLock {
     }
 
     #[must_use]
+    pub const fn from_inherited(file: File, run_dir: ServerRunDirectory) -> Self {
+        Self {
+            file: Some(file),
+            run_dir,
+        }
+    }
+
+    #[must_use]
+    pub fn into_file_for_handoff(mut self) -> Option<File> {
+        self.file.take()
+    }
+
+    #[must_use]
     pub const fn run_dir(&self) -> &ServerRunDirectory {
         &self.run_dir
     }
@@ -307,7 +321,9 @@ impl ServerLock {
 
 impl Drop for ServerLock {
     fn drop(&mut self) {
-        if let Err(err) = self.file.unlock() {
+        if let Some(file) = self.file.take()
+            && let Err(err) = file.unlock()
+        {
             warn!(%err, "failed to release server lock");
         }
     }
@@ -320,13 +336,56 @@ struct SocketIdentity {
 }
 
 pub struct ControlSocket {
-    listener: UnixListener,
+    listener: Option<UnixListener>,
     path: PathBuf,
     identity: SocketIdentity,
     expected_uid: u32,
+    unlink_on_drop: bool,
 }
 
 impl ControlSocket {
+    pub fn from_inherited(
+        std_listener: StdUnixListener,
+        path: PathBuf,
+    ) -> Result<Self, ControlSocketError> {
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|source| ControlSocketError::Bind {
+                path: path.clone(),
+                source,
+            })?;
+        let listener =
+            UnixListener::from_std(std_listener).map_err(|source| ControlSocketError::Bind {
+                path: path.clone(),
+                source,
+            })?;
+        let metadata = fs::symlink_metadata(&path).map_err(|source| {
+            ControlSocketError::InspectBoundSocket {
+                path: path.clone(),
+                source,
+            }
+        })?;
+        Ok(Self {
+            listener: Some(listener),
+            path,
+            identity: SocketIdentity {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            },
+            expected_uid: geteuid().as_raw(),
+            unlink_on_drop: true,
+        })
+    }
+
+    pub fn into_std_for_handoff(mut self) -> io::Result<StdUnixListener> {
+        self.unlink_on_drop = false;
+        let listener = self
+            .listener
+            .take()
+            .ok_or_else(|| io::Error::other("control socket listener already extracted"))?;
+        listener.into_std()
+    }
+
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -338,8 +397,11 @@ impl ControlSocket {
     }
 
     pub async fn accept_authenticated(&self) -> Result<UnixStream, AcceptControlError> {
-        let (stream, _) = self
+        let listener = self
             .listener
+            .as_ref()
+            .ok_or_else(|| AcceptControlError::Accept(io::Error::other("control socket closed")))?;
+        let (stream, _) = listener
             .accept()
             .await
             .map_err(AcceptControlError::Accept)?;
@@ -352,6 +414,9 @@ impl ControlSocket {
 
 impl Drop for ControlSocket {
     fn drop(&mut self) {
+        if !self.unlink_on_drop {
+            return;
+        }
         let current = match fs::symlink_metadata(&self.path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return,
@@ -407,10 +472,11 @@ fn bind_owner_only_control_socket(path: PathBuf) -> Result<ControlSocket, Contro
     };
     let expected_uid = geteuid().as_raw();
     Ok(ControlSocket {
-        listener,
+        listener: Some(listener),
         path,
         identity,
         expected_uid,
+        unlink_on_drop: true,
     })
 }
 

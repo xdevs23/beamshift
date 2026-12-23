@@ -39,6 +39,7 @@ mod files_api;
 mod fs_browse;
 mod git_repos;
 mod guest_credentials;
+mod handoff_coordinator;
 mod harness_consent_api;
 mod harness_policy;
 mod headless_sessions_api;
@@ -90,26 +91,31 @@ use std::env;
 use std::ffi::OsString;
 use std::future::Future;
 use std::io::{self, IsTerminal};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
+use beamshift_actor::lock_unpoison;
 use beamshift_core::change::ChangeBus;
 use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::store::{Database, StoreStatus};
-use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError, resolve_daemon_bin};
+use beamshift_daemon_protocol::client::{DaemonClient, resolve_daemon_bin};
 use beamshift_daemon_protocol::protocol::VmToolchainWire;
 use beamshift_daemon_protocol::run_dir::default_data_dir;
 use beamshift_guest_wire::{CLIPBOARD_API_PREFIX, MCP_API_PATH};
 use beamshift_harness::HarnessManifest;
 use beamshift_isolated_vm::VmToolchain;
 use beamshift_ledger::reactivity::DeferSignal;
+use beamshift_server::component_rollout::{ComponentRolloutCoordinator, DaemonRolloutBackend};
 use beamshift_server::control::{
-    ControlRuntime, ControlRuntimeConfig, ControlServer, ServerLock, ServerRunDirectory,
-    format_startup_summary, spawn_detached_server, write_readiness_announcement,
+    ControlClient, ControlListenerHandoff, ControlRuntime, ControlRuntimeConfig, ControlServer,
+    ControlSocket, ControlSocketError, HandoffChildSession, HandoffError, HandoffHandler,
+    HandoffRequest, ServerLock, ServerRunDirectory, TcpListenerHandoff, TcpListenerHandoffReceiver,
+    format_handoff_summary, format_startup_summary, sanitize_handoff_args, spawn_detached_server,
+    write_readiness_announcement,
 };
 use beamshift_server::{private_files, tls};
 use beamshift_store::SqliteStore;
@@ -137,12 +143,13 @@ use dashboard::DashboardHub;
 use error::ServerError;
 use file_share::FileShareBroker;
 use guest_credentials::GuestCredentials;
+use handoff_coordinator::{ServerHandoffCoordinator, ServerHandoffCoordinatorConfig};
 use harness_policy::HarnessPolicy;
 use local_attachments::LocalAttachmentStore;
 use manager_attachments::ManagerAttachmentStore;
 use manager_runner::{BackgroundWorkController, ManagerRunner, ManagerRunnerConfig};
 use manager_vm::{CatalogRefreshError, ManagerVmPool, ManagerVmPoolConfig};
-use mcp_auth::{McpTokenBroker, load_or_create_signing_key};
+use mcp_auth::{McpSigningKey, McpTokenBroker, load_or_create_signing_key};
 use opening_tabs::OpeningTabs;
 use routes::{ServerContext, build_router};
 use scheduler::{Scheduler, SchedulerConfig, SystemScheduleClock};
@@ -150,7 +157,7 @@ use scratch_cleanup::ScratchCleanup;
 use session_sockets::ActiveSessionSockets;
 use staged_attachment_store::{DEFAULT_STAGED_ATTACHMENT_TTL, STAGED_ATTACHMENT_CLEANUP_INTERVAL};
 use subagent_manager::{SubagentManager, SubagentManagerConfig};
-use tcp_listener::bind_tcp_listener;
+use tcp_listener::{adopt_tcp_listener, bind_tcp_listener, serve_http_with_handoff};
 use title_generator::{AgentdTitleDeriver, TitleGenerator, TitleGeneratorConfig};
 use vm_bridge::VmBridgeListener;
 use vm_files::VmFileBroker;
@@ -162,8 +169,8 @@ fn default_bind_addr() -> SocketAddr {
 #[derive(Debug, Parser)]
 #[command(name = "beamshift-server", version)]
 struct Args {
-    #[arg(long, default_value_t = default_bind_addr())]
-    bind: SocketAddr,
+    #[arg(long)]
+    bind: Option<SocketAddr>,
     #[arg(long)]
     data_dir: Option<PathBuf>,
     #[arg(long)]
@@ -190,6 +197,8 @@ struct Args {
     foreground: bool,
     #[arg(long, hide = true, conflicts_with = "foreground")]
     daemon_child: bool,
+    #[arg(long, hide = true, conflicts_with_all = ["foreground", "daemon_child"])]
+    handoff_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,11 +206,14 @@ enum LaunchMode {
     DetachedLauncher,
     DaemonChild,
     Foreground,
+    HandoffChild,
 }
 
 impl Args {
     const fn launch_mode(&self) -> LaunchMode {
-        if self.foreground {
+        if self.handoff_socket.is_some() {
+            LaunchMode::HandoffChild
+        } else if self.foreground {
             LaunchMode::Foreground
         } else if self.daemon_child {
             LaunchMode::DaemonChild
@@ -209,25 +221,58 @@ impl Args {
             LaunchMode::DetachedLauncher
         }
     }
+
+    fn effective_bind_addr(&self) -> SocketAddr {
+        self.bind.unwrap_or_else(default_bind_addr)
+    }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
     let launch_mode = args.launch_mode();
-    if launch_mode == LaunchMode::DetachedLauncher {
+    if matches!(
+        launch_mode,
+        LaunchMode::DetachedLauncher | LaunchMode::Foreground
+    ) {
         let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
-        let forwarded_args: Vec<OsString> = env::args_os().skip(1).collect();
-        return match spawn_detached_server(&data_dir, &forwarded_args).await {
-            Ok(ready) => {
-                print!("{}", format_startup_summary(&ready));
-                ExitCode::SUCCESS
+        let run_dir = ServerRunDirectory::new(&data_dir);
+        match ServerLock::acquire(&run_dir) {
+            Ok(lock) => drop(lock),
+            Err(ControlSocketError::AlreadyRunning {
+                control_socket_path,
+                ..
+            }) => {
+                let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+                return match request_running_server_handoff(&control_socket_path, &raw_args).await {
+                    Ok(summary) => {
+                        print!("{summary}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(message) => {
+                        eprintln!("beamshift-server: {message}");
+                        ExitCode::FAILURE
+                    }
+                };
             }
             Err(err) => {
                 eprintln!("beamshift-server: {err}");
-                ExitCode::FAILURE
+                return ExitCode::FAILURE;
             }
-        };
+        }
+        if launch_mode == LaunchMode::DetachedLauncher {
+            let forwarded_args: Vec<OsString> = env::args_os().skip(1).collect();
+            return match spawn_detached_server(&data_dir, &forwarded_args).await {
+                Ok(ready) => {
+                    print!("{}", format_startup_summary(&ready));
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("beamshift-server: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
     }
     init_tracing();
     match run(args, launch_mode).await {
@@ -235,6 +280,119 @@ async fn main() -> ExitCode {
         Err(err) => {
             error!(%err, "beamshift-server exited with error");
             ExitCode::FAILURE
+        }
+    }
+}
+
+async fn request_running_server_handoff(
+    control_socket_path: &Path,
+    raw_args: &[OsString],
+) -> Result<String, String> {
+    let binary_path = env::current_exe()
+        .map_err(|err| format!("failed to locate current beamshift-server executable: {err}"))?;
+    let args = sanitize_handoff_args(raw_args)
+        .map_err(|err| format!("cannot forward launch flags for handoff: {err}"))?;
+    let client = ControlClient::new(control_socket_path.to_path_buf());
+    let new_pid = client
+        .handoff(HandoffRequest { binary_path, args })
+        .await
+        .map_err(|err| format!("handoff to running server failed: {err}"))?;
+    let status = client.status().await.ok();
+    Ok(format_handoff_summary(new_pid, status.as_ref()))
+}
+
+struct SealedResources {
+    store: Arc<SqliteStore>,
+    harnesses: Arc<HarnessPolicy>,
+    status: StoreStatus,
+    tls_config: Option<Arc<ServerConfig>>,
+    local_attachments: Arc<LocalAttachmentStore>,
+    manager_attachments: Arc<ManagerAttachmentStore>,
+    board_attachments: Arc<BoardAttachmentStore>,
+    guest_credentials: Arc<GuestCredentials>,
+    mcp_signing_key: McpSigningKey,
+    daemon: Arc<DaemonClient>,
+}
+
+async fn prepare_sealed_resources(
+    paths: &RuntimePaths,
+    tls_enabled: bool,
+    bind_ip: std::net::IpAddr,
+) -> Result<SealedResources, ServerError> {
+    let tls_config = tls_enabled
+        .then(|| tls::prepare_server_config(&paths.data_dir, bind_ip).map_err(ServerError::Tls))
+        .transpose()?;
+    let store = Arc::new(SqliteStore::open(&paths.data_dir).map_err(ServerError::Store)?);
+    let harness_manifest =
+        HarnessManifest::load_from_env().map_err(ServerError::HarnessManifest)?;
+    let harness_layer = Arc::new(
+        beamshift_harnesses::load_harness_layer(harness_manifest)
+            .map_err(ServerError::HarnessLayer)?,
+    );
+    let harnesses = Arc::new(HarnessPolicy::new(harness_layer));
+    let status = store.status().map_err(ServerError::Store)?;
+    let local_attachments = Arc::new(
+        LocalAttachmentStore::open(paths.data_dir.join("uploads"))
+            .map_err(ServerError::Attachments)?,
+    );
+    let manager_attachments = Arc::new(
+        ManagerAttachmentStore::open_under_data_dir(&paths.data_dir)
+            .map_err(ServerError::ManagerAttachments)?,
+    );
+    let board_attachments = Arc::new(
+        BoardAttachmentStore::open_under_data_dir(&paths.data_dir)
+            .map_err(ServerError::BoardAttachments)?,
+    );
+    let guest_credentials = Arc::new(
+        GuestCredentials::start(paths.data_dir.join("guest-credentials"))
+            .await
+            .map_err(ServerError::GuestCredentials)?,
+    );
+    let mcp_signing_key = match load_or_create_signing_key(&paths.data_dir) {
+        Ok(key) => key,
+        Err(err) => {
+            guest_credentials.shutdown().await;
+            return Err(ServerError::McpAuth(err));
+        }
+    };
+    let daemon = match DaemonClient::connect_or_spawn(
+        paths.data_dir.clone(),
+        paths.daemon_bin.clone(),
+        vm_toolchain_wire(paths.toolchain.clone()),
+    )
+    .await
+    {
+        Ok(daemon) => Arc::new(daemon),
+        Err(err) => {
+            guest_credentials.shutdown().await;
+            return Err(ServerError::Daemon(err));
+        }
+    };
+    Ok(SealedResources {
+        store,
+        harnesses,
+        status,
+        tls_config,
+        local_attachments,
+        manager_attachments,
+        board_attachments,
+        guest_credentials,
+        mcp_signing_key,
+        daemon,
+    })
+}
+
+fn can_reuse_inherited_http_listener(
+    requested_bind: Option<SocketAddr>,
+    old_bind_addr: SocketAddr,
+    old_bound_addr: SocketAddr,
+) -> bool {
+    match requested_bind {
+        None => true,
+        Some(requested) => {
+            requested == old_bind_addr
+                || requested == old_bound_addr
+                || (requested.port() == 0 && requested.ip() == old_bound_addr.ip())
         }
     }
 }
@@ -260,98 +418,387 @@ fn resolve_runtime_paths(args: &Args) -> RuntimePaths {
 }
 
 async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
+    if launch_mode == LaunchMode::HandoffChild {
+        let handoff_socket = args.handoff_socket.clone().ok_or_else(|| {
+            ServerError::Handoff(HandoffError::Aborted {
+                reason: String::from("missing --handoff-socket path"),
+            })
+        })?;
+        return run_handoff_child(args, handoff_socket).await;
+    }
+
     let paths = resolve_runtime_paths(&args);
     let run_dir = ServerRunDirectory::new(&paths.data_dir);
+    let bind_addr = args.effective_bind_addr();
     let server_lock = ServerLock::acquire(&run_dir).map_err(ServerError::ControlSocket)?;
     let control_socket = server_lock
         .bind_control_socket()
         .map_err(ServerError::ControlSocket)?;
     let tailscale_socket = tls::resolve_tailscale_socket(args.tailscale_socket.as_deref());
-    let (listener, local_addr) = bind_tcp_listener(args.bind).await?;
-    let tls_config = args
-        .tls
-        .then(|| {
-            tls::prepare_server_config(&paths.data_dir, args.bind.ip()).map_err(ServerError::Tls)
-        })
-        .transpose()?;
+    let (listener, local_addr) = bind_tcp_listener(bind_addr).await?;
+    let sealed = prepare_sealed_resources(&paths, args.tls, bind_addr.ip()).await?;
+    unseal_and_serve(UnsealInputs {
+        paths,
+        run_dir,
+        launch_mode,
+        bind_addr,
+        listener,
+        local_addr,
+        inherited_vm_bridge: None,
+        tailscale_socket,
+        server_lock,
+        control_socket,
+        sealed,
+        handoff_session: None,
+    })
+    .await
+}
 
-    let store = Arc::new(SqliteStore::open(&paths.data_dir).map_err(ServerError::Store)?);
-    let harness_manifest =
-        HarnessManifest::load_from_env().map_err(ServerError::HarnessManifest)?;
-    let harness_layer = Arc::new(
-        beamshift_harnesses::load_harness_layer(harness_manifest)
-            .map_err(ServerError::HarnessLayer)?,
-    );
-    let harnesses = Arc::new(HarnessPolicy::new(harness_layer));
-    let status = store.status().map_err(ServerError::Store)?;
-    let (bus, tabs_changed) = ChangeHub::new();
-    let bus = Arc::new(bus);
+async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), ServerError> {
+    let mut session = HandoffChildSession::connect(&handoff_socket)
+        .await
+        .map_err(ServerError::Handoff)?;
+    let paths = resolve_runtime_paths(&args);
+    let run_dir = ServerRunDirectory::new(&paths.data_dir);
+    let tailscale_socket = tls::resolve_tailscale_socket(args.tailscale_socket.as_deref());
+    let initial_bind_addr = args.effective_bind_addr();
 
-    let brokers =
-        init_vm_brokers(local_addr, tls_config.is_some(), &paths.data_dir, &store).await?;
-    let vm_bridge_addr = brokers.listener.as_ref().map(VmBridgeListener::address);
-    let started_at_ms = clock::current_unix_millis();
-    let shutdown = CancellationToken::new();
-    let shutdown_runner = Arc::new(OnceLock::<Arc<ManagerRunner>>::new());
-    let shutdown_watcher = match watch_shutdown_signal(
-        shutdown.clone(),
-        Arc::clone(&shutdown_runner),
-        launch_mode == LaunchMode::DaemonChild,
-    ) {
-        Ok(fut) => tokio::spawn(fut),
+    let sealed = match prepare_sealed_resources(&paths, args.tls, initial_bind_addr.ip()).await {
+        Ok(sealed) => sealed,
         Err(err) => {
-            brokers.guest_credentials.shutdown().await;
+            session.send_failed(err.to_string()).await;
             return Err(err);
         }
     };
-    let Some((context, tasks)) = initialize_runtime(StartupRuntimeInputs {
+    if let Err(err) = session.send_sealed_ready(process::id()).await {
+        sealed.guest_credentials.shutdown().await;
+        return Err(ServerError::Handoff(err));
+    }
+    let (metadata, transferred) = match session.receive_transfer().await {
+        Ok(received) => received,
+        Err(err) => {
+            sealed.guest_credentials.shutdown().await;
+            return Err(ServerError::Handoff(err));
+        }
+    };
+
+    let Some(lock_file) = transferred.server_lock else {
+        sealed.guest_credentials.shutdown().await;
+        let err = ServerError::Handoff(HandoffError::Aborted {
+            reason: String::from("missing transferred server lock descriptor"),
+        });
+        session.send_failed(err.to_string()).await;
+        return Err(err);
+    };
+    let server_lock = ServerLock::from_inherited(lock_file, run_dir.clone());
+
+    let control_socket = match transferred.control_listener {
+        Some(std_control) => {
+            ControlSocket::from_inherited(std_control, run_dir.control_socket_path())
+                .map_err(ServerError::ControlSocket)
+        }
+        None => server_lock
+            .bind_control_socket()
+            .map_err(ServerError::ControlSocket),
+    };
+    let control_socket = match control_socket {
+        Ok(socket) => socket,
+        Err(err) => {
+            sealed.guest_credentials.shutdown().await;
+            session.send_failed(err.to_string()).await;
+            return Err(err);
+        }
+    };
+
+    let (listener, local_addr, bind_addr) = match adopt_or_bind_handoff_http(
+        args.bind,
+        initial_bind_addr,
+        &metadata,
+        transferred.http_listener,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            sealed.guest_credentials.shutdown().await;
+            session.send_failed(err.to_string()).await;
+            return Err(err);
+        }
+    };
+
+    let mut sealed = sealed;
+    if args.tls && args.bind.is_none() && local_addr.ip() != initial_bind_addr.ip() {
+        match tls::prepare_server_config(&paths.data_dir, local_addr.ip()).map_err(ServerError::Tls)
+        {
+            Ok(config) => sealed.tls_config = Some(config),
+            Err(err) => {
+                sealed.guest_credentials.shutdown().await;
+                session.send_failed(err.to_string()).await;
+                return Err(err);
+            }
+        }
+    }
+
+    unseal_and_serve(UnsealInputs {
         paths,
-        store,
-        harnesses,
+        run_dir,
+        launch_mode: LaunchMode::HandoffChild,
+        bind_addr,
+        listener,
+        local_addr,
+        inherited_vm_bridge: transferred.vm_bridge_listener,
+        tailscale_socket,
+        server_lock,
+        control_socket,
+        sealed,
+        handoff_session: Some(session),
+    })
+    .await
+}
+
+async fn adopt_or_bind_handoff_http(
+    requested_bind: Option<SocketAddr>,
+    initial_bind_addr: SocketAddr,
+    metadata: &beamshift_server::control::HandoffTransferMetadata,
+    inherited: Option<StdTcpListener>,
+) -> Result<(TcpListener, SocketAddr, SocketAddr), ServerError> {
+    let reuse_http =
+        can_reuse_inherited_http_listener(requested_bind, metadata.bind_addr, metadata.bound_addr);
+    if reuse_http && let Some(std_http) = inherited {
+        let (listener, local_addr) = adopt_tcp_listener(std_http, metadata.bound_addr)?;
+        let effective_bind = requested_bind.unwrap_or(metadata.bind_addr);
+        Ok((listener, local_addr, effective_bind))
+    } else {
+        drop(inherited);
+        let (listener, local_addr) = bind_tcp_listener(initial_bind_addr).await?;
+        Ok((listener, local_addr, initial_bind_addr))
+    }
+}
+
+struct UnsealInputs {
+    paths: RuntimePaths,
+    run_dir: ServerRunDirectory,
+    launch_mode: LaunchMode,
+    bind_addr: SocketAddr,
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    inherited_vm_bridge: Option<StdTcpListener>,
+    tailscale_socket: tls::TailscaleSocketConfig,
+    server_lock: ServerLock,
+    control_socket: ControlSocket,
+    sealed: SealedResources,
+    handoff_session: Option<HandoffChildSession>,
+}
+
+async fn notify_handoff_error(session: &mut Option<HandoffChildSession>, err: &ServerError) {
+    if let Some(session) = session.as_mut() {
+        session.send_failed(err.to_string()).await;
+    }
+}
+
+fn build_component_rollouts(daemon: &Arc<DaemonClient>) -> Arc<ComponentRolloutCoordinator> {
+    Arc::new(ComponentRolloutCoordinator::new(vec![Arc::new(
+        DaemonRolloutBackend::new(
+            Arc::clone(daemon),
+            beamshift_server::build_info::DAEMON_BUILD_HASH,
+        ),
+    )]))
+}
+
+async fn spawn_shutdown_watcher_or_notify(
+    shutdown: &CancellationToken,
+    shutdown_runner: &Arc<OnceLock<Arc<ManagerRunner>>>,
+    launch_mode: LaunchMode,
+    brokers: &VmBrokers,
+    handoff_session: &mut Option<HandoffChildSession>,
+) -> Result<task::JoinHandle<()>, ServerError> {
+    let ignore_hangup = matches!(
+        launch_mode,
+        LaunchMode::DaemonChild | LaunchMode::HandoffChild
+    );
+    match watch_shutdown_signal(shutdown.clone(), Arc::clone(shutdown_runner), ignore_hangup) {
+        Ok(fut) => Ok(tokio::spawn(fut)),
+        Err(err) => {
+            brokers.guest_credentials.shutdown().await;
+            notify_handoff_error(handoff_session, &err).await;
+            Err(err)
+        }
+    }
+}
+
+async fn unseal_and_serve(inputs: UnsealInputs) -> Result<(), ServerError> {
+    let mut handoff_session = inputs.handoff_session;
+    let (bus, tabs_changed) = ChangeHub::new();
+    let bus = Arc::new(bus);
+    let tls_enabled = inputs.sealed.tls_config.is_some();
+
+    let brokers = match build_vm_brokers(
+        inputs.local_addr,
+        tls_enabled,
+        &inputs.paths.data_dir,
+        &inputs.sealed.store,
+        inputs.sealed.guest_credentials,
+        inputs.sealed.mcp_signing_key,
+        inputs.inherited_vm_bridge,
+    ) {
+        Ok(brokers) => brokers,
+        Err(err) => {
+            notify_handoff_error(&mut handoff_session, &err).await;
+            return Err(err);
+        }
+    };
+    let vm_bridge_addr = brokers.listener.as_ref().map(VmBridgeListener::address);
+    let started_at_ms = clock::current_unix_millis();
+    let shutdown = CancellationToken::new();
+    let background_stop = shutdown.child_token();
+    let handoff_notice = CancellationToken::new();
+    let shutdown_runner = Arc::new(OnceLock::<Arc<ManagerRunner>>::new());
+    let shutdown_watcher = spawn_shutdown_watcher_or_notify(
+        &shutdown,
+        &shutdown_runner,
+        inputs.launch_mode,
+        &brokers,
+        &mut handoff_session,
+    )
+    .await?;
+    let component_rollouts = build_component_rollouts(&inputs.sealed.daemon);
+    let initialized = initialize_runtime(StartupRuntimeInputs {
+        paths: inputs.paths,
+        store: inputs.sealed.store,
+        harnesses: inputs.sealed.harnesses,
+        local_attachments: inputs.sealed.local_attachments,
+        manager_attachments: inputs.sealed.manager_attachments,
+        board_attachments: inputs.sealed.board_attachments,
+        daemon: inputs.sealed.daemon,
+        component_rollouts: Arc::clone(&component_rollouts),
         bus,
         tabs_changed,
         brokers,
-        tls_enabled: tls_config.is_some(),
+        tls_enabled,
+        handoff_notice,
+        background_stop: background_stop.clone(),
         shutdown,
         shutdown_runner,
         shutdown_watcher,
     })
-    .await?
-    else {
+    .await;
+    let Some((context, tasks, vm_bridge_handoff, hostdo_deny_handle)) = (match initialized {
+        Ok(ready) => ready,
+        Err(err) => {
+            notify_handoff_error(&mut handoff_session, &err).await;
+            return Err(err);
+        }
+    }) else {
         return Ok(());
     };
-    let control_runtime = build_control_runtime(ControlRuntimeInputs {
-        context: &context,
-        started_at_ms,
-        bind_addr: args.bind,
-        bound_addr: local_addr,
+    let lifecycle = build_serve_lifecycle(BuildServeLifecycleInputs {
+        launch_mode: inputs.launch_mode,
+        run_dir: inputs.run_dir,
+        bind_addr: inputs.bind_addr,
+        local_addr: inputs.local_addr,
         vm_bridge_addr,
-        tls_enabled: tls_config.is_some(),
-        tailscale_socket: tailscale_socket.path.clone(),
-        control_socket_path: control_socket.path().to_path_buf(),
-        log_path: run_dir.log_path(),
+        tls_enabled,
+        started_at_ms,
+        tailscale_socket: inputs.tailscale_socket.path.clone(),
+        context: &context,
+        component_rollouts: &component_rollouts,
+        background_stop,
+        control_socket: inputs.control_socket,
+        server_lock: inputs.server_lock,
+        vm_bridge_handoff,
+        hostdo_deny_handle,
+        handoff_session,
+        tasks,
     });
-    let control_server = ControlServer::spawn(control_socket, Arc::clone(&control_runtime));
     serve_and_shutdown(
-        listener,
-        local_addr,
-        tls_config,
-        tailscale_socket,
+        inputs.listener,
+        inputs.local_addr,
+        inputs.sealed.tls_config,
+        inputs.tailscale_socket,
         &context,
-        status,
-        ServeLifecycle {
-            launch_mode,
-            control_runtime,
-            control_server,
-            server_lock,
-            tasks,
-        },
+        inputs.sealed.status,
+        lifecycle,
     )
     .await
 }
 
+struct BuildServeLifecycleInputs<'a> {
+    launch_mode: LaunchMode,
+    run_dir: ServerRunDirectory,
+    bind_addr: SocketAddr,
+    local_addr: SocketAddr,
+    vm_bridge_addr: Option<SocketAddr>,
+    tls_enabled: bool,
+    started_at_ms: i64,
+    tailscale_socket: PathBuf,
+    context: &'a Arc<ServerContext>,
+    component_rollouts: &'a Arc<ComponentRolloutCoordinator>,
+    background_stop: CancellationToken,
+    control_socket: ControlSocket,
+    server_lock: ServerLock,
+    vm_bridge_handoff: Option<TcpListenerHandoff>,
+    hostdo_deny_handle: Arc<Mutex<Option<task::JoinHandle<()>>>>,
+    handoff_session: Option<HandoffChildSession>,
+    tasks: BackgroundTasks,
+}
+
+fn build_serve_lifecycle(inputs: BuildServeLifecycleInputs<'_>) -> ServeLifecycle {
+    let server_lock = Arc::new(StdMutex::new(Some(inputs.server_lock)));
+    let detached_for_handoff = Arc::new(StdMutex::new(false));
+    let (http_handoff, http_handoff_rx) = TcpListenerHandoff::pair();
+    let (control_handoff, control_handoff_rx) = ControlListenerHandoff::pair();
+    let handoff_handler: Arc<dyn HandoffHandler> = Arc::new(ServerHandoffCoordinator::new(
+        ServerHandoffCoordinatorConfig {
+            run_dir: inputs.run_dir.clone(),
+            bind_addr: inputs.bind_addr,
+            bound_addr: inputs.local_addr,
+            vm_bridge_addr: inputs.vm_bridge_addr,
+            tls_enabled: inputs.tls_enabled,
+            context: Arc::clone(inputs.context),
+            background_stop: inputs.background_stop,
+            http_handoff,
+            vm_bridge_handoff: inputs.vm_bridge_handoff,
+            control_handoff,
+            server_lock: Arc::clone(&server_lock),
+            hostdo_deny_handle: Arc::clone(&inputs.hostdo_deny_handle),
+            detached_for_handoff: Arc::clone(&detached_for_handoff),
+        },
+    ));
+    let control_runtime = build_control_runtime(ControlRuntimeInputs {
+        context: inputs.context,
+        component_rollouts: inputs.component_rollouts,
+        handoff_handler,
+        started_at_ms: inputs.started_at_ms,
+        bind_addr: inputs.bind_addr,
+        bound_addr: inputs.local_addr,
+        vm_bridge_addr: inputs.vm_bridge_addr,
+        tls_enabled: inputs.tls_enabled,
+        tailscale_socket: inputs.tailscale_socket,
+        control_socket_path: inputs.control_socket.path().to_path_buf(),
+        log_path: inputs.run_dir.log_path(),
+    });
+    let control_server = ControlServer::spawn_with_handoff(
+        inputs.control_socket,
+        Arc::clone(&control_runtime),
+        control_handoff_rx,
+    );
+    ServeLifecycle {
+        launch_mode: inputs.launch_mode,
+        control_runtime,
+        control_server,
+        server_lock,
+        http_handoff_rx,
+        hostdo_deny_handle: inputs.hostdo_deny_handle,
+        detached_for_handoff,
+        handoff_session: inputs.handoff_session,
+        tasks: inputs.tasks,
+    }
+}
+
 struct ControlRuntimeInputs<'a> {
     context: &'a Arc<ServerContext>,
+    component_rollouts: &'a Arc<ComponentRolloutCoordinator>,
+    handoff_handler: Arc<dyn HandoffHandler>,
     started_at_ms: i64,
     bind_addr: SocketAddr,
     bound_addr: SocketAddr,
@@ -365,12 +812,14 @@ struct ControlRuntimeInputs<'a> {
 fn build_control_runtime(inputs: ControlRuntimeInputs<'_>) -> Arc<ControlRuntime> {
     let manager_runner_for_stop = Arc::clone(&inputs.context.manager_runner);
     let daemon_for_status = Arc::clone(&inputs.context.daemon);
+    let rollouts_for_status = Arc::clone(inputs.component_rollouts);
     Arc::new(ControlRuntime::new(ControlRuntimeConfig {
         pid: process::id(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         web_assets_hash: assets::web_assets_hash().to_owned(),
         components: beamshift_server::build_info::component_versions(),
         running_daemon_hash: Some(Arc::new(move || daemon_for_status.daemon_build_hash())),
+        component_rollouts: Some(Arc::new(move || rollouts_for_status.reports())),
         boot_id: inputs.context.boot_id.clone(),
         started_at_ms: inputs.started_at_ms,
         bind_addr: inputs.bind_addr,
@@ -386,6 +835,7 @@ fn build_control_runtime(inputs: ControlRuntimeInputs<'_>) -> Arc<ControlRuntime
         on_stop: Some(Arc::new(move || {
             manager_runner_for_stop.begin_detach_for_shutdown();
         })),
+        handoff_handler: Some(inputs.handoff_handler),
     }))
 }
 
@@ -393,63 +843,70 @@ struct StartupRuntimeInputs {
     paths: RuntimePaths,
     store: Arc<SqliteStore>,
     harnesses: Arc<HarnessPolicy>,
+    local_attachments: Arc<LocalAttachmentStore>,
+    manager_attachments: Arc<ManagerAttachmentStore>,
+    board_attachments: Arc<BoardAttachmentStore>,
+    daemon: Arc<DaemonClient>,
+    component_rollouts: Arc<ComponentRolloutCoordinator>,
     bus: Arc<ChangeHub>,
     tabs_changed: DeferSignal,
     brokers: VmBrokers,
     tls_enabled: bool,
+    handoff_notice: CancellationToken,
+    background_stop: CancellationToken,
     shutdown: CancellationToken,
     shutdown_runner: Arc<OnceLock<Arc<ManagerRunner>>>,
     shutdown_watcher: task::JoinHandle<()>,
 }
 
+type InitializedRuntime = (
+    Arc<ServerContext>,
+    BackgroundTasks,
+    Option<TcpListenerHandoff>,
+    Arc<Mutex<Option<task::JoinHandle<()>>>>,
+);
+
 async fn initialize_runtime(
     inputs: StartupRuntimeInputs,
-) -> Result<Option<(Arc<ServerContext>, BackgroundTasks)>, ServerError> {
-    let StartupRuntimeInputs {
-        paths,
-        store,
-        harnesses,
-        bus,
-        tabs_changed,
-        brokers,
-        tls_enabled,
-        shutdown,
-        shutdown_runner,
-        shutdown_watcher,
-    } = inputs;
+) -> Result<Option<InitializedRuntime>, ServerError> {
     let boot_id = Uuid::new_v4().to_string();
     let ConnectedRuntimeDaemon {
         state: connected,
         daemon_event_relay,
         shutdown_watcher,
-    } = connect_runtime_daemon(
-        &paths,
-        &boot_id,
-        &store,
-        &bus,
-        &brokers,
-        &shutdown,
-        shutdown_watcher,
-    )
+    } = attach_runtime_daemon(AttachDaemonInputs {
+        boot_id: &boot_id,
+        daemon: inputs.daemon,
+        component_rollouts: &inputs.component_rollouts,
+        local_attachments: inputs.local_attachments,
+        manager_attachments: inputs.manager_attachments,
+        board_attachments: inputs.board_attachments,
+        store: &inputs.store,
+        bus: &inputs.bus,
+        brokers: &inputs.brokers,
+        background_stop: &inputs.background_stop,
+        shutdown: &inputs.shutdown,
+        shutdown_watcher: inputs.shutdown_watcher,
+    })
     .await?;
     let host_command_tasks = TaskTracker::new();
     let dashboard = Arc::new(DashboardHub::new());
-    dashboard.start_background_vitals(&shutdown);
+    dashboard.start_background_vitals(&inputs.background_stop);
     let schedule_notify = Arc::new(Notify::new());
     let board_notify = Arc::new(Notify::new());
     let Some((manager_runtime, daemon_event_relay, shutdown_watcher)) = init_manager_or_cleanup(
         ManagerStartupInputs {
-            data_dir: paths.data_dir.clone(),
-            toolchain: paths.toolchain,
-            store: &store,
-            harnesses: &harnesses,
-            bus: &bus,
-            brokers: &brokers,
+            data_dir: inputs.paths.data_dir.clone(),
+            toolchain: inputs.paths.toolchain,
+            store: &inputs.store,
+            harnesses: &inputs.harnesses,
+            bus: &inputs.bus,
+            brokers: &inputs.brokers,
             dashboard: &dashboard,
             schedule_notify: &schedule_notify,
             board_notify: &board_notify,
-            shutdown: &shutdown,
-            shutdown_runner: &shutdown_runner,
+            shutdown: &inputs.background_stop,
+            shutdown_runner: &inputs.shutdown_runner,
         },
         daemon_event_relay,
         shutdown_watcher,
@@ -460,34 +917,44 @@ async fn initialize_runtime(
     };
     let (context, manager_tasks, vm_bridge_listener) =
         build_server_context(ServerContextBuildInputs {
-            data_dir: paths.data_dir,
-            fonts_dir: paths.fonts_dir,
-            store,
-            harnesses,
+            data_dir: inputs.paths.data_dir,
+            fonts_dir: inputs.paths.fonts_dir,
+            store: inputs.store,
+            harnesses: inputs.harnesses,
             connected,
             host_command_tasks: host_command_tasks.clone(),
-            bus,
+            bus: inputs.bus,
             schedule_notify,
             board_notify,
-            brokers,
+            brokers: inputs.brokers,
             manager_runtime,
             dashboard,
-            tls_enabled,
+            tls_enabled: inputs.tls_enabled,
             boot_id,
-            shutdown,
+            handoff_notice: inputs.handoff_notice,
+            shutdown: inputs.shutdown,
         });
-    let tasks = start_background_tasks(
+    let hostdo_deny_handle = Arc::new(Mutex::new(Some(manager_tasks.hostdo_deny)));
+    let (tasks, vm_bridge_handoff) = start_background_tasks(
         &context,
         BackgroundTaskInputs {
             daemon_event_relay,
-            tabs_changed,
-            manager_tasks,
+            tabs_changed: inputs.tabs_changed,
+            manager_pressure_evictor: manager_tasks.pressure_evictor,
+            manager_runner_loop: manager_tasks.runner_loop,
             vm_bridge_listener,
+            component_rollouts: inputs.component_rollouts,
+            background_stop: inputs.background_stop,
             shutdown_watcher,
             host_command_tasks,
         },
     );
-    Ok(Some((context, tasks)))
+    Ok(Some((
+        context,
+        tasks,
+        vm_bridge_handoff,
+        hostdo_deny_handle,
+    )))
 }
 
 struct ServerContextBuildInputs {
@@ -505,6 +972,7 @@ struct ServerContextBuildInputs {
     dashboard: Arc<DashboardHub>,
     tls_enabled: bool,
     boot_id: String,
+    handoff_notice: CancellationToken,
     shutdown: CancellationToken,
 }
 
@@ -555,6 +1023,7 @@ fn build_server_context(
         fonts: FontAssetCache::new(inputs.fonts_dir),
         tls_enabled: inputs.tls_enabled,
         boot_id: inputs.boot_id,
+        handoff_notice: inputs.handoff_notice,
         shutdown: inputs.shutdown,
     });
     (context, manager_tasks, vm_bridge_listener)
@@ -576,24 +1045,39 @@ struct ConnectedRuntimeDaemon {
     shutdown_watcher: task::JoinHandle<()>,
 }
 
-async fn connect_runtime_daemon(
-    paths: &RuntimePaths,
-    boot_id: &str,
-    store: &Arc<SqliteStore>,
-    bus: &Arc<ChangeHub>,
-    brokers: &VmBrokers,
-    shutdown: &CancellationToken,
+struct AttachDaemonInputs<'a> {
+    boot_id: &'a str,
+    daemon: Arc<DaemonClient>,
+    component_rollouts: &'a Arc<ComponentRolloutCoordinator>,
+    local_attachments: Arc<LocalAttachmentStore>,
+    manager_attachments: Arc<ManagerAttachmentStore>,
+    board_attachments: Arc<BoardAttachmentStore>,
+    store: &'a Arc<SqliteStore>,
+    bus: &'a Arc<ChangeHub>,
+    brokers: &'a VmBrokers,
+    background_stop: &'a CancellationToken,
+    shutdown: &'a CancellationToken,
     shutdown_watcher: task::JoinHandle<()>,
+}
+
+async fn attach_runtime_daemon(
+    inputs: AttachDaemonInputs<'_>,
 ) -> Result<ConnectedRuntimeDaemon, ServerError> {
+    let AttachDaemonInputs {
+        boot_id,
+        daemon,
+        component_rollouts,
+        local_attachments,
+        manager_attachments,
+        board_attachments,
+        store,
+        bus,
+        brokers,
+        background_stop,
+        shutdown,
+        shutdown_watcher,
+    } = inputs;
     let scratch_cleanup = Arc::new(ScratchCleanup::new(Arc::clone(store)));
-    let (local_attachments, manager_attachments, board_attachments, shutdown_watcher) =
-        open_attachments_or_cancel(
-            &paths.data_dir,
-            &brokers.guest_credentials,
-            shutdown,
-            shutdown_watcher,
-        )
-        .await?;
     manager_attachments
         .reconcile_startup(DEFAULT_STAGED_ATTACHMENT_TTL)
         .await;
@@ -602,6 +1086,7 @@ async fn connect_runtime_daemon(
         .await;
     let opening_tabs = Arc::new(OpeningTabs::default());
     let host_command_conclusions = Arc::new(Mutex::new(()));
+    let rollouts_for_events = Arc::clone(component_rollouts);
     let daemon_handler = DaemonEventHandler::new(DaemonEventHandlerConfig {
         server_id: boot_id.to_owned(),
         store: Arc::clone(store),
@@ -613,17 +1098,19 @@ async fn connect_runtime_daemon(
         opening_tabs: Arc::clone(&opening_tabs),
         bus: Arc::clone(bus),
         host_command_conclusions: Arc::clone(&host_command_conclusions),
+        on_rollout_check: Some(Arc::new(move || rollouts_for_events.notify_check())),
     });
-    let (daemon, daemon_event_relay, shutdown_watcher) = connect_daemon_or_cancel(
-        paths.data_dir.clone(),
-        paths.daemon_bin.clone(),
-        paths.toolchain.clone(),
-        daemon_handler,
-        &brokers.guest_credentials,
-        shutdown,
-        shutdown_watcher,
-    )
-    .await?;
+    let events = match daemon_handler.attach(&daemon).await {
+        Ok(events) => events,
+        Err(err) => {
+            shutdown.cancel();
+            brokers.guest_credentials.shutdown().await;
+            join_background_task(shutdown_watcher, "shutdown signal watcher").await;
+            return Err(ServerError::Daemon(err));
+        }
+    };
+    let daemon_event_relay =
+        tokio::spawn(daemon_handler.run(Arc::clone(&daemon), events, background_stop.clone()));
     Ok(ConnectedRuntimeDaemon {
         state: ConnectedDaemonState {
             daemon,
@@ -637,70 +1124,6 @@ async fn connect_runtime_daemon(
         daemon_event_relay,
         shutdown_watcher,
     })
-}
-
-type ConnectedDaemon = (
-    Arc<DaemonClient>,
-    task::JoinHandle<()>,
-    task::JoinHandle<()>,
-);
-
-async fn open_attachments_or_cancel(
-    data_dir: &Path,
-    guest_credentials: &GuestCredentials,
-    shutdown: &CancellationToken,
-    shutdown_watcher: task::JoinHandle<()>,
-) -> Result<
-    (
-        Arc<LocalAttachmentStore>,
-        Arc<ManagerAttachmentStore>,
-        Arc<BoardAttachmentStore>,
-        task::JoinHandle<()>,
-    ),
-    ServerError,
-> {
-    let opened = LocalAttachmentStore::open(data_dir.join("uploads"))
-        .map_err(ServerError::Attachments)
-        .and_then(|local| {
-            ManagerAttachmentStore::open_under_data_dir(data_dir)
-                .map_err(ServerError::ManagerAttachments)
-                .and_then(|manager| {
-                    BoardAttachmentStore::open_under_data_dir(data_dir)
-                        .map_err(ServerError::BoardAttachments)
-                        .map(|board| (Arc::new(local), Arc::new(manager), Arc::new(board)))
-                })
-        });
-    match opened {
-        Ok((local, manager, board)) => Ok((local, manager, board, shutdown_watcher)),
-        Err(err) => {
-            shutdown.cancel();
-            guest_credentials.shutdown().await;
-            join_background_task(shutdown_watcher, "shutdown signal watcher").await;
-            Err(err)
-        }
-    }
-}
-
-async fn connect_daemon_or_cancel(
-    data_dir: PathBuf,
-    daemon_bin: PathBuf,
-    toolchain: VmToolchain,
-    handler: DaemonEventHandler,
-    guest_credentials: &GuestCredentials,
-    shutdown: &CancellationToken,
-    shutdown_watcher: task::JoinHandle<()>,
-) -> Result<ConnectedDaemon, ServerError> {
-    let connecting =
-        DaemonClient::connect_or_spawn(data_dir, daemon_bin, vm_toolchain_wire(toolchain));
-    match connect_daemon(connecting, handler, shutdown.clone()).await {
-        Ok((daemon, relay)) => Ok((daemon, relay, shutdown_watcher)),
-        Err(err) => {
-            shutdown.cancel();
-            guest_credentials.shutdown().await;
-            join_background_task(shutdown_watcher, "shutdown signal watcher").await;
-            Err(err)
-        }
-    }
 }
 
 struct ManagerStartupInputs<'a> {
@@ -773,8 +1196,11 @@ async fn cleanup_interrupted_startup(
 struct BackgroundTaskInputs {
     daemon_event_relay: task::JoinHandle<()>,
     tabs_changed: DeferSignal,
-    manager_tasks: ManagerBackgroundTasks,
+    manager_pressure_evictor: task::JoinHandle<()>,
+    manager_runner_loop: task::JoinHandle<()>,
     vm_bridge_listener: Option<VmBridgeListener>,
+    component_rollouts: Arc<ComponentRolloutCoordinator>,
+    background_stop: CancellationToken,
     shutdown_watcher: task::JoinHandle<()>,
     host_command_tasks: TaskTracker,
 }
@@ -782,10 +1208,11 @@ struct BackgroundTaskInputs {
 fn start_background_tasks(
     context: &Arc<ServerContext>,
     inputs: BackgroundTaskInputs,
-) -> BackgroundTasks {
+) -> (BackgroundTasks, Option<TcpListenerHandoff>) {
     context
         .dashboard
         .start_snapshot_maintainer(Arc::clone(context));
+    let bg_stop = inputs.background_stop;
     let shutdown = context.shutdown.clone();
     let change_bridge = spawn_change_bridge(
         &context.store,
@@ -793,9 +1220,10 @@ fn start_background_tasks(
         &context.voice,
         Arc::clone(&context.session_sockets),
         Arc::clone(&context.bus),
-        shutdown.clone(),
+        bg_stop.clone(),
     );
-    let voice_reaper = context.voice.spawn_idle_reaper(shutdown.clone());
+    let voice_reaper = context.voice.spawn_idle_reaper(bg_stop.clone());
+    let component_rollout_loop = inputs.component_rollouts.spawn(bg_stop.clone());
     let scheduler_loop = Scheduler::new(SchedulerConfig {
         store: Arc::clone(&context.store),
         harnesses: Arc::clone(&context.harnesses),
@@ -803,7 +1231,7 @@ fn start_background_tasks(
         manager_runner: Arc::clone(&context.manager_runner),
         bus: Arc::clone(&context.bus),
         schedule_notify: Arc::clone(&context.schedule_notify),
-        shutdown: shutdown.clone(),
+        shutdown: bg_stop.clone(),
         clock: Arc::new(SystemScheduleClock),
     })
     .spawn();
@@ -812,7 +1240,7 @@ fn start_background_tasks(
         manager_runner: Arc::clone(&context.manager_runner),
         bus: Arc::clone(&context.bus),
         board_notify: Arc::clone(&context.board_notify),
-        shutdown: shutdown.clone(),
+        shutdown: bg_stop.clone(),
         debounce: Duration::from_millis(board_events_api::DEFAULT_DEBOUNCE_MS),
     })
     .spawn();
@@ -821,23 +1249,28 @@ fn start_background_tasks(
     let staged_attachment_reaper = spawn_staged_attachment_reaper(
         Arc::clone(&context.manager_attachments),
         Arc::clone(&context.board_attachments),
-        shutdown.clone(),
+        bg_stop,
     );
-    BackgroundTasks {
+    let (vm_bridge_server, vm_bridge_handoff) = match inputs.vm_bridge_listener {
+        Some(bridge) => {
+            let (server, handoff) = bridge.spawn_with_handoff(Arc::clone(context), shutdown);
+            (Some(server), Some(handoff))
+        }
+        None => (None, None),
+    };
+    let tasks = BackgroundTasks {
         daemon_event_relay: inputs.daemon_event_relay,
         change_bridge,
         voice_reaper,
+        component_rollout_loop,
         scheduler_loop,
         board_notifier_loop,
         subagent_notification_loop,
         title_generator_loop,
         staged_attachment_reaper,
-        manager_hostdo_deny: inputs.manager_tasks.hostdo_deny,
-        manager_pressure_evictor: inputs.manager_tasks.pressure_evictor,
-        manager_runner_loop: inputs.manager_tasks.runner_loop,
-        vm_bridge_server: inputs
-            .vm_bridge_listener
-            .map(|bridge| bridge.spawn(Arc::clone(context), shutdown)),
+        manager_pressure_evictor: inputs.manager_pressure_evictor,
+        manager_runner_loop: inputs.manager_runner_loop,
+        vm_bridge_server,
         startup_catalog_refresh: spawn_initial_catalog_refresh(
             &context.store,
             &context.harnesses,
@@ -845,7 +1278,8 @@ fn start_background_tasks(
         ),
         shutdown_watcher: inputs.shutdown_watcher,
         host_command_tasks: inputs.host_command_tasks,
-    }
+    };
+    (tasks, vm_bridge_handoff)
 }
 
 struct ManagerBackgroundTasks {
@@ -976,7 +1410,11 @@ struct ServeLifecycle {
     launch_mode: LaunchMode,
     control_runtime: Arc<ControlRuntime>,
     control_server: task::JoinHandle<()>,
-    server_lock: ServerLock,
+    server_lock: Arc<StdMutex<Option<ServerLock>>>,
+    http_handoff_rx: TcpListenerHandoffReceiver,
+    hostdo_deny_handle: Arc<Mutex<Option<task::JoinHandle<()>>>>,
+    detached_for_handoff: Arc<StdMutex<bool>>,
+    handoff_session: Option<HandoffChildSession>,
     tasks: BackgroundTasks,
 }
 
@@ -994,46 +1432,86 @@ async fn serve_and_shutdown(
         control_runtime,
         control_server,
         server_lock,
+        http_handoff_rx,
+        hostdo_deny_handle,
+        detached_for_handoff,
+        mut handoff_session,
         tasks,
     } = lifecycle;
     let router = build_router(Arc::clone(context));
     log_server_listening(local_addr, tls_config.is_some(), &context.store, status);
-    if launch_mode == LaunchMode::DaemonChild {
-        let ready = control_runtime.build_ready().await;
-        if let Err(err) = write_readiness_announcement(&ready) {
-            context.manager_runner.begin_detach_for_shutdown();
-            context.shutdown.cancel();
-            shutdown_background_tasks(context, tasks, control_server).await;
-            drop(server_lock);
-            return Err(ServerError::DaemonLaunch(err));
-        }
-    }
-    let serve_result = serve_router(
+    let serve_task = tokio::spawn(serve_router(
         listener,
         tls_config,
         tailscale_socket,
         Arc::clone(&context.host_tls),
         router,
         context.shutdown.clone(),
-    )
-    .await;
+        http_handoff_rx,
+    ));
+    task::yield_now().await;
+
+    if let Some(mut session) = handoff_session.take() {
+        if let Err(err) = session.send_active(process::id()).await {
+            context.manager_runner.begin_detach_for_shutdown();
+            context.shutdown.cancel();
+            join_background_task(serve_task, "HTTP server").await;
+            shutdown_background_tasks(
+                context,
+                tasks,
+                control_server,
+                hostdo_deny_handle,
+                &detached_for_handoff,
+            )
+            .await;
+            drop(lock_unpoison(&server_lock).take());
+            return Err(ServerError::Handoff(err));
+        }
+        drop(session);
+    } else if launch_mode == LaunchMode::DaemonChild {
+        let ready = control_runtime.build_ready().await;
+        if let Err(err) = write_readiness_announcement(&ready) {
+            context.manager_runner.begin_detach_for_shutdown();
+            context.shutdown.cancel();
+            join_background_task(serve_task, "HTTP server").await;
+            shutdown_background_tasks(
+                context,
+                tasks,
+                control_server,
+                hostdo_deny_handle,
+                &detached_for_handoff,
+            )
+            .await;
+            drop(lock_unpoison(&server_lock).take());
+            return Err(ServerError::DaemonLaunch(err));
+        }
+    }
+
+    join_background_task(serve_task, "HTTP server").await;
     context.manager_runner.begin_detach_for_shutdown();
     context.shutdown.cancel();
-    shutdown_background_tasks(context, tasks, control_server).await;
-    drop(server_lock);
-    serve_result
+    shutdown_background_tasks(
+        context,
+        tasks,
+        control_server,
+        hostdo_deny_handle,
+        &detached_for_handoff,
+    )
+    .await;
+    drop(lock_unpoison(&server_lock).take());
+    Ok(())
 }
 
 struct BackgroundTasks {
     daemon_event_relay: task::JoinHandle<()>,
     change_bridge: task::JoinHandle<()>,
     voice_reaper: task::JoinHandle<()>,
+    component_rollout_loop: task::JoinHandle<()>,
     scheduler_loop: task::JoinHandle<()>,
     board_notifier_loop: task::JoinHandle<()>,
     subagent_notification_loop: task::JoinHandle<()>,
     title_generator_loop: task::JoinHandle<()>,
     staged_attachment_reaper: task::JoinHandle<()>,
-    manager_hostdo_deny: task::JoinHandle<()>,
     manager_pressure_evictor: task::JoinHandle<()>,
     manager_runner_loop: task::JoinHandle<()>,
     vm_bridge_server: Option<task::JoinHandle<()>>,
@@ -1046,9 +1524,12 @@ async fn shutdown_background_tasks(
     context: &ServerContext,
     tasks: BackgroundTasks,
     control_server: task::JoinHandle<()>,
+    hostdo_deny_handle: Arc<Mutex<Option<task::JoinHandle<()>>>>,
+    detached_for_handoff: &StdMutex<bool>,
 ) {
     join_background_task(control_server, "control socket server").await;
     context.clipboard.clear_pending();
+    join_background_task(tasks.component_rollout_loop, "component rollout loop").await;
     join_background_task(tasks.scheduler_loop, "scheduler loop").await;
     join_background_task(tasks.board_notifier_loop, "board notifier loop").await;
     join_background_task(
@@ -1063,16 +1544,21 @@ async fn shutdown_background_tasks(
     )
     .await;
     context.title_generator.shutdown().await;
-    context.manager_runner.detach_for_shutdown().await;
-    context.manager_vms.detach_for_shutdown().await;
-    context.agentd.shutdown();
+    let already_detached = *lock_unpoison(detached_for_handoff);
+    if !already_detached {
+        context.manager_runner.detach_for_shutdown().await;
+        context.manager_vms.detach_for_shutdown().await;
+        context.agentd.shutdown();
+    }
     context.dashboard.shutdown().await;
     context.vm_files.shutdown().await;
     join_background_task(tasks.daemon_event_relay, "terminal daemon event").await;
     join_background_task(tasks.change_bridge, "change bridge").await;
     join_background_task(tasks.voice_reaper, "voice recognizer reaper").await;
     join_background_task(tasks.manager_runner_loop, "manager runner loop").await;
-    join_background_task(tasks.manager_hostdo_deny, "manager hostdo deny socket").await;
+    if let Some(manager_hostdo_deny) = hostdo_deny_handle.lock().await.take() {
+        join_background_task(manager_hostdo_deny, "manager hostdo deny socket").await;
+    }
     join_background_task(
         tasks.manager_pressure_evictor,
         "manager VM memory pressure evictor",
@@ -1186,17 +1672,6 @@ async fn drain_task_tracker(tracker: TaskTracker, name: &'static str) {
     tracker.wait().await;
 }
 
-async fn connect_daemon(
-    connecting: impl Future<Output = Result<DaemonClient, DaemonClientError>>,
-    handler: DaemonEventHandler,
-    shutdown: CancellationToken,
-) -> Result<(Arc<DaemonClient>, task::JoinHandle<()>), ServerError> {
-    let daemon = Arc::new(connecting.await.map_err(ServerError::Daemon)?);
-    let events = handler.attach(&daemon).await.map_err(ServerError::Daemon)?;
-    let relay = tokio::spawn(handler.run(Arc::clone(&daemon), events, shutdown));
-    Ok((daemon, relay))
-}
-
 fn spawn_change_bridge(
     store: &Arc<SqliteStore>,
     tabs_changed: DeferSignal,
@@ -1229,18 +1704,25 @@ async fn serve_router(
     host_tls: Arc<tls::TailscaleTlsState>,
     router: Router,
     shutdown: CancellationToken,
-) -> Result<(), ServerError> {
+    handoff_rx: TcpListenerHandoffReceiver,
+) {
     match tls_config {
         Some(config) => {
             let tailscale =
                 tls::TailscaleTlsResolver::new(tailscale_socket, host_tls, shutdown.clone());
-            tls::serve(listener, config, tailscale, router, shutdown).await;
-            Ok(())
+            tls::serve_with_handoff(
+                listener,
+                config,
+                tailscale,
+                router,
+                shutdown,
+                Some(handoff_rx),
+            )
+            .await;
         }
-        None => axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await
-            .map_err(|source| ServerError::Serve { source }),
+        None => {
+            serve_http_with_handoff(listener, router, shutdown, Some(handoff_rx), "http").await;
+        }
     }
 }
 
@@ -1258,25 +1740,17 @@ struct VmBrokers {
     listener: Option<VmBridgeListener>,
 }
 
-async fn init_vm_brokers(
+fn build_vm_brokers(
     local_addr: SocketAddr,
     tls_enabled: bool,
     data_dir: &Path,
     store: &Arc<SqliteStore>,
+    guest_credentials: Arc<GuestCredentials>,
+    mcp_signing_key: McpSigningKey,
+    inherited_vm_bridge: Option<StdTcpListener>,
 ) -> Result<VmBrokers, ServerError> {
-    let (bridge_urls, listener) = resolve_vm_bridge_urls(local_addr, tls_enabled, data_dir)?;
-    let guest_credentials = Arc::new(
-        GuestCredentials::start(data_dir.join("guest-credentials"))
-            .await
-            .map_err(ServerError::GuestCredentials)?,
-    );
-    let mcp_signing_key = match load_or_create_signing_key(data_dir) {
-        Ok(key) => key,
-        Err(err) => {
-            guest_credentials.shutdown().await;
-            return Err(ServerError::McpAuth(err));
-        }
-    };
+    let (bridge_urls, listener) =
+        resolve_vm_bridge_urls(local_addr, tls_enabled, data_dir, inherited_vm_bridge)?;
     let credentials_handle = guest_credentials.handle();
     let clipboard = Arc::new(ClipboardBroker::new(
         bridge_urls.clipboard_base,
@@ -1300,6 +1774,7 @@ fn resolve_vm_bridge_urls(
     local_addr: SocketAddr,
     tls_enabled: bool,
     data_dir: &Path,
+    inherited_vm_bridge: Option<StdTcpListener>,
 ) -> Result<(VmBridgeUrls, Option<VmBridgeListener>), ServerError> {
     let clipboard_override = env_non_empty("BEAMSHIFT_CLIPBOARD_BASE_URL");
     let mcp_override = env_non_empty("BEAMSHIFT_MCP_URL");
@@ -1307,8 +1782,15 @@ fn resolve_vm_bridge_urls(
     let needs_default_bridge =
         clipboard_override.is_none() || mcp_override.is_none() || agentd_override.is_none();
     let vm_bridge_listener = if needs_default_bridge && tls_enabled {
-        Some(VmBridgeListener::bind(data_dir).map_err(ServerError::VmBridge)?)
+        let listener = match inherited_vm_bridge {
+            Some(std_listener) => {
+                VmBridgeListener::from_std_listener(std_listener).map_err(ServerError::VmBridge)?
+            }
+            None => VmBridgeListener::bind(data_dir).map_err(ServerError::VmBridge)?,
+        };
+        Some(listener)
     } else {
+        drop(inherited_vm_bridge);
         None
     };
     let port = vm_bridge_listener
@@ -1488,5 +1970,65 @@ mod cli_tests {
     fn foreground_and_daemon_child_conflict() {
         let parsed = Args::try_parse_from(["beamshift-server", "--foreground", "--daemon-child"]);
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn hidden_handoff_socket_flag_selects_handoff_child_mode() -> Result<(), Box<dyn Error>> {
+        let args = Args::try_parse_from([
+            "beamshift-server",
+            "--handoff-socket",
+            "/tmp/beamshift-handoff.sock",
+        ])?;
+        assert_eq!(args.launch_mode(), LaunchMode::HandoffChild);
+        assert!(
+            Args::try_parse_from([
+                "beamshift-server",
+                "--foreground",
+                "--handoff-socket",
+                "/tmp/a.sock"
+            ])
+            .is_err()
+        );
+        assert!(
+            Args::try_parse_from([
+                "beamshift-server",
+                "--daemon-child",
+                "--handoff-socket",
+                "/tmp/a.sock"
+            ])
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn listener_reuse_matches_omitted_ephemeral_and_exact_bind_addresses() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let old_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let old_bound = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41_234);
+        assert!(super::can_reuse_inherited_http_listener(
+            None, old_bind, old_bound
+        ));
+        assert!(super::can_reuse_inherited_http_listener(
+            Some(old_bind),
+            old_bind,
+            old_bound
+        ));
+        assert!(super::can_reuse_inherited_http_listener(
+            Some(old_bound),
+            old_bind,
+            old_bound
+        ));
+        assert!(!super::can_reuse_inherited_http_listener(
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9999)),
+            old_bind,
+            old_bound
+        ));
+        assert!(!super::can_reuse_inherited_http_listener(
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+            old_bind,
+            old_bound
+        ));
     }
 }

@@ -686,7 +686,7 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             let revs = handle.controller.borrow().revs;
             revs.bump_topic(topic);
         }
-        ServerMessage::Pong { .. } | ServerMessage::Unknown => {}
+        ServerMessage::Pong { .. } | ServerMessage::ServerRestarting | ServerMessage::Unknown => {}
     }
 }
 

@@ -22,6 +22,14 @@ pub(crate) struct RuntimeTabs {
 }
 
 impl RuntimeTabs {
+    pub(crate) fn opening_count(&self) -> usize {
+        self.opening_ids.len()
+    }
+
+    pub(crate) fn mark_shutting_down(&mut self) {
+        self.shutting_down = true;
+    }
+
     pub(crate) fn begin_shutdown(&mut self) -> Vec<(TabId, Arc<SessionHandle>)> {
         self.shutting_down = true;
         self.sessions

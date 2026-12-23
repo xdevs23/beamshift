@@ -59,6 +59,7 @@ use crate::draft_sync::{
     merge_source_into_target_server_draft_bg, persist_server_draft_bg, quotes_to_dtos,
 };
 use crate::git_panel::{GitPanelCtx, bind_coding_session_git_context};
+use crate::harness_auth::HarnessAuthCtx;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote,
@@ -425,6 +426,7 @@ struct ActionCtx {
     local_refresh: ReadSignal<u64>,
     set_local_refresh: WriteSignal<u64>,
     consent: Option<HarnessConsentCtx>,
+    harness_auth: Option<HarnessAuthCtx>,
     show_toast: Callback<(String, bool)>,
 }
 
@@ -572,6 +574,7 @@ struct ActionCtxParts {
     local_refresh: ReadSignal<u64>,
     set_local_refresh: WriteSignal<u64>,
     consent: Option<HarnessConsentCtx>,
+    harness_auth: Option<HarnessAuthCtx>,
 }
 
 fn resolve_initial_session_state(
@@ -647,6 +650,7 @@ impl ActionCtx {
         let (stopping, set_stopping) = signal(false);
 
         let consent = use_context::<HarnessConsentCtx>();
+        let harness_auth = use_context::<HarnessAuthCtx>();
         let materializer =
             use_context::<ManagerMaterializerCtx>().unwrap_or_else(ManagerMaterializerCtx::new);
         let initial_pid = project_id.get_untracked();
@@ -721,6 +725,7 @@ impl ActionCtx {
             local_refresh,
             set_local_refresh,
             consent,
+            harness_auth,
         });
         ctx.wire_effects(
             dictation,
@@ -812,6 +817,7 @@ impl ActionCtx {
             local_refresh: parts.local_refresh,
             set_local_refresh: parts.set_local_refresh,
             consent: parts.consent,
+            harness_auth: parts.harness_auth,
             show_toast: init.show_toast,
         }
     }
@@ -5787,7 +5793,16 @@ fn handle_send_error(
         && !origin_deleted
         && !ctx.sending_targets.is_disposed()
         && !ctx.consent.is_some_and(|consent_ctx| {
-            consent_ctx.handle_consent_required_error(err, origin.requested_harness, None)
+            consent_ctx.handle_consent_required_error(err, origin.requested_harness.clone(), None)
+        })
+        && !ctx.harness_auth.is_some_and(|auth_ctx| {
+            let model_hint = ctx
+                .model
+                .model_id
+                .try_get_untracked()
+                .filter(|id| !id.is_empty());
+            let retry_cb = build_send_auth_retry_callback(ctx, &origin);
+            auth_ctx.handle_auth_required_error(err, model_hint, Some(retry_cb))
         })
     {
         match error_display {
@@ -5801,6 +5816,66 @@ fn handle_send_error(
             }
         }
     }
+}
+
+fn build_send_auth_retry_callback(ctx: &ActionCtx, origin: &SendOrigin<'_>) -> Callback<()> {
+    let retry_ctx = *ctx;
+    let retry_pid = origin.project_id.to_owned();
+    let retry_thread = origin.thread;
+    let retry_epoch = origin.epoch;
+    Callback::new(move |()| {
+        let live_pid = retry_ctx.thread.project_id.try_get_untracked();
+        let live_epoch = retry_ctx.thread_epoch.try_get_untracked();
+        if live_pid.as_deref() != Some(retry_pid.as_str()) || live_epoch != Some(retry_epoch) {
+            retry_ctx
+                .show_toast
+                .run((String::from("Signed in."), false));
+            return;
+        }
+        let draft = retry_ctx
+            .composer
+            .draft_text
+            .try_get_untracked()
+            .unwrap_or_default();
+        let quotes = retry_ctx
+            .composer
+            .quotes
+            .try_get_untracked()
+            .unwrap_or_default();
+        let target_conv_id = retry_ctx
+            .thread
+            .active_conversation
+            .try_get_untracked()
+            .flatten()
+            .map(|conv| conv.id);
+        if let Some(parsed) = parse_slash_command_input(&draft) {
+            dispatch_slash_command_from_composer(
+                &retry_ctx,
+                retry_pid.clone(),
+                retry_thread,
+                retry_epoch,
+                target_conv_id,
+                draft,
+                parsed,
+            );
+        } else if !draft.trim().is_empty()
+            || !quotes.is_empty()
+            || retry_ctx.composer.attachments.has_ready_untracked()
+        {
+            dispatch_message_from_composer(
+                &retry_ctx,
+                retry_pid.clone(),
+                retry_thread,
+                retry_epoch,
+                target_conv_id,
+                ComposerMessageInput {
+                    draft,
+                    quotes,
+                    delivery_mode: MessageDeliveryMode::Queue,
+                },
+            );
+        }
+    })
 }
 
 fn restore_failed_send_into_materialized(

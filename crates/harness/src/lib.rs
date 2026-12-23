@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod attachments;
+mod auth;
 mod child_io;
 mod commands;
 mod descriptor;
@@ -17,6 +18,10 @@ pub use attachments::{
     EncodedImageAttachment, LocalImageAttachment, MAX_INLINE_IMAGE_BYTES,
     PreparedLocalTurnAttachments, PreparedTurnAttachments, compose_turn_text,
     compose_turn_text_from_references, prepare_turn_attachments, prepare_turn_local_images,
+};
+pub use auth::{
+    AuthCommandOutput, HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus,
+    owned_login_args, run_auth_check_command,
 };
 pub use beamshift_contracts::{
     HarnessId, InvalidHarnessId, MAX_HARNESS_ID_LEN, ReasoningEffortLevel,

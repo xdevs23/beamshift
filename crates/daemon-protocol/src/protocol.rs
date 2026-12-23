@@ -12,7 +12,7 @@ use std::error::Error;
 use std::fmt;
 use std::path::PathBuf;
 
-use beamshift_contracts::{ClipboardOp, TermServerMessage};
+use beamshift_contracts::{ClipboardOp, HarnessId, TermServerMessage};
 use serde::{Deserialize, Serialize};
 
 pub use capabilities::{DaemonCapabilities, DaemonCapability};
@@ -293,6 +293,7 @@ pub struct TabMetaWire {
 pub enum TabOwnerWire {
     Project { project_id: String },
     Scratch { name: String, dir: PathBuf },
+    HostLogin { harness: HarnessId },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +326,13 @@ pub enum LaunchSpecWire {
     LocalShell {
         project_id: String,
         project_path: String,
+        label: String,
+    },
+    HostCommand {
+        owner: TabOwnerWire,
+        program: PathBuf,
+        args: Vec<String>,
+        workdir: String,
         label: String,
     },
 }

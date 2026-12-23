@@ -224,6 +224,7 @@ pub async fn create_file_share_link(
                     && session.allows_project(Permission::ProjectShellLocal, project_id)
             }
             (TabOwner::Scratch(_), _) => session.allows_untargeted(Permission::HostScratchUse),
+            (TabOwner::HostLogin { .. }, _) => false,
         };
         if !authorized {
             return share_error_response(
@@ -648,6 +649,7 @@ async fn resolve_local_tab_allowed_roots(
                 roots.push(session.dir.clone());
             }
         }
+        TabOwner::HostLogin { .. } => {}
     }
     Ok(roots)
 }
@@ -675,14 +677,7 @@ fn confine_file_to_roots(
 }
 
 fn share_error_response(status: StatusCode, code: &'static str, message: &'static str) -> Response {
-    (
-        status,
-        Json(ApiErrorResponse {
-            code: String::from(code),
-            message: String::from(message),
-        }),
-    )
-        .into_response()
+    (status, Json(ApiErrorResponse::new(code, message))).into_response()
 }
 
 pub(crate) fn generate_token() -> Result<String, getrandom::Error> {

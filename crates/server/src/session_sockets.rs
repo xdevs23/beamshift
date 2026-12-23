@@ -55,6 +55,10 @@ impl SocketPermissionCheck {
                 owner: TabOwner::Scratch(_),
                 ..
             } => effective.allows_untargeted(Permission::HostScratchUse),
+            Self::Tab {
+                owner: TabOwner::HostLogin { .. },
+                ..
+            } => effective.allows_untargeted(Permission::HostHarnessesManage),
             Self::Dictate {
                 project_id,
                 scope_kind,

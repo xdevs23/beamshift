@@ -41,6 +41,8 @@ mod fs_browse;
 mod git_repos;
 mod guest_credentials;
 mod handoff_coordinator;
+mod harness_auth;
+mod harness_auth_api;
 mod harness_consent_api;
 mod harness_policy;
 mod headless_sessions_api;

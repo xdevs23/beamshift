@@ -82,6 +82,9 @@ impl AuthenticatedSession {
                 self.require_project(Permission::ProjectVmUse, project_id)
             }
             (TabOwner::Scratch(_), _) => self.require_untargeted(Permission::HostScratchUse),
+            (TabOwner::HostLogin { .. }, _) => {
+                self.require_untargeted(Permission::HostHarnessesManage)
+            }
         }
     }
 
@@ -95,6 +98,9 @@ impl AuthenticatedSession {
                 self.allows_project(Permission::ProjectVmRead, project_id)
             }
             (TabOwner::Scratch(_), _) => self.allows_untargeted(Permission::HostScratchUse),
+            (TabOwner::HostLogin { .. }, _) => {
+                self.allows_untargeted(Permission::HostHarnessesManage)
+            }
         }
     }
 }
@@ -288,10 +294,10 @@ fn is_https_request(headers: &HeaderMap) -> bool {
 pub(crate) fn unauthorized_json_response() -> Response {
     let mut response = (
         StatusCode::UNAUTHORIZED,
-        Json(ApiErrorResponse {
-            code: String::from("unauthorized"),
-            message: String::from("Authentication required."),
-        }),
+        Json(ApiErrorResponse::new(
+            "unauthorized",
+            "Authentication required.",
+        )),
     )
         .into_response();
     let _cc = response

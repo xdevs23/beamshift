@@ -4,6 +4,8 @@ use std::error::Error;
 use std::fmt;
 use std::path::PathBuf;
 
+use beamshift_contracts::HarnessId;
+
 use crate::project::ProjectId;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -87,6 +89,7 @@ pub struct ScratchSession {
 pub enum TabOwner {
     Project(ProjectId),
     Scratch(ScratchSession),
+    HostLogin { harness: HarnessId },
 }
 
 impl TabOwner {
@@ -94,15 +97,23 @@ impl TabOwner {
     pub const fn project_id(&self) -> Option<&ProjectId> {
         match self {
             Self::Project(project_id) => Some(project_id),
-            Self::Scratch(_) => None,
+            Self::Scratch(_) | Self::HostLogin { .. } => None,
         }
     }
 
     #[must_use]
     pub const fn scratch(&self) -> Option<&ScratchSession> {
         match self {
-            Self::Project(_) => None,
+            Self::Project(_) | Self::HostLogin { .. } => None,
             Self::Scratch(session) => Some(session),
+        }
+    }
+
+    #[must_use]
+    pub const fn host_login_harness(&self) -> Option<&HarnessId> {
+        match self {
+            Self::HostLogin { harness } => Some(harness),
+            Self::Project(_) | Self::Scratch(_) => None,
         }
     }
 }
@@ -138,6 +149,13 @@ pub enum LaunchSpec {
     LocalShell {
         project_id: ProjectId,
         project_path: String,
+        label: String,
+    },
+    HostCommand {
+        owner: TabOwner,
+        program: PathBuf,
+        args: Vec<String>,
+        workdir: String,
         label: String,
     },
 }

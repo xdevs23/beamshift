@@ -10,10 +10,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_confined_fs::{paths_equivalent_with_resolved, resolve_existing_path};
 use beamshift_contracts::{
-    ApiErrorResponse, CreateDirectoryRequest, CreateDirectoryResponse, CreateProjectRequest,
-    FsBrowseResponse, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
-    ProjectSourceKindWire, ScratchSummary, StopVmResponse, TabKindWire, TabOwnerWire, TabStateWire,
-    TabSummary, UpdateProjectRequest, VmCatalogResponse,
+    ApiErrorDetails, ApiErrorResponse, CreateDirectoryRequest, CreateDirectoryResponse,
+    CreateProjectRequest, FsBrowseResponse, HarnessAuthRequiredDetails, OpenScratchTabRequest,
+    OpenTabRequest, OpenTabResponse, ProjectRecord, ProjectSourceKindWire, ScratchSummary,
+    StopVmResponse, TabKindWire, TabOwnerWire, TabStateWire, TabSummary, UpdateProjectRequest,
+    VmCatalogResponse,
 };
 use beamshift_core::access::Permission;
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
@@ -85,6 +86,7 @@ pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    details: Option<Box<ApiErrorDetails>>,
 }
 
 impl ApiError {
@@ -93,6 +95,7 @@ impl ApiError {
             status: StatusCode::BAD_REQUEST,
             code,
             message: message.into(),
+            details: None,
         }
     }
 
@@ -101,6 +104,7 @@ impl ApiError {
             status: StatusCode::NOT_FOUND,
             code,
             message: message.into(),
+            details: None,
         }
     }
 
@@ -109,6 +113,7 @@ impl ApiError {
             status: StatusCode::FORBIDDEN,
             code,
             message: message.into(),
+            details: None,
         }
     }
 
@@ -117,6 +122,19 @@ impl ApiError {
             status: StatusCode::CONFLICT,
             code,
             message: message.into(),
+            details: None,
+        }
+    }
+
+    pub(crate) fn harness_auth_required(
+        message: impl Into<String>,
+        details: HarnessAuthRequiredDetails,
+    ) -> Self {
+        Self {
+            status: StatusCode::PRECONDITION_REQUIRED,
+            code: "harness_auth_required",
+            message: message.into(),
+            details: Some(Box::new(ApiErrorDetails::HarnessAuthRequired(details))),
         }
     }
 
@@ -125,6 +143,7 @@ impl ApiError {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code,
             message: message.into(),
+            details: None,
         }
     }
 
@@ -133,6 +152,7 @@ impl ApiError {
             status: StatusCode::BAD_GATEWAY,
             code,
             message: message.into(),
+            details: None,
         }
     }
 
@@ -141,6 +161,7 @@ impl ApiError {
             status: StatusCode::GATEWAY_TIMEOUT,
             code,
             message: message.into(),
+            details: None,
         }
     }
 
@@ -149,6 +170,7 @@ impl ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code: "internal_error",
             message: message.into(),
+            details: None,
         }
     }
 
@@ -277,6 +299,7 @@ impl IntoResponse for ApiError {
             Json(ApiErrorResponse {
                 code,
                 message: self.message,
+                details: self.details.map(|boxed| *boxed),
             }),
         )
             .into_response()
@@ -877,6 +900,7 @@ pub async fn open_tab(
             )
             .await?;
             let size = clamp_terminal_size(cols, rows)?;
+            let can_run_host_login = session.allows_untargeted(Permission::HostHarnessesManage);
             let policy = McpAccessPolicy::bound(
                 session.session.role_id,
                 Some(session.session.link_id),
@@ -896,6 +920,7 @@ pub async fn open_tab(
                 },
                 size,
                 Some(policy),
+                can_run_host_login,
             )
             .await?;
             Ok(open_tab_response(StatusCode::CREATED, opened))
@@ -918,7 +943,7 @@ pub async fn open_tab(
                     vm_id: trimmed.clone(),
                     label: short_vm_label(&trimmed),
                 };
-                let open = open_reserved_project_tab(&context, spec, size, Some(&policy));
+                let open = open_reserved_project_tab(&context, spec, size, Some(&policy), false);
                 let result = open_vm_attach_tab_once(&context, trimmed, Some(pid), open).await;
                 drop(lifecycle_guard);
                 result
@@ -946,6 +971,7 @@ pub async fn open_tab(
                 },
                 size,
                 None,
+                false,
             )
             .await?;
             Ok(open_tab_response(StatusCode::CREATED, opened))
@@ -974,6 +1000,7 @@ async fn launch_project_tab(
     worktree: SessionWorktreeOptions,
     size: TerminalSize,
     policy: Option<McpAccessPolicy>,
+    can_run_host_login: bool,
 ) -> Result<TabMeta, ApiError> {
     complete_detached(async move {
         let lifecycle_guard = context.project_lifecycle_lock.lock().await;
@@ -994,7 +1021,9 @@ async fn launch_project_tab(
                 label: beamshift_core::host_shell::host_shell_name(),
             },
         };
-        let opened = open_reserved_project_tab(&context, spec, size, policy.as_ref()).await;
+        let opened =
+            open_reserved_project_tab(&context, spec, size, policy.as_ref(), can_run_host_login)
+                .await;
         if opened.is_err()
             && let Some(rollback) = resolved.worktree_rollback
         {
@@ -1095,7 +1124,9 @@ pub async fn open_scratch_tab(
             )
             .await?;
             let size = clamp_terminal_size(cols, rows)?;
-            let opened = launch_scratch_tab(context, normalized, label, size).await?;
+            let can_run_host_login = session.allows_untargeted(Permission::HostHarnessesManage);
+            let opened =
+                launch_scratch_tab(context, normalized, label, size, can_run_host_login).await?;
             Ok(open_tab_response(StatusCode::CREATED, opened))
         }
         OpenScratchTabRequest::Attach { vm_id, cols, rows } => {
@@ -1179,6 +1210,7 @@ pub async fn close_tab(
     let scope = match &tab.owner {
         TabOwner::Project(project_id) => ChangeScope::Project(project_id.clone()),
         TabOwner::Scratch(_) => ChangeScope::Scratch,
+        TabOwner::HostLogin { .. } => ChangeScope::HostHarnesses,
     };
     context
         .bus
@@ -1332,7 +1364,7 @@ async fn resolve_daemon_vm_owner(
     task::spawn_blocking(move || -> Result<VmOwnerResolution, ApiError> {
         if let Some(project_id) = vm_owners.iter().find_map(|owner| match owner {
             TabOwner::Project(pid) => Some(pid.clone()),
-            TabOwner::Scratch(_) => None,
+            TabOwner::Scratch(_) | TabOwner::HostLogin { .. } => None,
         }) {
             return Ok(VmOwnerResolution::Project(project_id));
         }
@@ -1470,7 +1502,7 @@ async fn attach_scratch_vm(
         vm_id,
         label,
     };
-    open_terminal_tab(context, spec, size, None).await
+    open_terminal_tab(context, spec, size, None, false).await
 }
 
 fn find_vm_scratch_dir(
@@ -1486,7 +1518,7 @@ fn find_vm_scratch_dir(
     }
     let tab_scratch_dir = vm_owners.into_iter().find_map(|owner| match owner {
         TabOwner::Scratch(session) => Some(session.dir),
-        TabOwner::Project(_) => None,
+        TabOwner::Project(_) | TabOwner::HostLogin { .. } => None,
     });
     tab_scratch_dir.or_else(|| {
         vms::find_running_vm(vm_id, project_roots)
@@ -1591,6 +1623,7 @@ fn tab_to_summary(tab: TabMeta) -> TabSummary {
         },
         TabOwner::Scratch(session) => scratch::summarize_scratch_session(&session)
             .map_or(TabOwnerWire::Unknown, TabOwnerWire::Scratch),
+        TabOwner::HostLogin { harness } => TabOwnerWire::HostLogin { harness },
     };
     TabSummary {
         id: tab.id.into_inner(),

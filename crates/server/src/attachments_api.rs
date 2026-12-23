@@ -112,10 +112,7 @@ impl IntoResponse for AttachmentError {
     fn into_response(self) -> Response {
         (
             self.status(),
-            Json(ApiErrorResponse {
-                code: self.code().to_owned(),
-                message: self.message().to_owned(),
-            }),
+            Json(ApiErrorResponse::new(self.code(), self.message())),
         )
             .into_response()
     }

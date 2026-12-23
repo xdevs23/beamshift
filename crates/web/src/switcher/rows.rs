@@ -217,6 +217,21 @@ pub fn SessionRow(ctx: SwitcherCtx, entry: SessionEntry, fit: RowFit) -> impl In
             }
             .into_any(),
         ),
+        SessionPlace::HostLogin { harness } => (
+            view! { <ScratchTile size=TileSize::Regular /> }.into_any(),
+            format!("Open host login terminal for {harness}"),
+            view! {
+                <span class="flex items-center gap-1.5 min-w-0">
+                    <span class=dot aria-hidden="true"></span>
+                    <span class="text-[13.5px] leading-[18px] font-medium text-text-strong truncate">{label.clone()}</span>
+                    <Uptime uptime=uptime />
+                </span>
+                <span class="font-mono text-[11px] leading-[15px] text-text-muted truncate">
+                    {format!("Host login · {harness}")}
+                </span>
+            }
+            .into_any(),
+        ),
     };
     view! {
         <button

@@ -916,6 +916,7 @@ async fn authorize_clipboard_stream(
             session.allows_project(Permission::ProjectVmUse, project_id)
         }
         TabOwner::Scratch(_) => session.allows_untargeted(Permission::HostScratchUse),
+        TabOwner::HostLogin { .. } => session.allows_untargeted(Permission::HostHarnessesManage),
     };
     if !authorized {
         return Some(ApiError::not_found("not_found", "Resource not found.").into_response());

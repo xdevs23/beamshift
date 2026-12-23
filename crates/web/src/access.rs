@@ -648,6 +648,20 @@ impl ResolvedAccess {
                     changed = true;
                 }
             }
+            WorkspaceTarget::HostLogin { .. } => {
+                if !self.can_host_harnesses_manage() {
+                    if self.can_host_dashboard_read() {
+                        next.switch_project(None);
+                    } else if let Some((project_id, stage)) =
+                        self.first_permitted_project_stage(projects)
+                    {
+                        next.enter_project_stage(project_id, stage);
+                    } else {
+                        next.switch_project(None);
+                    }
+                    changed = true;
+                }
+            }
             WorkspaceTarget::Project { id, stage, .. } => {
                 let project_id = id.clone();
                 let current_stage = *stage;

@@ -15,9 +15,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
-    ApiErrorResponse, CreateManagerConversationRequest, CreateManagerConversationResponse,
-    ForkManagerContinuationKind, ForkManagerContinuationRequest, ForkManagerConversationResponse,
-    HarnessId, ImportedSessionOriginDto, ManagerCatalogResponse, ManagerConversationDto,
+    ApiErrorDetails, ApiErrorResponse, CreateManagerConversationRequest,
+    CreateManagerConversationResponse, ForkManagerContinuationKind, ForkManagerContinuationRequest,
+    ForkManagerConversationResponse, HarnessAuthRequiredDetails, HarnessId,
+    ImportedSessionOriginDto, ManagerCatalogResponse, ManagerConversationDto,
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHistoryWindowDto,
     MessageDeliveryMode, SendManagerMessageRequest, SendManagerMessageResponse,
     SendSlashCommandRequest, SendSlashCommandResponse, SetManagerBoardNotificationsRequest,
@@ -43,7 +44,7 @@ use beamshift_core::server_draft::{
     ClearServerDraftOutcome, DraftKey, DraftScopeKind, ServerDraftStore, is_valid_draft_target_id,
 };
 use beamshift_core::worktree::{WorktreeId, WorktreeStore};
-use beamshift_harness::{COMPACT_COMMAND_NAME, normalize_slash_commands};
+use beamshift_harness::{COMPACT_COMMAND_NAME, HarnessAuthCheckTarget, normalize_slash_commands};
 use beamshift_ledger::agency::ratchet::{CursorPosition, evaluate as evaluate_ratchet};
 use beamshift_ledger::agency::{QueuedRecord, queued_state, send_admissible};
 use beamshift_store::{LedgerError, SqliteStore, StoreError};
@@ -64,6 +65,9 @@ use crate::agentd_bridge::AgentdBroker;
 use crate::api::{ApiError, require_worktree_write_if_creating};
 use crate::auth::AuthenticatedSession;
 use crate::bus::ChangeHub;
+use crate::harness_auth::{
+    HarnessAuthCheckOutcome, auth_required_message, check_harness_auth, resolve_model_provider,
+};
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_attachments::{
     ClaimedBatch, ManagerAttachmentMaterializeError, ManagerAttachmentResolveError,
@@ -140,6 +144,7 @@ pub enum ManagerApiError {
         harness: HarnessId,
         display_name: String,
     },
+    HarnessAuthRequired(Box<HarnessAuthRequiredDetails>),
     InvalidSelection(CatalogSelectionError),
     CatalogRefreshFailed,
     UnsettledForkPrefix {
@@ -281,11 +286,18 @@ impl IntoResponse for ManagerApiError {
     fn into_response(self) -> Response {
         let (status, code) = self.status_and_code();
         let message = self.message();
+        let details = match self {
+            Self::HarnessAuthRequired(details) => {
+                Some(ApiErrorDetails::HarnessAuthRequired(*details))
+            }
+            _ => None,
+        };
         (
             status,
             Json(ApiErrorResponse {
                 code: code.to_owned(),
                 message,
+                details,
             }),
         )
             .into_response()
@@ -339,6 +351,9 @@ impl ManagerApiError {
             Self::InvalidForkTarget { .. } => (StatusCode::BAD_REQUEST, "invalid_fork_target"),
             Self::HarnessConsentRequired { .. } => {
                 (StatusCode::FORBIDDEN, "harness_consent_required")
+            }
+            Self::HarnessAuthRequired(_) => {
+                (StatusCode::PRECONDITION_REQUIRED, "harness_auth_required")
             }
             Self::InvalidSelection(err) => {
                 let (status, code, _) = selection_error_details(*err);
@@ -414,6 +429,11 @@ impl ManagerApiError {
             Self::TitleGenerationFailed => {
                 String::from("Failed to generate a chat title. Please try again.")
             }
+            Self::HarnessConsentRequired {
+                harness,
+                display_name,
+            } => format!("{display_name} ({harness}) requires consent before use."),
+            Self::HarnessAuthRequired(details) => auth_required_message(details),
             _ => return None,
         })
     }
@@ -445,12 +465,6 @@ impl ManagerApiError {
             }
             Self::InvalidForkTarget { block_id } => {
                 format!("Block {block_id} is not a valid fork target.")
-            }
-            Self::HarnessConsentRequired {
-                harness,
-                display_name,
-            } => {
-                format!("{display_name} ({harness}) requires consent before use.")
             }
             Self::InvalidSelection(err) => String::from(selection_error_details(*err).2),
             Self::CatalogRefreshFailed => {
@@ -517,7 +531,9 @@ impl ManagerApiError {
             | Self::NoTitleProse
             | Self::TitleGenerationInProgress
             | Self::TitleSuperseded
-            | Self::TitleGenerationFailed => String::new(),
+            | Self::TitleGenerationFailed
+            | Self::HarnessConsentRequired { .. }
+            | Self::HarnessAuthRequired(_) => String::new(),
         }
     }
 }
@@ -1422,6 +1438,20 @@ async fn send_message_for_kind(
         return Ok((StatusCode::CREATED, Json(steered_response)));
     }
 
+    if message_text.trim().is_empty() && attachment_ids.is_empty() {
+        return Err(ManagerApiError::EmptyMessage);
+    }
+
+    ensure_cold_conversation_harness_authenticated(
+        &session,
+        &context,
+        &project_id,
+        kind,
+        conversation_id,
+        &selection,
+    )
+    .await?;
+
     let harnesses = Arc::clone(&context.harnesses);
     let manager_attachments = Arc::clone(&context.manager_attachments);
     let manager_vms = Arc::clone(&context.manager_vms);
@@ -1759,6 +1789,16 @@ async fn send_command_for_kind(
         model: payload.model,
         reasoning_effort: payload.reasoning_effort,
     };
+    ensure_cold_conversation_harness_authenticated(
+        &session,
+        &context,
+        &project_id,
+        kind,
+        conversation_id,
+        &selection,
+    )
+    .await?;
+
     let harnesses = Arc::clone(&context.harnesses);
     let manager_runner = Arc::clone(&context.manager_runner);
     let agentd = Arc::clone(&context.agentd);
@@ -2039,6 +2079,141 @@ fn commit_existing_conversation_command(
         }
     }
     Err(ManagerApiError::Conflict)
+}
+
+struct ResolvedSendAuthTarget {
+    harness: HarnessId,
+    model: Option<String>,
+    provider: Option<String>,
+}
+
+fn resolve_send_auth_target(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    project_id: &ProjectId,
+    kind: ConversationKind,
+    conversation_id: Option<i64>,
+    selection: &SelectionOverride,
+) -> Result<ResolvedSendAuthTarget, ManagerApiError> {
+    let loaded = load_allowed_catalog_models(store, harnesses)?;
+    let catalog = loaded.as_ref(harnesses);
+    validate_selection_override(&catalog, selection)?;
+    ensure_project_exists(store, project_id)?;
+
+    let (harness, model) = match conversation_id {
+        None => {
+            let cfg = manager_conversation::resolve_initial_config(
+                store, &catalog, project_id, kind, selection,
+            )
+            .map_err(ManagerApiError::from_service)?;
+            (cfg.harness, Some(cfg.model))
+        }
+        Some(raw_cid) => {
+            let conv_id = ConversationId::new(raw_cid);
+            drop(load_project_conversation_by_kind(
+                store, project_id, kind, conv_id,
+            )?);
+            let blocks = store
+                .list_blocks(conv_id)
+                .map_err(|err| ManagerApiError::from_store(&err))?;
+            let existing_config = active_conversation_config(&blocks);
+            if selection.is_present() {
+                let resolved = manager_conversation::resolve_selection_for_existing(
+                    &catalog,
+                    existing_config.as_ref(),
+                    selection,
+                )
+                .map_err(ManagerApiError::from_service)?;
+                (resolved.harness, Some(resolved.model))
+            } else if let Some(active_cfg) = existing_config.as_ref() {
+                let validated =
+                    manager_conversation::ensure_existing_config_allowed(&catalog, active_cfg)
+                        .map_err(ManagerApiError::from_service)?;
+                (validated.harness, Some(validated.model))
+            } else if let Some(session_record) = store
+                .get_manager_session(conv_id)
+                .map_err(|err| ManagerApiError::from_store(&err))?
+            {
+                manager_conversation::ensure_session_harness_usable(
+                    &catalog,
+                    &session_record.harness,
+                )
+                .map_err(ManagerApiError::from_service)?;
+                (session_record.harness, None)
+            } else {
+                let cfg = manager_conversation::resolve_initial_config(
+                    store, &catalog, project_id, kind, selection,
+                )
+                .map_err(ManagerApiError::from_service)?;
+                (cfg.harness, Some(cfg.model))
+            }
+        }
+    };
+
+    let provider = model
+        .as_deref()
+        .and_then(|model_id| resolve_model_provider(&loaded.models, &harness, model_id))
+        .map(str::to_owned);
+    Ok(ResolvedSendAuthTarget {
+        harness,
+        model,
+        provider,
+    })
+}
+
+async fn ensure_cold_conversation_harness_authenticated(
+    session: &AuthenticatedSession,
+    context: &ServerContext,
+    project_id: &ProjectId,
+    kind: ConversationKind,
+    conversation_id: Option<i64>,
+    selection: &SelectionOverride,
+) -> Result<(), ManagerApiError> {
+    if let Some(raw_cid) = conversation_id
+        && context
+            .manager_vms
+            .has_live_vm(ConversationId::new(raw_cid))
+            .await
+    {
+        return Ok(());
+    }
+    let harnesses = Arc::clone(&context.harnesses);
+    let pid = project_id.clone();
+    let sel = SelectionOverride {
+        harness: selection.harness.clone(),
+        model: selection.model.clone(),
+        reasoning_effort: selection.reasoning_effort,
+    };
+    let target = run_storage(&context.store, move |store| {
+        resolve_send_auth_target(store, &harnesses, &pid, kind, conversation_id, &sel)
+    })
+    .await?;
+    let can_run_host_login = session.allows_untargeted(Permission::HostHarnessesManage);
+    match check_harness_auth(
+        &context.harnesses,
+        context.manager_vms.toolchain(),
+        &target.harness,
+        HarnessAuthCheckTarget {
+            provider: target.provider.as_deref(),
+            model: target.model.as_deref(),
+        },
+        can_run_host_login,
+    )
+    .await
+    {
+        HarnessAuthCheckOutcome::Authenticated | HarnessAuthCheckOutcome::NotRequired => Ok(()),
+        HarnessAuthCheckOutcome::Unauthenticated(details) => {
+            Err(ManagerApiError::HarnessAuthRequired(Box::new(details)))
+        }
+        HarnessAuthCheckOutcome::Unknown { reason } => {
+            warn!(
+                harness = %target.harness,
+                %reason,
+                "could not verify harness authentication before headless VM launch; proceeding"
+            );
+            Ok(())
+        }
+    }
 }
 
 struct SendMessageInput<'a> {

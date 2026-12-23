@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,13 +11,13 @@ use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescripto
 use beamshift_harness::TerminalSessionStore;
 use beamshift_harness::{
     BoxFuture, CancelSessionPolicy, ChildProcess, CompactSupport, DriverError, DriverTurnEvent,
-    ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver,
-    HarnessEntrypoint, HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle,
-    PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
-    SteerTurnRequest, TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env,
-    compose_turn_text, format_slash_command_prompt, normalize_slash_commands,
-    pick_preferred_effort, prepare_turn_attachments, reply_oneshot, resolve_harness_program,
-    validate_advertised_command,
+    ForkSupport, HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus, HarnessCapabilities,
+    HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessManifest,
+    HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments, SessionCommand,
+    SessionStartSpec, SlashCommandRequest, StartedSession, SteerTurnRequest, TurnEventSink,
+    TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text, format_slash_command_prompt,
+    normalize_slash_commands, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
+    resolve_harness_program, validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +25,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
+use crate::auth::{PI_AUTH_SPEC, check_pi_auth, pi_login_args_for};
 #[cfg(feature = "terminal-session-import")]
 use crate::terminal_sessions::PI_TERMINAL_SESSION_STORE;
 
@@ -85,6 +86,23 @@ impl PiDriver {
 impl HarnessDriver for PiDriver {
     fn descriptor(&self) -> &'static HarnessDescriptor {
         &PI_DESCRIPTOR
+    }
+
+    fn auth_spec(&self) -> Option<HarnessAuthSpec> {
+        Some(PI_AUTH_SPEC)
+    }
+
+    fn login_args_for(&self, provider: Option<&str>) -> Vec<String> {
+        pi_login_args_for(provider)
+    }
+
+    fn check_auth_with_command<'a>(
+        &'a self,
+        program: &'a OsStr,
+        prefix_args: &'a [OsString],
+        target: HarnessAuthCheckTarget<'a>,
+    ) -> BoxFuture<'a, HarnessAuthStatus> {
+        Box::pin(check_pi_auth(program, prefix_args, target))
     }
 
     fn discover(

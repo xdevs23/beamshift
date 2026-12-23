@@ -4,18 +4,19 @@ use std::error::Error;
 use std::fmt;
 
 use beamshift_contracts::{
-    AccessLinkDto, ApiErrorResponse, BoardDraftRecord, BoardSnapshot, CheckPathsRequest,
-    CheckPathsResponse, CreateAccessLinkRequest, CreateAccessLinkResponse, CreateBoardDraftRequest,
-    CreateDirectoryRequest, CreateDirectoryResponse, CreateFileShareLinkRequest,
-    CreateManagerConversationRequest, CreateManagerConversationResponse,
-    CreateMilestoneDependencyRequest, CreateMilestoneRequest, CreateProjectRequest,
-    CreateRoleRequest, CreateScheduleRequest, CreateTaskCommentRequest, CreateTaskRelationRequest,
-    CreateTaskRequest, CreateTaskSnippetRequest, CreateWorktreeRequest, DashboardSnapshot,
-    DecideBoardDraftRequest, DecideHostCommandRequest, DeleteCustomModelRequest,
+    AccessLinkDto, ApiErrorDetails, ApiErrorResponse, BoardDraftRecord, BoardSnapshot,
+    CheckPathsRequest, CheckPathsResponse, CreateAccessLinkRequest, CreateAccessLinkResponse,
+    CreateBoardDraftRequest, CreateDirectoryRequest, CreateDirectoryResponse,
+    CreateFileShareLinkRequest, CreateManagerConversationRequest,
+    CreateManagerConversationResponse, CreateMilestoneDependencyRequest, CreateMilestoneRequest,
+    CreateProjectRequest, CreateRoleRequest, CreateScheduleRequest, CreateTaskCommentRequest,
+    CreateTaskRelationRequest, CreateTaskRequest, CreateTaskSnippetRequest, CreateWorktreeRequest,
+    DashboardSnapshot, DecideBoardDraftRequest, DecideHostCommandRequest, DeleteCustomModelRequest,
     DeleteDiscoveredModelOverrideRequest, DraftScopeKindWire, FileShareLinkResponse,
     ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
     GetServerDraftResponse, GitFileDiffResponse, GitFileGroupWire, GitStatusResponse,
-    GitSyncAction, GitSyncRequest, GitSyncResponse, HarnessConsentResponse, HarnessId,
+    GitSyncAction, GitSyncRequest, GitSyncResponse, HarnessAuthCheckRequest,
+    HarnessAuthCheckResponse, HarnessAuthRequiredDetails, HarnessConsentResponse, HarnessId,
     HeadlessSessionSummary, HealthStatus, HostCommandRecord, HostCommandSnapshotRecord,
     HostTlsStatusDto, ImportTerminalSessionRequest, ImportTerminalSessionResponse,
     ManagerBlocksPageResponse, ManagerBlocksTailResponse, ManagerCatalogResponse,
@@ -29,9 +30,9 @@ use beamshift_contracts::{
     SendManagerMessageRequest, SendManagerMessageResponse, SendSlashCommandRequest,
     SendSlashCommandResponse, ServerDraftConflictResponse, SetHarnessConsentRequest,
     SetManagerBoardNotificationsRequest, SetTitleGenerationSettingsRequest,
-    StopManagerConversationResponse, StopManagerSubagentResponse, StopVmResponse,
-    SupervisionResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
-    TaskRequestRecord, TaskSnippetRecord, TerminalSessionListResponse,
+    StartHarnessLoginRequest, StopManagerConversationResponse, StopManagerSubagentResponse,
+    StopVmResponse, SupervisionResponse, TabSummary, TaskCommentRecord, TaskRecord,
+    TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, TerminalSessionListResponse,
     TerminalSessionPreviewResponse, TitleGenerationSettingsResponse,
     TransferManagerConversationRequest, TransferManagerConversationResponse,
     UpdateAccessLinkRequest, UpdateCustomModelRequest, UpdateDiscoveredModelRequest,
@@ -60,6 +61,7 @@ pub enum ClientApiError {
         status: u16,
         code: Option<String>,
         message: String,
+        details: Option<Box<ApiErrorDetails>>,
     },
 }
 
@@ -103,6 +105,21 @@ impl ClientApiError {
                 ..
             } if *status == expected_status && code == expected_code
         )
+    }
+
+    #[must_use]
+    pub fn harness_auth_required_details(&self) -> Option<&HarnessAuthRequiredDetails> {
+        match self {
+            Self::Server {
+                code: Some(code),
+                details: Some(boxed),
+                ..
+            } if code == "harness_auth_required" => match boxed.as_ref() {
+                ApiErrorDetails::HarnessAuthRequired(details) => Some(details),
+                ApiErrorDetails::Unknown(_) => None,
+            },
+            _ => None,
+        }
     }
 }
 
@@ -795,6 +812,7 @@ pub async fn check_url_exists(url: &str) -> Result<bool, ClientApiError> {
         status,
         code: None,
         message: format!("Request failed with status {status}."),
+        details: None,
     })
 }
 
@@ -1198,17 +1216,37 @@ async fn read_text(response: &Response) -> Result<String, ClientApiError> {
     value.as_string().ok_or(ClientApiError::InvalidResponse)
 }
 
+pub async fn check_harness_auth(
+    harness: &HarnessId,
+    payload: &HarnessAuthCheckRequest,
+) -> Result<HarnessAuthCheckResponse, ClientApiError> {
+    let encoded = encode_path_segment(harness.as_str());
+    let url = format!("/api/harnesses/{encoded}/auth/check");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn start_harness_login(
+    harness: &HarnessId,
+    payload: &StartHarnessLoginRequest,
+) -> Result<OpenTabResponse, ClientApiError> {
+    let encoded = encode_path_segment(harness.as_str());
+    let url = format!("/api/harnesses/{encoded}/auth/login");
+    receive_json("POST", &url, payload).await
+}
+
 pub(crate) fn parse_server_error(status: u16, body: &str) -> ClientApiError {
     match serde_json::from_str::<ApiErrorResponse>(body) {
         Ok(err) => ClientApiError::Server {
             status,
             code: (!err.code.is_empty()).then_some(err.code),
             message: err.message,
+            details: err.details.map(Box::new),
         },
         Err(_) => ClientApiError::Server {
             status,
             code: None,
             message: format!("Request failed with status {status}."),
+            details: None,
         },
     }
 }

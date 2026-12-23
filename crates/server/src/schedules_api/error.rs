@@ -319,13 +319,6 @@ impl IntoResponse for SchedulesApiError {
     fn into_response(self) -> Response {
         let (status, code) = self.status_and_code();
         let message = self.to_string();
-        (
-            status,
-            Json(ApiErrorResponse {
-                code: code.to_owned(),
-                message,
-            }),
-        )
-            .into_response()
+        (status, Json(ApiErrorResponse::new(code, message))).into_response()
     }
 }

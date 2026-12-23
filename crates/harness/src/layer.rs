@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 #[cfg(feature = "terminal-session-import")]
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use beamshift_contracts::{HarnessId, InvalidHarnessId, SlashCommandDescriptor};
 use beamshift_registry::{DuplicateRegistration, LayerRegistry, Registry};
 use futures_util::future::join_all;
 
+use crate::auth::{HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus};
 use crate::descriptor::HarnessDescriptor;
 use crate::driver::{HarnessDriver, HarnessModel};
 use crate::manifest::HarnessManifest;
@@ -146,6 +148,34 @@ impl HarnessLayer {
             .values()
             .map(|driver| driver.descriptor())
             .collect()
+    }
+
+    #[must_use]
+    pub fn auth_spec(&self, id: &HarnessId) -> Option<HarnessAuthSpec> {
+        self.get(id).and_then(|driver| driver.auth_spec())
+    }
+
+    #[must_use]
+    pub fn login_args_for(&self, id: &HarnessId, provider: Option<&str>) -> Vec<String> {
+        self.get(id)
+            .map_or_else(Vec::new, |driver| driver.login_args_for(provider))
+    }
+
+    pub async fn check_auth_with_command(
+        &self,
+        id: &HarnessId,
+        program: &OsStr,
+        prefix_args: &[OsString],
+        target: HarnessAuthCheckTarget<'_>,
+    ) -> HarnessAuthStatus {
+        let Some(driver) = self.get(id) else {
+            return HarnessAuthStatus::Unknown {
+                reason: format!("unsupported harness: {id}"),
+            };
+        };
+        driver
+            .check_auth_with_command(program, prefix_args, target)
+            .await
     }
 
     #[cfg(feature = "terminal-session-import")]

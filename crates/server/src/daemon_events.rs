@@ -58,6 +58,7 @@ fn scope_for_tab_owner(owner: &TabOwner) -> ChangeScope {
     match owner {
         TabOwner::Project(project_id) => ChangeScope::Project(project_id.clone()),
         TabOwner::Scratch(_) => ChangeScope::Scratch,
+        TabOwner::HostLogin { .. } => ChangeScope::HostHarnesses,
     }
 }
 

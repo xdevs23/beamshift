@@ -4,11 +4,12 @@ use std::error::Error;
 use std::fmt;
 use std::path::PathBuf;
 
-use beamshift_contracts::HarnessId;
+use beamshift_contracts::{HarnessAuthRequiredDetails, HarnessId};
 use beamshift_store::StoreError;
 use tokio::task;
 
 use crate::agentd_bridge::AgentdBridgeError;
+use crate::harness_auth::auth_required_message;
 use crate::manager_catalog::CatalogSelectionError;
 use crate::manager_vm::ManagerVmLeaseError;
 
@@ -63,6 +64,7 @@ pub enum ManagerRunnerError {
         harness: HarnessId,
         display_name: String,
     },
+    HarnessAuthRequired(Box<HarnessAuthRequiredDetails>),
     AppendBlocks {
         source: StoreError,
     },
@@ -159,6 +161,9 @@ impl fmt::Display for ManagerRunnerError {
                     "{display_name} ({harness}) requires consent before running. Enable it in Harness access.",
                 )
             }
+            Self::HarnessAuthRequired(details) => {
+                formatter.write_str(&auth_required_message(details))
+            }
             Self::BlockingTask { operation, source } => {
                 write!(formatter, "Manager {operation} task failed: {source}")
             }
@@ -228,6 +233,7 @@ impl Error for ManagerRunnerError {
             | Self::CodingWorktreeMissing
             | Self::UnknownHarness { .. }
             | Self::HarnessConsentRequired { .. }
+            | Self::HarnessAuthRequired(_)
             | Self::InvalidPathEncoding { .. }
             | Self::InvalidAttachmentName { .. }
             | Self::UnseededSlashCommand

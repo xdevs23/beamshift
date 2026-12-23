@@ -28,6 +28,7 @@ pub enum ChangeScope {
     Projects,
     Project(ProjectId),
     Scratch,
+    HostHarnesses,
     HostCommands,
     HostDashboard,
     HostNetwork,

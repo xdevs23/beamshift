@@ -466,6 +466,20 @@ impl PtyRuntime {
                 cmd.env("COLORTERM", "truecolor");
                 Ok((cmd, shell_name))
             }
+            LaunchSpec::HostCommand {
+                program,
+                args,
+                workdir,
+                label,
+                ..
+            } => {
+                let mut cmd = CommandBuilder::new(program);
+                cmd.args(args);
+                cmd.cwd(workdir);
+                cmd.env("TERM", "xterm-256color");
+                cmd.env("COLORTERM", "truecolor");
+                Ok((cmd, label.clone()))
+            }
         }
     }
     fn prepare_clipboard_command(
@@ -1162,6 +1176,26 @@ fn build_initial_meta(spec: LaunchSpec, id: TabId, created_at: i64) -> (TabMeta,
                 entrypoint: None,
                 vm_id: None,
                 workdir: Some(project_path),
+                title: None,
+                state: TabState::Running,
+                created_at,
+            },
+            None,
+        ),
+        LaunchSpec::HostCommand {
+            owner,
+            workdir,
+            label,
+            ..
+        } => (
+            TabMeta {
+                id,
+                owner,
+                kind: TabKind::Local,
+                label,
+                entrypoint: None,
+                vm_id: None,
+                workdir: Some(workdir),
                 title: None,
                 state: TabState::Running,
                 created_at,

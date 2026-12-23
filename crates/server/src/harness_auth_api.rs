@@ -1,0 +1,951 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use beamshift_contracts::{
+    HarnessAuthCheckRequest, HarnessAuthCheckResponse, HarnessId, OpenTabResponse,
+    StartHarnessLoginRequest,
+};
+use beamshift_core::access::Permission;
+use beamshift_core::terminal::{LaunchSpec, TabOwner, TerminalSize};
+use beamshift_harness::HarnessAuthCheckTarget;
+use tokio::task;
+
+use crate::api::ApiError;
+use crate::auth::AuthenticatedSession;
+use crate::harness_auth::{
+    build_host_login_command, check_harness_auth, outcome_to_check_response,
+    validate_login_provider,
+};
+use crate::routes::ServerContext;
+use crate::tab_launch::open_terminal_tab;
+
+const DEFAULT_LOGIN_COLS: u16 = 120;
+const DEFAULT_LOGIN_ROWS: u16 = 34;
+
+pub async fn check_auth(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path(raw_harness): Path<String>,
+    payload: Option<Json<HarnessAuthCheckRequest>>,
+) -> Result<Json<HarnessAuthCheckResponse>, ApiError> {
+    let harness = parse_registered_harness(&context, &raw_harness)?;
+    ensure_harness_consent_allowed(&context, &harness).await?;
+
+    let request = payload.map(|Json(body)| body).unwrap_or_default();
+    let provider = validate_login_provider(request.provider.as_deref())?;
+    let model = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let can_run_host_login = session.allows_untargeted(Permission::HostHarnessesManage);
+    let toolchain = context.manager_vms.toolchain();
+    let outcome = check_harness_auth(
+        &context.harnesses,
+        toolchain,
+        &harness,
+        HarnessAuthCheckTarget {
+            provider: provider.as_deref(),
+            model: model.as_deref(),
+        },
+        can_run_host_login,
+    )
+    .await;
+    Ok(Json(outcome_to_check_response(
+        &context.harnesses,
+        toolchain,
+        &harness,
+        provider.as_deref(),
+        can_run_host_login,
+        outcome,
+    )))
+}
+
+pub async fn start_host_login(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path(raw_harness): Path<String>,
+    Json(payload): Json<StartHarnessLoginRequest>,
+) -> Result<(StatusCode, Json<OpenTabResponse>), ApiError> {
+    session.require_untargeted(Permission::HostHarnessesManage)?;
+    let harness = parse_registered_harness(&context, &raw_harness)?;
+    ensure_harness_consent_allowed(&context, &harness).await?;
+
+    let provider = validate_login_provider(payload.provider.as_deref())?;
+    let (program, args) = build_host_login_command(
+        &context.harnesses,
+        context.manager_vms.toolchain(),
+        &harness,
+        provider.as_deref(),
+    )?;
+    let size = clamp_login_size(payload.cols, payload.rows)?;
+    let workdir = std::env::var("HOME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| String::from("/tmp"));
+    let display_name = context.harnesses.display_name(&harness);
+    let label = match provider.as_deref() {
+        Some(provider_name) => format!("{display_name} login ({provider_name})"),
+        None => format!("{display_name} login"),
+    };
+    let spec = LaunchSpec::HostCommand {
+        owner: TabOwner::HostLogin { harness },
+        program,
+        args,
+        workdir,
+        label,
+    };
+    let opened = open_terminal_tab(context, spec, size, None, true).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(OpenTabResponse {
+            id: opened.id.into_inner(),
+        }),
+    ))
+}
+
+fn parse_registered_harness(
+    context: &ServerContext,
+    raw_harness: &str,
+) -> Result<HarnessId, ApiError> {
+    let harness = HarnessId::parse(raw_harness.trim())
+        .map_err(|_| ApiError::bad_request("unknown_harness", "Unknown harness."))?;
+    if !context.harnesses.is_registered(&harness) {
+        return Err(ApiError::bad_request("unknown_harness", "Unknown harness."));
+    }
+    Ok(harness)
+}
+
+async fn ensure_harness_consent_allowed(
+    context: &ServerContext,
+    harness: &HarnessId,
+) -> Result<(), ApiError> {
+    if !context.harnesses.is_nonfree(harness) {
+        return Ok(());
+    }
+    let store = Arc::clone(&context.store);
+    let harnesses = Arc::clone(&context.harnesses);
+    let target = harness.clone();
+    let allowed = task::spawn_blocking(move || harnesses.is_harness_allowed(&store, &target))
+        .await
+        .map_err(|_| ApiError::internal("storage task failed"))?
+        .map_err(ApiError::from_store)?;
+    if !allowed {
+        return Err(ApiError::forbidden(
+            "harness_consent_required",
+            format!(
+                "{} requires consent before launching",
+                context.harnesses.display_name(harness)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn clamp_login_size(cols: u16, rows: u16) -> Result<TerminalSize, ApiError> {
+    TerminalSize::new(cols.clamp(2, 500), rows.clamp(2, 200))
+        .or_else(|| TerminalSize::new(DEFAULT_LOGIN_COLS, DEFAULT_LOGIN_ROWS))
+        .ok_or_else(|| ApiError::bad_request("invalid_size", "Invalid terminal dimensions."))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::error::Error;
+    use std::ffi::{OsStr, OsString};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use axum::Json;
+    use axum::body::to_bytes;
+    use axum::extract::{Path as AxumPath, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use beamshift_contracts::{
+        ApiErrorDetails, ApiErrorResponse, HarnessAuthCheckRequest, HarnessAuthStateWire,
+        HarnessId, MessageDeliveryMode, OpenTabRequest, ReasoningEffortLevel,
+        SendManagerMessageRequest, StartHarnessLoginRequest,
+    };
+    use beamshift_core::access::AccessStore;
+    use beamshift_core::ledger::{LedgerStore, ReasoningEffort};
+    use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
+    use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+    use beamshift_daemon_protocol::client::DaemonClient;
+    use beamshift_daemon_protocol::frame::{FrameReader, FrameWriter};
+    use beamshift_daemon_protocol::protocol::{
+        ClientHello, DaemonCapabilities, LaunchSpecWire, RpcRequest, RpcResponse, TabKindWire,
+        TabMetaWire, TabOwnerWire, TabStateWire, VmToolchainWire,
+    };
+    use beamshift_daemon_protocol::run_dir::RunDirectory;
+    use beamshift_harness::{
+        BoxFuture, CancelSessionPolicy, CompactSupport, DriverError, ForkSupport,
+        HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus, HarnessCapabilities,
+        HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessLayer,
+        HarnessManifest, HarnessManifestEntry, ImagePromptSupport, SessionStartSpec,
+        StartedSession, TurnEventSink,
+    };
+    use beamshift_isolated_vm::VmToolchain;
+    use beamshift_registry::Registry;
+    use beamshift_store::SqliteStore;
+    use beamshift_voice::VoiceRuntime;
+    use tokio::net::UnixListener;
+    use tokio::sync::{Mutex, Notify, watch};
+    use tokio_util::sync::CancellationToken;
+    use tokio_util::task::TaskTracker;
+    use uuid::Uuid;
+
+    use super::{check_auth, start_host_login};
+    use crate::agentd_bridge::AgentdBroker;
+    use crate::api::open_tab;
+    use crate::auth_test_support::{owner_session, session_for_role};
+    use crate::board_attachments::BoardAttachmentStore;
+    use crate::bus::ChangeHub;
+    use crate::clipboard::ClipboardBroker;
+    use crate::dashboard::DashboardHub;
+    use crate::file_share::FileShareBroker;
+    use crate::guest_credentials::GuestCredentials;
+    use crate::harness_policy::HarnessPolicy;
+    use crate::local_attachments::LocalAttachmentStore;
+    use crate::manager_api::send_message;
+    use crate::manager_attachments::ManagerAttachmentStore;
+    use crate::manager_runner::{ManagerRunner, ManagerRunnerConfig};
+    use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
+    use crate::mcp_auth::{McpTokenBroker, load_or_create_signing_key};
+    use crate::opening_tabs::OpeningTabs;
+    use crate::routes::ServerContext;
+    use crate::scratch_cleanup::ScratchCleanup;
+    use crate::session_git::SessionGitSyncLocks;
+    use crate::session_sockets::ActiveSessionSockets;
+    use crate::subagent_manager::{SubagentManager, SubagentManagerConfig};
+    use crate::title_generator::{AgentdTitleDeriver, TitleGenerator, TitleGeneratorConfig};
+    use crate::vm_files::VmFileBroker;
+
+    const AUTH_CC_ENTRYPOINTS: &[HarnessEntrypoint] = &[HarnessEntrypoint {
+        id: "cc",
+        label: "Claude Code",
+        flag: "--entrypoint cc",
+        package_name: None,
+    }];
+
+    const AUTH_CC_DESC: HarnessDescriptor = HarnessDescriptor {
+        id: "cc",
+        display_name: "Claude Code",
+        short_label: "CC",
+        vendor: Some("Anthropic"),
+        package_name: "claude-code",
+        binary_name: "claude",
+        mcp_config_env_var: None,
+        mcp_schema_path_prefix: None,
+        terminal_entrypoints: AUTH_CC_ENTRYPOINTS,
+        accent_css_var: "--brand",
+        sort_order: 20,
+        capabilities: HarnessCapabilities {
+            fork: ForkSupport::Unsupported,
+            compact: CompactSupport::Unsupported,
+            native_session_resume: false,
+            image_prompt_support: ImagePromptSupport::Unsupported,
+            loads_guest_vm_prompt_natively: false,
+            supports_mid_turn_steer: false,
+            cancel_session_policy: CancelSessionPolicy::KeepSession,
+        },
+    };
+
+    struct AuthStubDriver {
+        status: Arc<StdMutex<HarnessAuthStatus>>,
+        checks: Arc<AtomicUsize>,
+    }
+
+    impl HarnessDriver for AuthStubDriver {
+        fn descriptor(&self) -> &'static HarnessDescriptor {
+            &AUTH_CC_DESC
+        }
+
+        fn auth_spec(&self) -> Option<HarnessAuthSpec> {
+            Some(HarnessAuthSpec {
+                flake_attr: "harness-cc",
+                login_args: &["auth", "login"],
+            })
+        }
+
+        fn check_auth_with_command<'a>(
+            &'a self,
+            _program: &'a OsStr,
+            _prefix_args: &'a [OsString],
+            _target: HarnessAuthCheckTarget<'a>,
+        ) -> BoxFuture<'a, HarnessAuthStatus> {
+            let _prev: usize = self.checks.fetch_add(1, Ordering::SeqCst);
+            let result = self.status.lock().map_or_else(
+                |_| HarnessAuthStatus::Unknown {
+                    reason: String::from("lock poisoned"),
+                },
+                |guard| guard.clone(),
+            );
+            Box::pin(async move { result })
+        }
+
+        fn discover(
+            &self,
+            _manifest: &HarnessManifest,
+        ) -> BoxFuture<'_, Result<HarnessDiscovery, DriverError>> {
+            Box::pin(async { Ok(HarnessDiscovery::default()) })
+        }
+
+        fn start_session(
+            &self,
+            _spec: SessionStartSpec,
+            _manifest: &HarnessManifest,
+            _events: Arc<dyn TurnEventSink>,
+        ) -> BoxFuture<'_, Result<StartedSession, DriverError>> {
+            Box::pin(async { Err(DriverError::SessionClosed) })
+        }
+    }
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed for {}: {err}", self.path.display());
+            }
+        }
+    }
+
+    struct AuthTestFixture {
+        _dir: TempDir,
+        project_dir: PathBuf,
+        context: Arc<ServerContext>,
+        auth_checks: Arc<AtomicUsize>,
+        opened_specs: Arc<StdMutex<Vec<LaunchSpecWire>>>,
+        _mem_tx: watch::Sender<Option<crate::dashboard::HostMemorySample>>,
+        _wake_rx: tokio::sync::mpsc::UnboundedReceiver<beamshift_core::ledger::ConversationId>,
+        daemon_task: tokio::task::JoinHandle<()>,
+    }
+
+    fn build_stub_harnesses(
+        dir: &Path,
+        nonfree: bool,
+        status: HarnessAuthStatus,
+    ) -> Result<(Arc<HarnessPolicy>, Arc<AtomicUsize>), Box<dyn Error>> {
+        let fake_bin = dir.join("fake-claude");
+        fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755))?;
+        let auth_checks = Arc::new(AtomicUsize::new(0));
+        let mut registry = Registry::new();
+        registry.push::<dyn HarnessDriver>(Arc::new(AuthStubDriver {
+            status: Arc::new(StdMutex::new(status)),
+            checks: Arc::clone(&auth_checks),
+        }));
+        let manifest = HarnessManifest::new(
+            BTreeMap::new(),
+            BTreeMap::from([(
+                String::from("claude-code"),
+                HarnessManifestEntry {
+                    nonfree,
+                    binary: Some(fake_bin.to_string_lossy().into_owned()),
+                },
+            )]),
+        )?;
+        let layer = Arc::new(HarnessLayer::from_registry(&registry, manifest)?);
+        Ok((Arc::new(HarnessPolicy::new(layer)), auth_checks))
+    }
+
+    struct AuthManagerStack {
+        manager_vms: Arc<ManagerVmPool>,
+        manager_runner: Arc<ManagerRunner>,
+        subagents: Arc<SubagentManager>,
+        title_generator: Arc<TitleGenerator>,
+        schedule_notify: Arc<Notify>,
+        board_notify: Arc<Notify>,
+        mem_tx: watch::Sender<Option<crate::dashboard::HostMemorySample>>,
+        wake_rx: tokio::sync::mpsc::UnboundedReceiver<beamshift_core::ledger::ConversationId>,
+    }
+
+    fn build_auth_manager_stack(
+        data_dir: &Path,
+        store: &Arc<SqliteStore>,
+        harnesses: &Arc<HarnessPolicy>,
+        bus: &Arc<ChangeHub>,
+        agentd: &Arc<AgentdBroker>,
+        mcp_auth: &Arc<McpTokenBroker>,
+        shutdown: &CancellationToken,
+    ) -> AuthManagerStack {
+        let (mem_tx, mem_rx) = watch::channel(None);
+        let toolchain = VmToolchain {
+            agentic_vm_flake: Some(String::from("github:test/beamshift")),
+            ..VmToolchain::with_default_nix()
+        };
+        let manager_vms = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
+            data_dir: data_dir.to_path_buf(),
+            toolchain,
+            store: Arc::clone(store),
+            harnesses: Arc::clone(harnesses),
+            bus: Arc::clone(bus),
+            agentd: Arc::clone(agentd),
+            mcp_auth: Arc::clone(mcp_auth),
+            memory_samples: mem_rx,
+            shutdown: shutdown.clone(),
+        }));
+        let schedule_notify = Arc::new(Notify::new());
+        let board_notify = Arc::new(Notify::new());
+        let (manager_runner, wake_rx) = ManagerRunner::new(ManagerRunnerConfig {
+            store: Arc::clone(store),
+            harnesses: Arc::clone(harnesses),
+            bus: Arc::clone(bus),
+            agentd: Arc::clone(agentd),
+            manager_vms: Arc::clone(&manager_vms),
+            schedule_notify: Arc::clone(&schedule_notify),
+            board_notify: Arc::clone(&board_notify),
+            shutdown: shutdown.clone(),
+        });
+        let subagents = SubagentManager::new(SubagentManagerConfig {
+            store: Arc::clone(store),
+            harnesses: Arc::clone(harnesses),
+            bus: Arc::clone(bus),
+            agentd: Arc::clone(agentd),
+            mcp_auth: Arc::clone(mcp_auth),
+            manager_vms: Arc::clone(&manager_vms),
+            manager_runner: Arc::clone(&manager_runner),
+            shutdown: shutdown.clone(),
+        });
+        let title_generator = TitleGenerator::new(TitleGeneratorConfig {
+            store: Arc::clone(store),
+            harnesses: Arc::clone(harnesses),
+            bus: Arc::clone(bus),
+            deriver: Arc::new(AgentdTitleDeriver::new(
+                Arc::clone(store),
+                Arc::clone(agentd),
+                Arc::clone(&manager_vms),
+                Arc::clone(&manager_runner),
+            )),
+            shutdown: shutdown.clone(),
+        });
+        AuthManagerStack {
+            manager_vms,
+            manager_runner,
+            subagents,
+            title_generator,
+            schedule_notify,
+            board_notify,
+            mem_tx,
+            wake_rx,
+        }
+    }
+
+    impl AuthTestFixture {
+        async fn new(
+            prefix: &str,
+            nonfree: bool,
+            status: HarnessAuthStatus,
+        ) -> Result<Self, Box<dyn Error>> {
+            let dir = TempDir::new(prefix)?;
+            let project_dir = dir.path.join("project");
+            fs::create_dir_all(&project_dir)?;
+            let (harnesses, auth_checks) = build_stub_harnesses(&dir.path, nonfree, status)?;
+
+            let store = Arc::new(SqliteStore::open(&dir.path)?);
+            let shutdown = CancellationToken::new();
+            let opened_specs = Arc::new(StdMutex::new(Vec::<LaunchSpecWire>::new()));
+            let (daemon, daemon_task) =
+                connect_recording_daemon(&dir.path, shutdown.clone(), Arc::clone(&opened_specs))
+                    .await?;
+            let (bus, _defer) = ChangeHub::new();
+            let bus = Arc::new(bus);
+            let guest_credentials =
+                Arc::new(GuestCredentials::start(dir.path.join("guest-creds")).await?);
+            let cred_handle = guest_credentials.handle();
+            let clipboard = Arc::new(ClipboardBroker::new(
+                String::from("http://127.0.0.1:0/clipboard"),
+                cred_handle.clone(),
+            ));
+            let signing_key = load_or_create_signing_key(&dir.path)?;
+            let mcp_auth = Arc::new(
+                McpTokenBroker::new(
+                    String::from("http://127.0.0.1:0/mcp"),
+                    signing_key,
+                    cred_handle.clone(),
+                )
+                .with_store(Arc::clone(&store)),
+            );
+            let agentd = Arc::new(AgentdBroker::new(
+                String::from("ws://127.0.0.1:0/agentd"),
+                cred_handle,
+            ));
+            let stack = build_auth_manager_stack(
+                &dir.path, &store, &harnesses, &bus, &agentd, &mcp_auth, &shutdown,
+            );
+            let host_tls = Arc::new(crate::tls::TailscaleTlsState::new(
+                Arc::clone(&bus) as Arc<dyn beamshift_core::change::ChangeBus>
+            ));
+            let context = Arc::new(ServerContext {
+                data_dir: dir.path.clone(),
+                store: Arc::clone(&store),
+                harnesses,
+                daemon,
+                vm_attach_lock: Arc::new(Mutex::new(())),
+                project_lifecycle_lock: Arc::new(Mutex::new(())),
+                git_sync_locks: Arc::new(SessionGitSyncLocks::default()),
+                host_command_conclusions: Arc::new(Mutex::new(())),
+                host_command_tasks: TaskTracker::new(),
+                scratch_cleanup: Arc::new(ScratchCleanup::new(Arc::clone(&store))),
+                bus,
+                schedule_notify: stack.schedule_notify,
+                board_notify: stack.board_notify,
+                guest_credentials,
+                clipboard,
+                mcp_auth,
+                agentd,
+                manager_vms: stack.manager_vms,
+                manager_runner: stack.manager_runner,
+                subagents: stack.subagents,
+                title_generator: stack.title_generator,
+                vm_files: Arc::new(VmFileBroker::new()),
+                file_shares: Arc::new(FileShareBroker::new()),
+                dashboard: Arc::new(DashboardHub::new()),
+                local_attachments: Arc::new(LocalAttachmentStore::open(dir.path.join("uploads"))?),
+                manager_attachments: Arc::new(ManagerAttachmentStore::open_under_data_dir(
+                    &dir.path,
+                )?),
+                board_attachments: Arc::new(BoardAttachmentStore::open_under_data_dir(&dir.path)?),
+                opening_tabs: Arc::new(OpeningTabs::default()),
+                voice: Arc::new(VoiceRuntime::new(&dir.path)),
+                session_sockets: Arc::new(ActiveSessionSockets::new()),
+                fonts: crate::assets::FontAssetCache::new(None),
+                host_tls,
+                tls_enabled: false,
+                boot_id: String::from("test-boot"),
+                handoff_notice: CancellationToken::new(),
+                shutdown,
+            });
+            Ok(Self {
+                _dir: dir,
+                project_dir,
+                context,
+                auth_checks,
+                opened_specs,
+                _mem_tx: stack.mem_tx,
+                _wake_rx: stack.wake_rx,
+                daemon_task,
+            })
+        }
+
+        async fn shutdown(self) {
+            self.context.shutdown.cancel();
+            self.daemon_task.abort();
+            drop(self.daemon_task.await);
+        }
+    }
+
+    async fn connect_recording_daemon(
+        data_dir: &Path,
+        shutdown: CancellationToken,
+        opened_specs: Arc<StdMutex<Vec<LaunchSpecWire>>>,
+    ) -> Result<(Arc<DaemonClient>, tokio::task::JoinHandle<()>), Box<dyn Error>> {
+        let run_dir = RunDirectory::new(data_dir);
+        run_dir.create()?;
+        let listener = UnixListener::bind(run_dir.socket_path())?;
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
+                let (read_half, write_half) = stream.split();
+                let mut reader = FrameReader::new(read_half);
+                let mut writer = FrameWriter::new(write_half);
+                let response = match reader.read::<ClientHello>().await {
+                    Ok(Some(ClientHello::Rpc(RpcRequest::Ping))) => Some(RpcResponse::Pong {
+                        protocol_version: Some(beamshift_contracts::PROTOCOL_VERSION),
+                        daemon_pid: std::process::id(),
+                        capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
+                        build_hash: Some(
+                            beamshift_server::build_info::DAEMON_BUILD_HASH.to_owned(),
+                        ),
+                    }),
+                    Ok(Some(ClientHello::Rpc(RpcRequest::OpenTab { tab_id, spec, .. }))) => {
+                        let spec = *spec;
+                        if let Ok(mut guard) = opened_specs.lock() {
+                            guard.push(spec.clone());
+                        }
+                        let (owner, kind, label) = match spec {
+                            LaunchSpecWire::HostCommand { owner, label, .. } => {
+                                (owner, TabKindWire::Local, label)
+                            }
+                            LaunchSpecWire::LaunchVm { owner, label, .. }
+                            | LaunchSpecWire::AttachVm { owner, label, .. } => {
+                                (owner, TabKindWire::Vm, label)
+                            }
+                            LaunchSpecWire::LocalShell {
+                                project_id, label, ..
+                            } => (
+                                TabOwnerWire::Project { project_id },
+                                TabKindWire::Local,
+                                label,
+                            ),
+                        };
+                        Some(RpcResponse::OpenedTab(TabMetaWire {
+                            id: tab_id,
+                            owner,
+                            kind,
+                            label,
+                            entrypoint: None,
+                            vm_id: None,
+                            workdir: None,
+                            title: None,
+                            state: TabStateWire::Running,
+                            created_at: 1,
+                        }))
+                    }
+                    _ => None,
+                };
+                if let Some(resp) = response
+                    && let Err(err) = writer.write(&resp).await
+                {
+                    eprintln!("fake daemon write failed: {err}");
+                }
+            }
+        });
+        let client = DaemonClient::connect_or_spawn(
+            data_dir.to_path_buf(),
+            PathBuf::from("/nonexistent/beamshift-daemon"),
+            VmToolchainWire {
+                agentic_vm_flake: Some(String::from("github:test/beamshift")),
+                vm_flake_attr: None,
+                launcher_bin: None,
+                attach_bin: None,
+                manager_bin: None,
+                nix_bin: PathBuf::from("nix"),
+            },
+        )
+        .await?;
+        Ok((Arc::new(client), task))
+    }
+
+    fn new_local_project(id: &str, name: &str, dir: &Path) -> NewProject {
+        NewProject {
+            id: ProjectId::new(id),
+            name: String::from(name),
+            root_path: dir.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        }
+    }
+
+    async fn read_error_body(
+        response: axum::response::Response,
+    ) -> Result<(StatusCode, ApiErrorResponse), Box<dyn Error>> {
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await?;
+        let parsed: ApiErrorResponse = serde_json::from_slice(&bytes)?;
+        Ok((status, parsed))
+    }
+
+    fn unauthenticated_cc() -> HarnessAuthStatus {
+        HarnessAuthStatus::Unauthenticated {
+            detail: String::from("Claude Code is not signed in."),
+            provider: None,
+            login_args: vec![String::from("auth"), String::from("login")],
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_harness_blocks_terminal_vm_launch_before_daemon_open_tab()
+    -> Result<(), Box<dyn Error>> {
+        let fixture =
+            AuthTestFixture::new("beamshift-auth-term", false, unauthenticated_cc()).await?;
+        let project = fixture.context.store.create_project(&new_local_project(
+            "p-auth-term",
+            "Auth Proj",
+            &fixture.project_dir,
+        ))?;
+        let session = owner_session(&fixture.context.store)?;
+
+        let result = open_tab(
+            session,
+            State(Arc::clone(&fixture.context)),
+            AxumPath(project.id.as_str().to_owned()),
+            Json(OpenTabRequest::Launch {
+                entrypoint: Some(String::from("cc")),
+                worktree_id: None,
+                branch: None,
+                create_worktree: false,
+                cols: 100,
+                rows: 30,
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+        if let Err(err) = result {
+            let (status, body) = read_error_body(err.into_response()).await?;
+            assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+            assert_eq!(body.code, "harness_auth_required");
+            match body.details {
+                Some(ApiErrorDetails::HarnessAuthRequired(details)) => {
+                    assert_eq!(details.harness.as_str(), "cc");
+                    assert_eq!(details.display_name, "Claude Code");
+                    assert_eq!(
+                        details.login_command.as_deref(),
+                        Some("nix run github:test/beamshift#harness-cc -- auth login")
+                    );
+                    assert!(details.can_run_host_login);
+                }
+                other => return Err(format!("unexpected details: {other:?}").into()),
+            }
+        }
+        assert_eq!(fixture.auth_checks.load(Ordering::SeqCst), 1);
+        assert!(fixture.opened_specs.lock().is_ok_and(|g| g.is_empty()));
+        fixture.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_harness_blocks_cold_headless_send_before_vm_boot()
+    -> Result<(), Box<dyn Error>> {
+        let fixture =
+            AuthTestFixture::new("beamshift-auth-headless", false, unauthenticated_cc()).await?;
+        let project = fixture.context.store.create_project(&new_local_project(
+            "p-auth-headless",
+            "Headless Auth",
+            &fixture.project_dir,
+        ))?;
+        let cc = HarnessId::parse("cc")?;
+        assert!(fixture.context.store.replace_harness_models_if_allowed(
+            &cc,
+            CatalogWriteGate::Unconditional,
+            &[CatalogModel {
+                harness: cc.clone(),
+                id: String::from("claude-sonnet-4-5"),
+                name: String::from("Claude Sonnet 4.5"),
+                provider: None,
+                context: None,
+                default_effort: ReasoningEffort::Medium,
+                supported_efforts: vec![ReasoningEffort::Medium],
+            }],
+        )?);
+        let session = owner_session(&fixture.context.store)?;
+
+        let result = send_message(
+            session,
+            State(Arc::clone(&fixture.context)),
+            AxumPath(project.id.as_str().to_owned()),
+            Json(SendManagerMessageRequest {
+                conversation_id: None,
+                content: String::from("hello"),
+                attachment_ids: Vec::new(),
+                harness: Some(cc),
+                model: Some(String::from("claude-sonnet-4-5")),
+                reasoning_effort: Some(ReasoningEffortLevel::Medium),
+                delivery_mode: MessageDeliveryMode::Queue,
+                draft_target_id: None,
+                draft_revision: None,
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+        if let Err(err) = result {
+            let (status, body) = read_error_body(err.into_response()).await?;
+            assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+            assert_eq!(body.code, "harness_auth_required");
+            match body.details {
+                Some(ApiErrorDetails::HarnessAuthRequired(details)) => {
+                    assert_eq!(details.harness.as_str(), "cc");
+                    assert_eq!(
+                        details.login_command.as_deref(),
+                        Some("nix run github:test/beamshift#harness-cc -- auth login")
+                    );
+                    assert!(details.can_run_host_login);
+                }
+                other => return Err(format!("unexpected details: {other:?}").into()),
+            }
+        }
+        assert_eq!(fixture.auth_checks.load(Ordering::SeqCst), 1);
+        let convs = fixture.context.store.list_conversations(&project.id)?;
+        assert!(convs.is_empty());
+        fixture.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unconsented_nonfree_harness_fails_with_consent_before_auth_check()
+    -> Result<(), Box<dyn Error>> {
+        let fixture =
+            AuthTestFixture::new("beamshift-auth-consent", true, unauthenticated_cc()).await?;
+        let project = fixture.context.store.create_project(&new_local_project(
+            "p-auth-consent",
+            "Consent First",
+            &fixture.project_dir,
+        ))?;
+        let session = owner_session(&fixture.context.store)?;
+
+        let term_res = open_tab(
+            session.clone(),
+            State(Arc::clone(&fixture.context)),
+            AxumPath(project.id.as_str().to_owned()),
+            Json(OpenTabRequest::Launch {
+                entrypoint: Some(String::from("cc")),
+                worktree_id: None,
+                branch: None,
+                create_worktree: false,
+                cols: 100,
+                rows: 30,
+            }),
+        )
+        .await;
+        assert!(term_res.is_err());
+        if let Err(err) = term_res {
+            let (status, body) = read_error_body(err.into_response()).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body.code, "harness_consent_required");
+        }
+
+        let check_res = check_auth(
+            session.clone(),
+            State(Arc::clone(&fixture.context)),
+            AxumPath(String::from("cc")),
+            Some(Json(HarnessAuthCheckRequest::default())),
+        )
+        .await;
+        assert!(check_res.is_err());
+        if let Err(err) = check_res {
+            let (status, body) = read_error_body(err.into_response()).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body.code, "harness_consent_required");
+        }
+
+        assert_eq!(fixture.auth_checks.load(Ordering::SeqCst), 0);
+        fixture.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_login_route_enforces_permission_and_consent_and_opens_host_command_tab()
+    -> Result<(), Box<dyn Error>> {
+        let fixture =
+            AuthTestFixture::new("beamshift-auth-login-route", true, unauthenticated_cc()).await?;
+        let owner = owner_session(&fixture.context.store)?;
+
+        let unconsented = start_host_login(
+            owner.clone(),
+            State(Arc::clone(&fixture.context)),
+            AxumPath(String::from("cc")),
+            Json(StartHarnessLoginRequest {
+                provider: None,
+                cols: 100,
+                rows: 30,
+            }),
+        )
+        .await;
+        assert!(unconsented.is_err());
+        if let Err(err) = unconsented {
+            let (status, body) = read_error_body(err.into_response()).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body.code, "harness_consent_required");
+        }
+
+        let cc = HarnessId::parse("cc")?;
+        drop(
+            fixture
+                .context
+                .harnesses
+                .set_consent(&fixture.context.store, &cc, true)?,
+        );
+
+        let limited_role = fixture.context.store.create_role("NoHarnessManage")?;
+        let limited_session = session_for_role(&fixture.context.store, limited_role.id)?;
+
+        let forbidden = start_host_login(
+            limited_session.clone(),
+            State(Arc::clone(&fixture.context)),
+            AxumPath(String::from("cc")),
+            Json(StartHarnessLoginRequest {
+                provider: None,
+                cols: 100,
+                rows: 30,
+            }),
+        )
+        .await;
+        assert!(forbidden.is_err());
+        if let Err(err) = forbidden {
+            let (status, _) = read_error_body(err.into_response()).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        let checked = check_auth(
+            limited_session,
+            State(Arc::clone(&fixture.context)),
+            AxumPath(String::from("cc")),
+            Some(Json(HarnessAuthCheckRequest::default())),
+        )
+        .await
+        .map_err(|err| format!("{}: {}", err.error_code(), err.message()))?;
+        assert_eq!(checked.0.state, HarnessAuthStateWire::Unauthenticated);
+        assert!(!checked.0.can_run_host_login);
+
+        let (status, Json(opened)) = start_host_login(
+            owner,
+            State(Arc::clone(&fixture.context)),
+            AxumPath(String::from("cc")),
+            Json(StartHarnessLoginRequest {
+                provider: None,
+                cols: 100,
+                rows: 30,
+            }),
+        )
+        .await
+        .map_err(|err| format!("{}: {}", err.error_code(), err.message()))?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(!opened.id.is_empty());
+
+        let specs = fixture
+            .opened_specs
+            .lock()
+            .map_or_else(|_| Vec::new(), |g| g.clone());
+        assert_eq!(specs.len(), 1);
+        match &specs[0] {
+            LaunchSpecWire::HostCommand {
+                owner,
+                program,
+                args,
+                ..
+            } => {
+                assert_eq!(*owner, TabOwnerWire::HostLogin { harness: cc });
+                assert_eq!(program, Path::new("nix"));
+                assert_eq!(
+                    args,
+                    &vec![
+                        String::from("run"),
+                        String::from("github:test/beamshift#harness-cc"),
+                        String::from("--"),
+                        String::from("auth"),
+                        String::from("login"),
+                    ]
+                );
+            }
+            other => return Err(format!("expected HostCommand, got {other:?}").into()),
+        }
+        fixture.shutdown().await;
+        Ok(())
+    }
+}

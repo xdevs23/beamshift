@@ -527,6 +527,7 @@ fn resolve_workspace_identity(
             TabOwner::Scratch(scratch) => {
                 return (None, None, None, Some(scratch.name.clone()));
             }
+            TabOwner::HostLogin { .. } => {}
         }
     }
     (None, None, None, None)

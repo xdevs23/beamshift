@@ -43,6 +43,7 @@ mod draft_sync;
 mod drawer_shell;
 mod float_convert;
 mod git_panel;
+mod harness_auth;
 mod harness_consent;
 mod horizontal_pill_strip;
 mod host_command_card;
@@ -110,6 +111,7 @@ use browser::ProjectFormSheet;
 use client_state::{SessionsMode, setup_project_ui_tracking};
 use dashboard::{DashboardDeps, DashboardStage};
 use git_panel::{GitDrawer, GitPanelDeps, setup_git_panel};
+use harness_auth::{HarnessAuthCtx, HarnessAuthDialog};
 use harness_consent::{HarnessConsentCtx, HarnessUnlockDialog, setup_harness_consent_loader};
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
 use host_tls::{HostTlsBanner, HostTlsCtx, setup_host_tls_loader};
@@ -257,6 +259,8 @@ fn App() -> impl IntoView {
         set_url_state,
     );
     provide_context(harness_consent);
+    let harness_auth = HarnessAuthCtx::new(set_url_state, set_tabs_rev, show_toast);
+    provide_context(harness_auth);
     provide_context(ManagerMaterializerCtx::new());
     setup_harness_consent_loader(catalog_rev, harness_consent);
     let host_commands = HostCommandsCtx::new(show_toast, url_state, set_url_state);
@@ -285,13 +289,13 @@ fn App() -> impl IntoView {
     let on_project_created = build_project_created_callback(on_register_project, set_url_state);
 
     let active_project = Memo::new(move |_| {
-        let (wanted, in_scratch) = url_state.with(|state| {
+        let (wanted, in_special) = url_state.with(|state| {
             (
                 state.project_id().map(str::to_owned),
-                state.scratch_tab().is_some(),
+                state.scratch_tab().is_some() || state.host_login_tab().is_some(),
             )
         });
-        if in_scratch {
+        if in_special {
             return None;
         }
         let id = wanted?;
@@ -301,6 +305,9 @@ fn App() -> impl IntoView {
     let workspace = Memo::new(move |_| {
         if url_state.with(|state| state.scratch_tab().is_some()) {
             return Workspace::Scratch;
+        }
+        if url_state.with(|state| state.host_login_tab().is_some()) {
+            return Workspace::HostLogin;
         }
         active_project
             .get()
@@ -475,16 +482,24 @@ fn App() -> impl IntoView {
     });
 
     let active_tab = Memo::new(move |_| {
-        let (wanted_tab, wanted_scratch) = url_state.with(|state| {
+        let (wanted_tab, wanted_scratch, wanted_login) = url_state.with(|state| {
             (
                 state.project_tab().map(str::to_owned),
                 state.scratch_tab().map(str::to_owned),
+                state.host_login_tab().map(str::to_owned),
             )
         });
         if let Some(scratch_tab) = wanted_scratch {
             return all_tabs.with(|list| {
                 list.iter()
                     .find(|tab| tab.id == scratch_tab && tab.owner.scratch().is_some())
+                    .cloned()
+            });
+        }
+        if let Some(login_tab) = wanted_login {
+            return all_tabs.with(|list| {
+                list.iter()
+                    .find(|tab| tab.id == login_tab && tab.owner.host_login_harness().is_some())
                     .cloned()
             });
         }
@@ -523,7 +538,7 @@ fn App() -> impl IntoView {
                     || access.can_project_shell_local(&project.id)
             }
             Workspace::Scratch => access.can_host_scratch_use(),
-            Workspace::Empty => false,
+            Workspace::HostLogin | Workspace::Empty => false,
         })
     });
     let detached_vms = Memo::new(move |_| {
@@ -620,7 +635,7 @@ fn App() -> impl IntoView {
         });
     });
 
-    let open_session = build_open_session_callback(session_deps, harness_consent);
+    let open_session = build_open_session_callback(session_deps, harness_consent, harness_auth);
     let select_session: Callback<SessionEntry> =
         build_select_session_callback(session_deps, open_session);
     let select_project = build_select_project_callback(session_deps);
@@ -916,6 +931,8 @@ fn App() -> impl IntoView {
 
         <HarnessUnlockDialog ctx=harness_consent />
 
+        <HarnessAuthDialog ctx=harness_auth />
+
         <SettingsModal ctx=settings />
 
         <HotbarDragGhost ctx=hotbar />
@@ -1014,6 +1031,7 @@ fn WorkspaceStagePlaceholder(
 enum StageTargetKey {
     Dashboard,
     Scratch,
+    HostLogin,
     Project { id: String, stage: Stage },
 }
 
@@ -1022,6 +1040,7 @@ impl StageTargetKey {
         match target {
             WorkspaceTarget::None => Self::Dashboard,
             WorkspaceTarget::Scratch { .. } => Self::Scratch,
+            WorkspaceTarget::HostLogin { .. } => Self::HostLogin,
             WorkspaceTarget::Project { id, stage, .. } => Self::Project {
                 id: id.clone(),
                 stage: *stage,
@@ -1048,6 +1067,7 @@ fn derive_permitted_route_decision(
     let target_permitted = match target {
         StageTargetKey::Dashboard => resolved.can_host_dashboard_read(),
         StageTargetKey::Scratch => resolved.can_host_scratch_use(),
+        StageTargetKey::HostLogin => resolved.can_host_harnesses_manage(),
         StageTargetKey::Project { id, stage } => resolved.can_project_stage(id, *stage),
     };
     if !target_permitted {
@@ -1058,7 +1078,9 @@ fn derive_permitted_route_decision(
     }
     match target {
         StageTargetKey::Dashboard => StageRouteDecision::Dashboard,
-        StageTargetKey::Scratch => StageRouteDecision::Stage(Stage::Sessions),
+        StageTargetKey::Scratch | StageTargetKey::HostLogin => {
+            StageRouteDecision::Stage(Stage::Sessions)
+        }
         StageTargetKey::Project { stage, .. } => StageRouteDecision::Stage(*stage),
     }
 }
@@ -1744,12 +1766,15 @@ fn setup_title_sync(
                 WorkspaceTarget::None => String::from("Overview · Beamshift"),
                 WorkspaceTarget::Project { .. } => match workspace.get() {
                     Workspace::Project(project) => format!("{} · Beamshift", project.name),
-                    Workspace::Scratch | Workspace::Empty => String::from("Beamshift"),
+                    Workspace::Scratch | Workspace::HostLogin | Workspace::Empty => {
+                        String::from("Beamshift")
+                    }
                 },
                 WorkspaceTarget::Scratch { .. } => active_scratch.get().map_or_else(
                     || String::from("Beamshift"),
                     |scratch| format!("{} · Beamshift", scratch.name),
                 ),
+                WorkspaceTarget::HostLogin { .. } => String::from("Host login · Beamshift"),
             };
             document.set_title(&title);
         }

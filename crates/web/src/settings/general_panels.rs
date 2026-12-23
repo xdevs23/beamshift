@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{HarnessConsentEntryDto, HarnessId};
+use std::collections::HashMap;
+
+use beamshift_contracts::{
+    HarnessAuthCheckRequest, HarnessAuthCheckResponse, HarnessAuthRequiredDetails,
+    HarnessAuthStateWire, HarnessConsentEntryDto, HarnessId,
+};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
 use crate::dom_events::update_rim_pointer;
+use crate::harness_auth::HarnessAuthCtx;
 use crate::settings::title_generation::TitleGenerationSection;
 use crate::settings::{SettingsCtx, SettingsErrorBanner, SettingsProgressRail};
 use crate::styles::RimTone;
@@ -88,7 +94,10 @@ pub(super) fn AppearancePanel(ctx: SettingsCtx) -> impl IntoView {
 #[component]
 pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
     let can_manage = Memo::new(move |_| ctx.access.can_host_harnesses_manage());
+    let harness_auth = use_context::<HarnessAuthCtx>();
     let busy_harness = RwSignal::new(Option::<HarnessId>::None);
+    let checking_auth_harness = RwSignal::new(Option::<HarnessId>::None);
+    let auth_states = RwSignal::new(HashMap::<HarnessId, HarnessAuthCheckResponse>::new());
     let title_busy = RwSignal::new(false);
     let error = RwSignal::new(Option::<String>::None);
     let entries = Memo::new(move |_| ctx.harness_consent().entries());
@@ -100,7 +109,11 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
         })
     });
     let total_count = Memo::new(move |_| entries.with(Vec::len));
-    let any_busy = Signal::derive(move || busy_harness.with(Option::is_some) || title_busy.get());
+    let any_busy = Signal::derive(move || {
+        busy_harness.with(Option::is_some)
+            || checking_auth_harness.with(Option::is_some)
+            || title_busy.get()
+    });
 
     let on_toggle = Callback::new(move |(harness, allowed): (HarnessId, bool)| {
         if !can_manage.get_untracked() || busy_harness.with_untracked(Option::is_some) {
@@ -114,7 +127,14 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
                 busy_harness.set(None);
             }
             match outcome {
-                Ok(response) => ctx.harness_consent().apply_response(response),
+                Ok(response) => {
+                    if !allowed && !auth_states.is_disposed() {
+                        auth_states.update(|map| {
+                            drop(map.remove(&harness));
+                        });
+                    }
+                    ctx.harness_consent().apply_response(response);
+                }
                 Err(err) => {
                     if !error.is_disposed() {
                         error.set(Some(err.to_string()));
@@ -123,6 +143,9 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
             }
         });
     });
+
+    let on_check_auth =
+        build_check_auth_callback(harness_auth, checking_auth_harness, auth_states, error);
 
     view! {
         <div class="bs-settings-inspector">
@@ -157,7 +180,10 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
                                 entry=entry
                                 can_manage=can_manage
                                 busy_harness=busy_harness
+                                checking_auth_harness=checking_auth_harness
+                                auth_states=auth_states
                                 on_toggle=on_toggle
+                                on_check_auth=on_check_auth
                             />
                         </For>
                     </div>
@@ -174,12 +200,74 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
     }
 }
 
+fn build_check_auth_callback(
+    harness_auth: Option<HarnessAuthCtx>,
+    checking_auth_harness: RwSignal<Option<HarnessId>>,
+    auth_states: RwSignal<HashMap<HarnessId, HarnessAuthCheckResponse>>,
+    error: RwSignal<Option<String>>,
+) -> Callback<HarnessId> {
+    Callback::new(move |harness: HarnessId| {
+        if checking_auth_harness.with_untracked(Option::is_some) {
+            return;
+        }
+        error.set(None);
+        checking_auth_harness.set(Some(harness.clone()));
+        spawn_local(async move {
+            let outcome =
+                api::check_harness_auth(&harness, &HarnessAuthCheckRequest::default()).await;
+            if !checking_auth_harness.is_disposed() {
+                checking_auth_harness.set(None);
+            }
+            match outcome {
+                Ok(resp) => {
+                    let is_unauth = resp.state == HarnessAuthStateWire::Unauthenticated;
+                    let details = HarnessAuthRequiredDetails {
+                        harness: resp.harness.clone(),
+                        display_name: resp.display_name.clone(),
+                        provider: resp.provider.clone(),
+                        detail: resp.detail.clone(),
+                        login_command: resp.login_command.clone(),
+                        can_run_host_login: resp.can_run_host_login,
+                    };
+                    if !auth_states.is_disposed() {
+                        auth_states.update(|map| {
+                            drop(map.insert(harness.clone(), resp));
+                        });
+                    }
+                    if is_unauth && let Some(auth_ctx) = harness_auth {
+                        let refresh_harness = harness.clone();
+                        let on_authed = Callback::new(move |()| {
+                            if !auth_states.is_disposed() {
+                                auth_states.update(|map| {
+                                    if let Some(entry) = map.get_mut(&refresh_harness) {
+                                        entry.state = HarnessAuthStateWire::Authenticated;
+                                        entry.detail = None;
+                                    }
+                                });
+                            }
+                        });
+                        auth_ctx.open_prompt(details, None, Some(on_authed));
+                    }
+                }
+                Err(err) => {
+                    if !error.is_disposed() {
+                        error.set(Some(err.to_string()));
+                    }
+                }
+            }
+        });
+    })
+}
+
 #[component]
 fn HarnessConsentRow(
     entry: HarnessConsentEntryDto,
     can_manage: Memo<bool>,
     busy_harness: RwSignal<Option<HarnessId>>,
+    checking_auth_harness: RwSignal<Option<HarnessId>>,
+    auth_states: RwSignal<HashMap<HarnessId, HarnessAuthCheckResponse>>,
     on_toggle: Callback<(HarnessId, bool)>,
+    on_check_auth: Callback<HarnessId>,
 ) -> impl IntoView {
     let is_allowed = !entry.nonfree || entry.allowed;
     let license_label = if entry.nonfree {
@@ -193,6 +281,8 @@ fn HarnessConsentRow(
     };
     let allow_id = entry.harness.clone();
     let block_id = entry.harness.clone();
+    let check_id = entry.harness.clone();
+    let state_id = entry.harness.clone();
     let aria_label = format!("{} consent", entry.display_name);
 
     view! {
@@ -214,46 +304,89 @@ fn HarnessConsentRow(
                     {subtitle}
                 </span>
             </div>
-            {if entry.nonfree {
-                view! {
-                    <div class="bs-seg-well" role="radiogroup" aria-label=aria_label>
+            <div class="flex items-center gap-2 flex-none">
+                {is_allowed.then(|| {
+                    let badge_id = state_id.clone();
+                    let btn_id = check_id.clone();
+                    let is_checking_this = move || {
+                        checking_auth_harness
+                            .with(|slot| slot.as_ref() == Some(&state_id))
+                    };
+                    view! {
                         <button
                             type="button"
-                            role="radio"
-                            class="bs-seg-btn"
-                            disabled=move || !can_manage.get() || busy_harness.with(Option::is_some)
-                            aria-checked=if entry.allowed { "true" } else { "false" }
-                            on:click=move |_| {
-                                if !entry.allowed {
-                                    on_toggle.run((allow_id.clone(), true));
-                                }
-                            }
+                            class="bs-seg-btn rounded-md px-2 text-[11.5px] text-text-muted hover:text-text-strong hover:bg-hover cursor-pointer"
+                            disabled=move || checking_auth_harness.with(Option::is_some)
+                            on:click=move |_| on_check_auth.run(btn_id.clone())
                         >
-                            "Allowed"
-                        </button>
-                        <button
-                            type="button"
-                            role="radio"
-                            class="bs-seg-btn"
-                            disabled=move || !can_manage.get() || busy_harness.with(Option::is_some)
-                            aria-checked=if entry.allowed { "false" } else { "true" }
-                            on:click=move |_| {
-                                if entry.allowed {
-                                    on_toggle.run((block_id.clone(), false));
+                            {move || {
+                                if is_checking_this() {
+                                    return view! {
+                                        <span class="bs-shimmer-live">"Checking…"</span>
+                                    }.into_any();
                                 }
-                            }
-                        >
-                            "Blocked"
+                                let state = auth_states.with(|map| {
+                                    map.get(&badge_id).map(|resp| resp.state)
+                                });
+                                match state {
+                                    Some(HarnessAuthStateWire::Authenticated) => view! {
+                                        <span class="text-done">"Signed in"</span>
+                                    }.into_any(),
+                                    Some(HarnessAuthStateWire::Unauthenticated) => view! {
+                                        <span class="text-warn">"Sign in"</span>
+                                    }.into_any(),
+                                    Some(HarnessAuthStateWire::Unknown) => view! {
+                                        <span class="text-text-muted">"Retry auth"</span>
+                                    }.into_any(),
+                                    Some(HarnessAuthStateWire::NotRequired) | None => view! {
+                                        <span>"Check auth"</span>
+                                    }.into_any(),
+                                }
+                            }}
                         </button>
-                    </div>
-                }
-                .into_any()
-            } else {
-                view! {
-                    <span class="bs-gauge-pill is-done">"Always allowed"</span>
-                }
-                .into_any()
-            }}
+                    }
+                })}
+                {if entry.nonfree {
+                    view! {
+                        <div class="bs-seg-well" role="radiogroup" aria-label=aria_label>
+                            <button
+                                type="button"
+                                role="radio"
+                                class="bs-seg-btn"
+                                disabled=move || !can_manage.get() || busy_harness.with(Option::is_some)
+                                aria-checked=if entry.allowed { "true" } else { "false" }
+                                on:click=move |_| {
+                                    if !entry.allowed {
+                                        on_toggle.run((allow_id.clone(), true));
+                                    }
+                                }
+                            >
+                                "Allowed"
+                            </button>
+                            <button
+                                type="button"
+                                role="radio"
+                                class="bs-seg-btn"
+                                disabled=move || !can_manage.get() || busy_harness.with(Option::is_some)
+                                aria-checked=if entry.allowed { "false" } else { "true" }
+                                on:click=move |_| {
+                                    if entry.allowed {
+                                        on_toggle.run((block_id.clone(), false));
+                                    }
+                                }
+                            >
+                                "Blocked"
+                            </button>
+                        </div>
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <span class="bs-gauge-pill is-done">"Always allowed"</span>
+                    }
+                    .into_any()
+                }}
+            </div>
         </div>
     }
 }

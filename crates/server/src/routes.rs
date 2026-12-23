@@ -47,6 +47,7 @@ use crate::drafts_api;
 use crate::file_share::{self, FileShareBroker};
 use crate::files_api;
 use crate::guest_credentials::GuestCredentials;
+use crate::harness_auth_api;
 use crate::harness_consent_api;
 use crate::harness_policy::HarnessPolicy;
 use crate::headless_sessions_api;
@@ -175,18 +176,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .merge(access_api::routes())
         .merge(models_settings_api::routes())
         .merge(title_settings_api::routes())
-        .route(
-            "/api/harnesses/consent",
-            get(harness_consent_api::list_consents),
-        )
-        .route(
-            "/api/harnesses/{harness}/consent",
-            put(harness_consent_api::set_consent),
-        )
-        .route(
-            "/api/harnesses/revoke-nonfree",
-            post(harness_consent_api::revoke_nonfree),
-        )
+        .merge(harness_routes())
         .route("/api/tabs", get(api::list_tabs))
         .route("/api/tabs/{id}", delete(api::close_tab))
         .route(
@@ -224,7 +214,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
 }
 
 const BROWSER_PAGE_ROOT: &str = "/";
-const BROWSER_PAGE_PREFIXES: [&str; 3] = ["/p/", "/projects/", "/scratch/"];
+const BROWSER_PAGE_PREFIXES: [&str; 4] = ["/p/", "/projects/", "/scratch/", "/login/"];
 
 pub fn is_browser_page_path(path: &str) -> bool {
     path == BROWSER_PAGE_ROOT
@@ -320,6 +310,30 @@ fn vm_bridge_routes() -> Router<Arc<ServerContext>> {
         .route(
             MCP_BOARD_EVENTS_API_PATH,
             get(board_events_api::get_board_events),
+        )
+}
+
+fn harness_routes() -> Router<Arc<ServerContext>> {
+    Router::new()
+        .route(
+            "/api/harnesses/consent",
+            get(harness_consent_api::list_consents),
+        )
+        .route(
+            "/api/harnesses/{harness}/consent",
+            put(harness_consent_api::set_consent),
+        )
+        .route(
+            "/api/harnesses/revoke-nonfree",
+            post(harness_consent_api::revoke_nonfree),
+        )
+        .route(
+            "/api/harnesses/{harness}/auth/check",
+            post(harness_auth_api::check_auth),
+        )
+        .route(
+            "/api/harnesses/{harness}/auth/login",
+            post(harness_auth_api::start_host_login),
         )
 }
 

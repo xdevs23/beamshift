@@ -13,6 +13,7 @@ use crate::api::{self, ClientApiError};
 use crate::chat_role::ChatSurfaceRole;
 use crate::client_state::{ActiveTabMemory, PersistedManagerTarget, ProjectUiState, SessionsMode};
 use crate::float_convert::float_to_u16;
+use crate::harness_auth::HarnessAuthCtx;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::sessions::{SessionEntry, SessionOwner, SessionRequest, SessionTarget};
 use crate::shell::PopoverKind;
@@ -35,50 +36,70 @@ pub struct SessionActionDeps {
     pub reattached_projects: RwSignal<HashSet<String>>,
 }
 
-pub fn build_open_session_callback(
+fn spawn_session_open(
     deps: SessionActionDeps,
     harness_consent: HarnessConsentCtx,
-) -> Callback<SessionRequest> {
-    Callback::new(move |request: SessionRequest| {
-        deps.set_open_popover.set(PopoverKind::None);
-        close_overlays(deps);
-        let (cols, rows) = estimate_viewport_size();
-        spawn_local(async move {
-            match send_session_request(&request, cols, rows).await {
-                Ok(opened) => {
-                    if deps.set_url_state.is_disposed() {
-                        return;
-                    }
-                    deps.set_url_state
-                        .update(|current| match request_owner(&request) {
-                            SessionOwner::Project(project_id) => {
-                                current.open_project_terminal(project_id, Some(opened.id));
-                            }
-                            SessionOwner::Scratch => current.open_scratch_terminal(opened.id),
-                        });
-                    close_overlays(deps);
-                    deps.set_tabs_rev.update(|rev| *rev = rev.wrapping_add(1));
-                    if matches!(request_owner(&request), SessionOwner::Project(_)) {
-                        deps.set_worktrees_rev
-                            .update(|rev| *rev = rev.wrapping_add(1));
-                    }
-                    deps.show_toast.run((progress_message(&request), false));
+    harness_auth: HarnessAuthCtx,
+    request: SessionRequest,
+) {
+    deps.set_open_popover.set(PopoverKind::None);
+    close_overlays(deps);
+    let (cols, rows) = estimate_viewport_size();
+    spawn_local(async move {
+        match send_session_request(&request, cols, rows).await {
+            Ok(opened) => {
+                if deps.set_url_state.is_disposed() {
+                    return;
                 }
-                Err(err) => {
-                    if !deps.set_url_state.is_disposed() {
-                        let harness = match &request {
-                            SessionRequest::LaunchVm { harness, .. } => harness.clone(),
-                            SessionRequest::AttachVm { .. } | SessionRequest::HostShell { .. } => {
-                                None
-                            }
-                        };
-                        if !harness_consent.handle_consent_required_error(&err, harness, None) {
-                            deps.show_toast.run((err.to_string(), true));
+                deps.set_url_state
+                    .update(|current| match request_owner(&request) {
+                        SessionOwner::Project(project_id) => {
+                            current.open_project_terminal(project_id, Some(opened.id));
                         }
+                        SessionOwner::Scratch => current.open_scratch_terminal(opened.id),
+                        SessionOwner::HostLogin => current.open_host_login_terminal(opened.id),
+                    });
+                close_overlays(deps);
+                deps.set_tabs_rev.update(|rev| *rev = rev.wrapping_add(1));
+                if matches!(request_owner(&request), SessionOwner::Project(_)) {
+                    deps.set_worktrees_rev
+                        .update(|rev| *rev = rev.wrapping_add(1));
+                }
+                deps.show_toast.run((progress_message(&request), false));
+            }
+            Err(err) => {
+                if !deps.set_url_state.is_disposed() {
+                    let harness = match &request {
+                        SessionRequest::LaunchVm { harness, .. } => harness.clone(),
+                        SessionRequest::AttachVm { .. } | SessionRequest::HostShell { .. } => None,
+                    };
+                    let retry_request = request.clone();
+                    let retry_cb = Callback::new(move |()| {
+                        spawn_session_open(
+                            deps,
+                            harness_consent,
+                            harness_auth,
+                            retry_request.clone(),
+                        );
+                    });
+                    if !harness_consent.handle_consent_required_error(&err, harness, Some(retry_cb))
+                        && !harness_auth.handle_auth_required_error(&err, None, Some(retry_cb))
+                    {
+                        deps.show_toast.run((err.to_string(), true));
                     }
                 }
             }
-        });
+        }
+    });
+}
+
+pub fn build_open_session_callback(
+    deps: SessionActionDeps,
+    harness_consent: HarnessConsentCtx,
+    harness_auth: HarnessAuthCtx,
+) -> Callback<SessionRequest> {
+    Callback::new(move |request: SessionRequest| {
+        spawn_session_open(deps, harness_consent, harness_auth, request);
     })
 }
 
@@ -95,6 +116,7 @@ pub fn build_select_session_callback(
                         current.open_project_terminal(project_id, Some(tab_id));
                     }
                     SessionOwner::Scratch => current.open_scratch_terminal(tab_id),
+                    SessionOwner::HostLogin => current.open_host_login_terminal(tab_id),
                 });
             close_overlays(deps);
         }
@@ -287,6 +309,16 @@ pub fn reconcile_url_with_tabs(deps: SessionActionDeps, active_project: Option<P
         let alive = deps.all_tabs.with_untracked(|tabs| {
             tabs.iter()
                 .any(|tab| tab.id == scratch_tab && tab.owner.scratch().is_some())
+        });
+        if !alive {
+            leave_scratch(deps);
+        }
+        return;
+    }
+    if let Some(login_tab) = current.host_login_tab() {
+        let alive = deps.all_tabs.with_untracked(|tabs| {
+            tabs.iter()
+                .any(|tab| tab.id == login_tab && tab.owner.host_login_harness().is_some())
         });
         if !alive {
             leave_scratch(deps);
@@ -645,6 +677,14 @@ async fn send_session_request(
             };
             api::open_scratch_tab(&payload).await
         }
+        SessionRequest::LaunchVm {
+            owner: SessionOwner::HostLogin,
+            ..
+        }
+        | SessionRequest::AttachVm {
+            owner: SessionOwner::HostLogin,
+            ..
+        } => Err(ClientApiError::RequestBuild),
         SessionRequest::AttachVm {
             owner: SessionOwner::Project(project_id),
             vm_id,

@@ -13,16 +13,16 @@ use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
 use beamshift_harness::TerminalSessionStore;
 use beamshift_harness::{
     BoxFuture, CancelSessionPolicy, ChildProcess, CompactSupport, DriverError, DriverTurnEvent,
-    ForkSupport, HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver,
-    HarnessEntrypoint, HarnessId, HarnessManifest, HarnessModel, ImagePromptSupport,
-    LiveSessionHandle, PreparedTurnAttachments, SessionCommand, SessionStartSpec,
-    SlashCommandRequest, StartedSession, SteerTurnRequest, TurnEventSink, TurnRequest,
-    apply_beamshift_mcp_config_env, compose_turn_text, format_slash_command_prompt,
-    inject_beamshift_mcp_config_env, is_beamshift_mcp_server_entry, is_beamshift_mcp_server_name,
-    is_scoped_beamshift_mcp_server_name, normalize_slash_commands, parse_effort_token,
-    pick_preferred_effort, prepare_turn_attachments, reply_oneshot, resolve_harness_program,
-    resolve_mcp_config_path, scoped_beamshift_mcp_server_name, sort_and_dedup_efforts,
-    validate_advertised_command, validate_beamshift_mcp_config_path,
+    ForkSupport, HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus, HarnessCapabilities,
+    HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessId,
+    HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments,
+    SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession, SteerTurnRequest,
+    TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text,
+    format_slash_command_prompt, inject_beamshift_mcp_config_env, is_beamshift_mcp_server_entry,
+    is_beamshift_mcp_server_name, is_scoped_beamshift_mcp_server_name, normalize_slash_commands,
+    parse_effort_token, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
+    resolve_harness_program, resolve_mcp_config_path, scoped_beamshift_mcp_server_name,
+    sort_and_dedup_efforts, validate_advertised_command, validate_beamshift_mcp_config_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +31,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::auth::{AGY_AUTH_SPEC, check_agy_auth};
 #[cfg(feature = "terminal-session-import")]
 use crate::terminal_sessions::AGY_TERMINAL_SESSION_STORE;
 
@@ -84,6 +85,19 @@ impl AgyDriver {
 impl HarnessDriver for AgyDriver {
     fn descriptor(&self) -> &'static HarnessDescriptor {
         &AGY_DESCRIPTOR
+    }
+
+    fn auth_spec(&self) -> Option<HarnessAuthSpec> {
+        Some(AGY_AUTH_SPEC)
+    }
+
+    fn check_auth_with_command<'a>(
+        &'a self,
+        program: &'a OsStr,
+        prefix_args: &'a [OsString],
+        _target: HarnessAuthCheckTarget<'a>,
+    ) -> BoxFuture<'a, HarnessAuthStatus> {
+        Box::pin(check_agy_auth(program, prefix_args))
     }
 
     fn discover(

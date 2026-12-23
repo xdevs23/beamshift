@@ -738,6 +738,15 @@ impl ManagerVmPool {
     }
 
     #[must_use]
+    pub const fn toolchain(&self) -> &VmToolchain {
+        &self.toolchain
+    }
+
+    pub async fn has_live_vm(&self, conv_id: ConversationId) -> bool {
+        self.vms.lock().await.contains_key(&conv_id)
+    }
+
+    #[must_use]
     pub fn workspaces_root(&self) -> PathBuf {
         self.data_dir.join(MANAGER_WORKSPACES_DIR)
     }

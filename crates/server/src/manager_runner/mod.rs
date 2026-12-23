@@ -67,6 +67,7 @@ use crate::agentd_bridge::{
 use crate::board_events_api::pm_flush::{FlushOutcome, flush_board_notifications_for_conversation};
 use crate::bus::{ChangeHub, push_conversation_ledger, spawn_push_conversation_ledger};
 use crate::clock::current_unix_millis;
+use crate::harness_auth::{HarnessAuthCheckOutcome, check_harness_auth, resolve_model_provider};
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
     ConversationConfig, filter_allowed_models, load_catalog_curation_data, wire_to_effort,
@@ -3435,6 +3436,48 @@ impl ManagerRunner {
         })
     }
 
+    async fn ensure_cold_boot_harness_auth(
+        &self,
+        conv_id: ConversationId,
+        ctx: &TurnContext,
+        config: &ResolvedTurnConfig,
+    ) -> Result<(), ManagerRunnerError> {
+        if self.manager_vms.has_live_vm(conv_id).await {
+            return Ok(());
+        }
+        self.verify_harness_allowed(&config.harness).await?;
+        let provider =
+            resolve_model_provider(&ctx.models, &config.harness, &config.model).or_else(|| {
+                resolve_model_provider(&ctx.discovered_models, &config.harness, &config.model)
+            });
+        match check_harness_auth(
+            &self.harnesses,
+            self.manager_vms.toolchain(),
+            &config.harness,
+            beamshift_harness::HarnessAuthCheckTarget {
+                provider,
+                model: Some(&config.model),
+            },
+            false,
+        )
+        .await
+        {
+            HarnessAuthCheckOutcome::Authenticated | HarnessAuthCheckOutcome::NotRequired => Ok(()),
+            HarnessAuthCheckOutcome::Unauthenticated(details) => {
+                Err(ManagerRunnerError::HarnessAuthRequired(Box::new(details)))
+            }
+            HarnessAuthCheckOutcome::Unknown { reason } => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    harness = %config.harness,
+                    %reason,
+                    "could not verify harness authentication before cold VM boot; proceeding"
+                );
+                Ok(())
+            }
+        }
+    }
+
     async fn acquire_turn_vm(
         &self,
         conv_id: ConversationId,
@@ -3538,6 +3581,8 @@ impl ManagerRunner {
             self.prepare_fork_session_copy(&ctx, &config, turn_cancel)
                 .await?
         };
+        self.ensure_cold_boot_harness_auth(conv_id, &ctx, &config)
+            .await?;
         let lease = self
             .acquire_turn_vm(conv_id, turn_id, &ctx, turn_cancel)
             .await?;

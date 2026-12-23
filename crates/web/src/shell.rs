@@ -309,6 +309,15 @@ fn ProjectIsland(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
                             </>
                         }
                         .into_any(),
+                        Workspace::HostLogin => view! {
+                            <>
+                                <span class=format!("{TILE_BASE} bg-warn-bg text-warn") aria-hidden="true">
+                                    <IconTerminal class="!w-3.5 !h-3.5" />
+                                </span>
+                                <span class="text-[13px] font-semibold text-text-strong truncate">"Host login"</span>
+                            </>
+                        }
+                        .into_any(),
                         Workspace::Empty => view! {
                             <>
                                 <span class=format!("{TILE_BASE} bg-tile-2") aria-hidden="true">"+"</span>
@@ -335,7 +344,7 @@ fn can_stop_workspace_vm(access: AccessCtx, url_state: &UrlState) -> bool {
     match &url_state.target {
         WorkspaceTarget::Project { id, .. } => access.can_project_vm_stop(id),
         WorkspaceTarget::Scratch { .. } => access.can_host_scratch_use(),
-        WorkspaceTarget::None => false,
+        WorkspaceTarget::HostLogin { .. } | WorkspaceTarget::None => false,
     }
 }
 
@@ -457,6 +466,12 @@ fn MobileTopIsland(
                         }
                         .into_any(),
                         Workspace::Scratch => view! { <ScratchTile size=TileSize::Regular /> }.into_any(),
+                        Workspace::HostLogin => view! {
+                            <span class=format!("{TILE_BASE} bg-warn-bg text-warn") aria-hidden="true">
+                                <IconTerminal class="!w-3.5 !h-3.5" />
+                            </span>
+                        }
+                        .into_any(),
                         Workspace::Empty => view! { <span class=format!("{TILE_BASE} bg-tile-2") aria-hidden="true">"+"</span> }.into_any(),
                     }}
                 </button>
@@ -555,7 +570,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
         };
         ctx.workspace.with(|ws| match ws {
             Workspace::Project(project) => access.can_project_manager_read(&project.id),
-            Workspace::Scratch => false,
+            Workspace::Scratch | Workspace::HostLogin => false,
             Workspace::Empty => access.can_any_project(&["project", "manager"], "read"),
         })
     });
@@ -565,7 +580,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
         };
         ctx.workspace.with(|ws| match ws {
             Workspace::Project(project) => access.can_project_board_read(&project.id),
-            Workspace::Scratch => false,
+            Workspace::Scratch | Workspace::HostLogin => false,
             Workspace::Empty => access.can_any_project(&["project", "board"], "read"),
         })
     });
@@ -576,6 +591,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
         ctx.workspace.with(|ws| match ws {
             Workspace::Project(project) => access.can_project_sessions_stage(&project.id),
             Workspace::Scratch => access.can_host_scratch_use(),
+            Workspace::HostLogin => access.can_host_harnesses_manage(),
             Workspace::Empty => {
                 access.can_any_project(&["project", "vm"], "read")
                     || access.can_any_project(&["project", "shell"], "local")
@@ -591,7 +607,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
             Workspace::Project(project) => {
                 access.can_project_stage(&project.id, Stage::Supervision)
             }
-            Workspace::Scratch => false,
+            Workspace::Scratch | Workspace::HostLogin => false,
             Workspace::Empty => {
                 access.can_any_project(&["project", "manager"], "read")
                     || access.can_any_project(&["project", "vm"], "read")
@@ -605,7 +621,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
     let pick_stage = move |target: Stage| {
         ctx.set_open_popover.set(PopoverKind::None);
         let project_id = match ctx.workspace.get_untracked() {
-            Workspace::Scratch => return,
+            Workspace::Scratch | Workspace::HostLogin => return,
             Workspace::Project(project) => Some(project.id),
             Workspace::Empty => None,
         };
@@ -1054,6 +1070,17 @@ const fn tab_state_dot_class(state: TabStateWire) -> &'static str {
     }
 }
 
+fn open_tab_for_owner(current: &mut UrlState, owner: &TabOwnerWire, chosen: String) {
+    match owner {
+        TabOwnerWire::Project { project_id } => {
+            current.open_project_terminal(project_id.clone(), Some(chosen));
+        }
+        TabOwnerWire::Scratch(_) => current.open_scratch_terminal(chosen),
+        TabOwnerWire::HostLogin { .. } => current.open_host_login_terminal(chosen),
+        TabOwnerWire::Unknown => {}
+    }
+}
+
 fn render_open_tab(
     tab: TabSummary,
     branch: Option<String>,
@@ -1126,13 +1153,7 @@ fn render_open_tab(
                 aria-selected=if is_active { "true" } else { "false" }
                 on:click=move |_| {
                     let chosen = select_id.clone();
-                    set_url_state.update(|current| match &owner {
-                        TabOwnerWire::Project { project_id } => {
-                            current.open_project_terminal(project_id.clone(), Some(chosen));
-                        }
-                        TabOwnerWire::Scratch(_) => current.open_scratch_terminal(chosen),
-                        TabOwnerWire::Unknown => {}
-                    });
+                    set_url_state.update(|current| open_tab_for_owner(current, &owner, chosen));
                 }
             >
                 <span class=dot_cls aria-hidden="true"></span>

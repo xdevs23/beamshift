@@ -127,34 +127,34 @@ impl IntoResponse for SubagentApiError {
             Self::Manager(err) => err.into_response(),
             Self::SubagentNotFound { id } => (
                 StatusCode::NOT_FOUND,
-                Json(ApiErrorResponse {
-                    code: String::from("subagent_not_found"),
-                    message: format!("Subagent #{id} not found."),
-                }),
+                Json(ApiErrorResponse::new(
+                    "subagent_not_found",
+                    format!("Subagent #{id} not found."),
+                )),
             )
                 .into_response(),
             Self::SubagentAlreadyTerminal { id, status } => (
                 StatusCode::CONFLICT,
-                Json(ApiErrorResponse {
-                    code: String::from("subagent_already_terminal"),
-                    message: format!("Subagent #{id} is already {status}."),
-                }),
+                Json(ApiErrorResponse::new(
+                    "subagent_already_terminal",
+                    format!("Subagent #{id} is already {status}."),
+                )),
             )
                 .into_response(),
             Self::ShuttingDown => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(ApiErrorResponse {
-                    code: String::from("server_shutting_down"),
-                    message: String::from("Server is shutting down."),
-                }),
+                Json(ApiErrorResponse::new(
+                    "server_shutting_down",
+                    "Server is shutting down.",
+                )),
             )
                 .into_response(),
             Self::Storage => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiErrorResponse {
-                    code: String::from("internal_error"),
-                    message: String::from("Failed to access subagent storage."),
-                }),
+                Json(ApiErrorResponse::new(
+                    "internal_error",
+                    "Failed to access subagent storage.",
+                )),
             )
                 .into_response(),
         }

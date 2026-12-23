@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::ffi::{OsStr, OsString};
 use std::sync::Arc;
 
 #[cfg(feature = "terminal-session-import")]
 use beamshift_harness::TerminalSessionStore;
 use beamshift_harness::{
-    BoxFuture, CancelSessionPolicy, CompactSupport, DriverError, ForkSupport, HarnessCapabilities,
+    BoxFuture, CancelSessionPolicy, CompactSupport, DriverError, ForkSupport,
+    HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus, HarnessCapabilities,
     HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessManifest,
     ImagePromptSupport, SessionStartSpec, StartedSession, TurnEventSink, resolve_harness_program,
 };
 
+use crate::auth::{CODEX_AUTH_SPEC, check_codex_auth};
 use crate::discovery::discover_codex;
 use crate::session::start_codex_session;
 #[cfg(feature = "terminal-session-import")]
@@ -62,6 +65,19 @@ impl CodexDriver {
 impl HarnessDriver for CodexDriver {
     fn descriptor(&self) -> &'static HarnessDescriptor {
         &CODEX_DESCRIPTOR
+    }
+
+    fn auth_spec(&self) -> Option<HarnessAuthSpec> {
+        Some(CODEX_AUTH_SPEC)
+    }
+
+    fn check_auth_with_command<'a>(
+        &'a self,
+        program: &'a OsStr,
+        prefix_args: &'a [OsString],
+        _target: HarnessAuthCheckTarget<'a>,
+    ) -> BoxFuture<'a, HarnessAuthStatus> {
+        Box::pin(check_codex_auth(program, prefix_args))
     }
 
     fn discover(

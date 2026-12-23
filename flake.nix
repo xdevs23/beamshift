@@ -128,7 +128,7 @@
           in
           basePackages // { "claude-code-10x" = merged; };
 
-      hostHarnessManifestFor = system: pkgs:
+      evaluatedHarnessGuestFor = system:
         let
           agenticNixpkgs = agentic-vm.inputs.nixpkgs;
           ultraVm = agentic-vm.inputs.ultra-vm;
@@ -162,10 +162,30 @@
               }
             ] ++ harnessModules;
           };
+        in
+        {
+          inherit lib;
+          systemPackages = evaluated.config.environment.systemPackages;
+        };
+
+      harnessPackageFrom = guest: pname:
+        let
+          matches = builtins.filter
+            (pkg: guest.lib.isDerivation pkg && guest.lib.getName pkg == pname)
+            guest.systemPackages;
+        in
+        if matches != [ ] then
+          builtins.head matches
+        else
+          throw "harness package ${pname} not found in agentic-vm guest systemPackages";
+
+      hostHarnessManifestFor = system: pkgs:
+        let
+          guest = evaluatedHarnessGuestFor system;
           cc10xBase = (claude-code-10x.packages.${system} or { }).claude-base or null;
         in
         (pkgs.formats.json { }).generate "beamshift-harness-manifest.json" {
-          packages = manifestPackagesWithCc10x lib false evaluated.config.environment.systemPackages cc10xBase;
+          packages = manifestPackagesWithCc10x guest.lib false guest.systemPackages cc10xBase;
         };
 
       cleanWorkspaceArtifacts = ''
@@ -1877,10 +1897,19 @@ font.save(sys.argv[2])
           beamshift-clipboard-shim = beamshiftClipboardShimFor pkgs;
         } // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           visual-harness = visualHarnessFor system pkgs;
-        } // nixpkgs.lib.optionalAttrs (builtins.hasAttr system agentic-vm.lib.perSystem) {
-          beamshift-harness-manifest = hostHarnessManifestFor system pkgs;
-          beamshift-vm = beamshiftVmFor system pkgs;
-        });
+        } // nixpkgs.lib.optionalAttrs (builtins.hasAttr system agentic-vm.lib.perSystem) (
+          let
+            harnessGuest = evaluatedHarnessGuestFor system;
+          in
+          {
+            beamshift-harness-manifest = hostHarnessManifestFor system pkgs;
+            beamshift-vm = beamshiftVmFor system pkgs;
+            harness-agy = harnessPackageFrom harnessGuest "antigravity-cli";
+            harness-cc = harnessPackageFrom harnessGuest "claude-code";
+            harness-codex = harnessPackageFrom harnessGuest "codex";
+            harness-pi = harnessPackageFrom harnessGuest "pi-coding-agent";
+          }
+        ));
       apps = nixpkgs.lib.genAttrs systems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};

@@ -9,6 +9,7 @@ mod dictation;
 mod drafts;
 mod git;
 mod harness;
+mod harness_auth;
 mod harness_consent;
 mod host_tls;
 mod manager;
@@ -59,6 +60,10 @@ pub use git::{
     GitSyncRequest, GitSyncResponse,
 };
 pub use harness::{HarnessId, InvalidHarnessId, MAX_HARNESS_ID_LEN};
+pub use harness_auth::{
+    ApiErrorDetails, HarnessAuthCheckRequest, HarnessAuthCheckResponse, HarnessAuthRequiredDetails,
+    HarnessAuthStateWire, StartHarnessLoginRequest, UnknownErrorDetails,
+};
 pub use harness_consent::{
     HarnessConsentEntryDto, HarnessConsentResponse, SetHarnessConsentRequest,
 };
@@ -442,6 +447,9 @@ pub enum TabOwnerWire {
         project_id: String,
     },
     Scratch(ScratchSummary),
+    HostLogin {
+        harness: HarnessId,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -451,7 +459,7 @@ impl TabOwnerWire {
     pub fn project_id(&self) -> Option<&str> {
         match self {
             Self::Project { project_id } => Some(project_id),
-            Self::Scratch(_) | Self::Unknown => None,
+            Self::Scratch(_) | Self::HostLogin { .. } | Self::Unknown => None,
         }
     }
 
@@ -459,7 +467,15 @@ impl TabOwnerWire {
     pub const fn scratch(&self) -> Option<&ScratchSummary> {
         match self {
             Self::Scratch(summary) => Some(summary),
-            Self::Project { .. } | Self::Unknown => None,
+            Self::Project { .. } | Self::HostLogin { .. } | Self::Unknown => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn host_login_harness(&self) -> Option<&HarnessId> {
+        match self {
+            Self::HostLogin { harness } => Some(harness),
+            Self::Project { .. } | Self::Scratch(_) | Self::Unknown => None,
         }
     }
 }
@@ -1370,6 +1386,19 @@ pub struct UpdateTaskRequest {
 pub struct ApiErrorResponse {
     pub code: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<ApiErrorDetails>,
+}
+
+impl ApiErrorResponse {
+    #[must_use]
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            details: None,
+        }
+    }
 }
 
 pub const ATTACHMENT_FILENAME_HEADER: &str = "x-beamshift-filename";

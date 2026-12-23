@@ -190,6 +190,7 @@ pub(crate) fn signal_allowed_for_permissions(
                     || perms.accessible_project_ids(Permission::ProjectShellLocal)
                         == AccessibleProjects::All
                     || perms.allows_untargeted(Permission::HostScratchUse)
+                    || perms.allows_untargeted(Permission::HostHarnessesManage)
             }
             ChangeTopic::Board | ChangeTopic::BoardDrafts => {
                 perms.accessible_project_ids(Permission::ProjectBoardRead)
@@ -247,6 +248,7 @@ pub(crate) fn signal_allowed_for_permissions(
             | ChangeTopic::Access => false,
         },
         ChangeScope::Scratch => perms.allows_untargeted(Permission::HostScratchUse),
+        ChangeScope::HostHarnesses => perms.allows_untargeted(Permission::HostHarnessesManage),
         ChangeScope::HostCommands => perms.allows_untargeted(Permission::HostCommandsRead),
         ChangeScope::HostDashboard => perms.allows_untargeted(Permission::HostDashboardRead),
         ChangeScope::HostNetwork => perms.allows_untargeted(Permission::HostNetworkRead),

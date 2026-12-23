@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod approvals;
+mod auth;
 mod compact;
 mod descriptor;
 mod discovery;

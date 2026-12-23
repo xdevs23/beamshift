@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,9 +13,11 @@ use beamshift_contracts::{
 use beamshift_core::harness_consent::{HarnessConsentStore, StoredHarnessConsent};
 use beamshift_core::manager_catalog::CatalogCommand;
 use beamshift_harness::{
-    CompactSupport, DiscoveredTerminalSession, ForkSupport, HarnessDescriptor, HarnessLayer,
-    ImportedSessionVmMount, ImportedSessionVmMountRequest, TerminalSessionDiscoveryEnv,
-    TerminalSessionError, TerminalSessionTranscript, normalize_slash_commands,
+    CompactSupport, DiscoveredTerminalSession, ForkSupport, HarnessAuthCheckTarget,
+    HarnessAuthSpec, HarnessAuthStatus, HarnessDescriptor, HarnessLayer, ImportedSessionVmMount,
+    ImportedSessionVmMountRequest, TerminalSessionDiscoveryEnv, TerminalSessionError,
+    TerminalSessionTranscript, is_descriptor_available, normalize_slash_commands,
+    resolve_harness_program,
 };
 use beamshift_store::{SqliteStore, StoreError};
 
@@ -87,6 +90,40 @@ impl HarnessPolicy {
     #[must_use]
     pub fn descriptor(&self, id: &HarnessId) -> Option<&'static HarnessDescriptor> {
         self.layer.get(id).map(|driver| driver.descriptor())
+    }
+
+    #[must_use]
+    pub fn auth_spec(&self, id: &HarnessId) -> Option<HarnessAuthSpec> {
+        self.layer.auth_spec(id)
+    }
+
+    #[must_use]
+    pub fn login_args_for(&self, id: &HarnessId, provider: Option<&str>) -> Vec<String> {
+        self.layer.login_args_for(id, provider)
+    }
+
+    #[must_use]
+    pub fn is_available_on_host(&self, id: &HarnessId) -> bool {
+        self.descriptor(id)
+            .is_some_and(|desc| is_descriptor_available(desc, self.layer.manifest()))
+    }
+
+    #[must_use]
+    pub fn resolve_program(&self, id: &HarnessId) -> Option<OsString> {
+        self.descriptor(id)
+            .map(|desc| resolve_harness_program(desc, self.layer.manifest()))
+    }
+
+    pub async fn check_auth_with_command(
+        &self,
+        id: &HarnessId,
+        program: &OsStr,
+        prefix_args: &[OsString],
+        target: HarnessAuthCheckTarget<'_>,
+    ) -> HarnessAuthStatus {
+        self.layer
+            .check_auth_with_command(id, program, prefix_args, target)
+            .await
     }
 
     #[must_use]

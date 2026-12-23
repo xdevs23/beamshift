@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -16,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
+use crate::auth::{HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus};
 use crate::descriptor::HarnessDescriptor;
 use crate::manifest::HarnessManifest;
 use crate::process::{is_descriptor_available, validate_beamshift_mcp_config_path};
@@ -441,6 +443,29 @@ pub struct StartedSession {
 
 pub trait HarnessDriver: Send + Sync {
     fn descriptor(&self) -> &'static HarnessDescriptor;
+
+    fn auth_spec(&self) -> Option<HarnessAuthSpec> {
+        None
+    }
+
+    fn login_args_for(&self, _provider: Option<&str>) -> Vec<String> {
+        self.auth_spec().map_or_else(Vec::new, |spec| {
+            crate::auth::owned_login_args(spec.login_args)
+        })
+    }
+
+    fn check_auth_with_command<'a>(
+        &'a self,
+        _program: &'a OsStr,
+        _prefix_args: &'a [OsString],
+        _target: HarnessAuthCheckTarget<'a>,
+    ) -> BoxFuture<'a, HarnessAuthStatus> {
+        Box::pin(async {
+            HarnessAuthStatus::Unknown {
+                reason: String::from("auth check is not supported for this harness"),
+            }
+        })
+    }
 
     fn is_available(&self, manifest: &HarnessManifest) -> bool {
         is_descriptor_available(self.descriptor(), manifest)

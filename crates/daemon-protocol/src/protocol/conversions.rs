@@ -51,6 +51,7 @@ impl From<TabOwner> for TabOwnerWire {
                 name: session.name,
                 dir: session.dir,
             },
+            TabOwner::HostLogin { harness } => Self::HostLogin { harness },
         }
     }
 }
@@ -60,6 +61,7 @@ impl From<TabOwnerWire> for TabOwner {
         match wire {
             TabOwnerWire::Project { project_id } => Self::Project(ProjectId::new(project_id)),
             TabOwnerWire::Scratch { name, dir } => Self::Scratch(ScratchSession { name, dir }),
+            TabOwnerWire::HostLogin { harness } => Self::HostLogin { harness },
         }
     }
 }
@@ -136,6 +138,19 @@ impl From<LaunchSpec> for LaunchSpecWire {
                 project_path,
                 label,
             },
+            LaunchSpec::HostCommand {
+                owner,
+                program,
+                args,
+                workdir,
+                label,
+            } => Self::HostCommand {
+                owner: owner.into(),
+                program,
+                args,
+                workdir,
+                label,
+            },
         }
     }
 }
@@ -172,6 +187,19 @@ impl From<LaunchSpecWire> for LaunchSpec {
             } => Self::LocalShell {
                 project_id: ProjectId::new(project_id),
                 project_path,
+                label,
+            },
+            LaunchSpecWire::HostCommand {
+                owner,
+                program,
+                args,
+                workdir,
+                label,
+            } => Self::HostCommand {
+                owner: owner.into(),
+                program,
+                args,
+                workdir,
                 label,
             },
         }

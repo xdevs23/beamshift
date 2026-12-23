@@ -29,6 +29,7 @@ pub enum Workspace {
     Empty,
     Project(ProjectRecord),
     Scratch,
+    HostLogin,
 }
 
 impl Workspace {
@@ -37,12 +38,13 @@ impl Workspace {
             Self::Empty => false,
             Self::Project(project) => tab.owner.project_id() == Some(project.id.as_str()),
             Self::Scratch => tab.owner.scratch().is_some(),
+            Self::HostLogin => tab.owner.host_login_harness().is_some(),
         }
     }
 
     pub fn owns_vm(&self, vm: &RunningVmSummary, worktrees: &[ProjectWorktreeRecord]) -> bool {
         match self {
-            Self::Empty => false,
+            Self::Empty | Self::HostLogin => false,
             Self::Project(project) => {
                 if vm.scratch.is_some() {
                     return false;
@@ -66,7 +68,7 @@ impl Workspace {
 
     pub fn session_owner(&self) -> Option<SessionOwner> {
         match self {
-            Self::Empty => None,
+            Self::Empty | Self::HostLogin => None,
             Self::Project(project) => Some(SessionOwner::Project(project.id.clone())),
             Self::Scratch => Some(SessionOwner::Scratch),
         }
@@ -77,6 +79,7 @@ impl Workspace {
 pub enum SessionOwner {
     Project(String),
     Scratch,
+    HostLogin,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +117,7 @@ pub enum SessionTarget {
 pub enum SessionPlace {
     Project(ProjectRecord),
     Scratch(ScratchSummary),
+    HostLogin { harness: HarnessId },
 }
 
 impl SessionPlace {
@@ -121,6 +125,7 @@ impl SessionPlace {
         match self {
             Self::Project(project) => SessionOwner::Project(project.id.clone()),
             Self::Scratch(_) => SessionOwner::Scratch,
+            Self::HostLogin { .. } => SessionOwner::HostLogin,
         }
     }
 }
@@ -189,6 +194,7 @@ impl SessionEntry {
                 project_subtitle(project).as_str().to_owned(),
             ),
             SessionPlace::Scratch(scratch) => (scratch.name.as_str(), scratch.path.clone()),
+            SessionPlace::HostLogin { harness } => (harness.as_str(), String::from("Host login")),
         };
         let label = self.label();
         [place_name, label.as_str(), subtitle.as_str()]
@@ -339,6 +345,9 @@ fn tab_entry(
 ) -> Option<SessionEntry> {
     let place = match &tab.owner {
         TabOwnerWire::Scratch(scratch) => SessionPlace::Scratch(scratch.clone()),
+        TabOwnerWire::HostLogin { harness } => SessionPlace::HostLogin {
+            harness: harness.clone(),
+        },
         TabOwnerWire::Project { project_id } => SessionPlace::Project(
             projects
                 .iter()
@@ -371,7 +380,9 @@ fn tab_entry(
         SessionPlace::Project(project) if is_managed_git(project) => worktrees_by_project
             .get(&project.id)
             .and_then(|list| find_tab_worktree_branch(tab, vms, list)),
-        SessionPlace::Project(_) | SessionPlace::Scratch(_) => None,
+        SessionPlace::Project(_) | SessionPlace::Scratch(_) | SessionPlace::HostLogin { .. } => {
+            None
+        }
     };
     let tab_age = u64::try_from(tab.created_at / i64::from(MILLIS_PER_SEC))
         .ok()

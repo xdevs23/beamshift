@@ -181,6 +181,9 @@ impl DaemonClient {
         ) {
             self.require_capability(DaemonCapability::VmLaunch)?;
         }
+        if matches!(spec, LaunchSpec::HostCommand { .. }) {
+            self.require_capability(DaemonCapability::HostCommand)?;
+        }
         let capabilities = self.capabilities();
         let (wire_host_files, legacy) = encode_open_tab_host_files(host_files, &capabilities);
         let request = RpcRequest::OpenTab {

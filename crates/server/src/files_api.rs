@@ -171,6 +171,7 @@ async fn try_open_tab_file(
                 && session.allows_project(Permission::ProjectShellLocal, project_id)
         }
         (TabOwner::Scratch(_), _) => session.allows_untargeted(Permission::HostScratchUse),
+        (TabOwner::HostLogin { .. }, _) => false,
     };
     if !authorized {
         return Some(file_unavailable_response());
@@ -412,6 +413,7 @@ pub(crate) async fn resolve_tab_cwd(
                 .map(|record| record.root_path))
         }
         TabOwner::Scratch(session) => Ok(session.dir.to_str().map(str::to_owned)),
+        TabOwner::HostLogin { .. } => Ok(None),
     }
 }
 

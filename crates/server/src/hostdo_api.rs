@@ -65,14 +65,7 @@ impl IntoResponse for HostCommandApiError {
                 String::from("Could not reach the terminal daemon. Try again."),
             ),
         };
-        (
-            status,
-            Json(ApiErrorResponse {
-                code: code.to_owned(),
-                message,
-            }),
-        )
-            .into_response()
+        (status, Json(ApiErrorResponse::new(code, message))).into_response()
     }
 }
 

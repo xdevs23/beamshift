@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use leptos::html;
+use leptos::portal::Portal;
 use leptos::prelude::*;
 
 use crate::drawer_shell::setup_modal_drawer_focus_and_keys;
@@ -148,33 +149,35 @@ pub fn BackgroundTaskDrawer(
 
     view! {
         <Show when=move || is_open.get()>
-            <div
-                class="fixed inset-0 z-[95] bg-dock-scrim backdrop-blur-[3px]"
-                on:click=move |event| {
-                    event.stop_propagation();
-                    inspected_id.set(None);
-                }
-            >
-                <aside
-                    node_ref=dialog_ref
-                    tabindex="-1"
-                    role="dialog"
-                    aria-modal="true"
-                    aria-label=aria_label
-                    class=format!(
-                        "{GLASS_SHEET} fixed top-3 bottom-3 right-3 max-sm:inset-x-2 max-sm:top-14 max-sm:bottom-2 max-sm:right-2 w-[min(540px,calc(100vw-24px))] max-sm:w-auto !rounded-[16px] flex flex-col overflow-hidden focus:outline-none motion-safe:animate-rise"
-                    )
-                    on:click=move |event| event.stop_propagation()
+            <Portal>
+                <div
+                    class="fixed inset-0 z-[110] bg-dock-scrim backdrop-blur-[3px]"
+                    on:click=move |event| {
+                        event.stop_propagation();
+                        inspected_id.set(None);
+                    }
                 >
-                    <BackgroundDrawerHeader
-                        active_task=active_task
-                        inspected_id=inspected_id
-                        now_ms=now_ms
-                        close_btn_ref=close_btn_ref
-                    />
-                    <BackgroundDrawerBody active_task=active_task />
-                </aside>
-            </div>
+                    <aside
+                        node_ref=dialog_ref
+                        tabindex="-1"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-label=aria_label
+                        class=format!(
+                            "{GLASS_SHEET} fixed top-3 bottom-3 right-3 max-sm:inset-x-2 max-sm:top-[calc(var(--mobile-top-bar-h)+10px)] max-sm:bottom-[calc(env(safe-area-inset-bottom,0px)+8px)] max-sm:right-2 w-[min(540px,calc(100vw-24px))] max-sm:w-auto !rounded-[16px] flex flex-col overflow-hidden focus:outline-none motion-safe:animate-rise"
+                        )
+                        on:click=move |event| event.stop_propagation()
+                    >
+                        <BackgroundDrawerHeader
+                            active_task=active_task
+                            inspected_id=inspected_id
+                            now_ms=now_ms
+                            close_btn_ref=close_btn_ref
+                        />
+                        <BackgroundDrawerBody active_task=active_task />
+                    </aside>
+                </div>
+            </Portal>
         </Show>
     }
 }

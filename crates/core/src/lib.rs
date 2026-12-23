@@ -9,6 +9,7 @@ pub mod board_comment;
 pub mod board_draft;
 pub mod board_event;
 pub mod board_evidence;
+pub mod board_ledger;
 pub mod board_request;
 pub mod change;
 pub mod harness_consent;

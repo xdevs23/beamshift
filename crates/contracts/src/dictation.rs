@@ -15,15 +15,6 @@ impl DictationInsert {
         }
     }
 
-    pub const fn move_to(&mut self, utf16_offset: usize) {
-        self.utf16_offset = utf16_offset;
-        self.inserted_any = false;
-    }
-
-    pub fn shift_by(&mut self, added_utf16: usize, max_utf16: usize) {
-        self.utf16_offset = self.utf16_offset.saturating_add(added_utf16).min(max_utf16);
-    }
-
     pub fn apply_delta(&mut self, draft: &mut String, delta: &str) -> bool {
         if delta.is_empty() {
             return false;
@@ -197,20 +188,6 @@ mod tests {
     }
 
     #[test]
-    fn resets_boundary_state_after_manual_cursor_move() {
-        let mut draft = String::from("Hello");
-        let mut insert = DictationInsert::at_utf16(5);
-        assert!(insert.apply_delta(&mut draft, "world"));
-        assert_eq!(draft, "Hello world");
-
-        draft.push(' ');
-        insert.move_to(draft.encode_utf16().count());
-        assert!(!insert.inserted_any);
-        assert!(insert.apply_delta(&mut draft, " next"));
-        assert_eq!(draft, "Hello world next");
-    }
-
-    #[test]
     fn clamps_oversized_offset_and_converts_surrogate_pairs() {
         let text = "a🚀b";
         assert_eq!(utf16_offset_to_byte_index(text, 0), 0);
@@ -226,15 +203,5 @@ mod tests {
         assert!(insert.apply_delta(&mut draft, "there"));
         assert_eq!(draft, "Hi there");
         assert_eq!(insert.utf16_offset, 8);
-    }
-
-    #[test]
-    fn shifts_insertion_offset_and_clamps_to_draft_length() {
-        let mut insert = DictationInsert::at_utf16(5);
-        insert.shift_by(8, 20);
-        assert_eq!(insert.utf16_offset, 13);
-
-        insert.shift_by(10, 15);
-        assert_eq!(insert.utf16_offset, 15);
     }
 }

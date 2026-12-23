@@ -18,7 +18,7 @@ use crate::attachment_drop::DragDropState;
 use crate::client_state::ManagerModelPrefs;
 use crate::dom_events::update_rim_pointer;
 use crate::draft_sync::{
-    DraftSyncController, DraftSyncMirror, draft_sync_textarea_class, has_unsynced_text,
+    DraftSyncController, DraftSyncMirror, draft_sync_textarea_class, should_render_body_mirror,
 };
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
@@ -686,7 +686,7 @@ fn ComposerTextarea(
     let synced_body = draft_sync.synced_body();
     let is_composing = draft_sync.is_composing();
     let mirror_active = Memo::new(move |_| {
-        !is_composing.get() && has_unsynced_text(&synced_body.get(), &draft_text.get())
+        should_render_body_mirror(is_composing.get(), &synced_body.get(), &draft_text.get())
     });
 
     view! {
@@ -730,7 +730,9 @@ fn ComposerTextarea(
                         return;
                     }
                     command_error.set(None);
-                    draft_text.set(event_target_value(&event));
+                    let next = event_target_value(&event);
+                    draft_text.set(next.clone());
+                    draft_sync.set_body(next);
                     if dictation.phase.get_untracked().is_recording() {
                         draft_sync.flush_now();
                     }
@@ -1040,7 +1042,8 @@ fn handle_composer_keydown(
         if let Some(el) = textarea_ref.try_get_untracked().flatten() {
             let (next, next_caret) = insert_newline_in_textarea(&el);
             signals.command_error.set(None);
-            signals.draft_text.set(next);
+            signals.draft_text.set(next.clone());
+            signals.draft_sync.set_body(next);
             if actions.dictation.phase.get_untracked().is_recording() {
                 signals.draft_sync.flush_now();
                 actions.dictation.update_insert_offset(next_caret);
@@ -1133,20 +1136,6 @@ fn DictationLiveBanner(
     draft_text: RwSignal<String>,
     textarea_ref: NodeRef<Textarea>,
 ) -> impl IntoView {
-    let resume_button_ref = NodeRef::<Button>::new();
-    let focus_frame = StoredValue::new_local(Option::<AnimationFrameRequestHandle>::None);
-    let focus_resume = Effect::new(move |_| {
-        if dictation.phase.get() == DictatePhase::ResumePrompt {
-            schedule_animation_frame(focus_frame, "resume dictation focus", move || {
-                focus_button_ref(&resume_button_ref);
-            });
-        }
-    });
-    on_cleanup(move || {
-        focus_resume.stop();
-        cancel_animation_frame(focus_frame);
-    });
-
     let inserting_mid_draft = Memo::new(move |_| {
         dictation.phase.get().is_recording()
             && dictation
@@ -1227,33 +1216,9 @@ fn DictationLiveBanner(
                         <div
                             role="region"
                             aria-label="Resume dictation"
-                            tabindex="-1"
                             class="bs-rim-left flex items-center flex-wrap gap-2 pl-[11px] pr-2 py-1.5 rounded-[9px] text-[12.5px] leading-[1.35]"
                             data-tone=RimTone::Info.as_data_tone()
                             on:pointermove=move |event| update_rim_pointer(&event)
-                            on:keydown=move |event: KeyboardEvent| {
-                                match event.key().as_str() {
-                                    "Escape" => {
-                                        event.prevent_default();
-                                        dictation.dismiss_resume_prompt();
-                                        focus_textarea_ref(&textarea_ref);
-                                    }
-                                    " " | "Enter" => {
-                                        let on_dismiss = event
-                                            .target()
-                                            .and_then(|target| target.dyn_into::<HtmlElement>().ok())
-                                            .is_some_and(|el| {
-                                                el.get_attribute("data-dictation-dismiss").is_some()
-                                            });
-                                        if !on_dismiss {
-                                            event.prevent_default();
-                                            dictation.resume_from_prompt(None);
-                                            focus_textarea_ref(&textarea_ref);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
                         >
                             <IconMic class="!w-3.5 !h-3.5 text-info flex-none" />
                             <span class="flex-1 min-w-0 text-text-strong font-medium">
@@ -1261,9 +1226,15 @@ fn DictationLiveBanner(
                             </span>
                             <div class="flex items-center gap-1.5 flex-none">
                                 <button
-                                    node_ref=resume_button_ref
                                     type="button"
                                     class="h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[12px] font-medium bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] hover:bg-surface-hi cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                                    on:keydown=move |event: KeyboardEvent| {
+                                        if event.key() == "Escape" {
+                                            event.prevent_default();
+                                            dictation.dismiss_resume_prompt();
+                                            focus_textarea_ref(&textarea_ref);
+                                        }
+                                    }
                                     on:click=move |_| {
                                         dictation.resume_from_prompt(None);
                                         focus_textarea_ref(&textarea_ref);
@@ -1277,6 +1248,13 @@ fn DictationLiveBanner(
                                     data-dictation-dismiss="true"
                                     aria-label="Dismiss resume dictation prompt"
                                     class="h-7 px-2 rounded-[7px] inline-flex items-center text-[12px] text-text-muted hover:text-text-strong hover:bg-hover cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                                    on:keydown=move |event: KeyboardEvent| {
+                                        if event.key() == "Escape" {
+                                            event.prevent_default();
+                                            dictation.dismiss_resume_prompt();
+                                            focus_textarea_ref(&textarea_ref);
+                                        }
+                                    }
                                     on:click=move |_| {
                                         dictation.dismiss_resume_prompt();
                                         focus_textarea_ref(&textarea_ref);
@@ -2209,6 +2187,8 @@ mod tests {
             model: None,
             reasoning_effort: None,
             delivery_mode: MessageDeliveryMode::Queue,
+            draft_target_id: None,
+            draft_revision: None,
         };
         let steer_req = SendManagerMessageRequest {
             delivery_mode: MessageDeliveryMode::Steer,

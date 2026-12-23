@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::cell::RefCell;
-use std::fmt::Write as _;
 use std::rc::Rc;
 
 use beamshift_contracts::{
@@ -18,6 +17,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{BinaryType, CloseEvent, MessageEvent, WebSocket};
 
+use crate::api::ClientApiError;
 use crate::draft_sync::{DraftSyncController, DraftSyncTarget};
 use crate::float_convert::float_to_u64;
 use crate::socket::{ConnectionState, ServerSocketLifecycle, same_origin_websocket_url};
@@ -51,6 +51,11 @@ impl DictatePhase {
     #[must_use]
     pub const fn is_recording(self) -> bool {
         matches!(self, Self::Preparing | Self::Listening | Self::Finishing)
+    }
+
+    #[must_use]
+    pub const fn should_pause_for_restart(self) -> bool {
+        matches!(self, Self::Preparing | Self::Listening)
     }
 
     #[must_use]
@@ -119,6 +124,7 @@ pub enum SocketCloseOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerErrorOutcome {
     PausedForRestart(Option<DictationResumeIntent>),
+    EndedQuietly,
     ErrorToast(String),
 }
 
@@ -179,7 +185,7 @@ impl DictationStateMachine {
         target: Option<&DraftSyncTarget>,
         now_ms: u64,
     ) -> Option<DictationResumeIntent> {
-        if !self.phase.is_recording() && self.phase != DictatePhase::PausedForRestart {
+        if !self.phase.should_pause_for_restart() && self.phase != DictatePhase::PausedForRestart {
             return None;
         }
         self.phase = DictatePhase::PausedForRestart;
@@ -188,13 +194,18 @@ impl DictationStateMachine {
         intent
     }
 
-    pub fn on_server_reconnected(&mut self, target: Option<&DraftSyncTarget>) -> ReconnectDecision {
+    pub fn on_server_reconnected(
+        &mut self,
+        target: Option<&DraftSyncTarget>,
+        now_ms: u64,
+    ) -> ReconnectDecision {
         if self.phase != DictatePhase::PausedForRestart {
             return ReconnectDecision::Noop;
         }
         let matches = match (self.resume_intent.as_ref(), target) {
-            (Some(intent), Some(active)) => intent.matches_target(active),
-            (None, Some(_)) => true,
+            (Some(intent), Some(active)) => {
+                intent.is_fresh(now_ms) && intent.matches_target(active)
+            }
             _ => false,
         };
         self.resume_intent = None;
@@ -263,8 +274,14 @@ impl DictationStateMachine {
         now_ms: u64,
     ) -> ServerErrorOutcome {
         if code == VoiceErrorCode::ServerRestarting {
-            let intent = self.on_paused_for_restart(target, now_ms);
-            return ServerErrorOutcome::PausedForRestart(intent);
+            if self.phase.should_pause_for_restart() || self.phase == DictatePhase::PausedForRestart
+            {
+                let intent = self.on_paused_for_restart(target, now_ms);
+                return ServerErrorOutcome::PausedForRestart(intent);
+            }
+            self.resume_intent = None;
+            self.phase = DictatePhase::Idle;
+            return ServerErrorOutcome::EndedQuietly;
         }
         self.resume_intent = None;
         self.phase = DictatePhase::Idle;
@@ -281,7 +298,7 @@ impl DictationStateMachine {
         if self.phase == DictatePhase::PausedForRestart {
             return SocketCloseOutcome::StayPaused;
         }
-        if close_code == WS_CLOSE_SERVICE_RESTART && self.phase.is_recording() {
+        if close_code == WS_CLOSE_SERVICE_RESTART && self.phase.should_pause_for_restart() {
             let intent = self.on_paused_for_restart(target, now_ms);
             return SocketCloseOutcome::PausedForRestart(intent);
         }
@@ -320,10 +337,12 @@ pub fn build_dictate_ws_path(
         "/ws/manager/dictate?project_id={encoded_project}&scope_kind={scope}&target_id={encoded_target}"
     );
     if let Some(offset) = insert_offset {
-        let _written = write!(path, "&insert_offset={offset}");
+        path.push_str("&insert_offset=");
+        path.push_str(&offset.to_string());
     }
-    if let Some(rev) = base_revision.filter(|value| *value >= 1) {
-        let _written = write!(path, "&base_revision={rev}");
+    if let Some(rev) = base_revision.filter(|value| *value >= 0) {
+        path.push_str("&base_revision=");
+        path.push_str(&rev.to_string());
     }
     Some(path)
 }
@@ -395,7 +414,7 @@ impl ManagerDictation {
                     && controller
                         .phase
                         .try_get_untracked()
-                        .is_some_and(DictatePhase::is_recording)
+                        .is_some_and(DictatePhase::should_pause_for_restart)
                 {
                     controller.pause_for_restart(false);
                 }
@@ -410,6 +429,15 @@ impl ManagerDictation {
                 }
                 rev
             })
+        });
+        let target_change_effect = Effect::new(move |prev: Option<Option<DraftSyncTarget>>| {
+            let current = draft_target.get();
+            if let Some(previous) = prev
+                && previous != current
+            {
+                controller.cancel_if_target_mismatched(current.as_ref());
+            }
+            current
         });
         let mount_resume_effect = Effect::new(move |_| {
             let Some(target) = draft_target.get() else {
@@ -431,6 +459,7 @@ impl ManagerDictation {
             if let Some(effect) = reconnected_effect {
                 effect.stop();
             }
+            target_change_effect.stop();
             mount_resume_effect.stop();
             controller.cleanup_on_unmount();
         });
@@ -492,11 +521,15 @@ impl ManagerDictation {
         let Some(inner) = self.internals() else {
             return;
         };
+        let base_revision = inner.draft_sync.synced_revision();
         let updated = inner.session.try_update_value(|slot| {
             if let Some(active) = slot.as_mut() {
                 active.current_offset = Some(utf16_offset);
                 if let Some(socket) = active.socket.as_ref() {
-                    socket.send(&VoiceClientMessage::Cursor { utf16_offset });
+                    socket.send(&VoiceClientMessage::Cursor {
+                        utf16_offset,
+                        base_revision,
+                    });
                 }
                 true
             } else {
@@ -515,6 +548,7 @@ impl ManagerDictation {
         let Some(inner) = self.internals() else {
             return;
         };
+        let base_revision = inner.draft_sync.synced_revision();
         let shifted = inner
             .session
             .try_update_value(|slot| {
@@ -523,7 +557,10 @@ impl ManagerDictation {
                 let next = base.saturating_add(added_utf16).min(max_utf16);
                 active.current_offset = Some(next);
                 if let Some(socket) = active.socket.as_ref() {
-                    socket.send(&VoiceClientMessage::Cursor { utf16_offset: next });
+                    socket.send(&VoiceClientMessage::Cursor {
+                        utf16_offset: next,
+                        base_revision,
+                    });
                 }
                 Some(next)
             })
@@ -536,6 +573,22 @@ impl ManagerDictation {
             if !self.pending_caret.is_disposed() {
                 self.pending_caret.set(Some(offset));
             }
+        }
+    }
+
+    fn cancel_if_target_mismatched(self, next_target: Option<&DraftSyncTarget>) {
+        let Some(inner) = self.internals() else {
+            return;
+        };
+        let mismatched = inner
+            .session
+            .try_with_value(|slot| {
+                slot.as_ref()
+                    .is_some_and(|active| Some(&active.target) != next_target)
+            })
+            .unwrap_or(false);
+        if mismatched {
+            self.cancel();
         }
     }
 
@@ -595,7 +648,10 @@ impl ManagerDictation {
         let target = inner.draft_target.try_get_untracked().flatten();
         let decision = inner
             .machine
-            .try_with_value(|cell| cell.borrow_mut().on_server_reconnected(target.as_ref()))
+            .try_with_value(|cell| {
+                cell.borrow_mut()
+                    .on_server_reconnected(target.as_ref(), now_epoch_millis())
+            })
             .unwrap_or(ReconnectDecision::Noop);
         match decision {
             ReconnectDecision::Noop => {
@@ -721,6 +777,7 @@ impl ManagerDictation {
         }
         inner.session.set_value(Some(ActiveDictation {
             id,
+            target: target.clone(),
             socket: None,
             socket_opened: false,
             capture,
@@ -739,9 +796,9 @@ impl ManagerDictation {
                         .await
                 }
             };
-            let (started, base_revision) =
+            let (started, flush_result) =
                 join(capture_fut, inner.draft_sync.flush_and_wait()).await;
-            self.finish_start(id, &target, started, base_revision, auto_resume);
+            self.finish_start(id, &target, started, flush_result, auto_resume);
         });
     }
 
@@ -750,7 +807,7 @@ impl ManagerDictation {
         id: u64,
         target: &DraftSyncTarget,
         started: Result<(), CaptureError>,
-        base_revision: Option<i64>,
+        flush_result: Result<Option<i64>, ClientApiError>,
         auto_resume: bool,
     ) {
         if !self.is_current(id) {
@@ -758,6 +815,20 @@ impl ManagerDictation {
         }
         let Some(inner) = self.internals() else {
             return;
+        };
+        if inner.draft_target.try_get_untracked().flatten().as_ref() != Some(target) {
+            self.end_session(false);
+            return;
+        }
+        let base_revision = match flush_result {
+            Ok(rev) => Some(rev.unwrap_or(0)),
+            Err(err) => {
+                self.end_session(false);
+                inner
+                    .show_toast
+                    .run((format!("Couldn't save draft before dictation: {err}"), true));
+                return;
+            }
         };
         match started {
             Ok(()) => {
@@ -943,7 +1014,15 @@ impl ManagerDictation {
                 self.apply_server_draft_update(id, body, revision, caret_utf16);
             }
             VoiceServerMessage::PausedForRestart => {
-                self.pause_for_restart(true);
+                if self
+                    .phase
+                    .try_get_untracked()
+                    .is_some_and(DictatePhase::should_pause_for_restart)
+                {
+                    self.pause_for_restart(true);
+                } else {
+                    self.end_session(false);
+                }
             }
             VoiceServerMessage::Done => {
                 let next = inner
@@ -976,6 +1055,9 @@ impl ManagerDictation {
                     ServerErrorOutcome::PausedForRestart(_) => {
                         self.pause_for_restart(true);
                     }
+                    ServerErrorOutcome::EndedQuietly => {
+                        self.end_session(false);
+                    }
                     ServerErrorOutcome::ErrorToast(text) => {
                         inner.voice_model.refresh();
                         self.end_session(false);
@@ -994,18 +1076,30 @@ impl ManagerDictation {
         if inner.draft_text.is_disposed() {
             return;
         }
-        let applied = inner
-            .draft_sync
-            .apply_server_dictation_body(body.clone(), revision);
-        if !applied {
+        let session_target = inner
+            .session
+            .try_with_value(|slot| {
+                slot.as_ref()
+                    .filter(|item| item.id == id)
+                    .map(|item| item.target.clone())
+            })
+            .flatten();
+        let current_target = inner.draft_target.try_get_untracked().flatten();
+        if session_target.is_none() || session_target != current_target {
+            self.end_session(false);
             return;
         }
-        if inner.draft_text.get_untracked() != body {
-            inner.draft_text.set(body);
+        let Some(outcome) = inner.draft_sync.apply_server_dictation_body(body, revision) else {
+            return;
+        };
+        if inner.draft_text.get_untracked() != outcome.body {
+            inner.draft_text.set(outcome.body);
         }
         let stored = inner.session.try_update_value(|slot| {
             if let Some(active) = slot.as_mut().filter(|item| item.id == id) {
-                active.current_offset = Some(caret_utf16);
+                if !outcome.has_unsent_local {
+                    active.current_offset = Some(caret_utf16);
+                }
                 true
             } else {
                 false
@@ -1016,7 +1110,10 @@ impl ManagerDictation {
         {
             inner.paused_insert_offset.set_value(Some(caret_utf16));
         }
-        if stored == Some(true) && self.phase.try_get_untracked().is_some() {
+        if stored == Some(true)
+            && !outcome.has_unsent_local
+            && self.phase.try_get_untracked().is_some()
+        {
             if self.phase.try_get_untracked() != Some(DictatePhase::PausedForRestart) {
                 inner.set_insert_offset.set(Some(caret_utf16));
             }
@@ -1180,6 +1277,7 @@ impl Drop for IntervalGuard {
 
 struct ActiveDictation {
     id: u64,
+    target: DraftSyncTarget,
     socket: Option<DictateSocket>,
     socket_opened: bool,
     capture: CaptureGuard,
@@ -1319,9 +1417,7 @@ mod tests {
         assert_eq!(machine.begin_preparing(), DictatePhase::Preparing);
         assert_eq!(machine.on_listening(), DictatePhase::Listening);
 
-        let intent = machine
-            .on_paused_for_restart(Some(&target), 10_000)
-            .expect_or_none();
+        let intent = machine.on_paused_for_restart(Some(&target), 10_000);
         assert!(intent.is_some());
         assert_eq!(machine.phase(), DictatePhase::PausedForRestart);
         assert_eq!(
@@ -1331,7 +1427,7 @@ mod tests {
         assert_eq!(machine.phase(), DictatePhase::PausedForRestart);
 
         assert_eq!(
-            machine.on_server_reconnected(Some(&target)),
+            machine.on_server_reconnected(Some(&target), 15_000),
             ReconnectDecision::AutoResume
         );
         assert_eq!(machine.resume_intent(), None);
@@ -1340,11 +1436,62 @@ mod tests {
     }
 
     #[test]
+    fn finishing_phase_never_pauses_or_resumes_on_restart() {
+        let target = sample_target();
+        let mut machine = DictationStateMachine::new();
+        assert_eq!(machine.begin_preparing(), DictatePhase::Preparing);
+        assert_eq!(machine.on_listening(), DictatePhase::Listening);
+        assert_eq!(machine.on_stop(), DictatePhase::Finishing);
+
+        assert_eq!(machine.on_paused_for_restart(Some(&target), 10_000), None);
+        assert_eq!(machine.phase(), DictatePhase::Finishing);
+        assert_eq!(
+            machine.on_socket_closed(true, WS_CLOSE_SERVICE_RESTART, Some(&target), 10_050),
+            SocketCloseOutcome::EndedQuietly
+        );
+        assert_eq!(machine.phase(), DictatePhase::Idle);
+
+        assert_eq!(machine.begin_preparing(), DictatePhase::Preparing);
+        assert_eq!(machine.on_listening(), DictatePhase::Listening);
+        assert_eq!(machine.on_stop(), DictatePhase::Finishing);
+        assert_eq!(
+            machine.on_server_error(
+                VoiceErrorCode::ServerRestarting,
+                String::from("restarting"),
+                Some(&target),
+                11_000,
+            ),
+            ServerErrorOutcome::EndedQuietly
+        );
+        assert_eq!(machine.phase(), DictatePhase::Idle);
+    }
+
+    #[test]
+    fn on_server_reconnected_rejects_expired_intent_past_sixty_second_ttl() {
+        let target = sample_target();
+        let mut machine = DictationStateMachine::new();
+        assert_eq!(machine.begin_preparing(), DictatePhase::Preparing);
+        assert_eq!(machine.on_listening(), DictatePhase::Listening);
+        assert!(
+            machine
+                .on_paused_for_restart(Some(&target), 10_000)
+                .is_some()
+        );
+
+        assert_eq!(
+            machine.on_server_reconnected(Some(&target), 10_000 + DICTATION_RESUME_TTL_MS + 1),
+            ReconnectDecision::Noop
+        );
+        assert_eq!(machine.phase(), DictatePhase::Idle);
+        assert_eq!(machine.resume_intent(), None);
+    }
+
+    #[test]
     fn paused_for_restart_hard_reload_transitions_to_resume_prompt_when_autoplay_blocks() {
         let target = sample_target();
         let mut before_reload = DictationStateMachine::new();
-        let _ = before_reload.begin_preparing();
-        let _ = before_reload.on_listening();
+        assert_eq!(before_reload.begin_preparing(), DictatePhase::Preparing);
+        assert_eq!(before_reload.on_listening(), DictatePhase::Listening);
         let persisted_intent = before_reload.on_paused_for_restart(Some(&target), 50_000);
         assert!(persisted_intent.is_some());
 
@@ -1402,8 +1549,8 @@ mod tests {
     fn unexpected_drop_toasts_while_restart_close_and_restart_error_pause_cleanly() {
         let target = sample_target();
         let mut drop_machine = DictationStateMachine::new();
-        let _ = drop_machine.begin_preparing();
-        let _ = drop_machine.on_listening();
+        assert_eq!(drop_machine.begin_preparing(), DictatePhase::Preparing);
+        assert_eq!(drop_machine.on_listening(), DictatePhase::Listening);
         assert_eq!(
             drop_machine.on_socket_closed(true, 1006, Some(&target), 2_000),
             SocketCloseOutcome::ErrorToast("Speech connection dropped")
@@ -1411,8 +1558,8 @@ mod tests {
         assert_eq!(drop_machine.phase(), DictatePhase::Idle);
 
         let mut close_1012 = DictationStateMachine::new();
-        let _ = close_1012.begin_preparing();
-        let _ = close_1012.on_listening();
+        assert_eq!(close_1012.begin_preparing(), DictatePhase::Preparing);
+        assert_eq!(close_1012.on_listening(), DictatePhase::Listening);
         assert!(matches!(
             close_1012.on_socket_closed(true, WS_CLOSE_SERVICE_RESTART, Some(&target), 3_000),
             SocketCloseOutcome::PausedForRestart(Some(_))
@@ -1420,8 +1567,8 @@ mod tests {
         assert_eq!(close_1012.phase(), DictatePhase::PausedForRestart);
 
         let mut err_restart = DictationStateMachine::new();
-        let _ = err_restart.begin_preparing();
-        let _ = err_restart.on_listening();
+        assert_eq!(err_restart.begin_preparing(), DictatePhase::Preparing);
+        assert_eq!(err_restart.on_listening(), DictatePhase::Listening);
         assert!(matches!(
             err_restart.on_server_error(
                 VoiceErrorCode::ServerRestarting,
@@ -1446,22 +1593,16 @@ mod tests {
         );
 
         let mut sync = DraftSyncMachine::new();
-        assert!(sync.apply_server_dictation_body(String::from("Server dictated text"), 4));
+        let outcome = sync.apply_server_dictation_body(String::from("Server dictated text"), 4);
+        assert!(outcome.is_some());
         assert_eq!(sync.local().body, "Server dictated text");
         assert_eq!(sync.synced().body, "Server dictated text");
         assert_eq!(sync.synced_revision(), Some(4));
         assert!(!sync.has_unsynced_changes());
-        assert!(!sync.has_unsynced_body());
-        assert!(!sync.should_render_body_mirror());
-    }
-
-    trait OptionExt<T> {
-        fn expect_or_none(self) -> Option<T>;
-    }
-
-    impl<T> OptionExt<T> for Option<T> {
-        fn expect_or_none(self) -> Option<T> {
-            self
-        }
+        assert!(!crate::draft_sync::should_render_body_mirror(
+            false,
+            &sync.synced().body,
+            &sync.local().body
+        ));
     }
 }

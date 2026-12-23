@@ -7,16 +7,19 @@ use std::str::FromStr;
 pub use beamshift_contracts::DictationInsert;
 
 use crate::access::AccessLinkId;
+use crate::change::ChangeTopic;
 use crate::project::ProjectId;
 
 pub const MAX_DRAFT_TARGET_ID_LEN: usize = 128;
 pub const MAX_DRAFT_BODY_BYTES: usize = 512 * 1024;
 pub const MAX_DRAFT_TITLE_BYTES: usize = 4 * 1024;
 pub const MAX_DRAFT_ATTACHMENTS: usize = 64;
-pub const MAX_DRAFT_QUOTES: usize = 64;
+pub const MAX_DRAFT_ATTACHMENT_ID_BYTES: usize = 128;
+pub const MAX_DRAFT_QUOTES: usize = 32;
 pub const MAX_DRAFT_QUOTE_ID_BYTES: usize = 128;
 pub const MAX_DRAFT_QUOTE_LABEL_BYTES: usize = 512;
-pub const MAX_DRAFT_QUOTE_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_DRAFT_QUOTE_TEXT_BYTES: usize = 16 * 1024;
+pub const MAX_DRAFT_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DraftScopeKind {
@@ -34,6 +37,15 @@ impl DraftScopeKind {
             Self::CodingChat => "coding_chat",
             Self::BoardTask => "board_task",
             Self::BoardComment => "board_comment",
+        }
+    }
+
+    #[must_use]
+    pub const fn change_topic(self) -> ChangeTopic {
+        match self {
+            Self::ManagerChat => ChangeTopic::ManagerDrafts,
+            Self::CodingChat => ChangeTopic::CodingDrafts,
+            Self::BoardTask | Self::BoardComment => ChangeTopic::BoardDrafts,
         }
     }
 }
@@ -141,6 +153,25 @@ impl UpsertServerDraft {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerDraftState {
+    pub draft: Option<ServerDraft>,
+    pub revision: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpsertServerDraftOutcome {
+    Saved(ServerDraftState),
+    Conflict(ServerDraftState),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClearServerDraftOutcome {
+    Cleared(i64),
+    AlreadyEmpty(Option<i64>),
+    Conflict(ServerDraftState),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftDictationOutcome {
     pub body: String,
@@ -152,14 +183,26 @@ pub struct DraftDictationOutcome {
 pub trait ServerDraftStore: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
-    fn get_draft(&self, key: &DraftKey) -> Result<Option<ServerDraft>, Self::Error>;
+    fn get_draft_state(&self, key: &DraftKey) -> Result<ServerDraftState, Self::Error>;
+
+    fn get_draft(&self, key: &DraftKey) -> Result<Option<ServerDraft>, Self::Error> {
+        Ok(self.get_draft_state(key)?.draft)
+    }
 
     fn upsert_draft(
         &self,
         key: &DraftKey,
         payload: &UpsertServerDraft,
+        expected_revision: Option<i64>,
         actor_link_id: Option<AccessLinkId>,
-    ) -> Result<Option<ServerDraft>, Self::Error>;
+    ) -> Result<UpsertServerDraftOutcome, Self::Error>;
+
+    fn clear_draft(
+        &self,
+        key: &DraftKey,
+        expected_revision: Option<i64>,
+        actor_link_id: Option<AccessLinkId>,
+    ) -> Result<ClearServerDraftOutcome, Self::Error>;
 
     fn splice_draft_dictation(
         &self,
@@ -171,6 +214,14 @@ pub trait ServerDraftStore: Send + Sync {
     ) -> Result<Option<DraftDictationOutcome>, Self::Error>;
 
     fn delete_draft(&self, key: &DraftKey) -> Result<bool, Self::Error>;
+
+    fn delete_drafts_matching(
+        &self,
+        project_id: &ProjectId,
+        scope_kind: DraftScopeKind,
+        target_ids: &[String],
+        target_prefixes: &[String],
+    ) -> Result<usize, Self::Error>;
 }
 
 #[cfg(test)]

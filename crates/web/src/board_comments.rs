@@ -560,10 +560,14 @@ fn submit_comment(submit: &CommentSubmitContext) {
         return;
     }
     let raw_body = submit.body.get_untracked();
+    let draft_revision = Some(submit.draft_sync.synced_revision().unwrap_or(0));
+    submit.draft_sync.cancel_pending_timer();
+    submit.save.set(SaveState::Saving);
     let staged = submit.attachments.take_ready_for_send();
     let attachment_ids = staged.attachment_ids();
     let trimmed_body = (!raw_body.trim().is_empty()).then_some(raw_body);
     if trimmed_body.is_none() && attachment_ids.is_empty() {
+        submit.save.set(SaveState::Idle);
         return;
     }
     submit.ctx.mark_edited();
@@ -571,8 +575,8 @@ fn submit_comment(submit: &CommentSubmitContext) {
         parent_comment_id: submit.parent_comment_id,
         body: trimmed_body,
         attachment_ids,
+        draft_revision,
     };
-    submit.save.set(SaveState::Saving);
     spawn_local(async move {
         let outcome = api::create_task_comment(submit.task_id, &payload).await;
         if submit.save.is_disposed() {
@@ -641,7 +645,9 @@ fn TaskCommentComposer(
     });
     let sync_attachments = Effect::new(move |_| {
         let ready_ids = attachments.ready_attachment_ids();
-        draft_sync.set_attachment_ids(ready_ids);
+        if !is_saving.get() {
+            draft_sync.set_attachment_ids(ready_ids);
+        }
     });
     let promote_on_attach = Effect::new(move |_| {
         if attachments.has_any() {

@@ -15,11 +15,11 @@ use crate::attachment_drop::{DragDropState, DroppedItems};
 use crate::attachments::{StreamingFileUpload, whole_percent};
 use crate::attachments_ui::file_list_items;
 use crate::client_state::{ChatDraftKey, PersistedStagedAttachment};
+use crate::draft_sync::DraftSyncTarget;
 use crate::float_convert::float_to_u64;
 
 use self::buckets::{
     AttachmentBucketKey, BucketMutationEffects, ServerAttachmentCheck, StagedAttachmentBucketStore,
-    ready_persisted_items,
 };
 
 const KB: u64 = 1024;
@@ -165,11 +165,6 @@ impl StagedSendAttachments {
             .iter()
             .filter_map(|item| item.status.server_id().map(str::to_owned))
             .collect()
-    }
-
-    #[must_use]
-    pub fn persisted_items(&self) -> Vec<PersistedStagedAttachment> {
-        ready_persisted_items(&self.items)
     }
 
     #[must_use]
@@ -361,19 +356,13 @@ impl StagedAttachmentController {
     pub fn verify_bucket_attachments(self, key: &ChatDraftKey) {
         let in_current_project = !self.store.is_disposed()
             && self.scope_id.try_get_untracked().as_deref() == Some(key.project_id.as_str());
-        if in_current_project {
-            if let Some(checks) = self.store.try_with_value(|store| {
+        if in_current_project
+            && let Some(checks) = self.store.try_with_value(|store| {
                 store.server_checks_for_bucket(&AttachmentBucketKey::Chat(key.clone()))
-            }) {
-                self.spawn_server_checks(checks);
-            }
-            return;
+            })
+        {
+            self.spawn_server_checks(checks);
         }
-        let Some(preview_fn) = self.endpoint.preview else {
-            return;
-        };
-        let persisted = load_persisted_for_chat_key(key);
-        verify_persisted_in_storage(key, persisted, preview_fn);
     }
 
     pub fn verify_active_attachment_preview(self, local_id: u64) {
@@ -392,7 +381,7 @@ impl StagedAttachmentController {
         let target = key.map(AttachmentBucketKey::Chat);
         if let Some(effects) = self
             .store
-            .try_update_value(|store| store.switch_bucket(target, load_persisted_for_chat_key))
+            .try_update_value(|store| store.switch_bucket(target))
         {
             self.apply_effects(effects);
         }
@@ -471,11 +460,7 @@ impl StagedAttachmentController {
         }
         let restored = staged.into_items();
         if let Some(effects) = self.store.try_update_value(|store| {
-            store.restore_after_failed_send_for(
-                &AttachmentBucketKey::Single,
-                restored,
-                load_persisted_for_chat_key,
-            )
+            store.restore_after_failed_send_for(&AttachmentBucketKey::Single, restored)
         }) {
             self.apply_effects(effects);
         }
@@ -493,15 +478,12 @@ impl StagedAttachmentController {
                 store.restore_after_failed_send_for(
                     &AttachmentBucketKey::Chat(key.clone()),
                     restored,
-                    load_persisted_for_chat_key,
                 )
             }) {
                 self.apply_effects(effects);
             }
             return;
         }
-        let persisted = staged.persisted_items();
-        prepend_persisted_attachments_in_storage(key, &persisted);
         drop(staged);
     }
 
@@ -516,24 +498,17 @@ impl StagedAttachmentController {
         }
         let in_current_project = !self.items.is_disposed()
             && self.scope_id.try_get_untracked().as_deref() == Some(key.project_id.as_str());
-        if in_current_project {
-            if let Some(effects) = self.store.try_update_value(|store| {
+        if in_current_project
+            && let Some(effects) = self.store.try_update_value(|store| {
                 store.prepend_server_attachments_for(
                     &AttachmentBucketKey::Chat(key.clone()),
                     scope_id,
                     attachments,
-                    load_persisted_for_chat_key,
                 )
-            }) {
-                self.apply_effects(effects);
-            }
-            return;
+            })
+        {
+            self.apply_effects(effects);
         }
-        let persisted: Vec<PersistedStagedAttachment> = attachments
-            .into_iter()
-            .map(|att| server_response_to_persisted(scope_id, att))
-            .collect();
-        prepend_persisted_attachments_in_storage(key, &persisted);
     }
 
     pub fn migrate_chat_bucket(
@@ -546,21 +521,13 @@ impl StagedAttachmentController {
         let same_live_project = !self.items.is_disposed()
             && from.project_id == to.project_id
             && self.scope_id.try_get_untracked().as_deref() == Some(from.project_id.as_str());
-        if same_live_project {
-            if let Some(effects) = self.store.try_update_value(|store| {
-                store.migrate_bucket(
-                    from,
-                    to,
-                    clear_from,
-                    activate_to,
-                    load_persisted_for_chat_key,
-                )
-            }) {
-                self.apply_effects(effects);
-            }
-            return;
+        if same_live_project
+            && let Some(effects) = self
+                .store
+                .try_update_value(|store| store.migrate_bucket(from, to, clear_from, activate_to))
+        {
+            self.apply_effects(effects);
         }
-        migrate_persisted_attachments_in_storage(from, to, clear_from);
     }
 
     #[must_use]
@@ -569,9 +536,10 @@ impl StagedAttachmentController {
         from: &ChatDraftKey,
         attempt: u64,
     ) -> Vec<PersistedStagedAttachment> {
-        if let Some((persisted, effects)) = self.store.try_update_value(|store| {
-            store.park_bucket_for_materialization(from, attempt, load_persisted_for_chat_key)
-        }) {
+        if let Some((persisted, effects)) = self
+            .store
+            .try_update_value(|store| store.park_bucket_for_materialization(from, attempt))
+        {
             self.apply_effects(effects);
             return persisted;
         }
@@ -587,21 +555,18 @@ impl StagedAttachmentController {
     ) {
         let same_live_project = !self.store.is_disposed()
             && self.scope_id.try_get_untracked().as_deref() == Some(project_id);
-        if same_live_project {
-            if let Some(effects) = self.store.try_update_value(|store| {
+        if same_live_project
+            && let Some(effects) = self.store.try_update_value(|store| {
                 store.migrate_detached_materialization_bucket(
                     project_id,
                     attempt,
                     to,
                     fallback_detached,
-                    load_persisted_for_chat_key,
                 )
-            }) {
-                self.apply_effects(effects);
-            }
-            return;
+            })
+        {
+            self.apply_effects(effects);
         }
-        prepend_persisted_attachments_in_storage(to, fallback_detached);
     }
 
     pub fn discard_detached_materialization_bucket(
@@ -627,13 +592,30 @@ impl StagedAttachmentController {
     }
 
     pub fn delete_chat_bucket(self, key: &ChatDraftKey) {
-        let persisted_on_disk = load_persisted_for_chat_key(key);
+        let mut already_deleted_urls = HashSet::new();
         if let Some(effects) = self
             .store
-            .try_update_value(|store| store.delete_bucket(key, persisted_on_disk))
+            .try_update_value(|store| store.delete_bucket(key))
         {
+            already_deleted_urls.extend(effects.delete_server_urls.iter().cloned());
             self.apply_effects(effects);
         }
+        let target = DraftSyncTarget::for_chat(key.role, &key.project_id, key.conversation_id);
+        let delete_url = self.endpoint.delete;
+        spawn_local(async move {
+            if let Ok(fetched) =
+                api::fetch_server_draft(&target.project_id, target.scope_kind, &target.target_id)
+                    .await
+                && let Some(draft) = fetched.draft
+            {
+                for attachment_id in draft.attachment_ids {
+                    let url = delete_url(&target.project_id, &attachment_id);
+                    if already_deleted_urls.insert(url.clone()) {
+                        delete_server_attachment_bg(url);
+                    }
+                }
+            }
+        });
     }
 
     pub fn discard_server_attachments(
@@ -688,7 +670,6 @@ impl StagedAttachmentController {
         for url in effects.delete_server_urls {
             delete_server_attachment_bg(url);
         }
-        drop(effects.persist_buckets);
         if effects.active_items_changed && !self.items.is_disposed() {
             let next_items = self
                 .store
@@ -723,14 +704,6 @@ impl StagedAttachmentController {
                         self.last_announcement
                             .set(String::from(MISSING_SERVER_FILE_MESSAGE));
                     }
-                    return;
-                }
-                if let AttachmentBucketKey::Chat(chat_key) = check.bucket {
-                    remove_persisted_attachment_from_storage(
-                        &chat_key,
-                        &check.scope_id,
-                        &check.server_id,
-                    );
                 }
             });
         }
@@ -852,52 +825,6 @@ impl StagedAttachmentController {
             }
         }
     }
-}
-
-fn load_persisted_for_chat_key(_key: &ChatDraftKey) -> Vec<PersistedStagedAttachment> {
-    Vec::new()
-}
-
-fn server_response_to_persisted(
-    scope_id: &str,
-    attachment: ManagerAttachmentUploadResponse,
-) -> PersistedStagedAttachment {
-    let is_image = is_image_file("", &attachment.name);
-    PersistedStagedAttachment {
-        scope_id: scope_id.to_owned(),
-        server_id: attachment.id,
-        file_name: attachment.name.clone(),
-        server_name: attachment.name,
-        size_bytes: attachment.size_bytes,
-        is_image,
-    }
-}
-
-fn prepend_persisted_attachments_in_storage(
-    _key: &ChatDraftKey,
-    _prepended: &[PersistedStagedAttachment],
-) {
-}
-
-fn migrate_persisted_attachments_in_storage(
-    _from: &ChatDraftKey,
-    _to: &ChatDraftKey,
-    _clear_from: bool,
-) {
-}
-
-fn verify_persisted_in_storage(
-    _key: &ChatDraftKey,
-    _persisted: Vec<PersistedStagedAttachment>,
-    _preview_fn: fn(&str, &str) -> String,
-) {
-}
-
-fn remove_persisted_attachment_from_storage(
-    _key: &ChatDraftKey,
-    _scope_id: &str,
-    _server_id: &str,
-) {
 }
 
 pub fn build_restored_staged_attachment(

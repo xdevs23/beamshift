@@ -4,24 +4,27 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use beamshift_contracts::{
     DraftScopeKindWire, GetServerDraftResponse, ManagerAttachmentUploadResponse,
-    PutServerDraftRequest, PutServerDraftResponse, ServerDraftDto, ServerDraftQuoteDto,
+    PutServerDraftRequest, PutServerDraftResponse, ServerDraftConflictResponse, ServerDraftDto,
+    ServerDraftQuoteDto,
 };
 use beamshift_core::access::{AccessLinkId, Permission};
-use beamshift_core::change::{ChangeSignal, ChangeTopic};
+use beamshift_core::change::ChangeSignal;
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::server_draft::{
-    DraftKey, DraftScopeKind, MAX_DRAFT_ATTACHMENTS, MAX_DRAFT_BODY_BYTES,
-    MAX_DRAFT_QUOTE_ID_BYTES, MAX_DRAFT_QUOTE_LABEL_BYTES, MAX_DRAFT_QUOTE_TEXT_BYTES,
-    MAX_DRAFT_QUOTES, MAX_DRAFT_TITLE_BYTES, ServerDraft, ServerDraftQuote, ServerDraftStore,
-    UpsertServerDraft, is_valid_draft_target_id,
+    ClearServerDraftOutcome, DraftKey, DraftScopeKind, MAX_DRAFT_ATTACHMENT_ID_BYTES,
+    MAX_DRAFT_ATTACHMENTS, MAX_DRAFT_BODY_BYTES, MAX_DRAFT_QUOTE_ID_BYTES,
+    MAX_DRAFT_QUOTE_LABEL_BYTES, MAX_DRAFT_QUOTE_TEXT_BYTES, MAX_DRAFT_QUOTES,
+    MAX_DRAFT_REQUEST_BODY_BYTES, MAX_DRAFT_TITLE_BYTES, ServerDraft, ServerDraftQuote,
+    ServerDraftState, ServerDraftStore, UpsertServerDraft, UpsertServerDraftOutcome,
+    is_valid_draft_target_id,
 };
 use beamshift_store::SqliteStore;
 use serde::Deserialize;
@@ -38,6 +41,8 @@ use crate::routes::ServerContext;
 pub struct DraftQuery {
     pub scope_kind: DraftScopeKindWire,
     pub target_id: String,
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
 }
 
 pub fn routes() -> Router<Arc<ServerContext>> {
@@ -46,6 +51,7 @@ pub fn routes() -> Router<Arc<ServerContext>> {
             "/api/projects/{id}/drafts",
             get(get_draft).put(put_draft).delete(delete_draft),
         )
+        .layer(DefaultBodyLimit::max(MAX_DRAFT_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(attach_no_store_header))
 }
 
@@ -73,7 +79,7 @@ pub async fn get_draft(
     let key = DraftKey::new(pid.clone(), scope_kind, query.target_id);
     let manager_attachments = Arc::clone(&context.manager_attachments);
     let board_attachments = Arc::clone(&context.board_attachments);
-    let draft = run_storage(&context.store, move |store| {
+    let state = run_storage(&context.store, move |store| {
         if store
             .get_project(&pid)
             .map_err(ApiError::from_store)?
@@ -84,12 +90,17 @@ pub async fn get_draft(
                 "Project not found.",
             ));
         }
-        let stored = store.get_draft(&key).map_err(ApiError::from_store)?;
-        Ok(stored.map(|entry| draft_to_dto(entry, &manager_attachments, &board_attachments)))
+        let stored = store.get_draft_state(&key).map_err(ApiError::from_store)?;
+        Ok(GetServerDraftResponse {
+            draft: stored
+                .draft
+                .map(|entry| draft_to_dto(entry, &manager_attachments, &board_attachments)),
+            revision: stored.revision,
+        })
     })
     .await?;
 
-    Ok(Json(GetServerDraftResponse { draft }))
+    Ok(Json(state))
 }
 
 pub async fn put_draft(
@@ -97,11 +108,12 @@ pub async fn put_draft(
     State(context): State<Arc<ServerContext>>,
     Path(project_id): Path<String>,
     Json(payload): Json<PutServerDraftRequest>,
-) -> Result<Json<PutServerDraftResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let scope_kind = parse_scope_kind(payload.scope_kind)?;
     let pid = ProjectId::new(project_id);
     session.require_project(write_permission_for_scope(scope_kind), &pid)?;
     validate_target_id(&payload.target_id)?;
+    validate_expected_revision(payload.expected_revision)?;
     let upsert = validate_and_convert_payload(
         payload.body,
         payload.title,
@@ -110,30 +122,41 @@ pub async fn put_draft(
     )?;
 
     let key = DraftKey::new(pid.clone(), scope_kind, payload.target_id);
+    let expected_revision = payload.expected_revision;
     let actor_link_id = Some(session.session.link_id);
     let manager_attachments = Arc::clone(&context.manager_attachments);
     let board_attachments = Arc::clone(&context.board_attachments);
-    let (draft, deleted_existing) = run_storage(&context.store, move |store| {
-        let existed = upsert.is_empty()
-            && store
-                .get_draft(&key)
-                .map_err(ApiError::from_store)?
-                .is_some();
-        let stored = store
-            .upsert_draft(&key, &upsert, actor_link_id)
+    let outcome = run_storage(&context.store, move |store| {
+        let outcome = store
+            .upsert_draft(&key, &upsert, expected_revision, actor_link_id)
             .map_err(ApiError::from_store)?;
-        let dto = stored.map(|entry| draft_to_dto(entry, &manager_attachments, &board_attachments));
-        Ok((dto, existed))
+        Ok(match outcome {
+            UpsertServerDraftOutcome::Saved(state) => {
+                PutRouteOutcome::Saved(PutServerDraftResponse {
+                    draft: state
+                        .draft
+                        .map(|entry| draft_to_dto(entry, &manager_attachments, &board_attachments)),
+                    revision: state.revision,
+                })
+            }
+            UpsertServerDraftOutcome::Conflict(current) => PutRouteOutcome::Conflict(
+                conflict_response(current, &manager_attachments, &board_attachments),
+            ),
+        })
     })
     .await?;
 
-    if deleted_existing {
-        context
-            .bus
-            .push(ChangeSignal::for_project(ChangeTopic::Drafts, pid));
+    match outcome {
+        PutRouteOutcome::Saved(response) => Ok(Json(response).into_response()),
+        PutRouteOutcome::Conflict(conflict) => {
+            Ok((StatusCode::CONFLICT, Json(conflict)).into_response())
+        }
     }
+}
 
-    Ok(Json(PutServerDraftResponse { draft }))
+enum PutRouteOutcome {
+    Saved(PutServerDraftResponse),
+    Conflict(ServerDraftConflictResponse),
 }
 
 pub async fn delete_draft(
@@ -141,15 +164,20 @@ pub async fn delete_draft(
     State(context): State<Arc<ServerContext>>,
     Path(project_id): Path<String>,
     Query(query): Query<DraftQuery>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let scope_kind = parse_scope_kind(query.scope_kind)?;
     let pid = ProjectId::new(project_id);
     session.require_project(write_permission_for_scope(scope_kind), &pid)?;
     validate_target_id(&query.target_id)?;
+    validate_expected_revision(query.expected_revision)?;
 
     let key = DraftKey::new(pid.clone(), scope_kind, query.target_id);
+    let expected_revision = query.expected_revision;
+    let actor_link_id = Some(session.session.link_id);
     let pid_for_check = pid.clone();
-    let deleted = run_storage(&context.store, move |store| {
+    let manager_attachments = Arc::clone(&context.manager_attachments);
+    let board_attachments = Arc::clone(&context.board_attachments);
+    let outcome = run_storage(&context.store, move |store| {
         if store
             .get_project(&pid_for_check)
             .map_err(ApiError::from_store)?
@@ -160,17 +188,52 @@ pub async fn delete_draft(
                 "Project not found.",
             ));
         }
-        store.delete_draft(&key).map_err(ApiError::from_store)
+        let cleared = store
+            .clear_draft(&key, expected_revision, actor_link_id)
+            .map_err(ApiError::from_store)?;
+        Ok(match cleared {
+            ClearServerDraftOutcome::Cleared(_) => DeleteRouteOutcome::Cleared,
+            ClearServerDraftOutcome::AlreadyEmpty(_) => DeleteRouteOutcome::AlreadyEmpty,
+            ClearServerDraftOutcome::Conflict(current) => DeleteRouteOutcome::Conflict(Box::new(
+                conflict_response(current, &manager_attachments, &board_attachments),
+            )),
+        })
     })
     .await?;
 
-    if deleted {
-        context
-            .bus
-            .push(ChangeSignal::for_project(ChangeTopic::Drafts, pid));
+    match outcome {
+        DeleteRouteOutcome::Cleared => {
+            context
+                .bus
+                .push(ChangeSignal::for_project(scope_kind.change_topic(), pid));
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        DeleteRouteOutcome::AlreadyEmpty => Ok(StatusCode::NO_CONTENT.into_response()),
+        DeleteRouteOutcome::Conflict(conflict) => {
+            Ok((StatusCode::CONFLICT, Json(*conflict)).into_response())
+        }
     }
+}
 
-    Ok(StatusCode::NO_CONTENT)
+enum DeleteRouteOutcome {
+    Cleared,
+    AlreadyEmpty,
+    Conflict(Box<ServerDraftConflictResponse>),
+}
+
+fn conflict_response(
+    state: ServerDraftState,
+    manager_attachments: &ManagerAttachmentStore,
+    board_attachments: &BoardAttachmentStore,
+) -> ServerDraftConflictResponse {
+    ServerDraftConflictResponse {
+        code: String::from("draft_revision_conflict"),
+        message: String::from("Draft revision does not match current server state."),
+        draft: state
+            .draft
+            .map(|entry| draft_to_dto(entry, manager_attachments, board_attachments)),
+        revision: state.revision,
+    }
 }
 
 const fn read_permission_for_scope(scope_kind: DraftScopeKind) -> Permission {
@@ -222,6 +285,17 @@ fn validate_target_id(target_id: &str) -> Result<(), ApiError> {
     }
 }
 
+fn validate_expected_revision(expected_revision: Option<i64>) -> Result<(), ApiError> {
+    if expected_revision.is_some_and(|rev| rev < 0) {
+        Err(ApiError::bad_request(
+            "invalid_expected_revision",
+            "Expected revision must be non-negative.",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn validate_and_convert_payload(
     body: String,
     title: Option<String>,
@@ -250,10 +324,17 @@ fn validate_and_convert_payload(
         ));
     }
     for attachment_id in &attachment_ids {
-        if attachment_id.trim().is_empty() {
+        let trimmed = attachment_id.trim();
+        if trimmed.is_empty() {
             return Err(ApiError::bad_request(
                 "invalid_attachment_id",
                 "Draft attachment identifier cannot be empty.",
+            ));
+        }
+        if trimmed.len() > MAX_DRAFT_ATTACHMENT_ID_BYTES {
+            return Err(ApiError::bad_request(
+                "draft_attachment_id_too_large",
+                "Draft attachment identifier exceeds maximum allowed length.",
             ));
         }
     }
@@ -265,7 +346,14 @@ fn validate_and_convert_payload(
     }
     let mut converted_quotes = Vec::with_capacity(quotes.len());
     for quote in quotes {
-        if quote.quote_id.len() > MAX_DRAFT_QUOTE_ID_BYTES
+        let trimmed_id = quote.quote_id.trim();
+        if trimmed_id.is_empty() || quote.text.is_empty() {
+            return Err(ApiError::bad_request(
+                "invalid_draft_quote",
+                "Draft quote identifier and text cannot be empty.",
+            ));
+        }
+        if trimmed_id.len() > MAX_DRAFT_QUOTE_ID_BYTES
             || quote.label.len() > MAX_DRAFT_QUOTE_LABEL_BYTES
             || quote.text.len() > MAX_DRAFT_QUOTE_TEXT_BYTES
         {
@@ -275,7 +363,7 @@ fn validate_and_convert_payload(
             ));
         }
         converted_quotes.push(ServerDraftQuote {
-            quote_id: quote.quote_id,
+            quote_id: trimmed_id.to_owned(),
             label: quote.label,
             text: quote.text,
         });
@@ -380,14 +468,21 @@ mod tests {
 
     use axum::http::StatusCode;
     use beamshift_contracts::{
-        ChangeTopic as WireTopic, DraftScopeKindWire, GetServerDraftResponse,
-        PutServerDraftRequest, PutServerDraftResponse, ServerDraftQuoteDto, ServerMessage,
+        ChangeTopic as WireTopic, CreateManagerConversationRequest,
+        CreateManagerConversationResponse, CreateTaskCommentRequest, CreateTaskRequest,
+        DraftScopeKindWire, GetServerDraftResponse, HarnessId, MessageDeliveryMode,
+        PutServerDraftRequest, PutServerDraftResponse, SendManagerMessageRequest,
+        ServerDraftConflictResponse, ServerDraftQuoteDto, ServerMessage, TaskCommentRecord,
+        TaskRecord,
     };
     use beamshift_core::access::{
         AccessStore, AppendPermissionEventSpec, CreateAccessLinkSpec, LedgerEventType, Permission,
         PermissionScope, RoleId, SEEDED_OWNER_ROLE_NAME,
     };
+    use beamshift_core::ledger::ReasoningEffort;
+    use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
     use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+    use beamshift_core::server_draft::MAX_DRAFT_ATTACHMENT_ID_BYTES;
     use futures_util::StreamExt;
     use serde::Serialize;
     use serde::de::DeserializeOwned;
@@ -483,6 +578,29 @@ mod tests {
                 .get_role_by_name(SEEDED_OWNER_ROLE_NAME)?
                 .ok_or("missing owner role")?;
             Ok(owner.id)
+        }
+
+        fn seed_catalog_model(&self) -> Result<(), Box<dyn Error>> {
+            let pi = HarnessId::parse("pi")?;
+            let seeded = self
+                .fixture
+                .context
+                .store
+                .replace_harness_models_if_allowed(
+                    &pi,
+                    CatalogWriteGate::Unconditional,
+                    &[CatalogModel {
+                        harness: pi.clone(),
+                        id: String::from("pi-default"),
+                        name: String::from("Pi Default"),
+                        provider: None,
+                        context: None,
+                        default_effort: ReasoningEffort::Medium,
+                        supported_efforts: vec![ReasoningEffort::Medium],
+                    }],
+                )?;
+            assert!(seeded);
+            Ok(())
         }
 
         fn create_project(&self, id: &str) -> Result<ProjectId, Box<dyn Error>> {
@@ -678,22 +796,59 @@ mod tests {
             title: title.map(str::to_owned),
             attachment_ids: Vec::new(),
             quotes: Vec::new(),
+            expected_revision: None,
         }
     }
 
+    async fn put_draft_expect(
+        server: &DraftsApiTestServer,
+        pid: &ProjectId,
+        cookie: &str,
+        payload: &PutServerDraftRequest,
+        expected_status: StatusCode,
+    ) -> Result<TestHttpResponse, Box<dyn Error>> {
+        let resp = server
+            .req_json(
+                "PUT",
+                &format!("/api/projects/{}/drafts", pid.as_str()),
+                Some(cookie),
+                payload,
+            )
+            .await?;
+        assert_eq!(resp.status, expected_status);
+        Ok(resp)
+    }
+
+    async fn get_draft_dto(
+        server: &DraftsApiTestServer,
+        pid: &ProjectId,
+        cookie: &str,
+        scope: &str,
+        target_id: &str,
+    ) -> Result<GetServerDraftResponse, Box<dyn Error>> {
+        let resp = server
+            .req(
+                "GET",
+                &draft_query_path(pid, scope, target_id),
+                Some(cookie),
+            )
+            .await?;
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(resp.header("cache-control"), Some("no-store"));
+        Ok(resp.json()?)
+    }
+
     #[tokio::test]
-    async fn drafts_crud_validation_and_ws_broadcast() -> Result<(), Box<dyn Error>> {
+    async fn drafts_crud_validates_inputs_and_enforces_optimistic_conflicts()
+    -> Result<(), Box<dyn Error>> {
         let server = DraftsApiTestServer::start("bs-drafts-crud").await?;
         let pid = server.create_project("proj-crud")?;
         let owner_cookie = server.redeem_role_cookie(server.owner_role_id()?).await?;
         let mut ws = server.connect_ws(&owner_cookie).await?;
-        let new_path = draft_query_path(&pid, "manager_chat", "new");
-        let put_path = format!("/api/projects/{}/drafts", pid.as_str());
 
-        let get_empty = server.req("GET", &new_path, Some(&owner_cookie)).await?;
-        assert_eq!(get_empty.status, StatusCode::OK);
-        assert_eq!(get_empty.header("cache-control"), Some("no-store"));
-        assert_eq!(get_empty.json::<GetServerDraftResponse>()?.draft, None);
+        let empty_resp = get_draft_dto(&server, &pid, &owner_cookie, "manager_chat", "new").await?;
+        assert_eq!(empty_resp.draft, None);
+        assert_eq!(empty_resp.revision, None);
 
         let bad_target = server
             .req(
@@ -704,59 +859,419 @@ mod tests {
             .await?;
         assert_eq!(bad_target.status, StatusCode::BAD_REQUEST);
 
-        let put_first = server
-            .req_json(
-                "PUT",
-                &put_path,
-                Some(&owner_cookie),
-                &PutServerDraftRequest {
-                    scope_kind: DraftScopeKindWire::ManagerChat,
-                    target_id: String::from("new"),
-                    body: String::from("draft body"),
-                    title: None,
-                    attachment_ids: vec![String::from("att-1")],
-                    quotes: vec![ServerDraftQuoteDto {
-                        quote_id: String::from("q0"),
-                        label: String::from("Excerpt"),
-                        text: String::from("quoted text"),
-                    }],
-                },
-            )
-            .await?;
-        assert_eq!(put_first.status, StatusCode::OK);
-        let first_dto = put_first
-            .json::<PutServerDraftResponse>()?
-            .draft
-            .ok_or("expected saved draft")?;
+        let too_long_att = put_draft_expect(
+            &server,
+            &pid,
+            &owner_cookie,
+            &PutServerDraftRequest {
+                attachment_ids: vec!["x".repeat(MAX_DRAFT_ATTACHMENT_ID_BYTES + 1)],
+                expected_revision: Some(0),
+                ..draft_put_payload(DraftScopeKindWire::ManagerChat, "new", "ok", None)
+            },
+            StatusCode::BAD_REQUEST,
+        )
+        .await?;
+        assert_eq!(too_long_att.status, StatusCode::BAD_REQUEST);
+
+        let first_resp = put_draft_expect(
+            &server,
+            &pid,
+            &owner_cookie,
+            &PutServerDraftRequest {
+                attachment_ids: vec![String::from("att-1")],
+                quotes: vec![ServerDraftQuoteDto {
+                    quote_id: String::from("q0"),
+                    label: String::from("Excerpt"),
+                    text: String::from("quoted text"),
+                }],
+                expected_revision: Some(0),
+                ..draft_put_payload(DraftScopeKindWire::ManagerChat, "new", "draft body", None)
+            },
+            StatusCode::OK,
+        )
+        .await?
+        .json::<PutServerDraftResponse>()?;
+        assert_eq!(first_resp.revision, Some(1));
+        let first_dto = first_resp.draft.ok_or("expected saved draft")?;
         assert_eq!(first_dto.revision, 1);
         assert_eq!(first_dto.body, "draft body");
-        assert_eq!(first_dto.attachment_ids, vec!["att-1"]);
-        assert_eq!(first_dto.quotes.len(), 1);
         assert_eq!(
             recv_ws_message(&mut ws).await?,
             ServerMessage::Changed {
-                topic: WireTopic::Drafts
+                topic: WireTopic::ManagerDrafts
             }
         );
 
-        let get_saved = server.req("GET", &new_path, Some(&owner_cookie)).await?;
-        assert_eq!(get_saved.status, StatusCode::OK);
+        let conflict = put_draft_expect(
+            &server,
+            &pid,
+            &owner_cookie,
+            &PutServerDraftRequest {
+                expected_revision: Some(0),
+                ..draft_put_payload(DraftScopeKindWire::ManagerChat, "new", "stale", None)
+            },
+            StatusCode::CONFLICT,
+        )
+        .await?
+        .json::<ServerDraftConflictResponse>()?;
+        assert_eq!(conflict.revision, Some(1));
+        assert_eq!(conflict.draft, Some(first_dto.clone()));
+
+        let saved_resp = get_draft_dto(&server, &pid, &owner_cookie, "manager_chat", "new").await?;
+        assert_eq!(saved_resp.draft, Some(first_dto));
+        assert_eq!(saved_resp.revision, Some(1));
+        server.finish().await
+    }
+
+    #[tokio::test]
+    async fn drafts_tombstone_keeps_revisions_monotonic_and_blocks_resurrection()
+    -> Result<(), Box<dyn Error>> {
+        let server = DraftsApiTestServer::start("bs-drafts-tombstone").await?;
+        let pid = server.create_project("proj-tombstone")?;
+        let owner_cookie = server.redeem_role_cookie(server.owner_role_id()?).await?;
+        let mut ws = server.connect_ws(&owner_cookie).await?;
+        let new_path = draft_query_path(&pid, "manager_chat", "new");
+
+        let saved = put_draft_expect(
+            &server,
+            &pid,
+            &owner_cookie,
+            &PutServerDraftRequest {
+                expected_revision: Some(0),
+                ..draft_put_payload(DraftScopeKindWire::ManagerChat, "new", "first life", None)
+            },
+            StatusCode::OK,
+        )
+        .await?
+        .json::<PutServerDraftResponse>()?;
+        assert_eq!(saved.revision, Some(1));
         assert_eq!(
-            get_saved.json::<GetServerDraftResponse>()?.draft,
-            Some(first_dto)
+            recv_ws_message(&mut ws).await?,
+            ServerMessage::Changed {
+                topic: WireTopic::ManagerDrafts
+            }
         );
 
-        let del_resp = server.req("DELETE", &new_path, Some(&owner_cookie)).await?;
+        let del_resp = server
+            .req(
+                "DELETE",
+                &format!("{new_path}&expected_revision=1"),
+                Some(&owner_cookie),
+            )
+            .await?;
         assert_eq!(del_resp.status, StatusCode::NO_CONTENT);
         assert_eq!(
             recv_ws_message(&mut ws).await?,
             ServerMessage::Changed {
-                topic: WireTopic::Drafts
+                topic: WireTopic::ManagerDrafts
             }
         );
 
-        let get_after = server.req("GET", &new_path, Some(&owner_cookie)).await?;
-        assert_eq!(get_after.json::<GetServerDraftResponse>()?.draft, None);
+        let after_resp = get_draft_dto(&server, &pid, &owner_cookie, "manager_chat", "new").await?;
+        assert_eq!(after_resp.draft, None);
+        assert_eq!(after_resp.revision, Some(2));
+
+        let late_conflict = put_draft_expect(
+            &server,
+            &pid,
+            &owner_cookie,
+            &PutServerDraftRequest {
+                expected_revision: Some(1),
+                ..draft_put_payload(
+                    DraftScopeKindWire::ManagerChat,
+                    "new",
+                    "late stale put",
+                    None,
+                )
+            },
+            StatusCode::CONFLICT,
+        )
+        .await?
+        .json::<ServerDraftConflictResponse>()?;
+        assert_eq!(late_conflict.draft, None);
+        assert_eq!(late_conflict.revision, Some(2));
+
+        let recreated_resp = put_draft_expect(
+            &server,
+            &pid,
+            &owner_cookie,
+            &PutServerDraftRequest {
+                expected_revision: Some(2),
+                ..draft_put_payload(DraftScopeKindWire::ManagerChat, "new", "second life", None)
+            },
+            StatusCode::OK,
+        )
+        .await?
+        .json::<PutServerDraftResponse>()?;
+        assert_eq!(recreated_resp.revision, Some(3));
+        assert_eq!(recreated_resp.draft.map(|d| d.revision), Some(3));
+        server.finish().await
+    }
+
+    fn coding_send_req(
+        conv_id: i64,
+        content: &str,
+        draft_target_id: &str,
+        draft_revision: i64,
+    ) -> SendManagerMessageRequest {
+        SendManagerMessageRequest {
+            conversation_id: Some(conv_id),
+            content: content.to_owned(),
+            attachment_ids: Vec::new(),
+            harness: None,
+            model: None,
+            reasoning_effort: None,
+            delivery_mode: MessageDeliveryMode::Queue,
+            draft_target_id: Some(draft_target_id.to_owned()),
+            draft_revision: Some(draft_revision),
+        }
+    }
+
+    #[tokio::test]
+    async fn sending_first_coding_session_clears_new_draft_and_preserves_next_typed_draft()
+    -> Result<(), Box<dyn Error>> {
+        let server = DraftsApiTestServer::start("bs-drafts-send-coding").await?;
+        server.seed_catalog_model()?;
+        let pid = server.create_project("proj-coding-send")?;
+        let owner_cookie = server.redeem_role_cookie(server.owner_role_id()?).await?;
+
+        let create_conv = server
+            .req_json(
+                "POST",
+                &format!("/api/projects/{}/sessions/conversations", pid.as_str()),
+                Some(&owner_cookie),
+                &CreateManagerConversationRequest {
+                    harness: None,
+                    model: None,
+                    reasoning_effort: None,
+                    worktree_id: None,
+                    branch: None,
+                    create_worktree: false,
+                },
+            )
+            .await?;
+        assert_eq!(create_conv.status, StatusCode::CREATED);
+        let conv_id = create_conv
+            .json::<CreateManagerConversationResponse>()?
+            .conversation
+            .id;
+        let send_path = format!(
+            "/api/projects/{}/sessions/conversations/{conv_id}/messages",
+            pid.as_str()
+        );
+
+        let put_new = put_draft_expect(
+            &server,
+            &pid,
+            &owner_cookie,
+            &PutServerDraftRequest {
+                expected_revision: Some(0),
+                ..draft_put_payload(DraftScopeKindWire::CodingChat, "new", "first prompt", None)
+            },
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(put_new.json::<PutServerDraftResponse>()?.revision, Some(1));
+
+        let send_first = server
+            .req_json(
+                "POST",
+                &send_path,
+                Some(&owner_cookie),
+                &coding_send_req(conv_id, "first prompt", "new", 1),
+            )
+            .await?;
+        assert_eq!(send_first.status, StatusCode::CREATED);
+
+        let after_first = get_draft_dto(&server, &pid, &owner_cookie, "coding_chat", "new").await?;
+        assert_eq!(after_first.draft, None);
+        assert_eq!(after_first.revision, Some(2));
+
+        let conv_target = conv_id.to_string();
+        let put_msg1 = put_draft_expect(
+            &server,
+            &pid,
+            &owner_cookie,
+            &PutServerDraftRequest {
+                expected_revision: Some(0),
+                ..draft_put_payload(DraftScopeKindWire::CodingChat, &conv_target, "msg 1", None)
+            },
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(put_msg1.status, StatusCode::OK);
+        let put_next = put_draft_expect(
+            &server,
+            &pid,
+            &owner_cookie,
+            &PutServerDraftRequest {
+                expected_revision: Some(1),
+                ..draft_put_payload(
+                    DraftScopeKindWire::CodingChat,
+                    &conv_target,
+                    "next message already typed",
+                    None,
+                )
+            },
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(put_next.status, StatusCode::OK);
+
+        let send_msg1 = server
+            .req_json(
+                "POST",
+                &send_path,
+                Some(&owner_cookie),
+                &coding_send_req(conv_id, "msg 1", &conv_target, 1),
+            )
+            .await?;
+        assert_eq!(send_msg1.status, StatusCode::CREATED);
+
+        let preserved =
+            get_draft_dto(&server, &pid, &owner_cookie, "coding_chat", &conv_target).await?;
+        assert_eq!(
+            preserved.draft.map(|d| d.body),
+            Some(String::from("next message already typed"))
+        );
+        assert_eq!(preserved.revision, Some(2));
+        server.finish().await
+    }
+
+    async fn create_test_task(
+        server: &DraftsApiTestServer,
+        pid: &ProjectId,
+        cookie: &str,
+        title: &str,
+    ) -> Result<TaskRecord, Box<dyn Error>> {
+        let resp = server
+            .req_json(
+                "POST",
+                &format!("/api/projects/{}/tasks", pid.as_str()),
+                Some(cookie),
+                &CreateTaskRequest {
+                    parent_task_id: None,
+                    milestone_id: None,
+                    title: title.to_owned(),
+                    description: String::new(),
+                    status: None,
+                    track: None,
+                    task_type: None,
+                },
+            )
+            .await?;
+        assert_eq!(resp.status, StatusCode::CREATED);
+        Ok(resp.json()?)
+    }
+
+    async fn create_test_comment(
+        server: &DraftsApiTestServer,
+        task_id: i64,
+        cookie: &str,
+        body: &str,
+    ) -> Result<TaskCommentRecord, Box<dyn Error>> {
+        let resp = server
+            .req_json(
+                "POST",
+                &format!("/api/tasks/{task_id}/comments"),
+                Some(cookie),
+                &CreateTaskCommentRequest {
+                    parent_comment_id: None,
+                    body: Some(body.to_owned()),
+                    attachment_ids: Vec::new(),
+                    draft_revision: None,
+                },
+            )
+            .await?;
+        assert_eq!(resp.status, StatusCode::CREATED);
+        Ok(resp.json()?)
+    }
+
+    #[tokio::test]
+    async fn deleting_board_task_and_comment_cleans_up_associated_server_drafts()
+    -> Result<(), Box<dyn Error>> {
+        let server = DraftsApiTestServer::start("bs-drafts-board-delete").await?;
+        let pid = server.create_project("proj-board-del")?;
+        let owner_cookie = server.redeem_role_cookie(server.owner_role_id()?).await?;
+
+        let task = create_test_task(&server, &pid, &owner_cookie, "Task with drafts").await?;
+        let root_comment =
+            create_test_comment(&server, task.id, &owner_cookie, "Root comment").await?;
+        let reply_target = format!("task:{}:reply:{}", task.id, root_comment.id);
+        let saved_reply = put_draft_expect(
+            &server,
+            &pid,
+            &owner_cookie,
+            &draft_put_payload(
+                DraftScopeKindWire::BoardComment,
+                &reply_target,
+                "Reply",
+                None,
+            ),
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(saved_reply.status, StatusCode::OK);
+        let del_comment = server
+            .req(
+                "DELETE",
+                &format!("/api/task-comments/{}", root_comment.id),
+                Some(&owner_cookie),
+            )
+            .await?;
+        assert_eq!(del_comment.status, StatusCode::NO_CONTENT);
+        let fetched_reply =
+            get_draft_dto(&server, &pid, &owner_cookie, "board_comment", &reply_target).await?;
+        assert_eq!(fetched_reply.draft, None);
+
+        let task_drafts = [
+            (
+                DraftScopeKindWire::BoardTask,
+                "board_task",
+                format!("task:{}:title", task.id),
+            ),
+            (
+                DraftScopeKindWire::BoardTask,
+                "board_task",
+                format!("task:{}:description", task.id),
+            ),
+            (
+                DraftScopeKindWire::BoardComment,
+                "board_comment",
+                format!("task:{}", task.id),
+            ),
+            (
+                DraftScopeKindWire::BoardComment,
+                "board_comment",
+                format!("task:{}:reply:99", task.id),
+            ),
+        ];
+        for (scope, _, target_id) in &task_drafts {
+            let saved = put_draft_expect(
+                &server,
+                &pid,
+                &owner_cookie,
+                &draft_put_payload(*scope, target_id, "draft text", None),
+                StatusCode::OK,
+            )
+            .await?;
+            assert_eq!(saved.status, StatusCode::OK);
+        }
+
+        let delete_task = server
+            .req(
+                "DELETE",
+                &format!("/api/tasks/{}", task.id),
+                Some(&owner_cookie),
+            )
+            .await?;
+        assert_eq!(delete_task.status, StatusCode::NO_CONTENT);
+
+        for (_, scope_str, target_id) in &task_drafts {
+            let fetched = get_draft_dto(&server, &pid, &owner_cookie, scope_str, target_id).await?;
+            assert_eq!(fetched.draft, None);
+            assert_eq!(fetched.revision, None);
+        }
         server.finish().await
     }
 

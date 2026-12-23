@@ -17,15 +17,15 @@ use beamshift_core::board_comment::{
 };
 use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
-use beamshift_core::server_draft::{DraftKey, DraftScopeKind, ServerDraftStore};
+use beamshift_core::server_draft::{
+    ClearServerDraftOutcome, DraftKey, DraftScopeKind, ServerDraftStore,
+};
 use beamshift_store::SqliteStore;
 use tokio::task;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::auth::AuthenticatedSession;
-use crate::board_api::{
-    BoardApiError, author_kind_to_wire, require_board_entity_access, require_board_entity_project,
-};
+use crate::board_api::{BoardApiError, author_kind_to_wire, require_board_entity_project};
 use crate::board_attachments::{
     BoardAttachmentMaterializeError, BoardAttachmentResolveError, BoardAttachmentStore,
 };
@@ -39,7 +39,7 @@ pub async fn create_task_comment(
     Json(payload): Json<CreateTaskCommentRequest>,
 ) -> Result<(StatusCode, Json<TaskCommentRecord>), BoardApiError> {
     let task_id = TaskId::new(task_id);
-    require_board_entity_access(
+    let project_id = require_board_entity_project(
         &context.store,
         &session,
         Permission::ProjectBoardWrite,
@@ -54,9 +54,17 @@ pub async fn create_task_comment(
     .await?;
     let actor_link_id = Some(session.session.link_id);
     let parent_comment_id = payload.parent_comment_id;
+    let draft_revision = payload.draft_revision;
+    if draft_revision.is_some_and(|rev| rev < 0) {
+        return Err(BoardApiError::bad_request(
+            "invalid_draft_revision",
+            "Draft revision must be non-negative.",
+        ));
+    }
     let store = Arc::clone(&context.store);
     let board_attachments = Arc::clone(&context.board_attachments);
-    let (created, project_id, cleared_draft) = task::spawn_blocking(move || {
+    let pid_for_draft = project_id.clone();
+    let (created, cleared_draft) = task::spawn_blocking(move || {
         let created = commit_create_task_comment(
             &store,
             &board_attachments,
@@ -64,29 +72,40 @@ pub async fn create_task_comment(
             payload,
             actor_link_id,
         )?;
-        let project_id = store
-            .task_project_id(task_id)
-            .map_err(|err| BoardApiError::from_store(&err))?;
-        let mut cleared_draft = false;
-        if let Some(pid) = project_id.as_ref() {
-            let target_id = match parent_comment_id {
-                Some(parent_id) => format!("task:{}:reply:{parent_id}", task_id.as_i64()),
-                None => format!("task:{}", task_id.as_i64()),
-            };
-            let key = DraftKey::new(pid.clone(), DraftScopeKind::BoardComment, target_id);
-            if let Ok(deleted) = store.delete_draft(&key) {
-                cleared_draft = deleted;
+        let target_id = match parent_comment_id {
+            Some(parent_id) => format!("task:{}:reply:{parent_id}", task_id.as_i64()),
+            None => format!("task:{}", task_id.as_i64()),
+        };
+        let key = DraftKey::new(
+            pid_for_draft.clone(),
+            DraftScopeKind::BoardComment,
+            target_id,
+        );
+        let cleared_draft = match store.clear_draft(&key, draft_revision, actor_link_id) {
+            Ok(ClearServerDraftOutcome::Cleared(_)) => true,
+            Ok(ClearServerDraftOutcome::AlreadyEmpty(_) | ClearServerDraftOutcome::Conflict(_)) => {
+                false
             }
-        }
-        Ok::<_, BoardApiError>((created, project_id, cleared_draft))
+            Err(err) => {
+                warn!(
+                    %err,
+                    project_id = pid_for_draft.as_str(),
+                    task_id = task_id.as_i64(),
+                    "failed to clear board comment draft after posting comment"
+                );
+                false
+            }
+        };
+        Ok::<_, BoardApiError>((created, cleared_draft))
     })
     .await
     .map_err(|err| storage_task_failed(&err))??;
 
-    if cleared_draft && let Some(pid) = project_id {
-        context
-            .bus
-            .push(ChangeSignal::for_project(ChangeTopic::Drafts, pid));
+    if cleared_draft {
+        context.bus.push(ChangeSignal::for_project(
+            ChangeTopic::BoardDrafts,
+            project_id,
+        ));
     }
 
     Ok((StatusCode::CREATED, Json(task_comment_to_record(created))))
@@ -166,10 +185,38 @@ pub async fn delete_task_comment(
     .await?;
     let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let deleted = task::spawn_blocking(move || store.delete_task_comment_as(comment_id, &actor))
-        .await
-        .map_err(|err| storage_task_failed(&err))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
+    let pid_for_delete = owner_project_id.clone();
+    let (deleted, deleted_drafts) = task::spawn_blocking(move || {
+        let reply_targets =
+            collect_comment_subtree_draft_targets(&store, &pid_for_delete, comment_id);
+        let deleted = store
+            .delete_task_comment_as(comment_id, &actor)
+            .map_err(|err| BoardApiError::from_store(&err))?;
+        let deleted_drafts = if deleted && !reply_targets.is_empty() {
+            match store.delete_drafts_matching(
+                &pid_for_delete,
+                DraftScopeKind::BoardComment,
+                &reply_targets,
+                &[],
+            ) {
+                Ok(count) => count > 0,
+                Err(err) => {
+                    warn!(
+                        %err,
+                        project_id = pid_for_delete.as_str(),
+                        comment_id = comment_id.as_i64(),
+                        "failed to clean up board comment drafts after deleting comment"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        Ok::<_, BoardApiError>((deleted, deleted_drafts))
+    })
+    .await
+    .map_err(|err| storage_task_failed(&err))??;
 
     if !deleted {
         return Err(BoardApiError::not_found(
@@ -180,9 +227,43 @@ pub async fn delete_task_comment(
 
     context.bus.push(ChangeSignal::for_project(
         ChangeTopic::Board,
-        owner_project_id,
+        owner_project_id.clone(),
     ));
+    if deleted_drafts {
+        context.bus.push(ChangeSignal::for_project(
+            ChangeTopic::BoardDrafts,
+            owner_project_id,
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn collect_comment_subtree_draft_targets(
+    store: &SqliteStore,
+    project_id: &beamshift_core::project::ProjectId,
+    root_comment_id: TaskCommentId,
+) -> Vec<String> {
+    let Ok(board) = store.load_board(project_id) else {
+        return Vec::new();
+    };
+    let mut targets = Vec::new();
+    let mut stack = vec![root_comment_id];
+    let mut visited = std::collections::HashSet::from([root_comment_id]);
+    while let Some(current_id) = stack.pop() {
+        if let Some(comment) = board.comments.iter().find(|item| item.id == current_id) {
+            targets.push(format!(
+                "task:{}:reply:{}",
+                comment.task_id.as_i64(),
+                comment.id.as_i64()
+            ));
+        }
+        for child in &board.comments {
+            if child.parent_comment_id == Some(current_id) && visited.insert(child.id) {
+                stack.push(child.id);
+            }
+        }
+    }
+    targets
 }
 
 pub(crate) fn task_comment_to_record(comment: TaskComment) -> TaskCommentRecord {
@@ -404,6 +485,7 @@ mod tests {
                     parent_comment_id,
                     body: None,
                     attachment_ids: vec![staged.id],
+                    draft_revision: None,
                 },
                 None,
             )
@@ -567,6 +649,7 @@ mod tests {
                 parent_comment_id: None,
                 body: Some(" ".repeat(beamshift_core::board_comment::MAX_COMMENT_BODY_CHARS + 10)),
                 attachment_ids: vec![staged.id],
+                draft_revision: None,
             },
             None,
         )

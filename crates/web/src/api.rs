@@ -25,8 +25,8 @@ use beamshift_contracts::{
     RecoverManagerTurnResponse, RegenerateManagerTitleResponse, RenameManagerConversationRequest,
     RenameManagerConversationResponse, ResolveTaskRequestRequest, RevokeAccessLinkResponse,
     RoleSummaryDto, ScheduleDto, ScheduleListResponse, SendManagerMessageRequest,
-    SendManagerMessageResponse, SendSlashCommandRequest, SendSlashCommandResponse, ServerDraftDto,
-    SetHarnessConsentRequest, SetManagerBoardNotificationsRequest,
+    SendManagerMessageResponse, SendSlashCommandRequest, SendSlashCommandResponse,
+    ServerDraftConflictResponse, SetHarnessConsentRequest, SetManagerBoardNotificationsRequest,
     SetTitleGenerationSettingsRequest, StopManagerConversationResponse,
     StopManagerSubagentResponse, StopVmResponse, SupervisionResponse, TabSummary,
     TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
@@ -79,6 +79,14 @@ impl ClientApiError {
             self,
             Self::Server { status, .. }
                 if StatusCode::from_u16(*status).is_ok_and(|code| code.is_client_error())
+        )
+    }
+
+    pub fn is_permanent_client_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Server { status, .. }
+                if (400..500).contains(status) && !matches!(*status, 408 | 409 | 429)
         )
     }
 
@@ -1232,46 +1240,108 @@ pub async fn import_terminal_session(
     receive_json("POST", &url, request).await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutServerDraftOutcome {
+    Saved(PutServerDraftResponse),
+    Conflict(ServerDraftConflictResponse),
+}
+
 pub(crate) fn server_draft_query_url(
     project_id: &str,
     scope_kind: DraftScopeKindWire,
     target_id: &str,
+    expected_revision: Option<i64>,
 ) -> Option<String> {
     let scope_str = scope_kind.as_str()?;
     let encoded_project = encode_path_segment(project_id);
     let encoded_target = encode_path_segment(target_id);
-    Some(format!(
+    let mut url = format!(
         "/api/projects/{encoded_project}/drafts?scope_kind={scope_str}&target_id={encoded_target}"
-    ))
+    );
+    if let Some(rev) = expected_revision {
+        url.push_str("&expected_revision=");
+        url.push_str(&rev.to_string());
+    }
+    Some(url)
 }
 
 pub async fn fetch_server_draft(
     project_id: &str,
     scope_kind: DraftScopeKindWire,
     target_id: &str,
-) -> Result<Option<ServerDraftDto>, ClientApiError> {
-    let url = server_draft_query_url(project_id, scope_kind, target_id)
+) -> Result<GetServerDraftResponse, ClientApiError> {
+    let url = server_draft_query_url(project_id, scope_kind, target_id, None)
         .ok_or(ClientApiError::RequestBuild)?;
-    let response: GetServerDraftResponse = get_json(&url).await?;
-    Ok(response.draft)
+    get_json(&url).await
 }
 
 pub async fn put_server_draft(
     project_id: &str,
     payload: &PutServerDraftRequest,
-) -> Result<Option<ServerDraftDto>, ClientApiError> {
+) -> Result<PutServerDraftOutcome, ClientApiError> {
     let encoded_project = encode_path_segment(project_id);
     let url = format!("/api/projects/{encoded_project}/drafts");
-    let response: PutServerDraftResponse = receive_json("PUT", &url, payload).await?;
-    Ok(response.draft)
+    let encoded = serde_json::to_string(payload).map_err(|_| ClientApiError::RequestBuild)?;
+    let response = execute_request("PUT", &url, Some(&encoded)).await?;
+    let text = read_text(&response).await?;
+    if response.status() == StatusCode::CONFLICT.as_u16() {
+        let conflict: ServerDraftConflictResponse =
+            serde_json::from_str(&text).map_err(|_| ClientApiError::InvalidResponse)?;
+        return Ok(PutServerDraftOutcome::Conflict(conflict));
+    }
+    if !response.ok() {
+        return Err(parse_server_error(response.status(), &text));
+    }
+    let saved: PutServerDraftResponse =
+        serde_json::from_str(&text).map_err(|_| ClientApiError::InvalidResponse)?;
+    Ok(PutServerDraftOutcome::Saved(saved))
+}
+
+const KEEPALIVE_MAX_BODY_BYTES: usize = 60_000;
+
+pub fn put_server_draft_keepalive(project_id: &str, payload: &PutServerDraftRequest) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(encoded) = serde_json::to_string(payload) else {
+        return;
+    };
+    let encoded_project = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_project}/drafts");
+    let init = RequestInit::new();
+    init.set_method("PUT");
+    init.set_mode(RequestMode::SameOrigin);
+    if encoded.len() <= KEEPALIVE_MAX_BODY_BYTES
+        && let Err(err) = js_sys::Reflect::set(
+            init.as_ref(),
+            &JsValue::from_str("keepalive"),
+            &JsValue::TRUE,
+        )
+    {
+        web_sys::console::warn_2(&"keepalive flag failed".into(), &err);
+    }
+    let Ok(headers) = Headers::new() else {
+        return;
+    };
+    if headers.set("Accept", "application/json").is_err()
+        || headers.set("Content-Type", "application/json").is_err()
+    {
+        return;
+    }
+    init.set_headers(&headers);
+    init.set_body(&JsValue::from_str(&encoded));
+    if let Ok(request) = Request::new_with_str_and_init(&url, &init) {
+        drop(window.fetch_with_request(&request));
+    }
 }
 
 pub async fn delete_server_draft(
     project_id: &str,
     scope_kind: DraftScopeKindWire,
     target_id: &str,
+    expected_revision: Option<i64>,
 ) -> Result<(), ClientApiError> {
-    let url = server_draft_query_url(project_id, scope_kind, target_id)
+    let url = server_draft_query_url(project_id, scope_kind, target_id, expected_revision)
         .ok_or(ClientApiError::RequestBuild)?;
     send_json::<()>("DELETE", &url, None).await
 }

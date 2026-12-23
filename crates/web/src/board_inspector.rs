@@ -26,7 +26,7 @@ use crate::board_state::{
 };
 use crate::board_subtasks::SubtaskSection;
 use crate::board_task_type::{TaskTypeBadge, TaskTypePicker};
-use crate::draft_sync::{DraftSnapshot, DraftSyncController, DraftSyncTarget};
+use crate::draft_sync::{BoardTaskDraftField, DraftSyncController, DraftSyncTarget};
 use crate::icons::{IconCheck, IconFlag, IconTrash};
 use crate::sessions::use_minute_clock;
 use crate::sidepane::{SidepaneCtx, SidepaneTab, TabSyncHooks};
@@ -332,15 +332,24 @@ fn EditTaskFields(
     let track = read_task(task, |task| task.track);
     let milestone_id = read_task(task, |task| task.milestone_id);
     let now_secs = use_minute_clock();
-    let draft_target = {
+    let title_draft_target = {
         let pid = project_id.clone();
         Memo::new(move |_| {
-            can_write
-                .get()
-                .then(|| DraftSyncTarget::for_board_task(&pid, Some(id)))
+            can_write.get().then(|| {
+                DraftSyncTarget::for_board_task_field(&pid, id, BoardTaskDraftField::Title)
+            })
         })
     };
-    let draft_sync = DraftSyncController::new(draft_target);
+    let desc_draft_target = {
+        let pid = project_id.clone();
+        Memo::new(move |_| {
+            can_write.get().then(|| {
+                DraftSyncTarget::for_board_task_field(&pid, id, BoardTaskDraftField::Description)
+            })
+        })
+    };
+    let title_draft_sync = DraftSyncController::new(title_draft_target);
+    let desc_draft_sync = DraftSyncController::new(desc_draft_target);
 
     let title = {
         let pid = project_id.clone();
@@ -368,7 +377,7 @@ fn EditTaskFields(
         )
         .with_on_drained(move || {
             sidepane.set_live_title(&drained_tab, None);
-            draft_sync.clear_now(true);
+            title_draft_sync.clear_now(true);
         })
         .with_on_error(move |err| sidepane.notify_background_save_error(&err_tab, &err))
     };
@@ -396,21 +405,48 @@ fn EditTaskFields(
                 }
             },
         )
-        .with_on_drained(move || draft_sync.clear_now(true))
+        .with_on_drained(move || desc_draft_sync.clear_now(true))
         .with_on_error(move |err| sidepane.notify_background_save_error(&err_tab, &err))
     };
 
-    draft_sync.set_on_remote(move |update| {
+    title_draft_sync.set_on_remote(move |update| {
         if !can_write.get_untracked() {
             return;
         }
         let Some(remote) = update else {
             return;
         };
-        if let Some(remote_title) = remote.snapshot.title {
-            title.hydrate_draft(remote_title);
+        let task_updated_at = task.with_untracked(|cur| cur.as_ref().map_or(0, |t| t.updated_at));
+        let saved_title =
+            task.with_untracked(|cur| cur.as_ref().map_or_else(String::new, |t| t.title.clone()));
+        if should_hydrate_board_field_draft(
+            remote.updated_at,
+            task_updated_at,
+            &remote.snapshot.body,
+            &saved_title,
+        ) {
+            title.hydrate_draft(remote.snapshot.body);
         }
-        if !remote.snapshot.body.is_empty() {
+    });
+
+    desc_draft_sync.set_on_remote(move |update| {
+        if !can_write.get_untracked() {
+            return;
+        }
+        let Some(remote) = update else {
+            return;
+        };
+        let task_updated_at = task.with_untracked(|cur| cur.as_ref().map_or(0, |t| t.updated_at));
+        let saved_desc = task.with_untracked(|cur| {
+            cur.as_ref()
+                .map_or_else(String::new, |t| t.description.clone())
+        });
+        if should_hydrate_board_field_draft(
+            remote.updated_at,
+            task_updated_at,
+            &remote.snapshot.body,
+            &saved_desc,
+        ) {
             description.hydrate_draft(remote.snapshot.body);
         }
     });
@@ -419,19 +455,14 @@ fn EditTaskFields(
     let (base_title_input, base_title_revert) = build_title_live_callbacks(sidepane, &tab, title);
     let on_title_input = Callback::new(move |value: String| {
         base_title_input.run(value.clone());
-        let desc = description.shown();
-        draft_sync.apply_local_snapshot(DraftSnapshot {
-            body: desc,
-            title: (!value.is_empty()).then_some(value),
-            ..DraftSnapshot::default()
-        });
+        title_draft_sync.set_body(value);
     });
     let on_title_revert = Callback::new(move |()| {
         base_title_revert.run(());
-        draft_sync.clear_now(true);
+        title_draft_sync.clear_now(true);
     });
     let title_synced_override = Signal::derive(move || {
-        let draft_synced = draft_sync.synced_title().get();
+        let draft_synced = title_draft_sync.synced_body().get();
         if draft_synced.is_empty() {
             title.synced_value()
         } else {
@@ -439,7 +470,7 @@ fn EditTaskFields(
         }
     });
     let desc_synced_override = Signal::derive(move || {
-        let draft_synced = draft_sync.synced_body().get();
+        let draft_synced = desc_draft_sync.synced_body().get();
         if draft_synced.is_empty() {
             description.synced_value()
         } else {
@@ -592,15 +623,12 @@ fn EditTaskFields(
                         placeholder="Add task notes (Markdown)…"
                         synced_override=desc_synced_override
                         input_id=format!("board-inspector-description-{suffix}")
-                        on_input_change=Callback::new(move |()| {
+                        on_input_change=Callback::new(move |value: String| {
                             ctx.mark_edited();
-                            let cur_title = title.shown();
-                            let cur_desc = description.shown();
-                            draft_sync.apply_local_snapshot(DraftSnapshot {
-                                body: cur_desc,
-                                title: (!cur_title.is_empty()).then_some(cur_title),
-                                ..DraftSnapshot::default()
-                            });
+                            desc_draft_sync.set_body(value);
+                        })
+                        on_revert=Callback::new(move |()| {
+                            desc_draft_sync.clear_now(true);
                         })
                         read_only=read_only
                     />
@@ -786,11 +814,68 @@ fn EditMilestoneFields(
                 save=saves.description
                 placeholder="Add milestone notes (Markdown)…"
                 input_id=format!("board-inspector-description-{suffix}")
-                on_input_change=Callback::new(move |()| ctx.mark_edited())
+                on_input_change=Callback::new(move |_value: String| ctx.mark_edited())
                 read_only=read_only
             />
             <MilestoneDraftSection ctx=ctx milestone_id=id />
             <MilestoneDependencySection ctx=ctx milestone_id=id />
         </div>
+    }
+}
+
+#[must_use]
+pub fn should_hydrate_board_field_draft(
+    remote_updated_at: i64,
+    entity_updated_at: i64,
+    remote_text: &str,
+    saved_text: &str,
+) -> bool {
+    !remote_text.is_empty() && remote_updated_at >= entity_updated_at && remote_text != saved_text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_hydrate_board_field_draft;
+    use crate::draft_sync::{BoardTaskDraftField, DraftSyncTarget};
+
+    #[test]
+    fn board_task_inspector_hydration_never_overwrites_newer_server_description() {
+        assert!(!should_hydrate_board_field_draft(
+            1_000,
+            2_000,
+            "older remote draft",
+            "newer saved description",
+        ));
+        assert!(should_hydrate_board_field_draft(
+            2_500,
+            2_000,
+            "newer unsaved draft",
+            "older saved description",
+        ));
+        assert!(!should_hydrate_board_field_draft(
+            2_500,
+            2_000,
+            "same text",
+            "same text",
+        ));
+        assert!(!should_hydrate_board_field_draft(
+            2_500,
+            2_000,
+            "",
+            "saved description",
+        ));
+    }
+
+    #[test]
+    fn board_task_title_and_description_draft_targets_are_isolated() {
+        let title = DraftSyncTarget::for_board_task_field("p1", 42, BoardTaskDraftField::Title);
+        let desc =
+            DraftSyncTarget::for_board_task_field("p1", 42, BoardTaskDraftField::Description);
+        let milestone_new = DraftSyncTarget::for_board_milestone("p1", None);
+        assert_eq!(title.target_id, "task:42:title");
+        assert_eq!(desc.target_id, "task:42:description");
+        assert_eq!(milestone_new.target_id, "milestone:new");
+        assert_ne!(title, desc);
+        assert_ne!(title, milestone_new);
     }
 }

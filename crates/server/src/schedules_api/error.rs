@@ -100,7 +100,13 @@ impl SchedulesApiError {
             | StoreError::BlankTitleGenerationModel
             | StoreError::InvalidDraftTargetId
             | StoreError::BlankDraftAttachmentId
+            | StoreError::DraftAttachmentIdTooLarge
             | StoreError::DraftBodyTooLarge
+            | StoreError::DraftTitleTooLarge
+            | StoreError::TooManyDraftAttachments
+            | StoreError::TooManyDraftQuotes
+            | StoreError::InvalidDraftQuote
+            | StoreError::InvalidExpectedRevision
             | StoreError::DraftPositionOverflow { .. }
             | StoreError::TurnEventSeqOverflow { .. }) => Self::log_store_failure(err),
         }

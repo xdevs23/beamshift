@@ -30,7 +30,6 @@ pub(super) struct ServerAttachmentCheck {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BucketMode {
-    Single,
     PersistentSingle,
     PersistentChat,
 }
@@ -40,7 +39,6 @@ pub(super) struct BucketMutationEffects {
     pub abort_local_ids: Vec<u64>,
     pub revoke_blob_urls: Vec<String>,
     pub delete_server_urls: Vec<String>,
-    pub persist_buckets: Vec<(ChatDraftKey, Vec<PersistedStagedAttachment>)>,
     pub verify_server_items: Vec<ServerAttachmentCheck>,
     pub active_items_changed: bool,
 }
@@ -62,18 +60,6 @@ pub(super) struct StagedAttachmentBucketStore {
 }
 
 impl StagedAttachmentBucketStore {
-    #[cfg(test)]
-    pub(super) fn new_single(endpoint: StagedAttachmentEndpoint) -> Self {
-        Self {
-            mode: BucketMode::Single,
-            endpoint,
-            active_bucket: Some(AttachmentBucketKey::Single),
-            buckets: HashMap::new(),
-            in_flight_bucket: HashMap::new(),
-            next_id: 0,
-        }
-    }
-
     pub(super) fn new_persistent_single(endpoint: StagedAttachmentEndpoint) -> Self {
         Self {
             mode: BucketMode::PersistentSingle,
@@ -166,45 +152,24 @@ impl StagedAttachmentBucketStore {
         item.status = StagedAttachmentStatus::Failed {
             message: String::from(MISSING_SERVER_FILE_MESSAGE),
         };
-        let mut effects = BucketMutationEffects {
+        Some(BucketMutationEffects {
             active_items_changed: self.active_bucket.as_ref() == Some(bucket),
             ..BucketMutationEffects::default()
-        };
-        self.record_bucket_persistence(bucket, &mut effects);
-        Some(effects)
+        })
     }
 
     pub(super) fn switch_bucket(
         &mut self,
         next: Option<AttachmentBucketKey>,
-        load_persisted: impl FnOnce(&ChatDraftKey) -> Vec<PersistedStagedAttachment>,
     ) -> BucketMutationEffects {
         if self.active_bucket == next {
             return BucketMutationEffects::default();
         }
-        let mut effects = BucketMutationEffects {
+        self.active_bucket = next;
+        BucketMutationEffects {
             active_items_changed: true,
             ..BucketMutationEffects::default()
-        };
-        self.active_bucket.clone_from(&next);
-        if let Some(AttachmentBucketKey::Chat(chat_key)) = next {
-            let bucket_key = AttachmentBucketKey::Chat(chat_key.clone());
-            if !self.buckets.contains_key(&bucket_key) {
-                let restored = self.restore_persisted_list(load_persisted(&chat_key));
-                if !restored.is_empty() {
-                    if let Some(preview_fn) = self.endpoint.preview {
-                        collect_server_checks(
-                            preview_fn,
-                            &bucket_key,
-                            &restored,
-                            &mut effects.verify_server_items,
-                        );
-                    }
-                    drop(self.buckets.insert(bucket_key, restored));
-                }
-            }
         }
-        effects
     }
 
     pub(super) fn begin_upload(
@@ -307,7 +272,6 @@ impl StagedAttachmentBucketStore {
                     attached = true;
                 }
                 if attached {
-                    self.record_bucket_persistence(&bucket, &mut effects);
                     effects.active_items_changed = is_active;
                 } else if !upload_scope_id.is_empty() {
                     effects
@@ -358,7 +322,6 @@ impl StagedAttachmentBucketStore {
         if let Some(item) = removed {
             collect_blob_url(&item, &mut effects.revoke_blob_urls);
             collect_server_delete(self.endpoint.delete, &item, &mut effects.delete_server_urls);
-            self.record_bucket_persistence(&bucket, &mut effects);
             effects.active_items_changed = true;
         }
         effects
@@ -387,7 +350,6 @@ impl StagedAttachmentBucketStore {
             drop(self.buckets.remove(&bucket));
         }
         if !taken.is_empty() {
-            self.record_bucket_persistence(&bucket, &mut effects);
             effects.active_items_changed = true;
         }
         (taken, effects)
@@ -397,20 +359,16 @@ impl StagedAttachmentBucketStore {
         &mut self,
         target: &AttachmentBucketKey,
         restored: Vec<PendingStagedAttachment>,
-        load_persisted: impl FnOnce(&ChatDraftKey) -> Vec<PersistedStagedAttachment>,
     ) -> BucketMutationEffects {
         if restored.is_empty() {
             return BucketMutationEffects::default();
         }
-        self.ensure_bucket_loaded(target, load_persisted);
         let list = self.buckets.entry(target.clone()).or_default();
         prepend_restored_attachments(list, restored);
-        let mut effects = BucketMutationEffects {
+        BucketMutationEffects {
             active_items_changed: self.active_bucket.as_ref() == Some(target),
             ..BucketMutationEffects::default()
-        };
-        self.record_bucket_persistence(target, &mut effects);
-        effects
+        }
     }
 
     pub(super) fn prepend_server_attachments_for(
@@ -418,7 +376,6 @@ impl StagedAttachmentBucketStore {
         target: &AttachmentBucketKey,
         scope_id: &str,
         attachments: Vec<ManagerAttachmentUploadResponse>,
-        load_persisted: impl FnOnce(&ChatDraftKey) -> Vec<PersistedStagedAttachment>,
     ) -> BucketMutationEffects {
         if attachments.is_empty() || scope_id.is_empty() {
             return BucketMutationEffects::default();
@@ -442,10 +399,8 @@ impl StagedAttachmentBucketStore {
         if built.is_empty() {
             return effects;
         }
-        self.ensure_bucket_loaded(target, load_persisted);
         let list = self.buckets.entry(target.clone()).or_default();
         prepend_restored_attachments(list, built);
-        self.record_bucket_persistence(target, &mut effects);
         effects.active_items_changed = self.active_bucket.as_ref() == Some(target);
         effects
     }
@@ -456,34 +411,26 @@ impl StagedAttachmentBucketStore {
         to: &ChatDraftKey,
         clear_from: bool,
         activate_to: bool,
-        load_persisted: impl Fn(&ChatDraftKey) -> Vec<PersistedStagedAttachment>,
     ) -> BucketMutationEffects {
         let mut effects = BucketMutationEffects::default();
         let from_key = AttachmentBucketKey::Chat(from.clone());
         let to_key = AttachmentBucketKey::Chat(to.clone());
         if !clear_from {
             if activate_to {
-                self.ensure_bucket_loaded(&to_key, |key| load_persisted(key));
                 self.active_bucket = Some(to_key);
                 effects.active_items_changed = true;
             }
             return effects;
         }
 
-        self.ensure_bucket_loaded(&to_key, |key| load_persisted(key));
         let live_from = self.buckets.remove(&from_key);
         self.reparent_in_flight(&from_key, &to_key);
-        effects.persist_buckets.push((from.clone(), Vec::new()));
-        let migrated_items = match live_from {
-            Some(items) => items,
-            None => self.restore_persisted_list(load_persisted(from)),
-        };
-
-        if !migrated_items.is_empty() {
+        if let Some(migrated_items) = live_from
+            && !migrated_items.is_empty()
+        {
             let target_list = self.buckets.entry(to_key.clone()).or_default();
             prepend_restored_attachments(target_list, migrated_items);
         }
-        self.record_bucket_persistence(&to_key, &mut effects);
 
         if activate_to {
             self.active_bucket = Some(to_key);
@@ -500,7 +447,6 @@ impl StagedAttachmentBucketStore {
         &mut self,
         from: &ChatDraftKey,
         attempt: u64,
-        load_persisted: impl FnOnce(&ChatDraftKey) -> Vec<PersistedStagedAttachment>,
     ) -> (Vec<PersistedStagedAttachment>, BucketMutationEffects) {
         let mut effects = BucketMutationEffects::default();
         let from_key = AttachmentBucketKey::Chat(from.clone());
@@ -510,15 +456,11 @@ impl StagedAttachmentBucketStore {
         };
         let live_from = self.buckets.remove(&from_key);
         self.reparent_in_flight(&from_key, &detached_key);
-        let parked_items = match live_from {
-            Some(items) => items,
-            None => self.restore_persisted_list(load_persisted(from)),
-        };
+        let parked_items = live_from.unwrap_or_default();
         let persisted = ready_persisted_items(&parked_items);
         if !parked_items.is_empty() {
             drop(self.buckets.insert(detached_key, parked_items));
         }
-        effects.persist_buckets.push((from.clone(), Vec::new()));
         if self.active_bucket.as_ref() == Some(&from_key) {
             effects.active_items_changed = true;
         }
@@ -531,7 +473,6 @@ impl StagedAttachmentBucketStore {
         attempt: u64,
         to: &ChatDraftKey,
         fallback_detached: &[PersistedStagedAttachment],
-        load_persisted: impl FnOnce(&ChatDraftKey) -> Vec<PersistedStagedAttachment>,
     ) -> BucketMutationEffects {
         let mut effects = BucketMutationEffects::default();
         let detached_key = AttachmentBucketKey::DetachedMaterialization {
@@ -539,7 +480,6 @@ impl StagedAttachmentBucketStore {
             attempt,
         };
         let to_key = AttachmentBucketKey::Chat(to.clone());
-        self.ensure_bucket_loaded(&to_key, load_persisted);
         let live_detached = self.buckets.remove(&detached_key);
         self.reparent_in_flight(&detached_key, &to_key);
         let migrated_items = match live_detached {
@@ -549,7 +489,6 @@ impl StagedAttachmentBucketStore {
         if !migrated_items.is_empty() {
             let target_list = self.buckets.entry(to_key.clone()).or_default();
             prepend_restored_attachments(target_list, migrated_items);
-            self.record_bucket_persistence(&to_key, &mut effects);
             if self.active_bucket.as_ref() == Some(&to_key) {
                 effects.active_items_changed = true;
             }
@@ -570,15 +509,9 @@ impl StagedAttachmentBucketStore {
         self.delete_bucket_key(&detached_key, fallback_detached.to_vec())
     }
 
-    pub(super) fn delete_bucket(
-        &mut self,
-        target: &ChatDraftKey,
-        persisted_on_disk: Vec<PersistedStagedAttachment>,
-    ) -> BucketMutationEffects {
+    pub(super) fn delete_bucket(&mut self, target: &ChatDraftKey) -> BucketMutationEffects {
         let target_key = AttachmentBucketKey::Chat(target.clone());
-        let mut effects = self.delete_bucket_key(&target_key, persisted_on_disk);
-        effects.persist_buckets.push((target.clone(), Vec::new()));
-        effects
+        self.delete_bucket_key(&target_key, Vec::new())
     }
 
     fn delete_bucket_key(
@@ -682,9 +615,7 @@ impl StagedAttachmentBucketStore {
         next_project_id: &str,
     ) -> BucketMutationEffects {
         match self.mode {
-            BucketMode::Single | BucketMode::PersistentSingle => {
-                self.reset_single_for_project_switch(next_project_id)
-            }
+            BucketMode::PersistentSingle => self.reset_single_for_project_switch(next_project_id),
             BucketMode::PersistentChat => self.reset_persistent_for_project_switch(next_project_id),
         }
     }
@@ -694,14 +625,9 @@ impl StagedAttachmentBucketStore {
         effects
             .abort_local_ids
             .extend(self.in_flight_bucket.drain().map(|(local_id, _)| local_id));
-        let delete_ready_on_server = self.mode == BucketMode::Single;
-        let delete_url = self.endpoint.delete;
         for (_, items) in self.buckets.drain() {
             for item in items {
                 collect_blob_url(&item, &mut effects.revoke_blob_urls);
-                if delete_ready_on_server {
-                    collect_server_delete(delete_url, &item, &mut effects.delete_server_urls);
-                }
             }
         }
         self.active_bucket = None;
@@ -783,21 +709,6 @@ impl StagedAttachmentBucketStore {
         effects
     }
 
-    fn ensure_bucket_loaded(
-        &mut self,
-        target: &AttachmentBucketKey,
-        load_persisted: impl FnOnce(&ChatDraftKey) -> Vec<PersistedStagedAttachment>,
-    ) {
-        if let AttachmentBucketKey::Chat(chat_key) = target
-            && !self.buckets.contains_key(target)
-        {
-            let restored = self.restore_persisted_list(load_persisted(chat_key));
-            if !restored.is_empty() {
-                drop(self.buckets.insert(target.clone(), restored));
-            }
-        }
-    }
-
     fn restore_persisted_list(
         &mut self,
         persisted: Vec<PersistedStagedAttachment>,
@@ -842,22 +753,6 @@ impl StagedAttachmentBucketStore {
             if bucket == from {
                 bucket.clone_from(to);
             }
-        }
-    }
-
-    fn record_bucket_persistence(
-        &self,
-        bucket: &AttachmentBucketKey,
-        effects: &mut BucketMutationEffects,
-    ) {
-        if self.mode == BucketMode::PersistentChat
-            && let AttachmentBucketKey::Chat(chat_key) = bucket
-        {
-            let persisted = self
-                .buckets
-                .get(bucket)
-                .map_or_else(Vec::new, |list| ready_persisted_items(list));
-            effects.persist_buckets.push((chat_key.clone(), persisted));
         }
     }
 }
@@ -925,12 +820,10 @@ pub(super) fn ready_persisted_items(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use beamshift_contracts::ManagerAttachmentUploadResponse;
 
     use crate::chat_role::ChatSurfaceRole;
-    use crate::client_state::{ChatDraftKey, PersistedStagedAttachment};
+    use crate::client_state::ChatDraftKey;
 
     use super::{AttachmentBucketKey, StagedAttachmentBucketStore};
     use crate::staged_attachments::{
@@ -963,13 +856,10 @@ mod tests {
     fn switching_chats_isolates_attachments_and_restores_chat_a_with_live_blob()
     -> Result<(), &'static str> {
         let mut store = StagedAttachmentBucketStore::new_persistent_chat(TEST_ENDPOINT);
-        let mut disk: HashMap<ChatDraftKey, Vec<PersistedStagedAttachment>> = HashMap::new();
         let chat_a = chat_key("proj-1", Some(1));
         let chat_b = chat_key("proj-1", Some(2));
 
-        let sw_a = store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a.clone())), |_| {
-            Vec::new()
-        });
+        let sw_a = store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a.clone())));
         assert!(sw_a.active_items_changed);
         assert!(store.active_items().is_empty());
 
@@ -999,22 +889,14 @@ mod tests {
         assert!(done.attached);
         assert!(done.is_active);
         assert!(done.effects.active_items_changed);
-        for (key, list) in done.effects.persist_buckets {
-            drop(disk.insert(key, list));
-        }
-        assert_eq!(disk.get(&chat_a).map(Vec::len), Some(1));
 
-        let sw_b = store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_b)), |k| {
-            disk.get(k).cloned().unwrap_or_default()
-        });
+        let sw_b = store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_b)));
         assert!(sw_b.active_items_changed);
         assert!(sw_b.delete_server_urls.is_empty());
         assert!(sw_b.revoke_blob_urls.is_empty());
         assert!(store.active_items().is_empty());
 
-        let sw_back = store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a)), |k| {
-            disk.get(k).cloned().unwrap_or_default()
-        });
+        let sw_back = store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a)));
         assert!(sw_back.active_items_changed);
         assert_eq!(store.active_items().len(), 1);
         assert_eq!(store.active_items()[0].file_name, "shot.png");
@@ -1034,11 +916,7 @@ mod tests {
         let chat_a = chat_key("proj-1", Some(1));
         let chat_b = chat_key("proj-1", Some(2));
 
-        drop(
-            store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a.clone())), |_| {
-                Vec::new()
-            }),
-        );
+        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a.clone()))));
         let (local_id, _) = store
             .begin_upload(
                 String::from("delayed.png"),
@@ -1049,7 +927,7 @@ mod tests {
             )
             .ok_or("upload should begin")?;
 
-        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_b)), |_| Vec::new()));
+        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_b))));
         assert!(store.active_items().is_empty());
 
         let progress = store.update_progress(local_id, 1024.0, 2048.0);
@@ -1069,14 +947,8 @@ mod tests {
         assert!(!done.is_active);
         assert!(!done.effects.active_items_changed);
         assert!(store.active_items().is_empty());
-        assert_eq!(done.effects.persist_buckets.len(), 1);
-        assert_eq!(done.effects.persist_buckets[0].0, chat_a);
-        assert_eq!(
-            done.effects.persist_buckets[0].1[0].server_id,
-            "srv-delayed"
-        );
 
-        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a)), |_| Vec::new()));
+        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a))));
         assert_eq!(store.active_items().len(), 1);
         assert!(store.active_items()[0].status.is_ready());
         assert_eq!(
@@ -1087,17 +959,13 @@ mod tests {
     }
 
     #[test]
-    fn unmount_and_project_switch_preserve_ready_server_files_and_restore_server_preview_url()
+    fn unmount_and_project_switch_preserve_ready_server_files_and_hydrate_from_server()
     -> Result<(), &'static str> {
         let mut store = StagedAttachmentBucketStore::new_persistent_chat(TEST_ENDPOINT);
-        let mut disk: HashMap<ChatDraftKey, Vec<PersistedStagedAttachment>> = HashMap::new();
         let chat_a = chat_key("proj-1", Some(1));
+        let bucket_a = AttachmentBucketKey::Chat(chat_a.clone());
 
-        drop(
-            store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a.clone())), |_| {
-                Vec::new()
-            }),
-        );
+        drop(store.switch_bucket(Some(bucket_a.clone())));
         let (ready_id, _) = store
             .begin_upload(
                 String::from("ready.png"),
@@ -1107,7 +975,7 @@ mod tests {
                 Some(AttachmentPreviewUrl::ObjectBlob(String::from("blob:ready"))),
             )
             .ok_or("upload should begin")?;
-        let done = store.finish_upload(
+        drop(store.finish_upload(
             ready_id,
             "proj-1",
             Ok(ManagerAttachmentUploadResponse {
@@ -1115,10 +983,7 @@ mod tests {
                 name: String::from("ready.png"),
                 size_bytes: 512,
             }),
-        );
-        for (k, v) in done.effects.persist_buckets {
-            drop(disk.insert(k, v));
-        }
+        ));
         let (inflight_id, _) = store
             .begin_upload(
                 String::from("pending.png"),
@@ -1135,13 +1000,19 @@ mod tests {
         assert_eq!(reset_fx.abort_local_ids, vec![inflight_id]);
         assert_eq!(reset_fx.revoke_blob_urls.len(), 2);
         assert!(reset_fx.delete_server_urls.is_empty());
-        assert!(reset_fx.persist_buckets.is_empty());
         assert!(store.active_items().is_empty());
 
-        let remount_sw = store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a)), |k| {
-            disk.get(k).cloned().unwrap_or_default()
-        });
-        assert!(remount_sw.active_items_changed);
+        drop(store.switch_bucket(Some(bucket_a.clone())));
+        let hydrate_fx = store.hydrate_server_attachments(
+            &bucket_a,
+            "proj-1",
+            vec![ManagerAttachmentUploadResponse {
+                id: String::from("srv-ready"),
+                name: String::from("ready.png"),
+                size_bytes: 512,
+            }],
+        );
+        assert!(hydrate_fx.active_items_changed);
         assert_eq!(store.active_items().len(), 1);
         assert_eq!(
             store.active_items()[0].preview_url,
@@ -1153,22 +1024,16 @@ mod tests {
         let unmount_fx = store.cleanup_on_unmount();
         assert!(unmount_fx.delete_server_urls.is_empty());
         assert!(unmount_fx.revoke_blob_urls.is_empty());
-        assert!(unmount_fx.persist_buckets.is_empty());
         Ok(())
     }
 
     #[test]
-    fn explicit_remove_delete_bucket_and_send_clear_server_and_persisted_storage()
-    -> Result<(), &'static str> {
+    fn explicit_remove_delete_bucket_and_send_clear_server_files() -> Result<(), &'static str> {
         let mut store = StagedAttachmentBucketStore::new_persistent_chat(TEST_ENDPOINT);
         let chat_a = chat_key("proj-1", Some(1));
         let chat_b = chat_key("proj-1", Some(2));
 
-        drop(
-            store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a.clone())), |_| {
-                Vec::new()
-            }),
-        );
+        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a.clone()))));
         let (id_a, _) = store
             .begin_upload(
                 String::from("a.png"),
@@ -1193,10 +1058,6 @@ mod tests {
         assert_eq!(
             remove_fx.delete_server_urls,
             vec!["/api/projects/proj-1/manager/attachments/srv-a"]
-        );
-        assert_eq!(
-            remove_fx.persist_buckets,
-            vec![(chat_a.clone(), Vec::new())]
         );
         assert!(store.active_items().is_empty());
 
@@ -1223,39 +1084,19 @@ mod tests {
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].status.server_id(), Some("srv-send"));
         assert!(send_fx.delete_server_urls.is_empty());
-        assert_eq!(send_fx.persist_buckets, vec![(chat_a.clone(), Vec::new())]);
         assert!(store.active_items().is_empty());
 
-        drop(
-            store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_b.clone())), |_| {
-                Vec::new()
-            }),
-        );
-        let restore_fx = store.restore_after_failed_send_for(
-            &AttachmentBucketKey::Chat(chat_a.clone()),
-            taken,
-            |_| Vec::new(),
-        );
+        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_b.clone()))));
+        let restore_fx =
+            store.restore_after_failed_send_for(&AttachmentBucketKey::Chat(chat_a.clone()), taken);
         assert!(!restore_fx.active_items_changed);
         assert!(store.active_items().is_empty());
-        assert_eq!(restore_fx.persist_buckets.len(), 1);
-        assert_eq!(restore_fx.persist_buckets[0].0, chat_a);
-        assert_eq!(restore_fx.persist_buckets[0].1[0].server_id, "srv-send");
 
-        let persisted_b = vec![PersistedStagedAttachment {
-            scope_id: String::from("proj-1"),
-            server_id: String::from("srv-disk-b"),
-            file_name: String::from("b.png"),
-            server_name: String::from("b.png"),
-            size_bytes: 300,
-            is_image: true,
-        }];
-        let delete_fx = store.delete_bucket(&chat_b, persisted_b);
+        let delete_fx = store.delete_bucket(&chat_a);
         assert_eq!(
             delete_fx.delete_server_urls,
-            vec!["/api/projects/proj-1/manager/attachments/srv-disk-b"]
+            vec!["/api/projects/proj-1/manager/attachments/srv-send"]
         );
-        assert_eq!(delete_fx.persist_buckets, vec![(chat_b, Vec::new())]);
         Ok(())
     }
 
@@ -1266,11 +1107,7 @@ mod tests {
         let new_key = chat_key("proj-1", None);
         let created_key = chat_key("proj-1", Some(42));
 
-        drop(
-            store.switch_bucket(Some(AttachmentBucketKey::Chat(new_key.clone())), |_| {
-                Vec::new()
-            }),
-        );
+        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(new_key.clone()))));
         let (ready_id, _) = store
             .begin_upload(
                 String::from("one.png"),
@@ -1299,21 +1136,9 @@ mod tests {
             )
             .ok_or("upload two")?;
 
-        let mig_fx = store.migrate_bucket(&new_key, &created_key, true, true, |_| Vec::new());
+        let mig_fx = store.migrate_bucket(&new_key, &created_key, true, true);
         assert!(mig_fx.active_items_changed);
         assert_eq!(store.active_items().len(), 2);
-        assert!(
-            mig_fx
-                .persist_buckets
-                .iter()
-                .any(|(k, v)| k == &new_key && v.is_empty())
-        );
-        assert!(
-            mig_fx
-                .persist_buckets
-                .iter()
-                .any(|(k, v)| k == &created_key && v.len() == 1 && v[0].server_id == "srv-one")
-        );
 
         let done_two = store.finish_upload(
             inflight_id,
@@ -1326,9 +1151,6 @@ mod tests {
         );
         assert!(done_two.attached);
         assert!(done_two.is_active);
-        assert_eq!(done_two.effects.persist_buckets.len(), 1);
-        assert_eq!(done_two.effects.persist_buckets[0].0, created_key);
-        assert_eq!(done_two.effects.persist_buckets[0].1.len(), 2);
         assert_eq!(
             store.active_items()[1].status,
             StagedAttachmentStatus::Ready {
@@ -1341,8 +1163,8 @@ mod tests {
     }
 
     #[test]
-    fn single_mode_deletes_unclaimed_ready_attachments_on_unmount() -> Result<(), &'static str> {
-        let mut store = StagedAttachmentBucketStore::new_single(TEST_ENDPOINT);
+    fn persistent_single_preserves_ready_server_files_on_unmount() -> Result<(), &'static str> {
+        let mut store = StagedAttachmentBucketStore::new_persistent_single(TEST_ENDPOINT);
         let (local_id, _) = store
             .begin_upload(
                 String::from("board.png"),
@@ -1364,10 +1186,7 @@ mod tests {
 
         let cleanup_fx = store.cleanup_on_unmount();
         assert_eq!(cleanup_fx.revoke_blob_urls, vec!["blob:board"]);
-        assert_eq!(
-            cleanup_fx.delete_server_urls,
-            vec!["/api/projects/proj-1/manager/attachments/srv-board"]
-        );
+        assert!(cleanup_fx.delete_server_urls.is_empty());
         Ok(())
     }
 
@@ -1378,7 +1197,7 @@ mod tests {
         let chat_a = chat_key("proj-1", Some(1));
         let chat_b = chat_key("proj-1", Some(2));
 
-        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_b)), |_| Vec::new()));
+        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_b))));
         let prepend_fx = store.prepend_server_attachments_for(
             &AttachmentBucketKey::Chat(chat_a.clone()),
             "proj-1",
@@ -1387,15 +1206,11 @@ mod tests {
                 name: String::from("queued.png"),
                 size_bytes: 768,
             }],
-            |_| Vec::new(),
         );
         assert!(!prepend_fx.active_items_changed);
         assert!(store.active_items().is_empty());
-        assert_eq!(prepend_fx.persist_buckets.len(), 1);
-        assert_eq!(prepend_fx.persist_buckets[0].0, chat_a);
-        assert_eq!(prepend_fx.persist_buckets[0].1[0].server_id, "srv-demoted");
 
-        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a)), |_| Vec::new()));
+        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a))));
         assert_eq!(store.active_items().len(), 1);
         assert_eq!(
             store.active_items()[0].preview_url,
@@ -1413,11 +1228,7 @@ mod tests {
         let new_chat = chat_key("proj-1", None);
         let created_chat = chat_key("proj-1", Some(99));
 
-        drop(
-            store.switch_bucket(Some(AttachmentBucketKey::Chat(new_chat.clone())), |_| {
-                Vec::new()
-            }),
-        );
+        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(new_chat.clone()))));
         let (ready_id, _) = store
             .begin_upload(
                 String::from("ready.png"),
@@ -1448,16 +1259,11 @@ mod tests {
             )
             .ok_or("upload post-blur")?;
 
-        let (persisted, park_fx) =
-            store.park_bucket_for_materialization(&new_chat, 7, |_| Vec::new());
+        let (persisted, park_fx) = store.park_bucket_for_materialization(&new_chat, 7);
         assert!(park_fx.active_items_changed);
         assert!(park_fx.abort_local_ids.is_empty());
         assert!(park_fx.revoke_blob_urls.is_empty());
         assert!(park_fx.delete_server_urls.is_empty());
-        assert_eq!(
-            park_fx.persist_buckets,
-            vec![(new_chat.clone(), Vec::new())]
-        );
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted[0].server_id, "srv-ready");
         assert!(store.active_items().is_empty());
@@ -1475,23 +1281,19 @@ mod tests {
         assert!(!done_inflight.is_active);
         assert!(done_inflight.effects.delete_server_urls.is_empty());
 
-        let migrate_fx = store.migrate_detached_materialization_bucket(
-            "proj-1",
-            7,
-            &created_chat,
-            &persisted,
-            |_| Vec::new(),
-        );
-        assert_eq!(migrate_fx.persist_buckets.len(), 1);
-        assert_eq!(migrate_fx.persist_buckets[0].0, created_chat);
-        assert_eq!(migrate_fx.persist_buckets[0].1.len(), 2);
-        assert_eq!(migrate_fx.persist_buckets[0].1[0].server_id, "srv-ready");
+        drop(store.migrate_detached_materialization_bucket("proj-1", 7, &created_chat, &persisted));
+        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(created_chat))));
+        assert_eq!(store.active_items().len(), 2);
         assert_eq!(
-            migrate_fx.persist_buckets[0].1[1].server_id,
-            "srv-post-blur"
+            store.active_items()[0].status.server_id(),
+            Some("srv-ready")
         );
-        assert!(store.active_items().is_empty());
+        assert_eq!(
+            store.active_items()[1].status.server_id(),
+            Some("srv-post-blur")
+        );
 
+        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(new_chat.clone()))));
         let (fail_id, _) = store
             .begin_upload(
                 String::from("discarded.png"),
@@ -1512,8 +1314,7 @@ mod tests {
                 size_bytes: 64,
             }),
         ));
-        let (discard_persisted, _) =
-            store.park_bucket_for_materialization(&new_chat, 8, |_| Vec::new());
+        let (discard_persisted, _) = store.park_bucket_for_materialization(&new_chat, 8);
         let discard_fx =
             store.discard_detached_materialization_bucket("proj-1", 8, &discard_persisted);
         assert_eq!(discard_fx.revoke_blob_urls, vec!["blob:discarded"]);
@@ -1525,85 +1326,24 @@ mod tests {
     }
 
     #[test]
-    fn migrate_bucket_never_resurrects_removed_items_or_duplicates_when_clear_from_is_false()
-    -> Result<(), &'static str> {
-        let mut store = StagedAttachmentBucketStore::new_persistent_chat(TEST_ENDPOINT);
-        let mut disk: HashMap<ChatDraftKey, Vec<PersistedStagedAttachment>> = HashMap::new();
-        let new_key = chat_key("proj-1", None);
-        let created_key = chat_key("proj-1", Some(12));
-        let other_key = chat_key("proj-1", Some(13));
-
-        drop(
-            store.switch_bucket(Some(AttachmentBucketKey::Chat(new_key.clone())), |_| {
-                Vec::new()
-            }),
-        );
-        let (id, _) = store
-            .begin_upload(
-                String::from("shot.png"),
-                128,
-                128.0,
-                true,
-                Some(AttachmentPreviewUrl::ObjectBlob(String::from("blob:shot"))),
-            )
-            .ok_or("upload shot")?;
-        let done = store.finish_upload(
-            id,
-            "proj-1",
-            Ok(ManagerAttachmentUploadResponse {
-                id: String::from("srv-shot"),
-                name: String::from("shot.png"),
-                size_bytes: 128,
-            }),
-        );
-        for (k, v) in done.effects.persist_buckets {
-            drop(disk.insert(k, v));
-        }
-
-        let no_dup_fx = store.migrate_bucket(&new_key, &created_key, false, false, |k| {
-            disk.get(k).cloned().unwrap_or_default()
-        });
-        assert!(no_dup_fx.persist_buckets.is_empty());
-        assert!(!store.has_any_for_bucket(&AttachmentBucketKey::Chat(created_key.clone())));
-        assert!(store.has_any_for_bucket(&AttachmentBucketKey::Chat(new_key.clone())));
-
-        let remove_fx = store.remove_from_active(id);
-        for (k, v) in remove_fx.persist_buckets {
-            drop(disk.insert(k, v));
-        }
-        let mig_fx = store.migrate_bucket(&new_key, &other_key, true, true, |k| {
-            disk.get(k).cloned().unwrap_or_default()
-        });
-        assert!(mig_fx.active_items_changed);
-        assert!(store.active_items().is_empty());
-        assert!(
-            mig_fx
-                .persist_buckets
-                .iter()
-                .all(|(_, list)| list.is_empty())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn hydrated_server_attachments_are_verified_and_missing_items_turn_failed_and_drop_from_storage()
-     {
+    fn hydrated_server_attachments_are_verified_and_missing_items_turn_failed() {
         let mut store = StagedAttachmentBucketStore::new_persistent_chat(TEST_ENDPOINT);
         let chat_a = chat_key("proj-1", Some(5));
-        let persisted = vec![PersistedStagedAttachment {
-            scope_id: String::from("proj-1"),
-            server_id: String::from("srv-expired"),
-            file_name: String::from("gone.png"),
-            server_name: String::from("gone.png"),
-            size_bytes: 512,
-            is_image: true,
-        }];
+        let bucket_a = AttachmentBucketKey::Chat(chat_a);
 
-        let sw_fx = store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a.clone())), |_| {
-            persisted.clone()
-        });
-        assert_eq!(sw_fx.verify_server_items.len(), 1);
-        let check = &sw_fx.verify_server_items[0];
+        drop(store.switch_bucket(Some(bucket_a.clone())));
+        drop(store.hydrate_server_attachments(
+            &bucket_a,
+            "proj-1",
+            vec![ManagerAttachmentUploadResponse {
+                id: String::from("srv-expired"),
+                name: String::from("gone.png"),
+                size_bytes: 512,
+            }],
+        ));
+        let checks = store.server_checks_for_bucket(&bucket_a);
+        assert_eq!(checks.len(), 1);
+        let check = &checks[0];
         assert_eq!(check.server_id, "srv-expired");
         assert_eq!(
             check.url,
@@ -1619,7 +1359,6 @@ mod tests {
             )
             .unwrap_or_default();
         assert!(missing_fx.active_items_changed);
-        assert_eq!(missing_fx.persist_buckets, vec![(chat_a, Vec::new())]);
         assert!(matches!(
             &store.active_items()[0].status,
             StagedAttachmentStatus::Failed { message } if message == "File no longer on server"

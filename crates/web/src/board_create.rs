@@ -24,7 +24,7 @@ pub fn CreateMilestoneForm(
         ctx.project_id
             .get()
             .filter(|pid| !pid.is_empty())
-            .map(|pid| DraftSyncTarget::for_board_task(&pid, None))
+            .map(|pid| DraftSyncTarget::for_board_milestone(&pid, None))
     });
     let draft_sync = DraftSyncController::new(draft_target);
     let saves = FieldSaves::new();

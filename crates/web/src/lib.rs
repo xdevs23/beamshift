@@ -183,7 +183,9 @@ fn App() -> impl IntoView {
     let (schedules_rev, set_schedules_rev) = signal(1_u64);
     let (access_rev, set_access_rev) = signal(1_u64);
     let (host_tls_rev, set_host_tls_rev) = signal(1_u64);
-    let (drafts_rev, set_drafts_rev) = signal(1_u64);
+    let (manager_drafts_rev, set_manager_drafts_rev) = signal(1_u64);
+    let (coding_drafts_rev, set_coding_drafts_rev) = signal(1_u64);
+    let (board_drafts_rev, set_board_drafts_rev) = signal(1_u64);
     let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
     let (server_restarting_rev, set_server_restarting_rev) = signal(0_u64);
     let (server_reconnected_rev, set_server_reconnected_rev) = signal(0_u64);
@@ -221,21 +223,29 @@ fn App() -> impl IntoView {
             schedules: set_schedules_rev,
             access: set_access_rev,
             host_tls: set_host_tls_rev,
-            drafts: set_drafts_rev,
+            manager_drafts: set_manager_drafts_rev,
+            coding_drafts: set_coding_drafts_rev,
+            board_drafts: set_board_drafts_rev,
             terminal_sync: set_terminal_sync_rev,
             server_restarting: set_server_restarting_rev,
             server_reconnected: set_server_reconnected_rev,
         },
     ));
 
-    provide_context(draft_sync::DraftsRev(drafts_rev));
+    let show_toast = build_toast_callback(toast, toast_seq, set_toast, set_toast_seq);
+    provide_context(draft_sync::DraftsRevs {
+        manager: manager_drafts_rev,
+        coding: coding_drafts_rev,
+        board: board_drafts_rev,
+    });
+    provide_context(draft_sync::DraftToastCtx(show_toast));
+    draft_sync::install_unload_flush_listeners();
     provide_context(ServerSocketLifecycle {
         connection,
         restarting_rev: server_restarting_rev,
         reconnected_rev: server_reconnected_rev,
     });
 
-    let show_toast = build_toast_callback(toast, toast_seq, set_toast, set_toast_seq);
     let access = AccessCtx::new(set_access_rev);
     provide_context(access);
     setup_access_loader(access_rev, access);

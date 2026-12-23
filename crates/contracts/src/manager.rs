@@ -992,6 +992,10 @@ pub struct SendManagerMessageRequest {
     pub reasoning_effort: Option<ReasoningEffortLevel>,
     #[serde(default)]
     pub delivery_mode: MessageDeliveryMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1502,6 +1506,8 @@ mod tests {
             model: None,
             reasoning_effort: None,
             delivery_mode: MessageDeliveryMode::Steer,
+            draft_target_id: Some(String::from("new")),
+            draft_revision: Some(3),
         };
         let encoded = serde_json::to_string(&steer_req)?;
         assert!(encoded.contains(r#""delivery_mode":"steer""#));

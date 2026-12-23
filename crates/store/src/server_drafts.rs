@@ -5,8 +5,11 @@ use std::str::FromStr;
 use beamshift_core::access::AccessLinkId;
 use beamshift_core::project::ProjectId;
 use beamshift_core::server_draft::{
-    DictationInsert, DraftDictationOutcome, DraftKey, DraftScopeKind, MAX_DRAFT_BODY_BYTES,
-    ServerDraft, ServerDraftQuote, ServerDraftStore, UpsertServerDraft, is_valid_draft_target_id,
+    ClearServerDraftOutcome, DictationInsert, DraftDictationOutcome, DraftKey, DraftScopeKind,
+    MAX_DRAFT_ATTACHMENT_ID_BYTES, MAX_DRAFT_ATTACHMENTS, MAX_DRAFT_BODY_BYTES,
+    MAX_DRAFT_QUOTE_ID_BYTES, MAX_DRAFT_QUOTE_LABEL_BYTES, MAX_DRAFT_QUOTE_TEXT_BYTES,
+    MAX_DRAFT_QUOTES, MAX_DRAFT_TITLE_BYTES, ServerDraft, ServerDraftQuote, ServerDraftState,
+    ServerDraftStore, UpsertServerDraft, UpsertServerDraftOutcome, is_valid_draft_target_id,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -16,47 +19,49 @@ use crate::{SqliteStore, StoreError, ensure_project_exists, unix_millis_now};
 impl ServerDraftStore for SqliteStore {
     type Error = StoreError;
 
-    fn get_draft(&self, key: &DraftKey) -> Result<Option<ServerDraft>, Self::Error> {
+    fn get_draft_state(&self, key: &DraftKey) -> Result<ServerDraftState, Self::Error> {
         let key = key.clone();
-        self.with_connection(move |connection| query_server_draft(connection, &key))
+        self.with_connection(move |connection| query_server_draft_state(connection, &key))
     }
 
     fn upsert_draft(
         &self,
         key: &DraftKey,
         payload: &UpsertServerDraft,
+        expected_revision: Option<i64>,
         actor_link_id: Option<AccessLinkId>,
-    ) -> Result<Option<ServerDraft>, Self::Error> {
+    ) -> Result<UpsertServerDraftOutcome, Self::Error> {
         if !is_valid_draft_target_id(&key.target_id) {
             return Err(StoreError::InvalidDraftTargetId);
         }
-        let mut normalized_attachments = Vec::with_capacity(payload.attachment_ids.len());
-        for attachment_id in &payload.attachment_ids {
-            let trimmed = attachment_id.trim();
-            if trimmed.is_empty() {
-                return Err(StoreError::BlankDraftAttachmentId);
-            }
-            if !normalized_attachments
-                .iter()
-                .any(|existing| existing == trimmed)
-            {
-                normalized_attachments.push(trimmed.to_owned());
-            }
+        if expected_revision.is_some_and(|rev| rev < 0) {
+            return Err(StoreError::InvalidExpectedRevision);
         }
-        let normalized_title = payload
-            .title
-            .as_deref()
-            .filter(|title| !title.is_empty())
-            .map(str::to_owned);
-        let normalized = UpsertServerDraft {
-            body: payload.body.clone(),
-            title: normalized_title,
-            attachment_ids: normalized_attachments,
-            quotes: payload.quotes.clone(),
-        };
+        let normalized = validate_and_normalize_payload(payload)?;
         let key = key.clone();
         let now = unix_millis_now()?;
-        self.transact(move |tx| upsert_server_draft_tx(tx, &key, &normalized, actor_link_id, now))
+        self.transact(move |tx| {
+            upsert_server_draft_tx(tx, &key, &normalized, expected_revision, actor_link_id, now)
+        })
+    }
+
+    fn clear_draft(
+        &self,
+        key: &DraftKey,
+        expected_revision: Option<i64>,
+        actor_link_id: Option<AccessLinkId>,
+    ) -> Result<ClearServerDraftOutcome, Self::Error> {
+        if !is_valid_draft_target_id(&key.target_id) {
+            return Err(StoreError::InvalidDraftTargetId);
+        }
+        if expected_revision.is_some_and(|rev| rev < 0) {
+            return Err(StoreError::InvalidExpectedRevision);
+        }
+        let key = key.clone();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            clear_server_draft_tx(tx, &key, expected_revision, actor_link_id, now)
+        })
     }
 
     fn splice_draft_dictation(
@@ -69,6 +74,9 @@ impl ServerDraftStore for SqliteStore {
     ) -> Result<Option<DraftDictationOutcome>, Self::Error> {
         if !is_valid_draft_target_id(&key.target_id) {
             return Err(StoreError::InvalidDraftTargetId);
+        }
+        if base_revision.is_some_and(|rev| rev < 0) {
+            return Err(StoreError::InvalidExpectedRevision);
         }
         if delta.is_empty() {
             return Ok(None);
@@ -85,6 +93,88 @@ impl ServerDraftStore for SqliteStore {
         let key = key.clone();
         self.transact(move |tx| delete_server_draft_tx(tx, &key))
     }
+
+    fn delete_drafts_matching(
+        &self,
+        project_id: &ProjectId,
+        scope_kind: DraftScopeKind,
+        target_ids: &[String],
+        target_prefixes: &[String],
+    ) -> Result<usize, Self::Error> {
+        if target_ids.is_empty() && target_prefixes.is_empty() {
+            return Ok(0);
+        }
+        let project_id = project_id.clone();
+        let target_ids = target_ids.to_vec();
+        let target_prefixes = target_prefixes.to_vec();
+        self.transact(move |tx| {
+            delete_drafts_matching_tx(tx, &project_id, scope_kind, &target_ids, &target_prefixes)
+        })
+    }
+}
+
+fn validate_and_normalize_payload(
+    payload: &UpsertServerDraft,
+) -> Result<UpsertServerDraft, StoreError> {
+    if payload.body.len() > MAX_DRAFT_BODY_BYTES {
+        return Err(StoreError::DraftBodyTooLarge);
+    }
+    let normalized_title = payload
+        .title
+        .as_deref()
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned);
+    if normalized_title
+        .as_deref()
+        .is_some_and(|title| title.len() > MAX_DRAFT_TITLE_BYTES)
+    {
+        return Err(StoreError::DraftTitleTooLarge);
+    }
+    if payload.attachment_ids.len() > MAX_DRAFT_ATTACHMENTS {
+        return Err(StoreError::TooManyDraftAttachments);
+    }
+    let mut normalized_attachments = Vec::with_capacity(payload.attachment_ids.len());
+    for attachment_id in &payload.attachment_ids {
+        let trimmed = attachment_id.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::BlankDraftAttachmentId);
+        }
+        if trimmed.len() > MAX_DRAFT_ATTACHMENT_ID_BYTES {
+            return Err(StoreError::DraftAttachmentIdTooLarge);
+        }
+        if !normalized_attachments
+            .iter()
+            .any(|existing| existing == trimmed)
+        {
+            normalized_attachments.push(trimmed.to_owned());
+        }
+    }
+    if payload.quotes.len() > MAX_DRAFT_QUOTES {
+        return Err(StoreError::TooManyDraftQuotes);
+    }
+    let mut normalized_quotes = Vec::with_capacity(payload.quotes.len());
+    for quote in &payload.quotes {
+        let trimmed_id = quote.quote_id.trim();
+        if trimmed_id.is_empty()
+            || trimmed_id.len() > MAX_DRAFT_QUOTE_ID_BYTES
+            || quote.label.len() > MAX_DRAFT_QUOTE_LABEL_BYTES
+            || quote.text.is_empty()
+            || quote.text.len() > MAX_DRAFT_QUOTE_TEXT_BYTES
+        {
+            return Err(StoreError::InvalidDraftQuote);
+        }
+        normalized_quotes.push(ServerDraftQuote {
+            quote_id: trimmed_id.to_owned(),
+            label: quote.label.clone(),
+            text: quote.text.clone(),
+        });
+    }
+    Ok(UpsertServerDraft {
+        body: payload.body.clone(),
+        title: normalized_title,
+        attachment_ids: normalized_attachments,
+        quotes: normalized_quotes,
+    })
 }
 
 struct RawServerDraftRow {
@@ -93,18 +183,19 @@ struct RawServerDraftRow {
     target_id: String,
     body: String,
     title: Option<String>,
+    cleared: i64,
     revision: i64,
     updated_at: i64,
     updated_by_link_id: Option<i64>,
 }
 
-fn query_server_draft(
+fn query_server_draft_state(
     connection: &Connection,
     key: &DraftKey,
-) -> Result<Option<ServerDraft>, StoreError> {
+) -> Result<ServerDraftState, StoreError> {
     let raw: Option<RawServerDraftRow> = connection
         .query_row(
-            "SELECT project_id, scope_kind, target_id, body, title, revision, updated_at, updated_by_link_id
+            "SELECT project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
              FROM server_drafts
              WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
             params![
@@ -119,9 +210,10 @@ fn query_server_draft(
                     target_id: row.get(2)?,
                     body: row.get(3)?,
                     title: row.get(4)?,
-                    revision: row.get(5)?,
-                    updated_at: row.get(6)?,
-                    updated_by_link_id: row.get(7)?,
+                    cleared: row.get(5)?,
+                    revision: row.get(6)?,
+                    updated_at: row.get(7)?,
+                    updated_by_link_id: row.get(8)?,
                 })
             },
         )
@@ -131,7 +223,7 @@ fn query_server_draft(
             source,
         })?;
     let Some(raw) = raw else {
-        return Ok(None);
+        return Ok(ServerDraftState::default());
     };
     let scope_kind =
         DraftScopeKind::from_str(&raw.scope_kind).map_err(StoredValueError::DraftScopeKind)?;
@@ -139,6 +231,21 @@ fn query_server_draft(
         return Err(StoreError::from(StoredValueError::DraftRevision {
             raw: raw.revision,
         }));
+    }
+    let cleared = match raw.cleared {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(StoreError::from(StoredValueError::DraftClearedFlag {
+                raw: other,
+            }));
+        }
+    };
+    if cleared {
+        return Ok(ServerDraftState {
+            draft: None,
+            revision: Some(raw.revision),
+        });
     }
     let updated_by_link_id = raw
         .updated_by_link_id
@@ -149,20 +256,24 @@ fn query_server_draft(
         .transpose()?;
     let attachment_ids = query_draft_attachments(connection, key)?;
     let quotes = query_draft_quotes(connection, key)?;
-    Ok(Some(ServerDraft {
-        key: DraftKey {
-            project_id: ProjectId::new(raw.project_id),
-            scope_kind,
-            target_id: raw.target_id,
-        },
-        body: raw.body,
-        title: raw.title,
-        attachment_ids,
-        quotes,
-        revision: raw.revision,
-        updated_at: raw.updated_at,
-        updated_by_link_id,
-    }))
+    let revision = raw.revision;
+    Ok(ServerDraftState {
+        draft: Some(ServerDraft {
+            key: DraftKey {
+                project_id: ProjectId::new(raw.project_id),
+                scope_kind,
+                target_id: raw.target_id,
+            },
+            body: raw.body,
+            title: raw.title,
+            attachment_ids,
+            quotes,
+            revision,
+            updated_at: raw.updated_at,
+            updated_by_link_id,
+        }),
+        revision: Some(revision),
+    })
 }
 
 fn query_draft_attachments(
@@ -247,28 +358,54 @@ fn query_draft_quotes(
     Ok(quotes)
 }
 
+fn revision_matches(current_revision: Option<i64>, expected_revision: Option<i64>) -> bool {
+    expected_revision.is_none_or(|expected| current_revision.unwrap_or(0) == expected)
+}
+
 fn upsert_server_draft_tx(
     tx: &Transaction<'_>,
     key: &DraftKey,
     payload: &UpsertServerDraft,
+    expected_revision: Option<i64>,
     actor_link_id: Option<AccessLinkId>,
     now: i64,
-) -> Result<Option<ServerDraft>, StoreError> {
+) -> Result<UpsertServerDraftOutcome, StoreError> {
     ensure_project_exists(tx, &key.project_id)?;
+    let current = query_server_draft_state(tx, key)?;
+    if !revision_matches(current.revision, expected_revision) {
+        return Ok(UpsertServerDraftOutcome::Conflict(current));
+    }
+
     if payload.is_empty() {
-        let _deleted = delete_server_draft_tx(tx, key)?;
-        return Ok(None);
+        return match clear_server_draft_checked_tx(tx, key, &current, actor_link_id, now)? {
+            ClearServerDraftOutcome::Cleared(rev) => {
+                Ok(UpsertServerDraftOutcome::Saved(ServerDraftState {
+                    draft: None,
+                    revision: Some(rev),
+                }))
+            }
+            ClearServerDraftOutcome::AlreadyEmpty(rev) => {
+                Ok(UpsertServerDraftOutcome::Saved(ServerDraftState {
+                    draft: None,
+                    revision: rev,
+                }))
+            }
+            ClearServerDraftOutcome::Conflict(state) => {
+                Ok(UpsertServerDraftOutcome::Conflict(state))
+            }
+        };
     }
 
     let raw_link_id = actor_link_id.map(AccessLinkId::as_i64);
     let revision: i64 = tx
         .query_row(
             "INSERT INTO server_drafts (
-                 project_id, scope_kind, target_id, body, title, revision, updated_at, updated_by_link_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)
+                 project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, ?6, ?7)
              ON CONFLICT(project_id, scope_kind, target_id) DO UPDATE SET
                  body = excluded.body,
                  title = excluded.title,
+                 cleared = 0,
                  revision = server_drafts.revision + 1,
                  updated_at = excluded.updated_at,
                  updated_by_link_id = excluded.updated_by_link_id
@@ -292,16 +429,74 @@ fn upsert_server_draft_tx(
     replace_draft_attachments_tx(tx, key, &payload.attachment_ids)?;
     replace_draft_quotes_tx(tx, key, &payload.quotes)?;
 
-    Ok(Some(ServerDraft {
-        key: key.clone(),
-        body: payload.body.clone(),
-        title: payload.title.clone(),
-        attachment_ids: payload.attachment_ids.clone(),
-        quotes: payload.quotes.clone(),
-        revision,
-        updated_at: now,
-        updated_by_link_id: actor_link_id,
+    Ok(UpsertServerDraftOutcome::Saved(ServerDraftState {
+        draft: Some(ServerDraft {
+            key: key.clone(),
+            body: payload.body.clone(),
+            title: payload.title.clone(),
+            attachment_ids: payload.attachment_ids.clone(),
+            quotes: payload.quotes.clone(),
+            revision,
+            updated_at: now,
+            updated_by_link_id: actor_link_id,
+        }),
+        revision: Some(revision),
     }))
+}
+
+fn clear_server_draft_tx(
+    tx: &Transaction<'_>,
+    key: &DraftKey,
+    expected_revision: Option<i64>,
+    actor_link_id: Option<AccessLinkId>,
+    now: i64,
+) -> Result<ClearServerDraftOutcome, StoreError> {
+    ensure_project_exists(tx, &key.project_id)?;
+    let current = query_server_draft_state(tx, key)?;
+    if !revision_matches(current.revision, expected_revision) {
+        return Ok(ClearServerDraftOutcome::Conflict(current));
+    }
+    clear_server_draft_checked_tx(tx, key, &current, actor_link_id, now)
+}
+
+fn clear_server_draft_checked_tx(
+    tx: &Transaction<'_>,
+    key: &DraftKey,
+    current: &ServerDraftState,
+    actor_link_id: Option<AccessLinkId>,
+    now: i64,
+) -> Result<ClearServerDraftOutcome, StoreError> {
+    if current.draft.is_none() {
+        return Ok(ClearServerDraftOutcome::AlreadyEmpty(current.revision));
+    }
+    let raw_link_id = actor_link_id.map(AccessLinkId::as_i64);
+    let revision: i64 = tx
+        .query_row(
+            "UPDATE server_drafts
+             SET body = '',
+                 title = NULL,
+                 cleared = 1,
+                 revision = revision + 1,
+                 updated_at = ?4,
+                 updated_by_link_id = ?5
+             WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3
+             RETURNING revision;",
+            params![
+                key.project_id.as_str(),
+                key.scope_kind.as_str(),
+                key.target_id.as_str(),
+                now,
+                raw_link_id,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "clear_server_draft",
+            source,
+        })?;
+    replace_draft_attachments_tx(tx, key, &[])?;
+    replace_draft_quotes_tx(tx, key, &[])?;
+    Ok(ClearServerDraftOutcome::Cleared(revision))
 }
 
 fn replace_draft_attachments_tx(
@@ -309,7 +504,7 @@ fn replace_draft_attachments_tx(
     key: &DraftKey,
     attachment_ids: &[String],
 ) -> Result<(), StoreError> {
-    let _cleared_attachments = tx
+    let cleared_attachments = tx
         .execute(
             "DELETE FROM server_draft_attachments
              WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
@@ -323,6 +518,13 @@ fn replace_draft_attachments_tx(
             operation: "clear server_draft_attachments",
             source,
         })?;
+    tracing::trace!(
+        project_id = key.project_id.as_str(),
+        scope_kind = key.scope_kind.as_str(),
+        target_id = key.target_id.as_str(),
+        cleared_attachments,
+        "cleared previous server draft attachments"
+    );
     for (idx, attachment_id) in attachment_ids.iter().enumerate() {
         let position =
             i64::try_from(idx).map_err(|_| StoreError::DraftPositionOverflow { raw: idx })?;
@@ -358,7 +560,7 @@ fn replace_draft_quotes_tx(
     key: &DraftKey,
     quotes: &[ServerDraftQuote],
 ) -> Result<(), StoreError> {
-    let _cleared_quotes = tx
+    let cleared_quotes = tx
         .execute(
             "DELETE FROM server_draft_quotes
              WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
@@ -372,6 +574,13 @@ fn replace_draft_quotes_tx(
             operation: "clear server_draft_quotes",
             source,
         })?;
+    tracing::trace!(
+        project_id = key.project_id.as_str(),
+        scope_kind = key.scope_kind.as_str(),
+        target_id = key.target_id.as_str(),
+        cleared_quotes,
+        "cleared previous server draft quotes"
+    );
     for (idx, quote) in quotes.iter().enumerate() {
         let position =
             i64::try_from(idx).map_err(|_| StoreError::DraftPositionOverflow { raw: idx })?;
@@ -414,9 +623,9 @@ fn splice_draft_dictation_tx(
     now: i64,
 ) -> Result<Option<DraftDictationOutcome>, StoreError> {
     ensure_project_exists(tx, &key.project_id)?;
-    let existing: Option<(String, i64)> = tx
+    let existing: Option<(String, i64, i64)> = tx
         .query_row(
-            "SELECT body, revision
+            "SELECT body, cleared, revision
              FROM server_drafts
              WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
             params![
@@ -424,7 +633,7 @@ fn splice_draft_dictation_tx(
                 key.scope_kind.as_str(),
                 key.target_id.as_str(),
             ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|source| StoreError::Query {
@@ -432,10 +641,17 @@ fn splice_draft_dictation_tx(
             source,
         })?;
     let (mut body, existing_revision) = match existing {
-        Some((stored_body, rev)) => (stored_body, Some(rev)),
+        Some((stored_body, cleared, rev)) => {
+            if cleared == 1 {
+                (String::new(), Some(rev))
+            } else {
+                (stored_body, Some(rev))
+            }
+        }
         None => (String::new(), None),
     };
-    let stale_base = base_revision.is_some_and(|expected| existing_revision != Some(expected));
+    let stale_base =
+        base_revision.is_some_and(|expected| existing_revision.unwrap_or(0) != expected);
     let mut cursor = match insert {
         Some(cursor) if !stale_base => cursor,
         _ => DictationInsert::at_utf16(body.encode_utf16().count()),
@@ -450,10 +666,11 @@ fn splice_draft_dictation_tx(
     let revision: i64 = tx
         .query_row(
             "INSERT INTO server_drafts (
-                 project_id, scope_kind, target_id, body, title, revision, updated_at, updated_by_link_id
-             ) VALUES (?1, ?2, ?3, ?4, NULL, 1, ?5, ?6)
+                 project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
+             ) VALUES (?1, ?2, ?3, ?4, NULL, 0, 1, ?5, ?6)
              ON CONFLICT(project_id, scope_kind, target_id) DO UPDATE SET
                  body = excluded.body,
+                 cleared = 0,
                  revision = server_drafts.revision + 1,
                  updated_at = excluded.updated_at,
                  updated_by_link_id = excluded.updated_by_link_id
@@ -498,10 +715,59 @@ fn delete_server_draft_tx(tx: &Transaction<'_>, key: &DraftKey) -> Result<bool, 
     Ok(deleted > 0)
 }
 
+fn escape_like_prefix(prefix: &str) -> String {
+    let mut escaped = String::with_capacity(prefix.len() + 1);
+    for ch in prefix.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('%');
+    escaped
+}
+
+fn delete_drafts_matching_tx(
+    tx: &Transaction<'_>,
+    project_id: &ProjectId,
+    scope_kind: DraftScopeKind,
+    target_ids: &[String],
+    target_prefixes: &[String],
+) -> Result<usize, StoreError> {
+    let mut total_deleted = 0_usize;
+    for target_id in target_ids {
+        let deleted = tx
+            .execute(
+                "DELETE FROM server_drafts
+                 WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
+                params![project_id.as_str(), scope_kind.as_str(), target_id.as_str()],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "delete_server_draft_exact",
+                source,
+            })?;
+        total_deleted = total_deleted.saturating_add(deleted);
+    }
+    for prefix in target_prefixes {
+        let pattern = escape_like_prefix(prefix);
+        let deleted = tx
+            .execute(
+                "DELETE FROM server_drafts
+                 WHERE project_id = ?1 AND scope_kind = ?2 AND target_id LIKE ?3 ESCAPE '\\';",
+                params![project_id.as_str(), scope_kind.as_str(), pattern.as_str()],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "delete_server_draft_prefix",
+                source,
+            })?;
+        total_deleted = total_deleted.saturating_add(deleted);
+    }
+    Ok(total_deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::fmt::Write as _;
     use std::fs;
     use std::path::PathBuf;
 
@@ -509,7 +775,8 @@ mod tests {
     use beamshift_core::change::{ChangeSignal, ChangeTopic};
     use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
     use beamshift_core::server_draft::{
-        DraftKey, DraftScopeKind, ServerDraftQuote, ServerDraftStore, UpsertServerDraft,
+        ClearServerDraftOutcome, DraftKey, DraftScopeKind, ServerDraftQuote, ServerDraftState,
+        ServerDraftStore, UpsertServerDraft, UpsertServerDraftOutcome,
     };
     use beamshift_core::store::{Database, SchemaVersion};
 
@@ -525,11 +792,8 @@ mod tests {
             getrandom::fill(&mut bytes).map_err(|err| StoreError::RandomSource {
                 code: err.raw_os_error().unwrap_or(0).cast_unsigned(),
             })?;
-            let mut suffix = String::with_capacity(16);
-            for byte in bytes {
-                write!(&mut suffix, "{byte:02x}")?;
-            }
-            let path = std::env::temp_dir().join(format!("{prefix}-{suffix}"));
+            let suffix = u64::from_ne_bytes(bytes);
+            let path = std::env::temp_dir().join(format!("{prefix}-{suffix:016x}"));
             fs::create_dir_all(&path)?;
             Ok(Self { path })
         }
@@ -555,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_v48_round_trips_server_drafts_attachments_quotes_and_revisions()
+    fn migration_v48_round_trips_server_drafts_and_rejects_stale_revisions()
     -> Result<(), Box<dyn Error>> {
         let dir = TempDirGuard::new("beamshift-server-drafts-v48")?;
         let store = SqliteStore::open(&dir.path)?;
@@ -573,71 +837,168 @@ mod tests {
             created_by_link_id: None,
         })?;
 
-        let key = DraftKey::new(project_id.clone(), DraftScopeKind::ManagerChat, "42");
-        assert_eq!(store.get_draft(&key)?, None);
+        let key = DraftKey::new(project_id, DraftScopeKind::ManagerChat, "42");
+        assert_eq!(store.get_draft_state(&key)?, ServerDraftState::default());
 
-        let first = store
-            .upsert_draft(
-                &key,
-                &UpsertServerDraft {
-                    body: String::from("hello"),
-                    title: None,
-                    attachment_ids: vec![String::from("att-1"), String::from("att-2")],
-                    quotes: vec![
-                        ServerDraftQuote {
-                            quote_id: String::from("q1"),
-                            label: String::from("Reply"),
-                            text: String::from("first quote"),
-                        },
-                        ServerDraftQuote {
-                            quote_id: String::from("q2"),
-                            label: String::new(),
-                            text: String::from("second quote"),
-                        },
-                    ],
-                },
-                Some(link.id),
-            )?
-            .ok_or("expected created draft")?;
+        let UpsertServerDraftOutcome::Saved(first_state) = store.upsert_draft(
+            &key,
+            &UpsertServerDraft {
+                body: String::from("hello"),
+                title: None,
+                attachment_ids: vec![String::from("att-1"), String::from("att-2")],
+                quotes: vec![
+                    ServerDraftQuote {
+                        quote_id: String::from("q1"),
+                        label: String::from("Reply"),
+                        text: String::from("first quote"),
+                    },
+                    ServerDraftQuote {
+                        quote_id: String::from("q2"),
+                        label: String::new(),
+                        text: String::from("second quote"),
+                    },
+                ],
+            },
+            Some(0),
+            Some(link.id),
+        )?
+        else {
+            return Err("expected first upsert to succeed".into());
+        };
+        let first = first_state.draft.ok_or("expected created draft")?;
         assert_eq!(first.revision, 1);
         assert_eq!(first.body, "hello");
         assert_eq!(first.updated_by_link_id, Some(link.id));
         assert_eq!(first.attachment_ids, vec!["att-1", "att-2"]);
         assert_eq!(first.quotes.len(), 2);
-        assert_eq!(store.get_draft(&key)?, Some(first));
+        assert_eq!(store.get_draft(&key)?, Some(first.clone()));
 
-        let second = store
-            .upsert_draft(
-                &key,
-                &UpsertServerDraft {
-                    body: String::from("hello world"),
-                    title: Some(String::from("Optional title")),
-                    attachment_ids: vec![String::from("att-2")],
-                    quotes: vec![ServerDraftQuote {
-                        quote_id: String::from("q3"),
-                        label: String::from("Note"),
-                        text: String::from("updated quote"),
-                    }],
-                },
-                Some(link.id),
-            )?
-            .ok_or("expected updated draft")?;
+        let stale_put = store.upsert_draft(
+            &key,
+            &UpsertServerDraft {
+                body: String::from("stale overwrite"),
+                ..UpsertServerDraft::default()
+            },
+            Some(0),
+            Some(link.id),
+        )?;
+        assert_eq!(
+            stale_put,
+            UpsertServerDraftOutcome::Conflict(ServerDraftState {
+                draft: Some(first),
+                revision: Some(1),
+            })
+        );
+
+        let UpsertServerDraftOutcome::Saved(second_state) = store.upsert_draft(
+            &key,
+            &UpsertServerDraft {
+                body: String::from("hello world"),
+                title: Some(String::from("Optional title")),
+                attachment_ids: vec![String::from("att-2")],
+                quotes: vec![ServerDraftQuote {
+                    quote_id: String::from("q3"),
+                    label: String::from("Note"),
+                    text: String::from("updated quote"),
+                }],
+            },
+            Some(1),
+            Some(link.id),
+        )?
+        else {
+            return Err("expected second upsert to succeed".into());
+        };
+        let second = second_state.draft.ok_or("expected updated draft")?;
         assert_eq!(second.revision, 2);
         assert_eq!(second.title.as_deref(), Some("Optional title"));
         assert_eq!(second.attachment_ids, vec!["att-2"]);
         assert_eq!(second.quotes.len(), 1);
         assert_eq!(second.quotes[0].quote_id, "q3");
-        assert_eq!(store.get_draft(&key)?, Some(second));
-
-        let cleared = store.upsert_draft(&key, &UpsertServerDraft::default(), Some(link.id))?;
-        assert_eq!(cleared, None);
-        assert_eq!(store.get_draft(&key)?, None);
-        assert!(!store.delete_draft(&key)?);
         Ok(())
     }
 
     #[test]
-    fn deleting_project_cascades_server_drafts_and_change_feed_emits_drafts_topic()
+    fn migration_v48_tombstone_keeps_revisions_monotonic_across_clear_and_recreate()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDirGuard::new("beamshift-server-drafts-tombstone")?;
+        let store = SqliteStore::open(&dir.path)?;
+        let project_id = create_project(&store, "proj-tombstone")?;
+        let key = DraftKey::new(project_id, DraftScopeKind::ManagerChat, "42");
+
+        let UpsertServerDraftOutcome::Saved(first_state) = store.upsert_draft(
+            &key,
+            &UpsertServerDraft {
+                body: String::from("v1"),
+                ..UpsertServerDraft::default()
+            },
+            Some(0),
+            None,
+        )?
+        else {
+            return Err("expected v1 upsert to succeed".into());
+        };
+        assert_eq!(first_state.revision, Some(1));
+
+        let UpsertServerDraftOutcome::Saved(second_state) = store.upsert_draft(
+            &key,
+            &UpsertServerDraft {
+                body: String::from("v2"),
+                ..UpsertServerDraft::default()
+            },
+            Some(1),
+            None,
+        )?
+        else {
+            return Err("expected v2 upsert to succeed".into());
+        };
+        assert_eq!(second_state.revision, Some(2));
+
+        let cleared = store.clear_draft(&key, Some(2), None)?;
+        assert_eq!(cleared, ClearServerDraftOutcome::Cleared(3));
+        assert_eq!(
+            store.get_draft_state(&key)?,
+            ServerDraftState {
+                draft: None,
+                revision: Some(3),
+            }
+        );
+
+        let resurrected = store.upsert_draft(
+            &key,
+            &UpsertServerDraft {
+                body: String::from("late in-flight put"),
+                ..UpsertServerDraft::default()
+            },
+            Some(2),
+            None,
+        )?;
+        assert_eq!(
+            resurrected,
+            UpsertServerDraftOutcome::Conflict(ServerDraftState {
+                draft: None,
+                revision: Some(3),
+            })
+        );
+
+        let UpsertServerDraftOutcome::Saved(recreated) = store.upsert_draft(
+            &key,
+            &UpsertServerDraft {
+                body: String::from("brand new"),
+                ..UpsertServerDraft::default()
+            },
+            Some(3),
+            None,
+        )?
+        else {
+            return Err("expected recreate after tombstone to succeed".into());
+        };
+        assert_eq!(recreated.revision, Some(4));
+        assert_eq!(recreated.draft.map(|d| d.revision), Some(4));
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_project_cascades_and_change_feed_emits_scoped_draft_topics()
     -> Result<(), Box<dyn Error>> {
         let dir = TempDirGuard::new("beamshift-server-drafts-cascade")?;
         let store = SqliteStore::open(&dir.path)?;
@@ -645,61 +1006,83 @@ mod tests {
         let consumer = store.change_log().consumer();
         let _initial = consumer.drain();
 
-        let key = DraftKey::new(project_id.clone(), DraftScopeKind::BoardTask, "new");
+        let board_key = DraftKey::new(project_id.clone(), DraftScopeKind::BoardTask, "new");
         let saved = store.upsert_draft(
-            &key,
+            &board_key,
             &UpsertServerDraft {
                 body: String::from("task body"),
                 title: Some(String::from("task title")),
                 attachment_ids: vec![String::from("att-a")],
                 quotes: Vec::new(),
             },
+            Some(0),
             None,
         )?;
-        assert!(saved.is_some());
+        assert!(matches!(saved, UpsertServerDraftOutcome::Saved(_)));
+        let board_signals = store.resolve_table_change_signals(consumer.drain())?;
+        assert!(board_signals.contains(&ChangeSignal::for_project(
+            ChangeTopic::BoardDrafts,
+            project_id.clone(),
+        )));
+        assert!(!board_signals.contains(&ChangeSignal::for_project(
+            ChangeTopic::ManagerDrafts,
+            project_id.clone(),
+        )));
 
-        let changes = consumer.drain();
-        assert!(
-            changes
-                .iter()
-                .any(|change| change.topic() == Some(ChangeTopic::Drafts))
-        );
-        let signals = store.resolve_table_change_signals(changes)?;
-        assert!(signals.contains(&ChangeSignal::for_project(
-            ChangeTopic::Drafts,
+        let coding_key = DraftKey::new(project_id.clone(), DraftScopeKind::CodingChat, "new");
+        let saved_coding = store.upsert_draft(
+            &coding_key,
+            &UpsertServerDraft {
+                body: String::from("coding body"),
+                ..UpsertServerDraft::default()
+            },
+            Some(0),
+            None,
+        )?;
+        assert!(matches!(saved_coding, UpsertServerDraftOutcome::Saved(_)));
+        let coding_signals = store.resolve_table_change_signals(consumer.drain())?;
+        assert!(coding_signals.contains(&ChangeSignal::for_project(
+            ChangeTopic::CodingDrafts,
+            project_id.clone(),
+        )));
+        assert!(!coding_signals.contains(&ChangeSignal::for_project(
+            ChangeTopic::BoardDrafts,
             project_id.clone(),
         )));
 
         assert!(store.delete_project(&project_id)?);
-        assert_eq!(store.get_draft(&key)?, None);
+        assert_eq!(store.get_draft(&board_key)?, None);
+        assert_eq!(store.get_draft(&coding_key)?, None);
         Ok(())
     }
 
     #[test]
-    fn splice_draft_dictation_preserves_metadata_increments_revision_and_emits_topic()
+    fn splice_draft_dictation_preserves_metadata_increments_revision_and_emits_scoped_topic()
     -> Result<(), Box<dyn Error>> {
         let dir = TempDirGuard::new("beamshift-server-drafts-dictate")?;
         let store = SqliteStore::open(&dir.path)?;
         let project_id = create_project(&store, "proj-dict")?;
         let key = DraftKey::new(project_id.clone(), DraftScopeKind::ManagerChat, "17");
 
-        let seeded = store
-            .upsert_draft(
-                &key,
-                &UpsertServerDraft {
-                    body: String::from("Hello"),
-                    title: Some(String::from("Keep title")),
-                    attachment_ids: vec![String::from("att-keep")],
-                    quotes: vec![ServerDraftQuote {
-                        quote_id: String::from("q0"),
-                        label: String::from("Excerpt"),
-                        text: String::from("keep quote"),
-                    }],
-                },
-                None,
-            )?
-            .ok_or("expected seeded draft")?;
-        assert_eq!(seeded.revision, 1);
+        let UpsertServerDraftOutcome::Saved(seeded_state) = store.upsert_draft(
+            &key,
+            &UpsertServerDraft {
+                body: String::from("Hello"),
+                title: Some(String::from("Keep title")),
+                attachment_ids: vec![String::from("att-keep")],
+                quotes: vec![ServerDraftQuote {
+                    quote_id: String::from("q0"),
+                    label: String::from("Excerpt"),
+                    text: String::from("keep quote"),
+                }],
+            },
+            Some(0),
+            None,
+        )?
+        else {
+            return Err("expected seeded draft".into());
+        };
+        assert_eq!(seeded_state.revision, Some(1));
 
         let consumer = store.change_log().consumer();
         let _initial = consumer.drain();
@@ -718,7 +1101,7 @@ mod tests {
         assert_eq!(first.caret_utf16, 11);
 
         let second = store
-            .splice_draft_dictation(&key, Some(first.insert), None, "!", None)?
+            .splice_draft_dictation(&key, Some(first.insert), Some(2), "!", None)?
             .ok_or("expected second dictation outcome")?;
         assert_eq!(second.body, "Hello world!");
         assert_eq!(second.revision, 3);
@@ -732,12 +1115,11 @@ mod tests {
         assert_eq!(stored.quotes.len(), 1);
         assert_eq!(stored.quotes[0].text, "keep quote");
 
-        let changes = consumer.drain();
-        assert!(
-            changes
-                .iter()
-                .any(|change| change.topic() == Some(ChangeTopic::Drafts))
-        );
+        let signals = store.resolve_table_change_signals(consumer.drain())?;
+        assert!(signals.contains(&ChangeSignal::for_project(
+            ChangeTopic::ManagerDrafts,
+            project_id,
+        )));
         Ok(())
     }
 }

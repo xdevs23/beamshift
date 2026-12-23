@@ -17,7 +17,8 @@ use super::{DraftKey, ThreadTarget};
 use crate::chat_role::ChatSurfaceRole;
 use crate::client_state::{PersistedManagerTarget, PersistedStagedAttachment};
 use crate::draft_sync::{
-    DraftSnapshot, DraftSyncTarget, delete_server_draft_bg, persist_server_draft_bg, quotes_to_dtos,
+    DraftSnapshot, DraftSyncTarget, delete_server_draft_bg, merge_and_persist_server_draft_bg,
+    quotes_to_dtos,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,14 +136,18 @@ pub(super) fn migrate_new_chat_draft_storage(args: MigrateNewChatDraftArgs<'_>) 
         quotes: quotes_to_dtos(&migrated_quotes),
     };
     if !snapshot.is_empty() {
-        persist_server_draft_bg(
+        merge_and_persist_server_draft_bg(
             DraftSyncTarget::for_chat(args.role, args.project_id, Some(args.conversation_id)),
             snapshot,
+            true,
         );
     }
 
     if args.clear_new_chat_slot {
-        delete_server_draft_bg(DraftSyncTarget::for_chat(args.role, args.project_id, None));
+        delete_server_draft_bg(
+            DraftSyncTarget::for_chat(args.role, args.project_id, None),
+            None,
+        );
     }
 }
 
@@ -446,7 +451,6 @@ pub(super) struct MaterializationTracker {
     next_join_id: u64,
     in_flight: HashMap<(ChatSurfaceRole, String), InFlightEntry>,
     detached_attachments: HashMap<u64, Vec<PersistedStagedAttachment>>,
-    skip_dictation_cancel_for: Option<(ChatSurfaceRole, i64)>,
 }
 
 impl MaterializationTracker {
@@ -561,27 +565,6 @@ impl MaterializationTracker {
             drop(self.in_flight.remove(&key));
         }
     }
-
-    pub(super) fn mark_materialized_transition(
-        &mut self,
-        role: ChatSurfaceRole,
-        conversation_id: i64,
-    ) {
-        self.skip_dictation_cancel_for = Some((role, conversation_id));
-    }
-
-    pub(super) fn take_skip_dictation_cancel(
-        &mut self,
-        role: ChatSurfaceRole,
-        conversation_id: i64,
-    ) -> bool {
-        if self.skip_dictation_cancel_for == Some((role, conversation_id)) {
-            self.skip_dictation_cancel_for = None;
-            true
-        } else {
-            false
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -683,28 +666,6 @@ impl ManagerMaterializerCtx {
                 "manager materializer disposed",
             ));
         }
-    }
-
-    pub(super) fn mark_materialized_transition(self, role: ChatSurfaceRole, conversation_id: i64) {
-        if self
-            .tracker
-            .try_update_value(|tracker| tracker.mark_materialized_transition(role, conversation_id))
-            .is_none()
-        {
-            web_sys::console::debug_1(&wasm_bindgen::JsValue::from_str(
-                "manager materializer disposed",
-            ));
-        }
-    }
-
-    pub(super) fn take_skip_dictation_cancel(
-        self,
-        role: ChatSurfaceRole,
-        conversation_id: i64,
-    ) -> bool {
-        self.tracker
-            .try_update_value(|tracker| tracker.take_skip_dictation_cancel(role, conversation_id))
-            .unwrap_or(false)
     }
 }
 

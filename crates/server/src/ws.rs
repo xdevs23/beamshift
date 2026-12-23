@@ -191,7 +191,7 @@ pub(crate) fn signal_allowed_for_permissions(
                         == AccessibleProjects::All
                     || perms.allows_untargeted(Permission::HostScratchUse)
             }
-            ChangeTopic::Board => {
+            ChangeTopic::Board | ChangeTopic::BoardDrafts => {
                 perms.accessible_project_ids(Permission::ProjectBoardRead)
                     == AccessibleProjects::All
             }
@@ -201,7 +201,7 @@ pub(crate) fn signal_allowed_for_permissions(
                     || perms.accessible_project_ids(Permission::ProjectVmRead)
                         == AccessibleProjects::All
             }
-            ChangeTopic::Schedules => {
+            ChangeTopic::Schedules | ChangeTopic::ManagerDrafts => {
                 perms.accessible_project_ids(Permission::ProjectManagerRead)
                     == AccessibleProjects::All
             }
@@ -211,13 +211,8 @@ pub(crate) fn signal_allowed_for_permissions(
                 perms.allows_untargeted(Permission::AccessRolesRead)
                     || perms.allows_untargeted(Permission::AccessLinksRead)
             }
-            ChangeTopic::Drafts => {
-                perms.accessible_project_ids(Permission::ProjectManagerRead)
-                    == AccessibleProjects::All
-                    || perms.accessible_project_ids(Permission::ProjectVmRead)
-                        == AccessibleProjects::All
-                    || perms.accessible_project_ids(Permission::ProjectBoardRead)
-                        == AccessibleProjects::All
+            ChangeTopic::CodingDrafts => {
+                perms.accessible_project_ids(Permission::ProjectVmRead) == AccessibleProjects::All
             }
         },
         ChangeScope::Projects => perms.allows_untargeted(Permission::ProjectsRead),
@@ -226,22 +221,22 @@ pub(crate) fn signal_allowed_for_permissions(
                 perms.allows_untargeted(Permission::ProjectsRead)
                     || perms.allows_project(Permission::ProjectRead, project_id)
             }
-            ChangeTopic::Board => perms.allows_project(Permission::ProjectBoardRead, project_id),
+            ChangeTopic::Board | ChangeTopic::BoardDrafts => {
+                perms.allows_project(Permission::ProjectBoardRead, project_id)
+            }
             ChangeTopic::Ledger => {
                 perms.allows_project(Permission::ProjectManagerRead, project_id)
                     || perms.allows_project(Permission::ProjectVmRead, project_id)
             }
-            ChangeTopic::Schedules => {
+            ChangeTopic::Schedules | ChangeTopic::ManagerDrafts => {
                 perms.allows_project(Permission::ProjectManagerRead, project_id)
             }
             ChangeTopic::Tabs => {
                 perms.allows_project(Permission::ProjectVmRead, project_id)
                     || perms.allows_project(Permission::ProjectShellLocal, project_id)
             }
-            ChangeTopic::Drafts => {
-                perms.allows_project(Permission::ProjectManagerRead, project_id)
-                    || perms.allows_project(Permission::ProjectVmRead, project_id)
-                    || perms.allows_project(Permission::ProjectBoardRead, project_id)
+            ChangeTopic::CodingDrafts => {
+                perms.allows_project(Permission::ProjectVmRead, project_id)
             }
             ChangeTopic::System => perms.allows_project(Permission::ProjectRead, project_id),
             ChangeTopic::Hostdo
@@ -353,6 +348,8 @@ const fn map_topic(topic: ChangeTopic) -> WireTopic {
         ChangeTopic::Schedules => WireTopic::Schedules,
         ChangeTopic::Access => WireTopic::Access,
         ChangeTopic::HostTls => WireTopic::HostTls,
-        ChangeTopic::Drafts => WireTopic::Drafts,
+        ChangeTopic::ManagerDrafts => WireTopic::ManagerDrafts,
+        ChangeTopic::CodingDrafts => WireTopic::CodingDrafts,
+        ChangeTopic::BoardDrafts => WireTopic::BoardDrafts,
     }
 }

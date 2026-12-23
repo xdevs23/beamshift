@@ -287,7 +287,8 @@ pub fn DescriptionField(
     placeholder: &'static str,
     #[prop(optional)] synced_override: Option<Signal<String>>,
     #[prop(default = String::from("board-inspector-description"))] input_id: String,
-    #[prop(optional)] on_input_change: Option<Callback<()>>,
+    #[prop(optional)] on_input_change: Option<Callback<String>>,
+    #[prop(optional)] on_revert: Option<Callback<()>>,
     #[prop(default = Signal::stored(false))] read_only: Signal<bool>,
 ) -> impl IntoView {
     let is_synced = source.is_synced();
@@ -319,7 +320,7 @@ pub fn DescriptionField(
                 on_input=Callback::new(move |next: String| {
                     if !read_only.get_untracked() {
                         if let Some(cb) = on_input_change {
-                            cb.run(());
+                            cb.run(next.clone());
                         }
                         source.input(next);
                     }
@@ -334,6 +335,9 @@ pub fn DescriptionField(
                     if !read_only.get_untracked() && event.key() == "Escape" && source.is_synced() {
                         event.stop_propagation();
                         source.revert();
+                        if let Some(cb) = on_revert {
+                            cb.run(());
+                        }
                     }
                 })
             />

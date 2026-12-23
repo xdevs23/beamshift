@@ -66,9 +66,17 @@ struct ChatDraftTarget {
 }
 
 impl ChatDraftTarget {
-    const fn set_cursor(&mut self, utf16_offset: usize) {
+    const fn set_start_cursor(&mut self, utf16_offset: usize) {
         self.insert = Some(DictationInsert::at_utf16(utf16_offset));
-        self.base_revision = None;
+    }
+
+    const fn set_cursor(&mut self, utf16_offset: usize, base_revision: Option<i64>) {
+        self.insert = Some(DictationInsert::at_utf16(utf16_offset));
+        if let Some(rev) = base_revision
+            && rev >= 0
+        {
+            self.base_revision = Some(rev);
+        }
     }
 }
 
@@ -78,9 +86,15 @@ enum VoiceTarget {
 }
 
 impl VoiceTarget {
-    const fn set_cursor(&mut self, utf16_offset: usize) {
+    const fn set_start_cursor(&mut self, utf16_offset: usize) {
         if let Self::ChatDraft(draft) = self {
-            draft.set_cursor(utf16_offset);
+            draft.set_start_cursor(utf16_offset);
+        }
+    }
+
+    const fn set_cursor(&mut self, utf16_offset: usize, base_revision: Option<i64>) {
+        if let Self::ChatDraft(draft) = self {
+            draft.set_cursor(utf16_offset, base_revision);
         }
     }
 
@@ -201,7 +215,7 @@ pub async fn upgrade_dictate(
         return ApiError::bad_request("invalid_target_id", "Invalid draft target identifier.")
             .into_response();
     }
-    if query.base_revision.is_some_and(|rev| rev < 1) {
+    if query.base_revision.is_some_and(|rev| rev < 0) {
         return ApiError::bad_request("invalid_base_revision", "Invalid draft base revision.")
             .into_response();
     }
@@ -360,14 +374,17 @@ async fn await_start(
                     insert_offset,
                 }) => {
                     if let Some(offset) = insert_offset {
-                        target.set_cursor(offset);
+                        target.set_start_cursor(offset);
                     }
                     return SampleRate::new(sample_rate).ok_or(DictationEnd::Failed(
                         DictationFailure::UnsupportedSampleRate(sample_rate),
                     ));
                 }
-                ClientFrame::Control(VoiceClientMessage::Cursor { utf16_offset }) => {
-                    target.set_cursor(utf16_offset);
+                ClientFrame::Control(VoiceClientMessage::Cursor {
+                    utf16_offset,
+                    base_revision,
+                }) => {
+                    target.set_cursor(utf16_offset, base_revision);
                 }
                 ClientFrame::Control(VoiceClientMessage::Stop | VoiceClientMessage::Cancel) => {
                     return Err(DictationEnd::Cancelled);
@@ -406,8 +423,11 @@ async fn prepare_recognizer(
                 }
             }
             frame = stream.next() => match read_frame(frame) {
-                ClientFrame::Control(VoiceClientMessage::Cursor { utf16_offset }) => {
-                    target.set_cursor(utf16_offset);
+                ClientFrame::Control(VoiceClientMessage::Cursor {
+                    utf16_offset,
+                    base_revision,
+                }) => {
+                    target.set_cursor(utf16_offset, base_revision);
                 }
                 ClientFrame::Control(VoiceClientMessage::Stop | VoiceClientMessage::Cancel) => {
                     return Err(DictationEnd::Cancelled);
@@ -456,8 +476,11 @@ async fn listen<S: ActiveVoiceSession>(
                         return DictationEnd::Failed(failure);
                     }
                 }
-                ClientFrame::Control(VoiceClientMessage::Cursor { utf16_offset }) => {
-                    target.set_cursor(utf16_offset);
+                ClientFrame::Control(VoiceClientMessage::Cursor {
+                    utf16_offset,
+                    base_revision,
+                }) => {
+                    target.set_cursor(utf16_offset, base_revision);
                 }
                 ClientFrame::Control(VoiceClientMessage::Stop) => {
                     return finish_dictation(sink, stream, target, context, stop, session).await;
@@ -551,11 +574,15 @@ async fn flush_session_for_restart<S: ActiveVoiceSession>(
     mut session: S,
     request_stop: bool,
 ) -> DictationEnd {
-    if request_stop && let Err(error) = session.stop().await {
-        debug!(%target, %error, "voice session ended before restart flush");
-        return DictationEnd::ServerRestarting;
-    }
-    let drained = timeout(HANDOFF_FLUSH_TIMEOUT, async {
+    let mut sink_alive = true;
+    let mut save_failure: Option<DictationFailure> = None;
+    let drain_result = timeout(HANDOFF_FLUSH_TIMEOUT, async {
+        if request_stop
+            && let Err(error) = session.stop().await
+        {
+            debug!(%target, %error, "voice session ended before restart flush");
+            return false;
+        }
         loop {
             tokio::select! {
                 biased;
@@ -564,24 +591,53 @@ async fn flush_session_for_restart<S: ActiveVoiceSession>(
                     let Some(text) = delta else {
                         return true;
                     };
-                    if let Err(end) = deliver_transcript(sink, context, target, text).await {
-                        debug!(%target, "stopping restart flush after delivery end");
-                        drop(end);
-                        return false;
+                    match persist_transcript(context, target, text).await {
+                        Ok(Some(msg)) => {
+                            if sink_alive && let Err(error) = send_voice_message(sink, &msg).await {
+                                debug!(%target, %error, "client disconnected during restart flush; continuing draft persistence");
+                                sink_alive = false;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(failure) => {
+                            warn!(%target, error = &failure as &dyn Error, "failed to persist transcript delta during restart flush");
+                            if save_failure.is_none() {
+                                save_failure = Some(failure);
+                            }
+                        }
                     }
                 }
             }
         }
     })
     .await;
-    if drained == Ok(true) {
-        if let Err(error) = session.join().await {
-            debug!(%target, %error, "voice worker exited with error during restart flush");
+
+    match drain_result {
+        Ok(true) => {
+            if let Err(error) = session.join().await {
+                debug!(%target, %error, "voice worker exited with error during restart flush");
+            }
         }
-    } else {
-        session.cancel();
+        Ok(false) => {
+            session.cancel();
+        }
+        Err(_) => {
+            warn!(%target, "dictation restart flush timed out before draining all words");
+            session.cancel();
+        }
     }
-    DictationEnd::ServerRestarting
+
+    if let Some(failure) = save_failure {
+        return DictationEnd::Failed(failure);
+    }
+    if !sink_alive {
+        return DictationEnd::ClientLeft;
+    }
+    if request_stop {
+        DictationEnd::ServerRestarting
+    } else {
+        DictationEnd::Finished
+    }
 }
 
 async fn ended_without_stop<S: ActiveVoiceSession>(session: S) -> DictationEnd {
@@ -593,18 +649,20 @@ async fn ended_without_stop<S: ActiveVoiceSession>(session: S) -> DictationEnd {
     DictationEnd::Failed(DictationFailure::Voice(error))
 }
 
-async fn deliver_transcript(
-    sink: &mut VoiceSink,
+async fn persist_transcript(
     context: &ServerContext,
     target: &mut VoiceTarget,
     text: String,
-) -> Result<(), DictationEnd> {
+) -> Result<Option<VoiceServerMessage>, DictationFailure> {
     match target {
-        VoiceTarget::Terminal(tab_id) => context
-            .daemon
-            .write_input(tab_id, text.as_bytes())
-            .await
-            .map_err(|error| DictationEnd::Failed(DictationFailure::TerminalClosed(error))),
+        VoiceTarget::Terminal(tab_id) => {
+            context
+                .daemon
+                .write_input(tab_id, text.as_bytes())
+                .await
+                .map_err(DictationFailure::TerminalClosed)?;
+            Ok(None)
+        }
         VoiceTarget::ChatDraft(draft) => {
             let store = Arc::clone(&context.store);
             let key = draft.key.clone();
@@ -615,29 +673,39 @@ async fn deliver_transcript(
                 store.splice_draft_dictation(&key, insert, base_revision, &text, actor_link_id)
             })
             .await
-            .map_err(|_| DictationEnd::Failed(DictationFailure::DraftTaskFailed))?
+            .map_err(|_| DictationFailure::DraftTaskFailed)?
             .map_err(|error| match error {
-                StoreError::DraftBodyTooLarge => {
-                    DictationEnd::Failed(DictationFailure::DraftTooLarge)
-                }
-                other => DictationEnd::Failed(DictationFailure::DraftSave(other)),
+                StoreError::DraftBodyTooLarge => DictationFailure::DraftTooLarge,
+                other => DictationFailure::DraftSave(other),
             })?;
             if let Some(updated) = outcome {
                 draft.insert = Some(updated.insert);
-                draft.base_revision = None;
-                send_status(
-                    sink,
-                    &VoiceServerMessage::DraftUpdated {
-                        body: updated.body,
-                        revision: updated.revision,
-                        caret_utf16: updated.caret_utf16,
-                    },
-                )
-                .await?;
+                draft.base_revision = Some(updated.revision);
+                Ok(Some(VoiceServerMessage::DraftUpdated {
+                    body: updated.body,
+                    revision: updated.revision,
+                    caret_utf16: updated.caret_utf16,
+                }))
+            } else {
+                Ok(None)
             }
-            Ok(())
         }
     }
+}
+
+async fn deliver_transcript(
+    sink: &mut VoiceSink,
+    context: &ServerContext,
+    target: &mut VoiceTarget,
+    text: String,
+) -> Result<(), DictationEnd> {
+    let outbound = persist_transcript(context, target, text)
+        .await
+        .map_err(DictationEnd::Failed)?;
+    if let Some(message) = outbound {
+        send_status(sink, &message).await?;
+    }
+    Ok(())
 }
 
 fn push_pcm<S: ActiveVoiceSession>(session: &S, frame: &[u8]) -> Result<(), DictationFailure> {
@@ -907,6 +975,7 @@ mod tests {
     use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
     use beamshift_core::server_draft::{
         DraftKey, DraftScopeKind, ServerDraftQuote, ServerDraftStore, UpsertServerDraft,
+        UpsertServerDraftOutcome,
     };
     use beamshift_voice::{AudioRejected, VoiceError};
     use futures_util::{SinkExt, StreamExt};
@@ -921,7 +990,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        ActiveVoiceSession, ChatDraftTarget, VoiceTarget, finish_voice_socket, listen, send_status,
+        ActiveVoiceSession, ChatDraftTarget, VoiceTarget, await_start, finish_voice_socket, listen,
+        send_status,
     };
     use crate::api::tests::StopVmRouteFixture;
     use crate::change_bridge;
@@ -929,17 +999,17 @@ mod tests {
 
     struct FakeVoiceSession {
         scripted_on_audio: Mutex<VecDeque<String>>,
-        flush_delta: Mutex<Option<String>>,
+        flush_deltas: Mutex<Vec<String>>,
         deltas_tx: Mutex<Option<UnboundedSender<String>>>,
         deltas_rx: UnboundedReceiver<String>,
     }
 
     impl FakeVoiceSession {
-        fn new(on_audio: Vec<&str>, on_flush: Option<&str>) -> Self {
+        fn new(on_audio: Vec<&str>, on_flush: Vec<&str>) -> Self {
             let (tx, rx) = unbounded_channel();
             Self {
                 scripted_on_audio: Mutex::new(on_audio.into_iter().map(str::to_owned).collect()),
-                flush_delta: Mutex::new(on_flush.map(str::to_owned)),
+                flush_deltas: Mutex::new(on_flush.into_iter().map(str::to_owned).collect()),
                 deltas_tx: Mutex::new(Some(tx)),
                 deltas_rx: rx,
             }
@@ -957,24 +1027,25 @@ mod tests {
                 && let Ok(guard) = self.deltas_tx.lock()
                 && let Some(tx) = guard.as_ref()
             {
-                let _sent = tx.send(delta);
+                drop(tx.send(delta));
             }
             Ok(())
         }
 
         fn stop(&self) -> impl std::future::Future<Output = Result<(), VoiceError>> {
-            let final_delta = self
-                .flush_delta
+            let final_deltas: Vec<String> = self
+                .flush_deltas
                 .lock()
                 .ok()
-                .and_then(|mut slot| slot.take());
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default();
             if let Ok(mut guard) = self.deltas_tx.lock() {
-                if let Some(delta) = final_delta
-                    && let Some(tx) = guard.as_ref()
-                {
-                    let _sent = tx.send(delta);
+                if let Some(tx) = guard.as_ref() {
+                    for delta in final_deltas {
+                        drop(tx.send(delta));
+                    }
                 }
-                let _closed = guard.take();
+                drop(guard.take());
             }
             std::future::ready(Ok(()))
         }
@@ -989,7 +1060,7 @@ mod tests {
 
         fn cancel(self) {
             if let Ok(mut guard) = self.deltas_tx.lock() {
-                let _closed = guard.take();
+                drop(guard.take());
             }
         }
     }
@@ -1337,35 +1408,83 @@ mod tests {
         server.finish().await
     }
 
-    async fn spawn_fake_dictation_endpoint(
+    struct FakeDictationEndpointConfig {
         ctx: Arc<crate::routes::ServerContext>,
         key: DraftKey,
         actor_link_id: AccessLinkId,
+        initial_offset: Option<usize>,
+        initial_base_revision: Option<i64>,
+        on_audio: Vec<&'static str>,
+        on_flush: Vec<&'static str>,
         shutdown: CancellationToken,
+    }
+
+    async fn spawn_fake_dictation_endpoint(
+        config: FakeDictationEndpointConfig,
     ) -> Result<(SocketAddr, JoinHandle<()>), Box<dyn Error>> {
+        let FakeDictationEndpointConfig {
+            ctx,
+            key,
+            actor_link_id,
+            initial_offset,
+            initial_base_revision,
+            on_audio,
+            on_flush,
+            shutdown,
+        } = config;
+        let on_audio = Arc::new(on_audio);
+        let on_flush = Arc::new(on_flush);
         let fake_route = Router::new().route(
             "/test-dictate",
             get(move |upgrade: WebSocketUpgrade| {
                 let ctx = Arc::clone(&ctx);
                 let key = key.clone();
+                let on_audio = Arc::clone(&on_audio);
+                let on_flush = Arc::clone(&on_flush);
                 async move {
                     upgrade.on_upgrade(move |socket| async move {
                         let (mut sink, mut stream) = socket.split();
                         let mut target = VoiceTarget::ChatDraft(ChatDraftTarget {
                             key,
                             actor_link_id,
-                            insert: Some(DictationInsert::at_utf16(5)),
-                            base_revision: Some(1),
+                            insert: initial_offset.map(DictationInsert::at_utf16),
+                            base_revision: initial_base_revision,
                         });
                         let stop = ctx.shutdown.child_token();
-                        let session = FakeVoiceSession::new(vec!["world", "Hey"], Some(" there"));
-                        assert!(
-                            send_status(&mut sink, &VoiceServerMessage::Listening)
-                                .await
-                                .is_ok()
-                        );
-                        let end =
-                            listen(&mut sink, &mut stream, &mut target, &ctx, &stop, session).await;
+                        let end = match await_start(
+                            &mut sink,
+                            &mut stream,
+                            &mut target,
+                            &stop,
+                            &ctx.handoff_notice,
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                let session = FakeVoiceSession::new(
+                                    on_audio.iter().copied().collect(),
+                                    on_flush.iter().copied().collect(),
+                                );
+                                match send_status(&mut sink, &VoiceServerMessage::Listening).await {
+                                    Ok(()) => {
+                                        listen(
+                                            &mut sink,
+                                            &mut stream,
+                                            &mut target,
+                                            &ctx,
+                                            &stop,
+                                            session,
+                                        )
+                                        .await
+                                    }
+                                    Err(err_end) => {
+                                        session.cancel();
+                                        err_end
+                                    }
+                                }
+                            }
+                            Err(err_end) => err_end,
+                        };
                         finish_voice_socket(&mut sink, &target, &end).await;
                     })
                 }
@@ -1382,35 +1501,58 @@ mod tests {
         Ok((fake_addr, fake_task))
     }
 
+    fn draft_with_metadata(body: &str) -> UpsertServerDraft {
+        UpsertServerDraft {
+            body: body.to_owned(),
+            title: Some(String::from("Preserved title")),
+            attachment_ids: vec![String::from("att-1")],
+            quotes: vec![ServerDraftQuote {
+                quote_id: String::from("q0"),
+                label: String::from("Excerpt"),
+                text: String::from("preserved quote"),
+            }],
+        }
+    }
+
+    async fn send_audio_expect_draft(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        expected_body: &str,
+        expected_revision: i64,
+        expected_caret: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        ws.send(WsMessage::Binary(vec![0_u8; 32].into())).await?;
+        assert_eq!(
+            recv_voice_message(ws).await?,
+            VoiceServerMessage::DraftUpdated {
+                body: expected_body.to_owned(),
+                revision: expected_revision,
+                caret_utf16: expected_caret,
+            }
+        );
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn chat_dictation_writes_server_drafts_handles_cursor_and_flushes_on_handoff()
+    async fn chat_dictation_writes_server_drafts_preserves_base_revision_and_flushes_on_handoff()
     -> Result<(), Box<dyn Error>> {
         let server = VoiceTestServer::start("bs-voice-drafts").await?;
         let pid = server.create_project("proj-dict-ws")?;
         let (owner_link_id, owner_cookie) =
             server.redeem_role_cookie(server.owner_role_id()?).await?;
-
-        let key = DraftKey::new(pid.clone(), DraftScopeKind::ManagerChat, "42");
-        let seeded = server
-            .fixture
-            .context
-            .store
-            .upsert_draft(
+        let key = DraftKey::new(pid, DraftScopeKind::ManagerChat, "42");
+        let UpsertServerDraftOutcome::Saved(seeded_state) =
+            server.fixture.context.store.upsert_draft(
                 &key,
-                &UpsertServerDraft {
-                    body: String::from("Hello"),
-                    title: Some(String::from("Preserved title")),
-                    attachment_ids: vec![String::from("att-1")],
-                    quotes: vec![ServerDraftQuote {
-                        quote_id: String::from("q0"),
-                        label: String::from("Excerpt"),
-                        text: String::from("preserved quote"),
-                    }],
-                },
+                &draft_with_metadata("Hello"),
+                Some(0),
                 Some(owner_link_id),
             )?
-            .ok_or("expected seeded draft")?;
-        assert_eq!(seeded.revision, 1);
+        else {
+            return Err("expected seeded draft".into());
+        };
+        assert_eq!(seeded_state.revision, Some(1));
 
         let mut events_ws = server.connect_ws_path("/ws", &owner_cookie).await?;
         assert!(matches!(
@@ -1418,58 +1560,66 @@ mod tests {
             ServerMessage::Hello { .. }
         ));
 
-        let (fake_addr, fake_task) = spawn_fake_dictation_endpoint(
-            Arc::clone(&server.fixture.context),
-            key.clone(),
-            owner_link_id,
-            server.shutdown.clone(),
-        )
+        let (fake_addr, fake_task) = spawn_fake_dictation_endpoint(FakeDictationEndpointConfig {
+            ctx: Arc::clone(&server.fixture.context),
+            key: key.clone(),
+            actor_link_id: owner_link_id,
+            initial_offset: Some(5),
+            initial_base_revision: Some(1),
+            on_audio: vec!["world", "Hey", "tail"],
+            on_flush: vec![" there"],
+            shutdown: server.shutdown.clone(),
+        })
         .await?;
 
         let (mut ws, _) =
             tokio_tungstenite::connect_async(format!("ws://{fake_addr}/test-dictate")).await?;
+        let start_json = serde_json::to_string(&VoiceClientMessage::Start {
+            sample_rate: 16_000,
+            insert_offset: Some(5),
+        })?;
+        ws.send(WsMessage::Text(start_json.into())).await?;
         assert_eq!(
             recv_voice_message(&mut ws).await?,
             VoiceServerMessage::Listening
         );
 
-        ws.send(WsMessage::Binary(vec![0_u8; 32].into())).await?;
-        assert_eq!(
-            recv_voice_message(&mut ws).await?,
-            VoiceServerMessage::DraftUpdated {
-                body: String::from("Hello world"),
-                revision: 2,
-                caret_utf16: 11,
-            }
-        );
+        send_audio_expect_draft(&mut ws, "Hello world", 2, 11).await?;
         assert_eq!(
             recv_server_message(&mut events_ws).await?,
             ServerMessage::Changed {
-                topic: WireTopic::Drafts
+                topic: WireTopic::ManagerDrafts
             }
         );
 
-        ws.send(WsMessage::Text(
-            serde_json::to_string(&VoiceClientMessage::Cursor { utf16_offset: 0 })?.into(),
-        ))
-        .await?;
-        ws.send(WsMessage::Binary(vec![0_u8; 32].into())).await?;
-        assert_eq!(
-            recv_voice_message(&mut ws).await?,
-            VoiceServerMessage::DraftUpdated {
-                body: String::from("Hey Hello world"),
-                revision: 3,
-                caret_utf16: 3,
-            }
-        );
+        let cursor_json = serde_json::to_string(&VoiceClientMessage::Cursor {
+            utf16_offset: 0,
+            base_revision: Some(2),
+        })?;
+        ws.send(WsMessage::Text(cursor_json.into())).await?;
+        send_audio_expect_draft(&mut ws, "Hey Hello world", 3, 3).await?;
+
+        let UpsertServerDraftOutcome::Saved(concurrent_edit) =
+            server.fixture.context.store.upsert_draft(
+                &key,
+                &draft_with_metadata("Edited on phone"),
+                Some(3),
+                Some(owner_link_id),
+            )?
+        else {
+            return Err("expected concurrent edit to succeed".into());
+        };
+        assert_eq!(concurrent_edit.revision, Some(4));
+
+        send_audio_expect_draft(&mut ws, "Edited on phone tail", 5, 20).await?;
 
         server.fixture.context.handoff_notice.cancel();
         assert_eq!(
             recv_voice_message(&mut ws).await?,
             VoiceServerMessage::DraftUpdated {
-                body: String::from("Hey there Hello world"),
-                revision: 4,
-                caret_utf16: 9,
+                body: String::from("Edited on phone tail there"),
+                revision: 6,
+                caret_utf16: 26,
             }
         );
         assert_eq!(
@@ -1483,12 +1633,78 @@ mod tests {
             .store
             .get_draft(&key)?
             .ok_or("expected persisted draft")?;
-        assert_eq!(persisted.body, "Hey there Hello world");
-        assert_eq!(persisted.revision, 4);
+        assert_eq!(persisted.body, "Edited on phone tail there");
+        assert_eq!(persisted.revision, 6);
         assert_eq!(persisted.title.as_deref(), Some("Preserved title"));
         assert_eq!(persisted.attachment_ids, vec!["att-1"]);
-        assert_eq!(persisted.quotes.len(), 1);
         assert_eq!(persisted.quotes[0].text, "preserved quote");
+
+        server.shutdown.cancel();
+        fake_task.await?;
+        server.finish().await
+    }
+
+    #[tokio::test]
+    async fn handoff_flush_persists_all_tail_deltas_even_after_client_ws_closes()
+    -> Result<(), Box<dyn Error>> {
+        let server = VoiceTestServer::start("bs-voice-flush-closed").await?;
+        let pid = server.create_project("proj-dict-closed")?;
+        let (owner_link_id, _) = server.redeem_role_cookie(server.owner_role_id()?).await?;
+        let key = DraftKey::new(pid, DraftScopeKind::CodingChat, "99");
+
+        let (fake_addr, fake_task) = spawn_fake_dictation_endpoint(FakeDictationEndpointConfig {
+            ctx: Arc::clone(&server.fixture.context),
+            key: key.clone(),
+            actor_link_id: owner_link_id,
+            initial_offset: Some(0),
+            initial_base_revision: Some(0),
+            on_audio: vec!["first"],
+            on_flush: vec![" second", " third"],
+            shutdown: server.shutdown.clone(),
+        })
+        .await?;
+
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{fake_addr}/test-dictate")).await?;
+        ws.send(WsMessage::Text(
+            serde_json::to_string(&VoiceClientMessage::Start {
+                sample_rate: 16_000,
+                insert_offset: Some(0),
+            })?
+            .into(),
+        ))
+        .await?;
+        assert_eq!(
+            recv_voice_message(&mut ws).await?,
+            VoiceServerMessage::Listening
+        );
+
+        ws.send(WsMessage::Binary(vec![0_u8; 32].into())).await?;
+        assert_eq!(
+            recv_voice_message(&mut ws).await?,
+            VoiceServerMessage::DraftUpdated {
+                body: String::from("first"),
+                revision: 1,
+                caret_utf16: 5,
+            }
+        );
+
+        server.fixture.context.handoff_notice.cancel();
+        drop(ws);
+
+        let persisted = timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(draft) = server.fixture.context.store.get_draft(&key)?
+                    && draft.body == "first second third"
+                {
+                    return Ok::<_, Box<dyn Error>>(draft);
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await??;
+        assert_eq!(persisted.body, "first second third");
+        assert_eq!(persisted.revision, 3);
 
         server.shutdown.cancel();
         fake_task.await?;

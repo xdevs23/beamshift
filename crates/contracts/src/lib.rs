@@ -49,7 +49,7 @@ pub use dashboard::{
 pub use dictation::{DictationInsert, byte_index_to_utf16_offset, utf16_offset_to_byte_index};
 pub use drafts::{
     DraftScopeKindWire, GetServerDraftResponse, PutServerDraftRequest, PutServerDraftResponse,
-    ServerDraftDto, ServerDraftQuoteDto,
+    ServerDraftConflictResponse, ServerDraftDto, ServerDraftQuoteDto,
 };
 pub use git::{
     GitChangedFileDto, GitDiffHunkDto, GitDiffLineDto, GitDiffLineKindWire, GitDiffQuery,
@@ -140,7 +140,9 @@ pub enum ChangeTopic {
     Schedules,
     Access,
     HostTls,
-    Drafts,
+    ManagerDrafts,
+    CodingDrafts,
+    BoardDrafts,
     #[serde(other)]
     Unknown,
 }
@@ -805,6 +807,8 @@ pub enum VoiceClientMessage {
     },
     Cursor {
         utf16_offset: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_revision: Option<i64>,
     },
     Stop,
     Cancel,
@@ -1186,6 +1190,8 @@ pub struct CreateTaskCommentRequest {
     pub body: Option<String>,
     #[serde(default)]
     pub attachment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1759,10 +1765,22 @@ mod tests {
             start_with_offset
         );
 
-        let cursor = VoiceClientMessage::Cursor { utf16_offset: 7 };
+        let cursor = VoiceClientMessage::Cursor {
+            utf16_offset: 7,
+            base_revision: Some(3),
+        };
         assert_eq!(
             serde_json::from_str::<VoiceClientMessage>(&serde_json::to_string(&cursor)?)?,
             cursor
+        );
+        let legacy_cursor: VoiceClientMessage =
+            serde_json::from_str(r#"{"type":"cursor","utf16_offset":5}"#)?;
+        assert_eq!(
+            legacy_cursor,
+            VoiceClientMessage::Cursor {
+                utf16_offset: 5,
+                base_revision: None,
+            }
         );
 
         let updated = VoiceServerMessage::DraftUpdated {

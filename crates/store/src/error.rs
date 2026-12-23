@@ -132,6 +132,7 @@ pub enum StoredValueError {
     TerminalSessionImportMode(UnknownTerminalSessionImportMode),
     ProjectSourceKind(UnknownProjectSourceKind),
     DraftScopeKind(UnknownDraftScopeKind),
+    DraftClearedFlag { raw: i64 },
     DraftRevision { raw: i64 },
     DraftLinkId { raw: i64 },
     HarnessId(InvalidHarnessId),
@@ -215,32 +216,28 @@ impl fmt::Display for StoredValueError {
             Self::ProjectSourceKind(err) => {
                 write!(formatter, "stored {err}")
             }
-            Self::DraftScopeKind(err) => {
-                write!(formatter, "stored {err}")
+            Self::DraftScopeKind(err) => write!(formatter, "stored {err}"),
+            Self::DraftClearedFlag { raw } => {
+                fmt_draft_stored_value(formatter, "cleared flag", *raw)
             }
-            Self::DraftRevision { raw } => {
-                write!(formatter, "stored server draft revision is invalid: {raw}")
-            }
-            Self::DraftLinkId { raw } => {
-                write!(
-                    formatter,
-                    "stored server draft actor link id is invalid: {raw}"
-                )
-            }
-            Self::HarnessId(err) => {
-                write!(formatter, "stored {err}")
-            }
-            Self::VmId(err) => {
-                write!(formatter, "stored {err}")
-            }
-            Self::Namespace(err) => {
-                write!(formatter, "stored {err}")
-            }
+            Self::DraftRevision { raw } => fmt_draft_stored_value(formatter, "revision", *raw),
+            Self::DraftLinkId { raw } => fmt_draft_stored_value(formatter, "actor link id", *raw),
+            Self::HarnessId(err) => write!(formatter, "stored {err}"),
+            Self::VmId(err) => write!(formatter, "stored {err}"),
+            Self::Namespace(err) => write!(formatter, "stored {err}"),
             Self::TitleGenerationSettings => {
                 formatter.write_str("stored title generation settings row is invalid")
             }
         }
     }
+}
+
+fn fmt_draft_stored_value(
+    formatter: &mut fmt::Formatter<'_>,
+    field: &str,
+    raw: i64,
+) -> fmt::Result {
+    write!(formatter, "stored server draft {field} is invalid: {raw}")
 }
 
 impl Error for StoredValueError {
@@ -271,6 +268,7 @@ impl Error for StoredValueError {
             | Self::PendingForkFlag { .. }
             | Self::HistoryTruncatedFlag { .. }
             | Self::ImportedTurnCount { .. }
+            | Self::DraftClearedFlag { .. }
             | Self::DraftRevision { .. }
             | Self::DraftLinkId { .. }
             | Self::TitleGenerationSettings => None,
@@ -465,7 +463,13 @@ pub enum StoreError {
     BlankTitleGenerationModel,
     InvalidDraftTargetId,
     BlankDraftAttachmentId,
+    DraftAttachmentIdTooLarge,
     DraftBodyTooLarge,
+    DraftTitleTooLarge,
+    TooManyDraftAttachments,
+    TooManyDraftQuotes,
+    InvalidDraftQuote,
+    InvalidExpectedRevision,
     DraftPositionOverflow {
         raw: usize,
     },
@@ -580,16 +584,16 @@ impl fmt::Display for StoreError {
             Self::BlankTitleGenerationModel => {
                 f.write_str("title generation override model cannot be blank")
             }
-            Self::InvalidDraftTargetId => f.write_str("server draft target id is invalid"),
-            Self::BlankDraftAttachmentId => {
-                f.write_str("server draft attachment id cannot be blank")
-            }
-            Self::DraftBodyTooLarge => {
-                f.write_str("server draft body exceeds maximum allowed size")
-            }
-            Self::DraftPositionOverflow { raw } => {
-                write!(f, "server draft item position {raw} exceeds SQLite range")
-            }
+            Self::InvalidDraftTargetId
+            | Self::BlankDraftAttachmentId
+            | Self::DraftAttachmentIdTooLarge
+            | Self::DraftBodyTooLarge
+            | Self::DraftTitleTooLarge
+            | Self::TooManyDraftAttachments
+            | Self::TooManyDraftQuotes
+            | Self::InvalidDraftQuote
+            | Self::InvalidExpectedRevision
+            | Self::DraftPositionOverflow { .. } => fmt_draft_store_error(self, f),
             Self::TurnEventSeqOverflow { operation, raw, .. } => {
                 fmt_turn_seq_overflow(f, operation, *raw)
             }
@@ -639,6 +643,36 @@ impl fmt::Display for StoreError {
             Self::CorruptNamespaceTree(err) => fmt_corrupt_namespace(f, err),
             Self::Access(err) => err.fmt(f),
         }
+    }
+}
+
+fn fmt_draft_store_error(err: &StoreError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match err {
+        StoreError::InvalidDraftTargetId => f.write_str("server draft target id is invalid"),
+        StoreError::BlankDraftAttachmentId => {
+            f.write_str("server draft attachment id cannot be blank")
+        }
+        StoreError::DraftAttachmentIdTooLarge => {
+            f.write_str("server draft attachment id exceeds maximum allowed size")
+        }
+        StoreError::DraftBodyTooLarge => {
+            f.write_str("server draft body exceeds maximum allowed size")
+        }
+        StoreError::DraftTitleTooLarge => {
+            f.write_str("server draft title exceeds maximum allowed size")
+        }
+        StoreError::TooManyDraftAttachments => {
+            f.write_str("server draft exceeds maximum attachment count")
+        }
+        StoreError::TooManyDraftQuotes => f.write_str("server draft exceeds maximum quote count"),
+        StoreError::InvalidDraftQuote => f.write_str("server draft quote is invalid or too large"),
+        StoreError::InvalidExpectedRevision => {
+            f.write_str("server draft expected revision must be non-negative")
+        }
+        StoreError::DraftPositionOverflow { raw } => {
+            write!(f, "server draft item position {raw} exceeds SQLite range")
+        }
+        _ => Ok(()),
     }
 }
 
@@ -771,7 +805,13 @@ impl Error for StoreError {
             | Self::BlankTitleGenerationModel
             | Self::InvalidDraftTargetId
             | Self::BlankDraftAttachmentId
+            | Self::DraftAttachmentIdTooLarge
             | Self::DraftBodyTooLarge
+            | Self::DraftTitleTooLarge
+            | Self::TooManyDraftAttachments
+            | Self::TooManyDraftQuotes
+            | Self::InvalidDraftQuote
+            | Self::InvalidExpectedRevision
             | Self::DraftPositionOverflow { .. } => None,
         }
     }

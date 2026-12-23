@@ -25,7 +25,7 @@ use beamshift_contracts::{
     UpdateManagerSettingsRequest, UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse,
     normalize_slash_command_name,
 };
-use beamshift_core::access::Permission;
+use beamshift_core::access::{AccessLinkId, Permission};
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::imported_terminal_session::{
@@ -39,7 +39,9 @@ use beamshift_core::ledger::{
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::manager_session::ManagerSessionStore;
 use beamshift_core::project::{Project, ProjectId, ProjectSourceKind, ProjectStore};
-use beamshift_core::server_draft::{DraftKey, DraftScopeKind, ServerDraftStore};
+use beamshift_core::server_draft::{
+    ClearServerDraftOutcome, DraftKey, DraftScopeKind, ServerDraftStore, is_valid_draft_target_id,
+};
 use beamshift_core::worktree::{WorktreeId, WorktreeStore};
 use beamshift_harness::{COMPACT_COMMAND_NAME, normalize_slash_commands};
 use beamshift_ledger::agency::ratchet::{CursorPosition, evaluate as evaluate_ratchet};
@@ -106,6 +108,8 @@ pub enum ManagerApiError {
         block_id: i64,
     },
     EmptyMessage,
+    InvalidDraftTarget,
+    InvalidDraftRevision,
     InvalidSlashCommand,
     CommandBusy,
     UnknownSlashCommand {
@@ -294,6 +298,8 @@ impl ManagerApiError {
             Self::ConversationNotFound { .. } => (StatusCode::NOT_FOUND, "conversation_not_found"),
             Self::BlockNotFound { .. } => (StatusCode::NOT_FOUND, "block_not_found"),
             Self::EmptyMessage => (StatusCode::BAD_REQUEST, "empty_message"),
+            Self::InvalidDraftTarget => (StatusCode::BAD_REQUEST, "invalid_draft_target_id"),
+            Self::InvalidDraftRevision => (StatusCode::BAD_REQUEST, "invalid_draft_revision"),
             Self::InvalidSlashCommand => (StatusCode::BAD_REQUEST, "invalid_slash_command"),
             Self::CommandBusy | Self::TurnAlreadyRunning { .. } => {
                 (StatusCode::CONFLICT, "turn_already_running")
@@ -366,6 +372,8 @@ impl ManagerApiError {
 
     fn slash_command_or_title_message(&self) -> Option<String> {
         Some(match self {
+            Self::InvalidDraftTarget => String::from("Invalid draft target identifier."),
+            Self::InvalidDraftRevision => String::from("Draft revision must be non-negative."),
             Self::InvalidSlashCommand => String::from("Slash command name is invalid."),
             Self::CommandBusy => {
                 String::from("Wait for the current turn to finish before running a slash command")
@@ -497,7 +505,9 @@ impl ManagerApiError {
             }
             Self::Auth(err) | Self::Worktree(err) => err.message().to_owned(),
             Self::Storage => String::from("Failed to access manager conversation storage."),
-            Self::InvalidSlashCommand
+            Self::InvalidDraftTarget
+            | Self::InvalidDraftRevision
+            | Self::InvalidSlashCommand
             | Self::CommandBusy
             | Self::UnknownSlashCommand { .. }
             | Self::SlashCommandArgumentsNotSupported { .. }
@@ -1289,6 +1299,83 @@ pub async fn send_session_message(
     .await
 }
 
+fn validate_send_draft_fields(
+    draft_target_id: Option<&str>,
+    draft_revision: Option<i64>,
+) -> Result<(), ManagerApiError> {
+    if let Some(target_id) = draft_target_id
+        && !is_valid_draft_target_id(target_id)
+    {
+        return Err(ManagerApiError::InvalidDraftTarget);
+    }
+    if draft_revision.is_some_and(|rev| rev < 0) {
+        return Err(ManagerApiError::InvalidDraftRevision);
+    }
+    Ok(())
+}
+
+struct DirectSteerAttempt<'a> {
+    project_id: &'a ProjectId,
+    kind: ConversationKind,
+    conversation_id: i64,
+    delivery_mode: MessageDeliveryMode,
+    message_text: &'a str,
+    attachment_ids: &'a [String],
+    selection: &'a SelectionOverride,
+    draft_target_id: Option<&'a str>,
+    draft_revision: Option<i64>,
+}
+
+async fn maybe_direct_steer_message(
+    session: &AuthenticatedSession,
+    context: &Arc<ServerContext>,
+    attempt: DirectSteerAttempt<'_>,
+) -> Result<Option<SendManagerMessageResponse>, ManagerApiError> {
+    let conv_id = ConversationId::new(attempt.conversation_id);
+    let steer_state = context.manager_runner.active_steer_state(conv_id);
+    let should_direct_steer = match attempt.delivery_mode {
+        MessageDeliveryMode::Steer => steer_state != ActiveSteerState::Idle,
+        MessageDeliveryMode::Queue => steer_state == ActiveSteerState::WaitingForBackground,
+    };
+    if !should_direct_steer {
+        return Ok(None);
+    }
+    let Some(steered_response) = try_send_direct_steer(
+        session,
+        context,
+        DirectSteerInput {
+            project_id: attempt.project_id,
+            kind: attempt.kind,
+            conv_id,
+            delivery_mode: attempt.delivery_mode,
+            steer_state,
+            running_config: context.manager_runner.active_turn_config(conv_id).as_ref(),
+            message_text: attempt.message_text,
+            attachment_ids: attempt.attachment_ids,
+            selection: attempt.selection,
+        },
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    clear_sent_conversation_draft_best_effort(
+        &context.store,
+        &context.bus,
+        ClearSentDraftTarget {
+            project_id: attempt.project_id,
+            kind: attempt.kind,
+            conversation_id: steered_response.conversation_id,
+            clear_new_slot: false,
+            draft_target_id: attempt.draft_target_id,
+            draft_revision: attempt.draft_revision,
+            actor_link_id: Some(session.session.link_id),
+        },
+    )
+    .await;
+    Ok(Some(steered_response))
+}
+
 async fn send_message_for_kind(
     session: AuthenticatedSession,
     context: Arc<ServerContext>,
@@ -1300,50 +1387,35 @@ async fn send_message_for_kind(
     let delivery_mode = payload.delivery_mode;
     let message_text = payload.content;
     let attachment_ids = payload.attachment_ids;
+    let draft_target_id = payload.draft_target_id;
+    let draft_revision = payload.draft_revision;
+    validate_send_draft_fields(draft_target_id.as_deref(), draft_revision)?;
+    let actor_link_id = Some(session.session.link_id);
     let selection = SelectionOverride {
         harness: payload.harness,
         model: payload.model,
         reasoning_effort: payload.reasoning_effort,
     };
 
-    if let Some(raw_conv_id) = conversation_id {
-        let conv_id = ConversationId::new(raw_conv_id);
-        let steer_state = context.manager_runner.active_steer_state(conv_id);
-        let should_direct_steer = match delivery_mode {
-            MessageDeliveryMode::Steer => steer_state != ActiveSteerState::Idle,
-            MessageDeliveryMode::Queue => steer_state == ActiveSteerState::WaitingForBackground,
-        };
-        if should_direct_steer {
-            let running_config = context.manager_runner.active_turn_config(conv_id);
-            if let Some(steered_response) = try_send_direct_steer(
-                &session,
-                &context,
-                DirectSteerInput {
-                    project_id: &project_id,
-                    kind,
-                    conv_id,
-                    delivery_mode,
-                    steer_state,
-                    running_config: running_config.as_ref(),
-                    message_text: &message_text,
-                    attachment_ids: &attachment_ids,
-                    selection: &selection,
-                },
-            )
-            .await?
-            {
-                clear_conversation_draft_best_effort(
-                    &context.store,
-                    &context.bus,
-                    &project_id,
-                    kind,
-                    Some(steered_response.conversation_id),
-                    false,
-                )
-                .await;
-                return Ok((StatusCode::CREATED, Json(steered_response)));
-            }
-        }
+    if let Some(raw_conv_id) = conversation_id
+        && let Some(steered_response) = maybe_direct_steer_message(
+            &session,
+            &context,
+            DirectSteerAttempt {
+                project_id: &project_id,
+                kind,
+                conversation_id: raw_conv_id,
+                delivery_mode,
+                message_text: &message_text,
+                attachment_ids: &attachment_ids,
+                selection: &selection,
+                draft_target_id: draft_target_id.as_deref(),
+                draft_revision,
+            },
+        )
+        .await?
+    {
+        return Ok((StatusCode::CREATED, Json(steered_response)));
     }
 
     let harnesses = Arc::clone(&context.harnesses);
@@ -1375,13 +1447,18 @@ async fn send_message_for_kind(
     })
     .await?;
 
-    clear_conversation_draft_best_effort(
+    clear_sent_conversation_draft_best_effort(
         &context.store,
         &context.bus,
-        &project_id_for_draft,
-        kind,
-        Some(response.conversation_id),
-        conversation_id.is_none(),
+        ClearSentDraftTarget {
+            project_id: &project_id_for_draft,
+            kind,
+            conversation_id: response.conversation_id,
+            clear_new_slot: conversation_id.is_none(),
+            draft_target_id: draft_target_id.as_deref(),
+            draft_revision,
+            actor_link_id,
+        },
     )
     .await;
 
@@ -3006,69 +3083,116 @@ async fn delete_project_conversation_for_kind(
             bus_project_id.clone(),
         ));
     }
-    clear_conversation_draft_best_effort(
+    delete_conversation_draft_best_effort(
         &store_for_draft,
         bus,
         &bus_project_id,
         kind,
-        Some(validated_conv_id.as_i64()),
-        false,
+        validated_conv_id.as_i64(),
     )
     .await;
     Ok(())
 }
 
-async fn clear_conversation_draft_best_effort(
+#[derive(Clone, Copy)]
+struct ClearSentDraftTarget<'a> {
+    project_id: &'a ProjectId,
+    kind: ConversationKind,
+    conversation_id: i64,
+    clear_new_slot: bool,
+    draft_target_id: Option<&'a str>,
+    draft_revision: Option<i64>,
+    actor_link_id: Option<AccessLinkId>,
+}
+
+async fn clear_sent_conversation_draft_best_effort(
+    store: &Arc<SqliteStore>,
+    bus: &ChangeHub,
+    params: ClearSentDraftTarget<'_>,
+) {
+    let scope_kind = match params.kind {
+        ConversationKind::Manager => DraftScopeKind::ManagerChat,
+        ConversationKind::Coding => DraftScopeKind::CodingChat,
+        ConversationKind::Subagent => return,
+    };
+    let mut keys = Vec::new();
+    if let Some(explicit_target) = params.draft_target_id {
+        keys.push(DraftKey::new(
+            params.project_id.clone(),
+            scope_kind,
+            explicit_target,
+        ));
+    } else {
+        keys.push(DraftKey::new(
+            params.project_id.clone(),
+            scope_kind,
+            params.conversation_id.to_string(),
+        ));
+        if params.clear_new_slot {
+            keys.push(DraftKey::new(params.project_id.clone(), scope_kind, "new"));
+        }
+    }
+    let store = Arc::clone(store);
+    let expected_revision = params.draft_revision;
+    let actor_link_id = params.actor_link_id;
+    let outcome = task::spawn_blocking(move || {
+        let mut any_cleared = false;
+        for key in keys {
+            if matches!(
+                store.clear_draft(&key, expected_revision, actor_link_id)?,
+                ClearServerDraftOutcome::Cleared(_)
+            ) {
+                any_cleared = true;
+            }
+        }
+        Ok::<bool, StoreError>(any_cleared)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(true)) => {
+            bus.push(ChangeSignal::for_project(
+                scope_kind.change_topic(),
+                params.project_id.clone(),
+            ));
+        }
+        Ok(Ok(false)) => {}
+        Ok(Err(err)) => {
+            warn!(%err, project_id = params.project_id.as_str(), "failed to clear conversation draft");
+        }
+        Err(err) => {
+            warn!(%err, project_id = params.project_id.as_str(), "conversation draft clear task failed");
+        }
+    }
+}
+
+async fn delete_conversation_draft_best_effort(
     store: &Arc<SqliteStore>,
     bus: &ChangeHub,
     project_id: &ProjectId,
     kind: ConversationKind,
-    conversation_id: Option<i64>,
-    clear_new_slot: bool,
+    conversation_id: i64,
 ) {
     let scope_kind = match kind {
         ConversationKind::Manager => DraftScopeKind::ManagerChat,
         ConversationKind::Coding => DraftScopeKind::CodingChat,
         ConversationKind::Subagent => return,
     };
-    let mut keys = Vec::new();
-    if let Some(cid) = conversation_id {
-        keys.push(DraftKey::new(
-            project_id.clone(),
-            scope_kind,
-            cid.to_string(),
-        ));
-    }
-    if clear_new_slot {
-        keys.push(DraftKey::new(project_id.clone(), scope_kind, "new"));
-    }
-    if keys.is_empty() {
-        return;
-    }
+    let key = DraftKey::new(project_id.clone(), scope_kind, conversation_id.to_string());
     let store = Arc::clone(store);
-    let outcome = task::spawn_blocking(move || {
-        let mut any_deleted = false;
-        for key in keys {
-            if store.delete_draft(&key)? {
-                any_deleted = true;
-            }
-        }
-        Ok::<bool, StoreError>(any_deleted)
-    })
-    .await;
+    let outcome = task::spawn_blocking(move || store.delete_draft(&key)).await;
     match outcome {
         Ok(Ok(true)) => {
             bus.push(ChangeSignal::for_project(
-                ChangeTopic::Drafts,
+                scope_kind.change_topic(),
                 project_id.clone(),
             ));
         }
         Ok(Ok(false)) => {}
         Ok(Err(err)) => {
-            warn!(%err, project_id = project_id.as_str(), "failed to clear conversation draft");
+            warn!(%err, project_id = project_id.as_str(), "failed to delete conversation draft");
         }
         Err(err) => {
-            warn!(%err, project_id = project_id.as_str(), "conversation draft clear task failed");
+            warn!(%err, project_id = project_id.as_str(), "conversation draft delete task failed");
         }
     }
 }

@@ -1089,6 +1089,7 @@ async fn board_attribution_tracks_actor_link_id_and_resolves_label_dynamically()
                 parent_comment_id: None,
                 body: Some(String::from("Looks solid from QA!")),
                 attachment_ids: Vec::new(),
+                draft_revision: None,
             },
         )
         .await?;
@@ -1489,41 +1490,132 @@ fn ws_access_signal_scoping_separates_roles_and_links() -> Result<(), Box<dyn Er
 }
 
 #[test]
-fn ws_drafts_signal_scoping_enforces_project_read_permissions() -> Result<(), Box<dyn Error>> {
+fn ws_drafts_signal_scoping_enforces_per_scope_read_permissions() -> Result<(), Box<dyn Error>> {
     let registry = PermissionRegistry::build_builtin()?;
     let subject = SocketSubject {
         role_id: RoleId::new(1)?,
         link_id: AccessLinkId::new(1)?,
     };
+    let grant = |permission: Permission, project: &ProjectId| {
+        fold_role_permissions(
+            &registry,
+            [PermissionLedgerEvent {
+                permission,
+                scope: PermissionScope::Project(project.clone()),
+                event_type: LedgerEventType::Granted,
+            }],
+        )
+    };
     let bare_perms = fold_role_permissions(&registry, [])?;
     let project_one = ProjectId::new("proj-ws-drafts-1");
     let project_two = ProjectId::new("proj-ws-drafts-2");
-    let board_reader_p1 = fold_role_permissions(
-        &registry,
-        [PermissionLedgerEvent {
-            permission: Permission::ProjectBoardRead,
-            scope: PermissionScope::Project(project_one.clone()),
-            event_type: LedgerEventType::Granted,
-        }],
-    )?;
-    let drafts_p1 = ChangeSignal::for_project(ChangeTopic::Drafts, project_one);
-    let drafts_p2 = ChangeSignal::for_project(ChangeTopic::Drafts, project_two);
-    assert!(signal_allowed_for_permissions(
-        &drafts_p1,
-        &board_reader_p1,
-        subject
-    ));
-    assert!(!signal_allowed_for_permissions(
-        &drafts_p2,
-        &board_reader_p1,
-        subject
-    ));
-    assert!(!signal_allowed_for_permissions(
-        &drafts_p1,
-        &bare_perms,
-        subject
-    ));
+    let board_reader_p1 = grant(Permission::ProjectBoardRead, &project_one)?;
+    let manager_reader_p1 = grant(Permission::ProjectManagerRead, &project_one)?;
+    let vm_reader_p1 = grant(Permission::ProjectVmRead, &project_one)?;
+
+    let board_p1 = ChangeSignal::for_project(ChangeTopic::BoardDrafts, project_one.clone());
+    let board_p2 = ChangeSignal::for_project(ChangeTopic::BoardDrafts, project_two);
+    let manager_p1 = ChangeSignal::for_project(ChangeTopic::ManagerDrafts, project_one.clone());
+    let coding_p1 = ChangeSignal::for_project(ChangeTopic::CodingDrafts, project_one);
+
+    for (signal, perms, expected) in [
+        (&board_p1, &board_reader_p1, true),
+        (&board_p2, &board_reader_p1, false),
+        (&manager_p1, &board_reader_p1, false),
+        (&coding_p1, &board_reader_p1, false),
+        (&manager_p1, &manager_reader_p1, true),
+        (&coding_p1, &manager_reader_p1, false),
+        (&board_p1, &manager_reader_p1, false),
+        (&coding_p1, &vm_reader_p1, true),
+        (&manager_p1, &vm_reader_p1, false),
+        (&board_p1, &vm_reader_p1, false),
+        (&board_p1, &bare_perms, false),
+        (&manager_p1, &bare_perms, false),
+        (&coding_p1, &bare_perms, false),
+    ] {
+        assert_eq!(
+            signal_allowed_for_permissions(signal, perms, subject),
+            expected
+        );
+    }
     Ok(())
+}
+
+#[tokio::test]
+async fn board_only_ws_reader_never_receives_manager_or_coding_draft_signals()
+-> Result<(), Box<dyn Error>> {
+    use beamshift_contracts::{DraftScopeKindWire, PutServerDraftRequest};
+
+    let server = AccessApiTestServer::start("bs-acc-ws-drafts-iso").await?;
+    let project_id = server.create_project("proj-ws-drafts-iso", "WS Drafts Isolation")?;
+
+    let owner_role = server.owner_role_id()?;
+    let (_, owner_cookie) = server.redeem_role_cookie(owner_role, None).await?;
+
+    let board_role = server.store().create_role("Board Only Draft Reader")?;
+    server.grant(
+        board_role.id,
+        Permission::ProjectBoardRead,
+        PermissionScope::Project(project_id.clone()),
+    )?;
+    let (_, board_cookie) = server.redeem_role_cookie(board_role.id, None).await?;
+
+    let (mut board_ws, _) = connect_raw_ws(server.addr, "/ws", &board_cookie).await??;
+    assert!(matches!(
+        recv_server_message(&mut board_ws).await?,
+        ServerMessage::Hello { .. }
+    ));
+
+    let put_path = format!("/api/projects/{}/drafts", project_id.as_str());
+    for (scope_kind, target_id) in [
+        (DraftScopeKindWire::ManagerChat, "new"),
+        (DraftScopeKindWire::CodingChat, "new"),
+    ] {
+        let resp = server
+            .req_json(
+                "PUT",
+                &put_path,
+                Some(&owner_cookie),
+                &PutServerDraftRequest {
+                    scope_kind,
+                    target_id: target_id.to_owned(),
+                    body: String::from("private chat draft"),
+                    title: None,
+                    attachment_ids: Vec::new(),
+                    quotes: Vec::new(),
+                    expected_revision: None,
+                },
+            )
+            .await?;
+        assert_eq!(resp.status, StatusCode::OK);
+    }
+
+    let board_put = server
+        .req_json(
+            "PUT",
+            &put_path,
+            Some(&owner_cookie),
+            &PutServerDraftRequest {
+                scope_kind: DraftScopeKindWire::BoardTask,
+                target_id: String::from("new"),
+                body: String::from("board task draft"),
+                title: None,
+                attachment_ids: Vec::new(),
+                quotes: Vec::new(),
+                expected_revision: None,
+            },
+        )
+        .await?;
+    assert_eq!(board_put.status, StatusCode::OK);
+
+    assert_eq!(
+        recv_server_message(&mut board_ws).await?,
+        ServerMessage::Changed {
+            topic: beamshift_contracts::ChangeTopic::BoardDrafts,
+        }
+    );
+    drop(board_ws);
+    server.finish().await
 }
 
 #[tokio::test]

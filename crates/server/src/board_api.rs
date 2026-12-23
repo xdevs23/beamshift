@@ -24,9 +24,10 @@ use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::project::ProjectId;
+use beamshift_core::server_draft::{DraftScopeKind, ServerDraftStore};
 use beamshift_store::{BoardTransitionError, SqliteStore, StoreError};
 use tokio::task;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::api::ApiError;
 use crate::auth::AuthenticatedSession;
@@ -318,15 +319,49 @@ pub async fn delete_milestone(
     .await?;
     let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let deleted = task::spawn_blocking(move || store.delete_milestone_as(milestone_id, &actor))
-        .await
-        .map_err(|_| BoardApiError::internal("Storage task failed."))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
+    let pid_for_delete = project_id.clone();
+    let (deleted, deleted_drafts) = task::spawn_blocking(move || {
+        let deleted = store
+            .delete_milestone_as(milestone_id, &actor)
+            .map_err(|err| BoardApiError::from_store(&err))?;
+        let deleted_drafts = if deleted {
+            let targets = vec![format!("milestone:{id}")];
+            match store.delete_drafts_matching(
+                &pid_for_delete,
+                DraftScopeKind::BoardTask,
+                &targets,
+                &[],
+            ) {
+                Ok(count) => count > 0,
+                Err(err) => {
+                    warn!(
+                        %err,
+                        project_id = pid_for_delete.as_str(),
+                        milestone_id = id,
+                        "failed to clean up milestone draft after milestone deletion"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        Ok::<_, BoardApiError>((deleted, deleted_drafts))
+    })
+    .await
+    .map_err(|_| BoardApiError::internal("Storage task failed."))??;
 
     if deleted {
-        context
-            .bus
-            .push(ChangeSignal::for_project(ChangeTopic::Board, project_id));
+        context.bus.push(ChangeSignal::for_project(
+            ChangeTopic::Board,
+            project_id.clone(),
+        ));
+        if deleted_drafts {
+            context.bus.push(ChangeSignal::for_project(
+                ChangeTopic::BoardDrafts,
+                project_id,
+            ));
+        }
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(BoardApiError::not_found(
@@ -489,10 +524,21 @@ pub async fn delete_task(
     .await?;
     let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let deleted = task::spawn_blocking(move || store.delete_task_as(task_id, &actor))
-        .await
-        .map_err(|_| BoardApiError::internal("Storage task failed."))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
+    let pid_for_delete = owner_project_id.clone();
+    let (deleted, deleted_drafts) = task::spawn_blocking(move || {
+        let task_ids = collect_deleted_task_ids(&store, &pid_for_delete, task_id);
+        let deleted = store
+            .delete_task_as(task_id, &actor)
+            .map_err(|err| BoardApiError::from_store(&err))?;
+        let deleted_drafts = if deleted {
+            cleanup_deleted_task_drafts(&store, &pid_for_delete, &task_ids)
+        } else {
+            false
+        };
+        Ok::<_, BoardApiError>((deleted, deleted_drafts))
+    })
+    .await
+    .map_err(|_| BoardApiError::internal("Storage task failed."))??;
 
     if !deleted {
         return Err(BoardApiError::not_found(
@@ -503,9 +549,81 @@ pub async fn delete_task(
 
     context.bus.push(ChangeSignal::for_project(
         ChangeTopic::Board,
-        owner_project_id,
+        owner_project_id.clone(),
     ));
+    if deleted_drafts {
+        context.bus.push(ChangeSignal::for_project(
+            ChangeTopic::BoardDrafts,
+            owner_project_id,
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn collect_deleted_task_ids(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    task_id: TaskId,
+) -> Vec<i64> {
+    let mut ids = vec![task_id.as_i64()];
+    if let Ok(board) = store.load_board(project_id) {
+        for task in &board.tasks {
+            if task.parent_task_id == Some(task_id) && !ids.contains(&task.id.as_i64()) {
+                ids.push(task.id.as_i64());
+            }
+        }
+    }
+    ids
+}
+
+fn cleanup_deleted_task_drafts(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    task_ids: &[i64],
+) -> bool {
+    let mut task_targets = Vec::with_capacity(task_ids.len() * 3);
+    let mut comment_targets = Vec::with_capacity(task_ids.len());
+    let mut comment_prefixes = Vec::with_capacity(task_ids.len());
+    for &tid in task_ids {
+        task_targets.push(tid.to_string());
+        task_targets.push(format!("task:{tid}:title"));
+        task_targets.push(format!("task:{tid}:description"));
+        comment_targets.push(format!("task:{tid}"));
+        comment_prefixes.push(format!("task:{tid}:reply:"));
+    }
+    let deleted_task_drafts = match store.delete_drafts_matching(
+        project_id,
+        DraftScopeKind::BoardTask,
+        &task_targets,
+        &[],
+    ) {
+        Ok(count) => count,
+        Err(err) => {
+            warn!(
+                %err,
+                project_id = project_id.as_str(),
+                "failed to clean up board task drafts after task deletion"
+            );
+            0
+        }
+    };
+    let deleted_comment_drafts = match store.delete_drafts_matching(
+        project_id,
+        DraftScopeKind::BoardComment,
+        &comment_targets,
+        &comment_prefixes,
+    ) {
+        Ok(count) => count,
+        Err(err) => {
+            warn!(
+                %err,
+                project_id = project_id.as_str(),
+                "failed to clean up board comment drafts after task deletion"
+            );
+            0
+        }
+    };
+    deleted_task_drafts > 0 || deleted_comment_drafts > 0
 }
 
 fn map_patch_field<T, U>(field: PatchField<T>, map: impl FnOnce(T) -> U) -> FieldPatch<U> {

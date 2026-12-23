@@ -2045,9 +2045,10 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: "CREATE TABLE server_drafts (
             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
             scope_kind TEXT NOT NULL CHECK (scope_kind IN ('manager_chat', 'coding_chat', 'board_task', 'board_comment')),
-            target_id TEXT NOT NULL,
-            body TEXT NOT NULL DEFAULT '',
-            title TEXT,
+            target_id TEXT NOT NULL CHECK (length(trim(target_id)) > 0 AND length(CAST(target_id AS BLOB)) <= 128),
+            body TEXT NOT NULL DEFAULT '' CHECK (length(CAST(body AS BLOB)) <= 524288),
+            title TEXT CHECK (title IS NULL OR (length(title) > 0 AND length(CAST(title AS BLOB)) <= 4096)),
+            cleared INTEGER NOT NULL DEFAULT 0 CHECK (cleared IN (0, 1) AND (cleared = 0 OR (body = '' AND title IS NULL))),
             revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
             updated_at INTEGER NOT NULL,
             updated_by_link_id INTEGER REFERENCES access_links(id) ON DELETE SET NULL,
@@ -2058,7 +2059,7 @@ pub const MIGRATIONS: &[Migration] = &[
             scope_kind TEXT NOT NULL,
             target_id TEXT NOT NULL,
             position INTEGER NOT NULL CHECK (position >= 0),
-            attachment_id TEXT NOT NULL CHECK (length(trim(attachment_id)) > 0),
+            attachment_id TEXT NOT NULL CHECK (length(trim(attachment_id)) > 0 AND length(CAST(attachment_id AS BLOB)) <= 128),
             PRIMARY KEY (project_id, scope_kind, target_id, position),
             FOREIGN KEY (project_id, scope_kind, target_id) REFERENCES server_drafts(project_id, scope_kind, target_id) ON DELETE CASCADE
         ) STRICT;
@@ -2067,9 +2068,9 @@ pub const MIGRATIONS: &[Migration] = &[
             scope_kind TEXT NOT NULL,
             target_id TEXT NOT NULL,
             position INTEGER NOT NULL CHECK (position >= 0),
-            quote_id TEXT NOT NULL,
-            label TEXT NOT NULL,
-            text TEXT NOT NULL,
+            quote_id TEXT NOT NULL CHECK (length(trim(quote_id)) > 0 AND length(CAST(quote_id AS BLOB)) <= 128),
+            label TEXT NOT NULL CHECK (length(CAST(label AS BLOB)) <= 512),
+            text TEXT NOT NULL CHECK (length(text) > 0 AND length(CAST(text AS BLOB)) <= 16384),
             PRIMARY KEY (project_id, scope_kind, target_id, position),
             FOREIGN KEY (project_id, scope_kind, target_id) REFERENCES server_drafts(project_id, scope_kind, target_id) ON DELETE CASCADE
         ) STRICT;",

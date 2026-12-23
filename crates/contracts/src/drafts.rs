@@ -58,6 +58,8 @@ pub struct ServerDraftDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetServerDraftResponse {
     pub draft: Option<ServerDraftDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,18 +74,31 @@ pub struct PutServerDraftRequest {
     pub attachment_ids: Vec<String>,
     #[serde(default)]
     pub quotes: Vec<ServerDraftQuoteDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutServerDraftResponse {
     pub draft: Option<ServerDraftDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerDraftConflictResponse {
+    pub code: String,
+    pub message: String,
+    pub draft: Option<ServerDraftDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         DraftScopeKindWire, GetServerDraftResponse, PutServerDraftRequest, PutServerDraftResponse,
-        ServerDraftDto, ServerDraftQuoteDto,
+        ServerDraftConflictResponse, ServerDraftDto, ServerDraftQuoteDto,
     };
     use crate::ChangeTopic;
 
@@ -100,6 +115,7 @@ mod tests {
                 label: String::from("Quote"),
                 text: String::from("quoted text"),
             }],
+            expected_revision: Some(2),
         };
         let raw = serde_json::to_string(&req)?;
         let decoded: PutServerDraftRequest = serde_json::from_str(&raw)?;
@@ -120,8 +136,18 @@ mod tests {
         };
         let get_resp = GetServerDraftResponse {
             draft: Some(dto.clone()),
+            revision: Some(3),
         };
-        let put_resp = PutServerDraftResponse { draft: Some(dto) };
+        let put_resp = PutServerDraftResponse {
+            draft: Some(dto.clone()),
+            revision: Some(3),
+        };
+        let conflict_resp = ServerDraftConflictResponse {
+            code: String::from("draft_revision_conflict"),
+            message: String::from("Draft revision conflict."),
+            draft: Some(dto),
+            revision: Some(3),
+        };
         assert_eq!(
             serde_json::from_str::<GetServerDraftResponse>(&serde_json::to_string(&get_resp)?)?,
             get_resp
@@ -130,13 +156,22 @@ mod tests {
             serde_json::from_str::<PutServerDraftResponse>(&serde_json::to_string(&put_resp)?)?,
             put_resp
         );
-
-        let topic_raw = serde_json::to_string(&ChangeTopic::Drafts)?;
-        assert_eq!(topic_raw, "\"drafts\"");
         assert_eq!(
-            serde_json::from_str::<ChangeTopic>(&topic_raw)?,
-            ChangeTopic::Drafts
+            serde_json::from_str::<ServerDraftConflictResponse>(&serde_json::to_string(
+                &conflict_resp
+            )?)?,
+            conflict_resp
         );
+
+        for (topic, expected) in [
+            (ChangeTopic::ManagerDrafts, "\"manager-drafts\""),
+            (ChangeTopic::CodingDrafts, "\"coding-drafts\""),
+            (ChangeTopic::BoardDrafts, "\"board-drafts\""),
+        ] {
+            let topic_raw = serde_json::to_string(&topic)?;
+            assert_eq!(topic_raw, expected);
+            assert_eq!(serde_json::from_str::<ChangeTopic>(&topic_raw)?, topic);
+        }
         assert_eq!(
             serde_json::from_str::<DraftScopeKindWire>("\"future_scope\"")?,
             DraftScopeKindWire::Unknown

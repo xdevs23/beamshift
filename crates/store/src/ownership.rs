@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::str::FromStr;
+
 use beamshift_core::access::{AccessLinkId, RoleId};
 use beamshift_core::board::{MilestoneDependencyId, MilestoneId, TaskId, TaskRelationId};
 use beamshift_core::board_comment::TaskCommentId;
@@ -10,11 +12,13 @@ use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::ScheduleId;
+use beamshift_core::server_draft::DraftScopeKind;
 use beamshift_core::task_snippet::TaskSnippetId;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::board_ledger::find_visible_entity_project_in_tx;
 use crate::change_feed::TableChange;
+use crate::error::StoredValueError;
 use crate::{SqliteStore, StoreError};
 
 impl SqliteStore {
@@ -217,6 +221,9 @@ fn resolve_single_table_change(
                 .map_or(ChangeScope::Access, ChangeScope::AccessLink);
             Ok(Some(ChangeSignal::scoped(ChangeTopic::Access, scope)))
         }
+        "server_drafts" | "server_draft_attachments" | "server_draft_quotes" => {
+            resolve_server_draft_change_signal(connection, change.table.as_str(), change.rowid)
+        }
         table => {
             let Some(topic) = change.topic() else {
                 return Ok(None);
@@ -242,18 +249,46 @@ fn resolve_table_change_project_id(
     query_optional_project_id(connection, sql, "resolve_table_change_project_id", rowid)
 }
 
+fn resolve_server_draft_change_signal(
+    connection: &Connection,
+    table: &str,
+    rowid: i64,
+) -> Result<Option<ChangeSignal>, StoreError> {
+    let sql = match table {
+        "server_drafts" => "SELECT project_id, scope_kind FROM server_drafts WHERE rowid = ?1;",
+        "server_draft_attachments" => {
+            "SELECT project_id, scope_kind FROM server_draft_attachments WHERE rowid = ?1;"
+        }
+        "server_draft_quotes" => {
+            "SELECT project_id, scope_kind FROM server_draft_quotes WHERE rowid = ?1;"
+        }
+        _ => return Ok(None),
+    };
+    let row: Option<(String, String)> = connection
+        .query_row(sql, params![rowid], |entry| {
+            Ok((entry.get(0)?, entry.get(1)?))
+        })
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "resolve_server_draft_change_signal",
+            source,
+        })?;
+    let Some((project_id, raw_scope)) = row else {
+        return Ok(None);
+    };
+    let scope_kind =
+        DraftScopeKind::from_str(&raw_scope).map_err(StoredValueError::DraftScopeKind)?;
+    Ok(Some(ChangeSignal::for_project(
+        scope_kind.change_topic(),
+        ProjectId::new(project_id),
+    )))
+}
+
 fn project_id_sql_for_table(table: &str) -> Option<&'static str> {
     match table {
         "projects" => Some("SELECT id FROM projects WHERE rowid = ?1;"),
         "project_worktrees" => Some("SELECT project_id FROM project_worktrees WHERE rowid = ?1;"),
         "schedules" => Some("SELECT project_id FROM schedules WHERE rowid = ?1;"),
-        "server_drafts" => Some("SELECT project_id FROM server_drafts WHERE rowid = ?1;"),
-        "server_draft_attachments" => {
-            Some("SELECT project_id FROM server_draft_attachments WHERE rowid = ?1;")
-        }
-        "server_draft_quotes" => {
-            Some("SELECT project_id FROM server_draft_quotes WHERE rowid = ?1;")
-        }
         _ => board_table_project_id_sql(table).or_else(|| ledger_table_project_id_sql(table)),
     }
 }

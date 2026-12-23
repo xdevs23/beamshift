@@ -54,8 +54,9 @@ use crate::client_state::{
     ChatDraftKey, ManagerModelPrefs, PersistedManagerTarget, ProjectUiState, SessionsMode,
 };
 use crate::draft_sync::{
-    DraftSnapshot, DraftSyncController, DraftSyncTarget, delete_server_draft_bg, dtos_to_quotes,
-    persist_server_draft_bg, quotes_to_dtos,
+    DraftSnapshot, DraftSyncController, DraftSyncTarget, chat_draft_target_id,
+    delete_server_draft_bg, dtos_to_quotes, merge_and_persist_server_draft_bg,
+    merge_source_into_target_server_draft_bg, persist_server_draft_bg, quotes_to_dtos,
 };
 use crate::git_panel::{GitPanelCtx, bind_coding_session_git_context};
 use crate::harness_consent::HarnessConsentCtx;
@@ -592,7 +593,7 @@ fn resolve_initial_session_state(
         if !initial_pid.is_empty() {
             ProjectUiState::update(initial_pid, |state| state.set_chat_new_chat(role));
             if let Some(attempt) = materializer.detach_for_new_chat(role, initial_pid) {
-                delete_server_draft_bg(DraftSyncTarget::for_chat(role, initial_pid, None));
+                delete_server_draft_bg(DraftSyncTarget::for_chat(role, initial_pid, None), None);
                 materializer.record_detached_attachments(attempt, Vec::new());
             }
         }
@@ -879,7 +880,7 @@ impl ActionCtx {
         setup_pending_harness_selection(self);
         setup_consent_model_fallback(self.composer.catalog, self.model, self.consent);
         setup_project_reset_and_launch(self, dictation, &reset_targets, launch_ctx);
-        setup_thread_dictation_cancel(self.role, self.thread_target, self.materializer, dictation);
+        setup_thread_dictation_cancel(self.thread_target, dictation);
         setup_conversation_busy_composer_reset(
             self.composer.deleting_active,
             self.composer.open_popover,
@@ -2660,21 +2661,13 @@ fn setup_chat_url_sync(
 }
 
 fn setup_thread_dictation_cancel(
-    role: ChatSurfaceRole,
     thread_target: RwSignal<ThreadTarget>,
-    materializer: ManagerMaterializerCtx,
     dictation: ManagerDictation,
 ) {
     let cancel_on_switch = Effect::new(move |previous: Option<ThreadTarget>| {
         let current = thread_target.get();
         if previous.is_some_and(|prev| prev != current) {
-            let skip_cancel = matches!(
-                current,
-                ThreadTarget::Selected(id) if materializer.take_skip_dictation_cancel(role, id)
-            );
-            if !skip_cancel {
-                dictation.cancel();
-            }
+            dictation.cancel();
         }
         current
     });
@@ -3287,6 +3280,12 @@ fn setup_draft_sync(ctx: &ActionCtx) {
         }
     });
 
+    draft_sync.set_on_deferred_dictation(move |next_text| {
+        if !draft_text.is_disposed() && draft_text.get_untracked() != next_text {
+            draft_text.set(next_text);
+        }
+    });
+
     let sync_draft = Effect::new(move |loaded_key: Option<Option<DraftKey>>| {
         let current_key = draft_key.get();
         let prev_key = loaded_key.flatten();
@@ -3658,7 +3657,7 @@ impl ActionCtx {
             select_model,
             select_effort,
             refresh_catalog: self.build_refresh_catalog_callback(),
-            send: self.build_send_callback(),
+            send: self.build_send_callback(dictation),
             stop: self.build_stop_callback(dictation),
             composer_blur: self.build_composer_blur_callback(dictation),
             close_stage_popovers: Callback::new(move |()| {
@@ -3721,7 +3720,7 @@ impl ActionCtx {
         })
     }
 
-    fn build_send_callback(&self) -> Callback<MessageDeliveryMode> {
+    fn build_send_callback(&self, dictation: ManagerDictation) -> Callback<MessageDeliveryMode> {
         let ctx = *self;
         Callback::new(move |delivery_mode: MessageDeliveryMode| {
             if ctx.composer.sending.get_untracked()
@@ -3773,6 +3772,7 @@ impl ActionCtx {
                         .set(Some(String::from(SLASH_COMMAND_BUSY_ERROR)));
                     return;
                 }
+                dictation.cancel();
                 dispatch_slash_command_from_composer(
                     &ctx,
                     pid,
@@ -3784,6 +3784,7 @@ impl ActionCtx {
                 );
                 return;
             }
+            dictation.cancel();
             dispatch_message_from_composer(
                 &ctx,
                 pid,
@@ -4449,11 +4450,15 @@ fn migrate_moved_conversation_draft(
         attachment_ids: moved_attachment_ids,
         quotes: quotes_to_dtos(&existing_quotes),
     };
-    if !snapshot.is_empty() {
-        persist_server_draft_bg(
-            DraftSyncTarget::for_chat(ctx.role, target_pid, Some(target_conv_id)),
-            snapshot,
-        );
+    let source_target = DraftSyncTarget::for_chat(ctx.role, source_pid, Some(source_conv_id));
+    let target = DraftSyncTarget::for_chat(ctx.role, target_pid, Some(target_conv_id));
+    if on_source {
+        if !snapshot.is_empty() {
+            merge_and_persist_server_draft_bg(target, snapshot, true);
+        }
+        delete_server_draft_bg(source_target, None);
+    } else {
+        merge_source_into_target_server_draft_bg(source_target, target, snapshot, true, true);
     }
     if !demoted_attachments.is_empty() {
         ctx.composer.attachments.prepend_server_attachments_for(
@@ -4617,7 +4622,7 @@ fn apply_deleted_conversation(
     ctx.composer
         .attachments
         .delete_chat_bucket(&deleted_chat_key);
-    delete_server_draft_bg(DraftSyncTarget::for_chat(ctx.role, pid, Some(cid)));
+    delete_server_draft_bg(DraftSyncTarget::for_chat(ctx.role, pid, Some(cid)), None);
     if !ctx.awaiting_run_snapshot.is_disposed() {
         ctx.awaiting_run_snapshot
             .maybe_update(|pending| pending.remove(&(pid.to_owned(), cid)));
@@ -4981,8 +4986,6 @@ fn activate_materialized_in_view(
     ProjectUiState::update(pid, |state| {
         state.set_chat_conversation_id(ctx.role, Some(created_id));
     });
-    ctx.materializer
-        .mark_materialized_transition(ctx.role, created_id);
     if !ctx.set_snapshot.is_disposed() {
         ctx.set_snapshot.update(|snap| {
             apply_materialized_conversation_to_snapshot(snap, created, settings);
@@ -5124,29 +5127,27 @@ fn apply_demoted_stop_draft(
     demoted_messages: &[String],
     demoted_attachments: &[beamshift_contracts::ManagerAttachmentUploadResponse],
 ) {
-    let existing = if same_conversation {
-        draft_text.try_get_untracked().unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let (merged, added_prefix_utf16) = prepend_demoted_messages(&existing, demoted_messages);
     if same_conversation && !draft_text.is_disposed() {
+        let existing = draft_text.try_get_untracked().unwrap_or_default();
+        let (merged, added_prefix_utf16) = prepend_demoted_messages(&existing, demoted_messages);
         let merged_utf16 = merged.encode_utf16().count();
         draft_text.set(merged);
         dictation.shift_insert_offset(added_prefix_utf16, merged_utf16);
     } else {
+        let (demoted_body, _) = prepend_demoted_messages("", demoted_messages);
         let attachment_ids = demoted_attachments
             .iter()
             .map(|att| att.id.clone())
             .collect();
-        persist_server_draft_bg(
+        merge_and_persist_server_draft_bg(
             target,
             DraftSnapshot {
-                body: merged,
+                body: demoted_body,
                 title: None,
                 attachment_ids,
                 quotes: Vec::new(),
             },
+            true,
         );
     }
 }
@@ -5233,6 +5234,8 @@ fn build_send_request(
     content: String,
     attachment_ids: Vec<String>,
     delivery_mode: MessageDeliveryMode,
+    draft_target_id: Option<String>,
+    draft_revision: Option<i64>,
 ) -> SendManagerMessageRequest {
     let harness = ctx.model.harness.get_untracked();
     let model = ctx.model.model_id.get_untracked();
@@ -5245,6 +5248,8 @@ fn build_send_request(
         reasoning_effort: (effort != ReasoningEffortLevel::Unknown).then_some(effort),
         attachment_ids,
         delivery_mode,
+        draft_target_id,
+        draft_revision,
     }
 }
 
@@ -5298,11 +5303,23 @@ fn dispatch_message_from_composer(
         attachments: Some(staged_attachments),
     };
     let origin_draft_key = ctx.draft_key.get_untracked();
+    let origin_draft_target_id = origin_draft_key
+        .as_ref()
+        .map(|key| chat_draft_target_id(key.conversation_id));
+    let origin_draft_revision = Some(ctx.composer.draft_sync.synced_revision().unwrap_or(0));
     let pending_materialization = target_conv_id
         .is_none()
         .then(|| ctx.materializer.claim_for_send(ctx.role, &pid))
         .flatten();
-    let req = build_send_request(&ctx, target_conv_id, content, attachment_ids, delivery_mode);
+    let req = build_send_request(
+        &ctx,
+        target_conv_id,
+        content,
+        attachment_ids,
+        delivery_mode,
+        origin_draft_target_id,
+        origin_draft_revision,
+    );
     let session_worktree_fields = capture_session_worktree_fields(&ctx, target_conv_id);
     ctx.composer.draft_text.set(String::new());
     ctx.composer.quotes.set(Vec::new());
@@ -5827,7 +5844,7 @@ fn restore_failed_send_into_materialized_in_view(
             restored_attachment_ids.push(id);
         }
     }
-    delete_server_draft_bg(DraftSyncTarget::for_chat(ctx.role, pid, None));
+    delete_server_draft_bg(DraftSyncTarget::for_chat(ctx.role, pid, None), None);
     let restored_snapshot = DraftSnapshot {
         body: target_draft.clone(),
         title: None,
@@ -5835,9 +5852,10 @@ fn restore_failed_send_into_materialized_in_view(
         quotes: quotes_to_dtos(&target_quotes),
     };
     if !restored_snapshot.is_empty() {
-        persist_server_draft_bg(
+        merge_and_persist_server_draft_bg(
             DraftSyncTarget::for_chat(ctx.role, pid, Some(created_id)),
             restored_snapshot,
+            true,
         );
     }
 
@@ -5853,8 +5871,6 @@ fn restore_failed_send_into_materialized_in_view(
     ProjectUiState::update(pid, |state| {
         state.set_chat_conversation_id(ctx.role, Some(created_id));
     });
-    ctx.materializer
-        .mark_materialized_transition(ctx.role, created_id);
     if !ctx.set_snapshot.is_disposed() {
         ctx.set_snapshot.update(|snap| {
             apply_materialized_conversation_to_snapshot(snap, created, None);
@@ -5900,13 +5916,14 @@ fn restore_failed_send_into_materialized_detached(
         quotes: quotes_to_dtos(&saved.quotes),
     };
     if !restored_snapshot.is_empty() {
-        persist_server_draft_bg(
+        merge_and_persist_server_draft_bg(
             DraftSyncTarget::for_chat(ctx.role, pid, Some(created_id)),
             restored_snapshot,
+            true,
         );
     }
     if clear_new_chat_slot {
-        delete_server_draft_bg(DraftSyncTarget::for_chat(ctx.role, pid, None));
+        delete_server_draft_bg(DraftSyncTarget::for_chat(ctx.role, pid, None), None);
         ctx.composer
             .attachments
             .migrate_chat_bucket(&from_chat_key, &target_chat_key, true, false);
@@ -5983,9 +6000,10 @@ fn restore_failed_send_draft(
             quotes: quotes_to_dtos(&saved.quotes),
         };
         if !restored.is_empty() {
-            persist_server_draft_bg(
+            merge_and_persist_server_draft_bg(
                 DraftSyncTarget::for_chat(role, &key.project_id, key.conversation_id),
                 restored,
+                true,
             );
         }
         if let Some(staged) = saved.attachments {

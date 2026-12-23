@@ -13,6 +13,7 @@ mod new_chat;
 mod owning_vm;
 mod pagination;
 mod pickers;
+mod prefetch;
 mod railbar;
 mod rich_copy;
 mod schedules;
@@ -89,6 +90,7 @@ use crate::manager::pagination::{
     merge_incremental_tail_into_snapshot, prepend_older_blocks_into_snapshot,
     resolve_incremental_tail_target, tail_requires_full_reload,
 };
+use crate::manager::prefetch::{PrefetchDecision, ScrollPrefetchEstimator, ScrollViewport};
 pub(crate) use crate::manager::railbar::focus_composer_input;
 use crate::manager::railbar::{
     RailbarActions, RailbarCtx, RailbarDockAndDrawer, RailbarOverlayCtx, RailbarState,
@@ -124,7 +126,6 @@ use crate::project_display::worktree_branch_label;
 use crate::scroll_restore::setup_scroll_restore;
 use crate::session_import::format_imported_origin_banner;
 use crate::sidepane::SidepaneCtx;
-use crate::spinner::Spinner;
 use crate::staged_attachments::{
     StagedAttachmentController, StagedSendAttachments, send_block_reason,
 };
@@ -326,7 +327,9 @@ struct ResetTargets {
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     load_controller: ConversationLoadController,
     loading_older_blocks: RwSignal<bool>,
+    older_blocks_error: RwSignal<Option<String>>,
     older_blocks_generation: StoredValue<u64>,
+    prefetch_estimator: StoredValue<ScrollPrefetchEstimator>,
     set_stopping: WriteSignal<bool>,
     awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
     attachments: StagedAttachmentController,
@@ -364,7 +367,10 @@ struct ActionCtx {
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     load_controller: ConversationLoadController,
     loading_older_blocks: RwSignal<bool>,
+    older_blocks_error: RwSignal<Option<String>>,
     older_blocks_generation: StoredValue<u64>,
+    prefetch_estimator: StoredValue<ScrollPrefetchEstimator>,
+    thread_scroll_seq: StoredValue<u64>,
     retry_load_seq: RwSignal<u64>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
@@ -726,7 +732,10 @@ impl ActionCtx {
             set_snapshot: parts.set_snapshot,
             load_controller: parts.load_controller,
             loading_older_blocks: RwSignal::new(false),
+            older_blocks_error: RwSignal::new(None),
             older_blocks_generation: StoredValue::new(0_u64),
+            prefetch_estimator: StoredValue::new(ScrollPrefetchEstimator::new()),
+            thread_scroll_seq: StoredValue::new(0_u64),
             retry_load_seq: parts.retry_load_seq,
             thread_target: parts.thread_target,
             thread_epoch: parts.thread_epoch,
@@ -766,19 +775,14 @@ impl ActionCtx {
         }
     }
 
-    fn wire_effects(
-        &self,
-        dictation: ManagerDictation,
-        ledger_rev: ReadSignal<u64>,
-        catalog_rev: ReadSignal<u64>,
-        set_url_state: WriteSignal<UrlState>,
-        launch_ctx: Option<HeadlessChatLaunchCtx>,
-    ) {
-        let reset_targets = ResetTargets {
+    fn build_reset_targets(&self) -> ResetTargets {
+        ResetTargets {
             set_snapshot: self.set_snapshot,
             load_controller: self.load_controller,
             loading_older_blocks: self.loading_older_blocks,
+            older_blocks_error: self.older_blocks_error,
             older_blocks_generation: self.older_blocks_generation,
+            prefetch_estimator: self.prefetch_estimator,
             set_stopping: self.set_stopping,
             awaiting_run_snapshot: self.awaiting_run_snapshot,
             attachments: self.composer.attachments,
@@ -797,7 +801,18 @@ impl ActionCtx {
             thread_target: self.thread_target,
             thread_epoch: self.thread_epoch,
             spine_ui: self.spine_ui,
-        };
+        }
+    }
+
+    fn wire_effects(
+        &self,
+        dictation: ManagerDictation,
+        ledger_rev: ReadSignal<u64>,
+        catalog_rev: ReadSignal<u64>,
+        set_url_state: WriteSignal<UrlState>,
+        launch_ctx: Option<HeadlessChatLaunchCtx>,
+    ) {
+        let reset_targets = self.build_reset_targets();
         let loader = ConversationLoaderCtx {
             role: self.role,
             project_id: self.thread.project_id,
@@ -815,7 +830,9 @@ impl ActionCtx {
         };
         let older_blocks_reset = OlderBlocksReset {
             loading_older_blocks: self.loading_older_blocks,
+            older_blocks_error: self.older_blocks_error,
             older_blocks_generation: self.older_blocks_generation,
+            prefetch_estimator: self.prefetch_estimator,
         };
         setup_catalog_loader(self, catalog_rev);
         setup_pending_harness_selection(self);
@@ -1184,18 +1201,15 @@ impl ActionCtx {
         }
     }
 
-    fn load_older_blocks(&self, scroll_ref: NodeRef<Div>) {
-        if self.loading_older_blocks.get_untracked() {
-            return;
-        }
+    fn resolve_older_blocks_cursor(&self) -> Option<(String, i64, i64)> {
         let pid = self.thread.project_id.get_untracked();
         if pid.is_empty() {
-            return;
+            return None;
         }
         let target = self.thread_target.get_untracked();
         let epoch = self.thread_epoch.get_untracked();
         let load_state = self.load_controller.state_signal();
-        let cursor = self.snapshot.with_untracked(|snap| {
+        let (conv_id, before_block_id) = self.snapshot.with_untracked(|snap| {
             load_state.with_untracked(|state| {
                 let resp = snapshot_for_active_target(&pid, target, epoch, snap.as_ref(), state)?;
                 if !resp.has_more_before {
@@ -1205,77 +1219,275 @@ impl ActionCtx {
                 let before_block_id = resp.oldest_loaded_block_id?;
                 Some((conv_id, before_block_id))
             })
-        });
-        let Some((conv_id, before_block_id)) = cursor else {
+        })?;
+        Some((pid, conv_id, before_block_id))
+    }
+
+    fn update_prefetch_estimator(&self, update: impl FnOnce(&mut ScrollPrefetchEstimator)) {
+        if !self.prefetch_estimator.is_disposed() {
+            self.prefetch_estimator.update_value(update);
+        }
+    }
+
+    fn handle_thread_scroll(&self, scroll_ref: NodeRef<Div>) {
+        if !self.thread_scroll_seq.is_disposed() {
+            self.thread_scroll_seq
+                .update_value(|seq| *seq = seq.wrapping_add(1));
+        }
+        let Some(el) = scroll_ref.get_untracked() else {
             return;
         };
+        let viewport =
+            ScrollViewport::from_dom(el.scroll_top(), el.scroll_height(), el.client_height());
+        let has_more_before = self.thread.has_more_before.get_untracked();
+        let now_ms = js_sys::Date::now();
+        let decision = self
+            .prefetch_estimator
+            .try_update_value(|est| est.record_scroll(viewport, now_ms, has_more_before))
+            .unwrap_or(PrefetchDecision::Idle);
+        if let PrefetchDecision::Fetch { limit } = decision {
+            self.start_older_blocks_fetch(scroll_ref, limit);
+        }
+    }
 
+    fn handle_thread_wheel(&self, scroll_ref: NodeRef<Div>, delta_y: f64) {
+        let Some(el) = scroll_ref.get_untracked() else {
+            return;
+        };
+        let viewport =
+            ScrollViewport::from_dom(el.scroll_top(), el.scroll_height(), el.client_height());
+        let has_more_before = self.thread.has_more_before.get_untracked();
+        let now_ms = js_sys::Date::now();
+        let decision = self
+            .prefetch_estimator
+            .try_update_value(|est| {
+                est.record_upward_wheel_short_thread(viewport, delta_y, now_ms, has_more_before)
+            })
+            .unwrap_or(PrefetchDecision::Idle);
+        if let PrefetchDecision::Fetch { limit } = decision {
+            self.start_older_blocks_fetch(scroll_ref, limit);
+        }
+    }
+
+    fn load_older_blocks_manual(&self, scroll_ref: NodeRef<Div>) {
+        if self.loading_older_blocks.get_untracked() {
+            return;
+        }
+        let now_ms = js_sys::Date::now();
+        let Some(limit) = self
+            .prefetch_estimator
+            .try_update_value(|est| est.begin_manual_fetch(now_ms))
+            .flatten()
+        else {
+            return;
+        };
+        self.start_older_blocks_fetch(scroll_ref, limit);
+    }
+
+    fn start_older_blocks_fetch(&self, scroll_ref: NodeRef<Div>, limit: usize) {
+        let Some((pid, conv_id, before_block_id)) = self.resolve_older_blocks_cursor() else {
+            self.update_prefetch_estimator(ScrollPrefetchEstimator::cancel_in_flight);
+            return;
+        };
         let Some(generation) = self.older_blocks_generation.try_update_value(|slot| {
             *slot = slot.wrapping_add(1);
             *slot
         }) else {
+            self.update_prefetch_estimator(ScrollPrefetchEstimator::cancel_in_flight);
             return;
         };
+        self.older_blocks_error.set(None);
         self.loading_older_blocks.set(true);
 
-        let role = self.role;
-        let project_id = self.thread.project_id;
-        let set_snapshot = self.set_snapshot;
-        let loading_older_blocks = self.loading_older_blocks;
-        let older_blocks_generation = self.older_blocks_generation;
-        let show_toast = self.show_toast;
+        let ctx = *self;
+        let started_at_ms = js_sys::Date::now();
 
         spawn_local(async move {
-            let outcome =
-                api::fetch_conversation_blocks(role, &pid, conv_id, before_block_id).await;
-            let still_current = older_blocks_generation
+            let outcome = api::fetch_conversation_blocks(
+                ctx.role,
+                &pid,
+                conv_id,
+                before_block_id,
+                Some(limit),
+            )
+            .await;
+            let completed_at_ms = js_sys::Date::now();
+            let rtt_ms = (completed_at_ms - started_at_ms).max(0.0);
+
+            let still_current = ctx
+                .older_blocks_generation
                 .try_get_value()
                 .is_some_and(|current| current == generation)
-                && project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+                && ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
             if !still_current {
                 return;
             }
-            if !loading_older_blocks.is_disposed() {
-                loading_older_blocks.set(false);
+            if !ctx.loading_older_blocks.is_disposed() {
+                ctx.loading_older_blocks.set(false);
             }
             match outcome {
                 Ok(page) => {
-                    if set_snapshot.is_disposed() {
+                    if ctx.set_snapshot.is_disposed() {
                         return;
                     }
-                    let prev_scroll_top = scroll_ref
+                    let scroll_seq_before = ctx.thread_scroll_seq.try_get_value().unwrap_or(0);
+                    let prev_metrics = scroll_ref
                         .try_get_untracked()
                         .flatten()
-                        .map(|el| el.scroll_top());
-                    let mut prepended = false;
-                    set_snapshot.update(|maybe_snap| {
+                        .map(|el| (el.scroll_top(), el.scroll_height()));
+                    let mut prepend_outcome = None;
+                    ctx.set_snapshot.update(|maybe_snap| {
                         if let Some(snap) = maybe_snap.as_mut() {
-                            prepended = prepend_older_blocks_into_snapshot(snap, page);
+                            prepend_outcome = prepend_older_blocks_into_snapshot(snap, page);
                         }
                     });
-                    if prepended
-                        && let Some(saved_top) = prev_scroll_top
-                        && saved_top != 0
+                    let Some(outcome) = prepend_outcome else {
+                        ctx.update_prefetch_estimator(ScrollPrefetchEstimator::cancel_in_flight);
+                        return;
+                    };
+                    let effective_added = if outcome
+                        .oldest_loaded_block_id
+                        .is_some_and(|next_oldest| next_oldest < before_block_id)
                     {
-                        request_animation_frame(move || {
-                            if let Some(el) = scroll_ref.try_get_untracked().flatten() {
-                                el.set_scroll_top(saved_top);
-                            }
-                        });
-                    }
+                        outcome.added_blocks
+                    } else {
+                        0
+                    };
+                    ctx.finish_older_blocks_prepend(OlderBlocksPrependFinish {
+                        scroll_ref,
+                        pid,
+                        generation,
+                        scroll_seq_before,
+                        prev_metrics,
+                        added_blocks: effective_added,
+                        has_more_before: outcome.has_more_before,
+                        rtt_ms,
+                        completed_at_ms,
+                    });
                 }
                 Err(err) => {
-                    show_toast.run((err.to_string(), true));
+                    ctx.update_prefetch_estimator(|est| est.record_fetch_error(completed_at_ms));
+                    if !ctx.older_blocks_error.is_disposed() {
+                        ctx.older_blocks_error.set(Some(err.to_string()));
+                    }
+                    ctx.show_toast.run((err.to_string(), true));
                 }
             }
         });
     }
 
-    fn build_load_older_blocks_callback(&self, scroll_ref: NodeRef<Div>) -> Callback<()> {
+    fn finish_older_blocks_prepend(&self, finish: OlderBlocksPrependFinish) {
+        let sync_el = finish.scroll_ref.try_get_untracked().flatten();
+        let sync_height_changed = sync_el
+            .as_ref()
+            .zip(finish.prev_metrics)
+            .is_some_and(|(el, (_, prev_height))| el.scroll_height() != prev_height);
+
+        if sync_height_changed || finish.added_blocks == 0 || sync_el.is_none() {
+            let post_viewport = sync_el.map(|el| {
+                if let Some((prev_scroll_top, prev_height)) = finish.prev_metrics {
+                    if prev_scroll_top != 0 && el.scroll_top() != prev_scroll_top {
+                        el.set_scroll_top(prev_scroll_top);
+                    }
+                    let added_height = f64::from((el.scroll_height() - prev_height).max(0));
+                    self.update_prefetch_estimator(|est| est.notify_prepend_height(added_height));
+                }
+                ScrollViewport::from_dom(el.scroll_top(), el.scroll_height(), el.client_height())
+            });
+            let next = self
+                .prefetch_estimator
+                .try_update_value(|est| {
+                    est.record_fetch_success(
+                        finish.rtt_ms,
+                        finish.added_blocks,
+                        finish.has_more_before,
+                        post_viewport,
+                        finish.completed_at_ms,
+                    )
+                })
+                .unwrap_or(PrefetchDecision::Idle);
+            if let PrefetchDecision::Fetch { limit } = next {
+                self.start_older_blocks_fetch(finish.scroll_ref, limit);
+            }
+            return;
+        }
+
         let ctx = *self;
-        Callback::new(move |()| {
-            ctx.load_older_blocks(scroll_ref);
-        })
+        request_animation_frame(move || {
+            let still_current = ctx
+                .older_blocks_generation
+                .try_get_value()
+                .is_some_and(|current| current == finish.generation)
+                && ctx.thread.project_id.try_get_untracked().as_deref()
+                    == Some(finish.pid.as_str());
+            if !still_current {
+                return;
+            }
+            let scroll_unchanged = ctx
+                .thread_scroll_seq
+                .try_get_value()
+                .is_some_and(|seq| seq == finish.scroll_seq_before);
+            let post_viewport = finish.scroll_ref.try_get_untracked().flatten().map(|el| {
+                if let Some((prev_scroll_top, prev_height)) = finish.prev_metrics {
+                    if scroll_unchanged
+                        && prev_scroll_top != 0
+                        && el.scroll_top() != prev_scroll_top
+                    {
+                        el.set_scroll_top(prev_scroll_top);
+                    }
+                    let added_height = f64::from((el.scroll_height() - prev_height).max(0));
+                    ctx.update_prefetch_estimator(|est| {
+                        est.notify_prepend_height(added_height);
+                    });
+                }
+                ScrollViewport::from_dom(el.scroll_top(), el.scroll_height(), el.client_height())
+            });
+            let now_ms = js_sys::Date::now();
+            let next = ctx
+                .prefetch_estimator
+                .try_update_value(|est| {
+                    est.record_fetch_success(
+                        finish.rtt_ms,
+                        finish.added_blocks,
+                        finish.has_more_before,
+                        post_viewport,
+                        now_ms,
+                    )
+                })
+                .unwrap_or(PrefetchDecision::Idle);
+            if let PrefetchDecision::Fetch { limit } = next {
+                ctx.start_older_blocks_fetch(finish.scroll_ref, limit);
+            }
+        });
+    }
+
+    fn build_older_blocks_pane_props(&self, scroll_ref: NodeRef<Div>) -> OlderBlocksPaneProps {
+        let ctx = *self;
+        let reset = OlderBlocksReset {
+            loading_older_blocks: self.loading_older_blocks,
+            older_blocks_error: self.older_blocks_error,
+            older_blocks_generation: self.older_blocks_generation,
+            prefetch_estimator: self.prefetch_estimator,
+        };
+        OlderBlocksPaneProps {
+            loading: self.loading_older_blocks,
+            error: self.older_blocks_error,
+            on_load_manual: Callback::new(move |()| {
+                ctx.load_older_blocks_manual(scroll_ref);
+            }),
+            on_scroll: Callback::new(move |()| {
+                ctx.handle_thread_scroll(scroll_ref);
+            }),
+            on_wheel_delta_y: Callback::new(move |delta_y| {
+                ctx.handle_thread_wheel(scroll_ref, delta_y);
+            }),
+            on_reset_motion: Callback::new(move |()| {
+                ctx.update_prefetch_estimator(ScrollPrefetchEstimator::reset_motion);
+            }),
+            on_thread_switch: Callback::new(move |()| {
+                reset.reset();
+            }),
+        }
     }
 
     fn build_transfer_modal_ctx(
@@ -1528,7 +1740,7 @@ fn ChatSessionView(
         }
     });
     let scroll_ref = NodeRef::<Div>::new();
-    let on_load_older = ctx.build_load_older_blocks_callback(scroll_ref);
+    let older_blocks_props = ctx.build_older_blocks_pane_props(scroll_ref);
 
     let stage_cls = move || manager_stage_class(railbar_state.collapsed.get());
 
@@ -1565,8 +1777,7 @@ fn ChatSessionView(
                 spine_callbacks=spine_callbacks
                 recovering_mode=recovering_mode
                 subagent_spine_ctx=subagent_spine_ctx
-                loading_older_blocks=ctx.loading_older_blocks
-                on_load_older=on_load_older
+                older_blocks=older_blocks_props
                 on_retry=on_retry_load
                 on_edit_project=on_edit_project
             />
@@ -2231,10 +2442,18 @@ fn setup_project_reset_and_launch(
             dictation.cancel();
             targets.set_snapshot.set(None);
             targets.load_controller.reset_for_project_switch();
-            let _: Option<()> = targets
-                .older_blocks_generation
-                .try_update_value(|slot| *slot = slot.wrapping_add(1));
+            if !targets.older_blocks_generation.is_disposed() {
+                targets
+                    .older_blocks_generation
+                    .update_value(|slot| *slot = slot.wrapping_add(1));
+            }
             targets.loading_older_blocks.set(false);
+            targets.older_blocks_error.set(None);
+            if !targets.prefetch_estimator.is_disposed() {
+                targets
+                    .prefetch_estimator
+                    .update_value(ScrollPrefetchEstimator::reset_for_thread);
+            }
             targets.set_stopping.set(false);
             targets.awaiting_run_snapshot.maybe_update(|pending| {
                 let had_entries = !pending.is_empty();
@@ -2631,18 +2850,49 @@ impl Drop for FetchInFlightGuard {
     }
 }
 
+struct OlderBlocksPrependFinish {
+    scroll_ref: NodeRef<Div>,
+    pid: String,
+    generation: u64,
+    scroll_seq_before: u64,
+    prev_metrics: Option<(i32, i32)>,
+    added_blocks: usize,
+    has_more_before: bool,
+    rtt_ms: f64,
+    completed_at_ms: f64,
+}
+
+#[derive(Clone, Copy)]
+struct OlderBlocksPaneProps {
+    loading: RwSignal<bool>,
+    error: RwSignal<Option<String>>,
+    on_load_manual: Callback<()>,
+    on_scroll: Callback<()>,
+    on_wheel_delta_y: Callback<f64>,
+    on_reset_motion: Callback<()>,
+    on_thread_switch: Callback<()>,
+}
+
 #[derive(Clone, Copy)]
 struct OlderBlocksReset {
     loading_older_blocks: RwSignal<bool>,
+    older_blocks_error: RwSignal<Option<String>>,
     older_blocks_generation: StoredValue<u64>,
+    prefetch_estimator: StoredValue<ScrollPrefetchEstimator>,
 }
 
 impl OlderBlocksReset {
     fn reset(self) {
-        let _: Option<()> = self
-            .older_blocks_generation
-            .try_update_value(|slot| *slot = slot.wrapping_add(1));
+        if !self.older_blocks_generation.is_disposed() {
+            self.older_blocks_generation
+                .update_value(|slot| *slot = slot.wrapping_add(1));
+        }
         self.loading_older_blocks.set(false);
+        self.older_blocks_error.set(None);
+        if !self.prefetch_estimator.is_disposed() {
+            self.prefetch_estimator
+                .update_value(ScrollPrefetchEstimator::reset_for_thread);
+        }
     }
 }
 
@@ -5737,8 +5987,7 @@ fn ScrollableThreadPane(
     spine_callbacks: SpineCallbacks,
     recovering_mode: Memo<Option<RecoverManagerTurnMode>>,
     subagent_spine_ctx: SubagentSpineContext,
-    loading_older_blocks: RwSignal<bool>,
-    on_load_older: Callback<()>,
+    older_blocks: OlderBlocksPaneProps,
     on_retry: Callback<()>,
     on_edit_project: Option<Callback<ProjectRecord>>,
 ) -> impl IntoView {
@@ -5781,6 +6030,7 @@ fn ScrollableThreadPane(
 
     let scroll_to_bottom = move || {
         scroll_restore.on_user_interact();
+        older_blocks.on_reset_motion.run(());
         if let Some(el) = scroll_ref.get_untracked() {
             el.set_scroll_top(0);
             pinned_to_bottom.set(true);
@@ -5798,6 +6048,7 @@ fn ScrollableThreadPane(
         if let Some((prev_epoch, prev_cid)) = prev {
             let switched = prev_epoch != current.0 || (prev_cid.is_some() && prev_cid != current.1);
             if switched {
+                older_blocks.on_thread_switch.run(());
                 if let Some(el) = scroll_ref.get_untracked()
                     && el.scroll_top() != 0
                 {
@@ -5861,7 +6112,10 @@ fn ScrollableThreadPane(
             <div
                 node_ref=scroll_ref
                 class="absolute inset-0 flex flex-col-reverse overflow-y-auto overflow-x-hidden overscroll-contain"
-                on:wheel=move |_| scroll_restore.on_user_interact()
+                on:wheel=move |event| {
+                    scroll_restore.on_user_interact();
+                    older_blocks.on_wheel_delta_y.run(event.delta_y());
+                }
                 on:touchstart=move |_| scroll_restore.on_user_interact()
                 on:pointerdown=move |_| scroll_restore.on_user_interact()
                 on:scroll=move |_| {
@@ -5873,6 +6127,7 @@ fn ScrollableThreadPane(
                             pinned_to_bottom.set(is_pinned);
                         }
                     }
+                    older_blocks.on_scroll.run(());
                 }
                 on:mouseup=move |_| update_quote_selection.run(())
                 on:keyup=move |_| update_quote_selection.run(())
@@ -5921,30 +6176,71 @@ fn ScrollableThreadPane(
                         <div node_ref=thread_ref class="min-w-0">
                             <Show when=move || thread.has_more_before.get()>
                                 <div class="w-[min(780px,calc(100%-48px))] max-sm:w-[calc(100%-24px)] mx-auto pt-4 flex justify-center">
-                                    <button
-                                        type="button"
-                                        disabled=move || loading_older_blocks.get()
-                                        class=format!("{BTN} h-8 min-h-8 px-3 rounded-full text-[12.5px]")
-                                        on:click=move |event| {
-                                            event.stop_propagation();
-                                            on_load_older.run(());
-                                        }
-                                    >
-                                        {move || {
-                                            if loading_older_blocks.get() {
-                                                view! {
-                                                    <Spinner class="!w-3.5 !h-3.5" />
-                                                    <span>"Loading earlier messages\u{2026}"</span>
-                                                }
-                                                .into_any()
-                                            } else {
-                                                view! {
-                                                    <span>"Load earlier messages"</span>
-                                                }
-                                                .into_any()
+                                    {move || {
+                                        if older_blocks.loading.get() {
+                                            view! {
+                                                <div
+                                                    class="w-full max-w-[260px] flex flex-col items-center gap-2 py-1"
+                                                    role="status"
+                                                    aria-live="polite"
+                                                >
+                                                    <div
+                                                        class="w-full bs-progress-rail is-indeterminate rounded-full"
+                                                        aria-hidden="true"
+                                                    ></div>
+                                                    <span class="bs-shimmer-live text-[12px] font-medium">
+                                                        "Loading earlier messages\u{2026}"
+                                                    </span>
+                                                </div>
                                             }
-                                        }}
-                                    </button>
+                                            .into_any()
+                                        } else if let Some(error_msg) = older_blocks.error.get() {
+                                            let error_title = error_msg.clone();
+                                            view! {
+                                                <div
+                                                    class="bs-rim-left w-full max-w-[460px] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-[12px]"
+                                                    data-tone=RimTone::Failed.as_data_tone()
+                                                    role="alert"
+                                                    on:pointermove=move |event| {
+                                                        crate::dom_events::update_rim_pointer(&event);
+                                                    }
+                                                >
+                                                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                                                        <IconAlertCircle class="!w-3.5 !h-3.5 text-danger-text flex-none" />
+                                                        <span class="text-text-muted truncate" title=error_title>
+                                                            {error_msg}
+                                                        </span>
+                                                    </div>
+                                                    <button
+                                                        type="button"
+                                                        class=format!("{BTN} h-7 min-h-7 px-2.5 rounded-full text-[12px] flex-none")
+                                                        on:click=move |event| {
+                                                            event.stop_propagation();
+                                                            older_blocks.on_load_manual.run(());
+                                                        }
+                                                    >
+                                                        <IconRefreshCw class="!w-3 !h-3" />
+                                                        <span>"Retry loading earlier messages"</span>
+                                                    </button>
+                                                </div>
+                                            }
+                                            .into_any()
+                                        } else {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class=format!("{BTN} h-8 min-h-8 px-3 rounded-full text-[12.5px]")
+                                                    on:click=move |event| {
+                                                        event.stop_propagation();
+                                                        older_blocks.on_load_manual.run(());
+                                                    }
+                                                >
+                                                    <span>"Load earlier messages"</span>
+                                                </button>
+                                            }
+                                            .into_any()
+                                        }
+                                    }}
                                 </div>
                             </Show>
                             {move || {

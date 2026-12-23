@@ -115,16 +115,23 @@ pub(super) fn merge_incremental_tail_into_snapshot(
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PrependOlderOutcome {
+    pub(super) added_blocks: usize,
+    pub(super) has_more_before: bool,
+    pub(super) oldest_loaded_block_id: Option<i64>,
+}
+
 pub(super) fn prepend_older_blocks_into_snapshot(
     existing: &mut ManagerConversationResponse,
     page: ManagerBlocksPageResponse,
-) -> bool {
+) -> Option<PrependOlderOutcome> {
     if existing
         .active_conversation
         .as_ref()
         .is_none_or(|conv| conv.id != page.conversation_id)
     {
-        return false;
+        return None;
     }
 
     let mut seen: HashSet<i64> = existing.blocks.iter().map(|block| block.id).collect();
@@ -134,6 +141,7 @@ pub(super) fn prepend_older_blocks_into_snapshot(
             prepended.push(block);
         }
     }
+    let added_blocks = prepended.len();
     prepended.append(&mut existing.blocks);
     existing.blocks = prepended;
     existing.has_more_before = page.has_more_before;
@@ -142,7 +150,11 @@ pub(super) fn prepend_older_blocks_into_snapshot(
     } else if existing.oldest_loaded_block_id.is_none() && !existing.blocks.is_empty() {
         existing.oldest_loaded_block_id = oldest_cursor_block_id(&existing.blocks);
     }
-    true
+    Some(PrependOlderOutcome {
+        added_blocks,
+        has_more_before: existing.has_more_before,
+        oldest_loaded_block_id: existing.oldest_loaded_block_id,
+    })
 }
 
 #[cfg(test)]
@@ -154,8 +166,8 @@ mod tests {
     };
 
     use super::{
-        merge_incremental_tail_into_snapshot, prepend_older_blocks_into_snapshot,
-        tail_requires_full_reload,
+        PrependOlderOutcome, merge_incremental_tail_into_snapshot,
+        prepend_older_blocks_into_snapshot, tail_requires_full_reload,
     };
     use crate::manager::ThreadTarget;
     use crate::manager::loading_state::ConversationLoadContext;
@@ -356,7 +368,14 @@ mod tests {
             has_more_before: true,
             oldest_loaded_block_id: Some(10),
         };
-        assert!(prepend_older_blocks_into_snapshot(&mut snapshot, page_1));
+        assert_eq!(
+            prepend_older_blocks_into_snapshot(&mut snapshot, page_1),
+            Some(PrependOlderOutcome {
+                added_blocks: 2,
+                has_more_before: true,
+                oldest_loaded_block_id: Some(10),
+            })
+        );
         assert_eq!(
             snapshot.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
             vec![10, 11, 20, 21]
@@ -374,7 +393,14 @@ mod tests {
             has_more_before: false,
             oldest_loaded_block_id: Some(1),
         };
-        assert!(prepend_older_blocks_into_snapshot(&mut snapshot, page_0));
+        assert_eq!(
+            prepend_older_blocks_into_snapshot(&mut snapshot, page_0),
+            Some(PrependOlderOutcome {
+                added_blocks: 2,
+                has_more_before: false,
+                oldest_loaded_block_id: Some(1),
+            })
+        );
         assert_eq!(
             snapshot.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
             vec![1, 2, 10, 11, 20, 21]
@@ -388,10 +414,10 @@ mod tests {
             has_more_before: false,
             oldest_loaded_block_id: Some(0),
         };
-        assert!(!prepend_older_blocks_into_snapshot(
-            &mut snapshot,
-            wrong_conv_page
-        ));
+        assert_eq!(
+            prepend_older_blocks_into_snapshot(&mut snapshot, wrong_conv_page),
+            None
+        );
         assert_eq!(snapshot.blocks.len(), 6);
     }
 }

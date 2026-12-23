@@ -629,11 +629,16 @@ pub(crate) fn chat_conversation_blocks_url(
     project_id: &str,
     conv_id: i64,
     before_block_id: i64,
+    limit: Option<usize>,
 ) -> String {
-    format!(
+    let base = format!(
         "{}/blocks?before_block_id={before_block_id}",
         chat_conversation_url(role, project_id, conv_id)
-    )
+    );
+    match limit {
+        Some(count) => format!("{base}&limit={count}"),
+        None => base,
+    }
 }
 
 pub(crate) fn chat_conversation_tail_url(
@@ -663,8 +668,9 @@ pub async fn fetch_conversation_blocks(
     project_id: &str,
     conv_id: i64,
     before_block_id: i64,
+    limit: Option<usize>,
 ) -> Result<ManagerBlocksPageResponse, ClientApiError> {
-    let url = chat_conversation_blocks_url(role, project_id, conv_id, before_block_id);
+    let url = chat_conversation_blocks_url(role, project_id, conv_id, before_block_id, limit);
     get_json(&url).await
 }
 
@@ -1233,8 +1239,9 @@ pub(crate) fn encode_path_segment(value: &str) -> String {
 mod tests {
     use super::{
         chat_attachment_delete_url, chat_attachments_upload_url,
-        chat_conversation_attachments_base_url, chat_conversation_url, chat_conversations_url,
-        chat_send_message_url, chat_snapshot_url, encode_path_segment, send_slash_command_url,
+        chat_conversation_attachments_base_url, chat_conversation_blocks_url,
+        chat_conversation_url, chat_conversations_url, chat_send_message_url, chat_snapshot_url,
+        encode_path_segment, send_slash_command_url,
     };
     use crate::chat_role::ChatSurfaceRole;
 
@@ -1338,6 +1345,27 @@ mod tests {
         assert_eq!(
             chat_conversation_attachments_base_url(ChatSurfaceRole::CodingSession, pid, 7),
             "/api/projects/proj-1/sessions/conversations/7/attachments"
+        );
+    }
+
+    #[test]
+    fn chat_conversation_blocks_url_appends_optional_limit() {
+        let pid = "proj-1";
+        assert_eq!(
+            chat_conversation_blocks_url(ChatSurfaceRole::Manager, pid, 7, 420, None),
+            "/api/projects/proj-1/manager/conversations/7/blocks?before_block_id=420"
+        );
+        assert_eq!(
+            chat_conversation_blocks_url(ChatSurfaceRole::Manager, pid, 7, 420, Some(360)),
+            "/api/projects/proj-1/manager/conversations/7/blocks?before_block_id=420&limit=360"
+        );
+        assert_eq!(
+            chat_conversation_blocks_url(ChatSurfaceRole::CodingSession, pid, 9, 100, None),
+            "/api/projects/proj-1/sessions/conversations/9/blocks?before_block_id=100"
+        );
+        assert_eq!(
+            chat_conversation_blocks_url(ChatSurfaceRole::CodingSession, pid, 9, 100, Some(360)),
+            "/api/projects/proj-1/sessions/conversations/9/blocks?before_block_id=100&limit=360"
         );
     }
 }

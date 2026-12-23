@@ -1575,7 +1575,17 @@ fn UserInlineEditor(
     };
 
     let on_keydown = move |event: KeyboardEvent| {
-        if event.key() == "Escape" {
+        if event.is_composing() {
+            return;
+        }
+        let modifiers = super::composer::KeyModifiers::from_event(&event);
+        if super::composer::is_newline_shortcut(&event.key(), &event.code(), modifiers) {
+            event.prevent_default();
+            if let Some(el) = textarea_ref.try_get_untracked().flatten() {
+                let (next, _) = super::composer::insert_newline_in_textarea(&el);
+                ui.editing.set(Some((block_id, next)));
+            }
+        } else if event.key() == "Escape" {
             event.prevent_default();
             ui.editing.set(None);
         } else if event.key() == "Enter" && (event.meta_key() || event.ctrl_key()) {

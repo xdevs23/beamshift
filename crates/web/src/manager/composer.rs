@@ -655,6 +655,7 @@ fn ComposerTextarea(
                 node_ref=textarea_ref
                 data-manager-composer-input="true"
                 rows="1"
+                enterkeyhint=move || if is_coarse_pointer_device() { "enter" } else { "send" }
                 aria-autocomplete="list"
                 aria-expanded=move || slash_popover_open.get().then_some("true")
                 aria-controls=move || slash_popover_open.get().then(|| dom_ids.listbox_id())
@@ -767,7 +768,7 @@ fn handle_slash_popover_keydown(
             false
         }
         "Enter"
-            if !event.shift_key() && !event.ctrl_key() && !event.meta_key() && !event.alt_key() =>
+            if enter_sends_message(KeyModifiers::from_event(event), device_pointer_precision()) =>
         {
             if let Some(cmd) = highlighted_slash_command(slash) {
                 event.prevent_default();
@@ -787,8 +788,129 @@ fn handle_slash_popover_keydown(
     }
 }
 
-fn is_steer_shortcut(key: &str, code: &str, alt: bool, ctrl: bool, meta: bool) -> bool {
-    alt && !ctrl && !meta && (code == "KeyM" || key.eq_ignore_ascii_case("m"))
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct KeyModifiers(u8);
+
+impl KeyModifiers {
+    const SHIFT: Self = Self(1 << 0);
+    const CTRL: Self = Self(1 << 1);
+    const META: Self = Self(1 << 2);
+    const ALT: Self = Self(1 << 3);
+
+    pub(super) fn from_event(event: &KeyboardEvent) -> Self {
+        let mut bits = 0_u8;
+        if event.shift_key() {
+            bits |= Self::SHIFT.0;
+        }
+        if event.ctrl_key() {
+            bits |= Self::CTRL.0;
+        }
+        if event.meta_key() {
+            bits |= Self::META.0;
+        }
+        if event.alt_key() {
+            bits |= Self::ALT.0;
+        }
+        Self(bits)
+    }
+
+    const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    #[cfg(test)]
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerPrecision {
+    Fine,
+    Coarse,
+}
+
+fn is_steer_shortcut(key: &str, code: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.contains(KeyModifiers::ALT)
+        && !modifiers.contains(KeyModifiers::CTRL)
+        && !modifiers.contains(KeyModifiers::META)
+        && (code == "KeyM" || key.eq_ignore_ascii_case("m"))
+}
+
+pub(super) fn is_newline_shortcut(key: &str, code: &str, modifiers: KeyModifiers) -> bool {
+    modifiers == KeyModifiers::CTRL && (code == "KeyJ" || key.eq_ignore_ascii_case("j"))
+}
+
+const fn enter_sends_message(modifiers: KeyModifiers, pointer: PointerPrecision) -> bool {
+    matches!(pointer, PointerPrecision::Fine) && modifiers.is_empty()
+}
+
+fn is_coarse_pointer_device() -> bool {
+    web_sys::window()
+        .and_then(|window| window.match_media("(pointer: coarse)").ok().flatten())
+        .is_some_and(|query| query.matches())
+}
+
+fn device_pointer_precision() -> PointerPrecision {
+    if is_coarse_pointer_device() {
+        PointerPrecision::Coarse
+    } else {
+        PointerPrecision::Fine
+    }
+}
+
+pub(super) fn insert_newline_at_utf16_selection(
+    text: &str,
+    start_utf16: usize,
+    end_utf16: usize,
+) -> (String, usize) {
+    let (lo_utf16, hi_utf16) = if start_utf16 <= end_utf16 {
+        (start_utf16, end_utf16)
+    } else {
+        (end_utf16, start_utf16)
+    };
+    let start_byte = super::dictate::utf16_offset_to_byte_index(text, lo_utf16);
+    let end_byte = super::dictate::utf16_offset_to_byte_index(text, hi_utf16);
+    let mut next = String::with_capacity(text.len().saturating_add(1));
+    next.push_str(&text[..start_byte]);
+    next.push('\n');
+    next.push_str(&text[end_byte..]);
+    let next_caret_utf16 =
+        super::dictate::byte_index_to_utf16_offset(&next, start_byte.saturating_add(1));
+    (next, next_caret_utf16)
+}
+
+pub(super) fn insert_newline_in_textarea(el: &HtmlTextAreaElement) -> (String, usize) {
+    let current = el.value();
+    let total_utf16 = current.encode_utf16().count();
+    let start_utf16 = el
+        .selection_start()
+        .ok()
+        .flatten()
+        .and_then(|pos| usize::try_from(pos).ok())
+        .unwrap_or(total_utf16);
+    let end_utf16 = el
+        .selection_end()
+        .ok()
+        .flatten()
+        .and_then(|pos| usize::try_from(pos).ok())
+        .unwrap_or(start_utf16);
+    let (next, next_caret_utf16) =
+        insert_newline_at_utf16_selection(&current, start_utf16, end_utf16);
+    el.set_value(&next);
+    let pos = u32::try_from(next_caret_utf16).unwrap_or(u32::MAX);
+    if let Err(err) = el.set_selection_range(pos, pos) {
+        web_sys::console::warn_2(&"textarea newline caret update failed".into(), &err);
+    }
+    resize_textarea(el);
+    if next_caret_utf16 >= next.encode_utf16().count() {
+        el.set_scroll_top(el.scroll_height());
+    }
+    (next, next_caret_utf16)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -842,28 +964,30 @@ fn handle_composer_keydown(
     {
         return;
     }
+    let modifiers = KeyModifiers::from_event(event);
+    if is_newline_shortcut(&event.key(), &event.code(), modifiers) {
+        event.prevent_default();
+        if let Some(el) = textarea_ref.try_get_untracked().flatten() {
+            let (next, next_caret) = insert_newline_in_textarea(&el);
+            signals.command_error.set(None);
+            signals.draft_text.set(next);
+            if actions.dictation.phase.get_untracked().is_active() {
+                actions.dictation.update_insert_offset(next_caret);
+            }
+        }
+        return;
+    }
     if signals.open_popover.get_untracked() == ComposerPopover::SlashCommands
         && handle_slash_popover_keydown(event, signals, slash, textarea_ref)
     {
         return;
     }
     if signals.activity.get_untracked().turn_running
-        && is_steer_shortcut(
-            &event.key(),
-            &event.code(),
-            event.alt_key(),
-            event.ctrl_key(),
-            event.meta_key(),
-        )
+        && is_steer_shortcut(&event.key(), &event.code(), modifiers)
     {
         event.prevent_default();
         trigger_composer_submit(signals, actions, readiness, MessageDeliveryMode::Steer);
-    } else if event.key() == "Enter"
-        && !event.shift_key()
-        && !event.ctrl_key()
-        && !event.meta_key()
-        && !event.alt_key()
-    {
+    } else if event.key() == "Enter" && enter_sends_message(modifiers, device_pointer_precision()) {
         event.prevent_default();
         trigger_composer_submit(signals, actions, readiness, MessageDeliveryMode::Queue);
     } else if event.key() == "Escape"
@@ -1684,9 +1808,10 @@ mod tests {
     };
 
     use super::{
-        ComposerSubmitLayout, composer_submit_layout, is_steer_shortcut, model_trigger_aria_label,
-        model_trigger_meta, model_trigger_title, resolve_active_model,
-        steer_shortcut_label_for_platform,
+        ComposerSubmitLayout, KeyModifiers, PointerPrecision, composer_submit_layout,
+        enter_sends_message, insert_newline_at_utf16_selection, is_newline_shortcut,
+        is_steer_shortcut, model_trigger_aria_label, model_trigger_meta, model_trigger_title,
+        resolve_active_model, steer_shortcut_label_for_platform,
     };
 
     #[test]
@@ -1833,14 +1958,22 @@ mod tests {
 
     #[test]
     fn steer_shortcut_matches_alt_m_and_macos_option_m_code() {
-        assert!(is_steer_shortcut("m", "KeyM", true, false, false));
-        assert!(is_steer_shortcut("M", "KeyM", true, false, false));
-        assert!(is_steer_shortcut("µ", "KeyM", true, false, false));
-        assert!(is_steer_shortcut("m", "", true, false, false));
-        assert!(!is_steer_shortcut("m", "KeyM", false, false, false));
-        assert!(!is_steer_shortcut("m", "KeyM", true, true, false));
-        assert!(!is_steer_shortcut("m", "KeyM", true, false, true));
-        assert!(!is_steer_shortcut("Enter", "Enter", true, false, false));
+        assert!(is_steer_shortcut("m", "KeyM", KeyModifiers::ALT));
+        assert!(is_steer_shortcut("M", "KeyM", KeyModifiers::ALT));
+        assert!(is_steer_shortcut("µ", "KeyM", KeyModifiers::ALT));
+        assert!(is_steer_shortcut("m", "", KeyModifiers::ALT));
+        assert!(!is_steer_shortcut("m", "KeyM", KeyModifiers::default()));
+        assert!(!is_steer_shortcut(
+            "m",
+            "KeyM",
+            KeyModifiers::ALT.union(KeyModifiers::CTRL)
+        ));
+        assert!(!is_steer_shortcut(
+            "m",
+            "KeyM",
+            KeyModifiers::ALT.union(KeyModifiers::META)
+        ));
+        assert!(!is_steer_shortcut("Enter", "Enter", KeyModifiers::ALT));
     }
 
     #[test]
@@ -1891,5 +2024,85 @@ mod tests {
             "Alt+M"
         );
         assert_eq!(steer_shortcut_label_for_platform("Win32", ""), "Alt+M");
+    }
+
+    #[test]
+    fn enter_send_disabled_on_coarse_pointer_and_modified_enter() {
+        assert!(enter_sends_message(
+            KeyModifiers::default(),
+            PointerPrecision::Fine
+        ));
+        assert!(!enter_sends_message(
+            KeyModifiers::default(),
+            PointerPrecision::Coarse
+        ));
+        assert!(!enter_sends_message(
+            KeyModifiers::SHIFT,
+            PointerPrecision::Fine
+        ));
+        assert!(!enter_sends_message(
+            KeyModifiers::CTRL,
+            PointerPrecision::Fine
+        ));
+        assert!(!enter_sends_message(
+            KeyModifiers::META,
+            PointerPrecision::Fine
+        ));
+        assert!(!enter_sends_message(
+            KeyModifiers::ALT,
+            PointerPrecision::Fine
+        ));
+    }
+
+    #[test]
+    fn ctrl_j_shortcut_matches_only_unmodified_ctrl_j() {
+        assert!(is_newline_shortcut("j", "KeyJ", KeyModifiers::CTRL));
+        assert!(is_newline_shortcut("J", "KeyJ", KeyModifiers::CTRL));
+        assert!(is_newline_shortcut("\n", "KeyJ", KeyModifiers::CTRL));
+        assert!(!is_newline_shortcut("j", "KeyJ", KeyModifiers::default()));
+        assert!(!is_newline_shortcut(
+            "j",
+            "KeyJ",
+            KeyModifiers::CTRL.union(KeyModifiers::META)
+        ));
+        assert!(!is_newline_shortcut(
+            "j",
+            "KeyJ",
+            KeyModifiers::CTRL.union(KeyModifiers::ALT)
+        ));
+        assert!(!is_newline_shortcut(
+            "j",
+            "KeyJ",
+            KeyModifiers::CTRL.union(KeyModifiers::SHIFT)
+        ));
+        assert!(!is_newline_shortcut("k", "KeyK", KeyModifiers::CTRL));
+    }
+
+    #[test]
+    fn insert_newline_at_utf16_selection_handles_caret_ranges_and_emojis() {
+        assert_eq!(
+            insert_newline_at_utf16_selection("", 0, 0),
+            (String::from("\n"), 1)
+        );
+        assert_eq!(
+            insert_newline_at_utf16_selection("hello world", 5, 5),
+            (String::from("hello\n world"), 6)
+        );
+        assert_eq!(
+            insert_newline_at_utf16_selection("hello world", 5, 6),
+            (String::from("hello\nworld"), 6)
+        );
+        assert_eq!(
+            insert_newline_at_utf16_selection("hello world", 11, 5),
+            (String::from("hello\n"), 6)
+        );
+        assert_eq!(
+            insert_newline_at_utf16_selection("hi 🚀 there", 5, 5),
+            (String::from("hi 🚀\n there"), 6)
+        );
+        assert_eq!(
+            insert_newline_at_utf16_selection("hi 🚀 there", 4, 6),
+            (String::from("hi 🚀\nthere"), 6)
+        );
     }
 }

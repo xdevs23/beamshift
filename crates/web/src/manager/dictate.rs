@@ -100,7 +100,7 @@ impl DictationInsert {
     }
 }
 
-fn utf16_offset_to_byte_index(text: &str, utf16_offset: usize) -> usize {
+pub(super) fn utf16_offset_to_byte_index(text: &str, utf16_offset: usize) -> usize {
     let mut seen_utf16 = 0_usize;
     for (byte_idx, ch) in text.char_indices() {
         if seen_utf16 >= utf16_offset {
@@ -111,7 +111,7 @@ fn utf16_offset_to_byte_index(text: &str, utf16_offset: usize) -> usize {
     text.len()
 }
 
-fn byte_index_to_utf16_offset(text: &str, byte_index: usize) -> usize {
+pub(super) fn byte_index_to_utf16_offset(text: &str, byte_index: usize) -> usize {
     text.get(..byte_index).map_or_else(
         || text.encode_utf16().count(),
         |prefix| prefix.encode_utf16().count(),

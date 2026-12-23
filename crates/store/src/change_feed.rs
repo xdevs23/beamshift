@@ -42,7 +42,9 @@ impl TableChange {
             | "task_comment_block_attachment"
             | "task_evidence"
             | "task_requests"
-            | "board_events" => Some(ChangeTopic::Board),
+            | "board_events"
+            | "board_entries"
+            | "board_entry_facts" => Some(ChangeTopic::Board),
             "host_command_requests" => Some(ChangeTopic::Hostdo),
             "conversations"
             | "blocks"
@@ -58,6 +60,7 @@ impl TableChange {
             "roles" | "access_links" | "role_permission_ledger" | "project_permission_ledger" => {
                 Some(ChangeTopic::Access)
             }
+            table if table.starts_with("board_fact_") => Some(ChangeTopic::Board),
             table if table.starts_with("block_") => Some(ChangeTopic::Ledger),
             _ => None,
         }

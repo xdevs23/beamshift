@@ -11,6 +11,7 @@ mod board_draft_tests;
 mod board_drafts;
 mod board_events;
 mod board_evidence;
+mod board_ledger;
 mod board_link_error;
 mod board_relations;
 mod board_requests;
@@ -57,6 +58,7 @@ use rusqlite::{
 
 pub use access::RoleSummaryRecord;
 pub use access_error::AccessStoreError;
+pub use board_ledger::BoardLedgerStoreError;
 pub use board_link_error::BoardLinkError;
 pub use board_transition_error::BoardTransitionError;
 pub use change_feed::{RowAction, TableChange};

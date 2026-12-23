@@ -17,6 +17,7 @@ use beamshift_core::project::UnknownProjectSourceKind;
 use beamshift_core::{HarnessId, InvalidHarnessId};
 
 use crate::access_error::AccessStoreError;
+use crate::board_ledger::BoardLedgerStoreError;
 use crate::board_link_error::BoardLinkError;
 use crate::board_transition_error::BoardTransitionError;
 use crate::host_command_error::HostCommandStoreError;
@@ -495,6 +496,7 @@ pub enum StoreError {
     },
     BoardLink(BoardLinkError),
     BoardTransition(BoardTransitionError),
+    BoardLedger(BoardLedgerStoreError),
     HostCommand(HostCommandStoreError),
     RandomSource {
         code: u32,
@@ -592,6 +594,7 @@ impl fmt::Display for StoreError {
             Self::CommentAttachmentSizeOverflow { raw } => fmt_comment_size_overflow(f, *raw),
             Self::BoardLink(err) => err.fmt(f),
             Self::BoardTransition(err) => err.fmt(f),
+            Self::BoardLedger(err) => err.fmt(f),
             Self::HostCommand(err) => err.fmt(f),
             Self::Catalog(err) => err.fmt(f),
             Self::Schedule(err) => err.fmt(f),
@@ -707,6 +710,7 @@ impl Error for StoreError {
             Self::InvalidStoredValue(source) => Some(source),
             Self::BoardLink(refusal) => refusal.source(),
             Self::BoardTransition(source) => Some(source),
+            Self::BoardLedger(source) => Some(source),
             Self::HostCommand(refusal) => refusal.source(),
             Self::ManagedGit(source) => Some(source),
             Self::VerifyPragma { .. }
@@ -809,5 +813,11 @@ impl From<NamespaceConflictError> for StoreError {
 impl From<AccessStoreError> for StoreError {
     fn from(error: AccessStoreError) -> Self {
         Self::Access(error)
+    }
+}
+
+impl From<BoardLedgerStoreError> for StoreError {
+    fn from(error: BoardLedgerStoreError) -> Self {
+        Self::BoardLedger(error)
     }
 }

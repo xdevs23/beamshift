@@ -1445,4 +1445,574 @@ pub const MIGRATIONS: &[Migration] = &[
           AND length(trim(substr(model_id, 1, instr(model_id, '/') - 1))) > 0;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(46),
+        name: "create_board_ledger_tables",
+        sql: "CREATE TABLE board_entries (
+            row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            actor_kind TEXT NOT NULL CHECK (actor_kind IN ('user', 'agent')),
+            actor_label TEXT NOT NULL,
+            actor_subject TEXT,
+            actor_link_id INTEGER CHECK (actor_link_id IS NULL OR actor_link_id > 0),
+            created_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_board_entries_project_row
+            ON board_entries(project_id, row_id);
+        CREATE TABLE board_entity_sequences (
+            entity_kind TEXT PRIMARY KEY CHECK (entity_kind IN (
+                'task',
+                'milestone',
+                'task_relation',
+                'milestone_dependency',
+                'task_snippet',
+                'task_comment',
+                'draft',
+                'task_evidence',
+                'task_request'
+            )),
+            last_id INTEGER NOT NULL DEFAULT 0 CHECK (last_id >= 0)
+        ) STRICT;
+        CREATE TABLE board_entry_facts (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            fact_kind TEXT NOT NULL CHECK (fact_kind IN (
+                'task_title',
+                'task_description',
+                'task_stored_status',
+                'task_parent',
+                'task_milestone',
+                'task_track',
+                'task_type',
+                'task_actor_link',
+                'task_deleted',
+                'milestone_title',
+                'milestone_description',
+                'milestone_deleted',
+                'task_relation_from',
+                'task_relation_to',
+                'task_relation_kind',
+                'task_relation_deleted',
+                'milestone_dependency_milestone',
+                'milestone_dependency_target',
+                'milestone_dependency_deleted',
+                'snippet_task',
+                'snippet_content',
+                'snippet_source',
+                'snippet_deleted',
+                'comment_task',
+                'comment_parent',
+                'comment_author',
+                'comment_actor_link',
+                'comment_block',
+                'comment_deleted',
+                'draft_target',
+                'draft_kind',
+                'draft_title',
+                'draft_file_path',
+                'draft_stored_file',
+                'draft_author',
+                'draft_status',
+                'draft_feedback',
+                'draft_decided_at',
+                'draft_last_touched_conversation',
+                'draft_pending_rejection',
+                'draft_deleted',
+                'evidence_task',
+                'evidence_kind',
+                'evidence_title',
+                'evidence_summary',
+                'evidence_reference',
+                'evidence_author',
+                'evidence_deleted',
+                'request_task',
+                'request_question',
+                'request_status',
+                'request_answer',
+                'request_author',
+                'request_resolved_at',
+                'request_deleted'
+            )),
+            entity_kind TEXT NOT NULL CHECK (entity_kind IN (
+                'task',
+                'milestone',
+                'task_relation',
+                'milestone_dependency',
+                'task_snippet',
+                'task_comment',
+                'draft',
+                'task_evidence',
+                'task_request'
+            )),
+            entity_id INTEGER NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index)
+        ) STRICT;
+        CREATE INDEX idx_board_entry_facts_entity
+            ON board_entry_facts(entity_kind, entity_id, entry_row_id);
+        CREATE TABLE board_fact_task_title (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            task_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_task_description (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            task_id INTEGER NOT NULL,
+            description TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_task_stored_status (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            task_id INTEGER NOT NULL,
+            status TEXT CHECK (status IS NULL OR status IN ('recorded', 'ready', 'in_progress', 'in_review', 'done')),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_task_parent (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            task_id INTEGER NOT NULL,
+            parent_task_id INTEGER,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_task_milestone (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            task_id INTEGER NOT NULL,
+            milestone_id INTEGER,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_task_track (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            task_id INTEGER NOT NULL,
+            track TEXT NOT NULL CHECK (track IN ('manual', 'orchestrated')),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_task_type (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            task_id INTEGER NOT NULL,
+            task_type TEXT NOT NULL CHECK (task_type IN ('bug', 'feature', 'todo', 'chore', 'research')),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_task_actor_link (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            task_id INTEGER NOT NULL,
+            actor_link_id INTEGER CHECK (actor_link_id IS NULL OR actor_link_id > 0),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_task_deleted (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            task_id INTEGER NOT NULL,
+            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_milestone_title (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            milestone_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_milestone_description (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            milestone_id INTEGER NOT NULL,
+            description TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_milestone_deleted (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            milestone_id INTEGER NOT NULL,
+            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_task_relation_from (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            relation_id INTEGER NOT NULL,
+            from_task_id INTEGER NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_task_relation_to (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            relation_id INTEGER NOT NULL,
+            to_task_id INTEGER NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_task_relation_kind (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            relation_id INTEGER NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('depends_on', 'related_to', 'duplicates')),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_task_relation_deleted (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            relation_id INTEGER NOT NULL,
+            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_milestone_dependency_milestone (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            dependency_id INTEGER NOT NULL,
+            milestone_id INTEGER NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_milestone_dependency_target (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            dependency_id INTEGER NOT NULL,
+            depends_on_milestone_id INTEGER NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_milestone_dependency_deleted (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            dependency_id INTEGER NOT NULL,
+            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_snippet_task (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            snippet_id INTEGER NOT NULL,
+            task_id INTEGER NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_snippet_content (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            snippet_id INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_snippet_source (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            snippet_id INTEGER NOT NULL,
+            source TEXT,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_snippet_deleted (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            snippet_id INTEGER NOT NULL,
+            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_comment_task (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            comment_id INTEGER NOT NULL,
+            task_id INTEGER NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_comment_parent (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            comment_id INTEGER NOT NULL,
+            parent_comment_id INTEGER,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_comment_author (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            comment_id INTEGER NOT NULL,
+            author_kind TEXT NOT NULL CHECK (author_kind IN ('user', 'agent')),
+            author_label TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_comment_actor_link (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            comment_id INTEGER NOT NULL,
+            actor_link_id INTEGER CHECK (actor_link_id IS NULL OR actor_link_id > 0),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_comment_block (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            comment_id INTEGER NOT NULL,
+            position INTEGER NOT NULL CHECK (position >= 0 AND position <= 4294967295),
+            kind TEXT CHECK (kind IS NULL OR kind IN ('text', 'attachment')),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_comment_block_text (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            content TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_fact_comment_block(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_comment_block_attachment (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            attachment_id TEXT NOT NULL,
+            storage_name TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            media_type TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_fact_comment_block(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_comment_deleted (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            comment_id INTEGER NOT NULL,
+            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_draft_target (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            draft_id INTEGER NOT NULL,
+            task_id INTEGER,
+            milestone_id INTEGER,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE,
+            CHECK ((task_id IS NOT NULL) <> (milestone_id IS NOT NULL))
+        ) STRICT;
+        CREATE TABLE board_fact_draft_kind (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            draft_id INTEGER NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('design', 'technical')),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_draft_title (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            draft_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_draft_file_path (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            draft_id INTEGER NOT NULL,
+            file_path TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_draft_stored_file (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            draft_id INTEGER NOT NULL,
+            stored_file TEXT,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_draft_author (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            draft_id INTEGER NOT NULL,
+            author TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_draft_status (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            draft_id INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('waiting', 'approved', 'rejected', 'dismissed')),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_draft_feedback (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            draft_id INTEGER NOT NULL,
+            feedback TEXT,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_draft_decided_at (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            draft_id INTEGER NOT NULL,
+            decided_at INTEGER,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_draft_last_touched_conversation (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            draft_id INTEGER NOT NULL,
+            conversation_id INTEGER,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_draft_pending_rejection (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            draft_id INTEGER NOT NULL,
+            pending INTEGER NOT NULL CHECK (pending IN (0, 1)),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_draft_deleted (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            draft_id INTEGER NOT NULL,
+            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_evidence_task (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            evidence_id INTEGER NOT NULL,
+            task_id INTEGER NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_evidence_kind (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            evidence_id INTEGER NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('command', 'file', 'link', 'note')),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_evidence_title (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            evidence_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_evidence_summary (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            evidence_id INTEGER NOT NULL,
+            summary TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_evidence_reference (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            evidence_id INTEGER NOT NULL,
+            reference TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_evidence_author (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            evidence_id INTEGER NOT NULL,
+            author_kind TEXT NOT NULL CHECK (author_kind IN ('user', 'agent')),
+            author_label TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_evidence_deleted (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            evidence_id INTEGER NOT NULL,
+            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_request_task (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            request_id INTEGER NOT NULL,
+            task_id INTEGER NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_request_question (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            request_id INTEGER NOT NULL,
+            question TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_request_status (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            request_id INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('open', 'answered', 'dismissed')),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_request_answer (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            request_id INTEGER NOT NULL,
+            answer TEXT,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_request_author (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            request_id INTEGER NOT NULL,
+            author_kind TEXT NOT NULL CHECK (author_kind IN ('user', 'agent')),
+            author_label TEXT NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_request_resolved_at (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            request_id INTEGER NOT NULL,
+            resolved_at INTEGER,
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE board_fact_request_deleted (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            request_id INTEGER NOT NULL,
+            deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;",
+        disables_foreign_keys: false,
+    },
 ];

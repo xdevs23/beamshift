@@ -1,0 +1,1559 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::error::Error;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use beamshift_core::access::AccessLinkId;
+use beamshift_core::attachment::StoredAttachment;
+use beamshift_core::board::{
+    AuthorKind, BoardAuthor, MilestoneDependencyId, MilestoneId, TaskId, TaskRelationId,
+    TaskRelationKind, TaskStatus, TaskTrack, TaskType,
+};
+use beamshift_core::board_comment::{CommentAttachmentId, CommentBlock, TaskCommentId};
+use beamshift_core::board_draft::{DraftId, DraftKind, DraftStatus, DraftTarget};
+use beamshift_core::board_event::BoardEventActor;
+use beamshift_core::board_evidence::{TaskEvidenceId, TaskEvidenceKind};
+use beamshift_core::board_ledger::{
+    BoardEntityIdAllocator, BoardEntityKind, BoardFact, BoardFold, BoardLedgerAppendResult,
+    BoardLedgerCommitError, BoardLedgerPlannedWrite, BoardLedgerStore, BoardRowId, BoardRuleError,
+    InMemoryBoardLedgerStore, NewBoardEntry, copy_all_project_ledgers, copy_project_ledger,
+    derive_board_events_since,
+};
+use beamshift_core::board_request::{TaskRequestId, TaskRequestStatus};
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
+use beamshift_core::ledger::ConversationId;
+use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_core::store::{Database, Migration, SchemaVersion};
+use beamshift_core::task_snippet::TaskSnippetId;
+use rusqlite::{Connection, params};
+use uuid::Uuid;
+
+use crate::{
+    BoardLedgerStoreError, RowAction, SqliteStore, StoreError, TableChange, apply_migrations,
+    build_permission_registry, configure_connection, migrations,
+};
+
+struct TempStoreDir {
+    path: PathBuf,
+}
+
+impl TempStoreDir {
+    fn new(label: &str) -> Result<Self, Box<dyn Error>> {
+        let path =
+            std::env::temp_dir().join(format!("beamshift-board-ledger-{label}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempStoreDir {
+    fn drop(&mut self) {
+        if self.path.exists() {
+            drop(fs::remove_dir_all(&self.path));
+        }
+    }
+}
+
+fn create_test_project(store: &SqliteStore, id: &str) -> Result<ProjectId, Box<dyn Error>> {
+    let project = store.create_project(&NewProject {
+        id: ProjectId::new(id),
+        name: format!("Project {id}"),
+        root_path: format!("/tmp/beamshift-test/{id}-{}", Uuid::new_v4()),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    Ok(project.id)
+}
+
+fn append_unconditional(
+    store: &SqliteStore,
+    entry: &NewBoardEntry,
+) -> Result<BoardRowId, Box<dyn Error>> {
+    match store.append_entry(entry, None)? {
+        BoardLedgerAppendResult::Appended(committed) => Ok(committed.row_id),
+        BoardLedgerAppendResult::Conflict { .. } => Err("unexpected append conflict".into()),
+    }
+}
+
+fn append_all(store: &SqliteStore, entries: &[NewBoardEntry]) -> Result<(), Box<dyn Error>> {
+    for item in entries {
+        assert!(append_unconditional(store, item)? > BoardRowId::ZERO);
+    }
+    Ok(())
+}
+
+fn task_creation_facts(
+    task_id: TaskId,
+    title: &str,
+    parent_task_id: Option<TaskId>,
+    milestone_id: Option<MilestoneId>,
+    status: Option<TaskStatus>,
+) -> Vec<BoardFact> {
+    let mut facts = vec![
+        BoardFact::TaskTitle {
+            task_id,
+            title: title.to_owned(),
+        },
+        BoardFact::TaskDescription {
+            task_id,
+            description: format!("Details for {title}"),
+        },
+        BoardFact::TaskStoredStatus { task_id, status },
+        BoardFact::TaskTrack {
+            task_id,
+            track: TaskTrack::Manual,
+        },
+        BoardFact::TaskType {
+            task_id,
+            task_type: TaskType::Feature,
+        },
+    ];
+    if let Some(pid) = parent_task_id {
+        facts.push(BoardFact::TaskParent {
+            task_id,
+            parent_task_id: Some(pid),
+        });
+    }
+    if let Some(mid) = milestone_id {
+        facts.push(BoardFact::TaskMilestone {
+            task_id,
+            milestone_id: Some(mid),
+        });
+    }
+    facts
+}
+
+struct RichBoardIds {
+    m1: MilestoneId,
+    m2: MilestoneId,
+    parent: TaskId,
+    parent_two: TaskId,
+    sub_a: TaskId,
+    sub_b: TaskId,
+    sub_c: TaskId,
+    sub_d: TaskId,
+    older_task: TaskId,
+    rel_dep: TaskRelationId,
+    rel_sym: TaskRelationId,
+    ms_dep: MilestoneDependencyId,
+    snippet_id: TaskSnippetId,
+    comment_root: TaskCommentId,
+    comment_reply: TaskCommentId,
+    draft_task: DraftId,
+    draft_milestone: DraftId,
+    evidence_id: TaskEvidenceId,
+    request_id: TaskRequestId,
+    conv_id: ConversationId,
+}
+
+fn allocate_rich_board_ids(store: &SqliteStore) -> Result<RichBoardIds, Box<dyn Error>> {
+    Ok(RichBoardIds {
+        m1: store.allocate_milestone_id()?,
+        m2: store.allocate_milestone_id()?,
+        parent: store.allocate_task_id()?,
+        parent_two: store.allocate_task_id()?,
+        sub_a: store.allocate_task_id()?,
+        sub_b: store.allocate_task_id()?,
+        sub_c: store.allocate_task_id()?,
+        sub_d: store.allocate_task_id()?,
+        older_task: store.allocate_task_id()?,
+        rel_dep: store.allocate_task_relation_id()?,
+        rel_sym: store.allocate_task_relation_id()?,
+        ms_dep: store.allocate_milestone_dependency_id()?,
+        snippet_id: store.allocate_task_snippet_id()?,
+        comment_root: store.allocate_task_comment_id()?,
+        comment_reply: store.allocate_task_comment_id()?,
+        draft_task: store.allocate_draft_id()?,
+        draft_milestone: store.allocate_draft_id()?,
+        evidence_id: store.allocate_task_evidence_id()?,
+        request_id: store.allocate_task_request_id()?,
+        conv_id: ConversationId::new(42),
+    })
+}
+
+fn populate_rich_milestones(
+    store: &SqliteStore,
+    proj: &ProjectId,
+    ids: &RichBoardIds,
+    link_id: AccessLinkId,
+) -> Result<(), Box<dyn Error>> {
+    let entries = vec![
+        NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user_with_link(link_id),
+            1_000,
+            vec![
+                BoardFact::MilestoneTitle {
+                    milestone_id: ids.m1,
+                    title: String::from("M1 Core"),
+                },
+                BoardFact::MilestoneDescription {
+                    milestone_id: ids.m1,
+                    description: String::from("Initial milestone"),
+                },
+                BoardFact::MilestoneTitle {
+                    milestone_id: ids.m2,
+                    title: String::from("M2 Polish"),
+                },
+                BoardFact::MilestoneDescription {
+                    milestone_id: ids.m2,
+                    description: String::from("Follow-up"),
+                },
+                BoardFact::MilestoneDependencyMilestone {
+                    dependency_id: ids.ms_dep,
+                    milestone_id: ids.m2,
+                },
+                BoardFact::MilestoneDependencyTarget {
+                    dependency_id: ids.ms_dep,
+                    depends_on_milestone_id: ids.m1,
+                },
+            ],
+        )?,
+        NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            1_010,
+            vec![
+                BoardFact::MilestoneDeleted {
+                    milestone_id: ids.m2,
+                    deleted: true,
+                },
+                BoardFact::MilestoneDependencyDeleted {
+                    dependency_id: ids.ms_dep,
+                    deleted: true,
+                },
+            ],
+        )?,
+        NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            1_020,
+            vec![
+                BoardFact::MilestoneDeleted {
+                    milestone_id: ids.m2,
+                    deleted: false,
+                },
+                BoardFact::MilestoneDependencyDeleted {
+                    dependency_id: ids.ms_dep,
+                    deleted: false,
+                },
+            ],
+        )?,
+    ];
+    append_all(store, &entries)
+}
+
+fn populate_rich_tasks(
+    store: &SqliteStore,
+    proj: &ProjectId,
+    ids: &RichBoardIds,
+    link_id: AccessLinkId,
+    agent_actor: &BoardEventActor,
+) -> Result<(), Box<dyn Error>> {
+    populate_rich_task_creations(store, proj, ids, link_id, agent_actor)?;
+    populate_rich_task_mutations_and_relations(store, proj, ids)
+}
+
+fn populate_rich_task_creations(
+    store: &SqliteStore,
+    proj: &ProjectId,
+    ids: &RichBoardIds,
+    link_id: AccessLinkId,
+    agent_actor: &BoardEventActor,
+) -> Result<(), Box<dyn Error>> {
+    let mut parents = task_creation_facts(
+        ids.parent,
+        "Ledger rewrite",
+        None,
+        Some(ids.m1),
+        Some(TaskStatus::InProgress),
+    );
+    parents.push(BoardFact::TaskActorLink {
+        task_id: ids.parent,
+        actor_link_id: Some(link_id),
+    });
+    parents.extend(task_creation_facts(
+        ids.parent_two,
+        "Second epic",
+        None,
+        Some(ids.m2),
+        Some(TaskStatus::InProgress),
+    ));
+    parents.extend(task_creation_facts(
+        ids.older_task,
+        "Older standalone",
+        None,
+        Some(ids.m1),
+        Some(TaskStatus::Recorded),
+    ));
+
+    let mut subs = task_creation_facts(ids.sub_a, "Sub A", Some(ids.parent), Some(ids.m1), None);
+    subs.extend(task_creation_facts(
+        ids.sub_b,
+        "Sub B",
+        Some(ids.parent),
+        Some(ids.m1),
+        None,
+    ));
+    subs.extend(task_creation_facts(
+        ids.sub_c,
+        "Sub C",
+        Some(ids.parent),
+        Some(ids.m1),
+        None,
+    ));
+    subs.extend(task_creation_facts(
+        ids.sub_d,
+        "Sub D",
+        Some(ids.parent),
+        Some(ids.m1),
+        None,
+    ));
+
+    let entries = vec![
+        NewBoardEntry::new(proj.clone(), agent_actor.clone(), 1_030, parents)?,
+        NewBoardEntry::new(proj.clone(), BoardEventActor::user(), 1_040, subs)?,
+    ];
+    append_all(store, &entries)
+}
+
+fn populate_rich_task_mutations_and_relations(
+    store: &SqliteStore,
+    proj: &ProjectId,
+    ids: &RichBoardIds,
+) -> Result<(), Box<dyn Error>> {
+    let entries = vec![
+        NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            1_050,
+            vec![
+                BoardFact::TaskDeleted {
+                    task_id: ids.sub_b,
+                    deleted: true,
+                },
+                BoardFact::TaskParent {
+                    task_id: ids.older_task,
+                    parent_task_id: Some(ids.parent),
+                },
+                BoardFact::TaskParent {
+                    task_id: ids.sub_c,
+                    parent_task_id: None,
+                },
+                BoardFact::TaskParent {
+                    task_id: ids.sub_c,
+                    parent_task_id: Some(ids.parent_two),
+                },
+                BoardFact::TaskMilestone {
+                    task_id: ids.sub_d,
+                    milestone_id: None,
+                },
+                BoardFact::TaskStoredStatus {
+                    task_id: ids.sub_d,
+                    status: Some(TaskStatus::InProgress),
+                },
+                BoardFact::TaskActorLink {
+                    task_id: ids.parent,
+                    actor_link_id: None,
+                },
+                BoardFact::TaskTrack {
+                    task_id: ids.parent,
+                    track: TaskTrack::Orchestrated,
+                },
+                BoardFact::TaskType {
+                    task_id: ids.parent,
+                    task_type: TaskType::Bug,
+                },
+            ],
+        )?,
+        NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            1_060,
+            vec![
+                BoardFact::TaskStoredStatus {
+                    task_id: ids.sub_d,
+                    status: None,
+                },
+                BoardFact::TaskDeleted {
+                    task_id: ids.sub_a,
+                    deleted: true,
+                },
+                BoardFact::TaskDeleted {
+                    task_id: ids.sub_a,
+                    deleted: false,
+                },
+                BoardFact::TaskRelationFrom {
+                    relation_id: ids.rel_dep,
+                    from_task_id: ids.sub_d,
+                },
+                BoardFact::TaskRelationTo {
+                    relation_id: ids.rel_dep,
+                    to_task_id: ids.sub_a,
+                },
+                BoardFact::TaskRelationKind {
+                    relation_id: ids.rel_dep,
+                    kind: TaskRelationKind::DependsOn,
+                },
+                BoardFact::TaskRelationFrom {
+                    relation_id: ids.rel_sym,
+                    from_task_id: ids.parent,
+                },
+                BoardFact::TaskRelationTo {
+                    relation_id: ids.rel_sym,
+                    to_task_id: ids.parent_two,
+                },
+                BoardFact::TaskRelationKind {
+                    relation_id: ids.rel_sym,
+                    kind: TaskRelationKind::RelatedTo,
+                },
+                BoardFact::TaskRelationDeleted {
+                    relation_id: ids.rel_sym,
+                    deleted: true,
+                },
+            ],
+        )?,
+    ];
+    append_all(store, &entries)
+}
+
+fn populate_rich_snippets_and_comments(
+    store: &SqliteStore,
+    proj: &ProjectId,
+    ids: &RichBoardIds,
+    link_id: AccessLinkId,
+    agent_actor: &BoardEventActor,
+) -> Result<(), Box<dyn Error>> {
+    let create_entry = NewBoardEntry::new(
+        proj.clone(),
+        agent_actor.clone(),
+        1_070,
+        vec![
+            BoardFact::SnippetTask {
+                snippet_id: ids.snippet_id,
+                task_id: ids.parent,
+            },
+            BoardFact::SnippetContent {
+                snippet_id: ids.snippet_id,
+                content: String::from("Keep history immutable"),
+            },
+            BoardFact::SnippetSource {
+                snippet_id: ids.snippet_id,
+                source: Some(String::from("Manager chat")),
+            },
+            BoardFact::CommentTask {
+                comment_id: ids.comment_root,
+                task_id: ids.parent,
+            },
+            BoardFact::CommentAuthor {
+                comment_id: ids.comment_root,
+                author: BoardAuthor::from_stored(AuthorKind::Agent, String::from("Planner")),
+            },
+            BoardFact::CommentActorLink {
+                comment_id: ids.comment_root,
+                actor_link_id: Some(link_id),
+            },
+            BoardFact::CommentBlock {
+                comment_id: ids.comment_root,
+                position: 0,
+                block: Some(CommentBlock::Text {
+                    content: String::from("First paragraph"),
+                }),
+            },
+            BoardFact::CommentBlock {
+                comment_id: ids.comment_root,
+                position: 1,
+                block: Some(CommentBlock::Attachment {
+                    attachment_id: CommentAttachmentId::new("att-wireframe"),
+                    attachment: StoredAttachment {
+                        storage_name: String::from("wireframe-01.png"),
+                        display_name: String::from("wireframe.png"),
+                        media_type: String::from("image/png"),
+                        size_bytes: 8_192,
+                    },
+                }),
+            },
+            BoardFact::CommentTask {
+                comment_id: ids.comment_reply,
+                task_id: ids.parent,
+            },
+            BoardFact::CommentParent {
+                comment_id: ids.comment_reply,
+                parent_comment_id: Some(ids.comment_root),
+            },
+            BoardFact::CommentAuthor {
+                comment_id: ids.comment_reply,
+                author: BoardAuthor::user(),
+            },
+            BoardFact::CommentBlock {
+                comment_id: ids.comment_reply,
+                position: 0,
+                block: Some(CommentBlock::Text {
+                    content: String::from("Looks good"),
+                }),
+            },
+        ],
+    )?;
+    append_all(store, &[create_entry])?;
+    populate_rich_snippet_and_comment_clears(store, proj, ids)
+}
+
+fn populate_rich_snippet_and_comment_clears(
+    store: &SqliteStore,
+    proj: &ProjectId,
+    ids: &RichBoardIds,
+) -> Result<(), Box<dyn Error>> {
+    let clear_entry = NewBoardEntry::new(
+        proj.clone(),
+        BoardEventActor::user(),
+        1_080,
+        vec![
+            BoardFact::SnippetSource {
+                snippet_id: ids.snippet_id,
+                source: None,
+            },
+            BoardFact::SnippetDeleted {
+                snippet_id: ids.snippet_id,
+                deleted: true,
+            },
+            BoardFact::SnippetDeleted {
+                snippet_id: ids.snippet_id,
+                deleted: false,
+            },
+            BoardFact::CommentActorLink {
+                comment_id: ids.comment_root,
+                actor_link_id: None,
+            },
+            BoardFact::CommentBlock {
+                comment_id: ids.comment_root,
+                position: 0,
+                block: None,
+            },
+            BoardFact::CommentParent {
+                comment_id: ids.comment_reply,
+                parent_comment_id: None,
+            },
+            BoardFact::CommentDeleted {
+                comment_id: ids.comment_reply,
+                deleted: true,
+            },
+            BoardFact::CommentDeleted {
+                comment_id: ids.comment_reply,
+                deleted: false,
+            },
+        ],
+    )?;
+    append_all(store, &[clear_entry])
+}
+
+fn populate_rich_drafts(
+    store: &SqliteStore,
+    proj: &ProjectId,
+    ids: &RichBoardIds,
+    agent_actor: &BoardEventActor,
+) -> Result<(), Box<dyn Error>> {
+    let create_entry = NewBoardEntry::new(
+        proj.clone(),
+        agent_actor.clone(),
+        1_090,
+        vec![
+            BoardFact::DraftTarget {
+                draft_id: ids.draft_task,
+                target: DraftTarget::Task(ids.parent),
+            },
+            BoardFact::DraftKind {
+                draft_id: ids.draft_task,
+                kind: DraftKind::Design,
+            },
+            BoardFact::DraftTitle {
+                draft_id: ids.draft_task,
+                title: String::from("Board schema draft"),
+            },
+            BoardFact::DraftFilePath {
+                draft_id: ids.draft_task,
+                file_path: String::from("drafts/schema.html"),
+            },
+            BoardFact::DraftStoredFile {
+                draft_id: ids.draft_task,
+                stored_file: Some(String::from("schema-blob.html")),
+            },
+            BoardFact::DraftAuthor {
+                draft_id: ids.draft_task,
+                author: String::from("Designer"),
+            },
+            BoardFact::DraftStatus {
+                draft_id: ids.draft_task,
+                status: DraftStatus::Waiting,
+            },
+            BoardFact::DraftLastTouchedConversation {
+                draft_id: ids.draft_task,
+                conversation_id: Some(ids.conv_id),
+            },
+            BoardFact::DraftTarget {
+                draft_id: ids.draft_milestone,
+                target: DraftTarget::Milestone(ids.m1),
+            },
+            BoardFact::DraftKind {
+                draft_id: ids.draft_milestone,
+                kind: DraftKind::Technical,
+            },
+            BoardFact::DraftTitle {
+                draft_id: ids.draft_milestone,
+                title: String::from("Milestone spec"),
+            },
+            BoardFact::DraftFilePath {
+                draft_id: ids.draft_milestone,
+                file_path: String::from("drafts/m1.md"),
+            },
+            BoardFact::DraftStoredFile {
+                draft_id: ids.draft_milestone,
+                stored_file: Some(String::from("m1.md")),
+            },
+            BoardFact::DraftAuthor {
+                draft_id: ids.draft_milestone,
+                author: String::from("Architect"),
+            },
+            BoardFact::DraftStatus {
+                draft_id: ids.draft_milestone,
+                status: DraftStatus::Rejected,
+            },
+            BoardFact::DraftFeedback {
+                draft_id: ids.draft_milestone,
+                feedback: Some(String::from("Trim scope")),
+            },
+            BoardFact::DraftDecidedAt {
+                draft_id: ids.draft_milestone,
+                decided_at: Some(1_090),
+            },
+            BoardFact::DraftLastTouchedConversation {
+                draft_id: ids.draft_milestone,
+                conversation_id: Some(ids.conv_id),
+            },
+            BoardFact::DraftPendingRejection {
+                draft_id: ids.draft_milestone,
+                pending: true,
+            },
+        ],
+    )?;
+    append_all(store, &[create_entry])?;
+    populate_rich_draft_decisions(store, proj, ids)
+}
+
+fn populate_rich_draft_decisions(
+    store: &SqliteStore,
+    proj: &ProjectId,
+    ids: &RichBoardIds,
+) -> Result<(), Box<dyn Error>> {
+    let decide_entry = NewBoardEntry::new(
+        proj.clone(),
+        BoardEventActor::user(),
+        1_100,
+        vec![
+            BoardFact::DraftStoredFile {
+                draft_id: ids.draft_milestone,
+                stored_file: None,
+            },
+            BoardFact::DraftFeedback {
+                draft_id: ids.draft_milestone,
+                feedback: None,
+            },
+            BoardFact::DraftDecidedAt {
+                draft_id: ids.draft_milestone,
+                decided_at: None,
+            },
+            BoardFact::DraftLastTouchedConversation {
+                draft_id: ids.draft_milestone,
+                conversation_id: None,
+            },
+            BoardFact::DraftPendingRejection {
+                draft_id: ids.draft_milestone,
+                pending: false,
+            },
+            BoardFact::DraftDeleted {
+                draft_id: ids.draft_milestone,
+                deleted: true,
+            },
+            BoardFact::DraftDeleted {
+                draft_id: ids.draft_milestone,
+                deleted: false,
+            },
+            BoardFact::DraftStatus {
+                draft_id: ids.draft_task,
+                status: DraftStatus::Rejected,
+            },
+            BoardFact::DraftFeedback {
+                draft_id: ids.draft_task,
+                feedback: Some(String::from("Clarify indexes")),
+            },
+            BoardFact::DraftDecidedAt {
+                draft_id: ids.draft_task,
+                decided_at: Some(1_100),
+            },
+            BoardFact::DraftPendingRejection {
+                draft_id: ids.draft_task,
+                pending: true,
+            },
+        ],
+    )?;
+    append_all(store, &[decide_entry])
+}
+
+fn populate_rich_evidence_and_requests(
+    store: &SqliteStore,
+    proj: &ProjectId,
+    ids: &RichBoardIds,
+) -> Result<(), Box<dyn Error>> {
+    let entries = vec![
+        NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            1_105,
+            vec![
+                BoardFact::EvidenceTask {
+                    evidence_id: ids.evidence_id,
+                    task_id: ids.parent,
+                },
+                BoardFact::EvidenceKind {
+                    evidence_id: ids.evidence_id,
+                    kind: TaskEvidenceKind::Command,
+                },
+                BoardFact::EvidenceTitle {
+                    evidence_id: ids.evidence_id,
+                    title: String::from("cargo test -p beamshift-store"),
+                },
+                BoardFact::EvidenceSummary {
+                    evidence_id: ids.evidence_id,
+                    summary: String::from("All tests passed"),
+                },
+                BoardFact::EvidenceReference {
+                    evidence_id: ids.evidence_id,
+                    reference: String::from("crates/store/src/board_ledger"),
+                },
+                BoardFact::EvidenceAuthor {
+                    evidence_id: ids.evidence_id,
+                    author: BoardAuthor::from_stored(AuthorKind::Agent, String::from("Worker")),
+                },
+                BoardFact::EvidenceDeleted {
+                    evidence_id: ids.evidence_id,
+                    deleted: false,
+                },
+                BoardFact::RequestTask {
+                    request_id: ids.request_id,
+                    task_id: ids.parent,
+                },
+                BoardFact::RequestQuestion {
+                    request_id: ids.request_id,
+                    question: String::from("Keep legacy tables?"),
+                },
+                BoardFact::RequestStatus {
+                    request_id: ids.request_id,
+                    status: TaskRequestStatus::Open,
+                },
+                BoardFact::RequestAuthor {
+                    request_id: ids.request_id,
+                    author: BoardAuthor::from_stored(AuthorKind::Agent, String::from("Worker")),
+                },
+                BoardFact::RequestAnswer {
+                    request_id: ids.request_id,
+                    answer: Some(String::from("Until cutover")),
+                },
+                BoardFact::RequestResolvedAt {
+                    request_id: ids.request_id,
+                    resolved_at: Some(1_105),
+                },
+                BoardFact::RequestStatus {
+                    request_id: ids.request_id,
+                    status: TaskRequestStatus::Answered,
+                },
+                BoardFact::RequestDeleted {
+                    request_id: ids.request_id,
+                    deleted: false,
+                },
+            ],
+        )?,
+        NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            1_110,
+            vec![
+                BoardFact::RequestAnswer {
+                    request_id: ids.request_id,
+                    answer: None,
+                },
+                BoardFact::RequestResolvedAt {
+                    request_id: ids.request_id,
+                    resolved_at: None,
+                },
+            ],
+        )?,
+    ];
+    append_all(store, &entries)
+}
+
+#[test]
+fn full_round_trip_portability_across_sqlite_and_in_memory() -> Result<(), Box<dyn Error>> {
+    let dir_a = TempStoreDir::new("roundtrip-a")?;
+    let dir_b = TempStoreDir::new("roundtrip-b")?;
+    let store_a = SqliteStore::open(&dir_a.path)?;
+    let store_b = SqliteStore::open(&dir_b.path)?;
+    let mem_store = InMemoryBoardLedgerStore::new();
+
+    let proj = create_test_project(&store_a, "proj-rich")?;
+    assert_eq!(create_test_project(&store_b, "proj-rich")?, proj);
+
+    let ids = allocate_rich_board_ids(&store_a)?;
+    let link_id = AccessLinkId::new(7)?;
+    let agent_actor = BoardEventActor {
+        kind: AuthorKind::Agent,
+        label: String::from("Manager"),
+        subject: Some(String::from("manager:42")),
+        link_id: Some(link_id),
+    };
+
+    populate_rich_milestones(&store_a, &proj, &ids, link_id)?;
+    populate_rich_tasks(&store_a, &proj, &ids, link_id, &agent_actor)?;
+    populate_rich_snippets_and_comments(&store_a, &proj, &ids, link_id, &agent_actor)?;
+    populate_rich_drafts(&store_a, &proj, &ids, &agent_actor)?;
+    populate_rich_evidence_and_requests(&store_a, &proj, &ids)?;
+
+    let entries_a = store_a.read_all_entries(&proj)?;
+    assert_eq!(entries_a.len(), 13);
+
+    assert_eq!(
+        copy_project_ledger(&store_a, &store_b, &proj, 2)?,
+        entries_a.len()
+    );
+    assert_eq!(
+        copy_project_ledger(&store_a, &mem_store, &proj, 3)?,
+        entries_a.len()
+    );
+
+    let entries_b = store_b.read_all_entries(&proj)?;
+    let entries_mem = mem_store.read_all_entries(&proj)?;
+    assert_eq!(entries_b, entries_a);
+    assert_eq!(entries_mem, entries_a);
+
+    let fold_a = store_a.fold_project(&proj)?;
+    let fold_b = store_b.fold_project(&proj)?;
+    let fold_mem = mem_store.fold_project(&proj)?;
+    assert_eq!(fold_b, fold_a);
+    assert_eq!(fold_mem, fold_a);
+    assert_eq!(fold_b.to_project_board(), fold_a.to_project_board());
+    assert_eq!(fold_mem.to_project_board(), fold_a.to_project_board());
+
+    let events_a = derive_board_events_since(proj.clone(), &entries_a, BoardRowId::ZERO, 1_000)?;
+    let events_b = derive_board_events_since(proj.clone(), &entries_b, BoardRowId::ZERO, 1_000)?;
+    let events_mem = derive_board_events_since(proj, &entries_mem, BoardRowId::ZERO, 1_000)?;
+    assert_ne!(events_a.len(), 0);
+    assert_eq!(events_b, events_a);
+    assert_eq!(events_mem, events_a);
+
+    for tid in [ids.sub_a, ids.sub_b, ids.sub_c, ids.sub_d, ids.older_task] {
+        assert_eq!(fold_b.task_display_key(tid), fold_a.task_display_key(tid));
+        assert_eq!(fold_mem.task_display_key(tid), fold_a.task_display_key(tid));
+        assert_eq!(
+            fold_b.raw_subtask_number(tid),
+            fold_a.raw_subtask_number(tid)
+        );
+    }
+    assert_eq!(
+        fold_a.task_display_key(ids.sub_a).as_deref(),
+        Some(format!("#{}.1", ids.parent.as_i64()).as_str())
+    );
+    assert_eq!(fold_a.task_display_key(ids.sub_b), None);
+    assert_eq!(fold_a.raw_subtask_number(ids.sub_b), Some(2));
+    assert_eq!(
+        fold_a.task_display_key(ids.sub_d).as_deref(),
+        Some(format!("#{}.4", ids.parent.as_i64()).as_str())
+    );
+    assert_eq!(
+        fold_a.task_display_key(ids.older_task).as_deref(),
+        Some(format!("#{}.5", ids.parent.as_i64()).as_str())
+    );
+    assert_eq!(
+        fold_a.task_display_key(ids.sub_c).as_deref(),
+        Some(format!("#{}.1", ids.parent_two.as_i64()).as_str())
+    );
+
+    assert_eq!(
+        fold_b.find_comment_attachment(&CommentAttachmentId::new("att-wireframe")),
+        fold_a.find_comment_attachment(&CommentAttachmentId::new("att-wireframe"))
+    );
+    assert_eq!(
+        fold_b.pending_draft_rejections_for_conversation(ids.conv_id),
+        fold_a.pending_draft_rejections_for_conversation(ids.conv_id)
+    );
+    assert_eq!(
+        fold_b
+            .pending_draft_rejections_for_conversation(ids.conv_id)
+            .len(),
+        1
+    );
+
+    assert!(store_b.allocate_task_id()? > ids.older_task);
+    assert!(store_b.allocate_milestone_id()? > ids.m2);
+    assert!(store_b.allocate_task_relation_id()? > ids.rel_sym);
+    assert!(store_b.allocate_milestone_dependency_id()? > ids.ms_dep);
+    assert!(store_b.allocate_task_snippet_id()? > ids.snippet_id);
+    assert!(store_b.allocate_task_comment_id()? > ids.comment_reply);
+    assert!(store_b.allocate_draft_id()? > ids.draft_milestone);
+    assert!(store_b.allocate_task_evidence_id()? > ids.evidence_id);
+    assert!(store_b.allocate_task_request_id()? > ids.request_id);
+    assert!(mem_store.allocate_task_id()? > ids.older_task);
+    Ok(())
+}
+
+#[test]
+fn copy_all_project_ledgers_preserves_multi_project_state_and_sequences()
+-> Result<(), Box<dyn Error>> {
+    let dir_a = TempStoreDir::new("copy-all-a")?;
+    let dir_b = TempStoreDir::new("copy-all-b")?;
+    let store_a = SqliteStore::open(&dir_a.path)?;
+    let store_b = SqliteStore::open(&dir_b.path)?;
+    let mem_store = InMemoryBoardLedgerStore::new();
+
+    let p1 = create_test_project(&store_a, "proj-alpha")?;
+    let p2 = create_test_project(&store_a, "proj-beta")?;
+    assert_eq!(create_test_project(&store_b, "proj-alpha")?, p1);
+    assert_eq!(create_test_project(&store_b, "proj-beta")?, p2);
+
+    let t1 = store_a.allocate_task_id()?;
+    let t2 = store_a.allocate_task_id()?;
+    let t3 = store_a.allocate_task_id()?;
+
+    let entries = vec![
+        NewBoardEntry::new(
+            p1.clone(),
+            BoardEventActor::user(),
+            100,
+            task_creation_facts(t1, "Alpha parent", None, None, Some(TaskStatus::InProgress)),
+        )?,
+        NewBoardEntry::new(
+            p2.clone(),
+            BoardEventActor::user(),
+            101,
+            task_creation_facts(t2, "Beta task", None, None, Some(TaskStatus::Ready)),
+        )?,
+        NewBoardEntry::new(
+            p1.clone(),
+            BoardEventActor::user(),
+            102,
+            task_creation_facts(t3, "Alpha child", Some(t1), None, None),
+        )?,
+    ];
+    append_all(&store_a, &entries)?;
+
+    assert_eq!(copy_all_project_ledgers(&store_a, &store_b, 2)?, 3);
+    assert_eq!(copy_all_project_ledgers(&store_a, &mem_store, 2)?, 3);
+
+    for pid in [&p1, &p2] {
+        let src_fold = store_a.fold_project(pid)?;
+        let dst_fold = store_b.fold_project(pid)?;
+        let mem_fold = mem_store.fold_project(pid)?;
+        let src_board = src_fold.to_project_board();
+        let dst_board = dst_fold.to_project_board();
+        let mem_board = mem_fold.to_project_board();
+        assert_eq!(dst_board, mem_board);
+        assert_eq!(dst_board.milestones, src_board.milestones);
+        assert_eq!(dst_board.tasks, src_board.tasks);
+        assert_eq!(dst_board.task_relations, src_board.task_relations);
+        assert_eq!(
+            dst_board.milestone_dependencies,
+            src_board.milestone_dependencies
+        );
+        assert_eq!(dst_board.task_snippets, src_board.task_snippets);
+        assert_eq!(dst_board.drafts, src_board.drafts);
+        assert_eq!(dst_board.comments, src_board.comments);
+        assert_eq!(dst_board.evidence, src_board.evidence);
+        assert_eq!(dst_board.requests, src_board.requests);
+    }
+    assert_eq!(
+        store_b.fold_project(&p1)?.task_display_key(t3),
+        store_a.fold_project(&p1)?.task_display_key(t3)
+    );
+    assert!(store_b.allocate_task_id()? > t3);
+    assert!(mem_store.allocate_task_id()? > t3);
+    Ok(())
+}
+
+#[test]
+fn persistence_across_reopen_preserves_sequences_and_folded_state() -> Result<(), Box<dyn Error>> {
+    let dir = TempStoreDir::new("reopen")?;
+    let proj_keep;
+    let t1;
+    let allocated_before: Vec<(BoardEntityKind, i64)>;
+    let board_before;
+
+    {
+        let store = SqliteStore::open(&dir.path)?;
+        proj_keep = create_test_project(&store, "proj-keep")?;
+        let proj_drop = create_test_project(&store, "proj-drop")?;
+
+        t1 = store.allocate_task_id()?;
+        let t2 = store.allocate_task_id()?;
+        let t_drop = store.allocate_task_id()?;
+
+        let entries = vec![
+            NewBoardEntry::new(
+                proj_keep.clone(),
+                BoardEventActor::user(),
+                500,
+                task_creation_facts(
+                    t1,
+                    "Persistent parent",
+                    None,
+                    None,
+                    Some(TaskStatus::InProgress),
+                ),
+            )?,
+            NewBoardEntry::new(
+                proj_keep.clone(),
+                BoardEventActor::user(),
+                501,
+                task_creation_facts(t2, "Persistent child", Some(t1), None, None),
+            )?,
+            NewBoardEntry::new(
+                proj_drop.clone(),
+                BoardEventActor::user(),
+                502,
+                task_creation_facts(t_drop, "Ephemeral", None, None, Some(TaskStatus::Recorded)),
+            )?,
+            NewBoardEntry::new(
+                proj_keep.clone(),
+                BoardEventActor::user(),
+                503,
+                vec![BoardFact::TaskDeleted {
+                    task_id: t2,
+                    deleted: true,
+                }],
+            )?,
+        ];
+        append_all(&store, &entries)?;
+        assert!(store.delete_project(&proj_drop)?);
+
+        let mut pairs = Vec::new();
+        for &kind in BoardEntityKind::ALL {
+            pairs.push((kind, store.allocate_entity_id(kind)?));
+        }
+        allocated_before = pairs;
+        board_before = store.fold_project(&proj_keep)?.to_project_board();
+    }
+
+    let reopened = SqliteStore::open(&dir.path)?;
+    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(46));
+    assert_eq!(
+        reopened.fold_project(&proj_keep)?.to_project_board(),
+        board_before
+    );
+    assert_eq!(
+        reopened.find_entity_project(BoardEntityKind::Task, t1.as_i64())?,
+        Some(proj_keep)
+    );
+    for (kind, prev_id) in allocated_before {
+        assert_eq!(reopened.allocate_entity_id(kind)?, prev_id + 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn optimistic_concurrency_conflict_and_commit_with_fold_retries() -> Result<(), Box<dyn Error>> {
+    let dir = TempStoreDir::new("cas")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let proj = create_test_project(&store, "proj-cas")?;
+
+    let t1 = store.allocate_task_id()?;
+    let t2 = store.allocate_task_id()?;
+    let t3 = store.allocate_task_id()?;
+
+    let first = NewBoardEntry::new(
+        proj.clone(),
+        BoardEventActor::user(),
+        1_000,
+        task_creation_facts(t1, "First", None, None, Some(TaskStatus::Recorded)),
+    )?;
+    let committed = match store.append_entry(&first, Some(BoardRowId::ZERO))? {
+        BoardLedgerAppendResult::Appended(entry) => entry,
+        BoardLedgerAppendResult::Conflict { .. } => return Err("expected initial append".into()),
+    };
+    assert_eq!(committed.row_id, BoardRowId::new(1));
+
+    assert_eq!(
+        store.append_entry(&first, Some(BoardRowId::ZERO))?,
+        BoardLedgerAppendResult::Conflict {
+            current_latest_row_id: committed.row_id,
+        }
+    );
+
+    let noop = store.commit_with_fold::<_, BoardRuleError, _>(&proj, 2, |_, _| {
+        Ok(BoardLedgerPlannedWrite::NoOp(99usize))
+    })?;
+    assert!(noop.entry.is_none());
+    assert_eq!(noop.output, 99);
+
+    let attempts = AtomicUsize::new(0);
+    let retried = store.commit_with_fold::<_, BoardRuleError, _>(&proj, 3, |fold, s| {
+        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+        if attempt == 0 {
+            let racer = NewBoardEntry::new(
+                proj.clone(),
+                BoardEventActor::user(),
+                1_001,
+                task_creation_facts(t2, "Racer", None, None, Some(TaskStatus::Ready)),
+            )
+            .map_err(|_| BoardRuleError::TaskNotFound { id: t2 })?;
+            assert!(matches!(
+                s.append_entry(&racer, None),
+                Ok(BoardLedgerAppendResult::Appended(_))
+            ));
+            assert!(fold.latest_row_id() < s.latest_row_id(&proj).unwrap_or(BoardRowId::ZERO));
+        }
+        let mine = NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            1_002,
+            task_creation_facts(t3, "Winner", None, None, Some(TaskStatus::Ready)),
+        )
+        .map_err(|_| BoardRuleError::TaskNotFound { id: t3 })?;
+        Ok(BoardLedgerPlannedWrite::Append {
+            entry: mine,
+            output: attempt,
+        })
+    })?;
+    assert_eq!(retried.output, 1);
+    assert!(retried.entry.is_some());
+    assert_eq!(retried.fold.visible_tasks().len(), 3);
+    assert_commit_retry_limit_exceeded(&store, &proj, t1);
+    Ok(())
+}
+
+fn assert_commit_retry_limit_exceeded(store: &SqliteStore, proj: &ProjectId, t1: TaskId) {
+    let exhausted = store.commit_with_fold::<_, BoardRuleError, _>(proj, 1, |_, s| {
+        let racer_id = s
+            .allocate_task_id()
+            .map_err(|_| BoardRuleError::TaskNotFound { id: t1 })?;
+        let racer = NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            1_003,
+            task_creation_facts(
+                racer_id,
+                "Always races",
+                None,
+                None,
+                Some(TaskStatus::Ready),
+            ),
+        )
+        .map_err(|_| BoardRuleError::TaskNotFound { id: racer_id })?;
+        assert!(matches!(
+            s.append_entry(&racer, None),
+            Ok(BoardLedgerAppendResult::Appended(_))
+        ));
+        let blocked = NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            1_004,
+            vec![BoardFact::TaskTitle {
+                task_id: t1,
+                title: String::from("Never lands"),
+            }],
+        )
+        .map_err(|_| BoardRuleError::TaskNotFound { id: t1 })?;
+        Ok(BoardLedgerPlannedWrite::Append {
+            entry: blocked,
+            output: (),
+        })
+    });
+    assert!(matches!(
+        exhausted,
+        Err(BoardLedgerCommitError::RetryLimitExceeded { attempts: 1 })
+    ));
+}
+
+#[test]
+fn multi_project_isolation_ownership_and_cascade_delete() -> Result<(), Box<dyn Error>> {
+    let dir = TempStoreDir::new("isolation")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let p1 = create_test_project(&store, "proj-one")?;
+    let p2 = create_test_project(&store, "proj-two")?;
+    assert_eq!(
+        create_test_project(&store, "proj-empty")?,
+        ProjectId::new("proj-empty")
+    );
+
+    let m1 = store.allocate_milestone_id()?;
+    let t1 = store.allocate_task_id()?;
+    let t2 = store.allocate_task_id()?;
+
+    let r1 = append_unconditional(
+        &store,
+        &NewBoardEntry::new(
+            p1.clone(),
+            BoardEventActor::user(),
+            100,
+            vec![BoardFact::MilestoneTitle {
+                milestone_id: m1,
+                title: String::from("P1 Milestone"),
+            }],
+        )?,
+    )?;
+    let r2 = append_unconditional(
+        &store,
+        &NewBoardEntry::new(
+            p2.clone(),
+            BoardEventActor::user(),
+            101,
+            task_creation_facts(t2, "P2 Task", None, None, Some(TaskStatus::Ready)),
+        )?,
+    )?;
+    let r3 = append_unconditional(
+        &store,
+        &NewBoardEntry::new(
+            p1.clone(),
+            BoardEventActor::user(),
+            102,
+            task_creation_facts(t1, "P1 Task", None, Some(m1), Some(TaskStatus::Recorded)),
+        )?,
+    )?;
+
+    assert_eq!(store.list_project_ids()?, vec![p1.clone(), p2.clone()]);
+    assert_eq!(store.latest_row_id(&p1)?, r3);
+    assert_eq!(store.latest_row_id(&p2)?, r2);
+    assert!(r1 < r2 && r2 < r3);
+
+    assert_eq!(store.read_all_entries(&p1)?.len(), 2);
+    assert_eq!(store.read_all_entries(&p2)?.len(), 1);
+    assert_eq!(
+        store.find_entity_project(BoardEntityKind::Milestone, m1.as_i64())?,
+        Some(p1.clone())
+    );
+    assert_eq!(
+        store.find_entity_project(BoardEntityKind::Task, t2.as_i64())?,
+        Some(p2.clone())
+    );
+    assert_eq!(
+        store.find_entity_project(BoardEntityKind::Task, 999_999)?,
+        None
+    );
+
+    let hijack = NewBoardEntry::new(
+        p2.clone(),
+        BoardEventActor::user(),
+        103,
+        vec![BoardFact::MilestoneTitle {
+            milestone_id: m1,
+            title: String::from("Hijacked"),
+        }],
+    )?;
+    assert!(matches!(
+        store.append_entry(&hijack, None),
+        Err(StoreError::BoardLedger(
+            BoardLedgerStoreError::EntityProjectConflict {
+                kind: BoardEntityKind::Milestone,
+                entity_id,
+                existing,
+                incoming,
+            }
+        )) if entity_id == m1.as_i64() && existing == p1 && incoming == p2
+    ));
+
+    assert!(store.delete_project(&p1)?);
+    assert_eq!(store.list_project_ids()?, vec![p2.clone()]);
+    assert_eq!(store.latest_row_id(&p1)?, BoardRowId::ZERO);
+    assert_eq!(
+        store.find_entity_project(BoardEntityKind::Milestone, m1.as_i64())?,
+        None
+    );
+    assert_eq!(store.fold_project(&p2)?.visible_tasks().len(), 1);
+    assert!(store.allocate_task_id()? > t2);
+    assert!(store.allocate_milestone_id()? > m1);
+    Ok(())
+}
+
+#[test]
+fn incremental_cursor_pagination_and_sync_fold() -> Result<(), Box<dyn Error>> {
+    let dir = TempStoreDir::new("cursor")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let proj = create_test_project(&store, "proj-cursor")?;
+    let task_id = store.allocate_task_id()?;
+
+    let r1 = append_unconditional(
+        &store,
+        &NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            10,
+            task_creation_facts(task_id, "V1", None, None, Some(TaskStatus::Recorded)),
+        )?,
+    )?;
+    let r2 = append_unconditional(
+        &store,
+        &NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            20,
+            vec![BoardFact::TaskTitle {
+                task_id,
+                title: String::from("V2"),
+            }],
+        )?,
+    )?;
+    let r3 = append_unconditional(
+        &store,
+        &NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            30,
+            vec![BoardFact::TaskTitle {
+                task_id,
+                title: String::from("V3"),
+            }],
+        )?,
+    )?;
+    let r4 = append_unconditional(
+        &store,
+        &NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            40,
+            vec![BoardFact::TaskTitle {
+                task_id,
+                title: String::from("V4"),
+            }],
+        )?,
+    )?;
+
+    assert_eq!(
+        store.read_entries(&proj, BoardRowId::ZERO, Some(0))?,
+        Vec::new()
+    );
+
+    let page1 = store.read_entries(&proj, BoardRowId::ZERO, Some(2))?;
+    assert_eq!(
+        page1.iter().map(|e| e.row_id).collect::<Vec<_>>(),
+        vec![r1, r2]
+    );
+
+    let page2 = store.read_entries(&proj, r2, Some(2))?;
+    assert_eq!(
+        page2.iter().map(|e| e.row_id).collect::<Vec<_>>(),
+        vec![r3, r4]
+    );
+
+    assert_eq!(store.read_entries(&proj, r4, None)?, Vec::new());
+    assert_eq!(
+        store.read_entries(&proj, BoardRowId::new(r4.as_i64() + 10), None)?,
+        Vec::new()
+    );
+
+    let mut fold = BoardFold::new(proj.clone());
+    for entry in &page1 {
+        fold.apply_entry(entry)?;
+    }
+    assert_eq!(
+        fold.visible_task(task_id).map(|t| t.title),
+        Some(String::from("V2"))
+    );
+    assert_eq!(store.sync_fold(&mut fold)?, 2);
+    assert_eq!(fold, store.fold_project(&proj)?);
+    assert_eq!(
+        fold.visible_task(task_id).map(|t| t.title),
+        Some(String::from("V4"))
+    );
+    Ok(())
+}
+
+fn read_milestone_fact_storage_snapshot(
+    store: &SqliteStore,
+    set_row: BoardRowId,
+    untouched_row: BoardRowId,
+    cleared_row: BoardRowId,
+) -> Result<(Option<i64>, i64, Option<i64>), StoreError> {
+    store.with_connection(move |conn| {
+        let set_val: Option<i64> = conn
+            .query_row(
+                "SELECT milestone_id FROM board_fact_task_milestone WHERE entry_row_id = ?1;",
+                params![set_row.as_i64()],
+                |row| row.get(0),
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "test read set milestone",
+                source,
+            })?;
+        let untouched_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM board_fact_task_milestone WHERE entry_row_id = ?1;",
+                params![untouched_row.as_i64()],
+                |row| row.get(0),
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "test count untouched milestone",
+                source,
+            })?;
+        let cleared_val: Option<i64> = conn
+            .query_row(
+                "SELECT milestone_id FROM board_fact_task_milestone WHERE entry_row_id = ?1;",
+                params![cleared_row.as_i64()],
+                |row| row.get(0),
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "test read cleared milestone",
+                source,
+            })?;
+        Ok((set_val, untouched_count, cleared_val))
+    })
+}
+
+#[test]
+fn migration_v46_upgrades_from_v45_and_validates_inputs() -> Result<(), Box<dyn Error>> {
+    let dir = TempStoreDir::new("v46-upgrade")?;
+    {
+        let db_path = dir.path.join(crate::DATABASE_FILENAME);
+        let mut connection = Connection::open(&db_path)?;
+        configure_connection(&connection)?;
+        let registry = build_permission_registry()?;
+        let pre_v46: Vec<Migration> = migrations::MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.version < SchemaVersion::new(46))
+            .collect();
+        apply_migrations(&mut connection, &pre_v46, &registry)?;
+    }
+
+    let store = SqliteStore::open(&dir.path)?;
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(46));
+
+    let orphan = NewBoardEntry::new(
+        ProjectId::new("does-not-exist"),
+        BoardEventActor::user(),
+        10,
+        vec![BoardFact::TaskTitle {
+            task_id: TaskId::new(1),
+            title: String::from("Orphan"),
+        }],
+    )?;
+    assert!(matches!(
+        store.append_entry(&orphan, None),
+        Err(StoreError::ProjectNotFound { .. })
+    ));
+
+    let proj = create_test_project(&store, "proj-empty-facts")?;
+    let empty_entry = NewBoardEntry {
+        project_id: proj,
+        actor: BoardEventActor::user(),
+        created_at: 10,
+        facts: Vec::new(),
+    };
+    assert!(matches!(
+        store.append_entry(&empty_entry, None),
+        Err(StoreError::BoardLedger(BoardLedgerStoreError::EmptyFacts))
+    ));
+    Ok(())
+}
+
+#[test]
+fn unset_vs_clear_storage_and_change_feed_signals() -> Result<(), Box<dyn Error>> {
+    let dir = TempStoreDir::new("sparse-change-feed")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let proj = create_test_project(&store, "proj-sparse")?;
+
+    let m1 = store.allocate_milestone_id()?;
+    let t1 = store.allocate_task_id()?;
+    let consumer = store.change_log().consumer();
+
+    let set_row = append_unconditional(
+        &store,
+        &NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            100,
+            vec![
+                BoardFact::MilestoneTitle {
+                    milestone_id: m1,
+                    title: String::from("M1"),
+                },
+                BoardFact::TaskTitle {
+                    task_id: t1,
+                    title: String::from("T1"),
+                },
+                BoardFact::TaskMilestone {
+                    task_id: t1,
+                    milestone_id: Some(m1),
+                },
+            ],
+        )?,
+    )?;
+    let untouched_row = append_unconditional(
+        &store,
+        &NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            200,
+            vec![BoardFact::TaskTitle {
+                task_id: t1,
+                title: String::from("T1 renamed"),
+            }],
+        )?,
+    )?;
+    let cleared_row = append_unconditional(
+        &store,
+        &NewBoardEntry::new(
+            proj.clone(),
+            BoardEventActor::user(),
+            300,
+            vec![BoardFact::TaskMilestone {
+                task_id: t1,
+                milestone_id: None,
+            }],
+        )?,
+    )?;
+
+    let (set_val, untouched_count, cleared_val) =
+        read_milestone_fact_storage_snapshot(&store, set_row, untouched_row, cleared_row)?;
+    assert_eq!(set_val, Some(m1.as_i64()));
+    assert_eq!(untouched_count, 0);
+    assert_eq!(cleared_val, None);
+
+    let changes = consumer.drain();
+    assert!(changes.iter().any(|c| c.table == "board_entries"));
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.table == "board_fact_task_milestone")
+    );
+    let signals = store.resolve_table_change_signals(changes)?;
+    assert_eq!(
+        signals,
+        vec![ChangeSignal::for_project(ChangeTopic::Board, proj)]
+    );
+
+    assert_eq!(
+        TableChange {
+            action: RowAction::Insert,
+            table: String::from("board_entries"),
+            rowid: 1,
+        }
+        .topic(),
+        Some(ChangeTopic::Board)
+    );
+    assert_eq!(
+        TableChange {
+            action: RowAction::Insert,
+            table: String::from("board_fact_task_parent"),
+            rowid: 1,
+        }
+        .topic(),
+        Some(ChangeTopic::Board)
+    );
+    assert_eq!(
+        TableChange {
+            action: RowAction::Update,
+            table: String::from("board_entity_sequences"),
+            rowid: 1,
+        }
+        .topic(),
+        None
+    );
+    Ok(())
+}

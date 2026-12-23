@@ -289,6 +289,13 @@ fn board_table_project_id_sql(table: &str) -> Option<&'static str> {
         "task_snippets" => "SELECT project_id FROM task_snippets WHERE rowid = ?1;",
         "board_drafts" => "SELECT project_id FROM board_drafts WHERE rowid = ?1;",
         "board_events" => "SELECT project_id FROM board_events WHERE rowid = ?1;",
+        "board_entries" => "SELECT project_id FROM board_entries WHERE rowid = ?1;",
+        "board_entry_facts" => {
+            "SELECT e.project_id
+             FROM board_entry_facts AS f
+             JOIN board_entries AS e ON e.row_id = f.entry_row_id
+             WHERE f.rowid = ?1;"
+        }
         "task_comments" => {
             "SELECT t.project_id
              FROM task_comments AS c

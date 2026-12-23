@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod error;
+mod fact_kind;
+mod read;
+#[cfg(test)]
+mod tests;
+mod write;
+
+use beamshift_core::board_ledger::{
+    BoardEntityIdAllocator, BoardEntityKind, BoardEntry, BoardLedgerAppendResult, BoardLedgerStore,
+    BoardRowId, NewBoardEntry,
+};
+use beamshift_core::project::ProjectId;
+
+pub use error::BoardLedgerStoreError;
+
+use crate::{SqliteStore, StoreError};
+
+impl BoardEntityIdAllocator for SqliteStore {
+    type Error = StoreError;
+
+    fn allocate_entity_id(&self, kind: BoardEntityKind) -> Result<i64, Self::Error> {
+        self.transact_immediate(move |tx| write::allocate_entity_id_in_tx(tx, kind))
+    }
+}
+
+impl BoardLedgerStore for SqliteStore {
+    fn list_project_ids(&self) -> Result<Vec<ProjectId>, Self::Error> {
+        self.with_connection(|connection| read::query_project_ids(connection))
+    }
+
+    fn latest_row_id(&self, project_id: &ProjectId) -> Result<BoardRowId, Self::Error> {
+        let project_id = project_id.clone();
+        self.with_connection(move |connection| read::query_latest_row_id(connection, &project_id))
+    }
+
+    fn read_entries(
+        &self,
+        project_id: &ProjectId,
+        after_row_id: BoardRowId,
+        limit: Option<usize>,
+    ) -> Result<Vec<BoardEntry>, Self::Error> {
+        let project_id = project_id.clone();
+        self.transact(move |tx| read::read_entries_in_tx(tx, &project_id, after_row_id, limit))
+    }
+
+    fn append_entry(
+        &self,
+        entry: &NewBoardEntry,
+        expected_latest_row_id: Option<BoardRowId>,
+    ) -> Result<BoardLedgerAppendResult, Self::Error> {
+        let entry = entry.clone();
+        self.transact_immediate(move |tx| {
+            write::append_entry_in_tx(tx, &entry, expected_latest_row_id)
+        })
+    }
+
+    fn find_entity_project(
+        &self,
+        kind: BoardEntityKind,
+        entity_id: i64,
+    ) -> Result<Option<ProjectId>, Self::Error> {
+        self.with_connection(move |connection| {
+            read::query_entity_project(connection, kind, entity_id)
+        })
+    }
+}

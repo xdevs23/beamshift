@@ -86,6 +86,7 @@ impl SchedulesApiError {
             | StoreError::CommentAttachmentSizeOverflow { .. }
             | StoreError::BoardLink(_)
             | StoreError::BoardTransition(_)
+            | StoreError::BoardLedger(_)
             | StoreError::HostCommand(_)
             | StoreError::RandomSource { .. }
             | StoreError::Writer(_)

@@ -1614,6 +1614,11 @@ font.save(sys.argv[2])
           '';
           buildPhase = ''
             runHook preBuild
+            export HOME="$TMPDIR/home"
+            export XDG_DATA_HOME="$TMPDIR/xdg-data"
+            export XDG_STATE_HOME="$TMPDIR/xdg-state"
+            export XDG_CONFIG_HOME="$TMPDIR/xdg-config"
+            mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME"
             cargo test --offline --frozen --workspace --exclude beamshift-web
             runHook postBuild
           '';

@@ -28,7 +28,6 @@ use crate::worktrees_api;
 pub(crate) struct ResolvedGitTarget {
     pub(crate) repo_dir: PathBuf,
     pub(crate) is_primary_worktree: bool,
-    pub(crate) display_path: String,
 }
 
 pub fn routes() -> Router<Arc<ServerContext>> {
@@ -61,12 +60,8 @@ pub async fn get_status(
             &pid,
             query.worktree_id.as_deref(),
         )?;
-        session_git::read_status(
-            &target.repo_dir,
-            target.is_primary_worktree,
-            target.display_path,
-        )
-        .map_err(|err| map_session_git_error(&err))
+        session_git::read_status(&target.repo_dir, target.is_primary_worktree)
+            .map_err(|err| map_session_git_error(&err))
     })
     .await
     .map_err(|err| {
@@ -157,12 +152,7 @@ async fn run_sync_endpoint(
         )?;
         sync_locks
             .with_lock(&target.repo_dir, || {
-                session_git::run_sync(
-                    &target.repo_dir,
-                    action,
-                    target.is_primary_worktree,
-                    target.display_path.clone(),
-                )
+                session_git::run_sync(&target.repo_dir, action, target.is_primary_worktree)
             })
             .map_err(|err| map_session_git_error(&err))
     })
@@ -232,7 +222,6 @@ pub(crate) fn resolve_target_repo_dir(
             Ok(ResolvedGitTarget {
                 repo_dir: trusted,
                 is_primary_worktree: worktree.is_primary,
-                display_path: worktree.path,
             })
         }
         ProjectSourceKind::Local => {
@@ -252,7 +241,6 @@ pub(crate) fn resolve_target_repo_dir(
             Ok(ResolvedGitTarget {
                 repo_dir: root,
                 is_primary_worktree: false,
-                display_path: project.root_path,
             })
         }
     }

@@ -187,30 +187,20 @@ fn init_repo(dir: &Path, branch: &str) -> Result<(), TestError> {
     run_git(dir, &["init", "-b", branch])
 }
 
-fn display_of(dir: &Path) -> String {
-    dir.to_string_lossy().into_owned()
-}
-
 #[test]
 fn non_git_directory_returns_non_git_status_and_rejects_sync() -> Result<(), TestError> {
     let dir = TempDir::new("beamshift-session-git-plain")?;
     fs::write(dir.path.join("notes.txt"), "hello\n")?;
 
-    let status = read_status(&dir.path, false, display_of(&dir.path))?;
+    let status = read_status(&dir.path, false)?;
     assert!(!status.is_git_repo());
     assert_eq!(status.repo, GitRepoStatus::NotGitRepo);
-    assert_eq!(status.repo_path_display, display_of(&dir.path));
 
     let encoded = serde_json::to_string(&status)?;
     let decoded: GitStatusResponse = serde_json::from_str(&encoded)?;
     assert_eq!(decoded, status);
 
-    let fetch_err = run_sync(
-        &dir.path,
-        GitSyncAction::Fetch,
-        false,
-        display_of(&dir.path),
-    );
+    let fetch_err = run_sync(&dir.path, GitSyncAction::Fetch, false);
     assert!(matches!(fetch_err, Err(SessionGitError::NotAGitRepo)));
     Ok(())
 }
@@ -223,7 +213,7 @@ fn unborn_repo_reports_unborn_head_and_diffs_staged_files() -> Result<(), TestEr
     fs::write(dir.path.join("draft.txt"), "wip\n")?;
     run_git(&dir.path, &["add", "hello.rs"])?;
 
-    let status = read_status(&dir.path, true, display_of(&dir.path))?;
+    let status = read_status(&dir.path, true)?;
     assert!(status.is_git_repo());
     assert!(status.is_primary_worktree);
     let repo = status
@@ -264,7 +254,7 @@ fn detached_head_reports_oid_and_blocks_pull_and_push() -> Result<(), TestError>
     let oid = git_output(&dir.path, &["rev-parse", "HEAD"])?;
     run_git(&dir.path, &["checkout", "--detach", &oid])?;
 
-    let status = read_status(&dir.path, false, display_of(&dir.path))?;
+    let status = read_status(&dir.path, false)?;
     let repo = status
         .as_repo()
         .ok_or(TestError::Assertion("expected git repo snapshot"))?;
@@ -277,13 +267,13 @@ fn detached_head_reports_oid_and_blocks_pull_and_push() -> Result<(), TestError>
     assert!(repo.has_remote);
 
     assert!(matches!(
-        run_sync(&dir.path, GitSyncAction::Pull, false, display_of(&dir.path)),
+        run_sync(&dir.path, GitSyncAction::Pull, false),
         Err(SessionGitError::DetachedHead {
             action: GitSyncAction::Pull
         })
     ));
     assert!(matches!(
-        run_sync(&dir.path, GitSyncAction::Push, false, display_of(&dir.path)),
+        run_sync(&dir.path, GitSyncAction::Push, false),
         Err(SessionGitError::DetachedHead {
             action: GitSyncAction::Push
         })
@@ -320,7 +310,7 @@ fn handles_staged_unstaged_untracked_spaces_binary_and_symlink_rejection() -> Re
     fs::write(dir.path.join("raw.bin"), [0_u8, 255, 1, 2])?;
     symlink(&secret_file, dir.path.join("escape-link.txt"))?;
 
-    let status = read_status(&dir.path, false, display_of(&dir.path))?;
+    let status = read_status(&dir.path, false)?;
     let repo = status
         .as_repo()
         .ok_or(TestError::Assertion("expected git repo snapshot"))?;
@@ -421,7 +411,7 @@ fn handles_staged_renames_with_old_path_and_three_token_numstat() -> Result<(), 
     )?;
     run_git(&dir.path, &["add", "new_name.txt"])?;
 
-    let status = read_status(&dir.path, false, display_of(&dir.path))?;
+    let status = read_status(&dir.path, false)?;
     let repo = status
         .as_repo()
         .ok_or(TestError::Assertion("expected git repo snapshot"))?;
@@ -441,8 +431,13 @@ fn handles_staged_renames_with_old_path_and_three_token_numstat() -> Result<(), 
     )?;
     assert_eq!(rename_diff.additions, 1);
     assert_eq!(rename_diff.deletions, 1);
-    assert!(rename_diff.raw_diff.contains("rename from old_name.txt"));
-    assert!(rename_diff.raw_diff.contains("rename to new_name.txt"));
+    assert!(
+        rename_diff
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.content == "line 3 edited")
+    );
     Ok(())
 }
 
@@ -464,7 +459,7 @@ fn handles_unmerged_entries_and_combined_conflict_diff() -> Result<(), TestError
 
     run_git_expect_conflict(&dir.path, &["merge", "feature"])?;
 
-    let status = read_status(&dir.path, false, display_of(&dir.path))?;
+    let status = read_status(&dir.path, false)?;
     let repo = status
         .as_repo()
         .ok_or(TestError::Assertion("expected git repo snapshot"))?;
@@ -513,7 +508,20 @@ fn handles_literal_pathspecs_and_leading_dash_filenames() -> Result<(), TestErro
     let glob_diff = read_file_diff(&dir.path, glob_name, None, GitFileGroupWire::Unstaged)?;
     assert_eq!(glob_diff.additions, 1);
     assert_eq!(glob_diff.deletions, 0);
-    assert!(!glob_diff.raw_diff.contains("globA1X.txt"));
+    assert!(
+        glob_diff
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.content == "glob changed")
+    );
+    assert!(
+        !glob_diff
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.content == "changed too")
+    );
 
     let untracked_dash = read_file_diff(
         &dir.path,
@@ -614,12 +622,7 @@ fn setup_synced_clone_pair() -> Result<SyncedClonePair, TestError> {
     run_git(&clone_a.path, &["add", "app.txt"])?;
     run_git(&clone_a.path, &["commit", "-m", "v1"])?;
 
-    let no_upstream_push = run_sync(
-        &clone_a.path,
-        GitSyncAction::Push,
-        false,
-        display_of(&clone_a.path),
-    );
+    let no_upstream_push = run_sync(&clone_a.path, GitSyncAction::Push, false);
     assert!(matches!(
         no_upstream_push,
         Err(SessionGitError::NoUpstream {
@@ -647,19 +650,14 @@ fn real_bare_remote_fetch_pull_push_and_non_ff_failure() -> Result<(), TestError
     run_git(&clone_a.path, &["add", "app.txt"])?;
     run_git(&clone_a.path, &["commit", "-m", "v2"])?;
 
-    let status_before_push = read_status(&clone_a.path, false, display_of(&clone_a.path))?;
+    let status_before_push = read_status(&clone_a.path, false)?;
     let repo_before_push = status_before_push
         .as_repo()
         .ok_or(TestError::Assertion("expected git repo snapshot"))?;
     assert_eq!(repo_before_push.head.ahead(), 1);
     assert_eq!(repo_before_push.head.behind(), 0);
 
-    let push_res = run_sync(
-        &clone_a.path,
-        GitSyncAction::Push,
-        false,
-        display_of(&clone_a.path),
-    )?;
+    let push_res = run_sync(&clone_a.path, GitSyncAction::Push, false)?;
     assert_eq!(push_res.action, GitSyncActionWire::Push);
     assert_eq!(push_res.message, "Pushed 1 commit to origin/main");
     assert!(push_res.detail.is_some());
@@ -673,12 +671,7 @@ fn real_bare_remote_fetch_pull_push_and_non_ff_failure() -> Result<(), TestError
         0
     );
 
-    let fetch_res = run_sync(
-        &clone_b.path,
-        GitSyncAction::Fetch,
-        false,
-        display_of(&clone_b.path),
-    )?;
+    let fetch_res = run_sync(&clone_b.path, GitSyncAction::Fetch, false)?;
     assert_eq!(fetch_res.action, GitSyncActionWire::Fetch);
     assert_eq!(fetch_res.message, "Fetched origin/main");
     let after_fetch_repo = fetch_res
@@ -688,12 +681,7 @@ fn real_bare_remote_fetch_pull_push_and_non_ff_failure() -> Result<(), TestError
     assert_eq!(after_fetch_repo.head.behind(), 1);
     assert_eq!(after_fetch_repo.head.ahead(), 0);
 
-    let pull_res = run_sync(
-        &clone_b.path,
-        GitSyncAction::Pull,
-        false,
-        display_of(&clone_b.path),
-    )?;
+    let pull_res = run_sync(&clone_b.path, GitSyncAction::Pull, false)?;
     assert_eq!(pull_res.action, GitSyncActionWire::Pull);
     assert_eq!(pull_res.message, "Pulled 1 commit from origin/main");
     assert_eq!(
@@ -707,12 +695,7 @@ fn real_bare_remote_fetch_pull_push_and_non_ff_failure() -> Result<(), TestError
     );
     assert_eq!(fs::read_to_string(clone_b.path.join("app.txt"))?, "v2\n");
 
-    let noop_pull = run_sync(
-        &clone_b.path,
-        GitSyncAction::Pull,
-        false,
-        display_of(&clone_b.path),
-    )?;
+    let noop_pull = run_sync(&clone_b.path, GitSyncAction::Pull, false)?;
     assert_eq!(noop_pull.message, "Already up to date");
     assert_eq!(
         noop_pull.detail.as_deref(),
@@ -731,24 +714,14 @@ fn real_bare_remote_rejects_non_fast_forward_pull() -> Result<(), TestError> {
     fs::write(clone_a.path.join("a.txt"), "from a\n")?;
     run_git(&clone_a.path, &["add", "a.txt"])?;
     run_git(&clone_a.path, &["commit", "-m", "diverge a"])?;
-    let diverge_push = run_sync(
-        &clone_a.path,
-        GitSyncAction::Push,
-        false,
-        display_of(&clone_a.path),
-    )?;
+    let diverge_push = run_sync(&clone_a.path, GitSyncAction::Push, false)?;
     assert_eq!(diverge_push.message, "Pushed 1 commit to origin/main");
 
     fs::write(clone_b.path.join("b.txt"), "from b\n")?;
     run_git(&clone_b.path, &["add", "b.txt"])?;
     run_git(&clone_b.path, &["commit", "-m", "diverge b"])?;
 
-    let non_ff_pull = run_sync(
-        &clone_b.path,
-        GitSyncAction::Pull,
-        false,
-        display_of(&clone_b.path),
-    );
+    let non_ff_pull = run_sync(&clone_b.path, GitSyncAction::Pull, false);
     assert!(matches!(
         non_ff_pull,
         Err(SessionGitError::GitCommandFailed {
@@ -756,7 +729,7 @@ fn real_bare_remote_rejects_non_fast_forward_pull() -> Result<(), TestError> {
             ..
         })
     ));
-    let after_failed_pull = read_status(&clone_b.path, false, display_of(&clone_b.path))?;
+    let after_failed_pull = read_status(&clone_b.path, false)?;
     let failed_repo = after_failed_pull
         .as_repo()
         .ok_or(TestError::Assertion("expected repo"))?;
@@ -1193,12 +1166,7 @@ fn isolates_diff_suppress_blank_empty_and_uses_explicit_push_refspec() -> Result
     run_git(&repo.path, &["commit", "-am", "other 2"])?;
 
     run_git(&repo.path, &["checkout", "main"])?;
-    let push_res = run_sync(
-        &repo.path,
-        GitSyncAction::Push,
-        false,
-        display_of(&repo.path),
-    )?;
+    let push_res = run_sync(&repo.path, GitSyncAction::Push, false)?;
     assert_eq!(push_res.action, GitSyncActionWire::Push);
     assert_eq!(
         push_res
@@ -1228,7 +1196,7 @@ fn handles_bare_repo_dubious_ownership_and_nested_git_repo_gracefully() -> Resul
     let bare = TempDir::new("beamshift-session-git-bare-status")?;
     run_git(&bare.path, &["init", "--bare", "-b", "main"])?;
 
-    let bare_status = read_status(&bare.path, false, display_of(&bare.path))?;
+    let bare_status = read_status(&bare.path, false)?;
     assert!(!bare_status.is_git_repo());
     assert_eq!(bare_status.repo, GitRepoStatus::NotGitRepo);
 
@@ -1253,7 +1221,7 @@ fn handles_bare_repo_dubious_ownership_and_nested_git_repo_gracefully() -> Resul
     init_repo(&nested, "main")?;
     fs::write(nested.join("inner.txt"), "inner\n")?;
 
-    let status = read_status(&outer.path, false, display_of(&outer.path))?;
+    let status = read_status(&outer.path, false)?;
     let repo = status
         .as_repo()
         .ok_or(TestError::Assertion("expected outer repo snapshot"))?;

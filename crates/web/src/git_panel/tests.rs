@@ -54,7 +54,6 @@ fn clean_repo_snapshot() -> GitRepoSnapshot {
 
 fn clean_git_status() -> GitStatusResponse {
     GitStatusResponse {
-        repo_path_display: String::from("/home/user/repo"),
         is_primary_worktree: true,
         repo: GitRepoStatus::Repo(clean_repo_snapshot()),
     }
@@ -130,7 +129,7 @@ fn formats_branch_and_dirty_summaries_for_normal_detached_unborn_and_non_git() {
     assert_eq!(branch_display_label(&unborn, false), "main");
     assert_eq!(dirty_summary_label(&unborn), "2 untracked");
 
-    let non_git = GitStatusResponse::not_a_git_repo(String::from("/tmp/plain"), false);
+    let non_git = GitStatusResponse::not_a_git_repo(false);
     assert!(!non_git.is_git_repo());
     assert!(non_git.as_repo().is_none());
 
@@ -267,7 +266,6 @@ fn sync_button_enablement_enforces_in_flight_upstream_and_remote_rules() {
     );
 
     let no_upstream = GitStatusResponse {
-        repo_path_display: String::from("/home/user/repo"),
         is_primary_worktree: false,
         repo: GitRepoStatus::Repo(GitRepoSnapshot {
             head: GitHeadState::Branch {
@@ -355,7 +353,7 @@ fn sync_button_enablement_enforces_detached_unborn_conflict_and_non_git_rules() 
     assert!(!conflicted_state.pull.enabled);
     assert!(!conflicted_state.push.enabled);
 
-    let non_git = GitStatusResponse::not_a_git_repo(String::from("/tmp/plain"), false);
+    let non_git = GitStatusResponse::not_a_git_repo(false);
     let non_git_state = compute_sync_controls(Some(&non_git), false, None);
     assert!(!non_git_state.fetch.enabled);
     assert!(!non_git_state.pull.enabled);
@@ -411,7 +409,6 @@ fn sample_diff(path: &str, line: &str) -> GitFileDiffResponse {
                 content: line.to_owned(),
             }],
         }],
-        raw_diff: format!("+{line}\n"),
     }
 }
 
@@ -579,7 +576,7 @@ fn trigger_visibility_handles_non_git_initial_errors_and_worktree_switches() {
     assert_eq!(trigger_visibility(None, None), GitTriggerVisibility::Hidden);
     assert!(!can_open_git_drawer(None, None));
 
-    let non_git = GitStatusResponse::not_a_git_repo(String::from("/tmp/plain"), false);
+    let non_git = GitStatusResponse::not_a_git_repo(false);
     assert_eq!(
         trigger_visibility(Some(&non_git), None),
         GitTriggerVisibility::Hidden

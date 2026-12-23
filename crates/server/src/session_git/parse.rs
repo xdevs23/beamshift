@@ -350,7 +350,6 @@ pub(super) fn build_untracked_diff_response(
             additions: 0,
             deletions: 0,
             hunks: Vec::new(),
-            raw_diff: format!("--- /dev/null\n+++ b/{rel_path}\n"),
         };
     }
 
@@ -374,12 +373,6 @@ pub(super) fn build_untracked_diff_response(
 
     let additions = u64::try_from(lines.len()).unwrap_or(u64::MAX);
     let header = format!("@@ -0,0 +1,{additions} @@");
-    let mut raw_diff = format!("--- /dev/null\n+++ b/{rel_path}\n{header}\n");
-    for line in &lines {
-        raw_diff.push('+');
-        raw_diff.push_str(&line.content);
-        raw_diff.push('\n');
-    }
 
     GitFileDiffResponse {
         path: rel_path.to_owned(),
@@ -389,7 +382,6 @@ pub(super) fn build_untracked_diff_response(
         additions,
         deletions: 0,
         hunks: vec![GitDiffHunkDto { header, lines }],
-        raw_diff,
     }
 }
 
@@ -425,7 +417,6 @@ struct UnifiedDiffParser {
     deletions: u64,
     total_lines: usize,
     line_truncated: bool,
-    kept_raw: String,
 }
 
 impl UnifiedDiffParser {
@@ -447,8 +438,6 @@ impl UnifiedDiffParser {
             header: line.to_owned(),
             lines: Vec::new(),
         });
-        self.kept_raw.push_str(line);
-        self.kept_raw.push('\n');
     }
 
     fn push_line(&mut self, line: &str) -> bool {
@@ -467,8 +456,6 @@ impl UnifiedDiffParser {
                 self.begin_hunk(line, parsed);
                 return true;
             }
-            self.kept_raw.push_str(line);
-            self.kept_raw.push('\n');
             return true;
         }
 
@@ -495,8 +482,6 @@ impl UnifiedDiffParser {
 
         decrement_hunk_remaining(&mut self.hunk_remaining, diff_line.kind);
         self.total_lines += 1;
-        self.kept_raw.push_str(line);
-        self.kept_raw.push('\n');
         if let Some(hunk) = self.current_hunk.as_mut() {
             hunk.lines.push(diff_line);
         }
@@ -519,7 +504,6 @@ impl UnifiedDiffParser {
                 additions: 0,
                 deletions: 0,
                 hunks: Vec::new(),
-                raw_diff: self.kept_raw,
             };
         }
 
@@ -531,7 +515,6 @@ impl UnifiedDiffParser {
             additions: self.additions,
             deletions: self.deletions,
             hunks: self.hunks,
-            raw_diff: self.kept_raw,
         }
     }
 }

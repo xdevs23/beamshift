@@ -156,7 +156,6 @@ impl GitRepoStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitStatusResponse {
-    pub repo_path_display: String,
     #[serde(default)]
     pub is_primary_worktree: bool,
     pub repo: GitRepoStatus,
@@ -164,9 +163,8 @@ pub struct GitStatusResponse {
 
 impl GitStatusResponse {
     #[must_use]
-    pub const fn not_a_git_repo(repo_path_display: String, is_primary_worktree: bool) -> Self {
+    pub const fn not_a_git_repo(is_primary_worktree: bool) -> Self {
         Self {
-            repo_path_display,
             is_primary_worktree,
             repo: GitRepoStatus::NotGitRepo,
         }
@@ -241,7 +239,6 @@ pub struct GitFileDiffResponse {
     pub additions: u64,
     pub deletions: u64,
     pub hunks: Vec<GitDiffHunkDto>,
-    pub raw_diff: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -281,16 +278,6 @@ impl GitSyncActionWire {
             Self::Pull => GitSyncAction::Pull.as_str(),
             Self::Push => GitSyncAction::Push.as_str(),
             Self::Unknown => "unknown",
-        }
-    }
-
-    #[must_use]
-    pub const fn into_known(self) -> Option<GitSyncAction> {
-        match self {
-            Self::Fetch => Some(GitSyncAction::Fetch),
-            Self::Pull => Some(GitSyncAction::Pull),
-            Self::Push => Some(GitSyncAction::Push),
-            Self::Unknown => None,
         }
     }
 }

@@ -332,11 +332,9 @@ impl Drop for SessionGitSyncGuard {
 pub fn read_status(
     repo_dir: &Path,
     is_primary_worktree: bool,
-    display_path: String,
 ) -> Result<GitStatusResponse, SessionGitError> {
     let repo = read_repo_status(repo_dir)?;
     Ok(GitStatusResponse {
-        repo_path_display: display_path,
         is_primary_worktree,
         repo,
     })
@@ -432,7 +430,6 @@ pub fn run_sync(
     repo_dir: &Path,
     action: GitSyncAction,
     is_primary_worktree: bool,
-    display_path: String,
 ) -> Result<GitSyncResponse, SessionGitError> {
     let before_repo = read_repo_status(repo_dir)?;
     let Some(before) = before_repo.as_repo() else {
@@ -499,7 +496,7 @@ pub fn run_sync(
         GitSyncAction::Pull => read_head_oid(repo_dir)?,
         GitSyncAction::Fetch | GitSyncAction::Push => None,
     };
-    let status = read_status(repo_dir, is_primary_worktree, display_path)?;
+    let status = read_status(repo_dir, is_primary_worktree)?;
     let (message, detail) = format_sync_summary(
         repo_dir,
         action,
@@ -894,7 +891,6 @@ fn read_untracked_file_diff(
             additions: 0,
             deletions: 0,
             hunks: Vec::new(),
-            raw_diff: String::new(),
         });
     }
 
@@ -926,7 +922,6 @@ fn read_untracked_file_diff(
             additions: 0,
             deletions: 0,
             hunks: Vec::new(),
-            raw_diff: String::new(),
         });
     };
 

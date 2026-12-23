@@ -4,6 +4,7 @@ use beamshift_core::access::{AccessLinkId, RoleId};
 use beamshift_core::board::{MilestoneDependencyId, MilestoneId, TaskId, TaskRelationId};
 use beamshift_core::board_comment::TaskCommentId;
 use beamshift_core::board_draft::DraftId;
+use beamshift_core::board_ledger::BoardEntityKind;
 use beamshift_core::board_request::TaskRequestId;
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::ConversationId;
@@ -12,93 +13,56 @@ use beamshift_core::schedule::ScheduleId;
 use beamshift_core::task_snippet::TaskSnippetId;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::board_ledger::find_visible_entity_project_in_tx;
 use crate::change_feed::TableChange;
 use crate::{SqliteStore, StoreError};
 
 impl SqliteStore {
     pub fn milestone_project_id(&self, id: MilestoneId) -> Result<Option<ProjectId>, StoreError> {
-        self.query_project_id_by_i64(
-            "SELECT project_id FROM milestones WHERE id = ?1;",
-            "milestone_project_id",
-            id.as_i64(),
-        )
+        self.visible_board_entity_project(BoardEntityKind::Milestone, id.as_i64())
     }
 
     pub fn task_project_id(&self, id: TaskId) -> Result<Option<ProjectId>, StoreError> {
-        self.query_project_id_by_i64(
-            "SELECT project_id FROM tasks WHERE id = ?1;",
-            "task_project_id",
-            id.as_i64(),
-        )
+        self.visible_board_entity_project(BoardEntityKind::Task, id.as_i64())
     }
 
     pub fn task_relation_project_id(
         &self,
         id: TaskRelationId,
     ) -> Result<Option<ProjectId>, StoreError> {
-        self.query_project_id_by_i64(
-            "SELECT project_id FROM task_relations WHERE id = ?1;",
-            "task_relation_project_id",
-            id.as_i64(),
-        )
+        self.visible_board_entity_project(BoardEntityKind::TaskRelation, id.as_i64())
     }
 
     pub fn milestone_dependency_project_id(
         &self,
         id: MilestoneDependencyId,
     ) -> Result<Option<ProjectId>, StoreError> {
-        self.query_project_id_by_i64(
-            "SELECT project_id FROM milestone_dependencies WHERE id = ?1;",
-            "milestone_dependency_project_id",
-            id.as_i64(),
-        )
+        self.visible_board_entity_project(BoardEntityKind::MilestoneDependency, id.as_i64())
     }
 
     pub fn task_snippet_project_id(
         &self,
         id: TaskSnippetId,
     ) -> Result<Option<ProjectId>, StoreError> {
-        self.query_project_id_by_i64(
-            "SELECT project_id FROM task_snippets WHERE id = ?1;",
-            "task_snippet_project_id",
-            id.as_i64(),
-        )
+        self.visible_board_entity_project(BoardEntityKind::TaskSnippet, id.as_i64())
     }
 
     pub fn board_draft_project_id(&self, id: DraftId) -> Result<Option<ProjectId>, StoreError> {
-        self.query_project_id_by_i64(
-            "SELECT project_id FROM board_drafts WHERE id = ?1;",
-            "board_draft_project_id",
-            id.as_i64(),
-        )
+        self.visible_board_entity_project(BoardEntityKind::Draft, id.as_i64())
     }
 
     pub fn task_comment_project_id(
         &self,
         id: TaskCommentId,
     ) -> Result<Option<ProjectId>, StoreError> {
-        self.query_project_id_by_i64(
-            "SELECT t.project_id
-             FROM task_comments AS c
-             JOIN tasks AS t ON t.id = c.task_id
-             WHERE c.id = ?1;",
-            "task_comment_project_id",
-            id.as_i64(),
-        )
+        self.visible_board_entity_project(BoardEntityKind::TaskComment, id.as_i64())
     }
 
     pub fn task_request_project_id(
         &self,
         id: TaskRequestId,
     ) -> Result<Option<ProjectId>, StoreError> {
-        self.query_project_id_by_i64(
-            "SELECT t.project_id
-             FROM task_requests AS r
-             JOIN tasks AS t ON t.id = r.task_id
-             WHERE r.id = ?1;",
-            "task_request_project_id",
-            id.as_i64(),
-        )
+        self.visible_board_entity_project(BoardEntityKind::TaskRequest, id.as_i64())
     }
 
     pub fn schedule_project_id(&self, id: ScheduleId) -> Result<Option<ProjectId>, StoreError> {
@@ -158,6 +122,15 @@ impl SqliteStore {
             }
             Ok(role_ids)
         })
+    }
+
+    fn visible_board_entity_project(
+        &self,
+        kind: BoardEntityKind,
+        entity_id: i64,
+    ) -> Result<Option<ProjectId>, StoreError> {
+        let cache = self.board_fold_cache.clone();
+        self.transact(move |tx| find_visible_entity_project_in_tx(tx, &cache, kind, entity_id))
     }
 
     fn query_project_id_by_i64(
@@ -280,62 +253,12 @@ fn project_id_sql_for_table(table: &str) -> Option<&'static str> {
 
 fn board_table_project_id_sql(table: &str) -> Option<&'static str> {
     let sql = match table {
-        "milestones" => "SELECT project_id FROM milestones WHERE rowid = ?1;",
-        "tasks" => "SELECT project_id FROM tasks WHERE rowid = ?1;",
-        "task_relations" => "SELECT project_id FROM task_relations WHERE rowid = ?1;",
-        "milestone_dependencies" => {
-            "SELECT project_id FROM milestone_dependencies WHERE rowid = ?1;"
-        }
-        "task_snippets" => "SELECT project_id FROM task_snippets WHERE rowid = ?1;",
-        "board_drafts" => "SELECT project_id FROM board_drafts WHERE rowid = ?1;",
-        "board_events" => "SELECT project_id FROM board_events WHERE rowid = ?1;",
         "board_entries" => "SELECT project_id FROM board_entries WHERE rowid = ?1;",
         "board_entry_facts" => {
             "SELECT e.project_id
              FROM board_entry_facts AS f
              JOIN board_entries AS e ON e.row_id = f.entry_row_id
              WHERE f.rowid = ?1;"
-        }
-        "task_comments" => {
-            "SELECT t.project_id
-             FROM task_comments AS c
-             JOIN tasks AS t ON t.id = c.task_id
-             WHERE c.rowid = ?1;"
-        }
-        "task_evidence" => {
-            "SELECT t.project_id
-             FROM task_evidence AS e
-             JOIN tasks AS t ON t.id = e.task_id
-             WHERE e.rowid = ?1;"
-        }
-        "task_requests" => {
-            "SELECT t.project_id
-             FROM task_requests AS r
-             JOIN tasks AS t ON t.id = r.task_id
-             WHERE r.rowid = ?1;"
-        }
-        "task_comment_blocks" => {
-            "SELECT t.project_id
-             FROM task_comment_blocks AS b
-             JOIN task_comments AS c ON c.id = b.comment_id
-             JOIN tasks AS t ON t.id = c.task_id
-             WHERE b.rowid = ?1;"
-        }
-        "task_comment_block_text" => {
-            "SELECT t.project_id
-             FROM task_comment_block_text AS x
-             JOIN task_comment_blocks AS b ON b.id = x.block_id
-             JOIN task_comments AS c ON c.id = b.comment_id
-             JOIN tasks AS t ON t.id = c.task_id
-             WHERE x.rowid = ?1;"
-        }
-        "task_comment_block_attachment" => {
-            "SELECT t.project_id
-             FROM task_comment_block_attachment AS x
-             JOIN task_comment_blocks AS b ON b.id = x.block_id
-             JOIN task_comments AS c ON c.id = b.comment_id
-             JOIN tasks AS t ON t.id = c.task_id
-             WHERE x.rowid = ?1;"
         }
         _ => return None,
     };

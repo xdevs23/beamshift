@@ -26,7 +26,7 @@ use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::project::ProjectId;
 use beamshift_store::{BoardTransitionError, SqliteStore, StoreError};
 use tokio::task;
-use tracing::{error, warn};
+use tracing::error;
 
 use crate::api::ApiError;
 use crate::auth::AuthenticatedSession;
@@ -35,7 +35,6 @@ use crate::board_drafts_api::board_draft_to_record;
 use crate::board_relations_api::{milestone_dependency_to_record, task_relation_to_record};
 use crate::board_requests_api::task_request_to_record;
 use crate::board_snippets_api::task_snippet_to_record;
-use crate::draft_storage::remove_managed_draft_file;
 use crate::routes::ServerContext;
 
 pub struct BoardApiError {
@@ -359,19 +358,12 @@ pub async fn create_task(
     }
     let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let (created, rank) = task::spawn_blocking(move || {
-        let task = store.create_task_as(&input, &actor)?;
-        let rank = match task.parent_task_id {
-            Some(parent_id) => store.subtask_rank(parent_id, task.id)?,
-            None => None,
-        };
-        Ok::<_, StoreError>((task, rank))
-    })
-    .await
-    .map_err(|_| BoardApiError::internal("Storage task failed."))?
-    .map_err(|err| BoardApiError::from_store(&err))?;
+    let created = task::spawn_blocking(move || store.create_task_as(&input, &actor))
+        .await
+        .map_err(|_| BoardApiError::internal("Storage task failed."))?
+        .map_err(|err| BoardApiError::from_store(&err))?;
 
-    Ok((StatusCode::CREATED, Json(task_to_record(created, rank))))
+    Ok((StatusCode::CREATED, Json(task_to_record(created))))
 }
 
 pub async fn update_task(
@@ -393,7 +385,7 @@ pub async fn update_task(
     let actor = BoardEventActor::user_with_link(session.session.link_id);
     let permissions = Arc::clone(&session.permissions);
     let store = Arc::clone(&context.store);
-    let (updated, rank) = task::spawn_blocking(move || {
+    let updated = task::spawn_blocking(move || {
         let existing = store
             .get_task(task_id)
             .map_err(|err| BoardApiError::from_store(&err))?
@@ -408,21 +400,14 @@ pub async fn update_task(
                 "This task status transition requires project.board.decide.",
             ));
         }
-        let task = store
+        store
             .update_task_as(task_id, &patch, &actor)
-            .map_err(|err| BoardApiError::from_store(&err))?;
-        let rank = match task.parent_task_id {
-            Some(parent_id) => store
-                .subtask_rank(parent_id, task.id)
-                .map_err(|err| BoardApiError::from_store(&err))?,
-            None => None,
-        };
-        Ok::<_, BoardApiError>((task, rank))
+            .map_err(|err| BoardApiError::from_store(&err))
     })
     .await
     .map_err(|_| BoardApiError::internal("Storage task failed."))??;
 
-    Ok(Json(task_to_record(updated, rank)))
+    Ok(Json(task_to_record(updated)))
 }
 
 fn requires_board_decide(existing: &Task, patch: &TaskPatch) -> bool {
@@ -509,31 +494,11 @@ pub async fn delete_task(
         .map_err(|_| BoardApiError::internal("Storage task failed."))?
         .map_err(|err| BoardApiError::from_store(&err))?;
 
-    let Some(deleted_task) = deleted else {
+    if !deleted {
         return Err(BoardApiError::not_found(
             "task_not_found",
             format!("Task #{id} not found."),
         ));
-    };
-
-    if !deleted_task.stored_draft_files.is_empty()
-        || !deleted_task.comment_attachment_files.is_empty()
-    {
-        let data_dir = context.data_dir.clone();
-        let board_attachments = Arc::clone(&context.board_attachments);
-        let project_id = deleted_task.project_id;
-        let stored_files = deleted_task.stored_draft_files;
-        let comment_files = deleted_task.comment_attachment_files;
-        let cleanup = task::spawn_blocking(move || {
-            for stored_file in &stored_files {
-                remove_managed_draft_file(&data_dir, &project_id, stored_file);
-            }
-            board_attachments.remove_committed_files(&project_id, &comment_files);
-        })
-        .await;
-        if let Err(err) = cleanup {
-            warn!(%err, task_id = id, "task file cleanup task failed");
-        }
     }
 
     context.bus.push(ChangeSignal::for_project(
@@ -667,8 +632,8 @@ fn milestone_to_record(milestone: Milestone) -> MilestoneRecord {
     }
 }
 
-fn task_to_record(task: Task, rank: Option<usize>) -> TaskRecord {
-    let key = task.display_key_with_rank(rank);
+fn task_to_record(task: Task) -> TaskRecord {
+    let key = task.display_key();
     TaskRecord {
         id: task.id.as_i64(),
         key,
@@ -688,10 +653,11 @@ fn task_to_record(task: Task, rank: Option<usize>) -> TaskRecord {
     }
 }
 
-fn subtask_to_record(parent_id: TaskId, rank: usize, child: Task) -> SubTaskRecord {
+fn subtask_to_record(parent_id: TaskId, child: Task) -> SubTaskRecord {
+    let key = child.display_key();
     SubTaskRecord {
         id: child.id.as_i64(),
-        key: TaskId::subtask_key(parent_id, rank),
+        key,
         parent_task_id: parent_id.as_i64(),
         project_id: child.project_id.into_inner(),
         milestone_id: child.milestone_id.map(MilestoneId::as_i64),
@@ -768,17 +734,16 @@ fn build_board_snapshot(project_id: String, board: ProjectBoard) -> BoardSnapsho
     let mut unassigned = StatusBuckets::default();
 
     for task in top_level {
-        let subtasks = children_by_parent
-            .remove(&task.id)
-            .unwrap_or_default()
+        let mut children = children_by_parent.remove(&task.id).unwrap_or_default();
+        children.sort_by_key(|child| (child.subtask_number, child.id));
+        let subtasks = children
             .into_iter()
-            .enumerate()
-            .map(|(idx, child)| subtask_to_record(task.id, idx + 1, child))
+            .map(|child| subtask_to_record(task.id, child))
             .collect();
 
         let status = task.status;
         let milestone_id = task.milestone_id;
-        let mut record = task_to_record(task, None);
+        let mut record = task_to_record(task);
         record.subtasks = subtasks;
 
         let buckets = milestone_id
@@ -950,6 +915,7 @@ mod tests {
                     id: TaskId::new(1),
                     project_id: project_id.clone(),
                     parent_task_id: None,
+                    subtask_number: None,
                     milestone_id: None,
                     title: String::from("Shelved Parent"),
                     description: String::new(),
@@ -966,6 +932,7 @@ mod tests {
                     id: TaskId::new(2),
                     project_id: project_id.clone(),
                     parent_task_id: Some(TaskId::new(1)),
+                    subtask_number: Some(1),
                     milestone_id: None,
                     title: String::from("Paused Subtask"),
                     description: String::new(),
@@ -1150,5 +1117,100 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn board_snapshot_preserves_stable_subtask_keys_after_delete_and_reparent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_core::board::{BoardStore, FieldPatch, NewTask, TaskPatch};
+        use beamshift_core::project::{NewProject, ProjectSourceKind, ProjectStore};
+        use beamshift_store::SqliteStore;
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-snap-keys-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let store = SqliteStore::open(&dir)?;
+        let project_id = ProjectId::new(Uuid::new_v4().to_string());
+        drop(store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Snap"),
+            root_path: dir.join("repo").to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?);
+
+        let older = store.create_task(
+            &NewTask {
+                project_id: project_id.clone(),
+                parent_task_id: None,
+                milestone_id: None,
+                title: String::from("Older"),
+                description: String::new(),
+                status: Some(TaskStatus::Recorded),
+                track: Some(TaskTrack::Manual),
+                task_type: None,
+            },
+            None,
+        )?;
+        let parent = store.create_task(
+            &NewTask {
+                project_id: project_id.clone(),
+                parent_task_id: None,
+                milestone_id: None,
+                title: String::from("Parent"),
+                description: String::new(),
+                status: Some(TaskStatus::InProgress),
+                track: Some(TaskTrack::Manual),
+                task_type: None,
+            },
+            None,
+        )?;
+        let mut subs = Vec::new();
+        for idx in 1..=5 {
+            subs.push(store.create_task(
+                &NewTask {
+                    project_id: project_id.clone(),
+                    parent_task_id: Some(parent.id),
+                    milestone_id: None,
+                    title: format!("Sub {idx}"),
+                    description: String::new(),
+                    status: None,
+                    track: None,
+                    task_type: None,
+                },
+                None,
+            )?);
+        }
+
+        assert!(store.delete_task(subs[2].id)?);
+        drop(store.update_task(
+            older.id,
+            &TaskPatch {
+                parent_task_id: FieldPatch::Set(parent.id),
+                ..TaskPatch::default()
+            },
+            None,
+        )?);
+
+        let board = store.load_board(&project_id)?;
+        let snapshot = build_board_snapshot(project_id.into_inner(), board);
+        let snap_parent = &snapshot.unassigned.in_progress[0];
+        let keys: Vec<&str> = snap_parent
+            .subtasks
+            .iter()
+            .map(|sub| sub.key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                format!("#{}.1", parent.id),
+                format!("#{}.2", parent.id),
+                format!("#{}.4", parent.id),
+                format!("#{}.5", parent.id),
+                format!("#{}.6", parent.id),
+            ]
+        );
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
     }
 }

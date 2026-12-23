@@ -260,7 +260,7 @@ fn migration_v39_upgrades_v38_and_backfills_legacy_sessions_with_not_null()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(46));
+    assert_eq!(status.schema_version, SchemaVersion::new(47));
     let auth_tokens_exists: i64 = store.with_connection(|c| {
         c.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'auth_tokens';",
@@ -345,7 +345,7 @@ fn migration_v39_upgrades_v38_and_backfills_legacy_sessions_with_not_null()
 
     drop(store);
     let reopened = SqliteStore::open(&dir.path)?;
-    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(46));
+    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(47));
     assert!(reopened.is_valid_session(&fixtures.live_session)?);
     assert!(reopened.is_valid_session(&session_grant.session)?);
     drop(reopened);
@@ -1255,12 +1255,12 @@ fn task_comment_rejects_missing_actor_link_id() -> Result<(), Box<dyn std::error
 }
 
 #[test]
-fn migration_v41_enforces_actor_link_fk_set_null_and_partial_indexes()
+fn board_ledger_preserves_actor_link_attribution_and_clears_label_when_link_deleted()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = TempDir::new("beamshift-store-v41-fk-idx")?;
+    let dir = TempDir::new("beamshift-store-v47-actor-link")?;
     let store = SqliteStore::open(&dir.path)?;
-    let project_id = create_test_project(&store, "proj-v41", "/tmp/proj-v41")?;
-    let role = store.create_role("v41-contributor")?;
+    let project_id = create_test_project(&store, "proj-v47-link", "/tmp/proj-v47-link")?;
+    let role = store.create_role("v47-contributor")?;
     let (link, _) = store.create_access_link(&CreateAccessLinkSpec {
         role_id: role.id,
         label: Some(String::from("Temp Box")),
@@ -1275,7 +1275,7 @@ fn migration_v41_enforces_actor_link_fk_set_null_and_partial_indexes()
             project_id: project_id.clone(),
             parent_task_id: None,
             milestone_id: None,
-            title: String::from("Attributed v41 task"),
+            title: String::from("Attributed task"),
             description: String::new(),
             status: None,
             track: None,
@@ -1288,7 +1288,7 @@ fn migration_v41_enforces_actor_link_fk_set_null_and_partial_indexes()
     let comment_input = NewTaskComment::new(
         None,
         BoardAuthor::user(),
-        String::from("Attributed v41 comment"),
+        String::from("Attributed comment"),
     )?
     .with_actor_link(Some(link.id));
     let comment = store.create_task_comment(task.id, &comment_input, None)?;
@@ -1303,21 +1303,13 @@ fn migration_v41_enforces_actor_link_fk_set_null_and_partial_indexes()
             .all(|ev| ev.actor_link_id == Some(link.id))
     );
 
-    let indexes = query_v41_actor_link_indexes(&store)?;
-    assert_eq!(indexes.len(), 3);
-    assert!(
-        indexes
-            .iter()
-            .all(|(_, sql)| sql.contains("WHERE actor_link_id IS NOT NULL"))
-    );
-
     let deleted_links = store.with_connection(move |conn| {
         conn.execute(
             "DELETE FROM access_links WHERE id = ?1;",
             params![link.id.as_i64()],
         )
         .map_err(|source| StoreError::Query {
-            operation: "delete access_link to verify ON DELETE SET NULL",
+            operation: "delete access_link to verify immutable ledger attribution",
             source,
         })
     })?;
@@ -1326,55 +1318,23 @@ fn migration_v41_enforces_actor_link_fk_set_null_and_partial_indexes()
     let reloaded_task = store
         .get_task(task.id)?
         .ok_or("task should remain after access link deletion")?;
-    assert_eq!(reloaded_task.actor_link_id, None);
+    assert_eq!(reloaded_task.actor_link_id, Some(link.id));
 
     let board = store.load_board(&project_id)?;
     assert_eq!(board.comments.len(), 1);
-    assert_eq!(board.comments[0].actor_link_id, None);
+    assert_eq!(board.comments[0].actor_link_id, Some(link.id));
     assert_eq!(board.comments[0].actor_link_label, None);
 
     let events_after = store.list_board_events_since(&project_id, 0, 50)?;
     assert_eq!(events_after.len(), 2);
-    assert!(events_after.iter().all(|ev| ev.actor_link_id.is_none()));
+    assert!(
+        events_after
+            .iter()
+            .all(|ev| ev.actor_link_id == Some(link.id))
+    );
 
     drop(dir);
     Ok(())
-}
-
-fn query_v41_actor_link_indexes(store: &SqliteStore) -> Result<Vec<(String, String)>, StoreError> {
-    store.with_connection(|conn| {
-        let mut stmt = conn
-            .prepare(
-                "SELECT name, sql
-                 FROM sqlite_master
-                 WHERE type = 'index'
-                   AND name IN (
-                       'idx_tasks_actor_link',
-                       'idx_task_comments_actor_link',
-                       'idx_board_events_actor_link'
-                   )
-                 ORDER BY name ASC;",
-            )
-            .map_err(|source| StoreError::Query {
-                operation: "inspect v41 indexes",
-                source,
-            })?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|source| StoreError::Query {
-                operation: "query v41 indexes",
-                source,
-            })?;
-        rows.map(|row| {
-            row.map_err(|source| StoreError::Query {
-                operation: "read v41 index row",
-                source,
-            })
-        })
-        .collect()
-    })
 }
 
 #[test]

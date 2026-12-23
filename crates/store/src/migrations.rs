@@ -2015,4 +2015,24 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(47),
+        name: "migrate_board_to_ledger_and_drop_legacy_tables",
+        sql: "DROP TRIGGER IF EXISTS trg_conversations_clear_draft_pending;
+        DROP TRIGGER IF EXISTS trg_board_drafts_clear_pending_on_conv_null;
+        DROP TABLE task_comment_block_attachment;
+        DROP TABLE task_comment_block_text;
+        DROP TABLE task_comment_blocks;
+        DROP TABLE task_comments;
+        DROP TABLE task_evidence;
+        DROP TABLE task_requests;
+        DROP TABLE task_snippets;
+        DROP TABLE board_drafts;
+        DROP TABLE task_relations;
+        DROP TABLE milestone_dependencies;
+        DROP TABLE tasks;
+        DROP TABLE milestones;
+        DROP TABLE board_events;",
+        disables_foreign_keys: true,
+    },
 ];

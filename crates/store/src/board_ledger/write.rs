@@ -11,8 +11,7 @@ use beamshift_core::board_ledger::{
 use beamshift_core::ledger::ConversationId;
 use rusqlite::{OptionalExtension, Params, Transaction, params};
 
-use crate::StoreError;
-use crate::board::ensure_project_exists;
+use crate::{StoreError, ensure_project_exists};
 
 use super::error::BoardLedgerStoreError;
 use super::fact_kind::FactKind;

@@ -1203,10 +1203,7 @@ impl BoardFold {
     #[must_use]
     pub fn task_display_key(&self, task_id: TaskId) -> Option<String> {
         let task = self.visible_task(task_id)?;
-        let rank = self
-            .subtask_number(task_id)
-            .and_then(|number| usize::try_from(number).ok());
-        Some(task.display_key_with_rank(rank))
+        Some(task.display_key())
     }
 
     #[must_use]
@@ -1250,6 +1247,7 @@ impl BoardFold {
             id: raw.id,
             project_id: self.project_id.clone(),
             parent_task_id: raw.parent_task_id,
+            subtask_number: raw.subtask_number,
             milestone_id,
             title: raw.title.clone(),
             description: raw.description.clone(),

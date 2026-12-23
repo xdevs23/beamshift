@@ -268,37 +268,6 @@ pub fn stream_reader_to_managed_draft(
     })
 }
 
-pub fn remove_managed_draft_file(data_dir: &Path, project_id: &ProjectId, stored_file: &str) {
-    let Ok(safe_name) = validate_stored_file_name(stored_file) else {
-        warn!(
-            stored_file,
-            "refusing to delete invalid managed draft filename"
-        );
-        return;
-    };
-    let Some(project_dir) = project_drafts_dir(data_dir, project_id) else {
-        warn!(
-            project_id = project_id.as_str(),
-            "refusing to delete draft for invalid project id"
-        );
-        return;
-    };
-    let root = match ConfinedRoot::open(&project_dir) {
-        Ok(root) => root,
-        Err(ConfinedPathError::NotFound) => return,
-        Err(err) => {
-            warn!(path = %project_dir.display(), %err, "failed to resolve managed drafts directory");
-            return;
-        }
-    };
-    let target = root.as_path().join(safe_name);
-    if let Err(err) = fs::remove_file(&target)
-        && err.kind() != io::ErrorKind::NotFound
-    {
-        warn!(path = %target.display(), %err, "failed to remove managed draft file");
-    }
-}
-
 pub fn remove_project_drafts_dir(data_dir: &Path, project_id: &ProjectId) {
     let Ok(safe_project) = validate_stored_file_name(project_id.as_str()) else {
         warn!(

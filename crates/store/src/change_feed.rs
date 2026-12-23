@@ -30,21 +30,7 @@ impl TableChange {
     pub fn topic(&self) -> Option<ChangeTopic> {
         match self.table.as_str() {
             "projects" | "project_worktrees" => Some(ChangeTopic::Projects),
-            "milestones"
-            | "tasks"
-            | "task_relations"
-            | "milestone_dependencies"
-            | "task_snippets"
-            | "board_drafts"
-            | "task_comments"
-            | "task_comment_blocks"
-            | "task_comment_block_text"
-            | "task_comment_block_attachment"
-            | "task_evidence"
-            | "task_requests"
-            | "board_events"
-            | "board_entries"
-            | "board_entry_facts" => Some(ChangeTopic::Board),
+            "board_entries" | "board_entry_facts" => Some(ChangeTopic::Board),
             "host_command_requests" => Some(ChangeTopic::Hostdo),
             "conversations"
             | "blocks"

@@ -143,10 +143,12 @@ impl SqliteStore {
     }
 }
 
-use crate::board::ensure_project_exists;
-use crate::board_events::query_latest_board_event_cursor;
+use crate::board_ledger::{
+    BoardFoldCache, clear_conversation_draft_references_in_tx,
+    clear_pending_draft_rejections_in_tx, query_latest_board_event_cursor_i64,
+};
 use crate::ledger::rows::{execute, query_rows};
-use crate::{SqliteStore, StoreError, unix_millis_now};
+use crate::{SqliteStore, StoreError, ensure_project_exists, unix_millis_now};
 
 impl LedgerStore for SqliteStore {
     type Error = StoreError;
@@ -443,7 +445,9 @@ impl LedgerStore for SqliteStore {
         id: ConversationId,
     ) -> Result<bool, Self::Error> {
         let project_id = project_id.clone();
-        self.transact(move |tx| delete_project_conversation(tx, &project_id, kind, id))
+        let cache = self.board_fold_cache.clone();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| delete_project_conversation(tx, &cache, &project_id, kind, id, now))
     }
 
     fn set_conversation_worktree(
@@ -503,9 +507,10 @@ impl LedgerStore for SqliteStore {
     ) -> Result<MovedConversation, Self::Error> {
         let source_project_id = source_project_id.clone();
         let target_project_id = target_project_id.clone();
+        let cache = self.board_fold_cache.clone();
         let now = unix_millis_now()?;
         self.transact(move |tx| {
-            move_project_conversation(tx, &source_project_id, id, &target_project_id, now)
+            move_project_conversation(tx, &cache, &source_project_id, id, &target_project_id, now)
         })
     }
 
@@ -965,7 +970,7 @@ impl LedgerStore for SqliteStore {
                             "disabled previous board notification conversation in project"
                         );
                     }
-                    let latest_cursor = query_latest_board_event_cursor(tx, &project_id)?;
+                    let latest_cursor = query_latest_board_event_cursor_i64(tx, &project_id)?;
                     let updated = execute(
                         tx,
                         "enable conversation board notifications",
@@ -1022,6 +1027,7 @@ impl LedgerStore for SqliteStore {
     ) -> Result<BoardNotificationAppendOutcome, Self::Error> {
         let block = block.clone();
         let delivered_rejections = delivered_rejections.to_vec();
+        let cache = self.board_fold_cache.clone();
         let now = unix_millis_now()?;
         self.transact(move |tx| {
             let Some(conversation) = query_conversation(tx, conv_id)?
@@ -1058,11 +1064,13 @@ impl LedgerStore for SqliteStore {
             let cleared_rejections = if delivered_rejections.is_empty() {
                 0
             } else {
-                crate::board_drafts::clear_pending_draft_rejections(
+                clear_pending_draft_rejections_in_tx(
                     tx,
+                    &cache,
                     conv_id,
                     &conversation.project_id,
                     &delivered_rejections,
+                    now,
                 )?
             };
             if matches!(cursor_update, BoardNotificationCursorUpdate::Unchanged)
@@ -1153,7 +1161,7 @@ fn insert_fork(
     };
     let child_parent_id = (!detach).then_some(parent_id);
     let latest_cursor = if parent.kind == ConversationKind::Manager {
-        query_latest_board_event_cursor(tx, &parent.project_id)?
+        query_latest_board_event_cursor_i64(tx, &parent.project_id)?
     } else {
         0
     };
@@ -1273,7 +1281,7 @@ pub(crate) fn insert_conversation(
         ensure_worktree_in_project(tx, &project_id, wt_id)?;
     }
     let (board_notifications_enabled, latest_cursor) = if kind == ConversationKind::Manager {
-        let latest_cursor = query_latest_board_event_cursor(tx, &project_id)?;
+        let latest_cursor = query_latest_board_event_cursor_i64(tx, &project_id)?;
         let has_any_conversation: bool = tx
             .query_row(
                 "SELECT EXISTS(
@@ -1325,9 +1333,11 @@ pub(crate) fn insert_conversation(
 
 fn delete_project_conversation(
     tx: &Transaction<'_>,
+    cache: &BoardFoldCache,
     project_id: &ProjectId,
     kind: ConversationKind,
     id: ConversationId,
+    now: i64,
 ) -> Result<bool, StoreError> {
     let kind_spelling = kind.spelling();
     let belongs: bool = tx
@@ -1345,6 +1355,9 @@ fn delete_project_conversation(
         })?;
     if !belongs {
         return Ok(false);
+    }
+    if kind == ConversationKind::Manager {
+        let _cleared = clear_conversation_draft_references_in_tx(tx, cache, id, project_id, now)?;
     }
     let promoted_children = execute(
         tx,
@@ -1412,6 +1425,7 @@ fn stop_conversation_for_move(
 
 fn move_project_conversation(
     tx: &Transaction<'_>,
+    cache: &BoardFoldCache,
     source_project_id: &ProjectId,
     id: ConversationId,
     target_project_id: &ProjectId,
@@ -1444,7 +1458,7 @@ fn move_project_conversation(
          WHERE parent_id = ?1;",
         params![id.as_i64()],
     )?;
-    let target_cursor = query_latest_board_event_cursor(tx, target_project_id)?;
+    let target_cursor = query_latest_board_event_cursor_i64(tx, target_project_id)?;
     let updated = execute(
         tx,
         "move conversation to target project",
@@ -1479,7 +1493,7 @@ fn move_project_conversation(
         now,
     )?;
     let cleared_drafts =
-        crate::board_drafts::clear_conversation_draft_references(tx, id, source_project_id)?;
+        clear_conversation_draft_references_in_tx(tx, cache, id, source_project_id, now)?;
     let removed_sessions = execute(
         tx,
         "delete manager session on conversation move",
@@ -1554,7 +1568,7 @@ fn fork_project_conversation(
         .into());
     }
     let tail = blocks.last().map_or(0, |block| block.id.as_i64());
-    let target_cursor = query_latest_board_event_cursor(tx, target_project_id)?;
+    let target_cursor = query_latest_board_event_cursor_i64(tx, target_project_id)?;
     let inserted = execute(
         tx,
         "insert forked project conversation",

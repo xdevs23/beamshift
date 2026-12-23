@@ -33,10 +33,7 @@ use tracing::{error, warn};
 use crate::auth::AuthenticatedSession;
 use crate::board_api::{BoardApiError, require_board_entity_access, require_board_entity_project};
 use crate::board_relations_api::storage_task_failed;
-use crate::draft_storage::{
-    OpenManagedDraftError, is_draft_inline_asset, open_managed_draft_file,
-    remove_managed_draft_file,
-};
+use crate::draft_storage::{OpenManagedDraftError, is_draft_inline_asset, open_managed_draft_file};
 use crate::files_api::{
     RelativeFilePathError, stream_opened_local_file, text_response, validate_relative_file_path,
 };
@@ -220,23 +217,11 @@ pub async fn delete_draft(
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
 
-    let Some(draft) = deleted else {
+    if deleted.is_none() {
         return Err(BoardApiError::not_found(
             "draft_not_found",
             "Draft not found.",
         ));
-    };
-
-    if let Some(stored_file) = draft.stored_file {
-        let data_dir = context.data_dir.clone();
-        let project_id = draft.project_id;
-        let cleanup = task::spawn_blocking(move || {
-            remove_managed_draft_file(&data_dir, &project_id, &stored_file);
-        })
-        .await;
-        if let Err(err) = cleanup {
-            warn!(%err, draft_id = id, "managed draft file cleanup task failed");
-        }
     }
 
     context.bus.push(ChangeSignal::for_project(

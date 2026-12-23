@@ -12,7 +12,7 @@ use beamshift_core::schedule::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::StoreError;
-use crate::board::ensure_project_exists;
+use crate::ensure_project_exists;
 use crate::ledger::LedgerError;
 use crate::schedule::error::ScheduleStoreError;
 use crate::schedule::payload::{

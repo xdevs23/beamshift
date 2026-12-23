@@ -603,10 +603,10 @@ pub(crate) struct TaskMutationOutput {
 }
 
 impl TaskMutationOutput {
-    pub(crate) fn from_task(task: &Task, rank: Option<usize>) -> Self {
+    pub(crate) fn from_task(task: &Task) -> Self {
         Self {
             id: task.id.as_i64(),
-            key: task.display_key_with_rank(rank),
+            key: task.display_key(),
             title: task.title.clone(),
             description: task.description.clone(),
             status: task.status.as_str(),

@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use beamshift_core::access::AccessLinkId;
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::board::{
-    AuthorKind, BoardAuthor, MilestoneDependencyId, MilestoneId, TaskId, TaskRelationId,
-    TaskRelationKind, TaskStatus, TaskTrack, TaskType,
+    AuthorKind, BoardAuthor, BoardStore, MilestoneDependencyId, MilestoneId, NewTask, TaskId,
+    TaskRelationId, TaskRelationKind, TaskStatus, TaskTrack, TaskType,
 };
 use beamshift_core::board_comment::{CommentAttachmentId, CommentBlock, TaskCommentId};
 use beamshift_core::board_draft::{DraftId, DraftKind, DraftStatus, DraftTarget};
@@ -23,7 +23,7 @@ use beamshift_core::board_ledger::{
 };
 use beamshift_core::board_request::{TaskRequestId, TaskRequestStatus};
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
-use beamshift_core::ledger::ConversationId;
+use beamshift_core::ledger::{ConversationId, LedgerStore};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::store::{Database, Migration, SchemaVersion};
 use beamshift_core::task_snippet::TaskSnippetId;
@@ -1042,7 +1042,7 @@ fn persistence_across_reopen_preserves_sequences_and_folded_state() -> Result<()
     }
 
     let reopened = SqliteStore::open(&dir.path)?;
-    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(46));
+    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(47));
     assert_eq!(
         reopened.fold_project(&proj_keep)?.to_project_board(),
         board_before
@@ -1422,7 +1422,7 @@ fn migration_v46_upgrades_from_v45_and_validates_inputs() -> Result<(), Box<dyn 
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(46));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(47));
 
     let orphan = NewBoardEntry::new(
         ProjectId::new("does-not-exist"),
@@ -1555,5 +1555,354 @@ fn unset_vs_clear_storage_and_change_feed_signals() -> Result<(), Box<dyn Error>
         .topic(),
         None
     );
+    Ok(())
+}
+
+fn seed_rich_v46_legacy_db(db_path: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    let mut connection = Connection::open(db_path)?;
+    configure_connection(&connection)?;
+    let registry = build_permission_registry()?;
+    let pre_v47: Vec<Migration> = migrations::MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|migration| migration.version < SchemaVersion::new(47))
+        .collect();
+    apply_migrations(&mut connection, &pre_v47, &registry)?;
+    seed_v46_projects_and_tasks(&connection)?;
+    seed_v46_board_children_and_events(&connection)?;
+    Ok(())
+}
+
+fn seed_v46_projects_and_tasks(connection: &Connection) -> Result<(), Box<dyn Error>> {
+    let statements = [
+        "INSERT INTO projects (id, name, root_path, source_kind, created_at, updated_at)
+         VALUES ('proj-v47', 'Rich V47', '/tmp/proj-v47', 'local', 100, 100);",
+        "INSERT INTO projects (id, name, root_path, source_kind, created_at, updated_at)
+         VALUES ('proj-empty', 'Empty V47', '/tmp/proj-empty', 'local', 100, 100);",
+        "INSERT INTO roles (id, name, immutable, created_at, updated_at)
+         VALUES (70, 'v47-role', 0, 100, 100);",
+        "INSERT INTO access_links
+            (id, role_id, token_hash, label, single_use, created_at)
+         VALUES (71, 70, 'hash-v47-link', 'Reviewer Key', 0, 100);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+             created_at, board_notifications_enabled, board_notifications_cursor,
+             conversation_kind, owner_conversation_id)
+         VALUES (40, 'proj-v47', NULL, 0, 0, 150, 1, 3, 'manager', NULL);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+             created_at, board_notifications_enabled, board_notifications_cursor,
+             conversation_kind, owner_conversation_id)
+         VALUES (41, 'proj-empty', NULL, 0, 0, 150, 1, 9, 'manager', NULL);",
+        "INSERT INTO milestones (id, project_id, title, description, created_at, updated_at)
+         VALUES (10, 'proj-v47', 'Milestone Alpha', 'First wave', 200, 210);",
+        "INSERT INTO milestones (id, project_id, title, description, created_at, updated_at)
+         VALUES (11, 'proj-v47', 'Milestone Beta', 'Second wave', 205, 205);",
+        "INSERT INTO milestone_dependencies
+            (id, project_id, milestone_id, depends_on_milestone_id, created_at, updated_at)
+         VALUES (30, 'proj-v47', 11, 10, 220, 220);",
+        "INSERT INTO tasks
+            (id, project_id, parent_task_id, milestone_id, title, description, status,
+             track, task_type, actor_link_id, created_at, updated_at)
+         VALUES (100, 'proj-v47', NULL, 10, 'Parent Task', 'Top body', 'in_progress',
+                 'orchestrated', 'feature', 71, 300, 310);",
+        "INSERT INTO tasks
+            (id, project_id, parent_task_id, milestone_id, title, description, status,
+             track, task_type, actor_link_id, created_at, updated_at)
+         VALUES (102, 'proj-v47', 100, 10, 'First Sub', 'Sub 1', NULL,
+                 'orchestrated', 'todo', NULL, 301, 301);",
+        "INSERT INTO tasks
+            (id, project_id, parent_task_id, milestone_id, title, description, status,
+             track, task_type, actor_link_id, created_at, updated_at)
+         VALUES (105, 'proj-v47', 100, 10, 'Second Sub', 'Sub 2', 'in_review',
+                 'orchestrated', 'bug', 71, 302, 315);",
+        "INSERT INTO tasks
+            (id, project_id, parent_task_id, milestone_id, title, description, status,
+             track, task_type, actor_link_id, created_at, updated_at)
+         VALUES (109, 'proj-v47', 100, 10, 'Third Sub', 'Sub 3', 'done',
+                 'orchestrated', 'chore', NULL, 303, 303);",
+        "INSERT INTO tasks
+            (id, project_id, parent_task_id, milestone_id, title, description, status,
+             track, task_type, actor_link_id, created_at, updated_at)
+         VALUES (120, 'proj-v47', NULL, 11, 'Blocked Task', 'Waits on parent', 'ready',
+                 'manual', 'research', NULL, 305, 305);",
+    ];
+    for sql in statements {
+        assert_eq!(connection.execute(sql, [])?, 1);
+    }
+    Ok(())
+}
+
+fn seed_v46_board_children_and_events(connection: &Connection) -> Result<(), Box<dyn Error>> {
+    let statements = [
+        "INSERT INTO task_relations
+            (id, project_id, from_task_id, to_task_id, kind, created_at, updated_at)
+         VALUES (50, 'proj-v47', 120, 100, 'depends_on', 320, 320);",
+        "INSERT INTO task_snippets
+            (id, project_id, task_id, content, source, created_at, updated_at)
+         VALUES (60, 'proj-v47', 105, 'critical quote', 'notes.md', 330, 330);",
+        "INSERT INTO task_comments
+            (id, task_id, parent_comment_id, author_kind, author_label, actor_link_id,
+             created_at, updated_at)
+         VALUES (70, 105, NULL, 'user', 'User', 71, 340, 340);",
+        "INSERT INTO task_comment_blocks (id, comment_id, position, kind)
+         VALUES (700, 70, 0, 'attachment');",
+        "INSERT INTO task_comment_block_attachment
+            (block_id, attachment_id, storage_name, display_name, media_type, size_bytes)
+         VALUES (700, 'att-v47-1', 'shot-v47.png', 'shot.png', 'image/png', 4096);",
+        "INSERT INTO task_comment_blocks (id, comment_id, position, kind)
+         VALUES (701, 70, 1, 'text');",
+        "INSERT INTO task_comment_block_text (block_id, content)
+         VALUES (701, 'See screenshot above');",
+        "INSERT INTO task_comments
+            (id, task_id, parent_comment_id, author_kind, author_label, actor_link_id,
+             created_at, updated_at)
+         VALUES (71, 105, 70, 'agent', 'PM', NULL, 345, 345);",
+        "INSERT INTO task_comment_blocks (id, comment_id, position, kind)
+         VALUES (702, 71, 0, 'text');",
+        "INSERT INTO task_comment_block_text (block_id, content)
+         VALUES (702, 'Acknowledged');",
+        "INSERT INTO board_events
+            (seq, project_id, task_id, kind, actor_kind, actor_label, summary, created_at)
+         VALUES (1, 'proj-v47', 100, 'task_created', 'user', 'User', 'Created #100', 300);",
+        "INSERT INTO board_events
+            (seq, project_id, task_id, kind, actor_kind, actor_label, summary, created_at)
+         VALUES (2, 'proj-v47', 105, 'draft_decided', 'user', 'User', 'Rejected draft', 360);",
+        "INSERT INTO board_events
+            (seq, project_id, task_id, kind, actor_kind, actor_label, summary, created_at)
+         VALUES (3, 'proj-v47', 120, 'task_created', 'user', 'User', 'Created #120', 370);",
+        "INSERT INTO board_events
+            (seq, project_id, kind, actor_kind, actor_label, summary, created_at)
+         VALUES (9, 'proj-empty', 'task_deleted', 'user', 'User', 'Old deleted task', 380);",
+        "INSERT INTO board_drafts
+            (id, project_id, task_id, milestone_id, kind, title, file_path, stored_file,
+             author, status, feedback, created_at, updated_at, decided_at,
+             last_touched_conversation_id, pending_rejection_event_seq)
+         VALUES (80, 'proj-v47', 105, NULL, 'design', 'UI Mock', 'mock.html', 'abc.html',
+                 'PM', 'rejected', 'Fix spacing', 350, 360, 360, 40, 2);",
+        "INSERT INTO board_drafts
+            (id, project_id, task_id, milestone_id, kind, title, file_path, stored_file,
+             author, status, feedback, created_at, updated_at, decided_at,
+             last_touched_conversation_id, pending_rejection_event_seq)
+         VALUES (81, 'proj-v47', NULL, 10, 'technical', 'Arch Spec', 'arch.md', NULL,
+                 'PM', 'waiting', '', 355, 355, NULL, 40, NULL);",
+        "INSERT INTO task_evidence
+            (id, task_id, kind, title, summary, reference, author_kind, author_label,
+             created_at, updated_at)
+         VALUES (90, 105, 'command', 'cargo test', 'all green', 'cargo test', 'agent', 'Worker',
+                 365, 365);",
+        "INSERT INTO task_requests
+            (id, task_id, question, status, answer, author_kind, author_label,
+             created_at, updated_at, resolved_at)
+         VALUES (95, 105, 'Ship today?', 'open', '', 'agent', 'Worker', 370, 370, NULL);",
+        "INSERT INTO task_requests
+            (id, task_id, question, status, answer, author_kind, author_label,
+             created_at, updated_at, resolved_at)
+         VALUES (96, 105, 'Use cache?', 'answered', 'Yes', 'agent', 'Worker', 371, 375, 375);",
+        "UPDATE sqlite_sequence SET seq = 250 WHERE name = 'tasks';",
+    ];
+    for sql in statements {
+        assert_eq!(connection.execute(sql, [])?, 1);
+    }
+    Ok(())
+}
+
+fn assert_legacy_board_objects_dropped(store: &SqliteStore) -> Result<(), Box<dyn Error>> {
+    let legacy_objects = [
+        "milestones",
+        "tasks",
+        "task_relations",
+        "milestone_dependencies",
+        "task_snippets",
+        "board_drafts",
+        "task_comments",
+        "task_comment_blocks",
+        "task_comment_block_text",
+        "task_comment_block_attachment",
+        "task_evidence",
+        "task_requests",
+        "board_events",
+        "trg_conversations_clear_draft_pending",
+        "trg_board_drafts_clear_pending_on_conv_null",
+    ];
+    let existing: Vec<String> = store.with_connection(|conn| {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger');")
+            .map_err(|source| StoreError::Query {
+                operation: "inspect sqlite_master after v47",
+                source,
+            })?;
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|source| StoreError::Query {
+                operation: "query sqlite_master after v47",
+                source,
+            })?
+            .collect::<Result<_, _>>()
+            .map_err(|source| StoreError::Query {
+                operation: "read sqlite_master after v47",
+                source,
+            })?;
+        Ok(names)
+    })?;
+    for object_name in legacy_objects {
+        assert!(
+            !existing.iter().any(|name| name == object_name),
+            "legacy schema object {object_name} should be dropped"
+        );
+    }
+    Ok(())
+}
+
+fn assert_v47_migrated_board_contents(
+    board: &beamshift_core::board::ProjectBoard,
+) -> Result<(), Box<dyn Error>> {
+    assert_eq!(board.milestones.len(), 2);
+    assert_eq!(board.milestones[0].id, MilestoneId::new(10));
+    assert_eq!(board.milestones[0].created_at, 200);
+    assert_eq!(board.milestones[0].updated_at, 210);
+    assert_eq!(board.milestone_dependencies.len(), 1);
+    assert_eq!(
+        board.milestone_dependencies[0].id,
+        MilestoneDependencyId::new(30)
+    );
+
+    assert_eq!(board.tasks.len(), 5);
+    let sub1 = board
+        .tasks
+        .iter()
+        .find(|task| task.id == TaskId::new(102))
+        .ok_or("missing subtask 102")?;
+    let sub2 = board
+        .tasks
+        .iter()
+        .find(|task| task.id == TaskId::new(105))
+        .ok_or("missing subtask 105")?;
+    let sub3 = board
+        .tasks
+        .iter()
+        .find(|task| task.id == TaskId::new(109))
+        .ok_or("missing subtask 109")?;
+    assert_eq!(sub1.display_key(), "#100.1");
+    assert_eq!(sub2.display_key(), "#100.2");
+    assert_eq!(sub3.display_key(), "#100.3");
+    assert_eq!(sub2.created_at, 302);
+    assert_eq!(sub2.updated_at, 315);
+    assert_eq!(sub2.actor_link_id, Some(AccessLinkId::new(71)?));
+
+    assert_eq!(board.task_relations.len(), 1);
+    assert_eq!(board.task_relations[0].id, TaskRelationId::new(50));
+    assert_eq!(board.task_snippets.len(), 1);
+    assert_eq!(board.task_snippets[0].id, TaskSnippetId::new(60));
+    assert_eq!(board.task_snippets[0].source, "notes.md");
+
+    assert_eq!(board.comments.len(), 2);
+    assert_eq!(board.comments[0].id, TaskCommentId::new(70));
+    assert_eq!(
+        board.comments[0].actor_link_label.as_deref(),
+        Some("Reviewer Key")
+    );
+    assert_eq!(
+        board.comments[0].blocks,
+        vec![
+            CommentBlock::Attachment {
+                attachment_id: CommentAttachmentId::new("att-v47-1"),
+                attachment: StoredAttachment {
+                    storage_name: String::from("shot-v47.png"),
+                    display_name: String::from("shot.png"),
+                    media_type: String::from("image/png"),
+                    size_bytes: 4096,
+                },
+            },
+            CommentBlock::Text {
+                content: String::from("See screenshot above"),
+            },
+        ]
+    );
+    assert_eq!(
+        board.comments[1].parent_comment_id,
+        Some(TaskCommentId::new(70))
+    );
+
+    assert_eq!(board.drafts.len(), 2);
+    let rejected_draft = board
+        .drafts
+        .iter()
+        .find(|draft| draft.id == DraftId::new(80))
+        .ok_or("missing draft 80")?;
+    assert_eq!(rejected_draft.status, DraftStatus::Rejected);
+    assert_eq!(rejected_draft.feedback, "Fix spacing");
+    assert_eq!(rejected_draft.stored_file.as_deref(), Some("abc.html"));
+    assert_eq!(rejected_draft.created_at, 350);
+    assert_eq!(rejected_draft.updated_at, 360);
+    assert_eq!(rejected_draft.decided_at, Some(360));
+    assert_eq!(
+        rejected_draft.last_touched_conversation_id,
+        Some(ConversationId::new(40))
+    );
+
+    assert_eq!(board.evidence.len(), 1);
+    assert_eq!(board.evidence[0].id, TaskEvidenceId::new(90));
+    assert_eq!(board.requests.len(), 2);
+    assert_eq!(board.requests[0].status, TaskRequestStatus::Open);
+    assert_eq!(board.requests[1].status, TaskRequestStatus::Answered);
+    assert_eq!(board.requests[1].answer, "Yes");
+    assert_eq!(board.requests[1].resolved_at, Some(375));
+    Ok(())
+}
+
+#[test]
+fn migration_v47_migrates_legacy_board_data_cursors_and_drops_legacy_tables()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempStoreDir::new("v47-migration")?;
+    let db_path = dir.path.join(crate::DATABASE_FILENAME);
+    seed_rich_v46_legacy_db(&db_path)?;
+
+    let store = SqliteStore::open(&dir.path)?;
+    let status = store.status()?;
+    assert_eq!(status.schema_version, SchemaVersion::new(47));
+    assert!(status.foreign_keys_enabled);
+    assert_legacy_board_objects_dropped(&store)?;
+
+    let project_id = ProjectId::new("proj-v47");
+    let board = store.load_board(&project_id)?;
+    assert_v47_migrated_board_contents(&board)?;
+
+    let pending_rejections =
+        store.list_pending_draft_rejections_for_conversation(ConversationId::new(40))?;
+    assert_eq!(pending_rejections.len(), 1);
+    assert_eq!(pending_rejections[0].draft.id, DraftId::new(80));
+    assert!(pending_rejections[0].event_seq > 0);
+    assert!(pending_rejections[0].event_seq <= board.latest_cursor);
+
+    let conv = store
+        .get_conversation(ConversationId::new(40))?
+        .ok_or("missing conversation 40")?;
+    assert_eq!(conv.board_notifications_cursor, board.latest_cursor);
+    assert!(
+        store
+            .list_board_events_since(&project_id, conv.board_notifications_cursor, 50)?
+            .is_empty()
+    );
+
+    let empty_conv = store
+        .get_conversation(ConversationId::new(41))?
+        .ok_or("missing conversation 41")?;
+    assert_eq!(empty_conv.board_notifications_cursor, 0);
+
+    let next_task = store.create_task(
+        &NewTask {
+            project_id,
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Post-v47 task"),
+            description: String::new(),
+            status: None,
+            track: None,
+            task_type: None,
+        },
+        None,
+    )?;
+    assert!(next_task.id.as_i64() > 250);
     Ok(())
 }

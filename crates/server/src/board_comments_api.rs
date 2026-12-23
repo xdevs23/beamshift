@@ -19,7 +19,7 @@ use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_store::SqliteStore;
 use tokio::task;
-use tracing::{error, warn};
+use tracing::error;
 
 use crate::auth::AuthenticatedSession;
 use crate::board_api::{
@@ -142,24 +142,11 @@ pub async fn delete_task_comment(
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
 
-    let Some(deleted_comment) = deleted else {
+    if !deleted {
         return Err(BoardApiError::not_found(
             "comment_not_found",
             "Comment not found.",
         ));
-    };
-
-    if !deleted_comment.attachment_files.is_empty() {
-        let board_attachments = Arc::clone(&context.board_attachments);
-        let project_id = deleted_comment.project_id;
-        let files = deleted_comment.attachment_files;
-        let cleanup = task::spawn_blocking(move || {
-            board_attachments.remove_committed_files(&project_id, &files);
-        })
-        .await;
-        if let Err(err) = cleanup {
-            warn!(%err, comment_id = id, "board comment attachment cleanup task failed");
-        }
     }
 
     context.bus.push(ChangeSignal::for_project(
@@ -404,11 +391,52 @@ mod tests {
             };
             Ok((comment.id, file_path))
         }
+
+        fn attach_managed_draft(
+            &self,
+            task_id: beamshift_core::board::TaskId,
+            bytes: &[u8],
+        ) -> Result<(beamshift_core::board_draft::DraftId, PathBuf), String> {
+            let draft_name = crate::draft_storage::ManagedDraftName::generate("html")
+                .map_err(|err| err.to_string())?;
+            let mut reader = bytes;
+            let mut draft_guard = crate::draft_storage::stream_reader_to_managed_draft(
+                &self.temp.path,
+                &self.project_id,
+                &draft_name,
+                &mut reader,
+            )
+            .map_err(|_| String::from("draft copy failed"))?;
+            draft_guard.disarm();
+            let draft_file = self
+                .temp
+                .path
+                .join("drafts")
+                .join(self.project_id.as_str())
+                .join(draft_name.as_str());
+            let draft_input = beamshift_core::board_draft::NewBoardDraft::new(
+                beamshift_core::board_draft::DraftKind::Design,
+                "Mockup",
+                "mock.html",
+                "PM",
+            )
+            .and_then(|draft| draft.with_stored_file(draft_name.as_str()))
+            .map_err(|err| err.to_string())?;
+            let draft = self
+                .store
+                .create_board_draft(
+                    beamshift_core::board_draft::DraftTarget::Task(task_id),
+                    &draft_input,
+                    &beamshift_core::board_event::BoardEventActor::user(),
+                )
+                .map_err(|err| err.to_string())?;
+            Ok((draft.id, draft_file))
+        }
     }
 
     #[tokio::test]
-    async fn cleans_up_disk_files_on_comment_subtree_task_and_project_delete() -> Result<(), String>
-    {
+    async fn preserves_disk_files_on_comment_and_task_delete_and_cleans_on_project_delete()
+    -> Result<(), String> {
         let fx = CleanupFixture::open()?;
 
         let (root_id, root_file) = fx
@@ -425,17 +453,13 @@ mod tests {
         assert!(root_file.exists());
         assert!(reply_file.exists());
 
-        let deleted_comment = fx
-            .store
-            .delete_task_comment(root_id)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| String::from("missing deleted comment"))?;
-        fx.board_attachments.remove_committed_files(
-            &deleted_comment.project_id,
-            &deleted_comment.attachment_files,
+        assert!(
+            fx.store
+                .delete_task_comment(root_id)
+                .map_err(|err| err.to_string())?
         );
-        assert!(!root_file.exists());
-        assert!(!reply_file.exists());
+        assert!(root_file.exists());
+        assert!(reply_file.exists());
 
         let (_, parent_file) = fx
             .post_attachment_comment(fx.parent_task, None, "parent.png", b"\x89PNG\r\n\x1a\np")
@@ -446,17 +470,24 @@ mod tests {
         assert!(parent_file.exists());
         assert!(sub_file.exists());
 
-        let deleted_task = fx
-            .store
-            .delete_task(fx.parent_task)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| String::from("missing deleted task"))?;
-        fx.board_attachments.remove_committed_files(
-            &deleted_task.project_id,
-            &deleted_task.comment_attachment_files,
+        assert!(
+            fx.store
+                .delete_task(fx.parent_task)
+                .map_err(|err| err.to_string())?
         );
-        assert!(!parent_file.exists());
-        assert!(!sub_file.exists());
+        assert!(parent_file.exists());
+        assert!(sub_file.exists());
+
+        let (draft_id, draft_file) =
+            fx.attach_managed_draft(fx.second_task, b"<html>draft</html>")?;
+        assert!(draft_file.exists());
+        assert!(
+            fx.store
+                .delete_board_draft(draft_id)
+                .map_err(|err| err.to_string())?
+                .is_some()
+        );
+        assert!(draft_file.exists());
 
         let (_, proj_file) = fx
             .post_attachment_comment(fx.second_task, None, "proj.png", b"\x89PNG\r\n\x1a\nproj")
@@ -467,11 +498,21 @@ mod tests {
 
         assert!(
             fx.store
+                .delete_task(fx.second_task)
+                .map_err(|err| err.to_string())?
+        );
+        assert!(draft_file.exists());
+        assert!(proj_file.exists());
+
+        assert!(
+            fx.store
                 .delete_project(&fx.project_id)
                 .map_err(|err| err.to_string())?
         );
         fx.board_attachments.delete_project(&fx.project_id).await;
+        crate::draft_storage::remove_project_drafts_dir(&fx.temp.path, &fx.project_id);
         assert!(!proj_file.exists());
+        assert!(!draft_file.exists());
         assert!(!att_dir.as_path().exists());
         Ok(())
     }

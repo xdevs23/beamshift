@@ -7,8 +7,7 @@ use std::str::FromStr;
 
 use crate::access::AccessLinkId;
 use crate::board_comment::{
-    CommentAttachmentId, CommentAttachmentRecord, DeletedTaskComment, NewTaskComment, TaskComment,
-    TaskCommentId,
+    CommentAttachmentId, CommentAttachmentRecord, NewTaskComment, TaskComment, TaskCommentId,
 };
 use crate::board_draft::{
     BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft, PendingDraftRejection,
@@ -560,6 +559,7 @@ pub struct Task {
     pub id: TaskId,
     pub project_id: ProjectId,
     pub parent_task_id: Option<TaskId>,
+    pub subtask_number: Option<u32>,
     pub milestone_id: Option<MilestoneId>,
     pub title: String,
     pub description: String,
@@ -577,6 +577,14 @@ impl Task {
     #[must_use]
     pub const fn is_subtask(&self) -> bool {
         self.parent_task_id.is_some()
+    }
+
+    #[must_use]
+    pub fn display_key(&self) -> String {
+        let rank = self
+            .subtask_number
+            .and_then(|number| usize::try_from(number).ok());
+        self.display_key_with_rank(rank)
     }
 
     #[must_use]
@@ -673,13 +681,6 @@ pub struct TaskWriteGuard {
 pub struct SnippetWriteGuard {
     pub write: TaskWriteGuard,
     pub scoped_task_id: Option<TaskId>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeletedTask {
-    pub project_id: ProjectId,
-    pub stored_draft_files: Vec<String>,
-    pub comment_attachment_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -941,19 +942,9 @@ pub trait BoardStore: Send + Sync {
         actor: &BoardEventActor,
     ) -> Result<Task, Self::Error>;
 
-    fn delete_task(&self, id: TaskId) -> Result<Option<DeletedTask>, Self::Error>;
+    fn delete_task(&self, id: TaskId) -> Result<bool, Self::Error>;
 
-    fn delete_task_as(
-        &self,
-        id: TaskId,
-        actor: &BoardEventActor,
-    ) -> Result<Option<DeletedTask>, Self::Error>;
-
-    fn subtask_rank(
-        &self,
-        parent_id: TaskId,
-        task_id: TaskId,
-    ) -> Result<Option<usize>, Self::Error>;
+    fn delete_task_as(&self, id: TaskId, actor: &BoardEventActor) -> Result<bool, Self::Error>;
 
     fn create_task_relation(
         &self,
@@ -1077,16 +1068,13 @@ pub trait BoardStore: Send + Sync {
         guard: Option<&TaskWriteGuard>,
     ) -> Result<TaskComment, Self::Error>;
 
-    fn delete_task_comment(
-        &self,
-        id: TaskCommentId,
-    ) -> Result<Option<DeletedTaskComment>, Self::Error>;
+    fn delete_task_comment(&self, id: TaskCommentId) -> Result<bool, Self::Error>;
 
     fn delete_task_comment_as(
         &self,
         id: TaskCommentId,
         actor: &BoardEventActor,
-    ) -> Result<Option<DeletedTaskComment>, Self::Error>;
+    ) -> Result<bool, Self::Error>;
 
     fn find_comment_attachment(
         &self,

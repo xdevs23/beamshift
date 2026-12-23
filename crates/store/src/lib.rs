@@ -4,18 +4,12 @@
 mod access;
 mod access_error;
 mod auth;
-mod board;
-mod board_comments;
 #[cfg(test)]
 mod board_draft_tests;
-mod board_drafts;
-mod board_events;
-mod board_evidence;
+#[cfg(test)]
+mod board_event_tests;
 mod board_ledger;
 mod board_link_error;
-mod board_relations;
-mod board_requests;
-mod board_snippets;
 #[cfg(test)]
 mod board_tests;
 mod board_transition_error;
@@ -84,6 +78,7 @@ pub struct SqliteStore {
     path: PathBuf,
     permission_registry: Arc<PermissionRegistry>,
     permission_cache: PermissionCache,
+    board_fold_cache: board_ledger::BoardFoldCache,
 }
 
 impl SqliteStore {
@@ -125,6 +120,7 @@ impl SqliteStore {
             path,
             permission_registry,
             permission_cache: PermissionCache::new(cache_mode),
+            board_fold_cache: board_ledger::BoardFoldCache::new(),
         })
     }
 
@@ -385,29 +381,33 @@ impl ProjectStore for SqliteStore {
     }
 
     fn delete_project(&self, id: &ProjectId) -> Result<bool, Self::Error> {
-        let id = id.clone();
+        let project_id = id.clone();
         let (deleted, affected_roles) = self.transact(move |transaction| {
-            let affected_roles = access::list_roles_referencing_project_in_tx(transaction, &id)?;
+            let affected_roles =
+                access::list_roles_referencing_project_in_tx(transaction, &project_id)?;
             let detached_blocks = transaction
                 .execute(
                     "DELETE FROM conversation_blocks
                      WHERE conversation_id IN (
                          SELECT id FROM conversations WHERE project_id = ?1
                      );",
-                    params![id.as_str()],
+                    params![project_id.as_str()],
                 )
                 .map_err(|source| StoreError::Query {
                     operation: "delete_project_conversation_blocks",
                     source,
                 })?;
             let deleted = transaction
-                .execute("DELETE FROM projects WHERE id = ?1;", params![id.as_str()])
+                .execute(
+                    "DELETE FROM projects WHERE id = ?1;",
+                    params![project_id.as_str()],
+                )
                 .map_err(|source| StoreError::Query {
                     operation: "delete_project",
                     source,
                 })?;
             tracing::debug!(
-                project_id = id.as_str(),
+                project_id = project_id.as_str(),
                 detached_blocks,
                 deleted,
                 "deleted project"
@@ -417,8 +417,32 @@ impl ProjectStore for SqliteStore {
         for role_id in affected_roles {
             self.permission_cache.invalidate_role(role_id);
         }
+        self.board_fold_cache.invalidate_project(id);
         Ok(deleted)
     }
+}
+
+pub(crate) fn ensure_project_exists(
+    connection: &Connection,
+    project_id: &ProjectId,
+) -> Result<(), StoreError> {
+    let exists: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM projects WHERE id = ?1;",
+            params![project_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "ensure_project_exists",
+            source,
+        })?;
+    if exists.is_none() {
+        return Err(StoreError::ProjectNotFound {
+            id: project_id.as_str().to_owned(),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn insert_project_in_tx(
@@ -630,6 +654,9 @@ fn run_migration_transaction(
     let transaction = connection
         .transaction()
         .map_err(|source| StoreError::BeginTransaction { source })?;
+    if migration.version == SchemaVersion::new(47) {
+        board_ledger::migrate_v47_in_tx(&transaction)?;
+    }
     transaction
         .execute_batch(migration.sql)
         .map_err(|source| StoreError::Migration {

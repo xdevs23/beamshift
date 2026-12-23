@@ -20,7 +20,7 @@ use beamshift_core::ledger::{
 };
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::store::{Database, SchemaVersion};
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use uuid::Uuid;
 
 use crate::{SqliteStore, StoreError, apply_migrations, configure_connection, migrations};
@@ -231,7 +231,7 @@ fn migration_30_backfills_matching_manager_drafts_and_ignores_invalid_or_cross_p
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(46));
+    assert_eq!(status.schema_version, SchemaVersion::new(47));
     assert!(status.foreign_keys_enabled);
 
     let expected = [
@@ -588,17 +588,6 @@ fn cas_clear_protects_concurrent_re_rejection_and_respects_stopped_state()
     Ok(())
 }
 
-fn read_pending_rejection_seq(
-    conn: &Connection,
-    draft_id: DraftId,
-) -> Result<Option<i64>, DraftTestError> {
-    Ok(conn.query_row(
-        "SELECT pending_rejection_event_seq FROM board_drafts WHERE id = ?1;",
-        params![draft_id.as_i64()],
-        |row| row.get(0),
-    )?)
-}
-
 #[test]
 fn moving_or_deleting_conversation_clears_draft_links_and_pending_rejections()
 -> Result<(), DraftTestError> {
@@ -700,48 +689,6 @@ fn moving_or_deleting_conversation_clears_draft_links_and_pending_rejections()
         Some(conv_move.id),
     )?;
     assert_eq!(cross_draft.last_touched_conversation_id, None);
-
-    let conn = Connection::open(store.path())?;
-    assert_eq!(read_pending_rejection_seq(&conn, draft_move.id)?, None);
-    assert_eq!(read_pending_rejection_seq(&conn, draft_delete.id)?, None);
-    Ok(())
-}
-
-#[test]
-fn nulling_last_touched_conversation_clears_pending_rejection_via_trigger()
--> Result<(), DraftTestError> {
-    let dir = TempDirGuard::new("beamshift-draft-null-trigger")?;
-    let store = SqliteStore::open(&dir.path)?;
-    let proj_a = create_project(&store, &dir.path, "proj-null-trigger")?;
-    let conv = store.create_conversation(&proj_a)?;
-    let task_id = create_task(&store, &proj_a, None, "Trigger task")?;
-    let draft = attach_draft(
-        &store,
-        DraftTarget::Task(task_id),
-        DraftKind::Design,
-        "Direct null update",
-        "direct-null.html",
-        Some(conv.id),
-    )?;
-    assert_eq!(
-        decide_draft(
-            &store,
-            draft.id,
-            DraftDecisionAction::Reject,
-            "Before direct null"
-        )?
-        .status,
-        DraftStatus::Rejected
-    );
-
-    let db = Connection::open(store.path())?;
-    assert!(read_pending_rejection_seq(&db, draft.id)?.is_some());
-    let updated_rows = db.execute(
-        "UPDATE board_drafts SET last_touched_conversation_id = NULL WHERE id = ?1;",
-        params![draft.id.as_i64()],
-    )?;
-    assert_eq!(updated_rows, 1);
-    assert_eq!(read_pending_rejection_seq(&db, draft.id)?, None);
     Ok(())
 }
 

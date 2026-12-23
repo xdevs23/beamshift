@@ -18,7 +18,6 @@ use crate::staged_attachment_store::{
     ClaimedStagedBatch, MaterializedStagedBatch, PendingDeleteOutcome, StagedAttachment,
     StagedAttachmentDeleteError, StagedAttachmentMaterializeError, StagedAttachmentOpenError,
     StagedAttachmentResolveError, StagedAttachmentStore, StagedAttachmentStoreError,
-    remove_dir_if_empty,
 };
 
 const PENDING_UPLOADS_SUBDIR: &str = "board/pending-uploads";
@@ -186,45 +185,6 @@ impl BoardAttachmentStore {
         })
     }
 
-    pub fn remove_committed_files(&self, project_id: &ProjectId, storage_names: &[String]) {
-        if storage_names.is_empty() {
-            return;
-        }
-        let Ok(project_uuid) = Uuid::parse_str(project_id.as_str()) else {
-            warn!(
-                project_id = project_id.as_str(),
-                "refusing to delete board attachment files for invalid project id"
-            );
-            return;
-        };
-        let rel_dir = PathBuf::from(project_uuid.to_string());
-        let project_dir = match self.attachments_root.open_dir_handle_nofollow(&rel_dir) {
-            Ok(dir) => dir,
-            Err(ConfinedPathError::NotFound) => return,
-            Err(err) => {
-                warn!(
-                    project_id = project_id.as_str(),
-                    %err,
-                    "failed to open committed board attachments directory for cleanup"
-                );
-                return;
-            }
-        };
-        for storage_name in storage_names {
-            if let Err(err) = project_dir.remove_file_nofollow(OsStr::new(storage_name)) {
-                warn!(
-                    project_id = project_id.as_str(),
-                    storage_name,
-                    %err,
-                    "failed to remove committed board attachment file"
-                );
-            }
-        }
-        let project_dir_path = project_dir.as_path().to_path_buf();
-        drop(project_dir);
-        remove_dir_if_empty(&project_dir_path);
-    }
-
     pub async fn delete_project(&self, project_id: &ProjectId) {
         self.staged.delete_project_pending(project_id).await;
         let Ok(project_uuid) = Uuid::parse_str(project_id.as_str()) else {
@@ -356,20 +316,6 @@ mod tests {
                 & 0o777,
             0o600
         );
-
-        store.remove_committed_files(
-            &project_id,
-            std::slice::from_ref(&committed[0].1.storage_name),
-        );
-        assert!(!file_a.exists());
-        assert!(file_b.exists());
-
-        store.remove_committed_files(
-            &project_id,
-            std::slice::from_ref(&committed[1].1.storage_name),
-        );
-        assert!(!file_b.exists());
-        assert!(!committed_dir.as_path().exists());
 
         let staged_c = store
             .store(

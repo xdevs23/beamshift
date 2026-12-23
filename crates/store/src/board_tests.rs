@@ -18,6 +18,7 @@ use beamshift_core::board_comment::{
 };
 use beamshift_core::board_draft::{DraftKind, NewBoardDraft};
 use beamshift_core::board_event::{BoardEventActor, BoardEventKind};
+use beamshift_core::board_ledger::{BoardFact, BoardLedgerStore, NewBoardEntry};
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
@@ -295,7 +296,7 @@ fn migration_20_upgrades_pre_v20_subtasks_and_enforces_constraints() -> Result<(
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(46));
+    assert_eq!(status.schema_version, SchemaVersion::new(47));
     assert!(status.foreign_keys_enabled);
 
     let board = store.load_board(&ProjectId::new("proj-m20"))?;
@@ -336,23 +337,6 @@ fn migration_20_upgrades_pre_v20_subtasks_and_enforces_constraints() -> Result<(
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<_, _>>()?;
     assert!(fk_violations.is_empty());
-    for invalid in ["recorded", "ready"] {
-        assert!(
-            raw_conn
-                .execute(
-                    "INSERT INTO tasks (project_id, parent_task_id, title, description, status, track, created_at, updated_at)
-                     VALUES ('proj-m20', 10, 'Invalid', '', ?1, 'manual', 1, 1);",
-                    params![invalid],
-                )
-                .is_err()
-        );
-    }
-    let inserted_null_top = raw_conn.execute(
-        "INSERT INTO tasks (project_id, parent_task_id, title, description, status, track, created_at, updated_at)
-         VALUES ('proj-m20', NULL, 'Null top', '', NULL, 'manual', 1, 1);",
-        [],
-    )?;
-    assert_eq!(inserted_null_top, 1);
 
     Ok(())
 }
@@ -805,25 +789,31 @@ fn read_backing_track(db_path: &Path, id: TaskId) -> Result<String, TrackTestErr
     let conn = Connection::open(db_path)?;
     configure_connection(&conn)?;
     let track: String = conn.query_row(
-        "SELECT track FROM tasks WHERE id = ?1;",
+        "SELECT track
+         FROM board_fact_task_track
+         WHERE task_id = ?1
+         ORDER BY entry_row_id DESC, fact_index DESC
+         LIMIT 1;",
         params![id.as_i64()],
         |row| row.get(0),
     )?;
     Ok(track)
 }
 
-fn overwrite_backing_track(
-    db_path: &Path,
+fn append_stale_child_track(
+    store: &SqliteStore,
+    project_id: &ProjectId,
     id: TaskId,
-    raw_track: &str,
+    track: TaskTrack,
 ) -> Result<(), TrackTestError> {
-    let conn = Connection::open(db_path)?;
-    configure_connection(&conn)?;
-    let updated = conn.execute(
-        "UPDATE tasks SET track = ?2 WHERE id = ?1;",
-        params![id.as_i64(), raw_track],
-    )?;
-    assert_eq!(updated, 1);
+    let entry = NewBoardEntry::new(
+        project_id.clone(),
+        BoardEventActor::user(),
+        9_999,
+        vec![BoardFact::TaskTrack { task_id: id, track }],
+    )
+    .map_err(|err| StoreError::from(crate::BoardLedgerStoreError::InvalidStoredEntry(err)))?;
+    drop(store.append_entry(&entry, None)?);
     Ok(())
 }
 
@@ -973,7 +963,7 @@ fn parent_track_change_syncs_subtasks_and_legacy_mismatch_derives_on_read()
         assert_eq!(read_backing_track(&db_path, sub_id)?, "orchestrated");
     }
 
-    overwrite_backing_track(&db_path, sub1.id, "manual")?;
+    append_stale_child_track(&store, &project_id, sub1.id, TaskTrack::Manual)?;
     let derived_from_orch_parent = store
         .get_task(sub1.id)?
         .ok_or(TrackTestError::MissingTask(sub1.id))?;
@@ -1043,7 +1033,7 @@ fn nest_inherits_parent_track_and_promote_preserves_inherited_track() -> Result<
     assert_eq!(nested.track, TaskTrack::Orchestrated);
     assert_eq!(read_backing_track(&db_path, manual_top.id)?, "orchestrated");
 
-    overwrite_backing_track(&db_path, manual_top.id, "manual")?;
+    append_stale_child_track(&store, &project_id, manual_top.id, TaskTrack::Manual)?;
     let promoted = set_parent(&store, manual_top.id, FieldPatch::Clear)?;
     assert_eq!(promoted.parent_task_id, None);
     assert_eq!(promoted.track, TaskTrack::Orchestrated);
@@ -1444,7 +1434,7 @@ fn migration_23_migrates_comment_bodies_and_enforces_attachment_constraints()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(46));
+    assert_eq!(status.schema_version, SchemaVersion::new(47));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v22");
@@ -1501,62 +1491,11 @@ fn migration_23_migrates_comment_bodies_and_enforces_attachment_constraints()
             .is_none()
     );
 
-    assert_v23_schema_constraints(&db_path)?;
-    Ok(())
-}
-
-fn assert_v23_schema_constraints(db_path: &Path) -> Result<(), TrackTestError> {
-    let conn = Connection::open(db_path)?;
-    configure_connection(&conn)?;
-    let has_body_col: bool = conn
-        .prepare("PRAGMA table_info(task_comments);")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .filter_map(Result::ok)
-        .any(|name| name == "body");
-    assert!(!has_body_col);
-
-    assert!(
-        conn.execute(
-            "INSERT INTO task_comment_blocks (comment_id, position, kind) VALUES (100, 1, 'bogus');",
-            [],
-        )
-        .is_err()
-    );
-    assert_eq!(
-        conn.execute(
-            "INSERT INTO task_comment_blocks (comment_id, position, kind) VALUES (100, 1, 'attachment');",
-            [],
-        )?,
-        1
-    );
-    let test_block_id = conn.last_insert_rowid();
-    for bad_name in ["", ".", "..", "a/b.png", "a\\b.png"] {
-        assert!(
-            conn.execute(
-                "INSERT INTO task_comment_block_attachment
-                    (block_id, attachment_id, storage_name, display_name, media_type, size_bytes)
-                 VALUES (?1, 'bad-att', ?2, 'ok.png', 'image/png', 10);",
-                params![test_block_id, bad_name],
-            )
-            .is_err(),
-            "expected storage_name {bad_name:?} to fail CHECK constraint"
-        );
-    }
-    assert!(
-        conn.execute(
-            "INSERT INTO task_comment_block_attachment
-                (block_id, attachment_id, storage_name, display_name, media_type, size_bytes)
-             VALUES (?1, 'bad-neg', 'ok.png', 'ok.png', 'image/png', -1);",
-            params![test_block_id],
-        )
-        .is_err()
-    );
     Ok(())
 }
 
 #[test]
-fn deleting_comments_subtrees_and_tasks_returns_attachment_storage_names_and_cascades()
--> Result<(), TrackTestError> {
+fn deleting_comments_subtrees_and_tasks_hides_attachments_in_fold() -> Result<(), TrackTestError> {
     let dir = TempDirGuard::new("beamshift-comment-cascade")?;
     let store = SqliteStore::open(&dir.path)?;
     let project_id = create_project(&store, "proj-cascade")?;
@@ -1593,14 +1532,7 @@ fn deleting_comments_subtrees_and_tasks_returns_attachment_storage_names_and_cas
     )?;
     assert_eq!(reply_comment.parent_comment_id, Some(root_comment.id));
 
-    let deleted_comment = store
-        .delete_task_comment(root_comment.id)?
-        .ok_or(TrackTestError::MissingTask(parent.id))?;
-    assert_eq!(deleted_comment.project_id, project_id);
-    assert_eq!(
-        deleted_comment.attachment_files,
-        vec![String::from("root.png"), String::from("reply.pdf")]
-    );
+    assert!(store.delete_task_comment(root_comment.id)?);
     assert!(
         store
             .find_comment_attachment(&project_id, &CommentAttachmentId::new("att-root"))?
@@ -1639,17 +1571,7 @@ fn deleting_comments_subtrees_and_tasks_returns_attachment_storage_names_and_cas
     )?;
     assert!(child_c.id.as_i64() > 0);
 
-    let deleted_task = store
-        .delete_task(parent.id)?
-        .ok_or(TrackTestError::MissingTask(parent.id))?;
-    assert_eq!(deleted_task.project_id, project_id);
-    assert_eq!(
-        deleted_task.comment_attachment_files,
-        vec![
-            String::from("parent-task.png"),
-            String::from("child-task.txt"),
-        ]
-    );
+    assert!(store.delete_task(parent.id)?);
     assert!(
         store
             .find_comment_attachment(&project_id, &CommentAttachmentId::new("att-child-task"))?
@@ -1993,7 +1915,7 @@ fn migration_31_defaults_existing_tasks_to_todo_and_enforces_check() -> Result<(
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(46));
+    assert_eq!(status.schema_version, SchemaVersion::new(47));
     assert!(status.foreign_keys_enabled);
 
     let loaded = store
@@ -2003,8 +1925,8 @@ fn migration_31_defaults_existing_tasks_to_todo_and_enforces_check() -> Result<(
 
     let invalid_insert = store.transact(|tx| {
         tx.execute(
-            "INSERT INTO tasks (project_id, title, description, status, track, task_type, created_at, updated_at)
-             VALUES ('proj-m31', 'Bad type', '', 'recorded', 'manual', 'invalid_kind', 1, 1);",
+            "INSERT INTO board_fact_task_type (entry_row_id, fact_index, task_id, task_type)
+             VALUES (1, 99, 41, 'invalid_kind');",
             [],
         )
         .map_err(|source| StoreError::Query {
@@ -2014,18 +1936,15 @@ fn migration_31_defaults_existing_tasks_to_todo_and_enforces_check() -> Result<(
     });
     assert!(invalid_insert.is_err());
 
-    let valid_insert = store.transact(|tx| {
-        tx.execute(
-            "INSERT INTO tasks (project_id, title, description, status, track, task_type, created_at, updated_at)
-             VALUES ('proj-m31', 'Valid type', '', 'recorded', 'manual', ?1, 1, 1);",
-            [TaskType::Bug.as_str()],
-        )
-        .map_err(|source| StoreError::Query {
-            operation: "valid_task_type_insert",
-            source,
-        })
-    })?;
-    assert_eq!(valid_insert, 1);
+    let updated = store.update_task(
+        TaskId::new(41),
+        &TaskPatch {
+            task_type: Some(TaskType::Bug),
+            ..TaskPatch::default()
+        },
+        None,
+    )?;
+    assert_eq!(updated.task_type, TaskType::Bug);
     Ok(())
 }
 
@@ -2614,7 +2533,7 @@ fn empty_task_title_renders_untitled_in_board_event_summaries() -> Result<(), Tr
     )?;
     assert_eq!(moved.status, TaskStatus::Ready);
     let deleted = store.delete_task(created.id)?;
-    assert!(deleted.is_some());
+    assert!(deleted);
 
     let events = store.list_board_events_since(&project_id, 0, 20)?;
     let summaries: Vec<&str> = events.iter().map(|event| event.summary.as_str()).collect();
@@ -2629,6 +2548,89 @@ fn empty_task_title_renders_untitled_in_board_event_summaries() -> Result<(), Tr
             ),
             format!("Deleted {} (untitled)", created.id.display_key()),
         ]
+    );
+    Ok(())
+}
+
+#[test]
+fn deleting_subtask_and_reparenting_older_task_preserve_stable_subtask_keys()
+-> Result<(), TrackTestError> {
+    let dir = TempDirGuard::new("beamshift-stable-subtask-keys")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-stable-keys")?;
+
+    let older_task = store.create_task(
+        &new_top_task(&project_id, "Older standalone", Some(TaskStatus::Recorded)),
+        None,
+    )?;
+    let parent = store.create_task(
+        &new_top_task(&project_id, "Parent", Some(TaskStatus::InProgress)),
+        None,
+    )?;
+    let sub1 = store.create_task(&new_subtask(&project_id, parent.id, "Sub 1"), None)?;
+    let sub2 = store.create_task(&new_subtask(&project_id, parent.id, "Sub 2"), None)?;
+    let sub3 = store.create_task(&new_subtask(&project_id, parent.id, "Sub 3"), None)?;
+    let sub4 = store.create_task(&new_subtask(&project_id, parent.id, "Sub 4"), None)?;
+    let sub5 = store.create_task(&new_subtask(&project_id, parent.id, "Sub 5"), None)?;
+
+    assert!(older_task.id < sub1.id);
+    assert_eq!(sub1.display_key(), format!("#{}.1", parent.id));
+    assert_eq!(sub2.display_key(), format!("#{}.2", parent.id));
+    assert_eq!(sub3.display_key(), format!("#{}.3", parent.id));
+    assert_eq!(sub4.display_key(), format!("#{}.4", parent.id));
+    assert_eq!(sub5.display_key(), format!("#{}.5", parent.id));
+
+    assert!(store.delete_task(sub3.id)?);
+
+    let board_after_delete = store.load_board(&project_id)?;
+    let key_of = |board: &beamshift_core::board::ProjectBoard, id: TaskId| {
+        board
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .map(Task::display_key)
+    };
+    assert_eq!(
+        key_of(&board_after_delete, sub1.id).as_deref(),
+        Some(format!("#{}.1", parent.id).as_str())
+    );
+    assert_eq!(
+        key_of(&board_after_delete, sub2.id).as_deref(),
+        Some(format!("#{}.2", parent.id).as_str())
+    );
+    assert_eq!(key_of(&board_after_delete, sub3.id), None);
+    assert_eq!(
+        key_of(&board_after_delete, sub4.id).as_deref(),
+        Some(format!("#{}.4", parent.id).as_str())
+    );
+    assert_eq!(
+        key_of(&board_after_delete, sub5.id).as_deref(),
+        Some(format!("#{}.5", parent.id).as_str())
+    );
+
+    let reparented = set_parent(&store, older_task.id, FieldPatch::Set(parent.id))?;
+    assert_eq!(reparented.display_key(), format!("#{}.6", parent.id));
+
+    let board_after_reparent = store.load_board(&project_id)?;
+    assert_eq!(
+        key_of(&board_after_reparent, sub1.id).as_deref(),
+        Some(format!("#{}.1", parent.id).as_str())
+    );
+    assert_eq!(
+        key_of(&board_after_reparent, sub2.id).as_deref(),
+        Some(format!("#{}.2", parent.id).as_str())
+    );
+    assert_eq!(
+        key_of(&board_after_reparent, sub4.id).as_deref(),
+        Some(format!("#{}.4", parent.id).as_str())
+    );
+    assert_eq!(
+        key_of(&board_after_reparent, sub5.id).as_deref(),
+        Some(format!("#{}.5", parent.id).as_str())
+    );
+    assert_eq!(
+        key_of(&board_after_reparent, older_task.id).as_deref(),
+        Some(format!("#{}.6", parent.id).as_str())
     );
     Ok(())
 }

@@ -1274,17 +1274,9 @@ async fn handle_create_task(
         task_type,
     };
     let store = Arc::clone(store);
-    let (created, rank) = run_store(move || {
-        let task = store.create_task(&input, Some(&guard))?;
-        let rank = match task.parent_task_id {
-            Some(parent_id) => store.subtask_rank(parent_id, task.id)?,
-            None => None,
-        };
-        Ok((task, rank))
-    })
-    .await?;
+    let created = run_store(move || store.create_task(&input, Some(&guard))).await?;
 
-    encode_json_result(&TaskMutationOutput::from_task(&created, rank))
+    encode_json_result(&TaskMutationOutput::from_task(&created))
 }
 
 async fn handle_update_task(
@@ -1345,17 +1337,9 @@ async fn handle_update_task(
         parent_task_id: args.parent_task_id.into_field_patch(TaskId::new),
     };
     let store = Arc::clone(store);
-    let (updated, rank) = run_store(move || {
-        let updated = store.update_task(task_id, &patch, Some(&guard))?;
-        let rank = match updated.parent_task_id {
-            Some(parent_id) => store.subtask_rank(parent_id, updated.id)?,
-            None => None,
-        };
-        Ok((updated, rank))
-    })
-    .await?;
+    let updated = run_store(move || store.update_task(task_id, &patch, Some(&guard))).await?;
 
-    encode_json_result(&TaskMutationOutput::from_task(&updated, rank))
+    encode_json_result(&TaskMutationOutput::from_task(&updated))
 }
 
 async fn handle_move_task_status(
@@ -1377,17 +1361,9 @@ async fn handle_move_task_status(
         ..TaskPatch::default()
     };
     let store = Arc::clone(store);
-    let (updated, rank) = run_store(move || {
-        let updated = store.update_task(task_id, &patch, Some(&guard))?;
-        let rank = match updated.parent_task_id {
-            Some(parent_id) => store.subtask_rank(parent_id, updated.id)?,
-            None => None,
-        };
-        Ok((updated, rank))
-    })
-    .await?;
+    let updated = run_store(move || store.update_task(task_id, &patch, Some(&guard))).await?;
 
-    encode_json_result(&TaskMutationOutput::from_task(&updated, rank))
+    encode_json_result(&TaskMutationOutput::from_task(&updated))
 }
 
 async fn handle_add_comment(
@@ -1581,11 +1557,7 @@ fn resolve_task_display_key(store: &SqliteStore, task_id: TaskId) -> Result<Stri
     let Some(task) = store.get_task(task_id)? else {
         return Ok(task_id.display_key());
     };
-    let rank = match task.parent_task_id {
-        Some(parent_id) => store.subtask_rank(parent_id, task.id)?,
-        None => None,
-    };
-    Ok(task.display_key_with_rank(rank))
+    Ok(task.display_key())
 }
 
 fn build_relation_output(
@@ -1664,17 +1636,8 @@ struct TaskCounts {
 
 fn compute_task_keys(tasks: &[Task]) -> HashMap<TaskId, String> {
     let mut keys = HashMap::with_capacity(tasks.len());
-    let mut child_rank: HashMap<TaskId, usize> = HashMap::new();
     for task in tasks {
-        let key = match task.parent_task_id {
-            Some(parent_id) => {
-                let rank = child_rank.entry(parent_id).or_insert(0);
-                *rank += 1;
-                TaskId::subtask_key(parent_id, *rank)
-            }
-            None => task.id.display_key(),
-        };
-        if keys.insert(task.id, key).is_some() {
+        if keys.insert(task.id, task.display_key()).is_some() {
             error!(
                 task_id = task.id.as_i64(),
                 "duplicate task id in board snapshot"

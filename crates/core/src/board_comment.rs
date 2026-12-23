@@ -78,12 +78,6 @@ pub struct CommentAttachmentRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeletedTaskComment {
-    pub project_id: ProjectId,
-    pub attachment_files: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskComment {
     pub id: TaskCommentId,
     pub task_id: TaskId,

@@ -452,7 +452,6 @@ impl DaemonEventHandler {
                     scratch_cleanup.tab_exited(&meta);
                 })
                 .await;
-                self.trigger_rollout_check();
             }
             DaemonEvent::HostCommandPending(request) => {
                 hostdo_reconcile::record_waiting_request(&self.store, daemon, *request).await;

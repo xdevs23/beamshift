@@ -305,7 +305,7 @@ impl SchedulerFixture {
             .wake_rx
             .take()
             .ok_or(SchedulerTestError::ChannelClosed("manager wake"))?;
-        self.runner_handle = Some(self.runner.spawn_loop(wake_rx));
+        self.runner_handle = Some(self.runner.spawn_loop(wake_rx, None));
         Ok(())
     }
 

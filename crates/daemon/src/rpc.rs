@@ -224,9 +224,14 @@ fn unit((): ()) -> RpcResponse {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
-    use beamshift_daemon_protocol::protocol::{RpcRequest, RpcResponse};
+    use beamshift_core::project::ProjectId;
+    use beamshift_core::terminal::{LaunchSpec, TabId, TabState, TerminalBackend};
+    use beamshift_daemon_protocol::protocol::{RpcRequest, RpcResponse, VmToolchainWire};
+    use tokio::time::sleep;
 
     use super::answer;
     use crate::context::DaemonContext;
@@ -243,5 +248,105 @@ mod tests {
                 active_sessions: 0,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn stop_if_idle_refuses_live_and_exited_unreleased_tabs_until_closed()
+    -> Result<(), Box<dyn Error>> {
+        let context = DaemonContext::new(PathBuf::from("/tmp/beamshift-rpc-test-hostdo2.sock"));
+        let tab_id = TabId::new("rpc-idle-tab");
+        let project_path = std::env::temp_dir().to_string_lossy().into_owned();
+        let opened = answer(
+            &context,
+            RpcRequest::OpenTab {
+                tab_id: tab_id.as_str().to_owned(),
+                spec: Box::new(
+                    LaunchSpec::LocalShell {
+                        project_id: ProjectId::new("proj-rpc"),
+                        project_path,
+                        label: String::from("shell"),
+                    }
+                    .into(),
+                ),
+                cols: 80,
+                rows: 24,
+                host_files: Vec::new(),
+                clipboard_host_file: None,
+                mcp_host_file: None,
+                agentd_host_file: None,
+                toolchain: Box::new(VmToolchainWire {
+                    agentic_vm_flake: None,
+                    vm_flake_attr: None,
+                    launcher_bin: None,
+                    attach_bin: None,
+                    manager_bin: None,
+                    nix_bin: PathBuf::from("nix"),
+                }),
+            },
+        )
+        .await;
+        assert!(matches!(opened.response, RpcResponse::OpenedTab(_)));
+
+        let while_live = answer(&context, RpcRequest::StopIfIdle).await;
+        assert!(!while_live.trigger_stop);
+        assert_eq!(
+            while_live.response,
+            RpcResponse::StopIfIdle {
+                stopped: false,
+                active_sessions: 1,
+            }
+        );
+
+        let write_outcome = answer(
+            &context,
+            RpcRequest::WriteInput {
+                tab_id: tab_id.as_str().to_owned(),
+                bytes: b"exit\n".to_vec(),
+            },
+        )
+        .await;
+        assert_eq!(write_outcome.response, RpcResponse::Unit);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let meta = context.pty.get_tab(&tab_id)?.ok_or("tab vanished")?;
+            if matches!(meta.state, TabState::Exited { .. }) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("shell tab did not exit within timeout".into());
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+
+        let while_exited_unreleased = answer(&context, RpcRequest::StopIfIdle).await;
+        assert!(!while_exited_unreleased.trigger_stop);
+        assert_eq!(
+            while_exited_unreleased.response,
+            RpcResponse::StopIfIdle {
+                stopped: false,
+                active_sessions: 1,
+            }
+        );
+
+        let close_outcome = answer(
+            &context,
+            RpcRequest::CloseTab {
+                tab_id: tab_id.as_str().to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(close_outcome.response, RpcResponse::Closed(true));
+
+        let after_release = answer(&context, RpcRequest::StopIfIdle).await;
+        assert!(after_release.trigger_stop);
+        assert_eq!(
+            after_release.response,
+            RpcResponse::StopIfIdle {
+                stopped: true,
+                active_sessions: 0,
+            }
+        );
+        Ok(())
     }
 }

@@ -420,35 +420,7 @@ fn format_status_text(status: &ServerStatus) -> String {
     {
         lines.push(format!("  Running daemon: {running}"));
     }
-    for rollout in &status.component_rollouts {
-        match &rollout.status {
-            ComponentRolloutState::Deferred {
-                active_sessions, ..
-            } => lines.push(format!(
-                "  Rollout ({}): deferred ({active_sessions} active session(s))",
-                rollout.component
-            )),
-            ComponentRolloutState::Applying { .. } => {
-                lines.push(format!("  Rollout ({}): applying", rollout.component));
-            }
-            ComponentRolloutState::BackedOff {
-                attempts,
-                exhausted,
-                ..
-            } => {
-                let suffix = if *exhausted {
-                    "exhausted"
-                } else {
-                    "backing off"
-                };
-                lines.push(format!(
-                    "  Rollout ({}): {suffix} after {attempts} attempt(s)",
-                    rollout.component
-                ));
-            }
-            ComponentRolloutState::UpToDate | ComponentRolloutState::MissingHash => {}
-        }
-    }
+    append_component_rollout_lines(&mut lines, &status.component_rollouts);
     lines.push(format!("  Boot ID: {}", status.boot_id));
     lines.push(format!(
         "  Started: {}",
@@ -485,6 +457,47 @@ fn format_status_text(status: &ServerStatus) -> String {
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+fn append_component_rollout_lines(
+    lines: &mut Vec<String>,
+    rollouts: &[beamshift_server::control::ComponentRolloutReport],
+) {
+    for rollout in rollouts {
+        match &rollout.status {
+            ComponentRolloutState::Unsupported { .. } => {
+                lines.push(format!(
+                    "  Rollout ({}): unsupported by running daemon",
+                    rollout.component
+                ));
+            }
+            ComponentRolloutState::Deferred {
+                active_sessions, ..
+            } => lines.push(format!(
+                "  Rollout ({}): deferred ({active_sessions} active session(s))",
+                rollout.component
+            )),
+            ComponentRolloutState::Applying { .. } => {
+                lines.push(format!("  Rollout ({}): applying", rollout.component));
+            }
+            ComponentRolloutState::BackedOff {
+                attempts,
+                exhausted,
+                ..
+            } => {
+                let suffix = if *exhausted {
+                    "exhausted"
+                } else {
+                    "backing off"
+                };
+                lines.push(format!(
+                    "  Rollout ({}): {suffix} after {attempts} attempt(s)",
+                    rollout.component
+                ));
+            }
+            ComponentRolloutState::UpToDate | ComponentRolloutState::MissingHash => {}
+        }
+    }
 }
 
 const fn format_tls_mode(mode: TlsMode) -> &'static str {
@@ -542,8 +555,8 @@ mod tests {
     use beamshift_contracts::{ComponentKind, ComponentVersions};
     use beamshift_core::access::AccessStore;
     use beamshift_server::control::{
-        ControlExchangeStage, ControlRuntime, ControlRuntimeConfig, ControlServer, ServerLock,
-        ServerRunDirectory,
+        ControlExchangeStage, ControlListenerHandoff, ControlRuntime, ControlRuntimeConfig,
+        ControlServer, ServerLock, ServerRunDirectory,
     };
     use beamshift_store::SqliteStore;
     use tokio::net::UnixListener;
@@ -581,6 +594,7 @@ mod tests {
         shutdown: CancellationToken,
         on_stop_called: Arc<AtomicBool>,
         server_task: tokio::task::JoinHandle<()>,
+        control_handoff: ControlListenerHandoff,
         _lock: ServerLock,
     }
 
@@ -622,7 +636,9 @@ mod tests {
                 })),
                 handoff_handler: None,
             }));
-            let server_task = ControlServer::spawn(socket, runtime);
+            let (control_handoff, control_handoff_rx) = ControlListenerHandoff::pair();
+            let server_task =
+                ControlServer::spawn_with_handoff(socket, runtime, control_handoff_rx);
             Ok(Self {
                 temp,
                 run_dir,
@@ -630,6 +646,7 @@ mod tests {
                 shutdown,
                 on_stop_called,
                 server_task,
+                control_handoff,
                 _lock: lock,
             })
         }
@@ -637,6 +654,7 @@ mod tests {
         async fn finish(self) -> Result<(), Box<dyn Error>> {
             self.shutdown.cancel();
             self.server_task.await?;
+            drop(self.control_handoff);
             Ok(())
         }
     }

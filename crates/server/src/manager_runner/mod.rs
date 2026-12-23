@@ -669,14 +669,17 @@ impl ManagerRunner {
         }
     }
 
-    pub async fn recover_interrupted_conversations(&self) {
+    pub async fn recover_interrupted_conversations(&self, handoff_started_at_ms: Option<i64>) {
         if self.shutdown.is_cancelled() {
             return;
         }
-        let adopted = self.manager_vms.adopted_conversation_ids().await;
+        let mut skip_ids = self.manager_vms.adopted_conversation_ids().await;
+        skip_ids.extend(lock_unpoison(&self.pending_wakes).iter().copied());
         let store = Arc::clone(&self.store);
-        let recovered =
-            task::spawn_blocking(move || recover_conversations_in_store(&store, &adopted)).await;
+        let recovered = task::spawn_blocking(move || {
+            recover_conversations_in_store(&store, &skip_ids, handoff_started_at_ms)
+        })
+        .await;
         match recovered {
             Ok(Ok(projects)) if !projects.is_empty() => {
                 info!(
@@ -704,6 +707,39 @@ impl ManagerRunner {
         }
     }
 
+    pub async fn wake_pending_conversations_on_startup(&self) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let pending =
+            task::spawn_blocking(move || find_conversations_needing_startup_wake(&store)).await;
+        match pending {
+            Ok(Ok(conv_ids)) if !conv_ids.is_empty() => {
+                info!(
+                    count = conv_ids.len(),
+                    "waking manager conversations with unprocessed pending messages on startup"
+                );
+                for conv_id in conv_ids {
+                    self.wake(conv_id);
+                }
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                error!(
+                    error = &err as &dyn Error,
+                    "failed to scan manager conversations for pending startup wakes"
+                );
+            }
+            Err(err) => {
+                error!(
+                    %err,
+                    "startup pending manager conversation wake scan ended abnormally"
+                );
+            }
+        }
+    }
+
     pub fn unlatch(&self) {
         self.session.unlatch();
         for controller in self.background_work_controllers() {
@@ -714,32 +750,47 @@ impl ManagerRunner {
     #[must_use]
     pub fn spawn_loop(
         self: &Arc<Self>,
-        mut wake_rx: mpsc::UnboundedReceiver<ConversationId>,
+        wake_rx: mpsc::UnboundedReceiver<ConversationId>,
+        startup_ready: Option<oneshot::Receiver<()>>,
     ) -> task::JoinHandle<()> {
         let runner = Arc::clone(self);
         tokio::spawn(async move {
-            loop {
-                let first = tokio::select! {
-                    () = runner.shutdown.cancelled() => break,
-                    next = wake_rx.recv() => match next {
-                        Some(conv_id) => conv_id,
-                        None => break,
-                    },
-                };
-                let mut batch = vec![first];
-                while let Ok(next_id) = wake_rx.try_recv() {
-                    if !batch.contains(&next_id) {
-                        batch.push(next_id);
+            if let Some(startup_ready) = startup_ready {
+                tokio::select! {
+                    () = runner.shutdown.cancelled() => return,
+                    ready = startup_ready => {
+                        if ready.is_err() {
+                            return;
+                        }
                     }
-                }
-                for conv_id in batch {
-                    if runner.shutdown.is_cancelled() {
-                        return;
-                    }
-                    runner.handle_tick(conv_id).await;
                 }
             }
+            runner.run_wake_loop(wake_rx).await;
         })
+    }
+
+    async fn run_wake_loop(self: &Arc<Self>, mut wake_rx: mpsc::UnboundedReceiver<ConversationId>) {
+        loop {
+            let first = tokio::select! {
+                () = self.shutdown.cancelled() => break,
+                next = wake_rx.recv() => match next {
+                    Some(conv_id) => conv_id,
+                    None => break,
+                },
+            };
+            let mut batch = vec![first];
+            while let Ok(next_id) = wake_rx.try_recv() {
+                if !batch.contains(&next_id) {
+                    batch.push(next_id);
+                }
+            }
+            for conv_id in batch {
+                if self.shutdown.is_cancelled() {
+                    return;
+                }
+                self.handle_tick(conv_id).await;
+            }
+        }
     }
 
     pub fn wake(&self, conv_id: ConversationId) {
@@ -4261,13 +4312,20 @@ impl ManagerRunner {
 
 fn recover_conversations_in_store(
     store: &SqliteStore,
-    adopted: &HashSet<ConversationId>,
+    skip_ids: &HashSet<ConversationId>,
+    handoff_started_at_ms: Option<i64>,
 ) -> Result<Vec<ProjectId>, StoreError> {
     let conversations = store.list_all_conversations()?;
     let mut recovered_projects = Vec::new();
     for conversation in conversations {
-        if adopted.contains(&conversation.id) {
+        if skip_ids.contains(&conversation.id) {
             continue;
+        }
+        if let Some(started_at_ms) = handoff_started_at_ms {
+            let blocks = store.list_blocks(conversation.id)?;
+            if is_fresh_handoff_trigger(&conversation, &blocks, started_at_ms) {
+                continue;
+            }
         }
         if recover_conversation_blocks(
             store,
@@ -4280,6 +4338,70 @@ fn recover_conversations_in_store(
         }
     }
     Ok(recovered_projects)
+}
+
+fn is_fresh_handoff_trigger(
+    conversation: &Conversation,
+    blocks: &[Block],
+    handoff_started_at_ms: i64,
+) -> bool {
+    if unresumed_interrupt(conversation, blocks).is_some() {
+        return false;
+    }
+    if !unresolved_tool_error_batch(blocks, RESTART_INTERRUPTED_TOOL_ERROR).is_empty() {
+        return false;
+    }
+    let Some(latest) = blocks.iter().rev().find(|block| {
+        block.id.as_i64() > conversation.inherited_block_count && !block.frontier_transparent()
+    }) else {
+        return false;
+    };
+    latest.created_at >= handoff_started_at_ms
+        && matches!(
+            latest.payload,
+            BlockPayload::Text {
+                role: Role::User,
+                ..
+            } | BlockPayload::Attachment {
+                role: Role::User,
+                ..
+            } | BlockPayload::SlashCommand { .. }
+                | BlockPayload::ScheduledWake { .. }
+                | BlockPayload::BoardNotification { .. }
+                | BlockPayload::SubagentNotification { .. }
+                | BlockPayload::TurnRetry { .. }
+        )
+}
+
+fn find_conversations_needing_startup_wake(
+    store: &SqliteStore,
+) -> Result<Vec<ConversationId>, StoreError> {
+    let conversations = store.list_all_conversations()?;
+    let mut to_wake = Vec::new();
+    for conversation in conversations {
+        let blocks = store.list_blocks(conversation.id)?;
+        if conversation_needs_startup_wake(&conversation, &blocks) {
+            to_wake.push(conversation.id);
+        }
+    }
+    Ok(to_wake)
+}
+
+fn conversation_needs_startup_wake(conversation: &Conversation, blocks: &[Block]) -> bool {
+    if unresumed_interrupt(conversation, blocks).is_some() {
+        return false;
+    }
+    if matches!(
+        queued_state(conversation, blocks),
+        QueuedState::Deliverable(records) if !records.is_empty()
+    ) {
+        return true;
+    }
+    let plan = ratchet::evaluate(conversation, blocks);
+    if matches!(plan.position, ratchet::CursorPosition::Parked { .. }) {
+        return false;
+    }
+    plan.fires_model_turn()
 }
 
 fn recover_conversation_blocks(

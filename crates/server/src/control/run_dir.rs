@@ -98,6 +98,13 @@ pub enum ControlSocketError {
         path: PathBuf,
         source: io::Error,
     },
+    InspectLock {
+        path: PathBuf,
+        source: io::Error,
+    },
+    LockIdentityMismatch {
+        path: PathBuf,
+    },
     AlreadyRunning {
         lock_path: PathBuf,
         control_socket_path: PathBuf,
@@ -141,6 +148,18 @@ impl fmt::Display for ControlSocketError {
             Self::Lock { path, .. } => {
                 write!(formatter, "failed to lock {}", path.display())
             }
+            Self::InspectLock { path, .. } => {
+                write!(
+                    formatter,
+                    "failed to inspect server lock {}",
+                    path.display()
+                )
+            }
+            Self::LockIdentityMismatch { path } => write!(
+                formatter,
+                "inherited server lock descriptor does not match {}",
+                path.display()
+            ),
             Self::AlreadyRunning {
                 lock_path,
                 control_socket_path,
@@ -190,12 +209,15 @@ impl Error for ControlSocketError {
             Self::CreateRunDirectory { source, .. }
             | Self::OpenLock { source, .. }
             | Self::Lock { source, .. }
+            | Self::InspectLock { source, .. }
             | Self::InspectStaleSocket { source, .. }
             | Self::RemoveStaleSocket { source, .. }
             | Self::Bind { source, .. }
             | Self::RestrictSocket { source, .. }
             | Self::InspectBoundSocket { source, .. } => Some(source),
-            Self::AlreadyRunning { .. } | Self::StaleSocketNotASocket { .. } => None,
+            Self::AlreadyRunning { .. }
+            | Self::LockIdentityMismatch { .. }
+            | Self::StaleSocketNotASocket { .. } => None,
         }
     }
 }
@@ -296,12 +318,37 @@ impl ServerLock {
         }
     }
 
-    #[must_use]
-    pub const fn from_inherited(file: File, run_dir: ServerRunDirectory) -> Self {
-        Self {
+    pub fn from_inherited(
+        file: File,
+        run_dir: ServerRunDirectory,
+    ) -> Result<Self, ControlSocketError> {
+        let lock_path = run_dir.lock_path();
+        let fd_meta = file
+            .metadata()
+            .map_err(|source| ControlSocketError::InspectLock {
+                path: lock_path.clone(),
+                source,
+            })?;
+        let path_meta =
+            fs::metadata(&lock_path).map_err(|source| ControlSocketError::InspectLock {
+                path: lock_path.clone(),
+                source,
+            })?;
+        if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+            return Err(ControlSocketError::LockIdentityMismatch { path: lock_path });
+        }
+        Ok(Self {
             file: Some(file),
             run_dir,
-        }
+        })
+    }
+
+    pub fn try_clone_file(&self) -> io::Result<File> {
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("server lock already released"))?;
+        file.try_clone()
     }
 
     #[must_use]
@@ -365,6 +412,9 @@ impl ControlSocket {
                 source,
             }
         })?;
+        if !metadata.file_type().is_socket() {
+            return Err(ControlSocketError::StaleSocketNotASocket { path });
+        }
         Ok(Self {
             listener: Some(listener),
             path,
@@ -377,13 +427,37 @@ impl ControlSocket {
         })
     }
 
-    pub fn into_std_for_handoff(mut self) -> io::Result<StdUnixListener> {
+    pub fn pause_for_handoff(
+        mut self,
+    ) -> Result<(StdUnixListener, PausedControlSocket), (Self, io::Error)> {
+        let Some(listener) = self.listener.take() else {
+            return Err((
+                self,
+                io::Error::other("control socket listener already extracted"),
+            ));
+        };
+        let std_listener = match listener.into_std() {
+            Ok(std_listener) => std_listener,
+            Err(err) => return Err((self, err)),
+        };
+        let cloned = match std_listener.try_clone() {
+            Ok(cloned) => cloned,
+            Err(err) => {
+                if let Ok(restored) = UnixListener::from_std(std_listener) {
+                    self.listener = Some(restored);
+                }
+                return Err((self, err));
+            }
+        };
         self.unlink_on_drop = false;
-        let listener = self
-            .listener
-            .take()
-            .ok_or_else(|| io::Error::other("control socket listener already extracted"))?;
-        listener.into_std()
+        let paused = PausedControlSocket {
+            listener: Some(std_listener),
+            path: self.path.clone(),
+            identity: self.identity,
+            expected_uid: self.expected_uid,
+            unlink_on_drop: true,
+        };
+        Ok((cloned, paused))
     }
 
     #[must_use]
@@ -417,25 +491,70 @@ impl Drop for ControlSocket {
         if !self.unlink_on_drop {
             return;
         }
-        let current = match fs::symlink_metadata(&self.path) {
-            Ok(metadata) => metadata,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
-            Err(err) => {
-                warn!(path = %self.path.display(), %err, "failed to inspect control socket during shutdown");
-                return;
-            }
-        };
-        if !current.file_type().is_socket()
-            || current.dev() != self.identity.dev
-            || current.ino() != self.identity.ino
-        {
+        unlink_socket_if_matching(&self.path, self.identity);
+    }
+}
+
+pub struct PausedControlSocket {
+    listener: Option<StdUnixListener>,
+    path: PathBuf,
+    identity: SocketIdentity,
+    expected_uid: u32,
+    unlink_on_drop: bool,
+}
+
+impl PausedControlSocket {
+    pub fn commit(mut self) {
+        self.unlink_on_drop = false;
+        drop(self.listener.take());
+    }
+
+    pub fn resume(mut self) -> io::Result<ControlSocket> {
+        self.unlink_on_drop = false;
+        let std_listener = self
+            .listener
+            .take()
+            .ok_or_else(|| io::Error::other("paused control socket missing listener"))?;
+        std_listener.set_nonblocking(true)?;
+        let listener = UnixListener::from_std(std_listener)?;
+        Ok(ControlSocket {
+            listener: Some(listener),
+            path: self.path.clone(),
+            identity: self.identity,
+            expected_uid: self.expected_uid,
+            unlink_on_drop: true,
+        })
+    }
+}
+
+impl Drop for PausedControlSocket {
+    fn drop(&mut self) {
+        if !self.unlink_on_drop {
             return;
         }
-        if let Err(err) = fs::remove_file(&self.path)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            warn!(path = %self.path.display(), %err, "failed to remove control socket");
+        unlink_socket_if_matching(&self.path, self.identity);
+    }
+}
+
+fn unlink_socket_if_matching(path: &Path, identity: SocketIdentity) {
+    let current = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        Err(err) => {
+            warn!(path = %path.display(), %err, "failed to inspect control socket during shutdown");
+            return;
         }
+    };
+    if !current.file_type().is_socket()
+        || current.dev() != identity.dev
+        || current.ino() != identity.ino
+    {
+        return;
+    }
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        warn!(path = %path.display(), %err, "failed to remove control socket");
     }
 }
 

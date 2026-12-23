@@ -21,57 +21,45 @@ use tokio_rustls::LazyConfigAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
-use crate::control::{HANDOFF_DRAIN_GRACE, TcpListenerHandoffReceiver};
+use crate::control::{
+    HANDOFF_DRAIN_GRACE, TcpListenerHandoffReceiver, TcpPauseOutcome, handle_tcp_pause_request,
+};
 
 use super::tailscale::{ResolveOutcome, TailscaleTlsResolver, normalize_tailscale_domain};
 
-// Product choice: cap reading ClientHello and completing the TLS handshake after config
-// selection so an idle client cannot hold a connection open; first-time Tailscale certificate
-// provisioning runs under its own timeout during config selection.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-// Product choice: when `accept` fails for a reason no open connection of this server can clear
-// (such as another process exhausting file descriptors), retry after this pause instead of
-// spinning on the error.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-pub async fn serve(
-    listener: TcpListener,
-    fallback_config: Arc<ServerConfig>,
-    tailscale: TailscaleTlsResolver,
-    router: Router,
-    shutdown: CancellationToken,
-) {
-    serve_with_handoff(listener, fallback_config, tailscale, router, shutdown, None).await;
-}
-
 pub async fn serve_with_handoff(
-    listener: TcpListener,
+    mut listener: TcpListener,
     fallback_config: Arc<ServerConfig>,
     tailscale: TailscaleTlsResolver,
     router: Router,
     shutdown: CancellationToken,
-    mut handoff_rx: Option<TcpListenerHandoffReceiver>,
+    mut handoff_rx: TcpListenerHandoffReceiver,
 ) {
     let mut connections = FuturesUnordered::new();
     let mut handed_off = false;
+    let mut handoff_open = true;
     loop {
         tokio::select! {
             () = shutdown.cancelled() => {
                 drop(listener);
                 break;
             }
-            Some(reply_tx) = async {
-                match handoff_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
+            pause_request = handoff_rx.recv(), if handoff_open => {
+                let Some(pause_request) = pause_request else {
+                    handoff_open = false;
+                    continue;
+                };
+                match handle_tcp_pause_request(listener, pause_request, &shutdown, "https").await {
+                    TcpPauseOutcome::Resumed(restored) => listener = restored,
+                    TcpPauseOutcome::Committed => {
+                        handed_off = true;
+                        break;
+                    }
+                    TcpPauseOutcome::Stopped => break,
                 }
-            } => {
-                let extracted = listener.into_std();
-                if reply_tx.send(extracted).is_err() {
-                    warn!("HTTPS listener handoff requester dropped before receiving listener");
-                }
-                handed_off = true;
-                break;
             }
             Some(finished) = connections.next() => report_connection_task_end(finished),
             accepted = listener.accept() => match accepted {
@@ -93,18 +81,19 @@ pub async fn serve_with_handoff(
                             drop(listener);
                             break;
                         }
-                        Some(reply_tx) = async {
-                            match handoff_rx.as_mut() {
-                                Some(rx) => rx.recv().await,
-                                None => std::future::pending().await,
+                        pause_request = handoff_rx.recv(), if handoff_open => {
+                            let Some(pause_request) = pause_request else {
+                                handoff_open = false;
+                                continue;
+                            };
+                            match handle_tcp_pause_request(listener, pause_request, &shutdown, "https").await {
+                                TcpPauseOutcome::Resumed(restored) => listener = restored,
+                                TcpPauseOutcome::Committed => {
+                                    handed_off = true;
+                                    break;
+                                }
+                                TcpPauseOutcome::Stopped => break,
                             }
-                        } => {
-                            let extracted = listener.into_std();
-                            if reply_tx.send(extracted).is_err() {
-                                warn!("HTTPS listener handoff requester dropped before receiving listener");
-                            }
-                            handed_off = true;
-                            break;
                         }
                         Some(finished) = connections.next() => report_connection_task_end(finished),
                         () = sleep(ACCEPT_RETRY_DELAY) => {}

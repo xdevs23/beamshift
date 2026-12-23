@@ -139,7 +139,7 @@ async fn start_turn_until_launching(
     let (mut boot_rx, attach) = fixture.bus.attach(None);
     assert_eq!(attach, AttachOutcome::Replayed { count: 0 });
     let wake_rx = fixture.wake_rx.take().ok_or(DeleteTestError::BusClosed)?;
-    let loop_handle = fixture.runner.spawn_loop(wake_rx);
+    let loop_handle = fixture.runner.spawn_loop(wake_rx, None);
     fixture.runner.unlatch();
     fixture.runner.wake(conv_id);
     loop {

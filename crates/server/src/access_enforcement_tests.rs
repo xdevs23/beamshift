@@ -2038,13 +2038,16 @@ async fn probe_tailscale_tls_handshake(
         host_tls,
         tls_shutdown.clone(),
     );
-    let tls_task = tokio::spawn(crate::tls::serve(
+    let (handoff_tx, handoff_rx) = beamshift_server::control::TcpListenerHandoff::pair();
+    let tls_task = tokio::spawn(crate::tls::serve_with_handoff(
         listener,
         fallback_config,
         resolver,
         axum::Router::new(),
         tls_shutdown.clone(),
+        handoff_rx,
     ));
+    drop(handoff_tx);
 
     let mut roots = rustls::RootCertStore::empty();
     if let Some(ca_der) = trusted_ca {

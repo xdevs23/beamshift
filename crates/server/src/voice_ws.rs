@@ -581,7 +581,7 @@ fn client_message(code: VoiceErrorCode) -> &'static str {
         VoiceErrorCode::ModelLoadFailed => "Unable to load speech model",
         VoiceErrorCode::TerminalClosed => "Terminal closed",
         VoiceErrorCode::RecognizerOverloaded => "Speech recognizer fell behind",
-        VoiceErrorCode::ServerRestarting => "Server is restarting; dictation paused",
+        VoiceErrorCode::ServerRestarting => "Server is restarting; reconnect to continue dictation",
         VoiceErrorCode::SessionFailed | VoiceErrorCode::Unknown => "Dictation stopped unexpectedly",
     }
 }

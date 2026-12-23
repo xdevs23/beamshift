@@ -5309,7 +5309,7 @@ pub(super) mod delete_conversation_tests {
         );
 
         let wake_rx = fixture.wake_rx.take().ok_or(DeleteTestError::BusClosed)?;
-        let loop_handle = fixture.runner.spawn_loop(wake_rx);
+        let loop_handle = fixture.runner.spawn_loop(wake_rx, None);
         fixture.runner.unlatch();
         fixture.runner.wake(conv.id);
 
@@ -10296,7 +10296,7 @@ mod session_routes_tests {
         let (_dummy_tx, dummy_rx) = mpsc::unbounded_channel();
         let real_wake_rx = std::mem::replace(&mut fx.wake_rx, dummy_rx);
         fx.manager_runner.unlatch();
-        let runner_loop = fx.manager_runner.spawn_loop(real_wake_rx);
+        let runner_loop = fx.manager_runner.spawn_loop(real_wake_rx, None);
 
         let (project, _) = fx.create_managed_project("proj-bg-wakeup", "main")?;
         let conv_id = seed_prequeued_waiting_conversation(&fx.store, &project.id)?;

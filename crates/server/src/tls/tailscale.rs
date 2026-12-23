@@ -2762,13 +2762,16 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let router = Router::new().route("/ping", get(|| async { "pong" }));
-        let server_task = tokio::spawn(crate::tls::serve(
+        let (handoff_tx, handoff_rx) = crate::control::TcpListenerHandoff::pair();
+        let server_task = tokio::spawn(crate::tls::serve_with_handoff(
             listener,
             fallback_cert.config,
             resolver,
             router,
             shutdown.clone(),
+            handoff_rx,
         ));
+        drop(handoff_tx);
 
         let local_connector = build_test_tls_connector(fallback_chain.ca_der)?;
         let tls_local = local_connector

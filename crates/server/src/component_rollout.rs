@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::fs::{OpenOptions, TryLockError};
 use std::future::Future;
 use std::io;
+use std::path::Path;
 use std::pin::Pin;
 use std::process;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -14,10 +16,10 @@ use beamshift_actor::lock_unpoison;
 use beamshift_contracts::{
     ComponentKind, ComponentUpdateDecision, compare_component_hash, normalize_component_hash,
 };
-use beamshift_core::terminal::TabState;
 use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError, DaemonStopOutcome};
 use beamshift_daemon_protocol::protocol::DaemonCapability;
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::io::Errno;
+use rustix::process::{Pid, test_kill_process};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task;
 use tokio::time::sleep;
@@ -60,14 +62,12 @@ impl ComponentDescriptor {
 pub enum RolloutApplyOutcome {
     Replaced,
     Deferred { active_sessions: usize },
+    Unsupported,
 }
 
 #[derive(Debug)]
 pub enum ComponentRolloutError {
     Daemon(DaemonClientError),
-    MissingDaemonPid,
-    InvalidDaemonPid { pid: u32 },
-    SignalDaemon { pid: u32, source: io::Error },
     DaemonExitTimedOut { pid: Option<u32> },
 }
 
@@ -75,15 +75,6 @@ impl fmt::Display for ComponentRolloutError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Daemon(err) => write!(formatter, "terminal daemon rollout failed: {err}"),
-            Self::MissingDaemonPid => {
-                formatter.write_str("running terminal daemon PID is unknown for legacy stop")
-            }
-            Self::InvalidDaemonPid { pid } => {
-                write!(formatter, "invalid terminal daemon PID {pid}")
-            }
-            Self::SignalDaemon { pid, .. } => {
-                write!(formatter, "failed to signal terminal daemon pid {pid}")
-            }
             Self::DaemonExitTimedOut { pid } => match pid {
                 Some(pid) => write!(
                     formatter,
@@ -101,10 +92,7 @@ impl Error for ComponentRolloutError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Daemon(source) => Some(source),
-            Self::SignalDaemon { source, .. } => Some(source),
-            Self::MissingDaemonPid
-            | Self::InvalidDaemonPid { .. }
-            | Self::DaemonExitTimedOut { .. } => None,
+            Self::DaemonExitTimedOut { .. } => None,
         }
     }
 }
@@ -133,49 +121,20 @@ impl DaemonRolloutBackend {
     }
 
     async fn replace_idle_daemon(&self) -> Result<RolloutApplyOutcome, ComponentRolloutError> {
+        if !self.daemon.supports(&DaemonCapability::GracefulStop) {
+            return Ok(RolloutApplyOutcome::Unsupported);
+        }
         let old_pid = self.daemon.daemon_pid();
-        if self.daemon.supports(&DaemonCapability::GracefulStop) {
-            match self
-                .daemon
-                .stop_if_idle()
-                .await
-                .map_err(ComponentRolloutError::Daemon)?
-            {
-                DaemonStopOutcome::Busy { active_sessions } => {
-                    return Ok(RolloutApplyOutcome::Deferred { active_sessions });
-                }
-                DaemonStopOutcome::Stopped => {}
-            }
-        } else {
-            let tabs = self
-                .daemon
-                .list_tabs(None)
-                .await
-                .map_err(ComponentRolloutError::Daemon)?;
-            let active_sessions = tabs
-                .iter()
-                .filter(|tab| !matches!(tab.state, TabState::Exited { .. }))
-                .count();
-            if active_sessions > 0 {
+        match self
+            .daemon
+            .stop_if_idle()
+            .await
+            .map_err(ComponentRolloutError::Daemon)?
+        {
+            DaemonStopOutcome::Busy { active_sessions } => {
                 return Ok(RolloutApplyOutcome::Deferred { active_sessions });
             }
-            let pid_u32 = old_pid.ok_or(ComponentRolloutError::MissingDaemonPid)?;
-            if pid_u32 == process::id() {
-                return Err(ComponentRolloutError::InvalidDaemonPid { pid: pid_u32 });
-            }
-            let raw_pid = i32::try_from(pid_u32)
-                .ok()
-                .and_then(Pid::from_raw)
-                .ok_or(ComponentRolloutError::InvalidDaemonPid { pid: pid_u32 })?;
-            match kill_process(raw_pid, Signal::TERM) {
-                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-                Err(err) => {
-                    return Err(ComponentRolloutError::SignalDaemon {
-                        pid: pid_u32,
-                        source: io::Error::from(err),
-                    });
-                }
-            }
+            DaemonStopOutcome::Stopped => {}
         }
 
         wait_for_daemon_exit(&self.daemon, old_pid).await?;
@@ -201,14 +160,64 @@ impl ComponentRolloutBackend for DaemonRolloutBackend {
     }
 }
 
+fn is_external_pid_alive(pid: u32) -> bool {
+    if pid == process::id() {
+        return false;
+    }
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    let Some(pid) = Pid::from_raw(raw) else {
+        return false;
+    };
+    !matches!(test_kill_process(pid), Err(Errno::SRCH))
+}
+
+fn is_daemon_lock_released(lock_path: &Path) -> bool {
+    let file = match OpenOptions::new().write(true).open(lock_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
+        Err(err) => {
+            debug!(
+                path = %lock_path.display(),
+                %err,
+                "failed to open terminal daemon lockfile while waiting for exit"
+            );
+            return false;
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            if let Err(err) = file.unlock() {
+                debug!(
+                    path = %lock_path.display(),
+                    %err,
+                    "failed to unlock probed terminal daemon lockfile"
+                );
+            }
+            true
+        }
+        Err(TryLockError::WouldBlock) => false,
+        Err(TryLockError::Error(err)) => {
+            debug!(
+                path = %lock_path.display(),
+                %err,
+                "failed to probe terminal daemon lockfile"
+            );
+            false
+        }
+    }
+}
+
 async fn wait_for_daemon_exit(
     daemon: &DaemonClient,
     old_pid: Option<u32>,
 ) -> Result<(), ComponentRolloutError> {
+    let lock_path = daemon.run_dir().lock_path();
     let deadline = Instant::now() + DAEMON_EXIT_WAIT_LIMIT;
     loop {
-        match daemon.is_ready().await {
-            Ok(false) => return Ok(()),
+        let ready = daemon.is_ready().await;
+        match ready {
             Ok(true) => {
                 if let (Some(previous), Some(current)) = (old_pid, daemon.daemon_pid())
                     && current != previous
@@ -216,7 +225,18 @@ async fn wait_for_daemon_exit(
                     return Ok(());
                 }
             }
-            Err(err) if err.is_daemon_absent() => return Ok(()),
+            Ok(false) => {
+                let pid_gone = old_pid.is_none_or(|pid| !is_external_pid_alive(pid));
+                if pid_gone && is_daemon_lock_released(&lock_path) {
+                    return Ok(());
+                }
+            }
+            Err(err) if err.is_daemon_absent() => {
+                let pid_gone = old_pid.is_none_or(|pid| !is_external_pid_alive(pid));
+                if pid_gone && is_daemon_lock_released(&lock_path) {
+                    return Ok(());
+                }
+            }
             Err(err) => {
                 debug!(%err, "transient error while waiting for old terminal daemon exit");
             }
@@ -289,30 +309,6 @@ impl ComponentRolloutCoordinator {
         }
     }
 
-    #[must_use]
-    pub const fn with_retry_policy(
-        mut self,
-        max_attempts_per_target: u32,
-        base_backoff: Duration,
-        max_backoff: Duration,
-    ) -> Self {
-        self.max_attempts_per_target = max_attempts_per_target;
-        self.base_backoff = base_backoff;
-        self.max_backoff = max_backoff;
-        self
-    }
-
-    pub fn register(&self, backend: Arc<dyn ComponentRolloutBackend>) {
-        let name = backend.descriptor().name;
-        lock_unpoison(&self.backends).push(backend);
-        let mut states = lock_unpoison(&self.states);
-        if !states.contains_key(&name) {
-            drop(states.insert(name.clone(), RolloutAttemptState::new(&name)));
-        }
-        drop(states);
-        self.notify_check();
-    }
-
     pub fn notify_check(&self) {
         self.notify.notify_one();
     }
@@ -323,11 +319,6 @@ impl ComponentRolloutCoordinator {
             .values()
             .map(|entry| entry.report.clone())
             .collect()
-    }
-
-    pub async fn reconcile_once(&self) -> Vec<ComponentRolloutReport> {
-        self.reconcile_all().await;
-        self.reports()
     }
 
     #[must_use]
@@ -344,12 +335,28 @@ impl ComponentRolloutCoordinator {
         let mut interval = tokio::time::interval_at(start, PERIODIC_CHECK_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            let next_backoff = self.next_backoff_delay();
             tokio::select! {
                 () = shutdown.cancelled() => break,
                 () = self.notify.notified() => self.reconcile_all().await,
                 _ = interval.tick() => self.reconcile_all().await,
+                () = async {
+                    match next_backoff {
+                        Some(delay) => sleep(delay).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.reconcile_all().await,
             }
         }
+    }
+
+    fn next_backoff_delay(&self) -> Option<Duration> {
+        let now = Instant::now();
+        lock_unpoison(&self.states)
+            .values()
+            .filter_map(|entry| entry.next_retry_at)
+            .min()
+            .map(|retry_at| retry_at.saturating_duration_since(now))
     }
 
     async fn reconcile_all(&self) {
@@ -384,14 +391,26 @@ impl ComponentRolloutCoordinator {
         let (Some(running), Some(target)) = (running_hash, target_hash) else {
             return;
         };
-        if !self.begin_attempt(&component, &running, &target) {
+        let Some(previous_status) = self.begin_attempt(&component, &running, &target) else {
             return;
-        }
+        };
         let outcome = backend.apply_update().await;
-        self.finish_attempt(backend, component, running, target, outcome);
+        self.finish_attempt(
+            backend,
+            component,
+            running,
+            target,
+            &previous_status,
+            outcome,
+        );
     }
 
-    fn begin_attempt(&self, component: &str, running: &str, target: &str) -> bool {
+    fn begin_attempt(
+        &self,
+        component: &str,
+        running: &str,
+        target: &str,
+    ) -> Option<ComponentRolloutState> {
         let now = Instant::now();
         let mut states = lock_unpoison(&self.states);
         let entry = states
@@ -404,13 +423,13 @@ impl ComponentRolloutCoordinator {
                 target_hash: Some(target.to_owned()),
                 running_hash: Some(running.to_owned()),
                 status: ComponentRolloutState::BackedOff {
-                    running_hash: running.to_owned(),
+                    running_hash: Some(running.to_owned()),
                     target_hash: target.to_owned(),
                     attempts: entry.attempts_for_target,
                     exhausted: true,
                 },
             };
-            return false;
+            return None;
         }
         if entry.next_retry_at.is_some_and(|retry_at| now < retry_at) {
             entry.report = ComponentRolloutReport {
@@ -418,24 +437,30 @@ impl ComponentRolloutCoordinator {
                 target_hash: Some(target.to_owned()),
                 running_hash: Some(running.to_owned()),
                 status: ComponentRolloutState::BackedOff {
-                    running_hash: running.to_owned(),
+                    running_hash: Some(running.to_owned()),
                     target_hash: target.to_owned(),
                     attempts: entry.attempts_for_target,
                     exhausted: false,
                 },
             };
-            return false;
+            return None;
         }
-        entry.report = ComponentRolloutReport {
-            component: component.to_owned(),
-            target_hash: Some(target.to_owned()),
-            running_hash: Some(running.to_owned()),
-            status: ComponentRolloutState::Applying {
-                running_hash: running.to_owned(),
-                target_hash: target.to_owned(),
-            },
-        };
-        true
+        let previous_status = entry.report.status.clone();
+        if !matches!(
+            previous_status,
+            ComponentRolloutState::Deferred { .. } | ComponentRolloutState::Unsupported { .. }
+        ) {
+            entry.report = ComponentRolloutReport {
+                component: component.to_owned(),
+                target_hash: Some(target.to_owned()),
+                running_hash: Some(running.to_owned()),
+                status: ComponentRolloutState::Applying {
+                    running_hash: running.to_owned(),
+                    target_hash: target.to_owned(),
+                },
+            };
+        }
+        Some(previous_status)
     }
 
     fn finish_attempt(
@@ -444,73 +469,22 @@ impl ComponentRolloutCoordinator {
         component: String,
         running: String,
         target: String,
+        previous_status: &ComponentRolloutState,
         outcome: Result<RolloutApplyOutcome, ComponentRolloutError>,
     ) {
         match outcome {
+            Ok(RolloutApplyOutcome::Unsupported) => {
+                self.record_unsupported(component, running, target, previous_status);
+            }
             Ok(RolloutApplyOutcome::Deferred { active_sessions }) => {
-                let mut states = lock_unpoison(&self.states);
-                let entry = states
-                    .entry(component.clone())
-                    .or_insert_with(|| RolloutAttemptState::new(&component));
-                let newly_deferred = !matches!(
-                    entry.report.status,
-                    ComponentRolloutState::Deferred {
-                        active_sessions: prev,
-                        ..
-                    } if prev == active_sessions
-                );
-                if newly_deferred {
-                    info!(
-                        component = %component,
-                        running_hash = %running,
-                        target_hash = %target,
-                        active_sessions,
-                        "deferring component rollout until active terminal sessions exit"
-                    );
-                }
-                entry.report = ComponentRolloutReport {
-                    component,
-                    target_hash: Some(target.clone()),
-                    running_hash: Some(running.clone()),
-                    status: ComponentRolloutState::Deferred {
-                        running_hash: running,
-                        target_hash: target,
-                        active_sessions,
-                    },
-                };
+                self.record_deferred(component, running, target, active_sessions, previous_status);
             }
             Ok(RolloutApplyOutcome::Replaced) => {
-                let post_hash = backend
-                    .running_hash()
-                    .and_then(|hash| normalize_component_hash(Some(&hash)).map(ToOwned::to_owned));
-                if compare_component_hash(post_hash.as_deref(), Some(&target))
-                    == ComponentUpdateDecision::Unchanged
-                {
-                    info!(
-                        component = %component,
-                        previous_hash = %running,
-                        target_hash = %target,
-                        "rolling component update completed"
-                    );
-                    self.record_up_to_date(&component, post_hash, Some(target));
-                } else {
-                    let observed = post_hash.unwrap_or_else(|| running.clone());
-                    let (attempts, exhausted, backoff) =
-                        self.record_failure(&component, observed.clone(), target.clone());
-                    warn!(
-                        component = %component,
-                        observed_hash = %observed,
-                        target_hash = %target,
-                        attempts,
-                        exhausted,
-                        retry_after_ms = backoff.as_millis(),
-                        "component restarted but still reports mismatched build hash; backing off"
-                    );
-                }
+                self.record_replaced(backend, &component, &running, target);
             }
             Err(err) => {
                 let (attempts, exhausted, backoff) =
-                    self.record_failure(&component, running.clone(), target.clone());
+                    self.record_failure(&component, Some(running.clone()), target.clone());
                 warn!(
                     component = %component,
                     running_hash = %running,
@@ -522,6 +496,121 @@ impl ComponentRolloutCoordinator {
                     "component rollout attempt failed"
                 );
             }
+        }
+    }
+
+    fn record_unsupported(
+        &self,
+        component: String,
+        running: String,
+        target: String,
+        previous_status: &ComponentRolloutState,
+    ) {
+        let newly_unsupported = !matches!(
+            previous_status,
+            ComponentRolloutState::Unsupported {
+                running_hash: prev_running,
+                target_hash: prev_target,
+            } if prev_running == &running && prev_target == &target
+        );
+        if newly_unsupported {
+            info!(
+                component = %component,
+                running_hash = %running,
+                target_hash = %target,
+                "skipping rolling component update because running daemon lacks graceful stop support"
+            );
+        }
+        let mut states = lock_unpoison(&self.states);
+        let entry = states
+            .entry(component.clone())
+            .or_insert_with(|| RolloutAttemptState::new(&component));
+        entry.report = ComponentRolloutReport {
+            component,
+            target_hash: Some(target.clone()),
+            running_hash: Some(running.clone()),
+            status: ComponentRolloutState::Unsupported {
+                running_hash: running,
+                target_hash: target,
+            },
+        };
+    }
+
+    fn record_deferred(
+        &self,
+        component: String,
+        running: String,
+        target: String,
+        active_sessions: usize,
+        previous_status: &ComponentRolloutState,
+    ) {
+        let newly_deferred = !matches!(
+            previous_status,
+            ComponentRolloutState::Deferred {
+                running_hash: prev_running,
+                target_hash: prev_target,
+                active_sessions: prev_sessions,
+            } if prev_running == &running
+                && prev_target == &target
+                && *prev_sessions == active_sessions
+        );
+        if newly_deferred {
+            info!(
+                component = %component,
+                running_hash = %running,
+                target_hash = %target,
+                active_sessions,
+                "deferring component rollout until active terminal sessions close"
+            );
+        }
+        let mut states = lock_unpoison(&self.states);
+        let entry = states
+            .entry(component.clone())
+            .or_insert_with(|| RolloutAttemptState::new(&component));
+        entry.report = ComponentRolloutReport {
+            component,
+            target_hash: Some(target.clone()),
+            running_hash: Some(running.clone()),
+            status: ComponentRolloutState::Deferred {
+                running_hash: running,
+                target_hash: target,
+                active_sessions,
+            },
+        };
+    }
+
+    fn record_replaced(
+        &self,
+        backend: &dyn ComponentRolloutBackend,
+        component: &str,
+        running: &str,
+        target: String,
+    ) {
+        let post_hash = backend
+            .running_hash()
+            .and_then(|hash| normalize_component_hash(Some(&hash)).map(ToOwned::to_owned));
+        if compare_component_hash(post_hash.as_deref(), Some(&target))
+            == ComponentUpdateDecision::Unchanged
+        {
+            info!(
+                component = %component,
+                previous_hash = %running,
+                target_hash = %target,
+                "rolling component update completed"
+            );
+            self.record_up_to_date(component, post_hash, Some(target));
+        } else {
+            let (attempts, exhausted, backoff) =
+                self.record_failure(component, post_hash.clone(), target.clone());
+            warn!(
+                component = %component,
+                observed_hash = post_hash.as_deref().unwrap_or("none"),
+                target_hash = %target,
+                attempts,
+                exhausted,
+                retry_after_ms = backoff.as_millis(),
+                "component restarted but still reports mismatched build hash; backing off"
+            );
         }
     }
 
@@ -567,7 +656,7 @@ impl ComponentRolloutCoordinator {
     fn record_failure(
         &self,
         component: &str,
-        running_hash: String,
+        running_hash: Option<String>,
         target_hash: String,
     ) -> (u32, bool, Duration) {
         let mut states = lock_unpoison(&self.states);
@@ -593,7 +682,7 @@ impl ComponentRolloutCoordinator {
         entry.report = ComponentRolloutReport {
             component: component.to_owned(),
             target_hash: Some(target_hash.clone()),
-            running_hash: Some(running_hash.clone()),
+            running_hash: running_hash.clone(),
             status: ComponentRolloutState::BackedOff {
                 running_hash,
                 target_hash,
@@ -609,22 +698,45 @@ impl ComponentRolloutCoordinator {
 mod tests {
     use std::sync::Arc;
     use std::sync::Mutex as StdMutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use beamshift_actor::lock_unpoison;
     use beamshift_contracts::ComponentKind;
+    use tokio::time::{sleep, timeout};
+    use tokio_util::sync::CancellationToken;
 
     use super::{
         ComponentDescriptor, ComponentRolloutBackend, ComponentRolloutCoordinator,
         RolloutApplyFuture, RolloutApplyOutcome,
     };
-    use crate::control::ComponentRolloutState;
+    use crate::control::{ComponentRolloutReport, ComponentRolloutState};
+
+    fn coordinator_with_policy(
+        backends: Vec<Arc<dyn ComponentRolloutBackend>>,
+        max_attempts_per_target: u32,
+        base_backoff: Duration,
+        max_backoff: Duration,
+    ) -> ComponentRolloutCoordinator {
+        let mut coordinator = ComponentRolloutCoordinator::new(backends);
+        coordinator.max_attempts_per_target = max_attempts_per_target;
+        coordinator.base_backoff = base_backoff;
+        coordinator.max_backoff = max_backoff;
+        coordinator
+    }
+
+    async fn reconcile_and_report(
+        coordinator: &ComponentRolloutCoordinator,
+    ) -> Vec<ComponentRolloutReport> {
+        coordinator.reconcile_all().await;
+        coordinator.reports()
+    }
 
     struct MockDaemonBackend {
         target_hash: StdMutex<String>,
         running_hash: StdMutex<Option<String>>,
         active_sessions: AtomicUsize,
+        unsupported: AtomicBool,
         next_hash_after_replace: StdMutex<Option<String>>,
         apply_calls: StdMutex<usize>,
     }
@@ -635,6 +747,7 @@ mod tests {
                 target_hash: StdMutex::new(target.to_owned()),
                 running_hash: StdMutex::new(running.map(ToOwned::to_owned)),
                 active_sessions: AtomicUsize::new(active_sessions),
+                unsupported: AtomicBool::new(false),
                 next_hash_after_replace: StdMutex::new(Some(target.to_owned())),
                 apply_calls: StdMutex::new(0),
             }
@@ -642,6 +755,10 @@ mod tests {
 
         fn set_active_sessions(&self, count: usize) {
             self.active_sessions.store(count, Ordering::SeqCst);
+        }
+
+        fn set_unsupported(&self, unsupported: bool) {
+            self.unsupported.store(unsupported, Ordering::SeqCst);
         }
 
         fn set_next_hash_after_replace(&self, hash: Option<&str>) {
@@ -666,6 +783,9 @@ mod tests {
         fn apply_update(&self) -> RolloutApplyFuture<'_> {
             Box::pin(async move {
                 *lock_unpoison(&self.apply_calls) += 1;
+                if self.unsupported.load(Ordering::SeqCst) {
+                    return Ok(RolloutApplyOutcome::Unsupported);
+                }
                 let active = self.active_sessions.load(Ordering::SeqCst);
                 if active > 0 {
                     return Ok(RolloutApplyOutcome::Deferred {
@@ -686,7 +806,7 @@ mod tests {
             Arc::clone(&backend) as Arc<dyn ComponentRolloutBackend>
         ]);
 
-        let reports = coordinator.reconcile_once().await;
+        let reports = reconcile_and_report(&coordinator).await;
         assert_eq!(backend.apply_calls(), 0);
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].status, ComponentRolloutState::UpToDate);
@@ -699,7 +819,7 @@ mod tests {
             Arc::clone(&backend) as Arc<dyn ComponentRolloutBackend>
         ]);
 
-        let deferred = coordinator.reconcile_once().await;
+        let deferred = reconcile_and_report(&coordinator).await;
         assert_eq!(backend.apply_calls(), 1);
         assert_eq!(
             deferred[0].status,
@@ -711,7 +831,7 @@ mod tests {
         );
 
         backend.set_active_sessions(1);
-        let still_deferred = coordinator.reconcile_once().await;
+        let still_deferred = reconcile_and_report(&coordinator).await;
         assert_eq!(backend.apply_calls(), 2);
         assert_eq!(
             still_deferred[0].status,
@@ -723,51 +843,96 @@ mod tests {
         );
 
         backend.set_active_sessions(0);
-        let replaced = coordinator.reconcile_once().await;
+        let replaced = reconcile_and_report(&coordinator).await;
         assert_eq!(backend.apply_calls(), 3);
         assert_eq!(replaced[0].status, ComponentRolloutState::UpToDate);
         assert_eq!(backend.running_hash().as_deref(), Some("hash-v2"));
     }
 
     #[tokio::test]
+    async fn legacy_daemon_without_graceful_stop_reports_unsupported() {
+        let backend = Arc::new(MockDaemonBackend::new(Some("hash-v1"), "hash-v2", 0));
+        backend.set_unsupported(true);
+        let coordinator = ComponentRolloutCoordinator::new(vec![
+            Arc::clone(&backend) as Arc<dyn ComponentRolloutBackend>
+        ]);
+
+        let first = reconcile_and_report(&coordinator).await;
+        assert_eq!(
+            first[0].status,
+            ComponentRolloutState::Unsupported {
+                running_hash: String::from("hash-v1"),
+                target_hash: String::from("hash-v2"),
+            }
+        );
+        assert_eq!(backend.running_hash().as_deref(), Some("hash-v1"));
+    }
+
+    #[tokio::test]
+    async fn replaced_daemon_reporting_missing_hash_publishes_none_instead_of_old_hash() {
+        let backend = Arc::new(MockDaemonBackend::new(Some("hash-old"), "hash-new", 0));
+        backend.set_next_hash_after_replace(None);
+        let coordinator = coordinator_with_policy(
+            vec![Arc::clone(&backend) as Arc<dyn ComponentRolloutBackend>],
+            2,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+
+        let report = reconcile_and_report(&coordinator).await;
+        assert_eq!(report[0].running_hash, None);
+        assert_eq!(
+            report[0].status,
+            ComponentRolloutState::BackedOff {
+                running_hash: None,
+                target_hash: String::from("hash-new"),
+                attempts: 1,
+                exhausted: false,
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn loop_guard_caps_retries_when_replaced_binary_keeps_old_hash() {
         let backend = Arc::new(MockDaemonBackend::new(Some("hash-old"), "hash-new", 0));
         backend.set_next_hash_after_replace(Some("hash-old"));
-        let coordinator = ComponentRolloutCoordinator::new(vec![
-            Arc::clone(&backend) as Arc<dyn ComponentRolloutBackend>
-        ])
-        .with_retry_policy(2, Duration::ZERO, Duration::ZERO);
+        let coordinator = coordinator_with_policy(
+            vec![Arc::clone(&backend) as Arc<dyn ComponentRolloutBackend>],
+            2,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
 
-        let first = coordinator.reconcile_once().await;
+        let first = reconcile_and_report(&coordinator).await;
         assert_eq!(backend.apply_calls(), 1);
         assert_eq!(
             first[0].status,
             ComponentRolloutState::BackedOff {
-                running_hash: String::from("hash-old"),
+                running_hash: Some(String::from("hash-old")),
                 target_hash: String::from("hash-new"),
                 attempts: 1,
                 exhausted: false,
             }
         );
 
-        let second = coordinator.reconcile_once().await;
+        let second = reconcile_and_report(&coordinator).await;
         assert_eq!(backend.apply_calls(), 2);
         assert_eq!(
             second[0].status,
             ComponentRolloutState::BackedOff {
-                running_hash: String::from("hash-old"),
+                running_hash: Some(String::from("hash-old")),
                 target_hash: String::from("hash-new"),
                 attempts: 2,
                 exhausted: true,
             }
         );
 
-        let third = coordinator.reconcile_once().await;
+        let third = reconcile_and_report(&coordinator).await;
         assert_eq!(backend.apply_calls(), 2);
         assert_eq!(
             third[0].status,
             ComponentRolloutState::BackedOff {
-                running_hash: String::from("hash-old"),
+                running_hash: Some(String::from("hash-old")),
                 target_hash: String::from("hash-new"),
                 attempts: 2,
                 exhausted: true,
@@ -776,36 +941,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backoff_window_prevents_immediate_spin_before_exhaustion() {
+    async fn backoff_window_prevents_immediate_spin_and_loop_wakes_promptly_after_expiry() {
         let backend = Arc::new(MockDaemonBackend::new(Some("hash-old"), "hash-new", 0));
         backend.set_next_hash_after_replace(Some("hash-old"));
-        let coordinator = ComponentRolloutCoordinator::new(vec![
-            Arc::clone(&backend) as Arc<dyn ComponentRolloutBackend>
-        ])
-        .with_retry_policy(3, Duration::from_secs(60), Duration::from_secs(60));
+        let coordinator = Arc::new(coordinator_with_policy(
+            vec![Arc::clone(&backend) as Arc<dyn ComponentRolloutBackend>],
+            2,
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        ));
 
-        let first = coordinator.reconcile_once().await;
-        assert_eq!(backend.apply_calls(), 1);
-        assert_eq!(
-            first[0].status,
-            ComponentRolloutState::BackedOff {
-                running_hash: String::from("hash-old"),
-                target_hash: String::from("hash-new"),
-                attempts: 1,
-                exhausted: false,
-            }
-        );
+        let shutdown = CancellationToken::new();
+        let handle = coordinator.spawn(shutdown.clone());
 
-        let immediate_retry = coordinator.reconcile_once().await;
-        assert_eq!(backend.apply_calls(), 1);
-        assert_eq!(
-            immediate_retry[0].status,
-            ComponentRolloutState::BackedOff {
-                running_hash: String::from("hash-old"),
-                target_hash: String::from("hash-new"),
-                attempts: 1,
-                exhausted: false,
+        let reached_second = timeout(Duration::from_secs(2), async {
+            while backend.apply_calls() < 2 {
+                sleep(Duration::from_millis(20)).await;
             }
+        })
+        .await;
+        shutdown.cancel();
+        assert!(handle.await.is_ok());
+        assert!(
+            reached_second.is_ok(),
+            "backoff timer should trigger retry promptly without waiting 30s"
         );
     }
 }

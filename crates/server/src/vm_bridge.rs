@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use beamshift_daemon_protocol::run_dir::RunDirectory;
-use beamshift_server::control::{TcpListenerHandoff, TcpListenerHandoffReceiver};
+use beamshift_server::control::TcpListenerHandoff;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -129,21 +129,12 @@ impl VmBridgeListener {
         shutdown: CancellationToken,
     ) -> (JoinHandle<()>, TcpListenerHandoff) {
         let (handoff, handoff_rx) = TcpListenerHandoff::pair();
-        let handle = self.spawn_inner(context, shutdown, Some(handoff_rx));
-        (handle, handoff)
-    }
-
-    fn spawn_inner(
-        self,
-        context: Arc<ServerContext>,
-        shutdown: CancellationToken,
-        handoff_rx: Option<TcpListenerHandoffReceiver>,
-    ) -> JoinHandle<()> {
         info!(address = %self.address, "VM bridge listening over plain HTTP");
         let router = build_vm_bridge_router(context);
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             serve_http_with_handoff(self.listener, router, shutdown, handoff_rx, "vm-bridge").await;
-        })
+        });
+        (handle, handoff)
     }
 }
 

@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::sync::Arc;
+use std::time::Duration;
 
 use beamshift_core::access::{AccessStore, McpSubjectKind};
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
@@ -13,8 +14,12 @@ use beamshift_core::terminal::{
 use beamshift_daemon_protocol::client::DaemonClientError;
 use beamshift_daemon_protocol::protocol::{DaemonErrorWire, HostFileWire};
 use tokio::task;
-use tracing::{error, info, warn};
+use tokio::time::sleep;
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+
+const OPEN_TAB_REPLACEMENT_MAX_RETRIES: usize = 5;
+const OPEN_TAB_REPLACEMENT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 use crate::api::ApiError;
 use crate::harness_consent_api::ensure_entrypoint_allowed_async;
@@ -138,11 +143,7 @@ async fn open_reserved_tab(
         persist_tab_mcp_binding(context, &tab_id, role_id, policy.and_then(|v| v.link_id)).await;
     }
     let host_files = provision_tab_host_files(context, &tab_id, &spec, policy).await?;
-    match context
-        .daemon
-        .open_tab(tab_id.clone(), spec, size, host_files)
-        .await
-    {
+    match open_tab_across_daemon_rollout(context, &tab_id, spec, size, host_files).await {
         Ok(opened) => {
             if let Some(credentials) = attached {
                 bind_attached_vm_credentials(context, &opened.id, credentials, policy).await;
@@ -166,6 +167,67 @@ async fn open_reserved_tab(
                 }
             }
             Err(ApiError::from_daemon(&err))
+        }
+    }
+}
+
+fn is_daemon_rollout_transient_error(err: &DaemonClientError) -> bool {
+    err.is_daemon_absent()
+        || matches!(
+            err,
+            DaemonClientError::Daemon(DaemonErrorWire::ShuttingDown)
+                | DaemonClientError::ClosedWithoutReply
+                | DaemonClientError::Exchange { .. }
+        )
+}
+
+async fn open_tab_across_daemon_rollout(
+    context: &ServerContext,
+    tab_id: &TabId,
+    spec: LaunchSpec,
+    size: TerminalSize,
+    host_files: Vec<HostFileWire>,
+) -> Result<TabMeta, DaemonClientError> {
+    let mut attempt = 0_usize;
+    loop {
+        match context
+            .daemon
+            .open_tab(tab_id.clone(), spec.clone(), size, host_files.clone())
+            .await
+        {
+            Ok(opened) => return Ok(opened),
+            Err(DaemonClientError::Daemon(DaemonErrorWire::DuplicateTabId { .. }))
+                if attempt > 0 =>
+            {
+                if let Ok(Some(existing)) = context.daemon.get_tab(tab_id).await {
+                    return Ok(existing);
+                }
+                return Err(DaemonClientError::Daemon(DaemonErrorWire::DuplicateTabId {
+                    tab_id: tab_id.as_str().to_owned(),
+                }));
+            }
+            Err(err)
+                if attempt < OPEN_TAB_REPLACEMENT_MAX_RETRIES
+                    && is_daemon_rollout_transient_error(&err) =>
+            {
+                attempt += 1;
+                debug!(
+                    tab = %tab_id,
+                    attempt,
+                    error = &err as &dyn Error,
+                    "retrying terminal tab open across terminal daemon replacement"
+                );
+                sleep(OPEN_TAB_REPLACEMENT_RETRY_DELAY).await;
+                if let Err(ensure_err) = context.daemon.ensure_running().await {
+                    debug!(
+                        tab = %tab_id,
+                        attempt,
+                        error = &ensure_err as &dyn Error,
+                        "daemon ensure_running failed while retrying terminal tab open"
+                    );
+                }
+            }
+            Err(err) => return Err(err),
         }
     }
 }

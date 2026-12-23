@@ -311,3 +311,90 @@ fn primary_scrollback_history_base_tracks_trim_clear_and_simultaneous_growth()
     assert_eq!(frame.history_size, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn idle_shutdown_refuses_live_exited_background_boot_and_opening_tabs()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use beamshift_actor::lock_unpoison;
+    use beamshift_core::change::{ChangeBus, ChangeSignal};
+    use beamshift_core::terminal::{TabExitHook, TabId, TabMeta, TabState, TerminalBackend};
+
+    use crate::runtime_tabs::OpeningReservation;
+
+    struct NoopHooks;
+    impl ChangeBus for NoopHooks {
+        fn publish(&self, _signal: ChangeSignal) {}
+    }
+    impl TabExitHook for NoopHooks {
+        fn tab_exited(&self, _meta: &TabMeta) {}
+    }
+
+    let hooks = Arc::new(NoopHooks);
+    let runtime = PtyRuntime::new(
+        sample_toolchain(),
+        Arc::clone(&hooks) as Arc<dyn ChangeBus>,
+        None,
+        hooks as Arc<dyn TabExitHook>,
+    );
+    let size = TerminalSize::new(80, 24).ok_or("invalid terminal size")?;
+    let project_id = ProjectId::new("proj-idle");
+    let project_path = std::env::temp_dir().to_string_lossy().into_owned();
+
+    let reservation = OpeningReservation::reserve(&runtime.tabs, TabId::new("opening-1"))?;
+    assert_eq!(runtime.try_begin_idle_shutdown(), Err(1));
+    drop(reservation);
+
+    let live_id = TabId::new("live-tab-0001");
+    let opened = runtime.open_tab_with_host_files(
+        live_id.clone(),
+        LaunchSpec::LocalShell {
+            project_id,
+            project_path,
+            label: String::from("shell"),
+        },
+        size,
+        &[],
+        &sample_toolchain(),
+    )?;
+    assert_eq!(opened.id, live_id);
+    assert_eq!(runtime.try_begin_idle_shutdown(), Err(1));
+
+    runtime.write_input(&live_id, b"exit\n")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let meta = runtime.get_tab(&live_id)?.ok_or("tab vanished")?;
+        if matches!(meta.state, TabState::Exited { .. }) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("local shell tab did not exit within timeout".into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(runtime.try_begin_idle_shutdown(), Err(1));
+
+    {
+        let mut tabs = lock_unpoison(&runtime.tabs);
+        let handle = tabs
+            .sessions
+            .remove(&live_id)
+            .ok_or("missing session handle")?;
+        drop(tabs.background_boots.insert(live_id.clone(), handle));
+    }
+    assert_eq!(runtime.try_begin_idle_shutdown(), Err(1));
+
+    {
+        let mut tabs = lock_unpoison(&runtime.tabs);
+        let handle = tabs
+            .background_boots
+            .remove(&live_id)
+            .ok_or("missing background boot handle")?;
+        drop(tabs.sessions.insert(live_id.clone(), handle));
+    }
+    assert!(runtime.close_tab(&live_id)?);
+    assert_eq!(runtime.try_begin_idle_shutdown(), Ok(()));
+    Ok(())
+}

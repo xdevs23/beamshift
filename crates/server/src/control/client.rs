@@ -20,7 +20,7 @@ use super::run_dir::control_socket_path;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
-const HANDOFF_REPLY_TIMEOUT: Duration = Duration::from_secs(75);
+const HANDOFF_REPLY_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlExchangeStage {

@@ -4,7 +4,8 @@
 use std::env;
 use std::error::Error;
 use std::fs::{self, Permissions};
-use std::net::SocketAddr;
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -13,14 +14,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use beamshift_contracts::HealthStatus;
+use beamshift_daemon_protocol::client::DaemonClient;
 use beamshift_daemon_protocol::frame::{FrameReader, FrameWriter};
 use beamshift_daemon_protocol::protocol::{
-    ClientHello, DaemonCapabilities, LEGACY_WIRE_COMPAT_VERSION, RpcRequest, RpcResponse,
-    ServerEvent,
+    ClientHello, DaemonCapabilities, DaemonReady, LEGACY_WIRE_COMPAT_VERSION, RpcRequest,
+    RpcResponse, ServerEvent, VmToolchainWire,
 };
 use beamshift_daemon_protocol::run_dir::RunDirectory;
+use beamshift_server::component_rollout::{
+    ComponentRolloutBackend, ComponentRolloutCoordinator, DaemonRolloutBackend,
+};
 use beamshift_server::control::{
-    ControlClient, ControlClientError, ControlErrorWire, HandoffRequest,
+    AuthorizeRequest, ComponentRolloutState, ControlClient, ControlClientError, ControlErrorWire,
+    HandoffRequest,
 };
 use rustix::process::{Pid, test_kill_process};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -207,6 +213,45 @@ async fn fetch_health(addr: SocketAddr) -> Result<HealthStatus, Box<dyn Error + 
     Ok(health)
 }
 
+async fn read_http_response_from_stream(
+    stream: &mut TcpStream,
+) -> Result<(String, String), Box<dyn Error + Send + Sync>> {
+    let mut buf = Vec::new();
+    let header_end = loop {
+        let mut chunk = [0_u8; 512];
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Err("EOF before HTTP headers completed".into());
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8(buf[..header_end].to_vec())?;
+    let content_length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_length {
+        let mut chunk = [0_u8; 512];
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+    let body = String::from_utf8(buf[header_end..header_end + content_length].to_vec())?;
+    Ok((head, body))
+}
+
 fn is_pid_alive(pid: u32) -> bool {
     let Ok(raw) = i32::try_from(pid) else {
         return false;
@@ -226,6 +271,15 @@ async fn wait_for_pid_exit(pid: u32, limit: Duration) -> bool {
         sleep(Duration::from_millis(50)).await;
     }
     !is_pid_alive(pid)
+}
+
+fn read_proc_env(pid: u32) -> Result<Vec<String>, Box<dyn Error>> {
+    let raw = fs::read(format!("/proc/{pid}/environ"))?;
+    Ok(raw
+        .split(|&byte| byte == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect())
 }
 
 struct HealthProbeHandle {
@@ -273,6 +327,8 @@ async fn verify_failed_handoff_preserves_old_server(
         .handoff(HandoffRequest {
             binary_path: bad_binary,
             args: Vec::new(),
+            working_dir: data_dir.to_path_buf(),
+            env: Vec::new(),
         })
         .await;
     assert!(matches!(
@@ -295,8 +351,144 @@ async fn verify_failed_handoff_preserves_old_server(
     Ok(())
 }
 
+async fn verify_occupied_port_handoff_preserves_old_server(
+    server_bin: &Path,
+    data_dir: &Path,
+    client: &ControlClient,
+    status_before: &beamshift_server::control::ServerStatus,
+) -> Result<(), Box<dyn Error>> {
+    let occupied_listener =
+        StdTcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
+    let occupied_addr = occupied_listener.local_addr()?;
+    let occupied_output = timeout(
+        Duration::from_secs(30),
+        Command::new(server_bin)
+            .arg("--bind")
+            .arg(occupied_addr.to_string())
+            .arg("--data-dir")
+            .arg(data_dir)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await??;
+    assert!(
+        !occupied_output.status.success(),
+        "handoff targeting an occupied port must fail"
+    );
+    let occupied_stderr = String::from_utf8_lossy(&occupied_output.stderr);
+    let occupied_stderr_lower = occupied_stderr.to_ascii_lowercase();
+    assert!(
+        occupied_stderr_lower.contains("in use") || occupied_stderr_lower.contains("eaddrinuse"),
+        "expected OS address-in-use cause in handoff stderr, got: {occupied_stderr}"
+    );
+    drop(occupied_listener);
+
+    let status_after_occupied = client.status().await?;
+    assert_eq!(status_after_occupied.pid, status_before.pid);
+    assert_eq!(status_after_occupied.boot_id, status_before.boot_id);
+    let health_after_occupied = fetch_health(status_before.bound_addr)
+        .await
+        .map_err(|err| format!("/health after occupied-port handoff failure failed: {err}"))?;
+    assert_eq!(
+        health_after_occupied.boot_id.as_deref(),
+        Some(status_before.boot_id.as_str())
+    );
+    Ok(())
+}
+
+async fn mint_session_cookie(
+    client: &ControlClient,
+    bound_addr: SocketAddr,
+) -> Result<String, Box<dyn Error>> {
+    let authorized = client
+        .authorize(AuthorizeRequest {
+            role: String::from("owner"),
+            label: Some(String::from("handoff-test")),
+            ttl_mins: Some(5),
+            permanent: false,
+            url_override: None,
+        })
+        .await?;
+    let mut stream = TcpStream::connect(bound_addr).await?;
+    let req = format!(
+        "GET /auth/redeem?token={} HTTP/1.1\r\nHost: {bound_addr}\r\nConnection: close\r\n\r\n",
+        authorized.token
+    );
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+    let (head, body) = read_http_response_from_stream(&mut stream)
+        .await
+        .map_err(|err| format!("auth redeem failed: {err}"))?;
+    drop(body);
+    let cookie = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("set-cookie") {
+                value.trim().split(';').next().map(ToOwned::to_owned)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| format!("missing Set-Cookie header in redeem response: {head}"))?;
+    Ok(cookie)
+}
+
+async fn start_inflight_keepalive_request(
+    client: &ControlClient,
+    bound_addr: SocketAddr,
+    expected_boot_id: &str,
+) -> Result<JoinHandle<Result<(String, String), Box<dyn Error + Send + Sync>>>, Box<dyn Error>> {
+    let cookie = mint_session_cookie(client, bound_addr).await?;
+    let mut keep_alive_stream = TcpStream::connect(bound_addr).await?;
+    let ka_first =
+        format!("GET /health HTTP/1.1\r\nHost: {bound_addr}\r\nConnection: keep-alive\r\n\r\n");
+    keep_alive_stream.write_all(ka_first.as_bytes()).await?;
+    keep_alive_stream.flush().await?;
+    let (ka_head_1, ka_body_1) = read_http_response_from_stream(&mut keep_alive_stream)
+        .await
+        .map_err(|err| format!("keep-alive initial request failed: {err}"))?;
+    assert!(ka_head_1.starts_with("HTTP/1.1 200"));
+    let ka_health_1: HealthStatus = serde_json::from_str(&ka_body_1)?;
+    assert_eq!(ka_health_1.boot_id.as_deref(), Some(expected_boot_id));
+
+    let slow_body_part_1 = b"{\"name\":\"";
+    let slow_body_part_2 = b"\",\"root_path\":\"\"}";
+    let total_len = slow_body_part_1.len() + slow_body_part_2.len();
+    let inflight_headers = format!(
+        "POST /api/projects HTTP/1.1\r\nHost: {bound_addr}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {total_len}\r\nConnection: keep-alive\r\n\r\n"
+    );
+    keep_alive_stream
+        .write_all(inflight_headers.as_bytes())
+        .await?;
+    keep_alive_stream.write_all(slow_body_part_1).await?;
+    keep_alive_stream.flush().await?;
+
+    Ok(tokio::spawn(async move {
+        sleep(Duration::from_millis(250)).await;
+        keep_alive_stream.write_all(slow_body_part_2).await?;
+        keep_alive_stream.flush().await?;
+        read_http_response_from_stream(&mut keep_alive_stream).await
+    }))
+}
+
+fn verify_child_env_and_cwd(
+    new_pid: u32,
+    expected_env_entry: &str,
+    expected_cwd: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let child_env = read_proc_env(new_pid)?;
+    assert!(
+        child_env.iter().any(|entry| entry == expected_env_entry),
+        "replacement process did not inherit caller env var {expected_env_entry}"
+    );
+    let child_cwd = fs::read_link(format!("/proc/{new_pid}/cwd"))?;
+    assert_eq!(child_cwd, expected_cwd);
+    Ok(())
+}
+
 #[tokio::test]
-async fn end_to_end_self_handoff_preserves_listener_and_recovers_from_failed_child()
+async fn end_to_end_self_handoff_preserves_listener_env_keepalive_and_recovers_from_failures()
 -> Result<(), Box<dyn Error>> {
     let temp = TempDataDir::new("e2e")?;
     let fake_daemon = FakeDaemon::start(&temp.path)?;
@@ -307,6 +499,8 @@ async fn end_to_end_self_handoff_preserves_listener_and_recovers_from_failed_chi
         Command::new(&server_bin)
             .arg("--bind")
             .arg("127.0.0.1:0")
+            .arg("--nix-bin")
+            .arg("/bin/false")
             .arg("--data-dir")
             .arg(&temp.path)
             .stdin(Stdio::null())
@@ -332,12 +526,31 @@ async fn end_to_end_self_handoff_preserves_listener_and_recovers_from_failed_chi
     );
 
     verify_failed_handoff_preserves_old_server(&temp.path, &client, &status_before).await?;
+    verify_occupied_port_handoff_preserves_old_server(
+        &server_bin,
+        &temp.path,
+        &client,
+        &status_before,
+    )
+    .await?;
+
+    let inflight_task =
+        start_inflight_keepalive_request(&client, bound_addr, &status_before.boot_id).await?;
+    let handoff_cwd = temp.path.join("handoff-caller-cwd");
+    fs::create_dir_all(&handoff_cwd)?;
+    let expected_cwd = fs::canonicalize(&handoff_cwd)?;
+    let marker_env_key = "BEAMSHIFT_TEST_HANDOFF_MARKER";
+    let marker_env_val = "nix-env-propagated-v2";
 
     let probe = HealthProbeHandle::start(bound_addr);
     let handoff_output = timeout(
         Duration::from_secs(45),
         Command::new(&server_bin)
+            .current_dir(&handoff_cwd)
+            .env(marker_env_key, marker_env_val)
             .arg("--foreground")
+            .arg("--nix-bin")
+            .arg("/bin/false")
             .arg("--data-dir")
             .arg(&temp.path)
             .stdin(Stdio::null())
@@ -346,20 +559,20 @@ async fn end_to_end_self_handoff_preserves_listener_and_recovers_from_failed_chi
     .await??;
     let (probe_ok, probe_err) = probe.finish().await?;
 
+    let (inflight_head, inflight_body) = inflight_task
+        .await?
+        .map_err(|err| format!("in-flight keep-alive request failed across handoff: {err}"))?;
+    drop(inflight_body);
+    assert!(inflight_head.starts_with("HTTP/1.1 "));
+
     let handoff_stdout = String::from_utf8_lossy(&handoff_output.stdout);
     let handoff_stderr = String::from_utf8_lossy(&handoff_output.stderr);
     assert!(
         handoff_output.status.success(),
         "self-handoff launch failed: stdout={handoff_stdout} stderr={handoff_stderr}"
     );
-    assert!(
-        handoff_stdout.contains("handed off cleanly"),
-        "unexpected handoff summary: {handoff_stdout}"
-    );
-    assert!(
-        probe_ok > 0,
-        "expected continuous /health probes to run during handoff"
-    );
+    assert!(handoff_stdout.contains("handed off cleanly"));
+    assert!(probe_ok > 0);
     assert_eq!(probe_err, 0, "zero connections should drop during handoff");
 
     let status_after = client.status().await?;
@@ -367,6 +580,11 @@ async fn end_to_end_self_handoff_preserves_listener_and_recovers_from_failed_chi
     assert_ne!(status_after.boot_id, status_before.boot_id);
     assert_eq!(status_after.bound_addr, bound_addr);
     assert!(handoff_stdout.contains(&format!("new pid {}", status_after.pid)));
+    verify_child_env_and_cwd(
+        status_after.pid,
+        &format!("{marker_env_key}={marker_env_val}"),
+        &expected_cwd,
+    )?;
 
     let health_after = fetch_health(bound_addr)
         .await
@@ -375,22 +593,217 @@ async fn end_to_end_self_handoff_preserves_listener_and_recovers_from_failed_chi
         health_after.boot_id.as_deref(),
         Some(status_after.boot_id.as_str())
     );
-    assert!(
-        wait_for_pid_exit(status_before.pid, Duration::from_secs(10)).await,
-        "old server pid {} did not exit after handoff",
-        status_before.pid
-    );
-    assert!(
-        fake_daemon.attach_count() >= 2,
-        "expected both old and replacement servers to attach to daemon"
-    );
+    assert!(wait_for_pid_exit(status_before.pid, Duration::from_secs(10)).await);
+    assert!(fake_daemon.attach_count() >= 2);
 
     client.stop().await?;
-    assert!(
-        wait_for_pid_exit(status_after.pid, Duration::from_secs(10)).await,
-        "replacement server pid {} did not exit after stop",
-        status_after.pid
-    );
+    assert!(wait_for_pid_exit(status_after.pid, Duration::from_secs(10)).await);
     fake_daemon.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fake_daemon_child_entrypoint() -> Result<(), Box<dyn Error>> {
+    let Ok(data_dir) = env::var("BEAMSHIFT_FAKE_DAEMON_DATA_DIR") else {
+        return Ok(());
+    };
+    let build_hash = env::var("BEAMSHIFT_FAKE_DAEMON_HASH")?;
+    let lock_hold_ms: u64 = env::var("BEAMSHIFT_FAKE_DAEMON_LOCK_HOLD_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    let run_dir = RunDirectory::new(Path::new(&data_dir));
+    run_dir.create()?;
+    let lock_file = run_dir.open_lock()?;
+    if lock_file.try_lock().is_err() {
+        eprintln!("fake daemon failed to acquire lockfile (already locked)");
+        std::process::exit(11);
+    }
+    let socket_path = run_dir.socket_path();
+    if socket_path.exists() {
+        fs::remove_file(&socket_path)?;
+    }
+    let listener = UnixListener::bind(&socket_path)?;
+
+    let ready = DaemonReady {
+        protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
+        daemon_pid: std::process::id(),
+        capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
+        build_hash: Some(build_hash.clone()),
+    };
+    let mut line = serde_json::to_vec(&ready)?;
+    line.push(b'\n');
+    let ready_path =
+        env::var("BEAMSHIFT_FAKE_DAEMON_READY_PATH").unwrap_or_else(|_| String::from("/dev/fd/3"));
+    let mut ready_out = fs::OpenOptions::new().write(true).open(&ready_path)?;
+    ready_out.write_all(&line)?;
+    ready_out.flush()?;
+    drop(ready_out);
+
+    let stop = CancellationToken::new();
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => break,
+            accepted = listener.accept() => match accepted {
+                Ok((mut stream, _)) => {
+                    let (read_half, write_half) = stream.split();
+                    let mut reader = FrameReader::new(read_half);
+                    let mut writer = FrameWriter::new(write_half);
+                    if let Ok(Some(ClientHello::Rpc(request))) = reader.read::<ClientHello>().await {
+                        match request {
+                            RpcRequest::Ping => {
+                                let pong = RpcResponse::Pong {
+                                    protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
+                                    daemon_pid: std::process::id(),
+                                    capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
+                                    build_hash: Some(build_hash.clone()),
+                                };
+                                writer.write(&pong).await?;
+                            }
+                            RpcRequest::StopIfIdle => {
+                                let reply = RpcResponse::StopIfIdle {
+                                    stopped: true,
+                                    active_sessions: 0,
+                                };
+                                writer.write(&reply).await?;
+                                stop.cancel();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    drop(listener);
+    if socket_path.exists() {
+        fs::remove_file(&socket_path)?;
+    }
+    if lock_hold_ms > 0 {
+        sleep(Duration::from_millis(lock_hold_ms)).await;
+    }
+    lock_file.unlock()?;
+    drop(lock_file);
+    Ok(())
+}
+
+fn write_fake_daemon_wrapper(
+    dir: &Path,
+    name: &str,
+    hash: &str,
+    lock_hold_ms: u64,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let exe = env::current_exe()?;
+    let script_path = dir.join(name);
+    let script = format!(
+        "#!/bin/sh\n\
+         DATA_DIR=\"\"\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"--data-dir\" ]; then\n\
+             DATA_DIR=\"$2\"\n\
+             shift 2\n\
+           else\n\
+             shift\n\
+           fi\n\
+         done\n\
+         exec 3>&1\n\
+         exec 1>&2\n\
+         export BEAMSHIFT_FAKE_DAEMON_DATA_DIR=\"$DATA_DIR\"\n\
+         export BEAMSHIFT_FAKE_DAEMON_HASH=\"{hash}\"\n\
+         export BEAMSHIFT_FAKE_DAEMON_LOCK_HOLD_MS=\"{lock_hold_ms}\"\n\
+         export BEAMSHIFT_FAKE_DAEMON_READY_PATH=\"/dev/fd/3\"\n\
+         exec \"{}\" --exact fake_daemon_child_entrypoint --nocapture\n",
+        exe.display()
+    );
+    fs::write(&script_path, script)?;
+    fs::set_permissions(&script_path, Permissions::from_mode(0o755))?;
+    Ok(script_path)
+}
+
+#[tokio::test]
+async fn real_daemon_rollout_backend_replaces_idle_daemon_and_waits_for_lock_release()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("rollout-real")?;
+    let daemon_v1_bin = write_fake_daemon_wrapper(&temp.path, "fake-daemon-v1.sh", "hash-v1", 200)?;
+    let daemon_v2_bin = write_fake_daemon_wrapper(&temp.path, "fake-daemon-v2.sh", "hash-v2", 0)?;
+
+    let test_toolchain = || VmToolchainWire {
+        agentic_vm_flake: None,
+        vm_flake_attr: None,
+        launcher_bin: None,
+        attach_bin: None,
+        manager_bin: None,
+        nix_bin: PathBuf::from("nix"),
+    };
+
+    let client_v1 =
+        DaemonClient::connect_or_spawn(temp.path.clone(), daemon_v1_bin, test_toolchain()).await?;
+    let v1_pid = client_v1
+        .daemon_pid()
+        .ok_or("expected running v1 daemon PID")?;
+    assert_eq!(client_v1.daemon_build_hash().as_deref(), Some("hash-v1"));
+
+    let client_for_v2 = Arc::new(
+        DaemonClient::connect_or_spawn(temp.path.clone(), daemon_v2_bin, test_toolchain()).await?,
+    );
+    assert_eq!(client_for_v2.daemon_pid(), Some(v1_pid));
+    assert_eq!(
+        client_for_v2.daemon_build_hash().as_deref(),
+        Some("hash-v1")
+    );
+
+    let backend = Arc::new(DaemonRolloutBackend::new(
+        Arc::clone(&client_for_v2),
+        "hash-v2",
+    ));
+    let coordinator = Arc::new(ComponentRolloutCoordinator::new(vec![
+        backend as Arc<dyn ComponentRolloutBackend>,
+    ]));
+    let shutdown = CancellationToken::new();
+    let rollout_task = coordinator.spawn(shutdown.clone());
+
+    let updated = timeout(Duration::from_secs(15), async {
+        loop {
+            if client_for_v2.daemon_build_hash().as_deref() == Some("hash-v2")
+                && coordinator
+                    .reports()
+                    .first()
+                    .is_some_and(|report| report.status == ComponentRolloutState::UpToDate)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    shutdown.cancel();
+    rollout_task.await?;
+    assert!(
+        updated.is_ok(),
+        "real DaemonRolloutBackend failed to update running_daemon_hash to hash-v2: {:?}",
+        coordinator.reports()
+    );
+
+    let v2_pid = client_for_v2
+        .daemon_pid()
+        .ok_or("expected running v2 daemon PID")?;
+    assert_ne!(v2_pid, v1_pid);
+    assert!(
+        wait_for_pid_exit(v1_pid, Duration::from_secs(5)).await,
+        "v1 daemon pid {v1_pid} should have exited"
+    );
+
+    let stop_outcome = client_for_v2.stop_if_idle().await?;
+    assert_eq!(
+        stop_outcome,
+        beamshift_daemon_protocol::client::DaemonStopOutcome::Stopped
+    );
+    assert!(
+        wait_for_pid_exit(v2_pid, Duration::from_secs(5)).await,
+        "v2 daemon pid {v2_pid} did not exit after cleanup stop"
+    );
     Ok(())
 }

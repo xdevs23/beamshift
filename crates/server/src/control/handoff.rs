@@ -14,10 +14,8 @@ use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
-use beamshift_actor::lock_unpoison;
 use nix::unistd::geteuid;
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
@@ -27,8 +25,9 @@ use serde::{Deserialize, Serialize};
 use tokio::io::Interest;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -41,7 +40,8 @@ pub const HANDOFF_SOCKET_FLAG: &str = "--handoff-socket";
 pub const FOREGROUND_FLAG: &str = "--foreground";
 
 pub const HANDOFF_SEALED_READY_TIMEOUT: Duration = Duration::from_secs(30);
-pub const HANDOFF_TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
+pub const HANDOFF_DETACH_TIMEOUT: Duration = Duration::from_secs(10);
+pub const HANDOFF_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HANDOFF_ACTIVE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HANDOFF_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
@@ -51,6 +51,31 @@ const OWNER_ONLY_SOCKET_MODE: u32 = 0o600;
 const EXECUTABLE_MODE_BITS: u32 = 0o111;
 const KILLED_CHILD_REAP_WAIT: Duration = Duration::from_secs(1);
 
+const PATH_VALUE_FLAGS: &[&str] = &[
+    "--data-dir",
+    "--fonts-dir",
+    "--vm-launcher",
+    "--vm-attach",
+    "--vm-manager",
+    "--nix-bin",
+    "--daemon-bin",
+    "--tailscale-socket",
+    "--tls-cert",
+    "--tls-key",
+];
+
+#[must_use]
+pub fn format_error_chain(err: &dyn Error) -> String {
+    let mut out = err.to_string();
+    let mut current = err.source();
+    while let Some(source) = current {
+        out.push_str(": ");
+        out.push_str(&source.to_string());
+        current = source.source();
+    }
+    out
+}
+
 pub type HandoffFuture<'a> =
     Pin<Box<dyn Future<Output = Result<u32, ControlErrorWire>> + Send + 'a>>;
 
@@ -58,45 +83,259 @@ pub trait HandoffHandler: Send + Sync {
     fn handle_handoff(&self, request: HandoffRequest) -> HandoffFuture<'_>;
 }
 
-type TcpExtractRequest = oneshot::Sender<io::Result<StdTcpListener>>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerHandoffDecision {
+    Commit,
+    Resume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpPauseMode {
+    CloneForTransfer,
+    ReleaseForRebind,
+}
+
+pub enum TcpPausedListener {
+    Cloned(StdTcpListener),
+    Released,
+}
+
+pub struct TcpPauseRequest {
+    pub mode: TcpPauseMode,
+    pub reply: oneshot::Sender<io::Result<TcpPausedListener>>,
+    pub decision_rx: oneshot::Receiver<ListenerHandoffDecision>,
+}
+
+pub struct TcpListenerLease {
+    decision_tx: Option<oneshot::Sender<ListenerHandoffDecision>>,
+}
+
+impl TcpListenerLease {
+    pub fn commit(mut self) {
+        if let Some(tx) = self.decision_tx.take()
+            && tx.send(ListenerHandoffDecision::Commit).is_err()
+        {
+            warn!("TCP listener task stopped before handoff commit");
+        }
+    }
+
+    pub fn resume(mut self) {
+        if let Some(tx) = self.decision_tx.take()
+            && tx.send(ListenerHandoffDecision::Resume).is_err()
+        {
+            warn!("TCP listener task stopped before handoff resume");
+        }
+    }
+}
+
+impl Drop for TcpListenerLease {
+    fn drop(&mut self) {
+        if let Some(tx) = self.decision_tx.take()
+            && tx.send(ListenerHandoffDecision::Resume).is_err()
+        {
+            debug!("TCP listener task stopped before handoff lease drop");
+        }
+    }
+}
 
 pub struct TcpListenerHandoff {
-    tx: StdMutex<Option<oneshot::Sender<TcpExtractRequest>>>,
+    tx: mpsc::UnboundedSender<TcpPauseRequest>,
 }
 
 pub struct TcpListenerHandoffReceiver {
-    rx: oneshot::Receiver<TcpExtractRequest>,
+    rx: mpsc::UnboundedReceiver<TcpPauseRequest>,
 }
 
 impl TcpListenerHandoff {
     #[must_use]
     pub fn pair() -> (Self, TcpListenerHandoffReceiver) {
-        let (tx, rx) = oneshot::channel();
-        (
-            Self {
-                tx: StdMutex::new(Some(tx)),
-            },
-            TcpListenerHandoffReceiver { rx },
-        )
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self { tx }, TcpListenerHandoffReceiver { rx })
     }
 
-    pub async fn extract(&self) -> io::Result<StdTcpListener> {
-        let tx = lock_unpoison(&self.tx)
-            .take()
-            .ok_or_else(|| io::Error::other("TCP listener handoff already extracted"))?;
+    pub async fn pause_and_clone(&self) -> io::Result<(StdTcpListener, TcpListenerLease)> {
+        let (paused, lease) = self.pause(TcpPauseMode::CloneForTransfer).await?;
+        match paused {
+            TcpPausedListener::Cloned(listener) => Ok((listener, lease)),
+            TcpPausedListener::Released => Err(io::Error::other(
+                "TCP listener task released socket instead of cloning for transfer",
+            )),
+        }
+    }
+
+    pub async fn release_for_rebind(&self) -> io::Result<TcpListenerLease> {
+        let (paused, lease) = self.pause(TcpPauseMode::ReleaseForRebind).await?;
+        match paused {
+            TcpPausedListener::Released => Ok(lease),
+            TcpPausedListener::Cloned(_) => Err(io::Error::other(
+                "TCP listener task cloned socket instead of releasing for rebind",
+            )),
+        }
+    }
+
+    async fn pause(&self, mode: TcpPauseMode) -> io::Result<(TcpPausedListener, TcpListenerLease)> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(reply_tx)
-            .map_err(|_| io::Error::other("TCP listener task stopped before handoff extraction"))?;
-        reply_rx
+        let (decision_tx, decision_rx) = oneshot::channel();
+        self.tx
+            .send(TcpPauseRequest {
+                mode,
+                reply: reply_tx,
+                decision_rx,
+            })
+            .map_err(|_| io::Error::other("TCP listener task stopped before handoff pause"))?;
+        let paused = reply_rx
             .await
-            .map_err(|_| io::Error::other("TCP listener task dropped handoff reply"))?
+            .map_err(|_| io::Error::other("TCP listener task dropped handoff pause reply"))??;
+        Ok((
+            paused,
+            TcpListenerLease {
+                decision_tx: Some(decision_tx),
+            },
+        ))
     }
 }
 
 impl TcpListenerHandoffReceiver {
-    pub async fn recv(&mut self) -> Option<oneshot::Sender<io::Result<StdTcpListener>>> {
-        (&mut self.rx).await.ok()
+    pub async fn recv(&mut self) -> Option<TcpPauseRequest> {
+        self.rx.recv().await
     }
+}
+
+pub enum TcpPauseOutcome {
+    Resumed(tokio::net::TcpListener),
+    Committed,
+    Stopped,
+}
+
+pub async fn handle_tcp_pause_request(
+    listener: tokio::net::TcpListener,
+    request: TcpPauseRequest,
+    shutdown: &CancellationToken,
+    label: &'static str,
+) -> TcpPauseOutcome {
+    let bound_addr = listener.local_addr().ok();
+    match request.mode {
+        TcpPauseMode::CloneForTransfer => {
+            let std_listener = match listener.into_std() {
+                Ok(std_listener) => std_listener,
+                Err(err) => {
+                    if request.reply.send(Err(err)).is_err() {
+                        warn!(
+                            server = label,
+                            "TCP handoff requester dropped before receiving error"
+                        );
+                    }
+                    return TcpPauseOutcome::Stopped;
+                }
+            };
+            let cloned = match std_listener.try_clone() {
+                Ok(cloned) => cloned,
+                Err(err) => {
+                    if request.reply.send(Err(err)).is_err() {
+                        warn!(
+                            server = label,
+                            "TCP handoff requester dropped before receiving clone error"
+                        );
+                    }
+                    return resume_std_tcp_listener(std_listener, label);
+                }
+            };
+            if request
+                .reply
+                .send(Ok(TcpPausedListener::Cloned(cloned)))
+                .is_err()
+            {
+                warn!(
+                    server = label,
+                    "TCP handoff requester dropped before receiving cloned listener"
+                );
+                return resume_std_tcp_listener(std_listener, label);
+            }
+            let decision = tokio::select! {
+                () = shutdown.cancelled() => {
+                    drop(std_listener);
+                    return TcpPauseOutcome::Stopped;
+                }
+                decision = request.decision_rx => decision.unwrap_or(ListenerHandoffDecision::Resume),
+            };
+            match decision {
+                ListenerHandoffDecision::Commit => {
+                    drop(std_listener);
+                    TcpPauseOutcome::Committed
+                }
+                ListenerHandoffDecision::Resume => resume_std_tcp_listener(std_listener, label),
+            }
+        }
+        TcpPauseMode::ReleaseForRebind => {
+            drop(listener);
+            if request.reply.send(Ok(TcpPausedListener::Released)).is_err() {
+                warn!(
+                    server = label,
+                    "TCP handoff requester dropped after listener release"
+                );
+                return rebind_tcp_listener(bound_addr, label).await;
+            }
+            let decision = tokio::select! {
+                () = shutdown.cancelled() => return TcpPauseOutcome::Stopped,
+                decision = request.decision_rx => decision.unwrap_or(ListenerHandoffDecision::Resume),
+            };
+            match decision {
+                ListenerHandoffDecision::Commit => TcpPauseOutcome::Committed,
+                ListenerHandoffDecision::Resume => rebind_tcp_listener(bound_addr, label).await,
+            }
+        }
+    }
+}
+
+fn resume_std_tcp_listener(std_listener: StdTcpListener, label: &'static str) -> TcpPauseOutcome {
+    if let Err(err) = std_listener.set_nonblocking(true) {
+        warn!(server = label, %err, "failed to configure resumed TCP listener nonblocking");
+        return TcpPauseOutcome::Stopped;
+    }
+    match tokio::net::TcpListener::from_std(std_listener) {
+        Ok(restored) => TcpPauseOutcome::Resumed(restored),
+        Err(err) => {
+            warn!(server = label, %err, "failed to resume TCP listener after aborted handoff");
+            TcpPauseOutcome::Stopped
+        }
+    }
+}
+
+async fn rebind_tcp_listener(
+    bound_addr: Option<SocketAddr>,
+    label: &'static str,
+) -> TcpPauseOutcome {
+    let Some(address) = bound_addr else {
+        warn!(
+            server = label,
+            "cannot rebind TCP listener without known address"
+        );
+        return TcpPauseOutcome::Stopped;
+    };
+    match tokio::net::TcpListener::bind(address).await {
+        Ok(restored) => TcpPauseOutcome::Resumed(restored),
+        Err(err) => {
+            warn!(server = label, %address, %err, "failed to rebind TCP listener after aborted handoff");
+            TcpPauseOutcome::Stopped
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffHello {
+    pub old_pid: u32,
+    pub bind_addr: SocketAddr,
+    pub bound_addr: SocketAddr,
+    pub vm_bridge_addr: Option<SocketAddr>,
+    pub tls_enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffHttpAction {
+    ReuseInherited,
+    PreboundNewPort,
+    NeedsSamePortRebind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,20 +355,36 @@ pub struct HandoffTransferMetadata {
     pub vm_bridge_addr: Option<SocketAddr>,
     pub tls_enabled: bool,
     pub fd_kinds: Vec<HandoffFdKind>,
+    #[serde(default)]
+    pub opening_tab_ids: Vec<String>,
+    #[serde(default)]
+    pub opening_scratch_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub handoff_started_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChildToParent {
-    SealedReady { pid: u32 },
+    SealedReady {
+        pid: u32,
+        http_action: HandoffHttpAction,
+    },
+    HttpRebindReady,
     ReadyForFds,
-    Active { pid: u32 },
-    Failed { message: String },
+    Active {
+        pid: u32,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ParentToChild {
+    Hello(HandoffHello),
+    HttpListenerReleased,
     Transfer(HandoffTransferMetadata),
     Abort { reason: String },
 }
@@ -516,6 +771,28 @@ pub fn validate_handoff_binary_path(path: &Path) -> Result<(), ControlErrorWire>
     Ok(())
 }
 
+pub fn validate_handoff_working_dir(path: &Path) -> Result<(), ControlErrorWire> {
+    if path.as_os_str().is_empty() {
+        return Err(ControlErrorWire::InvalidRequest {
+            message: String::from("working_dir must not be empty"),
+        });
+    }
+    if !path.is_absolute() {
+        return Err(ControlErrorWire::InvalidRequest {
+            message: String::from("working_dir must be an absolute path"),
+        });
+    }
+    let metadata = fs::metadata(path).map_err(|err| ControlErrorWire::InvalidRequest {
+        message: format!("cannot inspect working_dir {}: {err}", path.display()),
+    })?;
+    if !metadata.is_dir() {
+        return Err(ControlErrorWire::InvalidRequest {
+            message: format!("working_dir {} is not a directory", path.display()),
+        });
+    }
+    Ok(())
+}
+
 pub fn sanitize_handoff_args<S: AsRef<OsStr>>(args: &[S]) -> Result<Vec<String>, HandoffError> {
     let mut sanitized = Vec::with_capacity(args.len());
     let mut skip_next = false;
@@ -543,6 +820,42 @@ pub fn sanitize_handoff_args<S: AsRef<OsStr>>(args: &[S]) -> Result<Vec<String>,
         sanitized.push(text.to_owned());
     }
     Ok(sanitized)
+}
+
+#[must_use]
+pub fn resolve_handoff_args_paths(args: &[String], working_dir: &Path) -> Vec<String> {
+    let mut resolved = Vec::with_capacity(args.len());
+    let mut resolve_next = false;
+    for arg in args {
+        if resolve_next {
+            resolve_next = false;
+            resolved.push(resolve_relative_path_arg(arg, working_dir));
+            continue;
+        }
+        if PATH_VALUE_FLAGS.contains(&arg.as_str()) {
+            resolve_next = true;
+            resolved.push(arg.clone());
+            continue;
+        }
+        if let Some((flag, value)) = arg.split_once('=')
+            && PATH_VALUE_FLAGS.contains(&flag)
+        {
+            let resolved_value = resolve_relative_path_arg(value, working_dir);
+            resolved.push(format!("{flag}={resolved_value}"));
+            continue;
+        }
+        resolved.push(arg.clone());
+    }
+    resolved
+}
+
+fn resolve_relative_path_arg(raw: &str, working_dir: &Path) -> String {
+    let path = Path::new(raw);
+    if path.is_absolute() || raw.is_empty() {
+        raw.to_owned()
+    } else {
+        working_dir.join(path).to_string_lossy().into_owned()
+    }
 }
 
 pub struct HandoffParentListener {
@@ -642,10 +955,60 @@ impl HandoffChildSession {
         Ok(Self { stream })
     }
 
-    pub async fn send_sealed_ready(&mut self, pid: u32) -> Result<(), HandoffError> {
+    pub async fn receive_hello(&mut self) -> Result<HandoffHello, HandoffError> {
+        let incoming = within_stage("await handoff hello", HANDOFF_TRANSFER_TIMEOUT, async {
+            ControlFrameReader::new(&mut self.stream)
+                .read::<ParentToChild>()
+                .await
+                .map_err(HandoffError::Frame)
+        })
+        .await?;
+        match incoming {
+            Some(ParentToChild::Hello(hello)) => Ok(hello),
+            Some(ParentToChild::Abort { reason }) => Err(HandoffError::Aborted { reason }),
+            Some(_) => Err(HandoffError::UnexpectedMessage),
+            None => Err(HandoffError::ConnectionClosed),
+        }
+    }
+
+    pub async fn send_sealed_ready(
+        &mut self,
+        pid: u32,
+        http_action: HandoffHttpAction,
+    ) -> Result<(), HandoffError> {
         within_stage("send sealed ready", HANDOFF_TRANSFER_TIMEOUT, async {
             ControlFrameWriter::new(&mut self.stream)
-                .write(&ChildToParent::SealedReady { pid })
+                .write(&ChildToParent::SealedReady { pid, http_action })
+                .await
+                .map_err(HandoffError::Frame)
+        })
+        .await
+    }
+
+    pub async fn await_http_listener_released(&mut self) -> Result<(), HandoffError> {
+        let incoming = within_stage(
+            "await HTTP listener release",
+            HANDOFF_TRANSFER_TIMEOUT,
+            async {
+                ControlFrameReader::new(&mut self.stream)
+                    .read::<ParentToChild>()
+                    .await
+                    .map_err(HandoffError::Frame)
+            },
+        )
+        .await?;
+        match incoming {
+            Some(ParentToChild::HttpListenerReleased) => Ok(()),
+            Some(ParentToChild::Abort { reason }) => Err(HandoffError::Aborted { reason }),
+            Some(_) => Err(HandoffError::UnexpectedMessage),
+            None => Err(HandoffError::ConnectionClosed),
+        }
+    }
+
+    pub async fn send_http_rebind_ready(&mut self) -> Result<(), HandoffError> {
+        within_stage("send HTTP rebind ready", HANDOFF_TRANSFER_TIMEOUT, async {
+            ControlFrameWriter::new(&mut self.stream)
+                .write(&ChildToParent::HttpRebindReady)
                 .await
                 .map_err(HandoffError::Frame)
         })
@@ -665,6 +1028,7 @@ impl HandoffChildSession {
         let metadata = match incoming {
             Some(ParentToChild::Transfer(metadata)) => metadata,
             Some(ParentToChild::Abort { reason }) => return Err(HandoffError::Aborted { reason }),
+            Some(_) => return Err(HandoffError::UnexpectedMessage),
             None => return Err(HandoffError::ConnectionClosed),
         };
         within_stage("acknowledge transfer", HANDOFF_TRANSFER_TIMEOUT, async {
@@ -707,26 +1071,70 @@ impl HandoffChildSession {
     }
 }
 
+pub struct HandoffChildGuard {
+    child: Child,
+    armed: bool,
+}
+
+impl HandoffChildGuard {
+    #[must_use]
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+
+    pub const fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub async fn kill_and_reap(&mut self) {
+        self.armed = false;
+        kill_and_reap_child(&mut self.child).await;
+    }
+}
+
+impl Drop for HandoffChildGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Err(err) = self.child.start_kill() {
+            debug!(%err, "failed to terminate armed handoff child on drop");
+        }
+    }
+}
+
 pub fn spawn_handoff_child(
     run_dir: &ServerRunDirectory,
-    binary_path: &Path,
-    args: &[String],
+    request: &HandoffRequest,
     handoff_socket_path: &Path,
-) -> Result<Child, ControlErrorWire> {
+) -> Result<HandoffChildGuard, ControlErrorWire> {
+    validate_handoff_working_dir(&request.working_dir)?;
     let sanitized =
-        sanitize_handoff_args(args).map_err(|err| ControlErrorWire::InvalidRequest {
-            message: err.to_string(),
+        sanitize_handoff_args(&request.args).map_err(|err| ControlErrorWire::InvalidRequest {
+            message: format_error_chain(&err),
         })?;
+    let resolved_args = resolve_handoff_args_paths(&sanitized, &request.working_dir);
     let log_path = run_dir.log_path();
     let log = run_dir
         .open_log()
         .map_err(|err| ControlErrorWire::HandoffFailed {
-            message: format!("failed to open server log {}: {err}", log_path.display()),
+            message: format!(
+                "failed to open server log {}: {}",
+                log_path.display(),
+                format_error_chain(&err)
+            ),
         })?;
-    Command::new(binary_path)
-        .args(&sanitized)
+    let child = Command::new(&request.binary_path)
+        .args(&resolved_args)
         .arg(HANDOFF_SOCKET_FLAG)
         .arg(handoff_socket_path)
+        .current_dir(&request.working_dir)
+        .env_clear()
+        .envs(request.env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log)
@@ -734,26 +1142,35 @@ pub fn spawn_handoff_child(
         .spawn()
         .map_err(|err| ControlErrorWire::HandoffFailed {
             message: format!(
-                "failed to spawn replacement server {}: {err}",
-                binary_path.display()
+                "failed to spawn replacement server {}: {}",
+                request.binary_path.display(),
+                format_error_chain(&err)
             ),
-        })
+        })?;
+    Ok(HandoffChildGuard { child, armed: true })
 }
 
 pub async fn await_child_sealed_ready(
     listener: &HandoffParentListener,
-    child: &mut Child,
+    child: &mut HandoffChildGuard,
+    hello: &HandoffHello,
     log_path: &Path,
     ready_timeout: Duration,
-) -> Result<(UnixStream, u32), ControlErrorWire> {
+    shutdown: &CancellationToken,
+) -> Result<(UnixStream, u32, HandoffHttpAction), ControlErrorWire> {
+    if shutdown.is_cancelled() {
+        child.kill_and_reap().await;
+        return Err(ControlErrorWire::ShuttingDown);
+    }
     let expected_pid = child.id();
     let outcome = timeout(ready_timeout, async {
         let mut stream = tokio::select! {
+            () = shutdown.cancelled() => return Err(ControlErrorWire::ShuttingDown),
             accepted = listener.accept_child(expected_pid) => match accepted {
                 Ok(stream) => stream,
                 Err(err) => {
                     return Err(ControlErrorWire::HandoffFailed {
-                        message: err.to_string(),
+                        message: format_error_chain(&err),
                     });
                 }
             },
@@ -761,9 +1178,30 @@ pub async fn await_child_sealed_ready(
                 return Err(child_exited_before_ready_error(exited, log_path));
             }
         };
+        {
+            let hello_frame = ParentToChild::Hello(hello.clone());
+            let mut writer = ControlFrameWriter::new(&mut stream);
+            tokio::select! {
+                () = shutdown.cancelled() => return Err(ControlErrorWire::ShuttingDown),
+                sent = writer.write(&hello_frame) => {
+                    if let Err(err) = sent {
+                        return Err(ControlErrorWire::HandoffFailed {
+                            message: format!(
+                                "failed to send handoff hello: {}",
+                                format_error_chain(&err)
+                            ),
+                        });
+                    }
+                }
+                exited = child.wait() => {
+                    return Err(child_exited_before_ready_error(exited, log_path));
+                }
+            }
+        }
         let message = {
             let mut reader = ControlFrameReader::new(&mut stream);
             tokio::select! {
+                () = shutdown.cancelled() => return Err(ControlErrorWire::ShuttingDown),
                 read = reader.read::<ChildToParent>() => match read {
                     Ok(Some(msg)) => msg,
                     Ok(None) => {
@@ -776,7 +1214,10 @@ pub async fn await_child_sealed_ready(
                     }
                     Err(err) => {
                         return Err(ControlErrorWire::HandoffFailed {
-                            message: format!("failed to read handoff readiness: {err}"),
+                            message: format!(
+                                "failed to read handoff readiness: {}",
+                                format_error_chain(&err)
+                            ),
                         });
                     }
                 },
@@ -786,15 +1227,15 @@ pub async fn await_child_sealed_ready(
             }
         };
         match message {
-            ChildToParent::SealedReady { pid } => Ok((stream, pid)),
+            ChildToParent::SealedReady { pid, http_action } => Ok((stream, pid, http_action)),
             ChildToParent::Failed { message } => Err(ControlErrorWire::HandoffFailed {
                 message: format!("replacement server failed during sealed boot: {message}"),
             }),
-            ChildToParent::ReadyForFds | ChildToParent::Active { .. } => {
-                Err(ControlErrorWire::HandoffFailed {
-                    message: String::from("replacement server sent unexpected handoff message"),
-                })
-            }
+            ChildToParent::HttpRebindReady
+            | ChildToParent::ReadyForFds
+            | ChildToParent::Active { .. } => Err(ControlErrorWire::HandoffFailed {
+                message: String::from("replacement server sent unexpected handoff message"),
+            }),
         }
     })
     .await;
@@ -802,11 +1243,11 @@ pub async fn await_child_sealed_ready(
     match outcome {
         Ok(Ok(ready)) => Ok(ready),
         Ok(Err(err)) => {
-            kill_and_reap_child(child).await;
+            child.kill_and_reap().await;
             Err(err)
         }
         Err(_) => {
-            kill_and_reap_child(child).await;
+            child.kill_and_reap().await;
             Err(ControlErrorWire::HandoffFailed {
                 message: format!(
                     "replacement server did not become ready within {} ms; see {}",
@@ -818,20 +1259,125 @@ pub async fn await_child_sealed_ready(
     }
 }
 
+pub async fn exchange_same_port_rebind(
+    stream: &mut UnixStream,
+    child: &mut HandoffChildGuard,
+    log_path: &Path,
+    rebind_timeout: Duration,
+    shutdown: &CancellationToken,
+) -> Result<(), ControlErrorWire> {
+    if shutdown.is_cancelled() {
+        child.kill_and_reap().await;
+        return Err(ControlErrorWire::ShuttingDown);
+    }
+    let outcome = timeout(rebind_timeout, async {
+        {
+            let released_frame = ParentToChild::HttpListenerReleased;
+            let mut writer = ControlFrameWriter::new(&mut *stream);
+            tokio::select! {
+                () = shutdown.cancelled() => return Err(ControlErrorWire::ShuttingDown),
+                sent = writer.write(&released_frame) => {
+                    if let Err(err) = sent {
+                        return Err(ControlErrorWire::HandoffFailed {
+                            message: format!(
+                                "failed to notify replacement server that HTTP listener was released: {}",
+                                format_error_chain(&err)
+                            ),
+                        });
+                    }
+                }
+                exited = child.wait() => {
+                    return Err(child_exited_before_ready_error(exited, log_path));
+                }
+            }
+        }
+        let mut reader = ControlFrameReader::new(&mut *stream);
+        tokio::select! {
+            () = shutdown.cancelled() => Err(ControlErrorWire::ShuttingDown),
+            read = reader.read::<ChildToParent>() => match read {
+                Ok(Some(ChildToParent::HttpRebindReady)) => Ok(()),
+                Ok(Some(ChildToParent::Failed { message })) => Err(ControlErrorWire::HandoffFailed {
+                    message: format!("replacement server failed rebinding HTTP listener: {message}"),
+                }),
+                Ok(Some(_)) => Err(ControlErrorWire::HandoffFailed {
+                    message: String::from("replacement server sent unexpected rebind message"),
+                }),
+                Ok(None) => Err(ControlErrorWire::HandoffFailed {
+                    message: format!(
+                        "replacement server closed handoff socket during HTTP rebind; see {}",
+                        log_path.display()
+                    ),
+                }),
+                Err(err) => Err(ControlErrorWire::HandoffFailed {
+                    message: format!(
+                        "failed waiting for replacement server HTTP rebind: {}",
+                        format_error_chain(&err)
+                    ),
+                }),
+            },
+            exited = child.wait() => Err(child_exited_before_ready_error(exited, log_path)),
+        }
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => {
+            child.kill_and_reap().await;
+            Err(err)
+        }
+        Err(_) => {
+            child.kill_and_reap().await;
+            Err(ControlErrorWire::HandoffFailed {
+                message: format!(
+                    "replacement server did not rebind HTTP listener within {} ms; see {}",
+                    rebind_timeout.as_millis(),
+                    log_path.display()
+                ),
+            })
+        }
+    }
+}
+
 pub async fn transfer_fds_and_await_active(
     stream: &mut UnixStream,
     metadata: HandoffTransferMetadata,
     fds: HandoffTransferredFds,
-    child: &mut Child,
+    child: &mut HandoffChildGuard,
     log_path: &Path,
     active_timeout: Duration,
 ) -> Result<u32, ControlErrorWire> {
+    if let Err(err) = send_transfer_bundle(stream, metadata, fds, log_path).await {
+        child.kill_and_reap().await;
+        return Err(err);
+    }
+    match await_child_active(stream, child, log_path, active_timeout).await {
+        Ok(pid) => {
+            child.disarm();
+            Ok(pid)
+        }
+        Err(err) => {
+            child.kill_and_reap().await;
+            Err(err)
+        }
+    }
+}
+
+async fn send_transfer_bundle(
+    stream: &mut UnixStream,
+    metadata: HandoffTransferMetadata,
+    fds: HandoffTransferredFds,
+    log_path: &Path,
+) -> Result<(), ControlErrorWire> {
     let transfer_step = timeout(HANDOFF_TRANSFER_TIMEOUT, async {
         ControlFrameWriter::new(&mut *stream)
             .write(&ParentToChild::Transfer(metadata))
             .await
             .map_err(|err| ControlErrorWire::HandoffFailed {
-                message: format!("failed to send handoff transfer metadata: {err}"),
+                message: format!(
+                    "failed to send handoff transfer metadata: {}",
+                    format_error_chain(&err)
+                ),
             })?;
         match ControlFrameReader::new(&mut *stream)
             .read::<ChildToParent>()
@@ -862,7 +1408,10 @@ pub async fn transfer_fds_and_await_active(
             }
             Err(err) => {
                 return Err(ControlErrorWire::HandoffFailed {
-                    message: format!("failed reading handoff transfer acknowledgement: {err}"),
+                    message: format!(
+                        "failed reading handoff transfer acknowledgement: {}",
+                        format_error_chain(&err)
+                    ),
                 });
             }
         }
@@ -870,7 +1419,10 @@ pub async fn transfer_fds_and_await_active(
         send_fds(stream, &borrowed)
             .await
             .map_err(|err| ControlErrorWire::HandoffFailed {
-                message: format!("failed transferring listening sockets: {err}"),
+                message: format!(
+                    "failed transferring listening sockets: {}",
+                    format_error_chain(&err)
+                ),
             })?;
         Ok(())
     })
@@ -879,18 +1431,22 @@ pub async fn transfer_fds_and_await_active(
     drop(fds);
 
     match transfer_step {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => return Err(err),
-        Err(_) => {
-            return Err(ControlErrorWire::HandoffFailed {
-                message: format!(
-                    "timed out transferring descriptors after {} ms",
-                    HANDOFF_TRANSFER_TIMEOUT.as_millis()
-                ),
-            });
-        }
+        Ok(result) => result,
+        Err(_) => Err(ControlErrorWire::HandoffFailed {
+            message: format!(
+                "timed out transferring descriptors after {} ms",
+                HANDOFF_TRANSFER_TIMEOUT.as_millis()
+            ),
+        }),
     }
+}
 
+async fn await_child_active(
+    stream: &mut UnixStream,
+    child: &mut HandoffChildGuard,
+    log_path: &Path,
+    active_timeout: Duration,
+) -> Result<u32, ControlErrorWire> {
     let active_outcome = timeout(active_timeout, async {
         let mut reader = ControlFrameReader::new(&mut *stream);
         tokio::select! {
@@ -909,7 +1465,10 @@ pub async fn transfer_fds_and_await_active(
                     ),
                 }),
                 Err(err) => Err(ControlErrorWire::HandoffFailed {
-                    message: format!("failed waiting for replacement server activation: {err}"),
+                    message: format!(
+                        "failed waiting for replacement server activation: {}",
+                        format_error_chain(&err)
+                    ),
                 }),
             },
             exited = child.wait() => Err(child_exited_before_ready_error(exited, log_path)),

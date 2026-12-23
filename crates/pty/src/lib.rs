@@ -386,17 +386,8 @@ impl PtyRuntime {
 
     pub fn try_begin_idle_shutdown(&self) -> Result<(), usize> {
         let mut tabs = lock_unpoison(&self.tabs);
-        let live_sessions = tabs
-            .sessions
-            .values()
-            .filter(|session| {
-                !matches!(
-                    lock_unpoison(&session.inner).meta.state,
-                    TabState::Exited { .. }
-                )
-            })
-            .count();
-        let active_sessions = live_sessions + tabs.background_boots.len() + tabs.opening_count();
+        let active_sessions =
+            tabs.sessions.len() + tabs.background_boots.len() + tabs.opening_count();
         if active_sessions > 0 {
             return Err(active_sessions);
         }

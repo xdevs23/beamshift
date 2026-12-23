@@ -31,6 +31,10 @@ impl fmt::Display for TlsMode {
 pub enum ComponentRolloutState {
     UpToDate,
     MissingHash,
+    Unsupported {
+        running_hash: String,
+        target_hash: String,
+    },
     Deferred {
         running_hash: String,
         target_hash: String,
@@ -41,7 +45,8 @@ pub enum ComponentRolloutState {
         target_hash: String,
     },
     BackedOff {
-        running_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running_hash: Option<String>,
         target_hash: String,
         attempts: u32,
         exhausted: bool,
@@ -129,6 +134,8 @@ impl fmt::Debug for AuthorizeResponse {
 pub struct HandoffRequest {
     pub binary_path: PathBuf,
     pub args: Vec<String>,
+    pub working_dir: PathBuf,
+    pub env: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

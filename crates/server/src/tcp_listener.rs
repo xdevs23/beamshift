@@ -6,7 +6,9 @@ use std::pin::pin;
 use std::time::Duration;
 
 use axum::Router;
-use beamshift_server::control::{HANDOFF_DRAIN_GRACE, TcpListenerHandoffReceiver};
+use beamshift_server::control::{
+    HANDOFF_DRAIN_GRACE, TcpListenerHandoffReceiver, TcpPauseOutcome, handle_tcp_pause_request,
+};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use hyper::server::conn::http1;
@@ -46,32 +48,34 @@ pub fn adopt_tcp_listener(
 }
 
 pub async fn serve_http_with_handoff(
-    listener: TcpListener,
+    mut listener: TcpListener,
     router: Router,
     shutdown: CancellationToken,
-    mut handoff_rx: Option<TcpListenerHandoffReceiver>,
+    mut handoff_rx: TcpListenerHandoffReceiver,
     label: &'static str,
 ) {
     let mut connections = FuturesUnordered::new();
     let mut handed_off = false;
+    let mut handoff_open = true;
     loop {
         tokio::select! {
             () = shutdown.cancelled() => {
                 drop(listener);
                 break;
             }
-            Some(reply_tx) = async {
-                match handoff_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
+            pause_request = handoff_rx.recv(), if handoff_open => {
+                let Some(pause_request) = pause_request else {
+                    handoff_open = false;
+                    continue;
+                };
+                match handle_tcp_pause_request(listener, pause_request, &shutdown, label).await {
+                    TcpPauseOutcome::Resumed(restored) => listener = restored,
+                    TcpPauseOutcome::Committed => {
+                        handed_off = true;
+                        break;
+                    }
+                    TcpPauseOutcome::Stopped => break,
                 }
-            } => {
-                let extracted = listener.into_std();
-                if reply_tx.send(extracted).is_err() {
-                    warn!(server = label, "HTTP listener handoff requester dropped before receiving listener");
-                }
-                handed_off = true;
-                break;
             }
             Some(finished) = connections.next() => report_connection_end(finished, label),
             accepted = listener.accept() => match accepted {
@@ -94,18 +98,19 @@ pub async fn serve_http_with_handoff(
                             drop(listener);
                             break;
                         }
-                        Some(reply_tx) = async {
-                            match handoff_rx.as_mut() {
-                                Some(rx) => rx.recv().await,
-                                None => std::future::pending().await,
+                        pause_request = handoff_rx.recv(), if handoff_open => {
+                            let Some(pause_request) = pause_request else {
+                                handoff_open = false;
+                                continue;
+                            };
+                            match handle_tcp_pause_request(listener, pause_request, &shutdown, label).await {
+                                TcpPauseOutcome::Resumed(restored) => listener = restored,
+                                TcpPauseOutcome::Committed => {
+                                    handed_off = true;
+                                    break;
+                                }
+                                TcpPauseOutcome::Stopped => break,
                             }
-                        } => {
-                            let extracted = listener.into_std();
-                            if reply_tx.send(extracted).is_err() {
-                                warn!(server = label, "HTTP listener handoff requester dropped before receiving listener");
-                            }
-                            handed_off = true;
-                            break;
                         }
                         Some(finished) = connections.next() => report_connection_end(finished, label),
                         () = sleep(ACCEPT_RETRY_DELAY) => {}

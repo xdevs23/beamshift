@@ -2124,7 +2124,7 @@ mod tests {
             false,
         )
         .await;
-        fixture.runner.recover_interrupted_conversations().await;
+        fixture.runner.recover_interrupted_conversations(None).await;
         assert!(
             !fixture
                 .store

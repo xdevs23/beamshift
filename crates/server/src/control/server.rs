@@ -11,7 +11,7 @@ use beamshift_actor::lock_unpoison;
 use beamshift_contracts::ComponentVersions;
 use beamshift_store::SqliteStore;
 use tokio::net::UnixStream;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -22,7 +22,10 @@ use crate::access_links::{LinkLifetime, MintAccessLinkError, mint_access_link, r
 use crate::server_urls::{DiscoveredUrls, discover_server_urls, format_redeem_url};
 
 use super::frame::{ControlFrameError, ControlFrameReader, ControlFrameWriter};
-use super::handoff::{HandoffHandler, validate_handoff_binary_path};
+use super::handoff::{
+    HandoffHandler, ListenerHandoffDecision, validate_handoff_binary_path,
+    validate_handoff_working_dir,
+};
 use super::protocol::{
     AuthorizeRequest, AuthorizeResponse, ComponentRolloutReport, ControlErrorWire, ControlRequest,
     ControlResponse, HandoffRequest, ServerReady, ServerStatus, TlsMode,
@@ -216,38 +219,76 @@ impl ControlRuntime {
     }
 }
 
-type ControlExtractRequest = oneshot::Sender<io::Result<StdUnixListener>>;
+struct ControlPauseRequest {
+    reply: oneshot::Sender<io::Result<StdUnixListener>>,
+    decision_rx: oneshot::Receiver<ListenerHandoffDecision>,
+}
+
+pub struct ControlListenerLease {
+    decision_tx: Option<oneshot::Sender<ListenerHandoffDecision>>,
+}
+
+impl ControlListenerLease {
+    pub fn commit(mut self) {
+        if let Some(tx) = self.decision_tx.take()
+            && tx.send(ListenerHandoffDecision::Commit).is_err()
+        {
+            warn!("control server stopped before handoff commit");
+        }
+    }
+
+    pub fn resume(mut self) {
+        if let Some(tx) = self.decision_tx.take()
+            && tx.send(ListenerHandoffDecision::Resume).is_err()
+        {
+            warn!("control server stopped before handoff resume");
+        }
+    }
+}
+
+impl Drop for ControlListenerLease {
+    fn drop(&mut self) {
+        if let Some(tx) = self.decision_tx.take()
+            && tx.send(ListenerHandoffDecision::Resume).is_err()
+        {
+            debug!("control server stopped before handoff lease drop");
+        }
+    }
+}
 
 pub struct ControlListenerHandoff {
-    tx: StdMutex<Option<oneshot::Sender<ControlExtractRequest>>>,
+    tx: mpsc::UnboundedSender<ControlPauseRequest>,
 }
 
 pub struct ControlListenerHandoffReceiver {
-    rx: oneshot::Receiver<ControlExtractRequest>,
+    rx: mpsc::UnboundedReceiver<ControlPauseRequest>,
 }
 
 impl ControlListenerHandoff {
     #[must_use]
     pub fn pair() -> (Self, ControlListenerHandoffReceiver) {
-        let (tx, rx) = oneshot::channel();
-        (
-            Self {
-                tx: StdMutex::new(Some(tx)),
-            },
-            ControlListenerHandoffReceiver { rx },
-        )
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self { tx }, ControlListenerHandoffReceiver { rx })
     }
 
-    pub async fn extract(&self) -> io::Result<StdUnixListener> {
-        let tx = lock_unpoison(&self.tx)
-            .take()
-            .ok_or_else(|| io::Error::other("control listener handoff already extracted"))?;
+    pub async fn pause_and_clone(&self) -> io::Result<(StdUnixListener, ControlListenerLease)> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(reply_tx)
-            .map_err(|_| io::Error::other("control server stopped before handoff extraction"))?;
-        reply_rx
+        let (decision_tx, decision_rx) = oneshot::channel();
+        self.tx
+            .send(ControlPauseRequest {
+                reply: reply_tx,
+                decision_rx,
+            })
+            .map_err(|_| io::Error::other("control server stopped before handoff pause"))?;
+        let listener = reply_rx
             .await
-            .map_err(|_| io::Error::other("control server dropped handoff reply"))?
+            .map_err(|_| io::Error::other("control server dropped handoff pause reply"))??;
+        Ok((
+            listener,
+            ControlListenerLease {
+                decision_tx: Some(decision_tx),
+            },
+        ))
     }
 }
 
@@ -255,24 +296,19 @@ pub struct ControlServer;
 
 impl ControlServer {
     #[must_use]
-    pub fn spawn(socket: ControlSocket, runtime: Arc<ControlRuntime>) -> JoinHandle<()> {
-        tokio::spawn(run_control_server(socket, runtime, None))
-    }
-
-    #[must_use]
     pub fn spawn_with_handoff(
         socket: ControlSocket,
         runtime: Arc<ControlRuntime>,
         handoff_rx: ControlListenerHandoffReceiver,
     ) -> JoinHandle<()> {
-        tokio::spawn(run_control_server(socket, runtime, Some(handoff_rx.rx)))
+        tokio::spawn(run_control_server(socket, runtime, handoff_rx.rx))
     }
 }
 
 async fn run_control_server(
-    socket: ControlSocket,
+    mut socket: ControlSocket,
     runtime: Arc<ControlRuntime>,
-    mut handoff_rx: Option<oneshot::Receiver<ControlExtractRequest>>,
+    mut handoff_rx: mpsc::UnboundedReceiver<ControlPauseRequest>,
 ) {
     info!(
         socket = %socket.path().display(),
@@ -281,23 +317,59 @@ async fn run_control_server(
     );
     let connections = TaskTracker::new();
     let shutdown = runtime.shutdown.clone();
+    let mut handoff_open = true;
     loop {
         tokio::select! {
             () = shutdown.cancelled() => {
                 drop(socket);
                 break;
             }
-            Some(reply_tx) = async {
-                match handoff_rx.as_mut() {
-                    Some(rx) => rx.await.ok(),
-                    None => std::future::pending().await,
+            request = handoff_rx.recv(), if handoff_open => {
+                let Some(request) = request else {
+                    handoff_open = false;
+                    continue;
+                };
+                match socket.pause_for_handoff() {
+                    Ok((cloned, paused)) => {
+                        if request.reply.send(Ok(cloned)).is_err() {
+                            warn!("control socket handoff requester dropped before receiving listener");
+                            match paused.resume() {
+                                Ok(restored) => socket = restored,
+                                Err(err) => {
+                                    warn!(%err, "failed to restore control socket after dropped handoff requester");
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        let decision = tokio::select! {
+                            () = shutdown.cancelled() => {
+                                drop(paused);
+                                break;
+                            }
+                            decision = request.decision_rx => decision.unwrap_or(ListenerHandoffDecision::Resume),
+                        };
+                        match decision {
+                            ListenerHandoffDecision::Commit => {
+                                paused.commit();
+                                break;
+                            }
+                            ListenerHandoffDecision::Resume => match paused.resume() {
+                                Ok(restored) => socket = restored,
+                                Err(err) => {
+                                    warn!(%err, "failed to resume control socket after aborted handoff");
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                    Err((restored, err)) => {
+                        if request.reply.send(Err(err)).is_err() {
+                            warn!("control socket handoff requester dropped before receiving error");
+                        }
+                        socket = restored;
+                    }
                 }
-            } => {
-                let extracted = socket.into_std_for_handoff();
-                if reply_tx.send(extracted).is_err() {
-                    warn!("control socket handoff requester dropped before receiving listener");
-                }
-                break;
             }
             accepted = socket.accept_authenticated() => match accepted {
                 Ok(stream) => {
@@ -455,6 +527,9 @@ async fn handle_handoff(
     request: HandoffRequest,
 ) -> (ControlResponse, bool) {
     if let Err(err) = validate_handoff_binary_path(&request.binary_path) {
+        return (ControlResponse::Error(err), false);
+    }
+    if let Err(err) = validate_handoff_working_dir(&request.working_dir) {
         return (ControlResponse::Error(err), false);
     }
     let mut gate_guard = match runtime.try_begin_handoff() {

@@ -22,11 +22,12 @@ use uuid::Uuid;
 
 use super::{
     AuthorizeRequest, ControlClient, ControlClientError, ControlErrorWire, ControlFrameError,
-    ControlFrameReader, ControlFrameWriter, ControlResponse, ControlRuntime, ControlRuntimeConfig,
-    ControlServer, ControlSocketError, HandoffFdKind, HandoffFuture, HandoffHandler,
-    HandoffRequest, HandoffTransferredFds, MAX_CONTROL_FRAME_BYTES, ServerLock, ServerReady,
-    ServerRunDirectory, TlsMode, UnauthorizedPeerError, format_startup_summary, recv_fds,
-    sanitize_handoff_args, send_fds, verify_peer_uid,
+    ControlFrameReader, ControlFrameWriter, ControlListenerHandoff, ControlResponse,
+    ControlRuntime, ControlRuntimeConfig, ControlServer, ControlSocketError, HandoffFdKind,
+    HandoffFuture, HandoffHandler, HandoffRequest, HandoffTransferredFds, MAX_CONTROL_FRAME_BYTES,
+    ServerLock, ServerReady, ServerRunDirectory, TlsMode, UnauthorizedPeerError,
+    format_error_chain, format_startup_summary, recv_fds, resolve_handoff_args_paths,
+    sanitize_handoff_args, send_fds, validate_handoff_working_dir, verify_peer_uid,
 };
 
 struct TempDataDir {
@@ -217,7 +218,8 @@ async fn control_status_and_stop_round_trip() -> Result<(), Box<dyn Error>> {
         shutdown.clone(),
         Arc::clone(&on_stop_called),
     );
-    let server_task = ControlServer::spawn(socket, runtime);
+    let (handoff_tx, handoff_rx) = ControlListenerHandoff::pair();
+    let server_task = ControlServer::spawn_with_handoff(socket, runtime, handoff_rx);
     let client = ControlClient::for_data_dir(&temp.path);
 
     let status = client.status().await?;
@@ -273,6 +275,7 @@ async fn control_status_and_stop_round_trip() -> Result<(), Box<dyn Error>> {
     let after_stop = client.status().await;
     assert!(matches!(after_stop, Err(ref err) if err.is_server_absent()));
 
+    drop(handoff_tx);
     drop(lock);
     Ok(())
 }
@@ -293,7 +296,8 @@ async fn control_authorize_mints_through_server_store_and_validates_inputs()
         shutdown,
         Arc::new(AtomicBool::new(false)),
     );
-    let server_task = ControlServer::spawn(socket, runtime);
+    let (handoff_tx, handoff_rx) = ControlListenerHandoff::pair();
+    let server_task = ControlServer::spawn_with_handoff(socket, runtime, handoff_rx);
     let client = ControlClient::for_data_dir(&temp.path);
 
     let authorized = client
@@ -357,6 +361,7 @@ async fn control_authorize_mints_through_server_store_and_validates_inputs()
 
     client.stop().await?;
     server_task.await?;
+    drop(handoff_tx);
     drop(lock);
     Ok(())
 }
@@ -376,7 +381,8 @@ async fn control_authorize_rejects_invalid_requests() -> Result<(), Box<dyn Erro
         shutdown,
         Arc::new(AtomicBool::new(false)),
     );
-    let server_task = ControlServer::spawn(socket, runtime);
+    let (handoff_tx, handoff_rx) = ControlListenerHandoff::pair();
+    let server_task = ControlServer::spawn_with_handoff(socket, runtime, handoff_rx);
     let client = ControlClient::for_data_dir(&temp.path);
 
     let conflict = client
@@ -429,6 +435,7 @@ async fn control_authorize_rejects_invalid_requests() -> Result<(), Box<dyn Erro
 
     client.stop().await?;
     server_task.await?;
+    drop(handoff_tx);
     drop(lock);
     Ok(())
 }
@@ -449,13 +456,16 @@ async fn control_handoff_validates_path_and_returns_not_implemented() -> Result<
         shutdown,
         Arc::new(AtomicBool::new(false)),
     );
-    let server_task = ControlServer::spawn(socket, runtime);
+    let (handoff_tx, handoff_rx) = ControlListenerHandoff::pair();
+    let server_task = ControlServer::spawn_with_handoff(socket, runtime, handoff_rx);
     let client = ControlClient::for_data_dir(&temp.path);
 
     let invalid_handoff = client
         .handoff(HandoffRequest {
             binary_path: PathBuf::from("relative/beamshift-server"),
             args: Vec::new(),
+            working_dir: temp.path.clone(),
+            env: Vec::new(),
         })
         .await;
     assert!(matches!(
@@ -472,6 +482,8 @@ async fn control_handoff_validates_path_and_returns_not_implemented() -> Result<
         .handoff(HandoffRequest {
             binary_path: non_exec_path,
             args: Vec::new(),
+            working_dir: temp.path.clone(),
+            env: Vec::new(),
         })
         .await;
     assert!(matches!(
@@ -481,10 +493,27 @@ async fn control_handoff_validates_path_and_returns_not_implemented() -> Result<
         ))
     ));
 
+    let relative_cwd_handoff = client
+        .handoff(HandoffRequest {
+            binary_path: env::current_exe()?,
+            args: Vec::new(),
+            working_dir: PathBuf::from("relative/cwd"),
+            env: Vec::new(),
+        })
+        .await;
+    assert!(matches!(
+        relative_cwd_handoff,
+        Err(ControlClientError::Server(
+            ControlErrorWire::InvalidRequest { .. }
+        ))
+    ));
+
     let unsupported_handoff = client
         .handoff(HandoffRequest {
             binary_path: env::current_exe()?,
             args: vec![String::from("--tls")],
+            working_dir: temp.path.clone(),
+            env: Vec::new(),
         })
         .await;
     assert!(matches!(
@@ -495,6 +524,7 @@ async fn control_handoff_validates_path_and_returns_not_implemented() -> Result<
 
     client.stop().await?;
     server_task.await?;
+    drop(handoff_tx);
     drop(lock);
     Ok(())
 }
@@ -563,17 +593,21 @@ async fn control_handoff_rejects_concurrent_and_shutting_down_requests()
         on_stop: None,
         handoff_handler: Some(handler),
     }));
-    let server_task = ControlServer::spawn(socket, runtime);
+    let (handoff_tx, handoff_rx) = ControlListenerHandoff::pair();
+    let server_task = ControlServer::spawn_with_handoff(socket, runtime, handoff_rx);
     let client = ControlClient::for_data_dir(&temp.path);
     let exe = env::current_exe()?;
 
     let client_first = client.clone();
     let exe_first = exe.clone();
+    let cwd_first = temp.path.clone();
     let first_task = tokio::spawn(async move {
         client_first
             .handoff(HandoffRequest {
                 binary_path: exe_first,
                 args: Vec::new(),
+                working_dir: cwd_first,
+                env: Vec::new(),
             })
             .await
     });
@@ -583,6 +617,8 @@ async fn control_handoff_rejects_concurrent_and_shutting_down_requests()
         .handoff(HandoffRequest {
             binary_path: exe.clone(),
             args: Vec::new(),
+            working_dir: temp.path.clone(),
+            env: Vec::new(),
         })
         .await;
     assert!(matches!(
@@ -604,11 +640,14 @@ async fn control_handoff_rejects_concurrent_and_shutting_down_requests()
     should_succeed.store(true, Ordering::SeqCst);
     let client_second = client.clone();
     let exe_second = exe.clone();
+    let cwd_second = temp.path.clone();
     let second_task = tokio::spawn(async move {
         client_second
             .handoff(HandoffRequest {
                 binary_path: exe_second,
                 args: Vec::new(),
+                working_dir: cwd_second,
+                env: Vec::new(),
             })
             .await
     });
@@ -619,6 +658,7 @@ async fn control_handoff_rejects_concurrent_and_shutting_down_requests()
     assert!(shutdown.is_cancelled());
 
     server_task.await?;
+    drop(handoff_tx);
     drop(lock);
     Ok(())
 }
@@ -678,12 +718,18 @@ async fn scm_rights_transfers_tcp_listener_and_server_lock_without_refusal()
     let inherited_lock_file = transferred
         .server_lock
         .ok_or("missing transferred server lock file")?;
-    let inherited_lock = ServerLock::from_inherited(inherited_lock_file, run_dir.clone());
+    let inherited_lock = ServerLock::from_inherited(inherited_lock_file, run_dir.clone())?;
     assert!(matches!(
         ServerLock::acquire(&run_dir),
         Err(ControlSocketError::AlreadyRunning { .. })
     ));
     drop(inherited_lock);
+
+    let wrong_file = fs::File::create(temp.path.join("unrelated.lock"))?;
+    assert!(matches!(
+        ServerLock::from_inherited(wrong_file, run_dir.clone()),
+        Err(ControlSocketError::LockIdentityMismatch { .. })
+    ));
 
     let reacquired = ServerLock::acquire(&run_dir)?;
     drop(reacquired);
@@ -735,7 +781,8 @@ async fn server_rejects_oversized_frames_and_malformed_json_without_crashing()
         shutdown.clone(),
         Arc::new(AtomicBool::new(false)),
     );
-    let server_task = ControlServer::spawn(socket, runtime);
+    let (handoff_tx, handoff_rx) = ControlListenerHandoff::pair();
+    let server_task = ControlServer::spawn_with_handoff(socket, runtime, handoff_rx);
 
     let mut oversized_stream = UnixStream::connect(run_dir.control_socket_path()).await?;
     let too_big_len = u32::try_from(MAX_CONTROL_FRAME_BYTES + 1)?;
@@ -777,6 +824,7 @@ async fn server_rejects_oversized_frames_and_malformed_json_without_crashing()
 
     client.stop().await?;
     server_task.await?;
+    drop(handoff_tx);
     drop(lock);
     Ok(())
 }
@@ -839,5 +887,51 @@ fn startup_summary_formats_single_and_multiple_urls() -> Result<(), Box<dyn Erro
     assert!(multi_summary.contains("https://box.tailnet.ts.net:8787"));
     assert!(multi_summary.contains("https://127.0.0.1:8787"));
     assert!(multi_summary.contains("TLS: tailscale"));
+    Ok(())
+}
+
+#[test]
+fn resolve_handoff_args_paths_and_working_dir_validation() -> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("paths")?;
+    assert!(validate_handoff_working_dir(&temp.path).is_ok());
+    assert!(validate_handoff_working_dir(Path::new("")).is_err());
+    assert!(validate_handoff_working_dir(Path::new("relative/dir")).is_err());
+    let regular_file = temp.path.join("file.txt");
+    fs::write(&regular_file, b"hi")?;
+    assert!(validate_handoff_working_dir(&regular_file).is_err());
+
+    let args = vec![
+        String::from("--data-dir"),
+        String::from("./data"),
+        String::from("--daemon-bin=bin/beamshift-daemon"),
+        String::from("--fonts-dir"),
+        String::from("/abs/fonts"),
+        String::from("--bind"),
+        String::from("127.0.0.1:8787"),
+    ];
+    let resolved = resolve_handoff_args_paths(&args, &temp.path);
+    assert_eq!(
+        resolved,
+        vec![
+            String::from("--data-dir"),
+            temp.path.join("./data").to_string_lossy().into_owned(),
+            format!(
+                "--daemon-bin={}",
+                temp.path.join("bin/beamshift-daemon").display()
+            ),
+            String::from("--fonts-dir"),
+            String::from("/abs/fonts"),
+            String::from("--bind"),
+            String::from("127.0.0.1:8787"),
+        ]
+    );
+
+    let nested = ControlSocketError::Bind {
+        path: temp.path.join("sock"),
+        source: std::io::Error::new(std::io::ErrorKind::AddrInUse, "address already in use"),
+    };
+    let chain = format_error_chain(&nested);
+    assert!(chain.contains("failed to bind control socket"));
+    assert!(chain.contains("address already in use"));
     Ok(())
 }

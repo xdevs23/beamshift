@@ -151,6 +151,7 @@ pub enum ManagerVmError {
     RemoveStaleSocket { path: PathBuf, source: io::Error },
     BindDenySocket { path: PathBuf, source: io::Error },
     RestrictDenySocket { path: PathBuf, source: io::Error },
+    InspectBoundDenySocket { path: PathBuf, source: io::Error },
     EncodeDenyReply { source: serde_json::Error },
 }
 
@@ -199,6 +200,13 @@ impl fmt::Display for ManagerVmError {
                     path.display()
                 )
             }
+            Self::InspectBoundDenySocket { path, .. } => {
+                write!(
+                    formatter,
+                    "failed to inspect bound manager hostdo deny socket {}",
+                    path.display()
+                )
+            }
             Self::EncodeDenyReply { .. } => {
                 formatter.write_str("failed to encode manager hostdo denial response")
             }
@@ -213,7 +221,8 @@ impl Error for ManagerVmError {
             | Self::InspectStaleSocket { source, .. }
             | Self::RemoveStaleSocket { source, .. }
             | Self::BindDenySocket { source, .. }
-            | Self::RestrictDenySocket { source, .. } => Some(source),
+            | Self::RestrictDenySocket { source, .. }
+            | Self::InspectBoundDenySocket { source, .. } => Some(source),
             Self::EncodeDenyReply { source } => Some(source),
             Self::StaleSocketNotASocket { .. } => None,
         }
@@ -2594,6 +2603,14 @@ impl ManagerVmPool {
     }
 
     pub async fn detach_for_shutdown(&self) {
+        self.detach_for_shutdown_bounded(None).await;
+    }
+
+    pub async fn detach_for_handoff(&self, wait_limit: Duration) {
+        self.detach_for_shutdown_bounded(Some(wait_limit)).await;
+    }
+
+    async fn detach_for_shutdown_bounded(&self, wait_limit: Option<Duration>) {
         let mut booting_entries: Vec<DetachedBootingCandidate> = Vec::new();
         let mut drains: Vec<(ConversationId, StderrDrainHandle)> = Vec::new();
         {
@@ -2640,7 +2657,22 @@ impl ManagerVmPool {
         if !self.discovery_tasks.close() {
             debug!("catalog discovery task tracker was already closed");
         }
-        self.discovery_tasks.wait().await;
+        match wait_limit {
+            Some(limit) => {
+                if tokio::time::timeout(limit, self.discovery_tasks.wait())
+                    .await
+                    .is_err()
+                {
+                    warn!(
+                        wait_limit_ms = limit.as_millis(),
+                        "timed out waiting for catalog discovery tasks during handoff detach"
+                    );
+                }
+            }
+            None => {
+                self.discovery_tasks.wait().await;
+            }
+        }
     }
 
     async fn resolve_detached_boot_vm_id(

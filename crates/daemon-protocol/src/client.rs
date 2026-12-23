@@ -88,6 +88,11 @@ impl DaemonClient {
     }
 
     #[must_use]
+    pub const fn run_dir(&self) -> &RunDirectory {
+        &self.run_dir
+    }
+
+    #[must_use]
     pub fn compare_daemon_build_hash(
         &self,
         expected_daemon_hash: Option<&str>,

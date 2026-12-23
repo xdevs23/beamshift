@@ -19,13 +19,17 @@ pub use frame::{
     ControlFrameError, ControlFrameReader, ControlFrameWriter, MAX_CONTROL_FRAME_BYTES,
 };
 pub use handoff::{
-    ChildToParent, FOREGROUND_FLAG, HANDOFF_ACTIVE_TIMEOUT, HANDOFF_DRAIN_GRACE,
-    HANDOFF_SEALED_READY_TIMEOUT, HANDOFF_SOCKET_FLAG, HANDOFF_TRANSFER_TIMEOUT,
-    HandoffChildSession, HandoffError, HandoffFdKind, HandoffFuture, HandoffHandler,
-    HandoffParentListener, HandoffTransferMetadata, HandoffTransferredFds, ParentToChild,
-    TcpListenerHandoff, TcpListenerHandoffReceiver, await_child_sealed_ready,
-    format_handoff_summary, recv_fds, sanitize_handoff_args, send_fds, spawn_handoff_child,
-    transfer_fds_and_await_active, validate_handoff_binary_path,
+    ChildToParent, FOREGROUND_FLAG, HANDOFF_ACTIVE_TIMEOUT, HANDOFF_DETACH_TIMEOUT,
+    HANDOFF_DRAIN_GRACE, HANDOFF_SEALED_READY_TIMEOUT, HANDOFF_SOCKET_FLAG,
+    HANDOFF_TRANSFER_TIMEOUT, HandoffChildGuard, HandoffChildSession, HandoffError, HandoffFdKind,
+    HandoffFuture, HandoffHandler, HandoffHello, HandoffHttpAction, HandoffParentListener,
+    HandoffTransferMetadata, HandoffTransferredFds, ListenerHandoffDecision, ParentToChild,
+    TcpListenerHandoff, TcpListenerHandoffReceiver, TcpListenerLease, TcpPauseMode,
+    TcpPauseOutcome, TcpPauseRequest, TcpPausedListener, await_child_sealed_ready,
+    exchange_same_port_rebind, format_error_chain, format_handoff_summary,
+    handle_tcp_pause_request, recv_fds, resolve_handoff_args_paths, sanitize_handoff_args,
+    send_fds, spawn_handoff_child, transfer_fds_and_await_active, validate_handoff_binary_path,
+    validate_handoff_working_dir,
 };
 pub use protocol::{
     AuthorizeRequest, AuthorizeResponse, ComponentRolloutReport, ComponentRolloutState,
@@ -33,10 +37,10 @@ pub use protocol::{
     TlsMode,
 };
 pub use run_dir::{
-    AcceptControlError, ControlSocket, ControlSocketError, ServerLock, ServerRunDirectory,
-    UnauthorizedPeerError, control_socket_path, verify_peer_uid,
+    AcceptControlError, ControlSocket, ControlSocketError, PausedControlSocket, ServerLock,
+    ServerRunDirectory, UnauthorizedPeerError, control_socket_path, verify_peer_uid,
 };
 pub use server::{
-    ControlListenerHandoff, ControlListenerHandoffReceiver, ControlRuntime, ControlRuntimeConfig,
-    ControlServer,
+    ControlListenerHandoff, ControlListenerHandoffReceiver, ControlListenerLease, ControlRuntime,
+    ControlRuntimeConfig, ControlServer,
 };

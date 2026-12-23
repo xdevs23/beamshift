@@ -51,12 +51,21 @@ pub(super) fn spawn_hostdo_deny_socket(
             source,
         }
     })?;
-    let identity = fs::symlink_metadata(deny_socket_path)
-        .ok()
-        .map(|metadata| SocketIdentity {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-        });
+    let metadata = match fs::symlink_metadata(deny_socket_path) {
+        Ok(metadata) => metadata,
+        Err(source) => {
+            drop(listener);
+            remove_socket_file(deny_socket_path);
+            return Err(ManagerVmError::InspectBoundDenySocket {
+                path: deny_socket_path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let identity = SocketIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    };
     let reply_bytes = encode_refusal_line(HOSTDO_DENY_REASON)
         .map_err(|source| ManagerVmError::EncodeDenyReply { source })?;
     let reply_bytes = Arc::<[u8]>::from(reply_bytes);
@@ -79,23 +88,21 @@ pub(super) fn remove_socket_file(path: &Path) {
     }
 }
 
-fn remove_owned_socket_file(path: &Path, expected: Option<SocketIdentity>) {
-    if let Some(identity) = expected {
-        match fs::symlink_metadata(path) {
-            Ok(metadata)
-                if metadata.file_type().is_socket()
-                    && metadata.dev() == identity.dev
-                    && metadata.ino() == identity.ino => {}
-            Ok(_) => return,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
-            Err(err) => {
-                warn!(
-                    path = %path.display(),
-                    %err,
-                    "failed to inspect manager hostdo deny socket during shutdown"
-                );
-                return;
-            }
+fn remove_owned_socket_file(path: &Path, expected: SocketIdentity) {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.file_type().is_socket()
+                && metadata.dev() == expected.dev
+                && metadata.ino() == expected.ino => {}
+        Ok(_) => return,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                %err,
+                "failed to inspect manager hostdo deny socket during shutdown"
+            );
+            return;
         }
     }
     remove_socket_file(path);
@@ -105,7 +112,7 @@ async fn run_hostdo_deny_loop(
     listener: UnixListener,
     reply_bytes: Arc<[u8]>,
     socket_path: PathBuf,
-    identity: Option<SocketIdentity>,
+    identity: SocketIdentity,
     shutdown: CancellationToken,
 ) {
     let connections = TaskTracker::new();

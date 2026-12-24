@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    ClaimJumpTargetWire, MilestoneRecord, PatchField, ProjectSessionMutexDto,
+    ClaimJumpTargetWire, ClaimLivenessWire, MilestoneRecord, PatchField, ProjectSessionMutexDto,
     ProjectSessionMutexModeWire, StartTaskSessionRequest, TaskCheckoutDto, TaskClaimDto,
     TaskRecord, TaskStatusWire, TaskTrackWire, UpdateMilestoneRequest, UpdateTaskRequest,
 };
@@ -300,8 +300,18 @@ where
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaskMutexBlock {
+    ManualActive(Vec<String>),
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskAgentSessionState {
     RunningClaim {
+        claim: TaskClaimDto,
+        checkout: Option<TaskCheckoutDto>,
+    },
+    UnknownClaim {
         claim: TaskClaimDto,
         checkout: Option<TaskCheckoutDto>,
     },
@@ -309,11 +319,12 @@ pub(crate) enum TaskAgentSessionState {
         checkout: TaskCheckoutDto,
         dead_claim: Option<TaskClaimDto>,
         can_resume: bool,
-        mutex_blockers: Vec<String>,
+        mutex_block: Option<TaskMutexBlock>,
+        claimed_subtasks: usize,
     },
     ReadyToStart {
         dead_claim: Option<TaskClaimDto>,
-        mutex_blockers: Vec<String>,
+        mutex_block: Option<TaskMutexBlock>,
         claimed_subtasks: usize,
     },
     GitRequired {
@@ -338,19 +349,27 @@ pub(crate) fn derive_task_agent_session_state(
         .iter()
         .filter(|sub| sub.claim.is_some())
         .count();
-    let mutex_blockers = if session_mutex.mode == ProjectSessionMutexModeWire::ManualActive {
-        session_mutex.blocking_labels.clone()
-    } else {
-        Vec::new()
+    let mutex_block = match session_mutex.mode {
+        ProjectSessionMutexModeWire::ManualActive => Some(TaskMutexBlock::ManualActive(
+            session_mutex.blocking_labels.clone(),
+        )),
+        ProjectSessionMutexModeWire::Unknown => Some(TaskMutexBlock::Unavailable),
+        ProjectSessionMutexModeWire::Idle | ProjectSessionMutexModeWire::ManagedActive => None,
     };
 
-    if let Some(claim) = task.claim.clone()
-        && claim.owner_alive
-    {
-        return TaskAgentSessionState::RunningClaim {
-            claim,
-            checkout: task.checkout.clone(),
-        };
+    if let Some(claim) = task.claim.clone() {
+        if claim.liveness == ClaimLivenessWire::Alive || claim.owner_alive {
+            return TaskAgentSessionState::RunningClaim {
+                claim,
+                checkout: task.checkout.clone(),
+            };
+        }
+        if claim.liveness == ClaimLivenessWire::Unknown {
+            return TaskAgentSessionState::UnknownClaim {
+                claim,
+                checkout: task.checkout.clone(),
+            };
+        }
     }
 
     let dead_claim = task.claim.clone();
@@ -366,7 +385,8 @@ pub(crate) fn derive_task_agent_session_state(
             checkout,
             dead_claim,
             can_resume: project_git_backed && is_manual_launchable,
-            mutex_blockers,
+            mutex_block,
+            claimed_subtasks,
         };
     }
 
@@ -388,7 +408,7 @@ pub(crate) fn derive_task_agent_session_state(
 
     TaskAgentSessionState::ReadyToStart {
         dead_claim,
-        mutex_blockers,
+        mutex_block,
         claimed_subtasks,
     }
 }
@@ -402,14 +422,18 @@ fn format_open_claim_label(claim: &TaskClaimDto) -> String {
     }
 }
 
-fn format_mutex_blocked_notice(blockers: &[String]) -> String {
-    if blockers.is_empty() {
-        String::from("Blocked while a manual checkout session is active. Close it first.")
-    } else {
-        format!(
+fn format_mutex_blocked_notice(block: &TaskMutexBlock) -> String {
+    match block {
+        TaskMutexBlock::ManualActive(blockers) if blockers.is_empty() => {
+            String::from("Blocked while a manual checkout session is active. Close it first.")
+        }
+        TaskMutexBlock::ManualActive(blockers) => format!(
             "Blocked while manual checkout is active ({}). Close it first.",
             blockers.join(", ")
-        )
+        ),
+        TaskMutexBlock::Unavailable => String::from(
+            "Session status is unavailable right now. Launching is temporarily locked.",
+        ),
     }
 }
 
@@ -648,14 +672,99 @@ fn AgentSessionForTaskCard(
                         .into_any(),
                     )
                 }
+                TaskAgentSessionState::UnknownClaim { claim, checkout } => {
+                    let owner = claim.owner_label.clone();
+                    let open_label = format_open_claim_label(&claim);
+                    let jump = claim
+                        .jump_target
+                        .filter(|target| !matches!(target, ClaimJumpTargetWire::Unknown));
+                    let branch = checkout.as_ref().map(|c| c.branch.clone());
+                    let path = checkout
+                        .as_ref()
+                        .map(|c| c.path.clone())
+                        .or(claim.canonical_path);
+                    Some(
+                        view! {
+                            <section
+                                class="bs-rim-card px-3 py-2.5 flex flex-col gap-2"
+                                data-tone=RimTone::Warn.as_data_tone()
+                                on:pointermove=move |event| crate::dom_events::update_rim_pointer(&event)
+                                aria-label="Agent session for task"
+                            >
+                                <div class="flex items-center justify-between gap-2 min-w-0">
+                                    <span class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-text-muted">
+                                        <IconBot class="!w-3.5 !h-3.5" />
+                                        <span>"Agent session for task"</span>
+                                    </span>
+                                    <span class="inline-flex items-center gap-1.5 h-5 px-2 rounded-full text-[11px] font-semibold bg-warn-bg text-warn">
+                                        <IconAlertCircle class="!w-3 !h-3" />
+                                        <span>"Session status unavailable"</span>
+                                    </span>
+                                </div>
+                                <p class="text-[12px] text-text-muted">
+                                    {format!("Session status unavailable for {owner}. Wait until session liveness recovers before taking over.")}
+                                </p>
+                                {(branch.is_some() || path.is_some()).then(|| {
+                                    let path_title = path.clone().unwrap_or_default();
+                                    view! {
+                                        <div class="flex items-center gap-1.5 min-w-0 text-[11.8px] text-text-muted flex-wrap">
+                                            {branch.map(|b| view! {
+                                                <span class="inline-flex items-center gap-1 font-mono text-text flex-none">
+                                                    <IconGitBranch class="!w-3 !h-3 flex-none" />
+                                                    <span>{b}</span>
+                                                </span>
+                                            })}
+                                            {path.map(|p| view! {
+                                                <span class="font-mono text-text-faint truncate min-w-0" title=path_title>
+                                                    {p}
+                                                </span>
+                                            })}
+                                        </div>
+                                    }
+                                })}
+                                <div class="flex items-center gap-1.5 flex-wrap">
+                                    {jump.map(|target| {
+                                        let label = open_label.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=format!("{BTN} !min-h-7 !px-2.5 !text-[12.2px] !gap-1.5")
+                                                on:click=move |_| ctx.open_claim_session(target.clone())
+                                            >
+                                                <span>{label}</span>
+                                                <IconArrowUpRight class="!w-3.5 !h-3.5 flex-none" />
+                                            </button>
+                                        }
+                                    })}
+                                    <Show when=move || can_write.get()>
+                                        <button
+                                            type="button"
+                                            class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                            disabled=move || releasing.get()
+                                            on:click=move |_| on_release.run(())
+                                        >
+                                            <IconClose class="!w-3 !h-3" />
+                                            <span>{move || if releasing.get() { "Releasing…" } else { "Force release" }}</span>
+                                        </button>
+                                    </Show>
+                                </div>
+                                {move || action_error.get().map(|msg| view! {
+                                    <p class="text-[12px] text-danger-text">{msg}</p>
+                                })}
+                            </section>
+                        }
+                        .into_any(),
+                    )
+                }
                 TaskAgentSessionState::PreservedCheckout {
                     checkout,
                     dead_claim,
                     can_resume,
-                    mutex_blockers,
+                    mutex_block,
+                    claimed_subtasks,
                 } => {
-                    let blocked = !mutex_blockers.is_empty();
-                    let mutex_notice = blocked.then(|| format_mutex_blocked_notice(&mutex_blockers));
+                    let blocked = mutex_block.is_some() || claimed_subtasks > 0;
+                    let mutex_notice = mutex_block.as_ref().map(format_mutex_blocked_notice);
                     let branch = checkout.branch.clone();
                     let path = checkout.path.clone();
                     let path_title = path.clone();
@@ -754,6 +863,15 @@ fn AgentSessionForTaskCard(
                                         </button>
                                     </Show>
                                 </div>
+                                {(claimed_subtasks > 0).then(|| {
+                                    let noun = if claimed_subtasks == 1 { "sub-task" } else { "sub-tasks" };
+                                    view! {
+                                        <p class="inline-flex items-start gap-1.5 text-[11.8px] text-warn">
+                                            <IconAlertCircle class="!w-3.5 !h-3.5 flex-none mt-0.5" />
+                                            <span>{format!("Finish or release {claimed_subtasks} claimed {noun} before resuming this task.")}</span>
+                                        </p>
+                                    }
+                                })}
                                 {mutex_notice.map(|notice| view! {
                                     <p class="inline-flex items-start gap-1.5 text-[11.8px] text-warn">
                                         <IconAlertCircle class="!w-3.5 !h-3.5 flex-none mt-0.5" />
@@ -770,11 +888,11 @@ fn AgentSessionForTaskCard(
                 }
                 TaskAgentSessionState::ReadyToStart {
                     dead_claim,
-                    mutex_blockers,
+                    mutex_block,
                     claimed_subtasks,
                 } => {
-                    let blocked = !mutex_blockers.is_empty();
-                    let mutex_notice = blocked.then(|| format_mutex_blocked_notice(&mutex_blockers));
+                    let blocked = mutex_block.is_some() || claimed_subtasks > 0;
+                    let mutex_notice = mutex_block.as_ref().map(format_mutex_blocked_notice);
                     let has_dead_claim = dead_claim.is_some();
                     let dead_owner = dead_claim.as_ref().map(|c| c.owner_label.clone());
                     let busy = move || starting.get() || releasing.get();
@@ -837,8 +955,9 @@ fn AgentSessionForTaskCard(
                                 {(claimed_subtasks > 0).then(|| {
                                     let noun = if claimed_subtasks == 1 { "sub-task" } else { "sub-tasks" };
                                     view! {
-                                        <p class="text-[11.8px] text-text-muted">
-                                            {format!("Claimed at sub-task level ({claimed_subtasks} active {noun}).")}
+                                        <p class="inline-flex items-start gap-1.5 text-[11.8px] text-warn">
+                                            <IconAlertCircle class="!w-3.5 !h-3.5 flex-none mt-0.5" />
+                                            <span>{format!("Finish or release {claimed_subtasks} claimed {noun} before starting this task.")}</span>
                                         </p>
                                     }
                                 })}
@@ -1538,14 +1657,14 @@ pub fn should_hydrate_board_field_draft(
 #[cfg(test)]
 mod tests {
     use beamshift_contracts::{
-        ClaimIsolationModeWire, ClaimJumpTargetWire, ProjectSessionMutexDto,
+        ClaimIsolationModeWire, ClaimJumpTargetWire, ClaimLivenessWire, ProjectSessionMutexDto,
         ProjectSessionMutexModeWire, TaskCheckoutDto, TaskClaimDto, TaskRecord, TaskStatusWire,
         TaskTrackWire, TaskTypeWire,
     };
 
     use super::{
-        TaskAgentSessionState, derive_task_agent_session_state, format_open_claim_label,
-        should_hydrate_board_field_draft,
+        TaskAgentSessionState, TaskMutexBlock, derive_task_agent_session_state,
+        format_open_claim_label, should_hydrate_board_field_draft,
     };
     use crate::draft_sync::{BoardTaskDraftField, DraftSyncTarget};
 
@@ -1571,7 +1690,7 @@ mod tests {
         }
     }
 
-    fn sample_claim(owner_alive: bool, conv_id: i64) -> TaskClaimDto {
+    fn sample_claim(liveness: ClaimLivenessWire, conv_id: i64) -> TaskClaimDto {
         TaskClaimDto {
             task_id: 42,
             isolation_mode: ClaimIsolationModeWire::Worktree,
@@ -1581,7 +1700,8 @@ mod tests {
             jump_target: Some(ClaimJumpTargetWire::SessionChat {
                 conversation_id: conv_id,
             }),
-            owner_alive,
+            owner_alive: liveness == ClaimLivenessWire::Alive,
+            liveness,
             claimed_at: 100,
         }
     }
@@ -1605,13 +1725,17 @@ mod tests {
             mode: ProjectSessionMutexModeWire::ManualActive,
             blocking_labels: vec![String::from("Terminal #abcd")],
         };
+        let unknown_mutex = ProjectSessionMutexDto {
+            mode: ProjectSessionMutexModeWire::Unknown,
+            blocking_labels: Vec::new(),
+        };
 
         let ready_task = sample_task(TaskStatusWire::Ready, TaskTrackWire::Manual);
         assert_eq!(
             derive_task_agent_session_state(&ready_task, true, &idle),
             TaskAgentSessionState::ReadyToStart {
                 dead_claim: None,
-                mutex_blockers: Vec::new(),
+                mutex_block: None,
                 claimed_subtasks: 0,
             }
         );
@@ -1619,7 +1743,17 @@ mod tests {
             derive_task_agent_session_state(&ready_task, true, &manual_active),
             TaskAgentSessionState::ReadyToStart {
                 dead_claim: None,
-                mutex_blockers: vec![String::from("Terminal #abcd")],
+                mutex_block: Some(TaskMutexBlock::ManualActive(vec![String::from(
+                    "Terminal #abcd"
+                )])),
+                claimed_subtasks: 0,
+            }
+        );
+        assert_eq!(
+            derive_task_agent_session_state(&ready_task, true, &unknown_mutex),
+            TaskAgentSessionState::ReadyToStart {
+                dead_claim: None,
+                mutex_block: Some(TaskMutexBlock::Unavailable),
                 claimed_subtasks: 0,
             }
         );
@@ -1632,7 +1766,7 @@ mod tests {
         );
 
         let mut live_task = sample_task(TaskStatusWire::InProgress, TaskTrackWire::Manual);
-        let live_claim = sample_claim(true, 38);
+        let live_claim = sample_claim(ClaimLivenessWire::Alive, 38);
         live_task.claim = Some(live_claim.clone());
         live_task.checkout = Some(sample_checkout(Some(38), false));
         assert_eq!(format_open_claim_label(&live_claim), "Open Session #38");
@@ -1641,16 +1775,24 @@ mod tests {
             TaskAgentSessionState::RunningClaim { .. }
         ));
 
+        let mut unknown_claim_task = sample_task(TaskStatusWire::InProgress, TaskTrackWire::Manual);
+        unknown_claim_task.claim = Some(sample_claim(ClaimLivenessWire::Unknown, 38));
+        unknown_claim_task.checkout = Some(sample_checkout(Some(38), true));
+        assert!(matches!(
+            derive_task_agent_session_state(&unknown_claim_task, true, &idle),
+            TaskAgentSessionState::UnknownClaim { .. }
+        ));
+
         let mut stopped_task = sample_task(TaskStatusWire::InProgress, TaskTrackWire::Manual);
-        stopped_task.claim = Some(sample_claim(false, 38));
+        stopped_task.claim = Some(sample_claim(ClaimLivenessWire::Dead, 38));
         stopped_task.checkout = Some(sample_checkout(Some(38), true));
         assert!(matches!(
             derive_task_agent_session_state(&stopped_task, true, &manual_active),
             TaskAgentSessionState::PreservedCheckout {
                 can_resume: true,
-                ref mutex_blockers,
+                mutex_block: Some(TaskMutexBlock::ManualActive(ref blockers)),
                 ..
-            } if mutex_blockers == &vec![String::from("Terminal #abcd")]
+            } if blockers == &vec![String::from("Terminal #abcd")]
         ));
 
         let mut done_with_checkout = sample_task(TaskStatusWire::Done, TaskTrackWire::Manual);

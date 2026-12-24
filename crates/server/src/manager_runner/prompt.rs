@@ -14,6 +14,7 @@ use beamshift_core::ledger::{
 use beamshift_core::project::{Project, ProjectSourceKind};
 use beamshift_core::schedule::{DEFAULT_VM_TIMEZONE, MIN_RECURRING_INTERVAL_SECS, ScheduleId};
 use beamshift_core::subagent::{SubagentId, SubagentRun, SubagentStatus};
+use beamshift_core::task_checkout::TaskCheckoutStore;
 use beamshift_core::worktree::{ProjectWorktree, WorktreeId, WorktreeStore};
 use beamshift_ledger::agency::Agency;
 use beamshift_store::SqliteStore;
@@ -337,6 +338,13 @@ fn resolve_coding_vm_launch_mode(
     conv_id: ConversationId,
     worktree_id: Option<&WorktreeId>,
 ) -> Result<VmLaunchMode, ManagerRunnerError> {
+    if store
+        .get_conversation(conv_id)
+        .map_err(|source| ManagerRunnerError::LoadConversation { source })?
+        .is_some_and(|conv| conv.checkout_pruned)
+    {
+        return Err(ManagerRunnerError::CodingWorktreeMissing);
+    }
     match project.source_kind {
         ProjectSourceKind::Local => {
             if let Some(wt_id) = worktree_id {
@@ -394,9 +402,16 @@ fn resolve_coding_vm_launch_mode(
                     .into_iter()
                     .filter(|wt| !wt.path.trim().is_empty() && Path::new(&wt.path).is_dir())
                     .collect();
-                let selected = select_default_session_worktree(&existing_worktrees)
-                    .cloned()
-                    .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
+                let task_checkout_wt_ids: std::collections::HashSet<WorktreeId> = store
+                    .list_project_task_checkouts(&project.id)
+                    .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
+                    .into_iter()
+                    .map(|tc| tc.worktree_id)
+                    .collect();
+                let selected =
+                    select_default_session_worktree(&existing_worktrees, &task_checkout_wt_ids)
+                        .cloned()
+                        .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
                 let updated = store
                     .set_conversation_worktree(&project.id, conv_id, &selected.id)
                     .map_err(|source| ManagerRunnerError::PersistWorktree { source })?;
@@ -1753,6 +1768,7 @@ mod tests {
                 project_id: Some(ProjectId::new("proj-test")),
                 kind: ConversationKind::Manager,
                 worktree_id: None,
+                checkout_pruned: false,
                 parent_id: None,
                 inherited_block_count: 0,
                 last_processed_block_id: 0,
@@ -2448,6 +2464,7 @@ mod tests {
                 project_id: Some(ProjectId::new("proj-test")),
                 kind: ConversationKind::Manager,
                 worktree_id: None,
+                checkout_pruned: false,
                 parent_id: None,
                 inherited_block_count: 0,
                 last_processed_block_id: 0,
@@ -3169,18 +3186,12 @@ mod tests {
             ConversationKind::Coding,
             Some(&feat.id),
         )?;
-        let resolve = |wt_id| {
-            resolve_vm_launch_mode(
-                &store,
-                Some(&managed),
-                conv.id,
-                ConversationKind::Coding,
-                wt_id,
-            )
+        let resolve = |cid, wt_id| {
+            resolve_vm_launch_mode(&store, Some(&managed), cid, ConversationKind::Coding, wt_id)
         };
 
         assert_eq!(
-            resolve(Some(&feat.id))?,
+            resolve(conv.id, Some(&feat.id))?,
             VmLaunchMode::Coding {
                 project_dir: ProjectMountDir::ManagedWorktree {
                     worktree_id: feat.id.clone(),
@@ -3192,7 +3203,7 @@ mod tests {
 
         fs::remove_dir_all(&feat_dir)?;
         assert!(matches!(
-            resolve(Some(&feat.id)),
+            resolve(conv.id, Some(&feat.id)),
             Err(ManagerRunnerError::CodingWorktreeMissing)
         ));
 
@@ -3201,9 +3212,16 @@ mod tests {
             .get_conversation(conv.id)?
             .ok_or("missing conversation")?;
         assert_eq!(cleared.worktree_id, None);
+        assert!(cleared.checkout_pruned);
+        assert!(matches!(
+            resolve(conv.id, None),
+            Err(ManagerRunnerError::CodingWorktreeMissing)
+        ));
 
+        let fresh =
+            store.create_conversation_for_kind(&managed.id, ConversationKind::Coding, None)?;
         assert_eq!(
-            resolve(None)?,
+            resolve(fresh.id, None)?,
             VmLaunchMode::Coding {
                 project_dir: ProjectMountDir::ManagedWorktree {
                     worktree_id: primary.id.clone(),
@@ -3213,13 +3231,13 @@ mod tests {
             }
         );
         let persisted = store
-            .get_conversation(conv.id)?
+            .get_conversation(fresh.id)?
             .ok_or("missing conversation")?;
         assert_eq!(persisted.worktree_id, Some(primary.id));
 
         fs::remove_dir_all(&primary_dir)?;
         assert!(matches!(
-            resolve(None),
+            resolve(fresh.id, None),
             Err(ManagerRunnerError::CodingWorktreeMissing)
         ));
 

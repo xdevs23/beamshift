@@ -567,43 +567,45 @@ fn resolve_project_scan_paths(
             "Project not found.",
         ));
     };
-    match project.source_kind {
-        ProjectSourceKind::Local => {
-            if requested_worktree_id.is_some() {
-                return Err(ApiError::bad_request(
-                    "worktree_not_supported",
-                    "Local projects do not use managed worktrees.",
-                ));
-            }
-            let scan_paths = vec![PathBuf::from(&project.root_path)];
-            Ok(ProjectScanScope {
-                project,
-                worktrees: Vec::new(),
-                scan_paths,
-            })
+    let git_backed = crate::git_repos::resolve_project_git_repo(&project).is_some();
+    if !git_backed {
+        if requested_worktree_id.is_some() {
+            return Err(ApiError::bad_request(
+                "worktree_not_supported",
+                "Worktrees require a Git-backed project.",
+            ));
         }
-        ProjectSourceKind::ManagedGit => {
-            let worktrees = store
-                .list_worktrees(project_id)
-                .map_err(ApiError::from_store)?;
-            let scan_paths = if let Some(wt_id) = requested_worktree_id {
-                let Some(found) = worktrees.iter().find(|wt| wt.id.as_str() == wt_id) else {
-                    return Err(ApiError::not_found(
-                        "worktree_not_found",
-                        "Worktree not found for this project.",
-                    ));
-                };
-                vec![PathBuf::from(&found.path)]
-            } else {
-                worktrees.iter().map(|wt| PathBuf::from(&wt.path)).collect()
-            };
-            Ok(ProjectScanScope {
-                project,
-                worktrees,
-                scan_paths,
-            })
-        }
+        let scan_paths = vec![PathBuf::from(&project.root_path)];
+        return Ok(ProjectScanScope {
+            project,
+            worktrees: Vec::new(),
+            scan_paths,
+        });
     }
+
+    let worktrees = store
+        .list_worktrees(project_id)
+        .map_err(ApiError::from_store)?;
+    let scan_paths = if let Some(wt_id) = requested_worktree_id {
+        let Some(found) = worktrees.iter().find(|wt| wt.id.as_str() == wt_id) else {
+            return Err(ApiError::not_found(
+                "worktree_not_found",
+                "Worktree not found for this project.",
+            ));
+        };
+        vec![PathBuf::from(&found.path)]
+    } else {
+        let mut paths: Vec<PathBuf> = worktrees.iter().map(|wt| PathBuf::from(&wt.path)).collect();
+        if project.source_kind == ProjectSourceKind::Local {
+            paths.push(PathBuf::from(&project.root_path));
+        }
+        paths
+    };
+    Ok(ProjectScanScope {
+        project,
+        worktrees,
+        scan_paths,
+    })
 }
 
 fn resolve_import_worktree_id(
@@ -612,7 +614,8 @@ fn resolve_import_worktree_id(
     requested_worktree_id: Option<&str>,
     session_cwd: Option<&str>,
 ) -> Result<Option<WorktreeId>, ApiError> {
-    if project.source_kind == ProjectSourceKind::Local {
+    let git_backed = crate::git_repos::resolve_project_git_repo(project).is_some();
+    if !git_backed {
         return Ok(None);
     }
     if let Some(wt_id) = requested_worktree_id {
@@ -630,6 +633,9 @@ fn resolve_import_worktree_id(
             .find(|wt| path_matches_targets(cwd, &[PathBuf::from(&wt.path)]))
     {
         return Ok(Some(matched.id.clone()));
+    }
+    if project.source_kind == ProjectSourceKind::Local {
+        return Ok(None);
     }
     let fallback = worktrees
         .iter()

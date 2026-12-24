@@ -1507,6 +1507,26 @@ impl ManagerVmPool {
             .collect()
     }
 
+    pub async fn active_and_evicting_vm_snapshots(
+        &self,
+    ) -> HashMap<ConversationId, ManagedVmSnapshot> {
+        self.vms
+            .lock()
+            .await
+            .iter()
+            .map(|(&conv_id, entry)| {
+                (
+                    conv_id,
+                    ManagedVmSnapshot {
+                        vm_id: entry.vm_id.clone(),
+                        booting: entry.phase == ManagedVmPhase::Booting,
+                        started_at: entry.started_at,
+                    },
+                )
+            })
+            .collect()
+    }
+
     pub async fn owned_vm_ids(&self) -> HashSet<String> {
         let (mut owned, missing_vm_id_convs) = {
             let guard = self.vms.lock().await;
@@ -3647,6 +3667,12 @@ impl ManagerVmPool {
 
     async fn push_conversation_ledger_change(&self, conv_id: ConversationId) {
         if let Some(scope) = self.conversation_change_scope(conv_id).await {
+            if let beamshift_core::change::ChangeScope::Project(project_id) = &scope {
+                self.bus.push(ChangeSignal::for_project(
+                    ChangeTopic::Board,
+                    project_id.clone(),
+                ));
+            }
             self.bus
                 .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
         }
@@ -4549,6 +4575,24 @@ fn validate_git_mount_dir(git_dir: &Path) -> Option<PathBuf> {
             "refusing to mount project git directory with control characters"
         );
         return None;
+    }
+    match fs::symlink_metadata(git_dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(_) => {
+            warn!(
+                path = %git_dir.display(),
+                "refusing to mount symlinked or non-directory project git path"
+            );
+            return None;
+        }
+        Err(err) => {
+            debug!(
+                path = %git_dir.display(),
+                %err,
+                "skipping project git mount because path metadata could not be inspected"
+            );
+            return None;
+        }
     }
     let git_root = match ConfinedRoot::open(git_dir) {
         Ok(root) => root,

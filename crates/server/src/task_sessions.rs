@@ -15,7 +15,8 @@ use beamshift_core::board::{BoardStore, Task, TaskId, TaskStatus, TaskTrack};
 use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
-    Conversation, ConversationId, ConversationKind, LedgerStore, TitleSource, TitleWriteGuard,
+    BlockPayload, Conversation, ConversationId, ConversationKind, LedgerStore, NewBlock, Role,
+    TitleSource, TitleWriteGuard,
 };
 use beamshift_core::mcp_auth::McpSubject;
 use beamshift_core::project::{Project, ProjectId, ProjectStore};
@@ -28,20 +29,23 @@ use beamshift_core::task_claim::{
 };
 use beamshift_core::terminal::{TabMeta, TabState};
 use beamshift_core::worktree::{NewProjectWorktree, ProjectWorktree, WorktreeId, WorktreeStore};
-use beamshift_store::{AcquireTaskClaimInput, SqliteStore, StoreError};
+use beamshift_store::{
+    AcquireTaskClaimInput, RefreshTaskClaimInput, ReleaseOwnTaskClaimInput, SqliteStore, StoreError,
+};
 use tokio::task;
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::api::ApiError;
 use crate::fs_browse;
-use crate::git_repos::{self, CreatedWorktree, WorktreeGitState};
+use crate::git_repos::{self, CreatedWorktree, GitRepoError, WorktreeGitState};
 use crate::harness_policy::HarnessPolicy;
-use crate::manager_catalog::CatalogSelectionError;
+use crate::manager_catalog::{CatalogSelectionError, config_block, resolve_config};
 use crate::manager_conversation::{
     ConversationServiceError, SelectionOverride, commit_create_conversation_for_kind,
+    load_allowed_catalog_models,
 };
-use crate::manager_records::conversation_to_dto_full;
+use crate::manager_records::{active_conversation_config, conversation_to_dto_full};
 use crate::routes::ServerContext;
 use crate::scratch_cleanup::load_project_roots;
 use crate::session_mutex::{enforce_session_mutex, evaluate_project_session_mutex_with_runtime};
@@ -87,7 +91,8 @@ pub(crate) async fn start_or_resume_task_session_with_runtime(
 ) -> Result<StartTaskSessionResponse, ApiError> {
     let lifecycle_guard = context.project_lifecycle_lock.lock().await;
     let loaded = load_task_session_context(context, project_id, task_id).await?;
-    validate_task_launchable(&loaded.task, loaded.existing_checkout.is_some())?;
+    validate_task_launchable(&loaded.task)?;
+    validate_task_hierarchy_claims(&loaded.task, &loaded.subtask_ids, &loaded.project_claims)?;
 
     let mutex_snapshot =
         evaluate_project_session_mutex_with_runtime(context, &loaded.project, runtime, true)
@@ -140,6 +145,7 @@ pub(crate) async fn start_or_resume_task_session_with_runtime(
             .await;
     }
 
+    context.manager_runner.wake(outcome.conversation.id);
     drop(lifecycle_guard);
 
     let claim_dto = build_claim_dto(runtime, &outcome.claim).await;
@@ -179,6 +185,12 @@ async fn load_task_session_context(
             )
         })?;
         let board = store.load_board(&pid).map_err(ApiError::from_store)?;
+        let subtask_ids: Vec<TaskId> = board
+            .tasks
+            .iter()
+            .filter(|item| item.parent_task_id == Some(task_id))
+            .map(|item| item.id)
+            .collect();
         let target_task = board
             .tasks
             .into_iter()
@@ -189,9 +201,13 @@ async fn load_task_session_context(
                     format!("Task #{} not found.", task_id.as_i64()),
                 )
             })?;
-        let existing_claim = store
-            .get_task_claim(task_id)
+        let project_claims = store
+            .list_project_claims(&pid)
             .map_err(ApiError::from_store)?;
+        let existing_claim = project_claims
+            .iter()
+            .find(|claim| claim.task_id == task_id)
+            .cloned();
         let existing_checkout = store
             .get_task_checkout(task_id)
             .map_err(ApiError::from_store)?;
@@ -199,6 +215,8 @@ async fn load_task_session_context(
             project,
             git_repo,
             task: target_task,
+            subtask_ids,
+            project_claims,
             existing_claim,
             existing_checkout,
         })
@@ -295,7 +313,7 @@ pub(crate) async fn prune_task_checkout_with_runtime(
     let data_dir = context.data_dir.clone();
     task::spawn_blocking(move || {
         prune_task_checkout_sync(
-            &store, &data_dir, &project, task_id, worktree, &live_tabs, force,
+            &store, &data_dir, &project, &checkout, worktree, &live_tabs, force,
         )
     })
     .await
@@ -356,15 +374,52 @@ async fn load_task_checkout_for_prune(
     .map_err(|_| ApiError::internal("task checkout lookup failed"))?
 }
 
+fn force_remove_confined_worktree_dir(
+    data_dir: &Path,
+    project_id: &ProjectId,
+    worktree_id: &WorktreeId,
+    wt_path: &Path,
+) -> Result<(), ApiError> {
+    match fs::symlink_metadata(wt_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(worktrees_api::map_git_repo_error(
+                    &GitRepoError::UntrustedWorktreePath {
+                        path: wt_path.to_path_buf(),
+                    },
+                ));
+            }
+            let trusted = git_repos::resolve_trusted_worktree_path(
+                data_dir,
+                project_id,
+                worktree_id,
+                wt_path,
+            )
+            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+            fs::remove_dir_all(&trusted).map_err(|err| {
+                warn!(path = %trusted.display(), %err, "failed to force-remove task worktree directory");
+                ApiError::internal("Failed to remove task checkout directory.")
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(worktrees_api::map_git_repo_error(
+            &GitRepoError::UntrustedWorktreePath {
+                path: wt_path.to_path_buf(),
+            },
+        )),
+    }
+}
+
 fn prune_task_checkout_sync(
     store: &SqliteStore,
     data_dir: &Path,
     project: &Project,
-    task_id: TaskId,
+    checkout: &TaskCheckout,
     worktree: Option<ProjectWorktree>,
     live_tabs: &[TabMeta],
     force: bool,
 ) -> Result<(), ApiError> {
+    let task_id = checkout.task_id;
     if let Some(wt) = worktree {
         if worktree_has_active_tab_or_vm(&wt.path, live_tabs, store)? {
             return Err(ApiError::conflict(
@@ -373,15 +428,28 @@ fn prune_task_checkout_sync(
             ));
         }
         if let Some(git_repo) = git_repos::resolve_project_git_repo(project) {
-            git_repos::remove_worktree(
+            match git_repos::remove_worktree(
                 data_dir,
                 &git_repo,
                 &project.id,
                 &wt.id,
                 Path::new(&wt.path),
                 force,
-            )
-            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+            ) {
+                Ok(()) => {}
+                Err(GitRepoError::WorktreeMissing { .. }) => {
+                    git_repos::prune_worktrees_best_effort(&git_repo);
+                }
+                Err(err) => return Err(worktrees_api::map_git_repo_error(&err)),
+            }
+        } else {
+            if !force {
+                return Err(ApiError::conflict(
+                    "git_repo_unavailable",
+                    "Cannot verify whether this checkout has uncommitted changes because the project Git repository is unavailable. Force-prune to remove it anyway.",
+                ));
+            }
+            force_remove_confined_worktree_dir(data_dir, &project.id, &wt.id, Path::new(&wt.path))?;
         }
         if !store
             .delete_task_checkout(task_id)
@@ -401,14 +469,26 @@ fn prune_task_checkout_sync(
                 "worktree row already removed while pruning task checkout"
             );
         }
-    } else if !store
-        .delete_task_checkout(task_id)
-        .map_err(ApiError::from_store)?
-    {
-        warn!(
-            task_id = task_id.as_i64(),
-            "task_checkout row already removed while pruning"
-        );
+    } else {
+        if let Some(conv_id) = checkout.conversation_id
+            && !store
+                .mark_conversation_checkout_pruned(conv_id)
+                .map_err(ApiError::from_store)?
+        {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                "conversation row already removed before marking checkout_pruned"
+            );
+        }
+        if !store
+            .delete_task_checkout(task_id)
+            .map_err(ApiError::from_store)?
+        {
+            warn!(
+                task_id = task_id.as_i64(),
+                "task_checkout row already removed while pruning"
+            );
+        }
     }
     Ok(())
 }
@@ -417,15 +497,22 @@ pub async fn cleanup_idle_task_checkouts_after_delete(
     context: &ServerContext,
     project_id: &ProjectId,
     checkouts: Vec<TaskCheckout>,
+    _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) {
     if checkouts.is_empty() {
         return;
     }
-    let live_tabs = context
-        .daemon
-        .list_tabs(Some(project_id))
-        .await
-        .unwrap_or_default();
+    let live_tabs = match context.daemon.list_tabs(Some(project_id)).await {
+        Ok(tabs) => tabs,
+        Err(err) => {
+            warn!(
+                project_id = %project_id,
+                %err,
+                "skipping idle task checkout cleanup after task deletion because terminal tabs could not be listed"
+            );
+            return;
+        }
+    };
     let active_coding_worktrees = context.manager_vms.active_coding_worktree_ids().await;
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
@@ -448,17 +535,22 @@ pub async fn cleanup_idle_task_checkouts_after_delete(
             if worktree_has_active_tab_or_vm(&wt.path, &live_tabs, &store).unwrap_or(true) {
                 continue;
             }
-            if git_repos::remove_worktree(
+            let removed = match git_repos::remove_worktree(
                 &data_dir,
                 &git_repo,
                 &project.id,
                 &wt.id,
                 Path::new(&wt.path),
                 false,
-            )
-            .is_ok()
-                && let Err(db_err) = store.delete_worktree(&wt.id)
-            {
+            ) {
+                Ok(()) => true,
+                Err(GitRepoError::WorktreeMissing { .. }) => {
+                    git_repos::prune_worktrees_best_effort(&git_repo);
+                    true
+                }
+                Err(_) => false,
+            };
+            if removed && let Err(db_err) = store.delete_worktree(&wt.id) {
                 warn!(
                     worktree_id = %wt.id,
                     %db_err,
@@ -690,6 +782,7 @@ fn build_branch_session_response(created: BranchSessionCreated) -> StartBranchSe
         exists: created.git_state.exists,
         path: created.worktree.path,
         is_primary: created.worktree.is_primary,
+        task_id: None,
         created_at: created.worktree.created_at,
         updated_at: created.worktree.updated_at,
     };
@@ -804,14 +897,14 @@ pub fn resolve_project_conversation_task_links(
         }
     }
     for claim in claims {
-        if let McpSubject::CodingConversation(conv_id) = claim.owner_subject {
-            let _entry: &mut (i64, String) = map.entry(conv_id).or_insert_with(|| {
-                let key = keys_by_id
-                    .get(&claim.task_id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("#{}", claim.task_id.as_i64()));
-                (claim.task_id.as_i64(), key)
-            });
+        if let McpSubject::CodingConversation(conv_id) = claim.owner_subject
+            && !map.contains_key(&conv_id)
+        {
+            let key = keys_by_id
+                .get(&claim.task_id)
+                .cloned()
+                .unwrap_or_else(|| format!("#{}", claim.task_id.as_i64()));
+            drop(map.insert(conv_id, (claim.task_id.as_i64(), key)));
         }
     }
     Ok(map)
@@ -821,6 +914,8 @@ struct LoadedTaskSessionContext {
     project: Project,
     git_repo: PathBuf,
     task: Task,
+    subtask_ids: Vec<TaskId>,
+    project_claims: Vec<TaskClaim>,
     existing_claim: Option<TaskClaim>,
     existing_checkout: Option<TaskCheckout>,
 }
@@ -840,7 +935,7 @@ struct BranchSessionCreated {
     title: Option<String>,
 }
 
-fn validate_task_launchable(task: &Task, has_existing_checkout: bool) -> Result<(), ApiError> {
+fn validate_task_launchable(task: &Task) -> Result<(), ApiError> {
     let task_key = task.display_key();
     if task.track != TaskTrack::Manual {
         return Err(ApiError::conflict(
@@ -857,9 +952,7 @@ fn validate_task_launchable(task: &Task, has_existing_checkout: bool) -> Result<
             format!("Task {task_key} is paused because its parent task is shelved."),
         ));
     }
-    let allowed = matches!(task.status, TaskStatus::Ready | TaskStatus::InProgress)
-        || (has_existing_checkout && task.status == TaskStatus::InProgress);
-    if !allowed {
+    if !matches!(task.status, TaskStatus::Ready | TaskStatus::InProgress) {
         return Err(ApiError::conflict(
             "task_not_claimable",
             format!(
@@ -868,6 +961,82 @@ fn validate_task_launchable(task: &Task, has_existing_checkout: bool) -> Result<
             ),
         ));
     }
+    Ok(())
+}
+
+fn validate_task_hierarchy_claims(
+    task: &Task,
+    subtask_ids: &[TaskId],
+    project_claims: &[TaskClaim],
+) -> Result<(), ApiError> {
+    if let Some(parent_id) = task.parent_task_id {
+        if let Some(parent_claim) = project_claims
+            .iter()
+            .find(|claim| claim.task_id == parent_id)
+        {
+            return Err(ApiError::conflict(
+                "parent_task_claimed",
+                format!(
+                    "Parent task #{} is already claimed by {}. Finish or release it before starting this sub-task.",
+                    parent_id.as_i64(),
+                    parent_claim.owner_label
+                ),
+            ));
+        }
+    } else if let Some(sub_claim) = project_claims
+        .iter()
+        .find(|claim| subtask_ids.contains(&claim.task_id))
+    {
+        return Err(ApiError::conflict(
+            "subtask_claimed",
+            format!(
+                "Sub-task #{} is already claimed by {}. Finish or release claimed sub-tasks first.",
+                sub_claim.task_id.as_i64(),
+                sub_claim.owner_label
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn build_task_session_prompt(task: &Task, resumed: bool) -> String {
+    let key = task.display_key();
+    let title = task.title.trim();
+    let header = if resumed {
+        if title.is_empty() {
+            format!("Continue work on task {key} in this preserved checkout.")
+        } else {
+            format!("Continue work on task {key}: {title} in this preserved checkout.")
+        }
+    } else if title.is_empty() {
+        format!("Work on task {key}.")
+    } else {
+        format!("Work on task {key}: {title}.")
+    };
+    let description = task.description.trim();
+    if description.is_empty() {
+        header
+    } else {
+        format!("{header}\n\n{description}")
+    }
+}
+
+fn append_task_prompt_block(
+    store: &SqliteStore,
+    conv_id: ConversationId,
+    task: &Task,
+    resumed: bool,
+) -> Result<(), ApiError> {
+    let content = build_task_session_prompt(task, resumed);
+    let block = NewBlock::visible(BlockPayload::Text {
+        role: Role::User,
+        content,
+        queued_from: None,
+    });
+    let ids = store
+        .append_blocks(conv_id, &[block])
+        .map_err(ApiError::from_store)?;
+    drop(ids);
     Ok(())
 }
 
@@ -903,7 +1072,7 @@ async fn provision_fresh_task_checkout(
     let task_owned = task_record.clone();
 
     task::spawn_blocking(move || {
-        provision_fresh_task_checkout_sync(ProvisionFreshSyncArgs {
+        provision_fresh_task_checkout_sync(&ProvisionFreshSyncArgs {
             store: &store,
             harnesses: &harnesses,
             data_dir: &data_dir,
@@ -933,10 +1102,29 @@ struct ProvisionFreshSyncArgs<'a> {
     actor: BoardEventActor,
 }
 
+fn rollback_fresh_step(
+    args: &ProvisionFreshSyncArgs<'_>,
+    worktree_id: &WorktreeId,
+    created: &CreatedWorktree,
+    branch: &str,
+    conv_id: Option<ConversationId>,
+) {
+    rollback_fresh_task_worktree(&RollbackTaskWorktreeArgs {
+        store: args.store,
+        data_dir: args.data_dir,
+        git_repo: args.git_repo,
+        project_id: args.project_id,
+        worktree_id,
+        created,
+        branch,
+        conv_id,
+    });
+}
+
 fn provision_fresh_task_checkout_sync(
-    args: ProvisionFreshSyncArgs<'_>,
+    args: &ProvisionFreshSyncArgs<'_>,
 ) -> Result<TaskSessionProvisionOutcome, ApiError> {
-    let (branch, created_git, wt_record) = create_fresh_task_worktree(&args)?;
+    let (branch, created_git, wt_record) = create_fresh_task_worktree(args)?;
     let conv = match create_coding_conversation_with_optional_config(
         args.store,
         args.harnesses,
@@ -946,16 +1134,7 @@ fn provision_fresh_task_checkout_sync(
     ) {
         Ok(conv) => conv,
         Err(err) => {
-            rollback_fresh_task_worktree(&RollbackTaskWorktreeArgs {
-                store: args.store,
-                data_dir: args.data_dir,
-                git_repo: args.git_repo,
-                project_id: args.project_id,
-                worktree_id: &wt_record.id,
-                created: &created_git,
-                branch: &branch,
-                conv_id: None,
-            });
+            rollback_fresh_step(args, &wt_record.id, &created_git, &branch, None);
             return Err(err);
         }
     };
@@ -968,6 +1147,11 @@ fn provision_fresh_task_checkout_sync(
         initial_title.as_deref(),
     );
 
+    if let Err(err) = append_task_prompt_block(args.store, conv.id, args.task, false) {
+        rollback_fresh_step(args, &wt_record.id, &created_git, &branch, Some(conv.id));
+        return Err(err);
+    }
+
     let tc = match args.store.create_task_checkout(&NewTaskCheckout {
         task_id: args.task.id,
         project_id: args.project_id.clone(),
@@ -977,16 +1161,7 @@ fn provision_fresh_task_checkout_sync(
     }) {
         Ok(tc) => tc,
         Err(err) => {
-            rollback_fresh_task_worktree(&RollbackTaskWorktreeArgs {
-                store: args.store,
-                data_dir: args.data_dir,
-                git_repo: args.git_repo,
-                project_id: args.project_id,
-                worktree_id: &wt_record.id,
-                created: &created_git,
-                branch: &branch,
-                conv_id: Some(conv.id),
-            });
+            rollback_fresh_step(args, &wt_record.id, &created_git, &branch, Some(conv.id));
             return Err(ApiError::from_store(err));
         }
     };
@@ -998,23 +1173,14 @@ fn provision_fresh_task_checkout_sync(
         conv.id,
         &wt_record.path,
         args.dead_claim,
-        args.actor,
+        args.actor.clone(),
     ) {
         Ok(claim) => claim,
         Err(err) => {
             if let Err(tc_err) = args.store.delete_task_checkout(tc.task_id) {
                 warn!(task_id = tc.task_id.as_i64(), %tc_err, "failed to roll back task_checkout row");
             }
-            rollback_fresh_task_worktree(&RollbackTaskWorktreeArgs {
-                store: args.store,
-                data_dir: args.data_dir,
-                git_repo: args.git_repo,
-                project_id: args.project_id,
-                worktree_id: &wt_record.id,
-                created: &created_git,
-                branch: &branch,
-                conv_id: Some(conv.id),
-            });
+            rollback_fresh_step(args, &wt_record.id, &created_git, &branch, Some(conv.id));
             return Err(err);
         }
     };
@@ -1033,7 +1199,12 @@ fn provision_fresh_task_checkout_sync(
 fn create_fresh_task_worktree(
     args: &ProvisionFreshSyncArgs<'_>,
 ) -> Result<(String, CreatedWorktree, ProjectWorktree), ApiError> {
-    let branch = resolve_task_branch_name(args.git_repo, args.task.id, &args.task.title)?;
+    let branch = resolve_task_branch_name(
+        args.git_repo,
+        args.task.id,
+        &args.task.title,
+        args.base_branch,
+    )?;
     let wt_id = WorktreeId::new(Uuid::new_v4().to_string());
     let created_git = git_repos::create_worktree_from_base(
         args.data_dir,
@@ -1086,6 +1257,27 @@ fn acquire_worktree_task_claim(
         .into_owned();
     let owner_subject = McpSubject::CodingConversation(conv_id);
     let owner_label = format_owner_label(&owner_subject);
+    if let Some(existing) = dead_claim
+        && existing.owner_subject == owner_subject
+    {
+        return store
+            .refresh_existing_task_claim(&RefreshTaskClaimInput {
+                project_id: project_id.clone(),
+                task_id,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some(canonical_wt),
+                owner_subject,
+                owner_label,
+                expected_holder: ExpectedClaimHolder {
+                    owner_subject: existing.owner_subject.clone(),
+                    claimed_at: existing.claimed_at,
+                },
+                write_guard: None,
+                actor,
+            })
+            .map(|outcome| outcome.claim)
+            .map_err(map_claim_store_error);
+    }
     let expected_holder = dead_claim.map(|existing| ExpectedClaimHolder {
         owner_subject: existing.owner_subject.clone(),
         claimed_at: existing.claimed_at,
@@ -1160,7 +1352,7 @@ async fn resume_existing_task_checkout(
     let task_owned = task_record.clone();
 
     task::spawn_blocking(move || {
-        resume_existing_task_checkout_sync(ResumeExistingSyncArgs {
+        resume_existing_task_checkout_sync(&ResumeExistingSyncArgs {
             store: &store,
             harnesses: &harnesses,
             data_dir: &data_dir,
@@ -1190,8 +1382,56 @@ struct ResumeExistingSyncArgs<'a> {
     actor: BoardEventActor,
 }
 
+fn rollback_resume_conversation(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    conv_id: ConversationId,
+    created_new_conv: bool,
+) {
+    if created_new_conv
+        && let Err(del_err) =
+            store.delete_conversation_by_kind(project_id, ConversationKind::Coding, conv_id)
+    {
+        warn!(
+            conversation_id = conv_id.as_i64(),
+            %del_err,
+            "failed to roll back newly created resume conversation"
+        );
+    }
+}
+
+fn append_resume_prompt_with_rollback(
+    args: &ResumeExistingSyncArgs<'_>,
+    conv_id: ConversationId,
+    created_new_conv: bool,
+) -> Result<(), ApiError> {
+    let Err(err) = append_task_prompt_block(args.store, conv_id, args.task, true) else {
+        return Ok(());
+    };
+    if args.dead_claim.is_none()
+        && let Err(release_err) = args
+            .store
+            .release_own_task_claim(&ReleaseOwnTaskClaimInput {
+                project_id: args.project_id.clone(),
+                task_id: args.task.id,
+                owner_subject: McpSubject::CodingConversation(conv_id),
+                return_to_ready: false,
+                write_guard: None,
+                actor: args.actor.clone(),
+            })
+    {
+        warn!(
+            task_id = args.task.id.as_i64(),
+            %release_err,
+            "failed to roll back newly acquired claim after resume prompt append failure"
+        );
+    }
+    rollback_resume_conversation(args.store, args.project_id, conv_id, created_new_conv);
+    Err(err)
+}
+
 fn resume_existing_task_checkout_sync(
-    args: ResumeExistingSyncArgs<'_>,
+    args: &ResumeExistingSyncArgs<'_>,
 ) -> Result<TaskSessionProvisionOutcome, ApiError> {
     let wt_record = args
         .store
@@ -1224,7 +1464,6 @@ fn resume_existing_task_checkout_sync(
         args.project_id,
         &wt_record.id,
         args.existing_checkout.conversation_id,
-        args.dead_claim.is_some(),
         args.selection,
     )?;
 
@@ -1245,26 +1484,16 @@ fn resume_existing_task_checkout_sync(
         conv.id,
         &wt_record.path,
         args.dead_claim,
-        args.actor,
+        args.actor.clone(),
     ) {
         Ok(claim) => claim,
         Err(err) => {
-            if created_new_conv
-                && let Err(del_err) = args.store.delete_conversation_by_kind(
-                    args.project_id,
-                    ConversationKind::Coding,
-                    conv.id,
-                )
-            {
-                warn!(
-                    conversation_id = conv.id.as_i64(),
-                    %del_err,
-                    "failed to roll back newly created resume conversation"
-                );
-            }
+            rollback_resume_conversation(args.store, args.project_id, conv.id, created_new_conv);
             return Err(err);
         }
     };
+
+    append_resume_prompt_with_rollback(args, conv.id, created_new_conv)?;
 
     if let Err(err) = args
         .store
@@ -1303,26 +1532,30 @@ fn select_or_create_resume_conversation(
     project_id: &ProjectId,
     worktree_id: &WorktreeId,
     prev_conv_id: Option<ConversationId>,
-    has_dead_claim: bool,
     selection: &SelectionOverride,
 ) -> Result<(Conversation, bool), ApiError> {
-    let reused_conv = if !has_dead_claim
-        && !selection.is_present()
-        && let Some(old_cid) = prev_conv_id
-    {
-        store
+    let reused_conv = match prev_conv_id {
+        Some(old_cid) => store
             .get_conversation(old_cid)
             .map_err(ApiError::from_store)?
             .filter(|c| {
                 c.kind == ConversationKind::Coding
+                    && !c.checkout_pruned
                     && c.project_id.as_ref() == Some(project_id)
                     && c.worktree_id.as_ref() == Some(worktree_id)
-            })
-    } else {
-        None
+            }),
+        None => None,
     };
 
     if let Some(existing_conv) = reused_conv {
+        if selection.is_present() {
+            apply_selection_override_to_conversation(
+                store,
+                harnesses,
+                existing_conv.id,
+                selection,
+            )?;
+        }
         Ok((existing_conv, false))
     } else {
         let created = create_coding_conversation_with_optional_config(
@@ -1336,24 +1569,83 @@ fn select_or_create_resume_conversation(
     }
 }
 
+fn apply_selection_override_to_conversation(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    conv_id: ConversationId,
+    selection: &SelectionOverride,
+) -> Result<(), ApiError> {
+    let loaded = load_allowed_catalog_models(store, harnesses).map_err(|err| match err {
+        ConversationServiceError::Store(store_err) => ApiError::from_store(store_err),
+        other => ApiError::internal(other.to_string()),
+    })?;
+    let catalog = loaded.as_ref(harnesses);
+    let blocks = store.list_blocks(conv_id).map_err(ApiError::from_store)?;
+    let previous = active_conversation_config(&blocks);
+    let resolved = resolve_config(
+        &catalog.selection_ctx(),
+        previous.as_ref(),
+        selection.harness.as_ref(),
+        selection.model.as_deref(),
+        selection.reasoning_effort,
+    )
+    .map_err(|err| {
+        if matches!(err, CatalogSelectionError::CatalogUnavailable) {
+            ApiError::unavailable(err.api_code(), err.user_message())
+        } else {
+            ApiError::bad_request(err.api_code(), err.user_message())
+        }
+    })?;
+    if !catalog.allowed.contains(&resolved.harness) {
+        let display_name = harnesses.display_name(&resolved.harness);
+        return Err(ApiError::forbidden(
+            "harness_consent_required",
+            format!(
+                "{display_name} ({}) requires consent before use.",
+                resolved.harness
+            ),
+        ));
+    }
+    let ids = store
+        .append_blocks(conv_id, &[config_block(resolved)])
+        .map_err(ApiError::from_store)?;
+    drop(ids);
+    Ok(())
+}
+
 fn resolve_task_branch_name(
     git_repo: &Path,
     task_id: TaskId,
     title: &str,
+    base_branch: Option<&str>,
 ) -> Result<String, ApiError> {
+    let has_base = base_branch.is_some_and(|value| !value.trim().is_empty());
     let base_name = build_task_branch_name(task_id, title);
     let exists = git_repos::branch_ref_exists(git_repo, &base_name)
         .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
     if !exists {
         return Ok(base_name);
     }
-    let checked_out = git_repos::branch_is_checked_out(git_repo, &base_name)
-        .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
-    if !checked_out {
-        return Ok(base_name);
+    if !has_base {
+        let checked_out = git_repos::branch_is_checked_out(git_repo, &base_name)
+            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+        if !checked_out {
+            return Ok(base_name);
+        }
     }
-    let [b0, b1, b2, ..] = *Uuid::new_v4().as_bytes();
-    Ok(format!("{base_name}-{b0:02x}{b1:02x}{b2:02x}"))
+    for _ in 0..16 {
+        let [b0, b1, b2, ..] = *Uuid::new_v4().as_bytes();
+        let candidate = format!("{base_name}-{b0:02x}{b1:02x}{b2:02x}");
+        let candidate_exists = git_repos::branch_ref_exists(git_repo, &candidate)
+            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+        if !candidate_exists {
+            return Ok(candidate);
+        }
+    }
+    Err(ApiError::conflict(
+        "branch_already_exists",
+        format!("Could not allocate a unique branch name for '{base_name}'."),
+    ))
 }
 
 fn resolve_branch_session_target(

@@ -1156,6 +1156,7 @@ pub(crate) fn test_claim_runtime(store: &Arc<SqliteStore>) -> ClaimRuntime {
         Arc::clone(store),
         Arc::new(LiveClaimLivenessProbe {
             store: Arc::clone(store),
+            manager_runner: None,
             manager_vms: None,
             daemon: None,
             mcp_auth: None,

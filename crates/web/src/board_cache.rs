@@ -108,19 +108,32 @@ impl BoardCache {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct BoardRefreshSignals {
+    pub board: ReadSignal<u64>,
+    pub tabs: ReadSignal<u64>,
+    pub ledger: ReadSignal<u64>,
+    pub projects: ReadSignal<u64>,
+}
+
 pub fn setup_board_cache_loader(
     cache: BoardCache,
     access: AccessCtx,
-    board_rev: ReadSignal<u64>,
+    signals: BoardRefreshSignals,
     active_project_id: Memo<Option<String>>,
     open_tab_projects: Memo<Vec<String>>,
     show_toast: Callback<(String, bool)>,
 ) {
-    let last_fetched = StoredValue::new(HashMap::<String, u64>::new());
+    let last_fetched = StoredValue::new(HashMap::<String, (u64, u64, u64, u64)>::new());
     let req_seqs = StoredValue::new(HashMap::<String, u64>::new());
 
     let loader = Effect::new(move |_| {
-        let current_rev = board_rev.get();
+        let current_rev = (
+            signals.board.get(),
+            signals.tabs.get(),
+            signals.ledger.get(),
+            signals.projects.get(),
+        );
         let active = active_project_id.get();
         let tab_projects = open_tab_projects.get();
         if !access.is_loaded() {
@@ -147,14 +160,19 @@ pub fn setup_board_cache_loader(
         });
 
         for pid in targets {
+            let target_rev = if active.as_deref() == Some(pid.as_str()) {
+                current_rev
+            } else {
+                (current_rev.0, 0, 0, current_rev.3)
+            };
             let already_fetched = last_fetched
-                .try_with_value(|map| map.get(&pid).copied() == Some(current_rev))
+                .try_with_value(|map| map.get(&pid).copied() == Some(target_rev))
                 .unwrap_or(false);
             if already_fetched {
                 continue;
             }
             last_fetched.update_value(|map| {
-                *map.entry(pid.clone()).or_insert(0) = current_rev;
+                *map.entry(pid.clone()).or_insert((0, 0, 0, 0)) = target_rev;
             });
             let report_error = active.as_deref() == Some(pid.as_str());
             spawn_board_fetch(
@@ -162,7 +180,7 @@ pub fn setup_board_cache_loader(
                 req_seqs,
                 last_fetched,
                 pid,
-                current_rev,
+                target_rev,
                 report_error,
                 show_toast,
             );
@@ -174,9 +192,9 @@ pub fn setup_board_cache_loader(
 fn spawn_board_fetch(
     cache: BoardCache,
     req_seqs: StoredValue<HashMap<String, u64>>,
-    last_fetched: StoredValue<HashMap<String, u64>>,
+    last_fetched: StoredValue<HashMap<String, (u64, u64, u64, u64)>>,
     project_id: String,
-    fetch_rev: u64,
+    fetch_rev: (u64, u64, u64, u64),
     report_error: bool,
     show_toast: Callback<(String, bool)>,
 ) {
@@ -364,12 +382,16 @@ fn apply_task_session_in_snapshot(
     claim: &TaskClaimDto,
     checkout: &TaskCheckoutDto,
 ) {
-    for lane in &mut snapshot.milestones {
-        if apply_task_session_in_buckets(&mut lane.buckets, task_id, claim, checkout) {
+    let lanes = snapshot
+        .milestones
+        .iter_mut()
+        .map(|lane| &mut lane.buckets)
+        .chain(std::iter::once(&mut snapshot.unassigned));
+    for buckets in lanes {
+        if apply_task_session_in_buckets(buckets, task_id, claim, checkout) {
             return;
         }
     }
-    let _found = apply_task_session_in_buckets(&mut snapshot.unassigned, task_id, claim, checkout);
 }
 
 fn apply_task_session_in_buckets(

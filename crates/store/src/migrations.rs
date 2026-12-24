@@ -2350,4 +2350,12 @@ pub const MIGRATIONS: &[Migration] = &[
             WHERE conversation_id IS NOT NULL;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(53),
+        name: "add_conversation_checkout_pruned_and_drop_duplicate_index",
+        sql: "ALTER TABLE conversations
+            ADD COLUMN checkout_pruned INTEGER NOT NULL DEFAULT 0 CHECK (checkout_pruned IN (0, 1));
+        DROP INDEX IF EXISTS idx_task_checkouts_conversation;",
+        disables_foreign_keys: false,
+    },
 ];

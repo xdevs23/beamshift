@@ -98,6 +98,7 @@ pub struct Conversation {
     pub project_id: Option<ProjectId>,
     pub kind: ConversationKind,
     pub worktree_id: Option<WorktreeId>,
+    pub checkout_pruned: bool,
     pub parent_id: Option<ConversationId>,
     pub inherited_block_count: i64,
     pub last_processed_block_id: i64,

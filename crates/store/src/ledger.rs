@@ -248,7 +248,7 @@ impl LedgerStore for SqliteStore {
                 "SELECT c.id, c.project_id, c.parent_id, c.inherited_block_count,
                         c.last_processed_block_id, c.created_at, c.board_notifications_enabled,
                         c.board_notifications_cursor, c.conversation_kind, c.worktree_id,
-                        sc.name, sc.dir_path
+                        c.checkout_pruned, sc.name, sc.dir_path
                  FROM conversations AS c
                  JOIN scratch_conversations AS sc ON sc.conversation_id = c.id
                  WHERE c.conversation_kind = ?1
@@ -257,8 +257,8 @@ impl LedgerStore for SqliteStore {
                 |row| {
                     Ok((
                         read_raw_conversation_row(row)?,
-                        row.get::<_, String>(10)?,
                         row.get::<_, String>(11)?,
+                        row.get::<_, String>(12)?,
                     ))
                 },
             )?;
@@ -362,7 +362,7 @@ impl LedgerStore for SqliteStore {
                 "list conversations",
                 "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
                         created_at, board_notifications_enabled, board_notifications_cursor,
-                        conversation_kind, worktree_id
+                        conversation_kind, worktree_id, checkout_pruned
                  FROM conversations
                  WHERE project_id = ?1
                    AND conversation_kind = ?2
@@ -390,7 +390,7 @@ impl LedgerStore for SqliteStore {
                 "list all conversations",
                 "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
                         created_at, board_notifications_enabled, board_notifications_cursor,
-                        conversation_kind, worktree_id
+                        conversation_kind, worktree_id, checkout_pruned
                  FROM conversations
                  WHERE conversation_kind IN (?1, ?2, ?3)
                  ORDER BY id ASC;",
@@ -413,7 +413,7 @@ impl LedgerStore for SqliteStore {
                 "SELECT conv.id, conv.project_id, conv.parent_id, conv.inherited_block_count,
                         conv.last_processed_block_id, conv.created_at,
                         conv.board_notifications_enabled, conv.board_notifications_cursor,
-                        conv.conversation_kind, conv.worktree_id
+                        conv.conversation_kind, conv.worktree_id, conv.checkout_pruned
                  FROM conversations AS conv
                  WHERE conv.conversation_kind IN (?1, ?2, ?3)
                    AND NOT EXISTS (
@@ -1135,7 +1135,7 @@ impl LedgerStore for SqliteStore {
                 "list board notification conversations",
                 "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
                         created_at, board_notifications_enabled, board_notifications_cursor,
-                        conversation_kind, worktree_id
+                        conversation_kind, worktree_id, checkout_pruned
                  FROM conversations
                  WHERE board_notifications_enabled = 1
                    AND conversation_kind = 'manager'
@@ -1259,6 +1259,20 @@ impl LedgerStore for SqliteStore {
             Ok(updated == 1)
         })
     }
+
+    fn mark_conversation_checkout_pruned(&self, id: ConversationId) -> Result<bool, Self::Error> {
+        self.transact(move |tx| {
+            let updated = execute(
+                tx,
+                "mark conversation checkout_pruned",
+                "UPDATE conversations
+                 SET checkout_pruned = 1
+                 WHERE id = ?1;",
+                params![id.as_i64()],
+            )?;
+            Ok(updated == 1)
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1358,8 +1372,9 @@ fn insert_fork(
         "insert forked conversation",
         "INSERT INTO conversations
             (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at,
-             board_notifications_enabled, board_notifications_cursor, conversation_kind, worktree_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8);",
+             board_notifications_enabled, board_notifications_cursor, conversation_kind, worktree_id,
+             checkout_pruned)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9);",
         params![
             parent.project_id.as_ref().map(ProjectId::as_str),
             child_parent_id.map(ConversationId::as_i64),
@@ -1368,7 +1383,8 @@ fn insert_fork(
             now,
             latest_cursor,
             parent.kind.spelling(),
-            parent.worktree_id.as_ref().map(WorktreeId::as_str)
+            parent.worktree_id.as_ref().map(WorktreeId::as_str),
+            parent.checkout_pruned
         ],
     )?;
     verify_single_row("insert forked conversation", inserted)?;
@@ -1383,22 +1399,7 @@ fn insert_fork(
         )?;
     }
     if let Some(cutoff_id) = copy_cutoff {
-        let shared = execute(
-            tx,
-            "share parent blocks with fork",
-            "INSERT INTO conversation_blocks (conversation_id, block_id)
-             SELECT ?1, block_id FROM conversation_blocks
-             WHERE conversation_id = ?2 AND block_id <= ?3
-             ORDER BY block_id ASC;",
-            params![child_id.as_i64(), parent_id.as_i64(), cutoff_id],
-        )?;
-        if shared == 0 {
-            return Err(StoreError::UnexpectedRowCount {
-                operation: "share parent blocks with fork",
-                expected: 1,
-                actual: shared,
-            });
-        }
+        copy_fork_prefix_blocks(tx, parent_id, child_id, cutoff_id)?;
     }
     let appended_ids = if blocks.is_empty() {
         Vec::new()
@@ -1410,6 +1411,7 @@ fn insert_fork(
         project_id: parent.project_id,
         kind: parent.kind,
         worktree_id: parent.worktree_id,
+        checkout_pruned: parent.checkout_pruned,
         parent_id: child_parent_id,
         inherited_block_count,
         last_processed_block_id,
@@ -1418,6 +1420,31 @@ fn insert_fork(
         board_notifications_cursor: latest_cursor,
     };
     Ok((child, appended_ids))
+}
+
+fn copy_fork_prefix_blocks(
+    tx: &Transaction<'_>,
+    parent_id: ConversationId,
+    child_id: ConversationId,
+    cutoff_id: i64,
+) -> Result<(), StoreError> {
+    let shared = execute(
+        tx,
+        "share parent blocks with fork",
+        "INSERT INTO conversation_blocks (conversation_id, block_id)
+         SELECT ?1, block_id FROM conversation_blocks
+         WHERE conversation_id = ?2 AND block_id <= ?3
+         ORDER BY block_id ASC;",
+        params![child_id.as_i64(), parent_id.as_i64(), cutoff_id],
+    )?;
+    if shared == 0 {
+        return Err(StoreError::UnexpectedRowCount {
+            operation: "share parent blocks with fork",
+            expected: 1,
+            actual: shared,
+        });
+    }
+    Ok(())
 }
 
 fn ensure_prefix_settled(
@@ -1519,6 +1546,7 @@ pub(crate) fn insert_conversation(
         project_id: Some(project_id),
         kind,
         worktree_id,
+        checkout_pruned: false,
         parent_id: None,
         inherited_block_count: 0,
         last_processed_block_id: 0,
@@ -1557,6 +1585,7 @@ fn insert_scratch_conversation(
         project_id: None,
         kind: ConversationKind::Scratch,
         worktree_id: None,
+        checkout_pruned: false,
         parent_id: None,
         inherited_block_count: 0,
         last_processed_block_id: 0,
@@ -1827,6 +1856,7 @@ fn move_project_conversation(
                 project_id: Some(target_project_id.clone()),
                 kind: ConversationKind::Manager,
                 worktree_id: None,
+                checkout_pruned: false,
                 parent_id: None,
                 inherited_block_count,
                 last_processed_block_id: conversation.last_processed_block_id,
@@ -1919,6 +1949,7 @@ fn fork_project_conversation(
         project_id: Some(target_project_id.clone()),
         kind: ConversationKind::Manager,
         worktree_id: None,
+        checkout_pruned: false,
         parent_id: None,
         inherited_block_count: tail,
         last_processed_block_id: source.last_processed_block_id,
@@ -1977,7 +2008,7 @@ pub(crate) fn query_conversation(
         .query_row(
             "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
                     created_at, board_notifications_enabled, board_notifications_cursor,
-                    conversation_kind, worktree_id
+                    conversation_kind, worktree_id, checkout_pruned
              FROM conversations
              WHERE id = ?1;",
             params![id.as_i64()],
@@ -2052,6 +2083,7 @@ struct RawConversationRow {
     board_notifications_cursor: i64,
     conversation_kind: String,
     worktree_id: Option<String>,
+    checkout_pruned: bool,
 }
 
 fn read_raw_conversation_row(row: &Row<'_>) -> rusqlite::Result<RawConversationRow> {
@@ -2066,6 +2098,7 @@ fn read_raw_conversation_row(row: &Row<'_>) -> rusqlite::Result<RawConversationR
         board_notifications_cursor: row.get(7)?,
         conversation_kind: row.get(8)?,
         worktree_id: row.get(9)?,
+        checkout_pruned: row.get(10)?,
     })
 }
 
@@ -2090,6 +2123,7 @@ fn parse_raw_conversation(raw: RawConversationRow) -> Result<Conversation, Store
         project_id,
         kind,
         worktree_id: raw.worktree_id.map(WorktreeId::new),
+        checkout_pruned: raw.checkout_pruned,
         parent_id: raw.parent_id.map(ConversationId::new),
         inherited_block_count: raw.inherited_block_count,
         last_processed_block_id: raw.last_processed_block_id,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use beamshift_contracts::{
 };
 use beamshift_core::access::Permission;
 use beamshift_core::project::{ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_core::task_checkout::TaskCheckoutStore;
 use beamshift_core::worktree::{WorktreeId, WorktreeStore};
 use beamshift_store::SqliteStore;
 use tokio::task;
@@ -181,48 +183,7 @@ pub(crate) fn resolve_target_repo_dir(
 
     match project.source_kind {
         ProjectSourceKind::ManagedGit => {
-            let worktree = if let Some(wt_id_raw) = requested_wt {
-                let wt_id = WorktreeId::new(wt_id_raw);
-                store
-                    .get_worktree(&wt_id)
-                    .map_err(ApiError::from_store)?
-                    .filter(|item| item.project_id == project.id)
-                    .ok_or_else(|| {
-                        ApiError::not_found("worktree_not_found", "Worktree not found.")
-                    })?
-            } else {
-                let worktrees = store
-                    .list_worktrees(&project.id)
-                    .map_err(ApiError::from_store)?;
-                match worktrees_api::select_default_session_worktree(&worktrees) {
-                    Some(selected) => selected.clone(),
-                    None => store
-                        .get_primary_worktree(&project.id)
-                        .map_err(ApiError::from_store)?
-                        .ok_or_else(|| {
-                            ApiError::not_found("worktree_not_found", "Worktree not found.")
-                        })?,
-                }
-            };
-
-            let wt_path = Path::new(&worktree.path);
-            if !wt_path.is_dir() {
-                return Err(ApiError::not_found(
-                    "worktree_missing_on_disk",
-                    "Worktree directory is missing on disk.",
-                ));
-            }
-            let trusted = git_repos::resolve_trusted_worktree_path(
-                data_dir,
-                &project.id,
-                &worktree.id,
-                wt_path,
-            )
-            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
-            Ok(ResolvedGitTarget {
-                repo_dir: trusted,
-                is_primary_worktree: worktree.is_primary,
-            })
+            resolve_managed_git_target(data_dir, store, &project, requested_wt)
         }
         ProjectSourceKind::Local => {
             if let Some(wt_id_raw) = requested_wt {
@@ -272,6 +233,54 @@ pub(crate) fn resolve_target_repo_dir(
             })
         }
     }
+}
+
+fn resolve_managed_git_target(
+    data_dir: &Path,
+    store: &SqliteStore,
+    project: &beamshift_core::project::Project,
+    requested_wt: Option<&str>,
+) -> Result<ResolvedGitTarget, ApiError> {
+    let worktree = if let Some(wt_id_raw) = requested_wt {
+        let wt_id = WorktreeId::new(wt_id_raw);
+        store
+            .get_worktree(&wt_id)
+            .map_err(ApiError::from_store)?
+            .filter(|item| item.project_id == project.id)
+            .ok_or_else(|| ApiError::not_found("worktree_not_found", "Worktree not found."))?
+    } else {
+        let worktrees = store
+            .list_worktrees(&project.id)
+            .map_err(ApiError::from_store)?;
+        let task_checkout_wt_ids: HashSet<WorktreeId> = store
+            .list_project_task_checkouts(&project.id)
+            .map_err(ApiError::from_store)?
+            .into_iter()
+            .map(|tc| tc.worktree_id)
+            .collect();
+        match worktrees_api::select_default_session_worktree(&worktrees, &task_checkout_wt_ids) {
+            Some(selected) => selected.clone(),
+            None => store
+                .get_primary_worktree(&project.id)
+                .map_err(ApiError::from_store)?
+                .ok_or_else(|| ApiError::not_found("worktree_not_found", "Worktree not found."))?,
+        }
+    };
+
+    let wt_path = Path::new(&worktree.path);
+    if !wt_path.is_dir() {
+        return Err(ApiError::not_found(
+            "worktree_missing_on_disk",
+            "Worktree directory is missing on disk.",
+        ));
+    }
+    let trusted =
+        git_repos::resolve_trusted_worktree_path(data_dir, &project.id, &worktree.id, wt_path)
+            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+    Ok(ResolvedGitTarget {
+        repo_dir: trusted,
+        is_primary_worktree: worktree.is_primary,
+    })
 }
 
 pub(crate) fn map_session_git_error(err: &SessionGitError) -> ApiError {

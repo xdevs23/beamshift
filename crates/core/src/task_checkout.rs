@@ -44,6 +44,11 @@ pub trait TaskCheckoutStore: Send + Sync {
         conversation_id: ConversationId,
     ) -> Result<Option<TaskCheckout>, Self::Error>;
 
+    fn get_task_checkout_by_worktree(
+        &self,
+        worktree_id: &WorktreeId,
+    ) -> Result<Option<TaskCheckout>, Self::Error>;
+
     fn create_task_checkout(&self, input: &NewTaskCheckout) -> Result<TaskCheckout, Self::Error>;
 
     fn update_task_checkout_conversation(

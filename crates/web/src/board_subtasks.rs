@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    ClaimJumpTargetWire, CreateTaskRequest, PatchField, ProjectSessionMutexModeWire,
-    StartTaskSessionRequest, SubTaskRecord, TaskClaimDto, TaskRecord, TaskStatusWire,
-    TaskTrackWire, TaskTypeWire, UpdateTaskRequest,
+    ClaimJumpTargetWire, ClaimLivenessWire, CreateTaskRequest, PatchField,
+    ProjectSessionMutexModeWire, StartTaskSessionRequest, SubTaskRecord, TaskClaimDto, TaskRecord,
+    TaskStatusWire, TaskTrackWire, TaskTypeWire, UpdateTaskRequest,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -230,15 +230,14 @@ fn SubtaskClaimPill(
     active: TaskClaimDto,
     can_write: Memo<bool>,
 ) -> impl IntoView {
-    let dot = if active.owner_alive {
-        DOT_LIVE
-    } else {
-        DOT_OFF
+    let dot = match active.liveness {
+        ClaimLivenessWire::Alive => DOT_LIVE,
+        ClaimLivenessWire::Dead | ClaimLivenessWire::Unknown => DOT_OFF,
     };
-    let status_word = if active.owner_alive {
-        "live"
-    } else {
-        "stopped"
+    let status_word = match active.liveness {
+        ClaimLivenessWire::Alive => "live",
+        ClaimLivenessWire::Dead => "stopped",
+        ClaimLivenessWire::Unknown => "session status unavailable",
     };
     let mode_label = active.isolation_mode.display_label();
     let known_jump = active
@@ -409,7 +408,11 @@ fn SubtaskRow(
                 status.get(),
                 Some(TaskStatusWire::Ready | TaskStatusWire::InProgress)
             )
-            && !claim.with(|c| c.as_ref().is_some_and(|active| active.owner_alive))
+            && !claim.with(|c| {
+                c.as_ref().is_some_and(|active| {
+                    active.owner_alive || active.liveness != ClaimLivenessWire::Dead
+                })
+            })
     });
     let on_start_subtask = move |event: web_sys::MouseEvent| {
         event.stop_propagation();
@@ -641,10 +644,16 @@ fn SubtaskRow(
             <Show when=move || can_launch_subtask.get()>
                 {move || {
                     let mutex = ctx.session_mutex();
-                    let blocked = mutex.mode == ProjectSessionMutexModeWire::ManualActive;
+                    let blocked = matches!(
+                        mutex.mode,
+                        ProjectSessionMutexModeWire::ManualActive
+                            | ProjectSessionMutexModeWire::Unknown
+                    );
                     let has_checkout = checkout.with(Option::is_some);
                     let label = if has_checkout { "Resume" } else { "Start" };
-                    let title = if blocked {
+                    let title = if mutex.mode == ProjectSessionMutexModeWire::Unknown {
+                        String::from("Session status unavailable right now")
+                    } else if blocked {
                         if mutex.blocking_labels.is_empty() {
                             String::from("Blocked while a manual checkout session is active")
                         } else {

@@ -85,6 +85,28 @@ impl TaskCheckoutStore for SqliteStore {
         })
     }
 
+    fn get_task_checkout_by_worktree(
+        &self,
+        worktree_id: &WorktreeId,
+    ) -> Result<Option<TaskCheckout>, Self::Error> {
+        let worktree_id = worktree_id.clone();
+        self.with_connection(move |connection| {
+            connection
+                .query_row(
+                    "SELECT task_id, project_id, worktree_id, conversation_id, branch, created_at, updated_at
+                     FROM task_checkouts
+                     WHERE worktree_id = ?1;",
+                    params![worktree_id.as_str()],
+                    map_task_checkout_row,
+                )
+                .optional()
+                .map_err(|source| StoreError::Query {
+                    operation: "get_task_checkout_by_worktree",
+                    source,
+                })
+        })
+    }
+
     fn create_task_checkout(&self, input: &NewTaskCheckout) -> Result<TaskCheckout, Self::Error> {
         let now = unix_millis_now()?;
         let input = input.clone();
@@ -286,7 +308,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&tmp.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(52));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(53));
 
         let pid = ProjectId::new("proj-tc");
         let created_project = store.create_project(&NewProject {
@@ -385,7 +407,29 @@ mod tests {
                 .map(|row| row.task_id),
             Some(TaskId::new(10))
         );
+        assert_eq!(
+            fx.store
+                .get_task_checkout_by_worktree(&fx.wt1)?
+                .map(|row| row.task_id),
+            Some(TaskId::new(10))
+        );
         assert_eq!(fx.store.list_project_task_checkouts(&fx.pid)?.len(), 1);
+
+        let dup_index_exists: bool = fx.store.with_connection(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sqlite_master
+                     WHERE type = 'index' AND name = 'idx_task_checkouts_conversation'
+                 );",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|source| crate::StoreError::Query {
+                operation: "check dropped idx_task_checkouts_conversation",
+                source,
+            })
+        })?;
+        assert!(!dup_index_exists);
 
         assert!(fx.store.delete_conversation_by_kind(
             &fx.pid,

@@ -150,6 +150,18 @@ impl WorktreeStore for SqliteStore {
     fn delete_worktree(&self, id: &WorktreeId) -> Result<bool, Self::Error> {
         let id = id.clone();
         self.transact(move |transaction| {
+            transaction
+                .execute(
+                    "UPDATE conversations
+                     SET checkout_pruned = 1
+                     WHERE worktree_id = ?1;",
+                    params![id.as_str()],
+                )
+                .map(|_: usize| ())
+                .map_err(|source| StoreError::Query {
+                    operation: "mark conversations checkout_pruned on delete_worktree",
+                    source,
+                })?;
             let deleted = transaction
                 .execute(
                     "DELETE FROM project_worktrees WHERE id = ?1;",
@@ -441,7 +453,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(52));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(53));
 
         let legacy_project = ProjectId::new("proj-legacy");
         let legacy = store.get_worktree(&WorktreeId::new("wt-legacy"))?;

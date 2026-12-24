@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashSet;
+use std::error::Error;
+use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +16,32 @@ use beamshift_isolated_vm::{LiveVmEntry, read_live_vm_entries, scan_live_vm_entr
 use crate::fs_browse;
 use crate::harness_policy::HarnessPolicy;
 use crate::scratch::{self, ProjectRoots};
+
+#[derive(Debug)]
+pub enum VmDiscoveryError {
+    ScanFailed(io::Error),
+    UnreadableEntries,
+}
+
+impl fmt::Display for VmDiscoveryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ScanFailed(err) => write!(formatter, "Failed to scan VM registry: {err}"),
+            Self::UnreadableEntries => {
+                formatter.write_str("One or more VM registry entries could not be read.")
+            }
+        }
+    }
+}
+
+impl Error for VmDiscoveryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ScanFailed(err) => Some(err),
+            Self::UnreadableEntries => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmUsageCheck {
@@ -106,6 +135,45 @@ pub fn discover_running_vms(
         .collect();
     running.sort_by(|left, right| left.id.cmp(&right.id));
     running
+}
+
+pub fn discover_running_vms_checked(
+    allowed_project_paths: Option<&[String]>,
+    project_roots: &ProjectRoots,
+) -> Result<Vec<RunningVmSummary>, VmDiscoveryError> {
+    let scan = scan_live_vm_entries().map_err(VmDiscoveryError::ScanFailed)?;
+    if scan.had_unreadable_entries {
+        return Err(VmDiscoveryError::UnreadableEntries);
+    }
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let mut running: Vec<RunningVmSummary> = scan
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let record = build_running_vm_record(entry, now_secs, project_roots);
+            RunningVmSummary {
+                id: record.id,
+                project_path: record.project_path,
+                entrypoint: record.entrypoint.or(record.launcher),
+                uptime_secs: record.uptime_secs,
+                scratch: record.scratch,
+            }
+        })
+        .filter(|vm| {
+            allowed_project_paths.is_none_or(|wanted| {
+                vm.scratch.is_none()
+                    && !wanted.is_empty()
+                    && vm
+                        .project_path
+                        .as_deref()
+                        .is_some_and(|actual| path_matches_any(actual, wanted))
+            })
+        })
+        .collect();
+    running.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(running)
 }
 
 pub fn check_running_vms_for_paths(paths: &[String], project_roots: &ProjectRoots) -> VmUsageCheck {

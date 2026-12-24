@@ -728,7 +728,10 @@ impl ManagerRunner {
         }
     }
 
-    pub async fn wake_pending_conversations_on_startup(&self) {
+    pub async fn wake_pending_conversations_on_startup(
+        &self,
+        session_mutex: &crate::session_mutex::SessionMutexContext,
+    ) {
         if self.shutdown.is_cancelled() {
             return;
         }
@@ -736,13 +739,52 @@ impl ManagerRunner {
         let pending =
             task::spawn_blocking(move || find_conversations_needing_startup_wake(&store)).await;
         match pending {
-            Ok(Ok(conv_ids)) if !conv_ids.is_empty() => {
+            Ok(Ok(conversations)) if !conversations.is_empty() => {
                 info!(
-                    count = conv_ids.len(),
-                    "waking manager conversations with unprocessed pending messages on startup"
+                    count = conversations.len(),
+                    "evaluating conversations with unprocessed pending messages on startup"
                 );
-                for conv_id in conv_ids {
-                    self.wake(conv_id);
+                for conversation in conversations {
+                    if conversation.checkout_pruned {
+                        warn!(
+                            conversation_id = conversation.id.as_i64(),
+                            "skipping startup wake for conversation with pruned checkout"
+                        );
+                        continue;
+                    }
+                    if conversation.kind == ConversationKind::Coding {
+                        let Some(project_id) = conversation.project_id.as_ref() else {
+                            warn!(
+                                conversation_id = conversation.id.as_i64(),
+                                "skipping startup wake for coding conversation without project_id"
+                            );
+                            continue;
+                        };
+                        let lifecycle_guard = session_mutex.project_lifecycle_lock.lock().await;
+                        match crate::session_mutex::enforce_coding_conversation_launch_guards(
+                            session_mutex,
+                            project_id,
+                            Some(conversation.id),
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                self.wake(conversation.id);
+                            }
+                            Err(err) => {
+                                warn!(
+                                    conversation_id = conversation.id.as_i64(),
+                                    project_id = %project_id,
+                                    code = err.error_code(),
+                                    message = err.message(),
+                                    "skipping startup wake for coding conversation blocked by session guards"
+                                );
+                            }
+                        }
+                        drop(lifecycle_guard);
+                    } else {
+                        self.wake(conversation.id);
+                    }
                 }
             }
             Ok(Ok(_)) => {}
@@ -4608,13 +4650,16 @@ fn is_fresh_handoff_trigger(
 
 fn find_conversations_needing_startup_wake(
     store: &SqliteStore,
-) -> Result<Vec<ConversationId>, StoreError> {
+) -> Result<Vec<Conversation>, StoreError> {
     let conversations = store.list_all_conversations()?;
     let mut to_wake = Vec::new();
     for conversation in conversations {
+        if conversation.checkout_pruned {
+            continue;
+        }
         let blocks = store.list_blocks(conversation.id)?;
         if conversation_needs_startup_wake(&conversation, &blocks) {
-            to_wake.push(conversation.id);
+            to_wake.push(conversation);
         }
     }
     Ok(to_wake)

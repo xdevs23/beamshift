@@ -374,4 +374,6 @@ pub trait LedgerStore: Send + Sync {
         expected_cursor: i64,
         new_cursor: i64,
     ) -> Result<bool, Self::Error>;
+
+    fn mark_conversation_checkout_pruned(&self, id: ConversationId) -> Result<bool, Self::Error>;
 }

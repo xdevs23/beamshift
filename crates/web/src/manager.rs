@@ -382,6 +382,7 @@ struct ResetTargets {
     command_error: RwSignal<Option<String>>,
     schedules_menu_open: RwSignal<bool>,
     worktree_menu_open: RwSignal<bool>,
+    branch_picker_open: RwSignal<bool>,
     pending_worktree: RwSignal<WorktreeChoice>,
     stop_vm_confirm_open: RwSignal<bool>,
     transfer_modal_conv_id: RwSignal<Option<i64>>,
@@ -420,6 +421,7 @@ struct ActionCtx {
     thread_epoch: RwSignal<u64>,
     schedules_menu_open: RwSignal<bool>,
     worktree_menu_open: RwSignal<bool>,
+    branch_picker_open: RwSignal<bool>,
     pending_worktree: RwSignal<WorktreeChoice>,
     updating_worktree_projects: RwSignal<HashMap<String, usize>>,
     updating_worktree: Memo<bool>,
@@ -872,6 +874,7 @@ impl ActionCtx {
             thread_epoch: parts.thread_epoch,
             schedules_menu_open: RwSignal::new(false),
             worktree_menu_open: RwSignal::new(false),
+            branch_picker_open: RwSignal::new(false),
             pending_worktree: RwSignal::new(parts.initial_worktree.clone()),
             updating_worktree_projects,
             updating_worktree,
@@ -928,6 +931,7 @@ impl ActionCtx {
             command_error: self.composer.command_error,
             schedules_menu_open: self.schedules_menu_open,
             worktree_menu_open: self.worktree_menu_open,
+            branch_picker_open: self.branch_picker_open,
             pending_worktree: self.pending_worktree,
             stop_vm_confirm_open: self.stop_vm_confirm_open,
             transfer_modal_conv_id: self.transfer_modal_conv_id,
@@ -1044,6 +1048,7 @@ impl ActionCtx {
     fn build_schedules_ctx(&self, schedules_rev: ReadSignal<u64>) -> SchedulesControlCtx {
         let schedules_menu_open = self.schedules_menu_open;
         let worktree_menu_open = self.worktree_menu_open;
+        let branch_picker_open = self.branch_picker_open;
         let stop_vm_confirm_open = self.stop_vm_confirm_open;
         let open_popover = self.composer.open_popover;
         SchedulesControlCtx {
@@ -1055,6 +1060,7 @@ impl ActionCtx {
             on_open_toggle: Callback::new(move |()| {
                 stop_vm_confirm_open.set(false);
                 worktree_menu_open.set(false);
+                branch_picker_open.set(false);
                 open_popover.set(ComposerPopover::None);
                 schedules_menu_open.update(|open| *open = !*open);
             }),
@@ -1191,7 +1197,7 @@ impl ActionCtx {
                     .is_some_and(|a| a.can_project_vm_use(&pid) || a.can_project_shell_local(&pid))
         });
         let session_mutex = RwSignal::new(beamshift_contracts::ProjectSessionMutexDto::default());
-        let branch_picker_open = RwSignal::new(false);
+        let branch_picker_open = self.branch_picker_open;
         let branches = RwSignal::new(Vec::<String>::new());
         let branches_loading = RwSignal::new(false);
         let branches_error = RwSignal::new(None::<String>);
@@ -1262,6 +1268,7 @@ impl ActionCtx {
                 if let Ok(dto) = api::fetch_project_session_mutex(&pid).await
                     && !session_mutex.is_disposed()
                     && mutex_seq.try_get_value() == Some(next_seq)
+                    && ctx.thread.project_id.get_untracked() == pid
                 {
                     session_mutex.set(dto);
                 }
@@ -1285,10 +1292,13 @@ impl ActionCtx {
         branches_error: RwSignal<Option<String>>,
     ) -> Callback<()> {
         let ctx = *self;
+        let fetch_seq = StoredValue::new(0_u64);
         Callback::new(move |()| {
             let will_open = !branch_picker_open.get_untracked();
             branch_picker_open.set(will_open);
             if !will_open {
+                let next_seq = fetch_seq.get_value().wrapping_add(1);
+                fetch_seq.set_value(next_seq);
                 return;
             }
             ctx.worktree_menu_open.set(false);
@@ -1298,11 +1308,18 @@ impl ActionCtx {
             if pid.is_empty() {
                 return;
             }
+            let next_seq = fetch_seq.get_value().wrapping_add(1);
+            fetch_seq.set_value(next_seq);
             branches_loading.set(true);
             branches_error.set(None);
             spawn_local(async move {
                 let branches_res = api::fetch_project_branches(&pid).await;
                 let mutex_res = api::fetch_project_session_mutex(&pid).await;
+                if fetch_seq.try_get_value() != Some(next_seq)
+                    || ctx.thread.project_id.get_untracked() != pid
+                {
+                    return;
+                }
                 if let Ok(dto) = mutex_res
                     && !session_mutex.is_disposed()
                 {
@@ -1354,12 +1371,17 @@ impl ActionCtx {
                             launching_branch.set(None);
                             branch_picker_open.set(false);
                         }
-                        sp.on_worktrees_changed.run(());
-                        ctx.set_local_refresh
-                            .update(|rev| *rev = rev.wrapping_add(1));
-                        ctx.show_toast
-                            .run((format!("Started Session #{conv_id} on {branch}"), false));
-                        ctx.build_select_conversation_callback().run(conv_id);
+                        if ctx.thread.project_id.get_untracked() == pid {
+                            sp.on_worktrees_changed.run(());
+                            ctx.set_local_refresh
+                                .update(|rev| *rev = rev.wrapping_add(1));
+                            ctx.show_toast
+                                .run((format!("Started Session #{conv_id} on {branch}"), false));
+                            ctx.build_select_conversation_callback().run(conv_id);
+                        } else {
+                            ctx.show_toast
+                                .run((format!("Started Session #{conv_id} on {branch}"), false));
+                        }
                     }
                     Err(err) => {
                         if !launching_branch.is_disposed() {
@@ -2082,6 +2104,7 @@ fn ChatSessionView(
             || ctx.composer.open_popover.get() != ComposerPopover::None
             || ctx.schedules_menu_open.get()
             || ctx.worktree_menu_open.get()
+            || ctx.branch_picker_open.get()
             || ctx.stop_vm_confirm_open.get()
     });
     let activity_ctx = ActivityViewerCtx {
@@ -2147,6 +2170,7 @@ fn ChatSessionView(
             class=stage_cls
             on:click=move |_| {
                 ctx.worktree_menu_open.set(false);
+                ctx.branch_picker_open.set(false);
                 dismiss_all_stage_popovers(
                     ctx.schedules_menu_open,
                     ctx.stop_vm_confirm_open,
@@ -2949,6 +2973,7 @@ fn setup_project_reset_and_launch(
             targets.command_error.set(None);
             targets.schedules_menu_open.set(false);
             targets.worktree_menu_open.set(false);
+            targets.branch_picker_open.set(false);
             targets.stop_vm_confirm_open.set(false);
             targets.transfer_modal_conv_id.set(None);
             targets.inspected_subagent_id.set(None);
@@ -4131,6 +4156,7 @@ impl ActionCtx {
 
         let schedules_menu_open = self.schedules_menu_open;
         let worktree_menu_open = self.worktree_menu_open;
+        let branch_picker_open = self.branch_picker_open;
         let stop_vm_confirm_open = self.stop_vm_confirm_open;
 
         ComposerActions {
@@ -4143,6 +4169,7 @@ impl ActionCtx {
             composer_blur: self.build_composer_blur_callback(dictation),
             close_stage_popovers: Callback::new(move |()| {
                 worktree_menu_open.set(false);
+                branch_picker_open.set(false);
                 close_stage_popovers(schedules_menu_open, stop_vm_confirm_open);
             }),
             show_toast: self.show_toast,
@@ -5833,6 +5860,7 @@ fn dispatch_message_from_composer(
     });
     ctx.composer.open_popover.set(ComposerPopover::None);
     ctx.worktree_menu_open.set(false);
+    ctx.branch_picker_open.set(false);
     spawn_local(async move {
         let (mut req, materialized_conv, outcome) = dispatch_conversation_send(
             &ctx,
@@ -5908,6 +5936,7 @@ fn dispatch_slash_command_from_composer(
     });
     ctx.composer.open_popover.set(ComposerPopover::None);
     ctx.worktree_menu_open.set(false);
+    ctx.branch_picker_open.set(false);
     spawn_local(async move {
         let (mut req, materialized_conv, outcome) = dispatch_slash_command_send(
             &ctx,
@@ -7729,6 +7758,7 @@ mod tests {
             is_running: false,
             worktree_id: None,
             worktree_branch: None,
+            checkout_pruned: false,
             task_id: None,
             task_key: None,
             imported_origin: None,

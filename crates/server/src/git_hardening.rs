@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tracing::warn;
+
+pub(crate) const OFFLINE_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const NETWORK_GIT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const CONFIG_INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MAX_CONFIG_LIST_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_REPO_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_STDERR_BYTES: usize = 512 * 1024;
+
+const MAX_POINTER_FILE_BYTES: u64 = 4096;
+const POST_KILL_STDERR_GRACE: Duration = Duration::from_millis(50);
+const CHILD_WAIT_POLL_STEP: Duration = Duration::from_millis(10);
+
+const FIXED_BASE_OVERRIDES: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("core.untrackedCache", "false"),
+    ("core.askPass", ""),
+    ("core.pager", "cat"),
+    ("core.editor", "false"),
+    ("core.alternateRefsCommand", ""),
+    ("core.gitProxy", ""),
+    ("diff.external", ""),
+    ("protocol.ext.allow", "never"),
+    ("credential.interactive", "never"),
+    ("gpg.program", ""),
+    ("uploadpack.packObjectsHook", ""),
+];
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ConfigInspectTarget<'a> {
+    None,
+    GitDir(&'a Path),
+    WorkTreeDir(&'a Path),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum HardeningProfile<'a> {
+    Offline,
+    Network {
+        allow_protocols: &'a str,
+        inherit_global_config: bool,
+    },
+}
+
+pub(crate) struct CapturedGitOutput {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout_truncated: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum HardenedGitExecError {
+    UnsafeConfigFile { path: PathBuf },
+    ConfigInspectFailed { status: Option<i32>, stderr: String },
+    DubiousOwnership,
+    OutputTooLarge,
+    TimedOut { timeout: Duration },
+    Spawn(io::Error),
+    ReadOutput(io::Error),
+}
+
+struct StdoutCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+struct StderrCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+enum PipeEvent {
+    Stdout(io::Result<StdoutCapture>),
+    Stderr(io::Result<StderrCapture>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GitExecLimits {
+    pub(crate) max_stdout_bytes: usize,
+    pub(crate) max_stderr_bytes: usize,
+    pub(crate) allow_stdout_truncation: bool,
+    pub(crate) timeout: Duration,
+}
+
+pub(crate) fn is_dubious_ownership_stderr(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("dubious ownership")
+}
+
+pub(crate) fn run_hardened_git_command(
+    target: ConfigInspectTarget<'_>,
+    profile: HardeningProfile<'_>,
+    extra_overrides: &[(&str, &str)],
+    limits: GitExecLimits,
+    configure: impl FnOnce(&mut Command) -> &mut Command,
+) -> Result<CapturedGitOutput, HardenedGitExecError> {
+    let inspect_timeout = limits.timeout.min(CONFIG_INSPECT_TIMEOUT);
+    let dynamic_overrides = inspect_neutralization_overrides(target, inspect_timeout)?;
+
+    let mut overrides: Vec<(String, String)> = Vec::with_capacity(
+        FIXED_BASE_OVERRIDES.len() + extra_overrides.len() + dynamic_overrides.len() + 2,
+    );
+    for &(key, value) in FIXED_BASE_OVERRIDES {
+        overrides.push((key.to_owned(), value.to_owned()));
+    }
+    match profile {
+        HardeningProfile::Offline => {
+            overrides.push((String::from("credential.helper"), String::new()));
+            overrides.push((String::from("core.sshCommand"), String::from("/bin/false")));
+        }
+        HardeningProfile::Network {
+            inherit_global_config: false,
+            ..
+        } => {
+            overrides.push((String::from("credential.helper"), String::new()));
+        }
+        HardeningProfile::Network {
+            inherit_global_config: true,
+            ..
+        } => {}
+    }
+    for &(key, value) in extra_overrides {
+        overrides.push((key.to_owned(), value.to_owned()));
+    }
+    overrides.extend(dynamic_overrides);
+
+    let mut cmd = Command::new("git");
+    let prepared = cmd
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .stdin(Stdio::null());
+
+    let prepared = match profile {
+        HardeningProfile::Offline => prepared
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_PAGER", "cat"),
+        HardeningProfile::Network {
+            allow_protocols,
+            inherit_global_config,
+        } => {
+            let prepared = prepared.env("GIT_ALLOW_PROTOCOL", allow_protocols);
+            if inherit_global_config {
+                prepared
+            } else {
+                prepared
+                    .env("GIT_OPTIONAL_LOCKS", "0")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            }
+        }
+    };
+
+    let prepared = overrides.iter().enumerate().fold(
+        prepared.env("GIT_CONFIG_COUNT", overrides.len().to_string()),
+        |builder, (idx, (key, value))| {
+            builder
+                .env(format!("GIT_CONFIG_KEY_{idx}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{idx}"), value)
+        },
+    );
+
+    let prepared = configure(prepared);
+    run_command_with_timeout_raw(
+        prepared,
+        limits.max_stdout_bytes,
+        limits.max_stderr_bytes,
+        limits.allow_stdout_truncation,
+        limits.timeout,
+    )
+}
+
+fn inspect_neutralization_overrides(
+    target: ConfigInspectTarget<'_>,
+    timeout: Duration,
+) -> Result<Vec<(String, String)>, HardenedGitExecError> {
+    if matches!(target, ConfigInspectTarget::None) {
+        return Ok(Vec::new());
+    }
+    validate_config_files(target)?;
+
+    let mut cmd = Command::new("git");
+    let prepared = cmd
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .stdin(Stdio::null());
+
+    let prepared = match target {
+        ConfigInspectTarget::None => return Ok(Vec::new()),
+        ConfigInspectTarget::GitDir(git_dir) => prepared.arg("--git-dir").arg(git_dir),
+        ConfigInspectTarget::WorkTreeDir(repo_dir) => prepared.current_dir(repo_dir),
+    };
+    let prepared = prepared.args(["config", "--includes", "--list", "--null"]);
+
+    let output = run_command_with_timeout_raw(
+        prepared,
+        MAX_CONFIG_LIST_BYTES,
+        MAX_STDERR_BYTES,
+        false,
+        timeout,
+    )?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if output.status.code() == Some(128) && is_dubious_ownership_stderr(&stderr) {
+            return Err(HardenedGitExecError::DubiousOwnership);
+        }
+        return Err(HardenedGitExecError::ConfigInspectFailed {
+            status: output.status.code(),
+            stderr,
+        });
+    }
+
+    parse_config_list_neutralizations(&output.stdout)
+}
+
+pub(crate) fn parse_config_list_neutralizations(
+    raw_null_list: &[u8],
+) -> Result<Vec<(String, String)>, HardenedGitExecError> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut overrides: Vec<(String, String)> = Vec::new();
+
+    for entry in raw_null_list.split(|&byte| byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let key_bytes = match entry.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => &entry[..pos],
+            None => entry,
+        };
+        let key = std::str::from_utf8(key_bytes).map_err(|_| {
+            HardenedGitExecError::ConfigInspectFailed {
+                status: None,
+                stderr: String::from("git config key is not valid UTF-8"),
+            }
+        })?;
+        if let Some(replacement) = neutralization_value_for_key(key)
+            && seen.insert(key.to_owned())
+        {
+            overrides.push((key.to_owned(), replacement.to_owned()));
+        }
+    }
+
+    Ok(overrides)
+}
+
+fn neutralization_value_for_key(key: &str) -> Option<&'static str> {
+    let (section, rest) = key.split_once('.')?;
+    let (subsection, var) = match rest.rsplit_once('.') {
+        Some((sub, variable)) => (Some(sub), variable),
+        None => (None, rest),
+    };
+
+    if section.eq_ignore_ascii_case("filter") && subsection.is_some() {
+        if var.eq_ignore_ascii_case("smudge")
+            || var.eq_ignore_ascii_case("clean")
+            || var.eq_ignore_ascii_case("process")
+        {
+            return Some("");
+        }
+        if var.eq_ignore_ascii_case("required") {
+            return Some("false");
+        }
+    } else if section.eq_ignore_ascii_case("diff") && subsection.is_some() {
+        if var.eq_ignore_ascii_case("textconv") || var.eq_ignore_ascii_case("command") {
+            return Some("");
+        }
+    } else if section.eq_ignore_ascii_case("merge") && subsection.is_some() {
+        if var.eq_ignore_ascii_case("driver") {
+            return Some("");
+        }
+    } else if section.eq_ignore_ascii_case("remote") && subsection.is_some() {
+        if var.eq_ignore_ascii_case("uploadpack")
+            || var.eq_ignore_ascii_case("receivepack")
+            || var.eq_ignore_ascii_case("proxy")
+        {
+            return Some("");
+        }
+    } else if section.eq_ignore_ascii_case("credential") {
+        if var.eq_ignore_ascii_case("helper") {
+            return Some("");
+        }
+    } else if section.eq_ignore_ascii_case("gpg") {
+        if var.eq_ignore_ascii_case("program") {
+            return Some("");
+        }
+    } else if section.eq_ignore_ascii_case("alias")
+        || (section.eq_ignore_ascii_case("uploadpack")
+            && var.eq_ignore_ascii_case("packobjectshook"))
+    {
+        return Some("");
+    }
+
+    None
+}
+
+fn validate_config_files(target: ConfigInspectTarget<'_>) -> Result<(), HardenedGitExecError> {
+    match target {
+        ConfigInspectTarget::None => Ok(()),
+        ConfigInspectTarget::GitDir(git_dir) => validate_git_dir_config_files(git_dir),
+        ConfigInspectTarget::WorkTreeDir(repo_dir) => {
+            let dot_git = repo_dir.join(".git");
+            match fs::symlink_metadata(&dot_git) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(HardenedGitExecError::UnsafeConfigFile { path: dot_git }),
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(HardenedGitExecError::UnsafeConfigFile { path: dot_git });
+                    }
+                    if meta.is_dir() {
+                        validate_git_dir_config_files(&dot_git)
+                    } else if meta.file_type().is_file() {
+                        let pointer = read_bounded_text_file(&dot_git)?;
+                        let Some(raw_target) = pointer
+                            .lines()
+                            .next()
+                            .and_then(|line| line.strip_prefix("gitdir:"))
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                        else {
+                            return Ok(());
+                        };
+                        let resolved = resolve_relative_path(repo_dir, Path::new(raw_target));
+                        validate_git_dir_config_files(&resolved)
+                    } else {
+                        Err(HardenedGitExecError::UnsafeConfigFile { path: dot_git })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_git_dir_config_files(git_dir: &Path) -> Result<(), HardenedGitExecError> {
+    check_optional_regular_file(&git_dir.join("config"))?;
+    check_optional_regular_file(&git_dir.join("config.worktree"))?;
+
+    let commondir_file = git_dir.join("commondir");
+    match fs::symlink_metadata(&commondir_file) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(HardenedGitExecError::UnsafeConfigFile {
+            path: commondir_file,
+        }),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(HardenedGitExecError::UnsafeConfigFile {
+                    path: commondir_file,
+                });
+            }
+            let raw_common = read_bounded_text_file(&commondir_file)?;
+            let trimmed = raw_common.trim();
+            if !trimmed.is_empty() {
+                let common_dir = resolve_relative_path(git_dir, Path::new(trimmed));
+                check_optional_regular_file(&common_dir.join("config"))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_optional_regular_file(path: &Path) -> Result<(), HardenedGitExecError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(HardenedGitExecError::UnsafeConfigFile {
+                    path: path.to_path_buf(),
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(HardenedGitExecError::UnsafeConfigFile {
+            path: path.to_path_buf(),
+        }),
+    }
+}
+
+fn read_bounded_text_file(path: &Path) -> Result<String, HardenedGitExecError> {
+    let file = File::open(path).map_err(|_| HardenedGitExecError::UnsafeConfigFile {
+        path: path.to_path_buf(),
+    })?;
+    let mut buf = Vec::new();
+    let bytes_read = file
+        .take(MAX_POINTER_FILE_BYTES)
+        .read_to_end(&mut buf)
+        .map_err(|_| HardenedGitExecError::UnsafeConfigFile {
+            path: path.to_path_buf(),
+        })?;
+    if bytes_read == 0 {
+        return Ok(String::new());
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn resolve_relative_path(base: &Path, candidate: &Path) -> PathBuf {
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base.join(candidate)
+    }
+}
+
+fn read_stdout_capped(mut stdout: impl Read, max_bytes: usize) -> io::Result<StdoutCapture> {
+    let mut bytes = Vec::new();
+    let max_read = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let read_len = stdout.by_ref().take(max_read).read_to_end(&mut bytes)?;
+    let truncated = read_len > max_bytes;
+    if truncated {
+        bytes.truncate(max_bytes);
+    }
+    Ok(StdoutCapture { bytes, truncated })
+}
+
+fn read_stderr_capped_and_drain(
+    mut stderr: impl Read,
+    max_bytes: usize,
+) -> io::Result<StderrCapture> {
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let read_len = stderr.by_ref().take(limit).read_to_end(&mut bytes)?;
+    if read_len > max_bytes {
+        bytes.truncate(max_bytes);
+    }
+    let drained = io::copy(&mut stderr, &mut io::sink())?;
+    Ok(StderrCapture {
+        bytes,
+        truncated: drained > 0,
+    })
+}
+
+fn kill_and_reap(child: &mut Child) -> io::Result<ExitStatus> {
+    if let Err(err) = child.kill()
+        && err.kind() != io::ErrorKind::InvalidInput
+    {
+        warn!(%err, "failed to terminate git process");
+    }
+    child.wait()
+}
+
+fn kill_and_reap_best_effort(child: &mut Child) {
+    if let Err(err) = kill_and_reap(child) {
+        warn!(%err, "failed to reap terminated git process");
+    }
+}
+
+fn collect_stderr_after_kill(rx: &Receiver<PipeEvent>, existing: Option<StderrCapture>) -> Vec<u8> {
+    if let Some(capture) = existing {
+        return capture.bytes;
+    }
+    match rx.recv_timeout(POST_KILL_STDERR_GRACE) {
+        Ok(PipeEvent::Stderr(Ok(capture))) => capture.bytes,
+        Ok(PipeEvent::Stdout(_) | PipeEvent::Stderr(Err(_)))
+        | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => Vec::new(),
+    }
+}
+
+fn wait_child_with_deadline(
+    child: &mut Child,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<ExitStatus, HardenedGitExecError> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    kill_and_reap_best_effort(child);
+                    return Err(HardenedGitExecError::TimedOut { timeout });
+                }
+                thread::sleep(remaining.min(CHILD_WAIT_POLL_STEP));
+            }
+            Err(source) => {
+                kill_and_reap_best_effort(child);
+                return Err(HardenedGitExecError::ReadOutput(source));
+            }
+        }
+    }
+}
+
+pub(crate) fn run_command_with_timeout_raw(
+    cmd: &mut Command,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    allow_stdout_truncation: bool,
+    timeout: Duration,
+) -> Result<CapturedGitOutput, HardenedGitExecError> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(HardenedGitExecError::Spawn)?;
+
+    let deadline = Instant::now() + timeout;
+    let (tx, rx) = mpsc::channel::<PipeEvent>();
+
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        let sender = tx.clone();
+        thread::spawn(move || {
+            let result = read_stdout_capped(stdout, max_stdout_bytes);
+            if sender.send(PipeEvent::Stdout(result)).is_err() {}
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        let sender = tx.clone();
+        thread::spawn(move || {
+            let result = read_stderr_capped_and_drain(stderr, max_stderr_bytes);
+            if sender.send(PipeEvent::Stderr(result)).is_err() {}
+        })
+    });
+    drop(tx);
+
+    let mut stdout_capture = stdout_handle.is_none().then_some(StdoutCapture {
+        bytes: Vec::new(),
+        truncated: false,
+    });
+    let mut stderr_capture = stderr_handle.is_none().then_some(StderrCapture {
+        bytes: Vec::new(),
+        truncated: false,
+    });
+
+    while stdout_capture.is_none() || stderr_capture.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            kill_and_reap_best_effort(&mut child);
+            return Err(HardenedGitExecError::TimedOut { timeout });
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(PipeEvent::Stdout(Ok(capture))) => {
+                let truncated = capture.truncated;
+                stdout_capture = Some(capture);
+                if truncated {
+                    let status =
+                        kill_and_reap(&mut child).map_err(HardenedGitExecError::ReadOutput)?;
+                    if !allow_stdout_truncation {
+                        return Err(HardenedGitExecError::OutputTooLarge);
+                    }
+                    let stderr_bytes = collect_stderr_after_kill(&rx, stderr_capture);
+                    let stdout_bytes = stdout_capture.map_or_else(Vec::new, |item| item.bytes);
+                    return Ok(CapturedGitOutput {
+                        stdout: stdout_bytes,
+                        stderr: stderr_bytes,
+                        status,
+                        stdout_truncated: true,
+                    });
+                }
+            }
+            Ok(PipeEvent::Stdout(Err(source)) | PipeEvent::Stderr(Err(source))) => {
+                kill_and_reap_best_effort(&mut child);
+                return Err(HardenedGitExecError::ReadOutput(source));
+            }
+            Ok(PipeEvent::Stderr(Ok(capture))) => {
+                if capture.truncated {
+                    warn!("git stderr exceeded retained cap and was drained");
+                }
+                stderr_capture = Some(capture);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                kill_and_reap_best_effort(&mut child);
+                return Err(HardenedGitExecError::TimedOut { timeout });
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                kill_and_reap_best_effort(&mut child);
+                return Err(HardenedGitExecError::ReadOutput(io::Error::other(
+                    "git output reader terminated unexpectedly",
+                )));
+            }
+        }
+    }
+
+    let status = wait_child_with_deadline(&mut child, deadline, timeout)?;
+
+    if let Some(handle) = stdout_handle
+        && handle.join().is_err()
+    {
+        warn!("git stdout reader thread panicked");
+    }
+    if let Some(handle) = stderr_handle
+        && handle.join().is_err()
+    {
+        warn!("git stderr reader thread panicked");
+    }
+
+    let stdout_bytes = stdout_capture.map_or_else(Vec::new, |item| item.bytes);
+    let stderr_bytes = stderr_capture.map_or_else(Vec::new, |item| item.bytes);
+
+    Ok(CapturedGitOutput {
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+        status,
+        stdout_truncated: false,
+    })
+}

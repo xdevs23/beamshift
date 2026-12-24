@@ -38,6 +38,7 @@ mod error;
 mod file_share;
 mod files_api;
 mod fs_browse;
+mod git_hardening;
 mod git_repos;
 mod guest_credentials;
 mod handoff_coordinator;
@@ -1249,6 +1250,70 @@ type InitializedRuntime = (
     Arc<Mutex<Option<task::JoinHandle<()>>>>,
 );
 
+struct RuntimeTaskInputs {
+    daemon_event_relay: task::JoinHandle<()>,
+    inherited_opening_release: Option<task::JoinHandle<()>>,
+    tabs_changed: DeferSignal,
+    manager_tasks: ManagerBackgroundTasks,
+    vm_bridge_listener: Option<VmBridgeListener>,
+    component_rollouts: Arc<ComponentRolloutCoordinator>,
+    background_stop: CancellationToken,
+    shutdown_watcher: task::JoinHandle<()>,
+    host_command_tasks: TaskTracker,
+}
+
+type FinalizedRuntimeTasks = (
+    BackgroundTasks,
+    Option<TcpListenerHandoff>,
+    Arc<Mutex<Option<task::JoinHandle<()>>>>,
+);
+
+fn finalize_runtime_tasks(
+    context: &Arc<ServerContext>,
+    inputs: RuntimeTaskInputs,
+) -> FinalizedRuntimeTasks {
+    let hostdo_deny_handle = Arc::new(Mutex::new(Some(inputs.manager_tasks.hostdo_deny)));
+    let (tasks, vm_bridge_handoff) = start_background_tasks(
+        context,
+        BackgroundTaskInputs {
+            daemon_event_relay: inputs.daemon_event_relay,
+            inherited_opening_release: inputs.inherited_opening_release,
+            tabs_changed: inputs.tabs_changed,
+            manager_pressure_evictor: inputs.manager_tasks.pressure_evictor,
+            manager_runner_loop: inputs.manager_tasks.runner_loop,
+            manager_startup_recovery: inputs.manager_tasks.startup_recovery,
+            vm_bridge_listener: inputs.vm_bridge_listener,
+            component_rollouts: inputs.component_rollouts,
+            background_stop: inputs.background_stop,
+            shutdown_watcher: inputs.shutdown_watcher,
+            host_command_tasks: inputs.host_command_tasks,
+        },
+    );
+    (tasks, vm_bridge_handoff, hostdo_deny_handle)
+}
+
+struct SharedRuntimeCoordinators {
+    host_command_tasks: TaskTracker,
+    dashboard: Arc<DashboardHub>,
+    schedule_notify: Arc<Notify>,
+    board_notify: Arc<Notify>,
+    project_lifecycle_lock: Arc<Mutex<()>>,
+}
+
+impl SharedRuntimeCoordinators {
+    fn start(background_stop: &CancellationToken) -> Self {
+        let dashboard = Arc::new(DashboardHub::new());
+        dashboard.start_background_vitals(background_stop);
+        Self {
+            host_command_tasks: TaskTracker::new(),
+            dashboard,
+            schedule_notify: Arc::new(Notify::new()),
+            board_notify: Arc::new(Notify::new()),
+            project_lifecycle_lock: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
 async fn initialize_runtime(
     inputs: StartupRuntimeInputs,
 ) -> Result<Option<InitializedRuntime>, ServerError> {
@@ -1278,11 +1343,7 @@ async fn initialize_runtime(
         inherited_opening_scratch_dirs: inputs.inherited_opening_scratch_dirs,
     })
     .await?;
-    let host_command_tasks = TaskTracker::new();
-    let dashboard = Arc::new(DashboardHub::new());
-    dashboard.start_background_vitals(&inputs.background_stop);
-    let schedule_notify = Arc::new(Notify::new());
-    let board_notify = Arc::new(Notify::new());
+    let coords = SharedRuntimeCoordinators::start(&inputs.background_stop);
     let Some((manager_runtime, daemon_event_relay, inherited_opening_release, shutdown_watcher)) =
         init_manager_or_cleanup(
             ManagerStartupInputs {
@@ -1290,11 +1351,13 @@ async fn initialize_runtime(
                 toolchain: inputs.paths.toolchain,
                 store: &inputs.store,
                 harnesses: &inputs.harnesses,
+                daemon: &connected.daemon,
+                project_lifecycle_lock: &coords.project_lifecycle_lock,
                 bus: &inputs.bus,
                 brokers: &inputs.brokers,
-                dashboard: &dashboard,
-                schedule_notify: &schedule_notify,
-                board_notify: &board_notify,
+                dashboard: &coords.dashboard,
+                schedule_notify: &coords.schedule_notify,
+                board_notify: &coords.board_notify,
                 shutdown: &inputs.background_stop,
                 shutdown_runner: &inputs.shutdown_runner,
                 daemon_manager_vms: &daemon_manager_vms,
@@ -1315,33 +1378,31 @@ async fn initialize_runtime(
             store: inputs.store,
             harnesses: inputs.harnesses,
             connected,
-            host_command_tasks: host_command_tasks.clone(),
+            project_lifecycle_lock: coords.project_lifecycle_lock,
+            host_command_tasks: coords.host_command_tasks.clone(),
             bus: inputs.bus,
-            schedule_notify,
-            board_notify,
+            schedule_notify: coords.schedule_notify,
+            board_notify: coords.board_notify,
             brokers: inputs.brokers,
             manager_runtime,
-            dashboard,
+            dashboard: coords.dashboard,
             tls_enabled: inputs.tls_enabled,
             boot_id,
             handoff_notice: inputs.handoff_notice,
             shutdown: inputs.shutdown,
         });
-    let hostdo_deny_handle = Arc::new(Mutex::new(Some(manager_tasks.hostdo_deny)));
-    let (tasks, vm_bridge_handoff) = start_background_tasks(
+    let (tasks, vm_bridge_handoff, hostdo_deny_handle) = finalize_runtime_tasks(
         &context,
-        BackgroundTaskInputs {
+        RuntimeTaskInputs {
             daemon_event_relay,
             inherited_opening_release,
             tabs_changed: inputs.tabs_changed,
-            manager_pressure_evictor: manager_tasks.pressure_evictor,
-            manager_runner_loop: manager_tasks.runner_loop,
-            manager_startup_recovery: manager_tasks.startup_recovery,
+            manager_tasks,
             vm_bridge_listener,
             component_rollouts: inputs.component_rollouts,
             background_stop: inputs.background_stop,
             shutdown_watcher,
-            host_command_tasks,
+            host_command_tasks: coords.host_command_tasks,
         },
     );
     Ok(Some((
@@ -1358,6 +1419,7 @@ struct ServerContextBuildInputs {
     store: Arc<SqliteStore>,
     harnesses: Arc<HarnessPolicy>,
     connected: ConnectedDaemonState,
+    project_lifecycle_lock: Arc<Mutex<()>>,
     host_command_tasks: TaskTracker,
     bus: Arc<ChangeHub>,
     schedule_notify: Arc<Notify>,
@@ -1390,7 +1452,7 @@ fn build_server_context(
         harnesses: inputs.harnesses,
         daemon: inputs.connected.daemon,
         vm_attach_lock: Arc::new(Mutex::new(())),
-        project_lifecycle_lock: Arc::new(Mutex::new(())),
+        project_lifecycle_lock: inputs.project_lifecycle_lock,
         git_sync_locks: Arc::new(session_git::SessionGitSyncLocks::default()),
         host_command_conclusions: inputs.connected.host_command_conclusions,
         host_command_tasks: inputs.host_command_tasks,
@@ -1556,6 +1618,8 @@ struct ManagerStartupInputs<'a> {
     toolchain: VmToolchain,
     store: &'a Arc<SqliteStore>,
     harnesses: &'a Arc<HarnessPolicy>,
+    daemon: &'a Arc<DaemonClient>,
+    project_lifecycle_lock: &'a Arc<Mutex<()>>,
     bus: &'a Arc<ChangeHub>,
     brokers: &'a VmBrokers,
     dashboard: &'a Arc<DashboardHub>,
@@ -1751,6 +1815,8 @@ fn start_manager_runtime(
         toolchain,
         store,
         harnesses,
+        daemon,
+        project_lifecycle_lock,
         bus,
         brokers,
         dashboard,
@@ -1800,22 +1866,52 @@ fn start_manager_runtime(
         debug!("shutdown manager runner hook was already initialized");
     }
     wire_dead_adopted_vm_listener(&pool, &runner, &subagents);
-    let title_deriver = Arc::new(AgentdTitleDeriver::new(
-        Arc::clone(store),
-        Arc::clone(&brokers.agentd),
-        Arc::clone(&pool),
-        Arc::clone(&runner),
-    ));
-    let title_generator = TitleGenerator::new(TitleGeneratorConfig {
-        store: Arc::clone(store),
-        harnesses: Arc::clone(harnesses),
-        bus: Arc::clone(bus),
-        deriver: title_deriver,
-        shutdown: shutdown.clone(),
-    });
+    let title_generator = build_manager_title_generator(
+        store,
+        harnesses,
+        bus,
+        &brokers.agentd,
+        &pool,
+        &runner,
+        shutdown,
+    );
     if shutdown.is_cancelled() {
         return Ok(None);
     }
+    let tasks = spawn_manager_background_tasks(
+        &pool,
+        &runner,
+        &subagents,
+        wake_rx,
+        build_startup_mutex_context(
+            store,
+            &runner,
+            &pool,
+            daemon,
+            &brokers.mcp_auth,
+            project_lifecycle_lock,
+        ),
+        shutdown,
+        handoff_started_at_ms,
+    )?;
+    Ok(Some(ManagerRuntime {
+        pool,
+        runner,
+        subagents,
+        title_generator,
+        tasks,
+    }))
+}
+
+fn spawn_manager_background_tasks(
+    pool: &Arc<ManagerVmPool>,
+    runner: &Arc<ManagerRunner>,
+    subagents: &Arc<SubagentManager>,
+    wake_rx: tokio::sync::mpsc::UnboundedReceiver<beamshift_core::ledger::ConversationId>,
+    startup_mutex_ctx: session_mutex::SessionMutexContext,
+    shutdown: &CancellationToken,
+    handoff_started_at_ms: Option<i64>,
+) -> Result<ManagerBackgroundTasks, ServerError> {
     let hostdo_deny = pool
         .spawn_hostdo_deny_socket()
         .map_err(ServerError::ManagerVm)?;
@@ -1823,31 +1919,69 @@ fn start_manager_runtime(
     let (startup_ready_tx, startup_ready_rx) = oneshot::channel();
     let runner_loop = runner.spawn_loop(wake_rx, Some(startup_ready_rx));
     let startup_recovery = spawn_manager_startup_recovery(
-        Arc::clone(&pool),
-        Arc::clone(&runner),
-        Arc::clone(&subagents),
+        Arc::clone(pool),
+        Arc::clone(runner),
+        Arc::clone(subagents),
+        startup_mutex_ctx,
         shutdown.clone(),
         handoff_started_at_ms,
         startup_ready_tx,
     );
-    Ok(Some(ManagerRuntime {
-        pool,
-        runner,
-        subagents,
-        title_generator,
-        tasks: ManagerBackgroundTasks {
-            hostdo_deny,
-            pressure_evictor,
-            runner_loop,
-            startup_recovery,
-        },
-    }))
+    Ok(ManagerBackgroundTasks {
+        hostdo_deny,
+        pressure_evictor,
+        runner_loop,
+        startup_recovery,
+    })
+}
+
+fn build_manager_title_generator(
+    store: &Arc<SqliteStore>,
+    harnesses: &Arc<HarnessPolicy>,
+    bus: &Arc<ChangeHub>,
+    agentd: &Arc<AgentdBroker>,
+    pool: &Arc<ManagerVmPool>,
+    runner: &Arc<ManagerRunner>,
+    shutdown: &CancellationToken,
+) -> Arc<TitleGenerator> {
+    let title_deriver = Arc::new(AgentdTitleDeriver::new(
+        Arc::clone(store),
+        Arc::clone(agentd),
+        Arc::clone(pool),
+        Arc::clone(runner),
+    ));
+    TitleGenerator::new(TitleGeneratorConfig {
+        store: Arc::clone(store),
+        harnesses: Arc::clone(harnesses),
+        bus: Arc::clone(bus),
+        deriver: title_deriver,
+        shutdown: shutdown.clone(),
+    })
+}
+
+fn build_startup_mutex_context(
+    store: &Arc<SqliteStore>,
+    runner: &Arc<ManagerRunner>,
+    pool: &Arc<ManagerVmPool>,
+    daemon: &Arc<DaemonClient>,
+    mcp_auth: &Arc<McpTokenBroker>,
+    project_lifecycle_lock: &Arc<Mutex<()>>,
+) -> session_mutex::SessionMutexContext {
+    session_mutex::SessionMutexContext {
+        store: Arc::clone(store),
+        manager_runner: Arc::clone(runner),
+        manager_vms: Arc::clone(pool),
+        daemon: Arc::clone(daemon),
+        mcp_auth: Arc::clone(mcp_auth),
+        project_lifecycle_lock: Arc::clone(project_lifecycle_lock),
+    }
 }
 
 fn spawn_manager_startup_recovery(
     pool: Arc<ManagerVmPool>,
     runner: Arc<ManagerRunner>,
     subagents: Arc<SubagentManager>,
+    session_mutex: session_mutex::SessionMutexContext,
     shutdown: CancellationToken,
     handoff_started_at_ms: Option<i64>,
     startup_ready_tx: oneshot::Sender<()>,
@@ -1865,7 +1999,9 @@ fn spawn_manager_startup_recovery(
             return;
         }
         runner.unlatch();
-        runner.wake_pending_conversations_on_startup().await;
+        runner
+            .wake_pending_conversations_on_startup(&session_mutex)
+            .await;
         if startup_ready_tx.send(()).is_err() {
             debug!("manager runner loop stopped before startup recovery completed");
         }
@@ -1874,7 +2010,9 @@ fn spawn_manager_startup_recovery(
                 () = shutdown.cancelled() => return,
                 () = tokio::time::sleep(HANDOFF_DRAIN_GRACE) => {}
             }
-            runner.wake_pending_conversations_on_startup().await;
+            runner
+                .wake_pending_conversations_on_startup(&session_mutex)
+                .await;
         }
     })
 }

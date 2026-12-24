@@ -1343,33 +1343,16 @@ async fn resolve_session_create_worktree(
 
     match project.source_kind {
         ProjectSourceKind::ManagedGit => {
-            let targets_isolated = create_worktree
+            if create_worktree
                 || branch
                     .as_deref()
                     .is_some_and(|value| !value.trim().is_empty())
-                || match worktree_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                {
-                    Some(raw_wt_id) => {
-                        let wt_id = WorktreeId::new(raw_wt_id);
-                        run_storage(&context.store, move |store| {
-                            store
-                                .get_worktree(&wt_id)
-                                .map_err(|err| ManagerApiError::from_store(&err))
-                        })
-                        .await?
-                        .is_some_and(|wt| !wt.is_primary)
-                    }
-                    None => false,
-                };
-            if targets_isolated {
+            {
                 session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
                     .await
                     .map_err(ManagerApiError::Worktree)?;
             }
-            worktrees_api::resolve_or_create_for_session(
+            let session_wt = worktrees_api::resolve_or_create_for_session(
                 context,
                 project,
                 worktree_id,
@@ -1378,8 +1361,22 @@ async fn resolve_session_create_worktree(
                 lifecycle_guard,
             )
             .await
-            .map(Some)
-            .map_err(ManagerApiError::Worktree)
+            .map_err(ManagerApiError::Worktree)?;
+            if !session_wt.worktree.is_primary
+                && let Err(err) = session_mutex::enforce_session_mutex(
+                    context,
+                    project,
+                    SessionLaunchKind::Managed,
+                )
+                .await
+            {
+                if let Some(rollback) = session_wt.rollback {
+                    worktrees_api::rollback_created_session_worktree(context, project, rollback)
+                        .await;
+                }
+                return Err(ManagerApiError::Worktree(err));
+            }
+            Ok(Some(session_wt))
         }
         ProjectSourceKind::Local => {
             if !has_wt_opt {
@@ -1904,22 +1901,20 @@ async fn enforce_coding_conversation_mutex_for_target(
     project_id: &ProjectId,
     conversation_id: Option<i64>,
 ) -> Result<(), ManagerApiError> {
-    let worktree_id = match conversation_id {
-        Some(raw_cid) => {
-            let pid_lookup = project_id.clone();
-            let cid = ConversationId::new(raw_cid);
-            let conv = run_storage(&context.store, move |store| {
-                load_project_conversation_by_kind(store, &pid_lookup, ConversationKind::Coding, cid)
-            })
-            .await?;
-            conv.worktree_id
-        }
-        None => None,
-    };
-    session_mutex::enforce_coding_conversation_mutex_by_id(
-        context,
+    if let Some(raw_cid) = conversation_id {
+        let pid_lookup = project_id.clone();
+        let cid = ConversationId::new(raw_cid);
+        let conv = run_storage(&context.store, move |store| {
+            load_project_conversation_by_kind(store, &pid_lookup, ConversationKind::Coding, cid)
+        })
+        .await?;
+        drop(conv);
+    }
+    let mutex_ctx = session_mutex::SessionMutexContext::from_context(context);
+    session_mutex::enforce_coding_conversation_launch_guards(
+        &mutex_ctx,
         project_id,
-        worktree_id.as_ref(),
+        conversation_id.map(ConversationId::new),
     )
     .await
     .map_err(ManagerApiError::Worktree)
@@ -3422,25 +3417,43 @@ async fn load_switchable_coding_conversation(
     conv_id: ConversationId,
 ) -> Result<beamshift_core::ledger::Conversation, ManagerApiError> {
     let pid_check = project_id.clone();
-    let (existing_conv, has_streaming_tails, bound_task_checkout) =
-        run_storage(&context.store, move |store| {
-            let conv = load_project_conversation_by_kind(
-                store,
-                &pid_check,
-                ConversationKind::Coding,
-                conv_id,
-            )?;
-            let has_streaming_tails = !store
-                .list_streaming_tails(conv_id)
-                .map_err(|err| ManagerApiError::from_store(&err))?
-                .is_empty();
-            let bound_task_checkout = store
-                .get_task_checkout_by_conversation(conv_id)
-                .map_err(|err| ManagerApiError::from_store(&err))?;
-            Ok((conv, has_streaming_tails, bound_task_checkout))
-        })
-        .await?;
-    if bound_task_checkout.is_some() {
+    let loaded_switchable = run_storage(&context.store, move |store| {
+        let conv = load_project_conversation_by_kind(
+            store,
+            &pid_check,
+            ConversationKind::Coding,
+            conv_id,
+        )?;
+        let has_streaming_tails = !store
+            .list_streaming_tails(conv_id)
+            .map_err(|err| ManagerApiError::from_store(&err))?
+            .is_empty();
+        let bound_task_checkout = store
+            .get_task_checkout_by_conversation(conv_id)
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let worktree_task_checkout = match conv.worktree_id.as_ref() {
+            Some(wt_id) => store
+                .get_task_checkout_by_worktree(wt_id)
+                .map_err(|err| ManagerApiError::from_store(&err))?,
+            None => None,
+        };
+        Ok((
+            conv,
+            has_streaming_tails,
+            bound_task_checkout,
+            worktree_task_checkout,
+        ))
+    })
+    .await?;
+    let (existing_conv, has_streaming_tails, bound_task_checkout, worktree_task_checkout) =
+        loaded_switchable;
+    if existing_conv.checkout_pruned {
+        return Err(ManagerApiError::Worktree(ApiError::conflict(
+            "checkout_pruned",
+            "This session's checkout was pruned. Chat history remains read-only.",
+        )));
+    }
+    if bound_task_checkout.is_some() || worktree_task_checkout.is_some() {
         return Err(ManagerApiError::Worktree(ApiError::conflict(
             "task_checkout_worktree_locked",
             "Cannot change the worktree of a task checkout session.",
@@ -3478,6 +3491,7 @@ pub async fn fork_conversation(
             conv_id: ConversationId::new(raw_conv_id),
             payload,
             access_binding: Some((session.session.role_id, Some(session.session.link_id))),
+            session_mutex: None,
         },
     )
     .await?;
@@ -3505,6 +3519,7 @@ pub async fn fork_session_conversation(
             conv_id: ConversationId::new(raw_conv_id),
             payload,
             access_binding: Some((session.session.role_id, Some(session.session.link_id))),
+            session_mutex: Some(session_mutex::SessionMutexContext::from_context(&context)),
         },
     )
     .await?;
@@ -3733,6 +3748,111 @@ struct ForkProjectInput {
         beamshift_core::access::RoleId,
         Option<beamshift_core::access::AccessLinkId>,
     )>,
+    session_mutex: Option<session_mutex::SessionMutexContext>,
+}
+
+async fn lock_and_guard_coding_fork(
+    store: &Arc<SqliteStore>,
+    session_mutex: Option<&session_mutex::SessionMutexContext>,
+    project_id: &ProjectId,
+    conv_id: ConversationId,
+    should_wake: bool,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, ManagerApiError> {
+    let mutex_ctx = session_mutex.ok_or(ManagerApiError::Storage)?;
+    let guard = Arc::clone(&mutex_ctx.project_lifecycle_lock)
+        .lock_owned()
+        .await;
+    let pid_check = project_id.clone();
+    let (parent_pruned, parent_is_task_checkout) = run_storage(store, move |store| {
+        let parent = load_project_conversation_by_kind(
+            store,
+            &pid_check,
+            ConversationKind::Coding,
+            conv_id,
+        )?;
+        let wt_task = match parent.worktree_id.as_ref() {
+            Some(wt_id) => store
+                .get_task_checkout_by_worktree(wt_id)
+                .map_err(|err| ManagerApiError::from_store(&err))?,
+            None => None,
+        };
+        let conv_task = store
+            .get_task_checkout_by_conversation(conv_id)
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        Ok((
+            parent.checkout_pruned,
+            wt_task.is_some() || conv_task.is_some(),
+        ))
+    })
+    .await?;
+    if parent_pruned {
+        return Err(ManagerApiError::Worktree(ApiError::conflict(
+            "checkout_pruned",
+            "This session's checkout was pruned. Chat history remains read-only.",
+        )));
+    }
+    if parent_is_task_checkout {
+        return Err(ManagerApiError::Worktree(ApiError::conflict(
+            "task_checkout_exclusive",
+            "Task checkout sessions cannot be forked into the same task checkout.",
+        )));
+    }
+    if should_wake {
+        session_mutex::enforce_coding_conversation_launch_guards(
+            mutex_ctx,
+            project_id,
+            Some(conv_id),
+        )
+        .await
+        .map_err(ManagerApiError::Worktree)?;
+    }
+    Ok(guard)
+}
+
+struct PersistForkArgs {
+    project_id: ProjectId,
+    kind: ConversationKind,
+    conv_id: ConversationId,
+    fork_plan: ParsedForkPlan,
+    selection: SelectionOverride,
+}
+
+fn persist_fork_continuation_sync(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    args: PersistForkArgs,
+) -> Result<(Conversation, Vec<BlockId>, Option<String>), ManagerApiError> {
+    let loaded = load_allowed_catalog_models(store, harnesses)?;
+    let catalog = loaded.as_ref(harnesses);
+    validate_selection_override(&catalog, &args.selection)?;
+    ensure_project_exists(store, &args.project_id)?;
+    let parent =
+        load_project_conversation_by_kind(store, &args.project_id, args.kind, args.conv_id)?;
+    let parent_blocks = store
+        .list_blocks(parent.id)
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let parent_session = store
+        .get_manager_session(parent.id)
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let continuation = build_fork_continuation(
+        &catalog,
+        parent.id,
+        &parent_blocks,
+        parent_session.as_ref().map(|session| &session.harness),
+        args.fork_plan,
+        &args.selection,
+    )?;
+    let (forked, appended_ids) = store
+        .fork_continuation(parent.id, continuation)
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let worktree_branch = match forked.worktree_id.as_ref() {
+        Some(wt_id) => store
+            .get_worktree(wt_id)
+            .map_err(|err| ManagerApiError::from_store(&err))?
+            .and_then(|wt| wt.branch),
+        None => None,
+    };
+    Ok((forked, appended_ids, worktree_branch))
 }
 
 async fn fork_project_conversation_with_input(
@@ -3748,6 +3868,7 @@ async fn fork_project_conversation_with_input(
         conv_id,
         payload,
         access_binding,
+        session_mutex,
     } = input;
     let fork_plan = parse_fork_request(payload.kind)?;
     let should_wake = match &fork_plan {
@@ -3760,7 +3881,28 @@ async fn fork_project_conversation_with_input(
         reasoning_effort: payload.reasoning_effort,
     };
 
-    let fork_project_id = project_id.clone();
+    let coding_lifecycle_guard = if kind == ConversationKind::Coding {
+        Some(
+            lock_and_guard_coding_fork(
+                store,
+                session_mutex.as_ref(),
+                &project_id,
+                conv_id,
+                should_wake,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    let persist_args = PersistForkArgs {
+        project_id: project_id.clone(),
+        kind,
+        conv_id,
+        fork_plan,
+        selection,
+    };
     let harnesses = Arc::clone(harnesses);
     let store_for_fork = Arc::clone(store);
     let runner_for_check = Arc::clone(manager_runner);
@@ -3772,37 +3914,7 @@ async fn fork_project_conversation_with_input(
                 });
             }
             run_storage(&store_for_fork, move |store| {
-                let loaded = load_allowed_catalog_models(store, &harnesses)?;
-                let catalog = loaded.as_ref(&harnesses);
-                validate_selection_override(&catalog, &selection)?;
-                ensure_project_exists(store, &fork_project_id)?;
-                let parent =
-                    load_project_conversation_by_kind(store, &fork_project_id, kind, conv_id)?;
-                let parent_blocks = store
-                    .list_blocks(parent.id)
-                    .map_err(|err| ManagerApiError::from_store(&err))?;
-                let parent_session = store
-                    .get_manager_session(parent.id)
-                    .map_err(|err| ManagerApiError::from_store(&err))?;
-                let continuation = build_fork_continuation(
-                    &catalog,
-                    parent.id,
-                    &parent_blocks,
-                    parent_session.as_ref().map(|session| &session.harness),
-                    fork_plan,
-                    &selection,
-                )?;
-                let (forked, appended_ids) = store
-                    .fork_continuation(parent.id, continuation)
-                    .map_err(|err| ManagerApiError::from_store(&err))?;
-                let worktree_branch = match forked.worktree_id.as_ref() {
-                    Some(wt_id) => store
-                        .get_worktree(wt_id)
-                        .map_err(|err| ManagerApiError::from_store(&err))?
-                        .and_then(|wt| wt.branch),
-                    None => None,
-                };
-                Ok((forked, appended_ids, worktree_branch))
+                persist_fork_continuation_sync(store, &harnesses, persist_args)
             })
             .await
         })
@@ -3837,6 +3949,7 @@ async fn fork_project_conversation_with_input(
     if should_wake {
         manager_runner.wake(forked.id);
     }
+    drop(coding_lifecycle_guard);
 
     Ok(ForkManagerConversationResponse {
         conversation: conversation_to_dto_with_worktree(forked, worktree_branch),
@@ -6201,6 +6314,7 @@ pub(super) mod delete_conversation_tests {
                 conv_id,
                 payload,
                 access_binding: None,
+                session_mutex: None,
             },
         )
         .await

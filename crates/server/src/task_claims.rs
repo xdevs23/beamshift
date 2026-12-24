@@ -10,7 +10,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use beamshift_contracts::{
-    ClaimIsolationModeWire, ClaimJumpTargetWire, MANAGER_PROJECT_MOUNT_PATH, TaskClaimDto,
+    ClaimIsolationModeWire, ClaimJumpTargetWire, ClaimLivenessWire, MANAGER_PROJECT_MOUNT_PATH,
+    TaskClaimDto,
 };
 use beamshift_core::board::TaskId;
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
@@ -26,6 +27,7 @@ use beamshift_isolated_vm::scan_live_vm_entries;
 use beamshift_store::SqliteStore;
 use tokio::task;
 
+use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::{ManagerVmPool, TrackedVmState};
 use crate::mcp_auth::McpTokenBroker;
 use crate::routes::ServerContext;
@@ -64,6 +66,7 @@ impl ClaimRuntime {
     pub fn from_context(context: &ServerContext) -> Self {
         let probe = LiveClaimLivenessProbe {
             store: Arc::clone(&context.store),
+            manager_runner: Some(Arc::clone(&context.manager_runner)),
             manager_vms: Some(Arc::clone(&context.manager_vms)),
             daemon: Some(Arc::clone(&context.daemon)),
             mcp_auth: Some(Arc::clone(&context.mcp_auth)),
@@ -74,6 +77,24 @@ impl ClaimRuntime {
             Some(Arc::clone(&context.daemon)),
             Some(Arc::clone(&context.mcp_auth)),
         )
+    }
+
+    #[must_use]
+    pub fn from_parts(
+        store: Arc<SqliteStore>,
+        manager_runner: Arc<ManagerRunner>,
+        manager_vms: Arc<ManagerVmPool>,
+        daemon: Arc<DaemonClient>,
+        mcp_auth: Arc<McpTokenBroker>,
+    ) -> Self {
+        let probe = LiveClaimLivenessProbe {
+            store: Arc::clone(&store),
+            manager_runner: Some(manager_runner),
+            manager_vms: Some(manager_vms),
+            daemon: Some(Arc::clone(&daemon)),
+            mcp_auth: Some(Arc::clone(&mcp_auth)),
+        };
+        Self::with_probe(store, Arc::new(probe), Some(daemon), Some(mcp_auth))
     }
 
     #[must_use]
@@ -104,6 +125,7 @@ impl ClaimRuntime {
 
 pub struct LiveClaimLivenessProbe {
     pub store: Arc<SqliteStore>,
+    pub manager_runner: Option<Arc<ManagerRunner>>,
     pub manager_vms: Option<Arc<ManagerVmPool>>,
     pub daemon: Option<Arc<DaemonClient>>,
     pub mcp_auth: Option<Arc<McpTokenBroker>>,
@@ -233,9 +255,18 @@ impl LiveClaimLivenessProbe {
             ConversationDbState::Present { recorded_vm_id } => recorded_vm_id,
         };
 
+        if self
+            .manager_runner
+            .as_ref()
+            .is_some_and(|runner| runner.is_busy(conv_id))
+        {
+            return SubjectLiveness::Alive;
+        }
+
         let tracked_liveness = match &self.manager_vms {
             Some(pool) => match pool.tracked_vm_state(conv_id).await {
                 TrackedVmState::Booting
+                | TrackedVmState::Evicting
                 | TrackedVmState::Active {
                     agentd_connected: true,
                     ..
@@ -252,7 +283,7 @@ impl LiveClaimLivenessProbe {
                     SubjectLiveness::Unknown => SubjectLiveness::Unknown,
                     SubjectLiveness::Dead => SubjectLiveness::Dead,
                 },
-                TrackedVmState::Evicting | TrackedVmState::NotTracked => SubjectLiveness::Dead,
+                TrackedVmState::NotTracked => SubjectLiveness::Dead,
             },
             None => SubjectLiveness::Unknown,
         };
@@ -520,6 +551,15 @@ fn conversation_jump_target(
     }
 }
 
+#[must_use]
+pub const fn liveness_to_wire(liveness: SubjectLiveness) -> ClaimLivenessWire {
+    match liveness {
+        SubjectLiveness::Alive => ClaimLivenessWire::Alive,
+        SubjectLiveness::Dead => ClaimLivenessWire::Dead,
+        SubjectLiveness::Unknown => ClaimLivenessWire::Unknown,
+    }
+}
+
 pub async fn build_claim_dto(runtime: &ClaimRuntime, claim: &TaskClaim) -> TaskClaimDto {
     let mut map = build_project_claim_dtos(runtime, std::slice::from_ref(claim)).await;
     map.remove(&claim.task_id).unwrap_or_else(|| TaskClaimDto {
@@ -530,6 +570,7 @@ pub async fn build_claim_dto(runtime: &ClaimRuntime, claim: &TaskClaim) -> TaskC
         owner_label: claim.owner_label.clone(),
         jump_target: None,
         owner_alive: false,
+        liveness: ClaimLivenessWire::Unknown,
         claimed_at: claim.claimed_at,
     })
 }
@@ -566,6 +607,7 @@ pub async fn build_project_claim_dtos(
             owner_label: claim.owner_label.clone(),
             jump_target,
             owner_alive: liveness == SubjectLiveness::Alive,
+            liveness: liveness_to_wire(liveness),
             claimed_at: claim.claimed_at,
         };
         drop(result.insert(claim.task_id, dto));
@@ -1541,6 +1583,7 @@ mod tests {
             Arc::clone(&store),
             Arc::new(super::LiveClaimLivenessProbe {
                 store: Arc::clone(&store),
+                manager_runner: None,
                 manager_vms: None,
                 daemon: None,
                 mcp_auth: None,

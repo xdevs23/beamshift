@@ -55,6 +55,7 @@ fn chat(
         is_running,
         worktree_id: None,
         worktree_branch: None,
+        checkout_pruned: false,
         task_id: None,
         task_key: None,
         imported_origin: None,

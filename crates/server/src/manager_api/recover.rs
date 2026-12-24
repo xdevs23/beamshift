@@ -30,6 +30,7 @@ use crate::manager_records::active_conversation_config;
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::ManagerVmPool;
 use crate::routes::ServerContext;
+use crate::session_mutex::{self, SessionMutexContext};
 
 use super::{
     ManagerApiError, ensure_manager_harness_allowed, ensure_scope_exists,
@@ -43,6 +44,7 @@ pub struct RecoverApiState {
     pub manager_runner: Arc<ManagerRunner>,
     pub manager_vms: Arc<ManagerVmPool>,
     pub bus: Arc<ChangeHub>,
+    pub session_mutex: Option<SessionMutexContext>,
 }
 
 impl FromRef<Arc<ServerContext>> for RecoverApiState {
@@ -53,6 +55,7 @@ impl FromRef<Arc<ServerContext>> for RecoverApiState {
             manager_runner: Arc::clone(&context.manager_runner),
             manager_vms: Arc::clone(&context.manager_vms),
             bus: Arc::clone(&context.bus),
+            session_mutex: Some(SessionMutexContext::from_context(context)),
         }
     }
 }
@@ -213,6 +216,22 @@ async fn recover_scoped_conversation_for_kind(
     request: RecoverManagerTurnRequest,
     access_binding: Option<(RoleId, Option<AccessLinkId>)>,
 ) -> Result<RecoverManagerTurnResponse, ManagerApiError> {
+    let coding_lifecycle_guard = if kind == ConversationKind::Coding {
+        let mutex_ctx = state
+            .session_mutex
+            .as_ref()
+            .ok_or(ManagerApiError::Storage)?;
+        let guard = mutex_ctx.project_lifecycle_lock.lock().await;
+        if let Some(pid) = project_id.as_ref() {
+            session_mutex::enforce_coding_conversation_launch_guards(mutex_ctx, pid, Some(conv_id))
+                .await
+                .map_err(ManagerApiError::Worktree)?;
+        }
+        Some(guard)
+    } else {
+        None
+    };
+
     let store_for_recover = Arc::clone(&state.store);
     let harnesses_for_recover = Arc::clone(&state.harnesses);
     let runner_for_recover = Arc::clone(&state.manager_runner);
@@ -258,6 +277,7 @@ async fn recover_scoped_conversation_for_kind(
             Ok::<(), ManagerApiError>(())
         })
         .await?;
+    drop(coding_lifecycle_guard);
 
     let scope = project_id.map_or(ChangeScope::Scratch, ChangeScope::Project);
     state
@@ -451,6 +471,7 @@ mod tests {
             manager_vms: Arc::clone(&fixture.pool),
             manager_runner: Arc::clone(&fixture.runner),
             bus: Arc::clone(&fixture.bus),
+            session_mutex: None,
         }
     }
 

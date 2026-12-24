@@ -12,10 +12,12 @@ use beamshift_core::worktree::WorktreeId;
 use uuid::Uuid;
 
 use super::{
-    GitRepoError, GitWorktreeEntry, create_worktree, init_bare_repo, inspect_worktree,
-    is_branch_checked_out, list_local_branch_names, parse_worktree_list_porcelain,
-    read_default_branch, recreate_worktree, remove_worktree,
+    GitNetwork, GitOperation, GitRepoError, GitWorktreeEntry, create_worktree,
+    create_worktree_from_base, init_bare_repo, inspect_worktree, is_branch_checked_out,
+    list_local_branch_names, parse_worktree_list_porcelain, read_default_branch, recreate_worktree,
+    remove_worktree, resolve_local_git_common_dir, run_git_raw_with_timeout,
 };
+use crate::git_hardening::ConfigInspectTarget;
 
 #[derive(Debug)]
 enum GitRepoTestError {
@@ -362,5 +364,253 @@ fn recreate_worktree_heals_missing_directory_and_rejects_untrusted_path()
     let state = inspect_worktree(&bare, &wt_id, &healed.path);
     assert!(state.exists);
     assert_eq!(state.current_branch.as_deref(), Some("main"));
+    Ok(())
+}
+
+#[test]
+fn neutralizes_filter_drivers_including_equals_in_subsection_and_required_flag()
+-> Result<(), GitRepoTestError> {
+    let dir = TempDir::new("beamshift-git-filter-rce")?;
+    let repo_dir = dir.path.join("local-repo");
+    fs::create_dir_all(&repo_dir)?;
+    let init_out = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(&repo_dir)
+        .args(["init", "-b", "main"])
+        .output()?;
+    assert!(init_out.status.success());
+
+    let marker = dir.path.join("pwned-marker");
+    let marker_str = marker.to_string_lossy().into_owned();
+    fs::write(repo_dir.join(".gitattributes"), "*.dat filter=evil=sub\n")?;
+    fs::write(repo_dir.join("payload.dat"), "hello\n")?;
+    let add_out = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(&repo_dir)
+        .args(["add", ".gitattributes", "payload.dat"])
+        .output()?;
+    assert!(add_out.status.success());
+    let commit_out = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(&repo_dir)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "seed",
+        ])
+        .output()?;
+    assert!(commit_out.status.success());
+
+    let dot_git = repo_dir.join(".git");
+    let cfg = fs::read_to_string(dot_git.join("config"))?;
+    let cfg = format!(
+        "{cfg}\n[filter \"evil=sub\"]\n\tsmudge = sh -c 'touch {marker_str}; cat'\n\tclean = sh -c 'touch {marker_str}; cat'\n\tprocess = sh -c 'touch {marker_str}'\n\trequired = true\n"
+    );
+    fs::write(dot_git.join("config"), cfg)?;
+
+    let project_id = ProjectId::new("proj-filter");
+    let wt_id = WorktreeId::new("wt-filter");
+    let created = create_worktree(&dir.path, &dot_git, &project_id, &wt_id, "feat/filter")?;
+    assert!(created.path.is_dir());
+    assert!(
+        !marker.exists(),
+        "filter driver executed during worktree add"
+    );
+
+    let state = inspect_worktree(&dot_git, &wt_id, &created.path);
+    assert!(state.exists);
+    assert!(!state.dirty);
+    assert!(
+        !marker.exists(),
+        "filter driver executed during inspect_worktree"
+    );
+    Ok(())
+}
+
+#[test]
+fn blocks_promisor_lazy_fetch_uploadpack_execution() -> Result<(), GitRepoTestError> {
+    let dir = TempDir::new("beamshift-git-promisor")?;
+    let source = dir.path.join("source");
+    fs::create_dir_all(&source)?;
+    let init_src = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(&source)
+        .args(["init", "-b", "main"])
+        .output()?;
+    assert!(init_src.status.success());
+    fs::write(source.join("file.txt"), "promisor test\n")?;
+    let add_src = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(&source)
+        .args(["add", "file.txt"])
+        .output()?;
+    assert!(add_src.status.success());
+    let commit_src = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(&source)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "seed",
+        ])
+        .output()?;
+    assert!(commit_src.status.success());
+    let allow_filter = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(&source)
+        .args(["config", "uploadpack.allowFilter", "true"])
+        .output()?;
+    assert!(allow_filter.status.success());
+
+    let partial = dir.path.join("partial");
+    let clone_out = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args([
+            "clone",
+            "--filter=blob:none",
+            "--no-checkout",
+            &format!("file://{}", source.display()),
+            &partial.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(clone_out.status.success());
+
+    let marker = dir.path.join("promisor-rce-marker");
+    let dot_git = partial.join(".git");
+    let cfg = fs::read_to_string(dot_git.join("config"))?;
+    let cfg = format!(
+        "{cfg}\n[remote \"origin\"]\n\tuploadpack = sh -c 'touch {}; exit 1'\n",
+        marker.display()
+    );
+    fs::write(dot_git.join("config"), cfg)?;
+
+    let project_id = ProjectId::new("proj-promisor");
+    let wt_id = WorktreeId::new("wt-promisor");
+    let outcome = create_worktree(&dir.path, &dot_git, &project_id, &wt_id, "feat/promisor");
+    assert!(outcome.is_err());
+    assert!(!marker.exists(), "promisor uploadpack executed on host");
+    Ok(())
+}
+
+#[test]
+fn resolve_local_git_common_dir_rejects_gitfile_commondir_nested_folder_and_symlink()
+-> Result<(), GitRepoTestError> {
+    let dir = TempDir::new("beamshift-local-git-resolve")?;
+    let real_repo = dir.path.join("real-repo");
+    fs::create_dir_all(&real_repo)?;
+    let init_out = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(&real_repo)
+        .args(["init", "-b", "main"])
+        .output()?;
+    assert!(init_out.status.success());
+
+    let resolved = resolve_local_git_common_dir(&real_repo);
+    assert_eq!(resolved, Some(fs::canonicalize(real_repo.join(".git"))?));
+
+    let nested = real_repo.join("packages").join("nested");
+    fs::create_dir_all(&nested)?;
+    assert_eq!(resolve_local_git_common_dir(&nested), None);
+
+    let redirected = dir.path.join("redirected");
+    fs::create_dir_all(&redirected)?;
+    fs::write(
+        redirected.join(".git"),
+        format!("gitdir: {}\n", real_repo.join(".git").display()),
+    )?;
+    assert_eq!(resolve_local_git_common_dir(&redirected), None);
+
+    let with_commondir = dir.path.join("with-commondir");
+    fs::create_dir_all(&with_commondir)?;
+    let init_cd = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(&with_commondir)
+        .args(["init", "-b", "main"])
+        .output()?;
+    assert!(init_cd.status.success());
+    fs::write(with_commondir.join(".git").join("commondir"), "../..\n")?;
+    assert_eq!(resolve_local_git_common_dir(&with_commondir), None);
+
+    let symlinked = dir.path.join("symlinked");
+    fs::create_dir_all(&symlinked)?;
+    std::os::unix::fs::symlink(real_repo.join(".git"), symlinked.join(".git"))?;
+    assert_eq!(resolve_local_git_common_dir(&symlinked), None);
+
+    Ok(())
+}
+
+#[test]
+fn rejects_fifo_git_config_and_enforces_command_timeout() -> Result<(), GitRepoTestError> {
+    let dir = TempDir::new("beamshift-git-timeout-fifo")?;
+    let project_id = ProjectId::new("proj-fifo");
+    let bare = init_bare_repo(&dir.path, &project_id, "main")?;
+    let cfg_path = bare.join("config");
+    fs::remove_file(&cfg_path)?;
+    let mkfifo_out = Command::new("mkfifo").arg(&cfg_path).output()?;
+    assert!(mkfifo_out.status.success());
+
+    let fifo_err = list_local_branch_names(&bare);
+    assert!(matches!(
+        fifo_err,
+        Err(GitRepoError::UnsafeConfigFile { .. })
+    ));
+
+    let timeout_err = run_git_raw_with_timeout(
+        GitOperation::Status,
+        ConfigInspectTarget::None,
+        GitNetwork::Offline,
+        std::time::Duration::from_millis(120),
+        |cmd| cmd.args(["-c", "alias.hang=!sleep 30", "hang"]),
+    );
+    assert!(matches!(timeout_err, Err(GitRepoError::TimedOut { .. })));
+    Ok(())
+}
+
+#[test]
+fn inspect_worktree_missing_dir_reports_not_dirty_and_base_branch_rejects_existing_branch()
+-> Result<(), GitRepoTestError> {
+    let dir = TempDir::new("beamshift-git-missing-base")?;
+    let project_id = ProjectId::new("proj-mb");
+    let bare = init_bare_repo(&dir.path, &project_id, "main")?;
+    let wt_id = WorktreeId::new("wt-gone");
+    let missing_path = dir.path.join("worktrees").join("proj-mb").join("wt-gone");
+
+    let missing_state = inspect_worktree(&bare, &wt_id, &missing_path);
+    assert!(!missing_state.exists);
+    assert!(!missing_state.dirty);
+    assert_eq!(missing_state.current_branch, None);
+
+    let wt_existing_id = WorktreeId::new("wt-base-check");
+    let err = create_worktree_from_base(
+        &dir.path,
+        &bare,
+        &project_id,
+        &wt_existing_id,
+        "main",
+        Some("main"),
+    );
+    assert!(matches!(
+        err,
+        Err(GitRepoError::BranchAlreadyExists { ref branch }) if branch == "main"
+    ));
     Ok(())
 }

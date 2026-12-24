@@ -198,6 +198,7 @@ mod tests {
             project_id: Some(ProjectId::new("proj-test")),
             kind: ConversationKind::Manager,
             worktree_id: None,
+            checkout_pruned: false,
             parent_id: None,
             inherited_block_count: 0,
             last_processed_block_id,

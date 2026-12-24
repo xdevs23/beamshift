@@ -38,13 +38,14 @@ pub enum ProjectSessionMutexState {
     Idle,
     ManagedActive { sessions: Vec<MutexBlocker> },
     ManualActive { sessions: Vec<MutexBlocker> },
+    Unknown,
 }
 
 impl ProjectSessionMutexState {
     #[must_use]
     pub fn blocking_labels(&self) -> Vec<String> {
         let sessions = match self {
-            Self::Idle => return Vec::new(),
+            Self::Idle | Self::Unknown => return Vec::new(),
             Self::ManagedActive { sessions } | Self::ManualActive { sessions } => sessions,
         };
         dedup_labels(sessions)
@@ -52,12 +53,12 @@ impl ProjectSessionMutexState {
 
     #[must_use]
     pub const fn is_managed_blocked(&self) -> bool {
-        matches!(self, Self::ManualActive { .. })
+        matches!(self, Self::ManualActive { .. } | Self::Unknown)
     }
 
     #[must_use]
     pub const fn is_manual_blocked(&self) -> bool {
-        matches!(self, Self::ManagedActive { .. })
+        matches!(self, Self::ManagedActive { .. } | Self::Unknown)
     }
 }
 
@@ -65,6 +66,7 @@ impl ProjectSessionMutexState {
 pub struct ProjectSessionMutexSnapshot {
     pub managed: Vec<MutexBlocker>,
     pub manual: Vec<MutexBlocker>,
+    pub unknown: bool,
 }
 
 impl ProjectSessionMutexSnapshot {
@@ -73,12 +75,24 @@ impl ProjectSessionMutexSnapshot {
         Self {
             managed: dedup_blockers(managed),
             manual: dedup_blockers(manual),
+            unknown: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn unknown() -> Self {
+        Self {
+            managed: Vec::new(),
+            manual: Vec::new(),
+            unknown: true,
         }
     }
 
     #[must_use]
     pub fn state(&self) -> ProjectSessionMutexState {
-        if !self.manual.is_empty() {
+        if self.unknown {
+            ProjectSessionMutexState::Unknown
+        } else if !self.manual.is_empty() {
             ProjectSessionMutexState::ManualActive {
                 sessions: self.manual.clone(),
             }
@@ -92,14 +106,23 @@ impl ProjectSessionMutexSnapshot {
     }
 
     pub fn check_launch(&self, requested: SessionLaunchKind) -> Result<(), SessionMutexConflict> {
+        if self.unknown {
+            return Err(SessionMutexConflict {
+                requested,
+                blockers: Vec::new(),
+                unknown: true,
+            });
+        }
         match requested {
             SessionLaunchKind::Managed if !self.manual.is_empty() => Err(SessionMutexConflict {
                 requested,
                 blockers: self.manual.clone(),
+                unknown: false,
             }),
             SessionLaunchKind::Manual if !self.managed.is_empty() => Err(SessionMutexConflict {
                 requested,
                 blockers: self.managed.clone(),
+                unknown: false,
             }),
             SessionLaunchKind::Managed | SessionLaunchKind::Manual => Ok(()),
         }
@@ -110,6 +133,7 @@ impl ProjectSessionMutexSnapshot {
 pub struct SessionMutexConflict {
     pub requested: SessionLaunchKind,
     pub blockers: Vec<MutexBlocker>,
+    pub unknown: bool,
 }
 
 impl SessionMutexConflict {
@@ -121,6 +145,11 @@ impl SessionMutexConflict {
 
 impl fmt::Display for SessionMutexConflict {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.unknown {
+            return formatter.write_str(
+                "Cannot verify active project sessions right now. Try again once session state is available.",
+            );
+        }
         let labels = self.blocking_labels().join(", ");
         match self.requested {
             SessionLaunchKind::Managed => write!(
@@ -213,5 +242,15 @@ mod tests {
             assert_eq!(err.blocking_labels(), vec![String::from("Terminal #abcd")]);
             assert!(err.to_string().contains("Terminal #abcd"));
         }
+    }
+
+    #[test]
+    fn unknown_state_fails_closed_for_both_managed_and_manual() {
+        let snap = ProjectSessionMutexSnapshot::unknown();
+        assert_eq!(snap.state(), ProjectSessionMutexState::Unknown);
+        assert!(snap.state().is_managed_blocked());
+        assert!(snap.state().is_manual_blocked());
+        assert!(snap.check_launch(SessionLaunchKind::Managed).is_err());
+        assert!(snap.check_launch(SessionLaunchKind::Manual).is_err());
     }
 }

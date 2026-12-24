@@ -5,7 +5,8 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use beamshift_confined_fs::{ConfinedPathError, ConfinedRoot, resolve_or_keep};
 use beamshift_core::project::{Project, ProjectId, ProjectSourceKind};
@@ -13,6 +14,11 @@ use beamshift_core::worktree::WorktreeId;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::git_hardening::{
+    CapturedGitOutput, ConfigInspectTarget, GitExecLimits, HardenedGitExecError, HardeningProfile,
+    MAX_REPO_STDOUT_BYTES, MAX_STDERR_BYTES, NETWORK_GIT_TIMEOUT, OFFLINE_GIT_TIMEOUT,
+    run_hardened_git_command,
+};
 use crate::private_files::{self, PreviousAccess};
 
 const REPOS_DIR_NAME: &str = "repos";
@@ -112,6 +118,9 @@ pub enum GitRepoError {
     BaseBranchNotFound {
         branch: String,
     },
+    BranchAlreadyExists {
+        branch: String,
+    },
     BranchAlreadyCheckedOut {
         branch: String,
     },
@@ -123,6 +132,14 @@ pub enum GitRepoError {
     },
     UntrustedWorktreePath {
         path: PathBuf,
+    },
+    UnsafeConfigFile {
+        path: PathBuf,
+    },
+    ConfigInspectionFailed {
+        operation: GitOperation,
+        status: Option<i32>,
+        stderr: String,
     },
     InvalidIdentifier {
         kind: &'static str,
@@ -137,6 +154,17 @@ pub enum GitRepoError {
     SpawnGit {
         operation: GitOperation,
         source: io::Error,
+    },
+    ReadGitOutput {
+        operation: GitOperation,
+        source: io::Error,
+    },
+    TimedOut {
+        operation: GitOperation,
+        timeout: Duration,
+    },
+    OutputTooLarge {
+        operation: GitOperation,
     },
     GitCommandFailed {
         operation: GitOperation,
@@ -159,6 +187,9 @@ impl fmt::Display for GitRepoError {
             Self::BaseBranchNotFound { branch } => {
                 write!(formatter, "Base branch '{branch}' does not exist.")
             }
+            Self::BranchAlreadyExists { branch } => {
+                write!(formatter, "Branch '{branch}' already exists.")
+            }
             Self::BranchAlreadyCheckedOut { branch } => {
                 write!(
                     formatter,
@@ -180,6 +211,24 @@ impl fmt::Display for GitRepoError {
                     path.display()
                 )
             }
+            Self::UnsafeConfigFile { path } => {
+                write!(
+                    formatter,
+                    "Git configuration path {} is not a regular file.",
+                    path.display()
+                )
+            }
+            Self::ConfigInspectionFailed {
+                operation,
+                status,
+                stderr,
+            } => fmt_git_process_failure(
+                formatter,
+                "git config inspection before ",
+                *operation,
+                *status,
+                stderr,
+            ),
             Self::InvalidIdentifier { kind } => write!(formatter, "Invalid {kind}."),
             Self::NonUtf8Path { path } => {
                 write!(formatter, "Path is not valid UTF-8: {}.", path.display())
@@ -190,41 +239,79 @@ impl fmt::Display for GitRepoError {
             Self::SpawnGit { operation, .. } => {
                 write!(formatter, "Failed to invoke git for {operation}.")
             }
+            Self::ReadGitOutput { operation, .. } => {
+                write!(formatter, "Failed to read output from git {operation}.")
+            }
+            Self::TimedOut { operation, timeout } => {
+                fmt_git_timeout(formatter, *operation, *timeout)
+            }
+            Self::OutputTooLarge { operation } => {
+                write!(formatter, "git {operation} exceeded output size limit.")
+            }
             Self::GitCommandFailed {
                 operation,
                 status,
                 stderr,
-            } => {
-                if stderr.is_empty() {
-                    match status {
-                        Some(code) => {
-                            write!(formatter, "git {operation} exited with status {code}.")
-                        }
-                        None => write!(formatter, "git {operation} terminated by signal."),
-                    }
-                } else {
-                    write!(formatter, "git {operation} failed: {stderr}")
-                }
-            }
+            } => fmt_git_process_failure(formatter, "git ", *operation, *status, stderr),
         }
+    }
+}
+
+fn fmt_git_process_failure(
+    formatter: &mut fmt::Formatter<'_>,
+    prefix: &str,
+    operation: GitOperation,
+    status: Option<i32>,
+    stderr: &str,
+) -> fmt::Result {
+    if !stderr.is_empty() {
+        return write!(formatter, "{prefix}{operation} failed: {stderr}");
+    }
+    match status {
+        Some(code) => write!(formatter, "{prefix}{operation} exited with status {code}."),
+        None => write!(formatter, "{prefix}{operation} terminated by signal."),
+    }
+}
+
+fn fmt_git_timeout(
+    formatter: &mut fmt::Formatter<'_>,
+    operation: GitOperation,
+    timeout: Duration,
+) -> fmt::Result {
+    let secs = timeout.as_secs();
+    if secs > 0 {
+        write!(formatter, "git {operation} timed out after {secs} seconds.")
+    } else {
+        write!(
+            formatter,
+            "git {operation} timed out after {} ms.",
+            timeout.as_millis()
+        )
     }
 }
 
 impl Error for GitRepoError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::PrepareDirectory { source, .. } | Self::SpawnGit { source, .. } => Some(source),
+            Self::PrepareDirectory { source, .. }
+            | Self::SpawnGit { source, .. }
+            | Self::ReadGitOutput { source, .. } => Some(source),
             Self::EmptyRemoteUrl
             | Self::InvalidRemoteUrl
             | Self::EmptyBranchName
             | Self::InvalidBranchName { .. }
             | Self::BaseBranchNotFound { .. }
+            | Self::BranchAlreadyExists { .. }
             | Self::BranchAlreadyCheckedOut { .. }
             | Self::WorktreeDirty { .. }
             | Self::WorktreeMissing { .. }
             | Self::UntrustedWorktreePath { .. }
+            | Self::UnsafeConfigFile { .. }
+            | Self::ConfigInspectionFailed { .. }
             | Self::InvalidIdentifier { .. }
             | Self::NonUtf8Path { .. }
+            | Self::TimedOut { .. }
+            | Self::OutputTooLarge { .. }
             | Self::GitCommandFailed { .. } => None,
         }
     }
@@ -270,9 +357,12 @@ pub fn validate_branch_name(raw: &str) -> Result<String, GitRepoError> {
             branch: trimmed.to_owned(),
         });
     }
-    let output = run_git_raw(GitOperation::CheckRefFormat, GitNetwork::Offline, |cmd| {
-        cmd.args(["check-ref-format", "--branch", trimmed])
-    })?;
+    let output = run_git_raw(
+        GitOperation::CheckRefFormat,
+        ConfigInspectTarget::None,
+        GitNetwork::Offline,
+        |cmd| cmd.args(["check-ref-format", "--branch", trimmed]),
+    )?;
     if !output.status.success() {
         return Err(GitRepoError::InvalidBranchName {
             branch: trimmed.to_owned(),
@@ -319,16 +409,24 @@ pub fn init_bare_repo(
 }
 
 fn init_and_seed_bare_repo(bare_path: &Path, branch: &str) -> Result<(), GitRepoError> {
-    run_git_checked(GitOperation::Init, GitNetwork::Offline, |cmd| {
-        cmd.arg("init")
-            .arg("--bare")
-            .arg(format!("--initial-branch={branch}"))
-            .arg("--")
-            .arg(bare_path)
-    })?;
+    run_git_checked(
+        GitOperation::Init,
+        ConfigInspectTarget::None,
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("init")
+                .arg("--bare")
+                .arg(format!("--initial-branch={branch}"))
+                .arg("--")
+                .arg(bare_path)
+        },
+    )?;
 
-    let commit_output =
-        run_git_output_checked(GitOperation::CommitTree, GitNetwork::Offline, |cmd| {
+    let commit_output = run_git_output_checked(
+        GitOperation::CommitTree,
+        ConfigInspectTarget::GitDir(bare_path),
+        GitNetwork::Offline,
+        |cmd| {
             cmd.env("GIT_AUTHOR_NAME", INITIAL_COMMIT_AUTHOR_NAME)
                 .env("GIT_AUTHOR_EMAIL", INITIAL_COMMIT_AUTHOR_EMAIL)
                 .env("GIT_COMMITTER_NAME", INITIAL_COMMIT_AUTHOR_NAME)
@@ -336,7 +434,8 @@ fn init_and_seed_bare_repo(bare_path: &Path, branch: &str) -> Result<(), GitRepo
                 .arg("--git-dir")
                 .arg(bare_path)
                 .args(["commit-tree", EMPTY_TREE_HASH, "-m", INITIAL_COMMIT_MESSAGE])
-        })?;
+        },
+    )?;
     let Some(commit_oid) = non_empty_trimmed_stdout(&commit_output.stdout) else {
         return Err(GitRepoError::GitCommandFailed {
             operation: GitOperation::CommitTree,
@@ -346,11 +445,16 @@ fn init_and_seed_bare_repo(bare_path: &Path, branch: &str) -> Result<(), GitRepo
     };
 
     let ref_name = format!("refs/heads/{branch}");
-    run_git_checked(GitOperation::UpdateRef, GitNetwork::Offline, |cmd| {
-        cmd.arg("--git-dir")
-            .arg(bare_path)
-            .args(["update-ref", &ref_name, &commit_oid])
-    })
+    run_git_checked(
+        GitOperation::UpdateRef,
+        ConfigInspectTarget::GitDir(bare_path),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir")
+                .arg(bare_path)
+                .args(["update-ref", &ref_name, &commit_oid])
+        },
+    )
 }
 
 pub fn clone_bare_repo(
@@ -363,25 +467,35 @@ pub fn clone_bare_repo(
     let repos_dir = prepare_private_subdir(data_dir, REPOS_DIR_NAME)?;
     let bare_path = repos_dir.join(format!("{}.git", project_id.as_str()));
 
-    let clone_outcome = run_git_checked(GitOperation::Clone, GitNetwork::CloneRemote, |cmd| {
-        cmd.arg("clone")
-            .arg("--bare")
-            .arg("--")
-            .arg(&remote)
-            .arg(&bare_path)
-    });
+    let clone_outcome = run_git_checked(
+        GitOperation::Clone,
+        ConfigInspectTarget::None,
+        GitNetwork::CloneRemote,
+        |cmd| {
+            cmd.arg("clone")
+                .arg("--bare")
+                .arg("--")
+                .arg(&remote)
+                .arg(&bare_path)
+        },
+    );
     if let Err(err) = clone_outcome {
         cleanup_dir_best_effort(&bare_path);
         return Err(err);
     }
 
-    let config_outcome = run_git_checked(GitOperation::Config, GitNetwork::Offline, |cmd| {
-        cmd.arg("--git-dir").arg(&bare_path).args([
-            "config",
-            "remote.origin.fetch",
-            "+refs/heads/*:refs/remotes/origin/*",
-        ])
-    });
+    let config_outcome = run_git_checked(
+        GitOperation::Config,
+        ConfigInspectTarget::GitDir(&bare_path),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir").arg(&bare_path).args([
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ])
+        },
+    );
     if let Err(err) = config_outcome {
         cleanup_dir_best_effort(&bare_path);
         return Err(err);
@@ -391,11 +505,16 @@ pub fn clone_bare_repo(
 }
 
 pub fn read_default_branch(bare_repo: &Path) -> Result<String, GitRepoError> {
-    let symbolic = run_git_raw(GitOperation::SymbolicRef, GitNetwork::Offline, |cmd| {
-        cmd.arg("--git-dir")
-            .arg(bare_repo)
-            .args(["symbolic-ref", "--short", "HEAD"])
-    })?;
+    let symbolic = run_git_raw(
+        GitOperation::SymbolicRef,
+        ConfigInspectTarget::GitDir(bare_repo),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir")
+                .arg(bare_repo)
+                .args(["symbolic-ref", "--short", "HEAD"])
+        },
+    )?;
     let head_branch = if symbolic.status.success() {
         non_empty_trimmed_stdout(&symbolic.stdout)
     } else {
@@ -435,35 +554,31 @@ pub fn resolve_local_git_common_dir(root_path: &Path) -> Option<PathBuf> {
     if root_path.as_os_str().is_empty() || !root_path.is_dir() {
         return None;
     }
-    let inside = run_git_raw(GitOperation::RevParse, GitNetwork::Offline, |cmd| {
-        cmd.arg("-C")
-            .arg(root_path)
-            .args(["rev-parse", "--is-inside-work-tree"])
-    })
-    .ok()?;
-    if !inside.status.success()
-        || non_empty_trimmed_stdout(&inside.stdout).as_deref() != Some("true")
-    {
+    let canonical_root = fs::canonicalize(root_path).ok()?;
+    if !canonical_root.is_dir() {
         return None;
     }
-    let common = run_git_raw(GitOperation::RevParse, GitNetwork::Offline, |cmd| {
-        cmd.arg("-C")
-            .arg(root_path)
-            .args(["rev-parse", "--git-common-dir"])
-    })
-    .ok()?;
-    if !common.status.success() {
+    let dot_git = canonical_root.join(".git");
+    let dot_git_meta = fs::symlink_metadata(&dot_git).ok()?;
+    if dot_git_meta.file_type().is_symlink() || !dot_git_meta.is_dir() {
         return None;
     }
-    let raw = non_empty_trimmed_stdout(&common.stdout)?;
-    let candidate = PathBuf::from(&raw);
-    let joined = if candidate.is_absolute() {
-        candidate
-    } else {
-        root_path.join(candidate)
-    };
-    let resolved = fs::canonicalize(&joined).unwrap_or_else(|_| resolve_or_keep(joined));
-    resolved.is_dir().then_some(resolved)
+    match fs::symlink_metadata(dot_git.join("commondir")) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) | Err(_) => return None,
+    }
+    let head_meta = fs::symlink_metadata(dot_git.join("HEAD")).ok()?;
+    if head_meta.file_type().is_symlink() || !head_meta.file_type().is_file() {
+        return None;
+    }
+    for subdir in ["objects", "refs"] {
+        let meta = fs::symlink_metadata(dot_git.join(subdir)).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    let canonical_dot_git = fs::canonicalize(&dot_git).ok()?;
+    (canonical_dot_git.parent() == Some(canonical_root.as_path())).then_some(canonical_dot_git)
 }
 
 pub fn list_branches(git_repo: &Path) -> Result<Vec<String>, GitRepoError> {
@@ -558,42 +673,67 @@ fn add_worktree_at_path(
     prune_worktrees_best_effort(bare_repo);
     let branch_existed = branch_exists(bare_repo, valid_branch)?;
     let outcome = if branch_existed {
+        if base_branch.is_some() {
+            return Err(GitRepoError::BranchAlreadyExists {
+                branch: valid_branch.to_owned(),
+            });
+        }
         if is_branch_checked_out(bare_repo, valid_branch)? {
             return Err(GitRepoError::BranchAlreadyCheckedOut {
                 branch: valid_branch.to_owned(),
             });
         }
-        run_git_checked(GitOperation::WorktreeAdd, GitNetwork::Offline, |cmd| {
-            cmd.arg("--git-dir")
-                .arg(bare_repo)
-                .args(["worktree", "add", "--"])
-                .arg(wt_path)
-                .arg(valid_branch)
-        })
+        run_git_checked(
+            GitOperation::WorktreeAdd,
+            ConfigInspectTarget::GitDir(bare_repo),
+            GitNetwork::Offline,
+            |cmd| {
+                cmd.arg("--git-dir")
+                    .arg(bare_repo)
+                    .args(["worktree", "add", "--"])
+                    .arg(wt_path)
+                    .arg(valid_branch)
+            },
+        )
     } else if let Some(base) = base_branch {
         let base_ref = format!("refs/heads/{base}");
-        run_git_checked(GitOperation::WorktreeAdd, GitNetwork::Offline, |cmd| {
-            cmd.arg("--git-dir")
-                .arg(bare_repo)
-                .args(["worktree", "add", "-b", valid_branch, "--"])
-                .arg(wt_path)
-                .arg(&base_ref)
-        })
+        run_git_checked(
+            GitOperation::WorktreeAdd,
+            ConfigInspectTarget::GitDir(bare_repo),
+            GitNetwork::Offline,
+            |cmd| {
+                cmd.arg("--git-dir")
+                    .arg(bare_repo)
+                    .args(["worktree", "add", "-b", valid_branch, "--"])
+                    .arg(wt_path)
+                    .arg(&base_ref)
+            },
+        )
     } else if has_head_commit(bare_repo)? {
-        run_git_checked(GitOperation::WorktreeAdd, GitNetwork::Offline, |cmd| {
-            cmd.arg("--git-dir")
-                .arg(bare_repo)
-                .args(["worktree", "add", "-b", valid_branch, "--"])
-                .arg(wt_path)
-                .arg("HEAD")
-        })
+        run_git_checked(
+            GitOperation::WorktreeAdd,
+            ConfigInspectTarget::GitDir(bare_repo),
+            GitNetwork::Offline,
+            |cmd| {
+                cmd.arg("--git-dir")
+                    .arg(bare_repo)
+                    .args(["worktree", "add", "-b", valid_branch, "--"])
+                    .arg(wt_path)
+                    .arg("HEAD")
+            },
+        )
     } else {
-        run_git_checked(GitOperation::WorktreeAdd, GitNetwork::Offline, |cmd| {
-            cmd.arg("--git-dir")
-                .arg(bare_repo)
-                .args(["worktree", "add", "--orphan", "-b", valid_branch, "--"])
-                .arg(wt_path)
-        })
+        run_git_checked(
+            GitOperation::WorktreeAdd,
+            ConfigInspectTarget::GitDir(bare_repo),
+            GitNetwork::Offline,
+            |cmd| {
+                cmd.arg("--git-dir")
+                    .arg(bare_repo)
+                    .args(["worktree", "add", "--orphan", "-b", valid_branch, "--"])
+                    .arg(wt_path)
+            },
+        )
     };
 
     if let Err(err) = outcome {
@@ -618,7 +758,7 @@ pub fn inspect_worktree(
     if !exists {
         return WorktreeGitState {
             current_branch: None,
-            dirty: true,
+            dirty: false,
             exists: false,
         };
     }
@@ -640,13 +780,18 @@ pub fn inspect_worktree(
     };
 
     let current_branch = read_worktree_branch(&wt_git_dir);
-    let dirty = match run_git_raw(GitOperation::Status, GitNetwork::Offline, |cmd| {
-        cmd.arg("--git-dir")
-            .arg(&wt_git_dir)
-            .arg("--work-tree")
-            .arg(wt_path)
-            .args(["status", "--porcelain"])
-    }) {
+    let dirty = match run_git_raw(
+        GitOperation::Status,
+        ConfigInspectTarget::GitDir(&wt_git_dir),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir")
+                .arg(&wt_git_dir)
+                .arg("--work-tree")
+                .arg(wt_path)
+                .args(["status", "--porcelain"])
+        },
+    ) {
         Ok(output) if output.status.success() => !output.stdout.is_empty(),
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -697,30 +842,39 @@ pub fn remove_worktree(
                 resolve_trusted_worktree_path(data_dir, project_id, worktree_id, wt_path)?;
             if !force {
                 let wt_git_dir = resolve_trusted_worktree_git_dir(bare_repo, worktree_id)?;
-                let status_output =
-                    run_git_output_checked(GitOperation::Status, GitNetwork::Offline, |cmd| {
+                let status_output = run_git_output_checked(
+                    GitOperation::Status,
+                    ConfigInspectTarget::GitDir(&wt_git_dir),
+                    GitNetwork::Offline,
+                    |cmd| {
                         cmd.arg("--git-dir")
                             .arg(&wt_git_dir)
                             .arg("--work-tree")
                             .arg(&canonical_wt)
                             .args(["status", "--porcelain"])
-                    })?;
+                    },
+                )?;
                 if !status_output.stdout.is_empty() {
                     return Err(GitRepoError::WorktreeDirty { path: canonical_wt });
                 }
             }
-            run_git_checked(GitOperation::WorktreeRemove, GitNetwork::Offline, |cmd| {
-                let builder = cmd
-                    .arg("--git-dir")
-                    .arg(bare_repo)
-                    .args(["worktree", "remove"]);
-                let builder = if force {
-                    builder.arg("--force")
-                } else {
-                    builder
-                };
-                builder.arg("--").arg(&canonical_wt)
-            })?;
+            run_git_checked(
+                GitOperation::WorktreeRemove,
+                ConfigInspectTarget::GitDir(bare_repo),
+                GitNetwork::Offline,
+                |cmd| {
+                    let builder = cmd
+                        .arg("--git-dir")
+                        .arg(bare_repo)
+                        .args(["worktree", "remove"]);
+                    let builder = if force {
+                        builder.arg("--force")
+                    } else {
+                        builder
+                    };
+                    builder.arg("--").arg(&canonical_wt)
+                },
+            )?;
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             if !force {
@@ -737,11 +891,16 @@ pub fn remove_worktree(
     }
 
     if bare_repo.exists() {
-        run_git_checked(GitOperation::WorktreePrune, GitNetwork::Offline, |cmd| {
-            cmd.arg("--git-dir")
-                .arg(bare_repo)
-                .args(["worktree", "prune"])
-        })?;
+        run_git_checked(
+            GitOperation::WorktreePrune,
+            ConfigInspectTarget::GitDir(bare_repo),
+            GitNetwork::Offline,
+            |cmd| {
+                cmd.arg("--git-dir")
+                    .arg(bare_repo)
+                    .args(["worktree", "prune"])
+            },
+        )?;
     }
     Ok(())
 }
@@ -751,11 +910,16 @@ pub fn delete_branch(bare_repo: &Path, branch: &str) -> Result<(), GitRepoError>
     if !bare_repo.exists() || !branch_exists(bare_repo, &valid_branch)? {
         return Ok(());
     }
-    run_git_checked(GitOperation::BranchDelete, GitNetwork::Offline, |cmd| {
-        cmd.arg("--git-dir")
-            .arg(bare_repo)
-            .args(["branch", "-D", "--", &valid_branch])
-    })
+    run_git_checked(
+        GitOperation::BranchDelete,
+        ConfigInspectTarget::GitDir(bare_repo),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir")
+                .arg(bare_repo)
+                .args(["branch", "-D", "--", &valid_branch])
+        },
+    )
 }
 
 pub fn remove_local_project_worktrees(
@@ -1037,23 +1201,33 @@ fn prepare_private_subdir(parent: &Path, name: &str) -> Result<PathBuf, GitRepoE
 
 fn branch_exists(bare_repo: &Path, branch: &str) -> Result<bool, GitRepoError> {
     let ref_name = format!("refs/heads/{branch}");
-    let output = run_git_raw(GitOperation::ShowRef, GitNetwork::Offline, |cmd| {
-        cmd.arg("--git-dir")
-            .arg(bare_repo)
-            .args(["show-ref", "--verify", "--quiet", &ref_name])
-    })?;
+    let output = run_git_raw(
+        GitOperation::ShowRef,
+        ConfigInspectTarget::GitDir(bare_repo),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir")
+                .arg(bare_repo)
+                .args(["show-ref", "--verify", "--quiet", &ref_name])
+        },
+    )?;
     Ok(output.status.success())
 }
 
 fn list_local_branch_names(bare_repo: &Path) -> Result<Vec<String>, GitRepoError> {
-    let output = run_git_output_checked(GitOperation::ForEachRef, GitNetwork::Offline, |cmd| {
-        cmd.arg("--git-dir").arg(bare_repo).args([
-            "for-each-ref",
-            "--sort=refname",
-            "--format=%(refname:lstrip=2)",
-            "refs/heads",
-        ])
-    })?;
+    let output = run_git_output_checked(
+        GitOperation::ForEachRef,
+        ConfigInspectTarget::GitDir(bare_repo),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir").arg(bare_repo).args([
+                "for-each-ref",
+                "--sort=refname",
+                "--format=%(refname:lstrip=2)",
+                "refs/heads",
+            ])
+        },
+    )?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(stdout
         .lines()
@@ -1064,11 +1238,16 @@ fn list_local_branch_names(bare_repo: &Path) -> Result<Vec<String>, GitRepoError
 }
 
 fn is_branch_checked_out(bare_repo: &Path, branch: &str) -> Result<bool, GitRepoError> {
-    let output = run_git_output_checked(GitOperation::WorktreeList, GitNetwork::Offline, |cmd| {
-        cmd.arg("--git-dir")
-            .arg(bare_repo)
-            .args(["worktree", "list", "--porcelain"])
-    })?;
+    let output = run_git_output_checked(
+        GitOperation::WorktreeList,
+        ConfigInspectTarget::GitDir(bare_repo),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir")
+                .arg(bare_repo)
+                .args(["worktree", "list", "--porcelain"])
+        },
+    )?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(parse_worktree_list_porcelain(&stdout)
         .into_iter()
@@ -1126,31 +1305,46 @@ fn parse_worktree_list_porcelain(output: &str) -> Vec<GitWorktreeEntry> {
 }
 
 fn has_head_commit(bare_repo: &Path) -> Result<bool, GitRepoError> {
-    let output = run_git_raw(GitOperation::RevParse, GitNetwork::Offline, |cmd| {
-        cmd.arg("--git-dir")
-            .arg(bare_repo)
-            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-    })?;
+    let output = run_git_raw(
+        GitOperation::RevParse,
+        ConfigInspectTarget::GitDir(bare_repo),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir")
+                .arg(bare_repo)
+                .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        },
+    )?;
     Ok(output.status.success())
 }
 
 fn read_worktree_branch(wt_git_dir: &Path) -> Option<String> {
-    let symbolic = run_git_raw(GitOperation::SymbolicRef, GitNetwork::Offline, |cmd| {
-        cmd.arg("--git-dir")
-            .arg(wt_git_dir)
-            .args(["symbolic-ref", "--short", "HEAD"])
-    })
+    let symbolic = run_git_raw(
+        GitOperation::SymbolicRef,
+        ConfigInspectTarget::GitDir(wt_git_dir),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir")
+                .arg(wt_git_dir)
+                .args(["symbolic-ref", "--short", "HEAD"])
+        },
+    )
     .ok()
     .filter(|output| output.status.success())
     .and_then(|output| non_empty_trimmed_stdout(&output.stdout));
     if symbolic.is_some() {
         return symbolic;
     }
-    run_git_raw(GitOperation::RevParse, GitNetwork::Offline, |cmd| {
-        cmd.arg("--git-dir")
-            .arg(wt_git_dir)
-            .args(["rev-parse", "--short", "HEAD"])
-    })
+    run_git_raw(
+        GitOperation::RevParse,
+        ConfigInspectTarget::GitDir(wt_git_dir),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir")
+                .arg(wt_git_dir)
+                .args(["rev-parse", "--short", "HEAD"])
+        },
+    )
     .ok()
     .filter(|output| output.status.success())
     .and_then(|output| non_empty_trimmed_stdout(&output.stdout))
@@ -1161,45 +1355,85 @@ fn non_empty_trimmed_stdout(stdout: &[u8]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+fn map_hardened_exec_error(operation: GitOperation, err: HardenedGitExecError) -> GitRepoError {
+    match err {
+        HardenedGitExecError::UnsafeConfigFile { path } => GitRepoError::UnsafeConfigFile { path },
+        HardenedGitExecError::ConfigInspectFailed { status, stderr } => {
+            GitRepoError::ConfigInspectionFailed {
+                operation,
+                status,
+                stderr,
+            }
+        }
+        HardenedGitExecError::DubiousOwnership => GitRepoError::ConfigInspectionFailed {
+            operation,
+            status: Some(128),
+            stderr: String::from("dubious ownership"),
+        },
+        HardenedGitExecError::OutputTooLarge => GitRepoError::OutputTooLarge { operation },
+        HardenedGitExecError::TimedOut { timeout } => GitRepoError::TimedOut { operation, timeout },
+        HardenedGitExecError::Spawn(source) => GitRepoError::SpawnGit { operation, source },
+        HardenedGitExecError::ReadOutput(source) => {
+            GitRepoError::ReadGitOutput { operation, source }
+        }
+    }
+}
+
+fn run_git_raw_with_timeout(
+    operation: GitOperation,
+    target: ConfigInspectTarget<'_>,
+    network: GitNetwork,
+    timeout: Duration,
+    configure: impl FnOnce(&mut Command) -> &mut Command,
+) -> Result<CapturedGitOutput, GitRepoError> {
+    let profile = match network {
+        GitNetwork::Offline => HardeningProfile::Offline,
+        GitNetwork::CloneRemote => HardeningProfile::Network {
+            allow_protocols: "https:ssh",
+            inherit_global_config: false,
+        },
+    };
+    run_hardened_git_command(
+        target,
+        profile,
+        &[],
+        GitExecLimits {
+            max_stdout_bytes: MAX_REPO_STDOUT_BYTES,
+            max_stderr_bytes: MAX_STDERR_BYTES,
+            allow_stdout_truncation: false,
+            timeout,
+        },
+        move |cmd| {
+            let prepared = match network {
+                GitNetwork::Offline => cmd,
+                GitNetwork::CloneRemote => cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+            };
+            configure(prepared)
+        },
+    )
+    .map_err(|err| map_hardened_exec_error(operation, err))
+}
+
 fn run_git_raw(
     operation: GitOperation,
+    target: ConfigInspectTarget<'_>,
     network: GitNetwork,
     configure: impl FnOnce(&mut Command) -> &mut Command,
-) -> Result<Output, GitRepoError> {
-    let mut cmd = Command::new("git");
-    let hardened = cmd
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .stdin(Stdio::null())
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-            "-c",
-            "protocol.ext.allow=never",
-        ]);
-    let hardened = match network {
-        GitNetwork::Offline => hardened.args(["-c", "core.sshCommand=/bin/false"]),
-        GitNetwork::CloneRemote => hardened
-            .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
-            .env("GIT_ALLOW_PROTOCOL", "https:ssh"),
+) -> Result<CapturedGitOutput, GitRepoError> {
+    let timeout = match network {
+        GitNetwork::Offline => OFFLINE_GIT_TIMEOUT,
+        GitNetwork::CloneRemote => NETWORK_GIT_TIMEOUT,
     };
-    configure(hardened)
-        .output()
-        .map_err(|source| GitRepoError::SpawnGit { operation, source })
+    run_git_raw_with_timeout(operation, target, network, timeout, configure)
 }
 
 fn run_git_output_checked(
     operation: GitOperation,
+    target: ConfigInspectTarget<'_>,
     network: GitNetwork,
     configure: impl FnOnce(&mut Command) -> &mut Command,
-) -> Result<Output, GitRepoError> {
-    let output = run_git_raw(operation, network, configure)?;
+) -> Result<CapturedGitOutput, GitRepoError> {
+    let output = run_git_raw(operation, target, network, configure)?;
     if output.status.success() {
         return Ok(output);
     }
@@ -1213,10 +1447,11 @@ fn run_git_output_checked(
 
 fn run_git_checked(
     operation: GitOperation,
+    target: ConfigInspectTarget<'_>,
     network: GitNetwork,
     configure: impl FnOnce(&mut Command) -> &mut Command,
 ) -> Result<(), GitRepoError> {
-    let output = run_git_output_checked(operation, network, configure)?;
+    let output = run_git_output_checked(operation, target, network, configure)?;
     drop(output);
     Ok(())
 }
@@ -1229,13 +1464,18 @@ fn cleanup_dir_best_effort(path: &Path) {
     }
 }
 
-fn prune_worktrees_best_effort(bare_repo: &Path) {
+pub(crate) fn prune_worktrees_best_effort(bare_repo: &Path) {
     if bare_repo.exists()
-        && let Err(err) = run_git_checked(GitOperation::WorktreePrune, GitNetwork::Offline, |cmd| {
-            cmd.arg("--git-dir")
-                .arg(bare_repo)
-                .args(["worktree", "prune"])
-        })
+        && let Err(err) = run_git_checked(
+            GitOperation::WorktreePrune,
+            ConfigInspectTarget::GitDir(bare_repo),
+            GitNetwork::Offline,
+            |cmd| {
+                cmd.arg("--git-dir")
+                    .arg(bare_repo)
+                    .args(["worktree", "prune"])
+            },
+        )
     {
         warn!(repo = %bare_repo.display(), %err, "failed to prune git worktrees after cleanup");
     }

@@ -1182,6 +1182,7 @@ mod tests {
             exists: true,
             path: format!("/tmp/wt/{id}"),
             is_primary,
+            task_id: None,
             created_at: 100,
             updated_at: 100,
         }

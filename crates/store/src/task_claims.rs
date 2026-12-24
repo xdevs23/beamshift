@@ -40,6 +40,19 @@ pub struct AcquireTaskClaimOutcome {
 }
 
 #[derive(Debug, Clone)]
+pub struct RefreshTaskClaimInput {
+    pub project_id: ProjectId,
+    pub task_id: TaskId,
+    pub isolation_mode: ClaimIsolationMode,
+    pub canonical_path: Option<String>,
+    pub owner_subject: McpSubject,
+    pub owner_label: String,
+    pub expected_holder: ExpectedClaimHolder,
+    pub write_guard: Option<TaskWriteGuard>,
+    pub actor: BoardEventActor,
+}
+
+#[derive(Debug, Clone)]
 pub struct ReleaseOwnTaskClaimInput {
     pub project_id: ProjectId,
     pub task_id: TaskId,
@@ -160,6 +173,32 @@ impl SqliteStore {
                     task: updated_task,
                     replaced_claim,
                 };
+                Ok((outcome, board_mutated.then_some(working)))
+            },
+            move |(outcome, committed)| {
+                if let Some(working) = committed {
+                    cache_commit.record_committed(&project_id, working);
+                }
+                outcome
+            },
+        )
+    }
+
+    pub fn refresh_existing_task_claim(
+        &self,
+        input: &RefreshTaskClaimInput,
+    ) -> Result<AcquireTaskClaimOutcome, StoreError> {
+        let now = unix_millis_now()?;
+        let input = input.clone();
+        let cache = self.board_fold_cache.clone();
+        let cache_commit = self.board_fold_cache.clone();
+        let project_id = input.project_id.clone();
+        self.transact_immediate_then(
+            move |tx| {
+                ensure_project_exists(tx, &input.project_id)?;
+                let mut working = cache.checkout_mutable_in_tx(tx, &input.project_id)?;
+                let (outcome, board_mutated) =
+                    refresh_existing_claim_with_working(tx, &mut working, &input, now)?;
                 Ok((outcome, board_mutated.then_some(working)))
             },
             move |(outcome, committed)| {
@@ -435,6 +474,146 @@ fn query_unacknowledged_claim_revocations(
         rows.push(parsed);
     }
     Ok(rows)
+}
+
+fn refresh_existing_claim_with_working(
+    tx: &Transaction<'_>,
+    working: &mut crate::board_ledger::MutableBoardSnapshot,
+    input: &RefreshTaskClaimInput,
+    now: i64,
+) -> Result<(AcquireTaskClaimOutcome, bool), StoreError> {
+    let target = working
+        .fold()
+        .visible_task(input.task_id)
+        .ok_or(StoreError::TaskNotFound {
+            id: input.task_id.as_i64(),
+        })?;
+    let existing = verify_refreshable_claim(tx, working.fold(), &target, input)?;
+    update_refreshed_claim_row_in_tx(tx, input, &existing, now)?;
+    clear_subject_task_revocations_in_tx(
+        tx,
+        &input.project_id,
+        &input.owner_subject,
+        input.task_id,
+    )?;
+
+    let claim = TaskClaim {
+        task_id: input.task_id,
+        project_id: input.project_id.clone(),
+        isolation_mode: input.isolation_mode,
+        canonical_path: input.canonical_path.clone(),
+        owner_subject: input.owner_subject.clone(),
+        owner_label: input.owner_label.clone(),
+        claimed_at: now,
+    };
+    let transition_input = AcquireTaskClaimInput {
+        project_id: input.project_id.clone(),
+        task_id: input.task_id,
+        isolation_mode: input.isolation_mode,
+        canonical_path: input.canonical_path.clone(),
+        owner_subject: input.owner_subject.clone(),
+        owner_label: input.owner_label.clone(),
+        force_takeover: false,
+        existing_same_task_owner_liveness: None,
+        expected_holder: None,
+        write_guard: input.write_guard.clone(),
+        actor: input.actor.clone(),
+    };
+    let (updated_task, board_mutated) =
+        transition_claimed_task_in_tx(tx, working, &transition_input, target, now)?;
+    Ok((
+        AcquireTaskClaimOutcome {
+            claim,
+            task: updated_task,
+            replaced_claim: None,
+        },
+        board_mutated,
+    ))
+}
+
+fn verify_refreshable_claim(
+    tx: &Transaction<'_>,
+    fold: &BoardFold,
+    target: &Task,
+    input: &RefreshTaskClaimInput,
+) -> Result<TaskClaim, StoreError> {
+    let existing = query_task_claim(tx, input.task_id)?.ok_or(StoreError::TaskNotFound {
+        id: input.task_id.as_i64(),
+    })?;
+    if existing.project_id != input.project_id
+        || existing.owner_subject != input.expected_holder.owner_subject
+        || existing.claimed_at != input.expected_holder.claimed_at
+        || existing.owner_subject != input.owner_subject
+    {
+        return Err(StoreError::TaskClaimConflict(
+            ClaimConflict::TakeoverHolderChanged {
+                existing: Box::new(existing),
+            },
+        ));
+    }
+    let visible_subtask_ids: Vec<TaskId> = fold
+        .visible_subtasks(input.task_id)
+        .into_iter()
+        .map(|child| child.id)
+        .collect();
+    let other_claims: Vec<TaskClaim> = query_project_claims(tx, &input.project_id)?
+        .into_iter()
+        .filter(|claim| claim.task_id != input.task_id)
+        .collect();
+    let conflict_check = evaluate_claim_conflicts(&ClaimConflictCheck {
+        target,
+        visible_subtask_ids: &visible_subtask_ids,
+        active_claims: &other_claims,
+        caller_subject: &input.owner_subject,
+        isolation_mode: input.isolation_mode,
+        canonical_path: input.canonical_path.as_deref(),
+        force_takeover: false,
+        existing_same_task_owner_liveness: None,
+        expected_holder: None,
+    })
+    .map_err(StoreError::TaskClaimConflict)?;
+    drop(conflict_check);
+    Ok(existing)
+}
+
+fn update_refreshed_claim_row_in_tx(
+    tx: &Transaction<'_>,
+    input: &RefreshTaskClaimInput,
+    existing: &TaskClaim,
+    now: i64,
+) -> Result<(), StoreError> {
+    let updated = tx
+        .execute(
+            "UPDATE task_claims
+             SET isolation_mode = ?2,
+                 canonical_path = ?3,
+                 owner_label = ?4,
+                 claimed_at = ?5
+             WHERE task_id = ?1
+               AND owner_subject = ?6
+               AND claimed_at = ?7;",
+            params![
+                input.task_id.as_i64(),
+                input.isolation_mode.as_str(),
+                input.canonical_path.as_deref(),
+                input.owner_label.as_str(),
+                now,
+                input.expected_holder.owner_subject.to_string(),
+                input.expected_holder.claimed_at,
+            ],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "refresh_existing_task_claim",
+            source,
+        })?;
+    if updated != 1 {
+        return Err(StoreError::TaskClaimConflict(
+            ClaimConflict::TakeoverHolderChanged {
+                existing: Box::new(existing.clone()),
+            },
+        ));
+    }
+    Ok(())
 }
 
 fn query_blocking_claim_revocation(
@@ -1017,7 +1196,7 @@ mod tests {
     fn setup() -> Result<(TempDir, SqliteStore, ProjectId), Box<dyn Error>> {
         let dir = TempDir::new("beamshift-claims-store")?;
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(52));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(53));
         let project_id = ProjectId::new(Uuid::new_v4().to_string());
         let project_root = dir.path.join("repo");
         fs::create_dir_all(&project_root)?;

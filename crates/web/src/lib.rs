@@ -434,13 +434,6 @@ fn App() -> impl IntoView {
         }
         worktrees_error_by_project.with(|map| map.get(&project.id).cloned())
     });
-    let is_managed_git_project = Memo::new(move |_| {
-        active_project.with(|project| {
-            project
-                .as_ref()
-                .is_some_and(project_display::is_managed_git)
-        })
-    });
     let is_git_backed_project = Memo::new(move |_| {
         active_project.with(|project| {
             project
@@ -479,7 +472,12 @@ fn App() -> impl IntoView {
     setup_board_cache_loader(
         board_cache,
         access,
-        board_rev,
+        board_cache::BoardRefreshSignals {
+            board: board_rev,
+            tabs: tabs_rev,
+            ledger: ledger_rev,
+            projects: projects_rev,
+        },
         active_project_id,
         sidepane.open_tab_projects(),
         show_toast,
@@ -915,7 +913,7 @@ fn App() -> impl IntoView {
     };
 
     let term_bar_ctx = TerminalBarCtx {
-        active_is_managed_git: is_managed_git_project,
+        active_is_managed_git: is_git_backed_project,
         active_worktrees,
         can_open_session,
         tabs,
@@ -946,7 +944,7 @@ fn App() -> impl IntoView {
         active_project_id,
         active_tab_id,
         has_project,
-        is_managed_git_project,
+        is_managed_git_project: is_git_backed_project,
         has_detached_vms,
         coding_session_props,
         board,

@@ -72,7 +72,7 @@ pub use schedule::{ScheduleColumnParseError, ScheduleStoreError};
 pub use subagent::{SubagentStoreError, format_terminal_notification_summary};
 pub use task_claims::{
     AcquireTaskClaimInput, AcquireTaskClaimOutcome, ForceReleaseTaskClaimInput,
-    ReleaseOwnTaskClaimInput, ReleaseTaskClaimOutcome,
+    RefreshTaskClaimInput, ReleaseOwnTaskClaimInput, ReleaseTaskClaimOutcome,
 };
 pub use writer::WriterError;
 

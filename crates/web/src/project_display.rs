@@ -185,7 +185,7 @@ pub fn default_project_worktree(
 ) -> Option<&ProjectWorktreeRecord> {
     worktrees
         .iter()
-        .filter(|worktree| worktree.exists)
+        .filter(|worktree| worktree.exists && worktree.task_id.is_none())
         .max_by(|left, right| {
             left.updated_at
                 .cmp(&right.updated_at)
@@ -307,6 +307,7 @@ mod tests {
             exists,
             path: format!("/srv/wt/{id}"),
             is_primary,
+            task_id: None,
             created_at: 1,
             updated_at,
         }
@@ -325,8 +326,10 @@ mod tests {
                 .map(|wt| wt.id.as_str()),
             Some("wt-primary")
         );
+        let mut task_wt = sample_worktree("wt-task", "task/10-demo", false, true, 999);
+        task_wt.task_id = Some(10);
         assert_eq!(
-            default_project_worktree(&[missing_newer, primary, feature_newer])
+            default_project_worktree(&[missing_newer, primary, feature_newer, task_wt])
                 .map(|wt| wt.id.as_str()),
             Some("wt-newer")
         );

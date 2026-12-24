@@ -73,12 +73,19 @@ pub async fn list_worktrees(
             return Ok(Vec::new());
         };
         let worktrees = store.list_worktrees(&pid).map_err(ApiError::from_store)?;
+        let task_id_by_wt: std::collections::HashMap<WorktreeId, i64> = store
+            .list_project_task_checkouts(&pid)
+            .map_err(ApiError::from_store)?
+            .into_iter()
+            .map(|tc| (tc.worktree_id, tc.task_id.as_i64()))
+            .collect();
         Ok(worktrees
             .into_iter()
             .map(|worktree| {
                 let state =
                     git_repos::inspect_worktree(&git_repo, &worktree.id, Path::new(&worktree.path));
-                worktree_to_record(worktree, state)
+                let task_id = task_id_by_wt.get(&worktree.id).copied();
+                worktree_to_record(worktree, state, task_id)
             })
             .collect())
     })
@@ -120,13 +127,23 @@ pub async fn create_worktree(
             &created.worktree.id,
             Path::new(&created.worktree.path),
         );
-        Ok(worktree_to_record(created.worktree, state))
+        Ok(worktree_to_record(created.worktree, state, None))
     })
     .await
     .map_err(|_| ApiError::internal("worktree creation task failed"))?;
     drop(lifecycle_guard);
 
-    Ok((StatusCode::CREATED, Json(result?)))
+    let record = result?;
+    context.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Projects,
+        ProjectId::new(record.project_id.clone()),
+    ));
+    context.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Board,
+        ProjectId::new(record.project_id.clone()),
+    ));
+
+    Ok((StatusCode::CREATED, Json(record)))
 }
 
 pub async fn delete_worktree(
@@ -327,6 +344,16 @@ fn resolve_or_create_for_session_blocking(
             .map_err(ApiError::from_store)?
             .filter(|item| item.project_id == project.id)
             .ok_or_else(|| ApiError::not_found("worktree_not_found", "Worktree not found."))?;
+        if store
+            .get_task_checkout_by_worktree(&existing.id)
+            .map_err(ApiError::from_store)?
+            .is_some()
+        {
+            return Err(ApiError::conflict(
+                "task_checkout_exclusive",
+                "This worktree is reserved for a task checkout. Open the task's session instead.",
+            ));
+        }
         if !Path::new(&existing.path).is_dir() {
             if existing.is_primary {
                 heal_missing_primary_worktree(data_dir, &git_repo, project, &existing)?;
@@ -363,7 +390,13 @@ fn resolve_or_create_for_session_blocking(
     let existing = store
         .list_worktrees(&project.id)
         .map_err(ApiError::from_store)?;
-    if let Some(selected) = select_default_session_worktree(&existing) {
+    let task_checkout_wt_ids: HashSet<WorktreeId> = store
+        .list_project_task_checkouts(&project.id)
+        .map_err(ApiError::from_store)?
+        .into_iter()
+        .map(|tc| tc.worktree_id)
+        .collect();
+    if let Some(selected) = select_default_session_worktree(&existing, &task_checkout_wt_ids) {
         if selected.is_primary && !Path::new(&selected.path).is_dir() {
             heal_missing_primary_worktree(data_dir, &git_repo, project, selected)?;
         }
@@ -425,11 +458,13 @@ fn heal_missing_primary_worktree(
     Ok(())
 }
 
-pub(crate) fn select_default_session_worktree(
-    worktrees: &[ProjectWorktree],
-) -> Option<&ProjectWorktree> {
+pub(crate) fn select_default_session_worktree<'a>(
+    worktrees: &'a [ProjectWorktree],
+    excluded_worktree_ids: &HashSet<WorktreeId>,
+) -> Option<&'a ProjectWorktree> {
     worktrees
         .iter()
+        .filter(|wt| !excluded_worktree_ids.contains(&wt.id))
         .filter(|wt| wt.is_primary || Path::new(&wt.path).is_dir())
         .max_by(|left, right| {
             left.updated_at
@@ -557,6 +592,33 @@ pub fn project_has_active_sessions(
     ))
 }
 
+fn map_git_command_failed(operation: GitOperation, status: Option<i32>, stderr: &str) -> ApiError {
+    warn!(%operation, ?status, %stderr, "git command failed");
+    match operation {
+        GitOperation::Clone => ApiError::bad_gateway(
+            "git_clone_failed",
+            "Failed to clone the remote Git repository.",
+        ),
+        GitOperation::WorktreeRemove => {
+            ApiError::conflict("worktree_remove_failed", "Failed to remove Git worktree.")
+        }
+        GitOperation::CheckRefFormat
+        | GitOperation::Init
+        | GitOperation::CommitTree
+        | GitOperation::UpdateRef
+        | GitOperation::Config
+        | GitOperation::ShowRef
+        | GitOperation::ForEachRef
+        | GitOperation::RevParse
+        | GitOperation::SymbolicRef
+        | GitOperation::WorktreeList
+        | GitOperation::WorktreeAdd
+        | GitOperation::WorktreePrune
+        | GitOperation::BranchDelete
+        | GitOperation::Status => ApiError::internal("Git operation failed on the server."),
+    }
+}
+
 pub fn map_git_repo_error(err: &GitRepoError) -> ApiError {
     match err {
         GitRepoError::EmptyRemoteUrl => ApiError::bad_request("empty_remote_url", err.to_string()),
@@ -572,6 +634,9 @@ pub fn map_git_repo_error(err: &GitRepoError) -> ApiError {
         GitRepoError::BaseBranchNotFound { .. } => {
             ApiError::bad_request("base_branch_not_found", err.to_string())
         }
+        GitRepoError::BranchAlreadyExists { .. } => {
+            ApiError::conflict("branch_already_exists", err.to_string())
+        }
         GitRepoError::BranchAlreadyCheckedOut { .. } => {
             ApiError::conflict("branch_already_checked_out", err.to_string())
         }
@@ -585,13 +650,37 @@ pub fn map_git_repo_error(err: &GitRepoError) -> ApiError {
         GitRepoError::WorktreeMissing { path } => {
             warn!(path = %path.display(), "refused non-force remove for missing worktree");
             ApiError::conflict(
-                "worktree_dirty",
-                "Worktree directory is missing on disk. Pass force=1 to remove it.",
+                "worktree_missing_on_disk",
+                "Worktree directory is missing on disk. Force-delete to remove its record.",
             )
         }
         GitRepoError::UntrustedWorktreePath { path } => {
             warn!(path = %path.display(), "worktree path failed containment validation");
             ApiError::internal("Git worktree path failed safety validation.")
+        }
+        GitRepoError::UnsafeConfigFile { path } => {
+            warn!(path = %path.display(), "git configuration path failed regular-file check");
+            ApiError::internal("Git repository configuration failed safety validation.")
+        }
+        GitRepoError::ConfigInspectionFailed {
+            operation,
+            status,
+            stderr,
+        } => {
+            warn!(%operation, ?status, %stderr, "git config inspection failed");
+            ApiError::internal("Git repository configuration failed safety inspection.")
+        }
+        GitRepoError::TimedOut { operation, timeout } => {
+            warn!(
+                %operation,
+                timeout_ms = timeout.as_millis(),
+                "git command timed out"
+            );
+            ApiError::gateway_timeout("git_command_timed_out", err.to_string())
+        }
+        GitRepoError::OutputTooLarge { operation } => {
+            warn!(%operation, "git command exceeded output cap");
+            ApiError::conflict("git_output_too_large", err.to_string())
         }
         GitRepoError::InvalidIdentifier { .. } => {
             ApiError::bad_request("invalid_identifier", err.to_string())
@@ -600,35 +689,11 @@ pub fn map_git_repo_error(err: &GitRepoError) -> ApiError {
             operation,
             status,
             stderr,
-        } => {
-            warn!(%operation, ?status, %stderr, "git command failed");
-            match operation {
-                GitOperation::Clone => ApiError::bad_gateway(
-                    "git_clone_failed",
-                    "Failed to clone the remote Git repository.",
-                ),
-                GitOperation::WorktreeRemove => {
-                    ApiError::conflict("worktree_remove_failed", "Failed to remove Git worktree.")
-                }
-                GitOperation::CheckRefFormat
-                | GitOperation::Init
-                | GitOperation::CommitTree
-                | GitOperation::UpdateRef
-                | GitOperation::Config
-                | GitOperation::ShowRef
-                | GitOperation::ForEachRef
-                | GitOperation::RevParse
-                | GitOperation::SymbolicRef
-                | GitOperation::WorktreeList
-                | GitOperation::WorktreeAdd
-                | GitOperation::WorktreePrune
-                | GitOperation::BranchDelete
-                | GitOperation::Status => ApiError::internal("Git operation failed on the server."),
-            }
-        }
+        } => map_git_command_failed(*operation, *status, stderr),
         GitRepoError::NonUtf8Path { .. }
         | GitRepoError::PrepareDirectory { .. }
-        | GitRepoError::SpawnGit { .. } => {
+        | GitRepoError::SpawnGit { .. }
+        | GitRepoError::ReadGitOutput { .. } => {
             error!(%err, "managed git storage operation failed");
             ApiError::internal("Git storage operation failed.")
         }
@@ -758,7 +823,11 @@ fn worktree_has_active_session(
     ))
 }
 
-fn worktree_to_record(worktree: ProjectWorktree, state: WorktreeGitState) -> ProjectWorktreeRecord {
+fn worktree_to_record(
+    worktree: ProjectWorktree,
+    state: WorktreeGitState,
+    task_id: Option<i64>,
+) -> ProjectWorktreeRecord {
     ProjectWorktreeRecord {
         id: worktree.id.into_inner(),
         project_id: worktree.project_id.into_inner(),
@@ -769,6 +838,7 @@ fn worktree_to_record(worktree: ProjectWorktree, state: WorktreeGitState) -> Pro
         exists: state.exists,
         path: worktree.path,
         is_primary: worktree.is_primary,
+        task_id,
         created_at: worktree.created_at,
         updated_at: worktree.updated_at,
     }

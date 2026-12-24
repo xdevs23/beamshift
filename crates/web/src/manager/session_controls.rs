@@ -175,8 +175,14 @@ pub(crate) fn derive_sessions_adhoc_gating(
         project_kind,
         AdhocProjectKind::PlainLocal | AdhocProjectKind::LocalGit
     ) && can_start_manual;
-    let branch_blocked = mutex.mode == ProjectSessionMutexModeWire::ManualActive;
-    let manual_blocked = mutex.mode == ProjectSessionMutexModeWire::ManagedActive;
+    let branch_blocked = matches!(
+        mutex.mode,
+        ProjectSessionMutexModeWire::ManualActive | ProjectSessionMutexModeWire::Unknown
+    );
+    let manual_blocked = matches!(
+        mutex.mode,
+        ProjectSessionMutexModeWire::ManagedActive | ProjectSessionMutexModeWire::Unknown
+    );
 
     let branch_checkout = if !show_branch_checkout {
         AdhocLaunchControlState::Hidden
@@ -193,7 +199,13 @@ pub(crate) fn derive_sessions_adhoc_gating(
         AdhocLaunchControlState::Enabled
     };
 
-    let mutex_notice = if branch_checkout.is_blocked() {
+    let mutex_notice = if mutex.mode == ProjectSessionMutexModeWire::Unknown
+        && (branch_checkout.is_blocked() || manual_checkout.is_blocked())
+    {
+        Some(String::from(
+            "Session status is unavailable right now. Launching is temporarily locked.",
+        ))
+    } else if branch_checkout.is_blocked() {
         Some(if mutex.blocking_labels.is_empty() {
             String::from("Branch checkouts locked while manual checkout is active.")
         } else {
@@ -362,6 +374,8 @@ pub(in crate::manager) fn SessionAdhocLaunchControls(
 
 #[component]
 fn BranchCheckoutPickerSheet(adhoc: SessionAdhocLaunchCtx) -> impl IntoView {
+    let close_picker = Callback::new(move |()| adhoc.branch_picker_open.set(false));
+    attach_window_escape(close_picker);
     view! {
         <div
             class=format!("{POP_SHEET} absolute left-0 right-0 top-[calc(100%+6px)] z-40 p-1.5 flex flex-col gap-1 max-h-[240px] overflow-y-auto")
@@ -806,6 +820,21 @@ mod tests {
 
         let local_git_idle =
             derive_sessions_adhoc_gating(AdhocProjectKind::LocalGit, true, true, &idle);
+        let unknown_mutex = ProjectSessionMutexDto {
+            mode: ProjectSessionMutexModeWire::Unknown,
+            blocking_labels: Vec::new(),
+        };
+        let local_git_unknown =
+            derive_sessions_adhoc_gating(AdhocProjectKind::LocalGit, true, true, &unknown_mutex);
+        assert_eq!(
+            local_git_unknown.branch_checkout,
+            AdhocLaunchControlState::Blocked
+        );
+        assert_eq!(
+            local_git_unknown.manual_checkout,
+            AdhocLaunchControlState::Blocked
+        );
+        assert!(local_git_unknown.mutex_notice.is_some());
         assert_eq!(
             local_git_idle.branch_checkout,
             AdhocLaunchControlState::Enabled
@@ -884,6 +913,7 @@ mod tests {
             exists: true,
             path: format!("/srv/wt/{id}"),
             is_primary,
+            task_id: None,
             created_at: 1,
             updated_at,
         }
@@ -948,6 +978,7 @@ mod tests {
             is_running: false,
             worktree_id: Some(String::from("wt-1")),
             worktree_branch: Some(String::from("main")),
+            checkout_pruned: false,
             task_id: None,
             task_key: None,
             imported_origin: None,

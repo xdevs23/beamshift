@@ -617,14 +617,19 @@ pub async fn delete_task(
         || BoardApiError::not_found("task_not_found", format!("Task #{id} not found.")),
     )
     .await?;
+    let lifecycle_guard = context.project_lifecycle_lock.lock().await;
+    let task_ids = ensure_tasks_unclaimed_for_delete(&context, &owner_project_id, task_id).await?;
+
     let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
     let pid_for_delete = owner_project_id.clone();
     let (deleted, deleted_drafts, deleted_checkouts) = task::spawn_blocking(move || {
-        let task_ids = collect_deleted_task_ids(&store, &pid_for_delete, task_id);
         let mut checkouts = Vec::new();
         for &tid in &task_ids {
-            if let Ok(Some(tc)) = store.get_task_checkout(TaskId::new(tid)) {
+            if let Some(tc) = store
+                .get_task_checkout(TaskId::new(tid))
+                .map_err(|err| BoardApiError::from_store(&err))?
+            {
                 checkouts.push(tc);
             }
         }
@@ -648,7 +653,14 @@ pub async fn delete_task(
         ));
     }
 
-    cleanup_idle_task_checkouts_after_delete(&context, &owner_project_id, deleted_checkouts).await;
+    cleanup_idle_task_checkouts_after_delete(
+        &context,
+        &owner_project_id,
+        deleted_checkouts,
+        &lifecycle_guard,
+    )
+    .await;
+    drop(lifecycle_guard);
 
     context.bus.push(ChangeSignal::for_project(
         ChangeTopic::Board,
@@ -663,20 +675,76 @@ pub async fn delete_task(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn ensure_tasks_unclaimed_for_delete(
+    context: &ServerContext,
+    project_id: &ProjectId,
+    task_id: TaskId,
+) -> Result<Vec<i64>, BoardApiError> {
+    let store_for_claims = Arc::clone(&context.store);
+    let pid_for_claims = project_id.clone();
+    let (task_ids, existing_claims) = task::spawn_blocking(move || {
+        let task_ids = collect_deleted_task_ids(&store_for_claims, &pid_for_claims, task_id)?;
+        let mut claims = Vec::new();
+        for &tid in &task_ids {
+            if let Some(claim) = store_for_claims
+                .get_task_claim(TaskId::new(tid))
+                .map_err(|err| BoardApiError::from_store(&err))?
+            {
+                claims.push(claim);
+            }
+        }
+        Ok::<_, BoardApiError>((task_ids, claims))
+    })
+    .await
+    .map_err(|_| BoardApiError::internal("Storage task failed."))??;
+
+    if !existing_claims.is_empty() {
+        let runtime = ClaimRuntime::from_context(context);
+        let subjects: Vec<_> = existing_claims
+            .iter()
+            .map(|claim| claim.owner_subject.clone())
+            .collect();
+        let liveness_map = runtime.liveness.probe_subjects(&subjects).await;
+        if let Some(active) = existing_claims.iter().find(|claim| {
+            liveness_map
+                .get(&claim.owner_subject)
+                .copied()
+                .unwrap_or(beamshift_core::task_claim::SubjectLiveness::Unknown)
+                .is_alive_or_unknown()
+        }) {
+            return Err(BoardApiError::conflict(
+                "task_claimed",
+                format!(
+                    "Task #{} is currently claimed by {}. Stop or release the session before deleting it.",
+                    active.task_id.as_i64(),
+                    active.owner_label
+                ),
+            ));
+        }
+    }
+    Ok(task_ids)
+}
+
 fn collect_deleted_task_ids(
     store: &SqliteStore,
     project_id: &ProjectId,
     task_id: TaskId,
-) -> Vec<i64> {
+) -> Result<Vec<i64>, BoardApiError> {
+    let board = store
+        .load_board(project_id)
+        .map_err(|err| BoardApiError::from_store(&err))?;
     let mut ids = vec![task_id.as_i64()];
-    if let Ok(board) = store.load_board(project_id) {
+    let mut cursor = 0_usize;
+    while cursor < ids.len() {
+        let current = TaskId::new(ids[cursor]);
+        cursor += 1;
         for task in &board.tasks {
-            if task.parent_task_id == Some(task_id) && !ids.contains(&task.id.as_i64()) {
+            if task.parent_task_id == Some(current) && !ids.contains(&task.id.as_i64()) {
                 ids.push(task.id.as_i64());
             }
         }
     }
-    ids
+    Ok(ids)
 }
 
 fn cleanup_deleted_task_drafts(

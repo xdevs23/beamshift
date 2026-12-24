@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use beamshift_confined_fs::resolve_existing_path;
-use beamshift_contracts::{ProjectSessionMutexDto, ProjectSessionMutexModeWire};
-use beamshift_core::ledger::{ConversationKind, LedgerStore};
+use beamshift_contracts::{ProjectSessionMutexDto, ProjectSessionMutexModeWire, RunningVmSummary};
+use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::project::{Project, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::session_mutex::{
     MutexBlocker, MutexBlockerKind, ProjectSessionMutexSnapshot, ProjectSessionMutexState,
@@ -16,11 +16,17 @@ use beamshift_core::task_checkout::TaskCheckoutStore;
 use beamshift_core::task_claim::ClaimIsolationMode;
 use beamshift_core::terminal::{TabMeta, TabState};
 use beamshift_core::worktree::{ProjectWorktree, WorktreeId, WorktreeStore};
+use beamshift_daemon_protocol::client::DaemonClient;
+use beamshift_store::SqliteStore;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::task;
 use tracing::warn;
 
 use crate::api::ApiError;
 use crate::fs_browse;
+use crate::manager_runner::ManagerRunner;
+use crate::manager_vm::{ManagedVmSnapshot, ManagerVmPool};
+use crate::mcp_auth::McpTokenBroker;
 use crate::routes::ServerContext;
 use crate::scratch_cleanup::load_project_roots;
 use crate::task_claims::ClaimRuntime;
@@ -28,20 +34,48 @@ use crate::vms;
 
 const SHORT_ID_LEN: usize = 8;
 
-pub async fn evaluate_project_session_mutex_strict(
-    context: &ServerContext,
-    project: &Project,
-) -> Result<ProjectSessionMutexSnapshot, ApiError> {
-    let runtime = ClaimRuntime::from_context(context);
-    evaluate_project_session_mutex_with_runtime(context, project, &runtime, true).await
+#[derive(Clone)]
+pub struct SessionMutexContext {
+    pub store: Arc<SqliteStore>,
+    pub manager_runner: Arc<ManagerRunner>,
+    pub manager_vms: Arc<ManagerVmPool>,
+    pub daemon: Arc<DaemonClient>,
+    pub mcp_auth: Arc<McpTokenBroker>,
+    pub project_lifecycle_lock: Arc<AsyncMutex<()>>,
+}
+
+impl SessionMutexContext {
+    #[must_use]
+    pub fn from_context(context: &ServerContext) -> Self {
+        Self {
+            store: Arc::clone(&context.store),
+            manager_runner: Arc::clone(&context.manager_runner),
+            manager_vms: Arc::clone(&context.manager_vms),
+            daemon: Arc::clone(&context.daemon),
+            mcp_auth: Arc::clone(&context.mcp_auth),
+            project_lifecycle_lock: Arc::clone(&context.project_lifecycle_lock),
+        }
+    }
+
+    #[must_use]
+    pub fn claim_runtime(&self) -> ClaimRuntime {
+        ClaimRuntime::from_parts(
+            Arc::clone(&self.store),
+            Arc::clone(&self.manager_runner),
+            Arc::clone(&self.manager_vms),
+            Arc::clone(&self.daemon),
+            Arc::clone(&self.mcp_auth),
+        )
+    }
 }
 
 pub async fn evaluate_project_session_mutex_dto(
     context: &ServerContext,
     project: &Project,
 ) -> ProjectSessionMutexDto {
-    let runtime = ClaimRuntime::from_context(context);
-    match evaluate_project_session_mutex_with_runtime(context, project, &runtime, false).await {
+    let mutex_ctx = SessionMutexContext::from_context(context);
+    let runtime = mutex_ctx.claim_runtime();
+    match evaluate_project_session_mutex_with_parts(&mutex_ctx, project, &runtime, false).await {
         Ok(snapshot) => state_to_dto(&snapshot.state()),
         Err(err) => {
             warn!(
@@ -50,7 +84,10 @@ pub async fn evaluate_project_session_mutex_dto(
                 message = err.message(),
                 "failed to evaluate project session mutex for read view"
             );
-            ProjectSessionMutexDto::default()
+            ProjectSessionMutexDto {
+                mode: ProjectSessionMutexModeWire::Unknown,
+                blocking_labels: Vec::new(),
+            }
         }
     }
 }
@@ -60,7 +97,18 @@ pub async fn enforce_session_mutex(
     project: &Project,
     requested: SessionLaunchKind,
 ) -> Result<(), ApiError> {
-    let snapshot = evaluate_project_session_mutex_strict(context, project).await?;
+    let mutex_ctx = SessionMutexContext::from_context(context);
+    enforce_session_mutex_with_context(&mutex_ctx, project, requested).await
+}
+
+pub async fn enforce_session_mutex_with_context(
+    mutex_ctx: &SessionMutexContext,
+    project: &Project,
+    requested: SessionLaunchKind,
+) -> Result<(), ApiError> {
+    let runtime = mutex_ctx.claim_runtime();
+    let snapshot =
+        evaluate_project_session_mutex_with_parts(mutex_ctx, project, &runtime, true).await?;
     snapshot
         .check_launch(requested)
         .map_err(|conflict| ApiError::conflict("session_mutex_blocked", conflict.to_string()))
@@ -72,7 +120,17 @@ pub(crate) async fn evaluate_project_session_mutex_with_runtime(
     runtime: &ClaimRuntime,
     strict_daemon: bool,
 ) -> Result<ProjectSessionMutexSnapshot, ApiError> {
-    let live_tabs = match context.daemon.list_tabs(Some(&project.id)).await {
+    let mutex_ctx = SessionMutexContext::from_context(context);
+    evaluate_project_session_mutex_with_parts(&mutex_ctx, project, runtime, strict_daemon).await
+}
+
+async fn evaluate_project_session_mutex_with_parts(
+    mutex_ctx: &SessionMutexContext,
+    project: &Project,
+    runtime: &ClaimRuntime,
+    strict_daemon: bool,
+) -> Result<ProjectSessionMutexSnapshot, ApiError> {
+    let live_tabs = match mutex_ctx.daemon.list_tabs(Some(&project.id)).await {
         Ok(tabs) => tabs,
         Err(err) if strict_daemon => return Err(ApiError::from_daemon(&err)),
         Err(err) => {
@@ -81,56 +139,70 @@ pub(crate) async fn evaluate_project_session_mutex_with_runtime(
                 %err,
                 "failed to list terminal tabs while inspecting project session mutex"
             );
-            Vec::new()
+            return Ok(ProjectSessionMutexSnapshot::unknown());
         }
     };
-    let live_vm_snapshots = context.manager_vms.live_vm_snapshots().await;
-    let owned_vm_ids = context.manager_vms.owned_vm_ids().await;
-    let workspaces_root = context.manager_vms.workspaces_root();
+    let live_vm_snapshots = mutex_ctx
+        .manager_vms
+        .active_and_evicting_vm_snapshots()
+        .await;
+    let owned_vm_ids = mutex_ctx.manager_vms.owned_vm_ids().await;
+    let workspaces_root = mutex_ctx.manager_vms.workspaces_root();
 
-    let store = Arc::clone(&context.store);
-    let manager_runner = Arc::clone(&context.manager_runner);
+    let store = Arc::clone(&mutex_ctx.store);
+    let manager_runner = Arc::clone(&mutex_ctx.manager_runner);
     let project_owned = project.clone();
 
     let collected = task::spawn_blocking(move || {
-        collect_store_mutex_data(
-            &store,
-            &manager_runner,
-            &project_owned,
-            &live_tabs,
-            &live_vm_snapshots,
-            &owned_vm_ids,
-            &workspaces_root,
-        )
+        collect_store_mutex_data(StoreMutexArgs {
+            store: &store,
+            manager_runner: &manager_runner,
+            project: &project_owned,
+            live_tabs: &live_tabs,
+            live_vm_snapshots: &live_vm_snapshots,
+            owned_vm_ids: &owned_vm_ids,
+            workspaces_root: &workspaces_root,
+            strict_daemon,
+        })
     })
     .await
     .map_err(|_| ApiError::internal("session mutex evaluation task failed"))??;
 
-    let mut managed = collected.managed;
-    let mut manual = collected.manual;
-    collect_claim_blockers(runtime, collected.claims, &mut managed, &mut manual).await;
+    let CollectedMutexData::Evaluated {
+        mut managed,
+        mut manual,
+        claims,
+    } = collected
+    else {
+        return Ok(ProjectSessionMutexSnapshot::unknown());
+    };
+
+    collect_claim_blockers(runtime, claims, &mut managed, &mut manual).await;
 
     Ok(ProjectSessionMutexSnapshot::new(managed, manual))
 }
 
-struct CollectedMutexData {
-    managed: Vec<MutexBlocker>,
-    manual: Vec<MutexBlocker>,
-    claims: Vec<beamshift_core::task_claim::TaskClaim>,
+enum CollectedMutexData {
+    Unknown,
+    Evaluated {
+        managed: Vec<MutexBlocker>,
+        manual: Vec<MutexBlocker>,
+        claims: Vec<beamshift_core::task_claim::TaskClaim>,
+    },
 }
 
-fn collect_store_mutex_data(
-    store: &beamshift_store::SqliteStore,
-    manager_runner: &crate::manager_runner::ManagerRunner,
-    project: &Project,
-    live_tabs: &[TabMeta],
-    live_vm_snapshots: &HashMap<
-        beamshift_core::ledger::ConversationId,
-        crate::manager_vm::ManagedVmSnapshot,
-    >,
-    owned_vm_ids: &HashSet<String>,
-    workspaces_root: &Path,
-) -> Result<CollectedMutexData, ApiError> {
+fn collect_store_mutex_data(args: StoreMutexArgs<'_>) -> Result<CollectedMutexData, ApiError> {
+    let StoreMutexArgs {
+        store,
+        manager_runner,
+        project,
+        live_tabs,
+        live_vm_snapshots,
+        owned_vm_ids,
+        workspaces_root,
+        strict_daemon,
+    } = args;
+
     let worktrees = store
         .list_worktrees(&project.id)
         .map_err(ApiError::from_store)?;
@@ -144,8 +216,31 @@ fn collect_store_mutex_data(
         .list_conversations_by_kind(&project.id, ConversationKind::Coding)
         .map_err(ApiError::from_store)?;
     let project_roots = load_project_roots(store).map_err(ApiError::from_store)?;
-    let mut running_vms = vms::discover_running_vms(None, &project_roots);
-    vms::exclude_managed_vms(&mut running_vms, owned_vm_ids, workspaces_root);
+    let all_running_vms = match vms::discover_running_vms_checked(None, &project_roots) {
+        Ok(found) => found,
+        Err(err) if strict_daemon => {
+            warn!(
+                project_id = %project.id,
+                %err,
+                "VM registry inspection failed during strict session mutex check"
+            );
+            return Err(ApiError::unavailable(
+                "vm_registry_unavailable",
+                "Cannot inspect running VMs right now. Try again shortly.",
+            ));
+        }
+        Err(err) => {
+            warn!(
+                project_id = %project.id,
+                %err,
+                "VM registry inspection failed during session mutex read view"
+            );
+            return Ok(CollectedMutexData::Unknown);
+        }
+    };
+
+    let mut external_running_vms = all_running_vms.clone();
+    vms::exclude_managed_vms(&mut external_running_vms, owned_vm_ids, workspaces_root);
 
     let task_checkout_wt_ids: HashSet<WorktreeId> = task_checkouts
         .into_iter()
@@ -156,6 +251,9 @@ fn collect_store_mutex_data(
         .cloned()
         .map(|wt| (wt.id.clone(), wt))
         .collect();
+
+    let vm_id_to_conv_worktree =
+        build_vm_id_to_coding_worktree_map(&coding_conversations, live_vm_snapshots);
 
     let mut managed = Vec::new();
     let mut manual = Vec::new();
@@ -173,36 +271,70 @@ fn collect_store_mutex_data(
         &mut manual,
     );
     collect_tab_blockers(
-        project,
+        &TabBlockerContext {
+            project,
+            worktrees: &worktrees,
+            wt_by_id: &wt_by_id,
+            task_checkout_wt_ids: &task_checkout_wt_ids,
+            all_running_vms: &all_running_vms,
+            vm_id_to_conv_worktree: &vm_id_to_conv_worktree,
+        },
         live_tabs,
-        &worktrees,
-        &task_checkout_wt_ids,
         &mut managed,
         &mut manual,
     );
     collect_running_vm_blockers(
         project,
-        &running_vms,
+        &external_running_vms,
         &worktrees,
         &task_checkout_wt_ids,
         &mut managed,
         &mut manual,
     );
 
-    Ok(CollectedMutexData {
+    Ok(CollectedMutexData::Evaluated {
         managed,
         manual,
         claims,
     })
 }
 
+#[derive(Clone, Copy)]
+struct StoreMutexArgs<'a> {
+    store: &'a SqliteStore,
+    manager_runner: &'a ManagerRunner,
+    project: &'a Project,
+    live_tabs: &'a [TabMeta],
+    live_vm_snapshots: &'a HashMap<ConversationId, ManagedVmSnapshot>,
+    owned_vm_ids: &'a HashSet<String>,
+    workspaces_root: &'a Path,
+    strict_daemon: bool,
+}
+
+fn build_vm_id_to_coding_worktree_map(
+    coding_conversations: &[beamshift_core::ledger::Conversation],
+    live_vm_snapshots: &HashMap<ConversationId, ManagedVmSnapshot>,
+) -> HashMap<String, (Option<WorktreeId>, bool)> {
+    let mut map = HashMap::new();
+    for conv in coding_conversations {
+        if let Some(snapshot) = live_vm_snapshots.get(&conv.id)
+            && let Some(vm_id) = snapshot.vm_id.as_ref()
+        {
+            drop(map.insert(
+                vm_id.as_str().to_owned(),
+                (conv.worktree_id.clone(), conv.checkout_pruned),
+            ));
+        }
+    }
+    map
+}
+
 struct CodingBlockerContext<'a> {
     project: &'a Project,
     wt_by_id: &'a HashMap<WorktreeId, ProjectWorktree>,
     task_checkout_wt_ids: &'a HashSet<WorktreeId>,
-    live_vm_snapshots:
-        &'a HashMap<beamshift_core::ledger::ConversationId, crate::manager_vm::ManagedVmSnapshot>,
-    manager_runner: &'a crate::manager_runner::ManagerRunner,
+    live_vm_snapshots: &'a HashMap<ConversationId, ManagedVmSnapshot>,
+    manager_runner: &'a ManagerRunner,
 }
 
 fn collect_coding_conversation_blockers(
@@ -218,6 +350,10 @@ fn collect_coding_conversation_blockers(
             continue;
         }
         let label = format!("Session #{}", conv.id.as_i64());
+        if conv.checkout_pruned {
+            managed.push(MutexBlocker::new(MutexBlockerKind::CodingSession, label));
+            continue;
+        }
         match conv.worktree_id.as_ref() {
             Some(wt_id) => {
                 if is_isolated_worktree(
@@ -295,22 +431,37 @@ fn is_isolated_worktree(
     worktree.is_none_or(|wt| !wt.is_primary)
 }
 
+struct TabBlockerContext<'a> {
+    project: &'a Project,
+    worktrees: &'a [ProjectWorktree],
+    wt_by_id: &'a HashMap<WorktreeId, ProjectWorktree>,
+    task_checkout_wt_ids: &'a HashSet<WorktreeId>,
+    all_running_vms: &'a [RunningVmSummary],
+    vm_id_to_conv_worktree: &'a HashMap<String, (Option<WorktreeId>, bool)>,
+}
+
 fn collect_tab_blockers(
-    project: &Project,
+    ctx: &TabBlockerContext<'_>,
     live_tabs: &[TabMeta],
-    worktrees: &[ProjectWorktree],
-    task_checkout_wt_ids: &HashSet<WorktreeId>,
     managed: &mut Vec<MutexBlocker>,
     manual: &mut Vec<MutexBlocker>,
 ) {
-    let primary_resolved = (project.source_kind == ProjectSourceKind::Local)
-        .then(|| resolve_existing_path(Path::new(&project.root_path)).ok())
+    let primary_resolved = (ctx.project.source_kind == ProjectSourceKind::Local)
+        .then(|| resolve_existing_path(Path::new(&ctx.project.root_path)).ok())
         .flatten();
 
-    let resolved_worktrees: Vec<(&ProjectWorktree, Option<std::path::PathBuf>)> = worktrees
+    let resolved_worktrees: Vec<(&ProjectWorktree, Option<std::path::PathBuf>)> = ctx
+        .worktrees
         .iter()
         .map(|wt| (wt, resolve_existing_path(Path::new(&wt.path)).ok()))
         .collect();
+
+    let path_scope = PathBlockerScope {
+        project: ctx.project,
+        resolved_worktrees: &resolved_worktrees,
+        primary_resolved: primary_resolved.as_deref(),
+        task_checkout_wt_ids: ctx.task_checkout_wt_ids,
+    };
 
     for tab in live_tabs {
         if matches!(tab.state, TabState::Exited { .. }) {
@@ -318,19 +469,54 @@ fn collect_tab_blockers(
         }
         let label = format!("Terminal #{}", short_id(tab.id.as_str()));
         if let Some(workdir) = tab.workdir.as_deref() {
-            if let Some((wt, _)) = resolved_worktrees.iter().find(|(wt, resolved)| {
-                fs_browse::paths_match(&wt.path, resolved.as_deref(), workdir)
-            }) && is_isolated_worktree(project, &wt.id, Some(wt), task_checkout_wt_ids)
-            {
-                managed.push(MutexBlocker::new(MutexBlockerKind::TerminalTab, label));
+            classify_path_blocker(
+                &path_scope,
+                workdir,
+                MutexBlockerKind::TerminalTab,
+                label,
+                managed,
+                manual,
+            );
+            continue;
+        }
+
+        if let Some(vm_id) = tab.vm_id.as_deref() {
+            if let Some((wt_id_opt, checkout_pruned)) = ctx.vm_id_to_conv_worktree.get(vm_id) {
+                if *checkout_pruned {
+                    managed.push(MutexBlocker::new(MutexBlockerKind::TerminalTab, label));
+                } else if let Some(wt_id) = wt_id_opt.as_ref()
+                    && is_isolated_worktree(
+                        ctx.project,
+                        wt_id,
+                        ctx.wt_by_id.get(wt_id),
+                        ctx.task_checkout_wt_ids,
+                    )
+                {
+                    managed.push(MutexBlocker::new(MutexBlockerKind::TerminalTab, label));
+                } else if ctx.project.source_kind == ProjectSourceKind::Local {
+                    manual.push(MutexBlocker::new(MutexBlockerKind::TerminalTab, label));
+                }
                 continue;
             }
-            if project.source_kind == ProjectSourceKind::Local
-                && fs_browse::paths_match(&project.root_path, primary_resolved.as_deref(), workdir)
-            {
-                manual.push(MutexBlocker::new(MutexBlockerKind::TerminalTab, label));
+            if let Some(vm) = ctx.all_running_vms.iter().find(|entry| entry.id == vm_id) {
+                if vm.scratch.is_none()
+                    && let Some(vm_path) = vm.project_path.as_deref()
+                {
+                    classify_path_blocker(
+                        &path_scope,
+                        vm_path,
+                        MutexBlockerKind::TerminalTab,
+                        label,
+                        managed,
+                        manual,
+                    );
+                }
+                continue;
             }
-        } else if project.source_kind == ProjectSourceKind::Local {
+            continue;
+        }
+
+        if ctx.project.source_kind == ProjectSourceKind::Local {
             manual.push(MutexBlocker::new(MutexBlockerKind::TerminalTab, label));
         }
     }
@@ -338,7 +524,7 @@ fn collect_tab_blockers(
 
 fn collect_running_vm_blockers(
     project: &Project,
-    running_vms: &[beamshift_contracts::RunningVmSummary],
+    running_vms: &[RunningVmSummary],
     worktrees: &[ProjectWorktree],
     task_checkout_wt_ids: &HashSet<WorktreeId>,
     managed: &mut Vec<MutexBlocker>,
@@ -351,6 +537,12 @@ fn collect_running_vm_blockers(
         .iter()
         .map(|wt| (wt, resolve_existing_path(Path::new(&wt.path)).ok()))
         .collect();
+    let path_scope = PathBlockerScope {
+        project,
+        resolved_worktrees: &resolved_worktrees,
+        primary_resolved: primary_resolved.as_deref(),
+        task_checkout_wt_ids,
+    };
 
     for vm in running_vms {
         if vm.scratch.is_some() {
@@ -360,19 +552,49 @@ fn collect_running_vm_blockers(
             continue;
         };
         let label = format!("VM {}", short_id(&vm.id));
-        if let Some((wt, _)) = resolved_worktrees
-            .iter()
-            .find(|(wt, resolved)| fs_browse::paths_match(&wt.path, resolved.as_deref(), vm_path))
-            && is_isolated_worktree(project, &wt.id, Some(wt), task_checkout_wt_ids)
-        {
-            managed.push(MutexBlocker::new(MutexBlockerKind::RunningVm, label));
-            continue;
-        }
-        if project.source_kind == ProjectSourceKind::Local
-            && fs_browse::paths_match(&project.root_path, primary_resolved.as_deref(), vm_path)
-        {
-            manual.push(MutexBlocker::new(MutexBlockerKind::RunningVm, label));
-        }
+        classify_path_blocker(
+            &path_scope,
+            vm_path,
+            MutexBlockerKind::RunningVm,
+            label,
+            managed,
+            manual,
+        );
+    }
+}
+
+struct PathBlockerScope<'a> {
+    project: &'a Project,
+    resolved_worktrees: &'a [(&'a ProjectWorktree, Option<std::path::PathBuf>)],
+    primary_resolved: Option<&'a Path>,
+    task_checkout_wt_ids: &'a HashSet<WorktreeId>,
+}
+
+fn classify_path_blocker(
+    scope: &PathBlockerScope<'_>,
+    target_path: &str,
+    kind: MutexBlockerKind,
+    label: String,
+    managed: &mut Vec<MutexBlocker>,
+    manual: &mut Vec<MutexBlocker>,
+) {
+    if let Some((wt, _)) = scope
+        .resolved_worktrees
+        .iter()
+        .find(|(wt, resolved)| fs_browse::paths_match(&wt.path, resolved.as_deref(), target_path))
+        && is_isolated_worktree(scope.project, &wt.id, Some(wt), scope.task_checkout_wt_ids)
+    {
+        managed.push(MutexBlocker::new(kind, label));
+        return;
+    }
+    if scope.project.source_kind == ProjectSourceKind::Local
+        && fs_browse::paths_match(
+            &scope.project.root_path,
+            scope.primary_resolved,
+            target_path,
+        )
+    {
+        manual.push(MutexBlocker::new(kind, label));
     }
 }
 
@@ -384,6 +606,7 @@ pub fn state_to_dto(state: &ProjectSessionMutexState) -> ProjectSessionMutexDto 
             ProjectSessionMutexModeWire::ManagedActive
         }
         ProjectSessionMutexState::ManualActive { .. } => ProjectSessionMutexModeWire::ManualActive,
+        ProjectSessionMutexState::Unknown => ProjectSessionMutexModeWire::Unknown,
     };
     ProjectSessionMutexDto {
         mode,
@@ -415,35 +638,201 @@ pub fn project_mutex_launch_kind_for_coding_worktree(
     }
 }
 
-pub async fn enforce_coding_conversation_mutex_by_id(
-    context: &ServerContext,
+pub async fn enforce_coding_conversation_launch_guards(
+    mutex_ctx: &SessionMutexContext,
     project_id: &ProjectId,
-    worktree_id: Option<&WorktreeId>,
+    conversation_id: Option<ConversationId>,
 ) -> Result<(), ApiError> {
-    let store = Arc::clone(&context.store);
+    let store = Arc::clone(&mutex_ctx.store);
     let pid = project_id.clone();
-    let wt_id = worktree_id.cloned();
-    let (project, wt_is_primary) = task::spawn_blocking(move || -> Result<_, ApiError> {
-        let project = store
-            .get_project(&pid)
-            .map_err(ApiError::from_store)?
-            .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
-        let wt_is_primary = match wt_id.as_ref() {
-            Some(id) => store
-                .get_worktree(id)
+    let (project, worktree_id, wt_is_primary) =
+        task::spawn_blocking(move || -> Result<_, ApiError> {
+            let project = store
+                .get_project(&pid)
                 .map_err(ApiError::from_store)?
-                .map(|wt| wt.is_primary),
-            None => None,
-        };
-        Ok((project, wt_is_primary))
-    })
-    .await
-    .map_err(|_| ApiError::internal("session mutex lookup task failed"))??;
+                .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
+            let worktree_id = match conversation_id {
+                Some(cid) => {
+                    let conv = store
+                        .get_conversation(cid)
+                        .map_err(ApiError::from_store)?
+                        .filter(|c| {
+                            c.kind == ConversationKind::Coding
+                                && c.project_id.as_ref() == Some(&pid)
+                        })
+                        .ok_or_else(|| {
+                            ApiError::not_found("conversation_not_found", "Conversation not found.")
+                        })?;
+                    if conv.checkout_pruned {
+                        return Err(ApiError::conflict(
+                            "checkout_pruned",
+                            "This session's checkout was pruned. Chat history remains read-only.",
+                        ));
+                    }
+                    if let Some(wt_id) = conv.worktree_id.as_ref()
+                        && let Some(tc) = store
+                            .get_task_checkout_by_worktree(wt_id)
+                            .map_err(ApiError::from_store)?
+                        && tc.conversation_id != Some(conv.id)
+                    {
+                        return Err(ApiError::conflict(
+                            "task_checkout_superseded",
+                            "This task checkout is owned by another session.",
+                        ));
+                    }
+                    conv.worktree_id
+                }
+                None => None,
+            };
+            let wt_is_primary = match worktree_id.as_ref() {
+                Some(id) => store
+                    .get_worktree(id)
+                    .map_err(ApiError::from_store)?
+                    .map(|wt| wt.is_primary),
+                None => None,
+            };
+            Ok((project, worktree_id, wt_is_primary))
+        })
+        .await
+        .map_err(|_| ApiError::internal("session mutex lookup task failed"))??;
 
     if let Some(launch_kind) =
-        project_mutex_launch_kind_for_coding_worktree(&project, worktree_id, wt_is_primary)
+        project_mutex_launch_kind_for_coding_worktree(&project, worktree_id.as_ref(), wt_is_primary)
     {
-        enforce_session_mutex(context, &project, launch_kind).await?;
+        enforce_session_mutex_with_context(mutex_ctx, &project, launch_kind).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use beamshift_contracts::RunningVmSummary;
+    use beamshift_core::project::{Project, ProjectId, ProjectSourceKind};
+    use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner, TabState};
+    use beamshift_core::worktree::{ProjectWorktree, WorktreeId};
+
+    use super::{TabBlockerContext, collect_tab_blockers};
+
+    fn make_test_tab(
+        project_id: &ProjectId,
+        id: &str,
+        kind: TabKind,
+        label: &str,
+        vm_id: Option<&str>,
+    ) -> TabMeta {
+        TabMeta {
+            id: TabId::new(id),
+            owner: TabOwner::Project(project_id.clone()),
+            kind,
+            label: String::from(label),
+            entrypoint: None,
+            workdir: None,
+            vm_id: vm_id.map(String::from),
+            title: None,
+            created_at: 1,
+            state: TabState::Running,
+        }
+    }
+
+    #[test]
+    fn attach_vm_tab_on_managed_worktree_classified_as_managed_not_manual() {
+        let project = Project {
+            id: ProjectId::new("proj-local-attach"),
+            name: String::from("Local Attach"),
+            root_path: String::from("/tmp/local-attach-root"),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let wt_id = WorktreeId::new("wt-task-1");
+        let worktrees = vec![ProjectWorktree {
+            id: wt_id.clone(),
+            project_id: project.id.clone(),
+            name: String::from("task/1"),
+            branch: Some(String::from("task/1")),
+            path: String::from("/tmp/data/worktrees/proj-local-attach/wt-task-1"),
+            is_primary: false,
+            created_at: 1,
+            updated_at: 1,
+        }];
+        let wt_by_id: HashMap<WorktreeId, ProjectWorktree> = worktrees
+            .iter()
+            .cloned()
+            .map(|wt| (wt.id.clone(), wt))
+            .collect();
+        let task_checkout_wt_ids = HashSet::from([wt_id.clone()]);
+        let vm_id_to_conv_worktree = HashMap::from([(
+            String::from("vm-managed-conv"),
+            (Some(wt_id.clone()), false),
+        )]);
+        let all_running_vms = vec![
+            RunningVmSummary {
+                id: String::from("vm-managed-ext"),
+                project_path: Some(worktrees[0].path.clone()),
+                entrypoint: Some(String::from("codex")),
+                uptime_secs: Some(10),
+                scratch: None,
+            },
+            RunningVmSummary {
+                id: String::from("vm-manual-root"),
+                project_path: Some(project.root_path.clone()),
+                entrypoint: Some(String::from("codex")),
+                uptime_secs: Some(10),
+                scratch: None,
+            },
+        ];
+
+        let tabs = vec![
+            make_test_tab(
+                &project.id,
+                "tab-conv-attach",
+                TabKind::Vm,
+                "Attach conv",
+                Some("vm-managed-conv"),
+            ),
+            make_test_tab(
+                &project.id,
+                "tab-ext-attach",
+                TabKind::Vm,
+                "Attach ext wt",
+                Some("vm-managed-ext"),
+            ),
+            make_test_tab(
+                &project.id,
+                "tab-manual-vm",
+                TabKind::Vm,
+                "Attach primary",
+                Some("vm-manual-root"),
+            ),
+            make_test_tab(
+                &project.id,
+                "tab-host-shell",
+                TabKind::Local,
+                "Host shell",
+                None,
+            ),
+        ];
+
+        let mut managed = Vec::new();
+        let mut manual = Vec::new();
+        collect_tab_blockers(
+            &TabBlockerContext {
+                project: &project,
+                worktrees: &worktrees,
+                wt_by_id: &wt_by_id,
+                task_checkout_wt_ids: &task_checkout_wt_ids,
+                all_running_vms: &all_running_vms,
+                vm_id_to_conv_worktree: &vm_id_to_conv_worktree,
+            },
+            &tabs,
+            &mut managed,
+            &mut manual,
+        );
+
+        assert_eq!(managed.len(), 2);
+        assert_eq!(manual.len(), 2);
+    }
 }

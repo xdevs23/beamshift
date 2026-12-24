@@ -397,6 +397,15 @@ pub async fn create_project(
         }
     };
 
+    let created_pid = ProjectId::new(created.id.clone());
+    context.bus.push(ChangeSignal::for_project(
+        ChangeTopic::Projects,
+        created_pid.clone(),
+    ));
+    context
+        .bus
+        .push(ChangeSignal::for_project(ChangeTopic::Board, created_pid));
+
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -719,17 +728,22 @@ fn verify_project_deletable_and_list_conversations(
                 "Stop running VMs and close active terminals in this project before deleting it.",
             ));
         }
-        if !force
-            && let Some(git_repo) = git_repos::resolve_project_git_repo(project)
-            && worktrees.iter().any(|worktree| {
+        if !force && !worktrees.is_empty() {
+            let Some(git_repo) = git_repos::resolve_project_git_repo(project) else {
+                return Err(ApiError::conflict(
+                    "project_has_dirty_worktrees",
+                    "Cannot verify whether project worktrees have uncommitted changes because the Git repository is unavailable. Force-delete to remove the project anyway.",
+                ));
+            };
+            if worktrees.iter().any(|worktree| {
                 git_repos::inspect_worktree(&git_repo, &worktree.id, FsPath::new(&worktree.path))
                     .dirty
-            })
-        {
-            return Err(ApiError::conflict(
-                "project_has_dirty_worktrees",
-                "One or more worktrees have uncommitted changes or could not be verified. Pass force=1 to delete anyway.",
-            ));
+            }) {
+                return Err(ApiError::conflict(
+                    "project_has_dirty_worktrees",
+                    "One or more worktrees have uncommitted changes or could not be verified. Force-delete to remove the project anyway.",
+                ));
+            }
         }
     }
     let mut conversation_ids: Vec<ConversationId> = store
@@ -1184,8 +1198,12 @@ async fn resolve_session_workdir(
                     "Worktrees require a Git-backed project.",
                 )
             })?;
-            let targets_isolated = managed_git_targets_isolated(context, &options).await?;
-            if targets_isolated {
+            if options.create_worktree
+                || options
+                    .branch
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+            {
                 session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
                     .await?;
             }
@@ -1198,6 +1216,20 @@ async fn resolve_session_workdir(
                 lifecycle_guard,
             )
             .await?;
+            if !session_wt.worktree.is_primary
+                && let Err(err) = session_mutex::enforce_session_mutex(
+                    context,
+                    project,
+                    SessionLaunchKind::Managed,
+                )
+                .await
+            {
+                if let Some(rollback) = session_wt.rollback {
+                    worktrees_api::rollback_created_session_worktree(context, project, rollback)
+                        .await;
+                }
+                return Err(err);
+            }
             let workdir = session_wt.worktree.path.clone();
             Ok(ResolvedSessionWorkdir {
                 workdir,
@@ -1206,35 +1238,6 @@ async fn resolve_session_workdir(
             })
         }
     }
-}
-
-async fn managed_git_targets_isolated(
-    context: &ServerContext,
-    options: &SessionWorktreeOptions,
-) -> Result<bool, ApiError> {
-    if options.create_worktree
-        || options
-            .branch
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-    {
-        return Ok(true);
-    }
-    let Some(raw_wt_id) = options
-        .worktree_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    else {
-        return Ok(false);
-    };
-    let store = Arc::clone(&context.store);
-    let wt_id = WorktreeId::new(raw_wt_id);
-    Ok(task::spawn_blocking(move || store.get_worktree(&wt_id))
-        .await
-        .map_err(|_| ApiError::internal("worktree lookup task failed"))?
-        .map_err(ApiError::from_store)?
-        .is_some_and(|wt| !wt.is_primary))
 }
 
 pub async fn open_scratch_tab(

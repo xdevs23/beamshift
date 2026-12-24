@@ -643,6 +643,8 @@ pub struct ManagerConversationDto {
     pub worktree_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub checkout_pruned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1509,6 +1511,7 @@ mod tests {
                 is_running: false,
                 worktree_id: None,
                 worktree_branch: None,
+                checkout_pruned: false,
                 task_id: None,
                 task_key: None,
                 imported_origin: None,

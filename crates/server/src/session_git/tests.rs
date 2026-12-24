@@ -22,14 +22,16 @@ use uuid::Uuid;
 
 use super::parse::parse_unified_diff;
 use super::process::{
-    PRODUCTION_ALLOWED_PROTOCOLS, build_batch_ssh_command, is_dubious_ownership_error,
-    redact_url_credentials, run_command_with_timeout, summarize_git_error_text,
+    CappedGitOutput, PRODUCTION_ALLOWED_PROTOCOLS, build_batch_ssh_command,
+    is_dubious_ownership_error, map_hardened_error, redact_url_credentials,
+    summarize_git_error_text,
 };
 use super::{
     SessionGitError, SessionGitOperation, SessionGitSyncLocks, read_file_diff, read_status,
     resolve_sync_lock_key, run_sync,
 };
 use crate::api::ApiError;
+use crate::git_hardening::run_command_with_timeout_raw;
 use crate::git_repos::{self, GitRepoError};
 use crate::session_git_api::{map_session_git_error, resolve_target_repo_dir};
 
@@ -925,6 +927,25 @@ fn sibling_worktrees_share_sync_lock_key_on_common_dir() -> Result<(), TestError
     Ok(())
 }
 
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    operation: SessionGitOperation,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    allow_stdout_truncation: bool,
+    timeout: Duration,
+) -> Result<CappedGitOutput, SessionGitError> {
+    run_command_with_timeout_raw(
+        cmd,
+        max_stdout_bytes,
+        max_stderr_bytes,
+        allow_stdout_truncation,
+        timeout,
+    )
+    .map(CappedGitOutput::from)
+    .map_err(|err| map_hardened_error(operation, err))
+}
+
 #[test]
 fn process_timeout_terminates_hung_process_and_returns_timeout_error() -> Result<(), TestError> {
     let mut cmd = Command::new("sh");
@@ -1237,5 +1258,45 @@ fn handles_bare_repo_dubious_ownership_and_nested_git_repo_gracefully() -> Resul
         let err = read_file_diff(&outer.path, bad, None, GitFileGroupWire::Untracked);
         assert!(matches!(err, Err(SessionGitError::InvalidPath)));
     }
+    Ok(())
+}
+
+#[test]
+fn readonly_inspection_blocks_filter_driver_and_textconv_rce() -> Result<(), TestError> {
+    let dir = TempDir::new("beamshift-session-git-filter-rce")?;
+    init_repo(&dir.path, "main")?;
+    fs::write(
+        dir.path.join(".gitattributes"),
+        "*.dat filter=evil=sub diff=evil=diff\n",
+    )?;
+    fs::write(dir.path.join("sample.dat"), "v1\n")?;
+    run_git(&dir.path, &["add", ".gitattributes", "sample.dat"])?;
+    run_git(&dir.path, &["commit", "-m", "seed"])?;
+
+    let marker = dir.path.join("session-git-rce-marker");
+    let cfg = fs::read_to_string(dir.path.join(".git").join("config"))?;
+    let cfg = format!(
+        "{cfg}\n[filter \"evil=sub\"]\n\tclean = sh -c 'touch {}; cat'\n\tsmudge = sh -c 'touch {}; cat'\n\tprocess = sh -c 'touch {}'\n\trequired = true\n[diff \"evil=diff\"]\n\ttextconv = sh -c 'touch {}; cat'\n",
+        marker.display(),
+        marker.display(),
+        marker.display(),
+        marker.display(),
+    );
+    fs::write(dir.path.join(".git").join("config"), cfg)?;
+
+    fs::write(dir.path.join("sample.dat"), "v2\n")?;
+    let status = read_status(&dir.path, false)?;
+    assert!(status.is_git_repo());
+    assert!(
+        !marker.exists(),
+        "filter/textconv executed during read_status"
+    );
+
+    let diff = read_file_diff(&dir.path, "sample.dat", None, GitFileGroupWire::Unstaged)?;
+    assert_eq!(diff.path, "sample.dat");
+    assert!(
+        !marker.exists(),
+        "filter/textconv executed during read_file_diff"
+    );
     Ok(())
 }

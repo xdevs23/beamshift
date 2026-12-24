@@ -10,9 +10,12 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use beamshift_contracts::{
-    BoardSnapshot, CreateManagerConversationRequest, OpenTabRequest, ProjectBranchesResponse,
-    ProjectRecord, ProjectSessionMutexDto, ProjectSessionMutexModeWire, StartBranchSessionRequest,
-    StartTaskSessionRequest,
+    BoardSnapshot, ClaimLivenessWire, CreateManagerConversationRequest,
+    ForkManagerContinuationKind, ForkManagerContinuationRequest, OpenTabRequest,
+    ProjectBranchesResponse, ProjectRecord, ProjectSessionMutexDto, ProjectSessionMutexModeWire,
+    ProjectWorktreeRecord, RecoverManagerTurnMode, RecoverManagerTurnRequest,
+    SendManagerMessageRequest, StartBranchSessionRequest, StartTaskSessionRequest,
+    UpdateSessionWorktreeRequest,
 };
 use beamshift_core::access::{
     AccessStore, AppendPermissionEventSpec, CreateAccessLinkSpec, LedgerEventType, Permission,
@@ -34,8 +37,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    list_project_branches, prune_task_checkout_with_runtime, start_branch_session,
-    start_or_resume_task_session_with_runtime,
+    list_project_branches, prune_task_checkout, prune_task_checkout_with_runtime,
+    start_branch_session, start_or_resume_task_session, start_or_resume_task_session_with_runtime,
 };
 use crate::api::ApiError;
 use crate::api::tests::StopVmRouteFixture;
@@ -62,7 +65,7 @@ impl ControlledLivenessProbe {
 
     fn set(&self, subject: McpSubject, liveness: SubjectLiveness) {
         if let Ok(mut guard) = self.states.lock() {
-            let _previous: Option<SubjectLiveness> = guard.insert(subject, liveness);
+            guard.extend([(subject, liveness)]);
         }
     }
 }
@@ -604,7 +607,7 @@ async fn assert_takeover_and_force_prune(
     .await
     .map_err(|err| map_api_err(&err))?;
     assert!(resumed.resumed);
-    assert_ne!(resumed.conversation.id, started.conversation.id);
+    assert_eq!(resumed.conversation.id, started.conversation.id);
     assert_eq!(resumed.checkout.worktree_id, started.checkout.worktree_id);
     assert_eq!(resumed.checkout.path, started.checkout.path);
     assert!(resumed.checkout.dirty);
@@ -1096,6 +1099,911 @@ async fn rbac_enforced_on_task_sessions_branches_and_mutex_routes() -> Result<()
     assert_eq!(s_branches_ok, StatusCode::OK);
     let parsed_branches: ProjectBranchesResponse = serde_json::from_str(&branches_body)?;
     assert!(parsed_branches.git_backed);
+
+    server.shutdown().await?;
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_probe_start_task_wakes_blocks_duplicates_and_preserves_conversation_on_resume()
+-> Result<(), Box<dyn Error>> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-real-probe-task").await?;
+    drop(defer_signal);
+
+    let repo_dir = fixture.dir.path.join("repo-real-probe");
+    init_local_git_repo(&repo_dir)?;
+    let project = create_local_project(&fixture.context.store, "proj-real-probe", &repo_dir)?;
+    let task_id = create_ready_task(&fixture.context.store, &project.id, "Real Probe Task", None)?;
+
+    let started = start_or_resume_task_session(
+        &fixture.context,
+        &project.id,
+        task_id,
+        StartTaskSessionRequest::default(),
+        None,
+        BoardEventActor::user(),
+    )
+    .await
+    .map_err(|err| map_api_err(&err))?;
+
+    let conv_id = ConversationId::new(started.conversation.id);
+    assert!(fixture.context.manager_runner.is_busy(conv_id));
+    assert!(started.claim.owner_alive);
+    assert_eq!(started.claim.liveness, ClaimLivenessWire::Alive);
+
+    let blocks_after_start = fixture.context.store.list_blocks(conv_id)?;
+    assert!(blocks_after_start.iter().any(|block| {
+        matches!(
+            &block.payload,
+            beamshift_core::ledger::BlockPayload::Text {
+                role: beamshift_core::ledger::Role::User,
+                content,
+                ..
+            } if content.contains("Real Probe Task")
+        )
+    }));
+
+    let dup_err = start_or_resume_task_session(
+        &fixture.context,
+        &project.id,
+        task_id,
+        StartTaskSessionRequest::default(),
+        None,
+        BoardEventActor::user(),
+    )
+    .await
+    .err()
+    .ok_or("second start_task while woken must fail with task_already_claimed")?;
+    assert_eq!(dup_err.status_code(), StatusCode::CONFLICT);
+    assert_eq!(dup_err.error_code(), "task_already_claimed");
+
+    let mutex_dto =
+        crate::session_mutex::evaluate_project_session_mutex_dto(&fixture.context, &project).await;
+    assert_eq!(mutex_dto.mode, ProjectSessionMutexModeWire::ManagedActive);
+
+    let dirty_file = Path::new(&started.checkout.path).join("wip-real.txt");
+    fs::write(&dirty_file, "preserved dirty work\n")?;
+    fixture.context.manager_runner.forget_conversation(conv_id);
+
+    let resumed = start_or_resume_task_session(
+        &fixture.context,
+        &project.id,
+        task_id,
+        StartTaskSessionRequest::default(),
+        None,
+        BoardEventActor::user(),
+    )
+    .await
+    .map_err(|err| map_api_err(&err))?;
+    assert!(resumed.resumed);
+    assert_eq!(resumed.conversation.id, started.conversation.id);
+    assert_eq!(resumed.claim.liveness, ClaimLivenessWire::Alive);
+    assert_eq!(fs::read_to_string(&dirty_file)?, "preserved dirty work\n");
+
+    let revocations = fixture
+        .context
+        .store
+        .list_unacknowledged_claim_revocations(
+            &project.id,
+            &McpSubject::CodingConversation(conv_id),
+            Some(task_id),
+        )?;
+    assert!(revocations.is_empty());
+
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+async fn start_owner_test_server(
+    context: &Arc<crate::routes::ServerContext>,
+) -> Result<(TestHttpServer, String), Box<dyn Error>> {
+    let server = TestHttpServer::start(build_router(Arc::clone(context))).await?;
+    let owner_role = context
+        .store
+        .get_role_by_name(SEEDED_OWNER_ROLE_NAME)?
+        .ok_or("missing owner role")?;
+    let cookie = issue_cookie_for_role(server.addr, &context.store, owner_role.id).await?;
+    Ok((server, cookie))
+}
+
+async fn assert_conflict_json(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    cookie: &str,
+    body: Option<&str>,
+    expected_code: &str,
+) -> Result<(), Box<dyn Error>> {
+    let (status, resp) = send_authed_json(addr, method, path, cookie, body).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "unexpected response: {resp}");
+    assert!(
+        resp.contains(expected_code),
+        "expected {expected_code} in {resp}"
+    );
+    Ok(())
+}
+
+async fn assert_task_checkout_fork_and_superseded_rejected(
+    context: &Arc<crate::routes::ServerContext>,
+    addr: std::net::SocketAddr,
+    cookie: &str,
+    project_id: &ProjectId,
+    task_conv_id: i64,
+    task_wt_id: &str,
+) -> Result<(), Box<dyn Error>> {
+    let fork_body = serde_json::to_string(&ForkManagerContinuationRequest {
+        kind: ForkManagerContinuationKind::NewThread {
+            up_to_block_id: None,
+            content: None,
+        },
+        harness: None,
+        model: None,
+        reasoning_effort: None,
+    })?;
+    assert_conflict_json(
+        addr,
+        "POST",
+        &format!(
+            "/api/projects/{}/sessions/conversations/{task_conv_id}/fork",
+            project_id.as_str()
+        ),
+        cookie,
+        Some(&fork_body),
+        "task_checkout_exclusive",
+    )
+    .await?;
+
+    let superseded_conv = context.store.create_conversation_for_kind(
+        project_id,
+        ConversationKind::Coding,
+        Some(&WorktreeId::new(task_wt_id)),
+    )?;
+    let mutex_ctx = crate::session_mutex::SessionMutexContext::from_context(context);
+    let sup_err = crate::session_mutex::enforce_coding_conversation_launch_guards(
+        &mutex_ctx,
+        project_id,
+        Some(superseded_conv.id),
+    )
+    .await
+    .err()
+    .ok_or("superseded conversation must be rejected")?;
+    assert_eq!(sup_err.status_code(), StatusCode::CONFLICT);
+    assert_eq!(sup_err.error_code(), "task_checkout_superseded");
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_checkout_exclusivity_enforced_across_tabs_sessions_switches_forks_and_superseded()
+-> Result<(), Box<dyn Error>> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-tc-exclusive").await?;
+    drop(defer_signal);
+
+    let repo_dir = fixture.dir.path.join("repo-excl");
+    init_local_git_repo(&repo_dir)?;
+    let project = create_local_project(&fixture.context.store, "proj-excl", &repo_dir)?;
+    let task_id = create_ready_task(&fixture.context.store, &project.id, "Exclusive Task", None)?;
+    let (server, cookie) = start_owner_test_server(&fixture.context).await?;
+
+    let started = start_or_resume_task_session(
+        &fixture.context,
+        &project.id,
+        task_id,
+        StartTaskSessionRequest::default(),
+        None,
+        BoardEventActor::user(),
+    )
+    .await
+    .map_err(|err| map_api_err(&err))?;
+    let task_wt_id = started.checkout.worktree_id.clone();
+
+    let tab_body = serde_json::to_string(&OpenTabRequest::Local {
+        worktree_id: Some(task_wt_id.clone()),
+        branch: None,
+        create_worktree: false,
+        cols: 80,
+        rows: 24,
+    })?;
+    assert_conflict_json(
+        server.addr,
+        "POST",
+        "/api/projects/proj-excl/tabs",
+        &cookie,
+        Some(&tab_body),
+        "task_checkout_exclusive",
+    )
+    .await?;
+
+    let create_conv_body = serde_json::to_string(&CreateManagerConversationRequest {
+        harness: None,
+        model: None,
+        reasoning_effort: None,
+        worktree_id: Some(task_wt_id.clone()),
+        branch: None,
+        create_worktree: false,
+    })?;
+    assert_conflict_json(
+        server.addr,
+        "POST",
+        "/api/projects/proj-excl/sessions/conversations",
+        &cookie,
+        Some(&create_conv_body),
+        "task_checkout_exclusive",
+    )
+    .await?;
+
+    let other_conv = fixture.context.store.create_conversation_for_kind(
+        &project.id,
+        ConversationKind::Coding,
+        None,
+    )?;
+    let switch_body = serde_json::to_string(&UpdateSessionWorktreeRequest {
+        worktree_id: Some(task_wt_id.clone()),
+        branch: None,
+        create_worktree: false,
+    })?;
+    assert_conflict_json(
+        server.addr,
+        "PATCH",
+        &format!(
+            "/api/projects/proj-excl/sessions/conversations/{}/worktree",
+            other_conv.id.as_i64()
+        ),
+        &cookie,
+        Some(&switch_body),
+        "task_checkout_exclusive",
+    )
+    .await?;
+
+    assert_task_checkout_fork_and_superseded_rejected(
+        &fixture.context,
+        server.addr,
+        &cookie,
+        &project.id,
+        started.conversation.id,
+        &task_wt_id,
+    )
+    .await?;
+
+    server.shutdown().await?;
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+fn seed_test_pi_model(store: &SqliteStore) -> Result<(), Box<dyn Error>> {
+    let pi = beamshift_contracts::HarnessId::parse("pi")?;
+    let seeded =
+        beamshift_core::manager_catalog::ManagerCatalogStore::replace_harness_models_if_allowed(
+            store,
+            &pi,
+            beamshift_core::manager_catalog::CatalogWriteGate::Unconditional,
+            &[beamshift_core::manager_catalog::CatalogModel {
+                harness: pi.clone(),
+                id: String::from("test-model"),
+                name: String::from("Test Model"),
+                provider: Some(String::from("test")),
+                context: None,
+                default_effort: beamshift_core::ledger::ReasoningEffort::Medium,
+                supported_efforts: vec![beamshift_core::ledger::ReasoningEffort::Medium],
+            }],
+        )?;
+    assert!(seeded);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pruned_task_checkout_marks_conversation_pruned_and_blocks_send_recover_fork_and_startup()
+-> Result<(), Box<dyn Error>> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-pruned-conv").await?;
+    drop(defer_signal);
+    seed_test_pi_model(&fixture.context.store)?;
+
+    let repo_dir = fixture.dir.path.join("repo-pruned");
+    init_local_git_repo(&repo_dir)?;
+    let project = create_local_project(&fixture.context.store, "proj-pruned", &repo_dir)?;
+    let task_id = create_ready_task(&fixture.context.store, &project.id, "Pruned Task", None)?;
+    let (server, cookie) = start_owner_test_server(&fixture.context).await?;
+
+    let started = start_or_resume_task_session(
+        &fixture.context,
+        &project.id,
+        task_id,
+        StartTaskSessionRequest::default(),
+        None,
+        BoardEventActor::user(),
+    )
+    .await
+    .map_err(|err| map_api_err(&err))?;
+    let conv_id = ConversationId::new(started.conversation.id);
+    fixture.context.manager_runner.forget_conversation(conv_id);
+
+    prune_task_checkout(&fixture.context, &project.id, task_id, false)
+        .await
+        .map_err(|err| map_api_err(&err))?;
+
+    let conv = fixture
+        .context
+        .store
+        .get_conversation(conv_id)?
+        .ok_or("pruned conversation history must remain")?;
+    assert!(conv.checkout_pruned);
+    assert_eq!(conv.worktree_id, None);
+
+    let msg_body = serde_json::to_string(&SendManagerMessageRequest {
+        conversation_id: Some(conv_id.as_i64()),
+        content: String::from("do not run in primary checkout"),
+        attachment_ids: Vec::new(),
+        delivery_mode: beamshift_contracts::MessageDeliveryMode::Queue,
+        harness: None,
+        model: None,
+        reasoning_effort: None,
+        draft_revision: None,
+        draft_target_id: None,
+    })?;
+    assert_conflict_json(
+        server.addr,
+        "POST",
+        &format!(
+            "/api/projects/proj-pruned/sessions/conversations/{}/messages",
+            conv_id.as_i64()
+        ),
+        &cookie,
+        Some(&msg_body),
+        "checkout_pruned",
+    )
+    .await?;
+
+    let recover_body = serde_json::to_string(&RecoverManagerTurnRequest {
+        mode: RecoverManagerTurnMode::Retry,
+        target_block_id: 1,
+    })?;
+    assert_conflict_json(
+        server.addr,
+        "POST",
+        &format!(
+            "/api/projects/proj-pruned/sessions/conversations/{}/recover",
+            conv_id.as_i64()
+        ),
+        &cookie,
+        Some(&recover_body),
+        "checkout_pruned",
+    )
+    .await?;
+
+    let fork_body = serde_json::to_string(&ForkManagerContinuationRequest {
+        kind: ForkManagerContinuationKind::NewThread {
+            up_to_block_id: None,
+            content: None,
+        },
+        harness: None,
+        model: None,
+        reasoning_effort: None,
+    })?;
+    assert_conflict_json(
+        server.addr,
+        "POST",
+        &format!(
+            "/api/projects/proj-pruned/sessions/conversations/{}/fork",
+            conv_id.as_i64()
+        ),
+        &cookie,
+        Some(&fork_body),
+        "checkout_pruned",
+    )
+    .await?;
+
+    let mutex_ctx = crate::session_mutex::SessionMutexContext::from_context(&fixture.context);
+    fixture
+        .context
+        .manager_runner
+        .wake_pending_conversations_on_startup(&mutex_ctx)
+        .await;
+    assert!(!fixture.context.manager_runner.is_busy(conv_id));
+
+    server.shutdown().await?;
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_git_default_session_excludes_task_checkouts_and_sets_is_task_checkout()
+-> Result<(), Box<dyn Error>> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-mg-default-wt").await?;
+    drop(defer_signal);
+
+    let pid = ProjectId::new("proj-mg-def");
+    let bare = git_repos::init_bare_repo(&fixture.context.data_dir, &pid, "main")?;
+    let project = fixture.context.store.create_project(&NewProject {
+        id: pid.clone(),
+        name: String::from("Managed Default"),
+        root_path: bare.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::ManagedGit,
+        remote_url: None,
+    })?;
+    let primary_wt_id = WorktreeId::new("wt-primary-mg");
+    let primary_git = git_repos::create_worktree(
+        &fixture.context.data_dir,
+        &bare,
+        &pid,
+        &primary_wt_id,
+        "main",
+    )?;
+    let primary_wt = fixture.context.store.create_worktree(&NewProjectWorktree {
+        id: primary_wt_id.clone(),
+        project_id: pid.clone(),
+        name: String::from("main"),
+        branch: Some(String::from("main")),
+        path: primary_git.path.to_string_lossy().into_owned(),
+        is_primary: true,
+    })?;
+
+    let task_id = create_ready_task(
+        &fixture.context.store,
+        &project.id,
+        "Task Checkout MG",
+        None,
+    )?;
+    let started = start_or_resume_task_session(
+        &fixture.context,
+        &project.id,
+        task_id,
+        StartTaskSessionRequest::default(),
+        None,
+        BoardEventActor::user(),
+    )
+    .await
+    .map_err(|err| map_api_err(&err))?;
+
+    let (server, cookie) = start_owner_test_server(&fixture.context).await?;
+
+    let (wt_status, wt_body) = send_authed_json(
+        server.addr,
+        "GET",
+        "/api/projects/proj-mg-def/worktrees",
+        &cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(wt_status, StatusCode::OK);
+    let wt_records: Vec<ProjectWorktreeRecord> = serde_json::from_str(&wt_body)?;
+    assert!(
+        wt_records
+            .iter()
+            .any(|wt| wt.id == started.checkout.worktree_id && wt.task_id == Some(task_id.as_i64()))
+    );
+    assert!(
+        wt_records
+            .iter()
+            .any(|wt| wt.id == primary_wt.id.as_str() && wt.task_id.is_none())
+    );
+
+    seed_test_pi_model(&fixture.context.store)?;
+
+    let create_body = serde_json::to_string(&CreateManagerConversationRequest {
+        harness: None,
+        model: None,
+        reasoning_effort: None,
+        worktree_id: None,
+        branch: None,
+        create_worktree: false,
+    })?;
+    let (create_status, create_resp) = send_authed_json(
+        server.addr,
+        "POST",
+        "/api/projects/proj-mg-def/sessions/conversations",
+        &cookie,
+        Some(&create_body),
+    )
+    .await?;
+    assert_eq!(create_status, StatusCode::CREATED);
+    let created: beamshift_contracts::CreateManagerConversationResponse =
+        serde_json::from_str(&create_resp)?;
+    assert_eq!(
+        created.conversation.worktree_id.as_deref(),
+        Some(primary_wt.id.as_str())
+    );
+
+    server.shutdown().await?;
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_missing_dir_succeeds_and_unavailable_git_fails_closed_for_prune_and_project_delete()
+-> Result<(), Box<dyn Error>> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-prune-fail-closed").await?;
+    drop(defer_signal);
+
+    let repo_dir = fixture.dir.path.join("repo-missing-wt");
+    init_local_git_repo(&repo_dir)?;
+    let project = create_local_project(&fixture.context.store, "proj-miss-wt", &repo_dir)?;
+    let task_missing = create_ready_task(
+        &fixture.context.store,
+        &project.id,
+        "Missing Dir Task",
+        None,
+    )?;
+    let task_nogit =
+        create_ready_task(&fixture.context.store, &project.id, "No Git Dir Task", None)?;
+
+    let started_missing = start_or_resume_task_session(
+        &fixture.context,
+        &project.id,
+        task_missing,
+        StartTaskSessionRequest::default(),
+        None,
+        BoardEventActor::user(),
+    )
+    .await
+    .map_err(|err| map_api_err(&err))?;
+    fixture
+        .context
+        .manager_runner
+        .forget_conversation(ConversationId::new(started_missing.conversation.id));
+    fs::remove_dir_all(&started_missing.checkout.path)?;
+    prune_task_checkout(&fixture.context, &project.id, task_missing, false)
+        .await
+        .map_err(|err| map_api_err(&err))?;
+
+    let started_nogit = start_or_resume_task_session(
+        &fixture.context,
+        &project.id,
+        task_nogit,
+        StartTaskSessionRequest::default(),
+        None,
+        BoardEventActor::user(),
+    )
+    .await
+    .map_err(|err| map_api_err(&err))?;
+    fixture
+        .context
+        .manager_runner
+        .forget_conversation(ConversationId::new(started_nogit.conversation.id));
+
+    fs::remove_dir_all(repo_dir.join(".git"))?;
+
+    let prune_err = prune_task_checkout(&fixture.context, &project.id, task_nogit, false)
+        .await
+        .err()
+        .ok_or("non-force prune must fail closed when .git is unavailable")?;
+    assert_eq!(prune_err.status_code(), StatusCode::CONFLICT);
+    assert_eq!(prune_err.error_code(), "git_repo_unavailable");
+
+    let server = TestHttpServer::start(build_router(Arc::clone(&fixture.context))).await?;
+    let owner_role = fixture
+        .context
+        .store
+        .get_role_by_name(SEEDED_OWNER_ROLE_NAME)?
+        .ok_or("missing owner role")?;
+    let cookie = issue_cookie_for_role(server.addr, &fixture.context.store, owner_role.id).await?;
+
+    let (del_status, del_body) = send_authed_json(
+        server.addr,
+        "DELETE",
+        "/api/projects/proj-miss-wt",
+        &cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(del_status, StatusCode::CONFLICT);
+    assert!(del_body.contains("project_has_dirty_worktrees"));
+
+    prune_task_checkout(&fixture.context, &project.id, task_nogit, true)
+        .await
+        .map_err(|err| map_api_err(&err))?;
+    assert!(!Path::new(&started_nogit.checkout.path).exists());
+
+    server.shutdown().await?;
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+fn git_head_oid(repo_dir: &Path) -> Result<String, Box<dyn Error>> {
+    let out = Command::new("git")
+        .current_dir(repo_dir)
+        .args(["rev-parse", "HEAD"])
+        .output()?;
+    assert!(out.status.success());
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn seed_divergent_branch(repo_dir: &Path, branch: &str) -> Result<String, Box<dyn Error>> {
+    let main_oid = git_head_oid(repo_dir)?;
+    assert!(
+        Command::new("git")
+            .current_dir(repo_dir)
+            .args(["checkout", "-b", branch])
+            .output()?
+            .status
+            .success()
+    );
+    fs::write(repo_dir.join("release.txt"), "release commit\n")?;
+    assert!(
+        Command::new("git")
+            .current_dir(repo_dir)
+            .args(["add", "release.txt"])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(repo_dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "release",
+            ])
+            .output()?
+            .status
+            .success()
+    );
+    let release_oid = git_head_oid(repo_dir)?;
+    assert_ne!(main_oid, release_oid);
+    assert!(
+        Command::new("git")
+            .current_dir(repo_dir)
+            .args(["checkout", "main"])
+            .output()?
+            .status
+            .success()
+    );
+    Ok(release_oid)
+}
+
+#[tokio::test]
+async fn delete_task_blocks_live_claim_and_cleans_up_idle_checkout_and_base_branch_honored()
+-> Result<(), Box<dyn Error>> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-del-and-base").await?;
+    drop(defer_signal);
+
+    let repo_dir = fixture.dir.path.join("repo-del-base");
+    init_local_git_repo(&repo_dir)?;
+    let release_oid = seed_divergent_branch(&repo_dir, "release")?;
+
+    let project = create_local_project(&fixture.context.store, "proj-del-base", &repo_dir)?;
+    let task_id = create_ready_task(
+        &fixture.context.store,
+        &project.id,
+        "Base Branch Task",
+        None,
+    )?;
+
+    let pre_branch =
+        beamshift_core::task_checkout::build_task_branch_name(task_id, "Base Branch Task");
+    assert!(
+        Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["branch", &pre_branch, "main"])
+            .output()?
+            .status
+            .success()
+    );
+
+    let started = start_or_resume_task_session(
+        &fixture.context,
+        &project.id,
+        task_id,
+        StartTaskSessionRequest {
+            base_branch: Some(String::from("release")),
+            ..StartTaskSessionRequest::default()
+        },
+        None,
+        BoardEventActor::user(),
+    )
+    .await
+    .map_err(|err| map_api_err(&err))?;
+
+    assert_ne!(started.checkout.branch, pre_branch);
+    assert_eq!(
+        git_head_oid(Path::new(&started.checkout.path))?,
+        release_oid
+    );
+
+    let (server, cookie) = start_owner_test_server(&fixture.context).await?;
+    assert_conflict_json(
+        server.addr,
+        "DELETE",
+        &format!("/api/tasks/{}", task_id.as_i64()),
+        &cookie,
+        None,
+        "task_claimed",
+    )
+    .await?;
+
+    let conv_id = ConversationId::new(started.conversation.id);
+    fixture.context.manager_runner.forget_conversation(conv_id);
+    let (del_ok_status, _) = send_authed_json(
+        server.addr,
+        "DELETE",
+        &format!("/api/tasks/{}", task_id.as_i64()),
+        &cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(del_ok_status, StatusCode::NO_CONTENT);
+    assert!(!Path::new(&started.checkout.path).exists());
+    let conv_after = fixture
+        .context
+        .store
+        .get_conversation(conv_id)?
+        .ok_or("conversation should remain after task deletion")?;
+    assert!(conv_after.checkout_pruned);
+
+    server.shutdown().await?;
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn evicting_vm_holds_mutex_and_claim_and_unknown_liveness_wire() -> Result<(), Box<dyn Error>>
+{
+    let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-evicting-unknown").await?;
+    drop(defer_signal);
+
+    let repo_dir = fixture.dir.path.join("repo-evicting");
+    init_local_git_repo(&repo_dir)?;
+    let project = create_local_project(&fixture.context.store, "proj-evicting", &repo_dir)?;
+    let task_id = create_ready_task(&fixture.context.store, &project.id, "Evicting Task", None)?;
+
+    let started = start_or_resume_task_session(
+        &fixture.context,
+        &project.id,
+        task_id,
+        StartTaskSessionRequest::default(),
+        None,
+        BoardEventActor::user(),
+    )
+    .await
+    .map_err(|err| map_api_err(&err))?;
+    let conv_id = ConversationId::new(started.conversation.id);
+    fixture.context.manager_runner.forget_conversation(conv_id);
+
+    let evicting_vm_id = beamshift_core::manager_session::VmId::parse("vm-evicting-1")?;
+    crate::manager_vm::test_support::insert_evicting_vm(
+        &fixture.context.manager_vms,
+        conv_id,
+        evicting_vm_id,
+    )
+    .await;
+
+    let mutex_evicting =
+        crate::session_mutex::evaluate_project_session_mutex_dto(&fixture.context, &project).await;
+    assert_eq!(
+        mutex_evicting.mode,
+        ProjectSessionMutexModeWire::ManagedActive
+    );
+
+    let live_runtime = ClaimRuntime::from_context(&fixture.context);
+    let liveness_evicting = crate::task_claims::probe_subject(
+        live_runtime.liveness.as_ref(),
+        &McpSubject::CodingConversation(conv_id),
+    )
+    .await;
+    assert_eq!(liveness_evicting, SubjectLiveness::Alive);
+
+    let unknown_probe = Arc::new(ControlledLivenessProbe::new(SubjectLiveness::Unknown));
+    let unknown_runtime = build_claim_runtime(&fixture, unknown_probe);
+    let stored_claim = fixture
+        .context
+        .store
+        .get_task_claim(task_id)?
+        .ok_or("missing claim")?;
+    let unknown_claim_dto =
+        crate::task_claims::build_claim_dto(&unknown_runtime, &stored_claim).await;
+    assert_eq!(unknown_claim_dto.liveness, ClaimLivenessWire::Unknown);
+    assert!(!unknown_claim_dto.owner_alive);
+
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mutex_blocks_recover_fork_and_startup_wake() -> Result<(), Box<dyn Error>> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-mutex-gaps").await?;
+    drop(defer_signal);
+
+    let repo_dir = fixture.dir.path.join("repo-gaps-2");
+    init_local_git_repo(&repo_dir)?;
+    let project = create_local_project(&fixture.context.store, "proj-gaps-2", &repo_dir)?;
+
+    let wt_id = WorktreeId::new("wt-branch-gap");
+    let wt_created = git_repos::create_worktree(
+        &fixture.context.data_dir,
+        &repo_dir.join(".git"),
+        &project.id,
+        &wt_id,
+        "feat/gap",
+    )?;
+    let wt_rec = fixture.context.store.create_worktree(&NewProjectWorktree {
+        id: wt_id.clone(),
+        project_id: project.id.clone(),
+        name: String::from("feat/gap"),
+        branch: Some(String::from("feat/gap")),
+        path: wt_created.path.to_string_lossy().into_owned(),
+        is_primary: false,
+    })?;
+    let managed_conv = fixture.context.store.create_conversation_for_kind(
+        &project.id,
+        ConversationKind::Coding,
+        Some(&wt_rec.id),
+    )?;
+    let user_block_ids = fixture.context.store.append_blocks(
+        managed_conv.id,
+        &[beamshift_core::ledger::NewBlock::visible(
+            beamshift_core::ledger::BlockPayload::Text {
+                role: beamshift_core::ledger::Role::User,
+                content: String::from("pending work"),
+                queued_from: None,
+            },
+        )],
+    )?;
+    let user_block_id = user_block_ids[0];
+
+    let manual_conv = fixture.context.store.create_conversation_for_kind(
+        &project.id,
+        ConversationKind::Coding,
+        None,
+    )?;
+    let manual_vm_id = beamshift_core::manager_session::VmId::parse("vm-manual-gap")?;
+    crate::manager_vm::test_support::insert_tracked_vm_with_id(
+        &fixture.context.manager_vms,
+        manual_conv.id,
+        manual_vm_id,
+        false,
+    )
+    .await;
+
+    let mutex_ctx = crate::session_mutex::SessionMutexContext::from_context(&fixture.context);
+    fixture
+        .context
+        .manager_runner
+        .wake_pending_conversations_on_startup(&mutex_ctx)
+        .await;
+    assert!(!fixture.context.manager_runner.is_busy(managed_conv.id));
+
+    let (server, cookie) = start_owner_test_server(&fixture.context).await?;
+    let recover_body = serde_json::to_string(&RecoverManagerTurnRequest {
+        mode: RecoverManagerTurnMode::Retry,
+        target_block_id: user_block_id.as_i64(),
+    })?;
+    assert_conflict_json(
+        server.addr,
+        "POST",
+        &format!(
+            "/api/projects/proj-gaps-2/sessions/conversations/{}/recover",
+            managed_conv.id.as_i64()
+        ),
+        &cookie,
+        Some(&recover_body),
+        "session_mutex_blocked",
+    )
+    .await?;
+
+    let fork_body = serde_json::to_string(&ForkManagerContinuationRequest {
+        kind: ForkManagerContinuationKind::Rerun {
+            up_to_block_id: user_block_id.as_i64(),
+        },
+        harness: None,
+        model: None,
+        reasoning_effort: None,
+    })?;
+    assert_conflict_json(
+        server.addr,
+        "POST",
+        &format!(
+            "/api/projects/proj-gaps-2/sessions/conversations/{}/fork",
+            managed_conv.id.as_i64()
+        ),
+        &cookie,
+        Some(&fork_body),
+        "session_mutex_blocked",
+    )
+    .await?;
 
     server.shutdown().await?;
     fixture.shutdown_context().await;

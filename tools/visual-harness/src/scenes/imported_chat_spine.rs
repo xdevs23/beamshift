@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use beamshift_contracts::{
-    AgentSessionStatusWire, GetServerDraftResponse, HeadlessSessionSummary,
-    HostCommandSnapshotRecord, ImportedSessionOriginDto, ManagerBlockDto, ManagerBlockPayloadDto,
-    ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
-    ManagerHistoryWindowDto, ManagerRole, ManagerToolKind, ManagerToolPresentationDto,
+    AgentSessionStatusWire, GetServerDraftResponse, GitHeadState, GitRepoStatus,
+    HeadlessSessionSummary, HostCommandSnapshotRecord, ImportedSessionOriginDto, ManagerBlockDto,
+    ManagerBlockPayloadDto, ManagerConversationDto, ManagerConversationResponse,
+    ManagerConversationSettingsDto, ManagerHistoryWindowDto, ManagerOwningVmDto,
+    ManagerOwningVmState, ManagerRole, ManagerToolKind, ManagerToolPresentationDto,
     ReasoningEffortLevel, TerminalSessionImportModeWire,
 };
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,8 @@ use crate::png_codec::synthetic_card_png;
 use crate::receipt::{FIXED_CLOCK_START_MS, MeasurementRecord, PROJECTION_VERSION, VariantConfig};
 use crate::runner::SceneRunContext;
 use crate::scenes::shell::{
-    PROJECT_ID, base_shell_fixtures, default_catalog, harness_id, project_stage_fixtures,
-    standard_variants,
+    PROJECT_ID, base_shell_fixtures, clean_git_status, default_catalog, harness_id,
+    project_stage_fixtures, standard_variants,
 };
 use crate::scenes::{SceneDefinition, SceneFuture};
 use crate::server::{FixturePolicy, FixtureSet, ResponseFixture};
@@ -243,6 +244,30 @@ struct ExpandStepStatePayload {
     clicked_step_expanded: Option<String>,
     clicked_step_thumb_count: usize,
     remaining_step_thumbs: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StageBarButtonBox {
+    label: String,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StageBarGeometryPayload {
+    bar_found: bool,
+    viewport_width: f64,
+    button_count: usize,
+    overlap_pairs: Vec<(String, String)>,
+    out_of_bounds_labels: Vec<String>,
+    open_chats_width: Option<f64>,
+    buttons: Vec<StageBarButtonBox>,
 }
 
 fn push_read_file_pair(
@@ -724,7 +749,10 @@ fn imported_conversation_response(
         run_status: None,
         subagents: Vec::new(),
         recovery: None,
-        owning_vm: None,
+        owning_vm: Some(ManagerOwningVmDto {
+            vm_id: String::from("vm-imported-102"),
+            state: ManagerOwningVmState::Idle,
+        }),
         available_commands: Vec::new(),
     }
 }
@@ -746,7 +774,24 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
     }];
 
     let mut fixtures = base_shell_fixtures(&HostCommandSnapshotRecord::default(), &headless)?;
-    fixtures.extend(project_stage_fixtures(PROJECT_ID)?);
+    let mut stage_fixtures = project_stage_fixtures(PROJECT_ID)?;
+    stage_fixtures.retain(|item| item.key != "project.git_status");
+    let mut ahead_git = clean_git_status();
+    if let GitRepoStatus::Repo(ref mut snapshot) = ahead_git.repo
+        && let GitHeadState::Branch { ref mut ahead, .. } = snapshot.head
+    {
+        *ahead = 62;
+    }
+    stage_fixtures.push(
+        ResponseFixture::get_json(
+            "project.git_status",
+            format!("/api/projects/{PROJECT_ID}/git/status"),
+            FixturePolicy::Repeat,
+            &ahead_git,
+        )?
+        .with_optional(),
+    );
+    fixtures.extend(stage_fixtures);
     fixtures.push(ResponseFixture::get_json(
         "imported.catalog",
         "/api/manager/catalog",
@@ -1321,6 +1366,95 @@ async fn check_expand_single_step_hides_inline_thumb(
     Ok(())
 }
 
+async fn check_stage_utility_bar_layout(ctx: &mut SceneRunContext<'_>) -> HarnessResult<()> {
+    let raw = ctx
+        .page
+        .eval_json(
+            r#"(() => {
+                const bar = document.querySelector('[data-stage-utility-bar="true"]');
+                if (!bar) {
+                    return {
+                        barFound: false,
+                        viewportWidth: window.innerWidth,
+                        buttonCount: 0,
+                        overlapPairs: [],
+                        outOfBoundsLabels: [],
+                        openChatsWidth: null,
+                        buttons: [],
+                    };
+                }
+                const visible = Array.from(bar.querySelectorAll('button'))
+                    .map(btn => {
+                        const r = btn.getBoundingClientRect();
+                        const label = btn.getAttribute('aria-label') || (btn.textContent || '').trim();
+                        return {
+                            label,
+                            left: r.left,
+                            top: r.top,
+                            right: r.right,
+                            bottom: r.bottom,
+                            width: r.width,
+                            height: r.height,
+                        };
+                    })
+                    .filter(b => b.width > 0.5 && b.height > 0.5);
+                const overlapPairs = [];
+                for (let i = 0; i < visible.length; i++) {
+                    for (let j = i + 1; j < visible.length; j++) {
+                        const a = visible[i];
+                        const b = visible[j];
+                        const overlaps =
+                            a.right > b.left + 0.5
+                            && a.left < b.right - 0.5
+                            && a.bottom > b.top + 0.5
+                            && a.top < b.bottom - 0.5;
+                        if (overlaps) {
+                            overlapPairs.push([a.label, b.label]);
+                        }
+                    }
+                }
+                const outOfBoundsLabels = visible
+                    .filter(b => b.left < -0.5 || b.right > window.innerWidth + 0.5)
+                    .map(b => b.label);
+                const openChats = visible.find(b => b.label === 'Open chats');
+                return {
+                    barFound: true,
+                    viewportWidth: window.innerWidth,
+                    buttonCount: visible.length,
+                    overlapPairs,
+                    outOfBoundsLabels,
+                    openChatsWidth: openChats ? openChats.width : null,
+                    buttons: visible,
+                };
+            })()"#,
+        )
+        .await?;
+
+    let geom: StageBarGeometryPayload = serde_json::from_value(raw)
+        .map_err(|err| HarnessError::json("decode stage utility bar geometry payload", err))?;
+
+    let open_chats_ok = if ctx.variant.width < 768 {
+        geom.open_chats_width.is_some_and(|w| w >= 120.0)
+    } else {
+        true
+    };
+    let passed = geom.bar_found
+        && geom.button_count >= 3
+        && geom.overlap_pairs.is_empty()
+        && geom.out_of_bounds_labels.is_empty()
+        && open_chats_ok;
+
+    ctx.check(MeasurementRecord {
+        predicate: String::from(
+            "Stage utility bar buttons never overlap, stay within viewport, and keep mobile Open chats >= 120px wide",
+        ),
+        passed,
+        actual: json!(geom),
+        diagnostic: false,
+    });
+    Ok(())
+}
+
 fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
     Box::pin(async move {
         ctx.page
@@ -1354,6 +1488,7 @@ fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
             .await?;
 
         check_imported_controls_and_spine(ctx).await?;
+        check_stage_utility_bar_layout(ctx).await?;
         check_collapsed_chain_thumbnails(ctx).await?;
         ctx.check(
             check_no_horizontal_clipping(

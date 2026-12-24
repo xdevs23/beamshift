@@ -79,9 +79,17 @@ pub(in crate::manager) fn StageUtilityBar(
         );
     });
 
+    let has_session_controls = ctx.session_controls().is_some();
+    let bar_cls = if has_session_controls {
+        "flex-none w-[min(780px,calc(100%-48px))] max-md:w-full max-md:px-3 max-md:py-2 max-md:border-b max-md:border-divider mx-auto md:pb-2.5 flex md:flex-row md:items-center md:justify-between max-md:flex-col max-md:items-stretch gap-2.5 max-md:gap-2 relative z-[35]"
+    } else {
+        "flex-none w-[min(780px,calc(100%-48px))] max-md:w-full max-md:px-3 max-md:py-2 max-md:border-b max-md:border-divider mx-auto md:pb-2.5 flex flex-wrap md:flex-nowrap items-center justify-between gap-2.5 max-md:gap-x-1.5 max-md:gap-y-2 relative z-[35]"
+    };
+
     view! {
         <div
-            class="flex-none w-[min(780px,calc(100%-48px))] max-md:w-full max-md:px-3 max-md:py-2 max-md:border-b max-md:border-divider mx-auto md:pb-2.5 flex items-center justify-between gap-2.5 relative z-[35]"
+            data-stage-utility-bar="true"
+            class=bar_cls
             on:click=move |event| {
                 event.stop_propagation();
                 owning_vm.confirm_open.set(false);
@@ -91,6 +99,108 @@ pub(in crate::manager) fn StageUtilityBar(
                 ctx.overlays().composer_popover.set(ComposerPopover::None);
             }
         >
+            {if let Some(session_controls) = ctx.session_controls() {
+                view! {
+                    <SessionsStageUtilityControls
+                        ctx=ctx
+                        state=state
+                        owning_vm=owning_vm
+                        session_controls=session_controls
+                        active_conv_id=active_conv_id
+                        active_title=active_title
+                        active_fork_parent=active_fork_parent
+                        has_unread=has_unread
+                        can_stop_vm=can_stop_vm
+                        on_before_stop_vm=close_siblings_for_vm_control
+                    />
+                }
+                .into_any()
+            } else {
+                view! {
+                    <StandardStageUtilityControls
+                        ctx=ctx
+                        state=state
+                        owning_vm=owning_vm
+                        active_conv_id=active_conv_id
+                        active_title=active_title
+                        active_fork_parent=active_fork_parent
+                        has_unread=has_unread
+                        can_stop_vm=can_stop_vm
+                        on_before_stop_vm=close_siblings_for_vm_control
+                    />
+                }
+                .into_any()
+            }}
+        </div>
+    }
+}
+
+#[component]
+fn StandardStageUtilityControls(
+    ctx: RailbarCtx,
+    state: RailbarState,
+    owning_vm: OwningVmControlCtx,
+    active_conv_id: Memo<Option<i64>>,
+    active_title: Memo<String>,
+    active_fork_parent: Memo<Option<i64>>,
+    has_unread: Memo<bool>,
+    can_stop_vm: Memo<bool>,
+    on_before_stop_vm: Callback<()>,
+) -> impl IntoView {
+    view! {
+        <StageTitleHeader
+            ctx=ctx
+            state=state
+            active_conv_id=active_conv_id
+            active_title=active_title
+            active_fork_parent=active_fork_parent
+            has_unread=has_unread
+            confirm_vm_open=owning_vm.confirm_open
+        />
+
+        <div class="inline-flex items-center gap-1.5 flex-none max-md:ml-auto">
+            <Show when=move || can_stop_vm.get()>
+                <OwningVmControl
+                    ctx=owning_vm
+                    on_before_action=on_before_stop_vm
+                />
+            </Show>
+            <RegenerateTitleButton
+                ctx=ctx
+                state=state
+                active_conv_id=active_conv_id
+            />
+            {ctx.role.supports_board_notifications().then(|| {
+                view! {
+                    <BoardNotificationsToggle
+                        ctx=ctx
+                        state=state
+                        confirm_vm_open=owning_vm.confirm_open
+                    />
+                }
+            })}
+            {ctx.schedules().map(|schedules| {
+                view! { <SchedulesControl ctx=schedules /> }
+            })}
+        </div>
+    }
+}
+
+#[component]
+fn SessionsStageUtilityControls(
+    ctx: RailbarCtx,
+    state: RailbarState,
+    owning_vm: OwningVmControlCtx,
+    session_controls: crate::manager::session_controls::CodingSessionControlsCtx,
+    active_conv_id: Memo<Option<i64>>,
+    active_title: Memo<String>,
+    active_fork_parent: Memo<Option<i64>>,
+    has_unread: Memo<bool>,
+    can_stop_vm: Memo<bool>,
+    on_before_stop_vm: Callback<()>,
+) -> impl IntoView {
+    view! {
+        <div class="flex items-center gap-1.5 min-w-0 flex-1">
             <StageTitleHeader
                 ctx=ctx
                 state=state
@@ -100,46 +210,34 @@ pub(in crate::manager) fn StageUtilityBar(
                 has_unread=has_unread
                 confirm_vm_open=owning_vm.confirm_open
             />
+            <RegenerateTitleButton
+                ctx=ctx
+                state=state
+                active_conv_id=active_conv_id
+            />
+        </div>
 
-            <div class="inline-flex items-center gap-1.5 flex-none">
+        <div class="flex items-center gap-1.5 flex-none max-md:w-full max-md:justify-between">
+            <div class="inline-flex items-center gap-1.5 min-w-0 max-md:flex-1">
+                <SessionWorktreeSelector ctx=session_controls />
+                <div class="inline-flex md:hidden items-center flex-none">
+                    <GitStatusTrigger mobile=true />
+                </div>
+            </div>
+            <div class="inline-flex items-center gap-1.5 flex-none md:order-first">
                 <Show when=move || can_stop_vm.get()>
                     <OwningVmControl
                         ctx=owning_vm
-                        on_before_action=close_siblings_for_vm_control
+                        on_before_action=on_before_stop_vm
                     />
                 </Show>
-                <RegenerateTitleButton
-                    ctx=ctx
-                    state=state
-                    active_conv_id=active_conv_id
-                />
-                {ctx.role.supports_board_notifications().then(|| {
-                    view! {
-                        <BoardNotificationsToggle
-                            ctx=ctx
-                            state=state
-                            confirm_vm_open=owning_vm.confirm_open
-                        />
-                    }
-                })}
-                {ctx.schedules().map(|schedules| {
-                    view! { <SchedulesControl ctx=schedules /> }
-                })}
-                {ctx.session_controls().map(|session_controls| {
-                    view! {
-                        <>
-                            <SessionWorktreeSelector ctx=session_controls />
-                            <div class="inline-flex md:hidden items-center gap-1.5 flex-none">
-                                <GitStatusTrigger mobile=true />
-                                <SessionsModeSwitcher
-                                    active_mode=session_controls.sessions_mode
-                                    terminal_count=session_controls.terminal_count
-                                    on_select_mode=session_controls.on_select_sessions_mode
-                                />
-                            </div>
-                        </>
-                    }
-                })}
+                <div class="inline-flex md:hidden items-center flex-none">
+                    <SessionsModeSwitcher
+                        active_mode=session_controls.sessions_mode
+                        terminal_count=session_controls.terminal_count
+                        on_select_mode=session_controls.on_select_sessions_mode
+                    />
+                </div>
             </div>
         </div>
     }
@@ -261,8 +359,14 @@ fn StageTitleHeader(
         Some(RenameCommit::Unchanged) | None => {}
     };
 
+    let header_cls = if ctx.session_controls().is_some() {
+        "inline-flex items-center gap-[7px] min-w-0 flex-1 text-[12.5px] text-text-muted"
+    } else {
+        "inline-flex items-center gap-[7px] min-w-0 max-md:min-w-[160px] flex-1 text-[12.5px] text-text-muted"
+    };
+
     view! {
-        <div class="inline-flex items-center gap-[7px] min-w-0 flex-1 text-[12.5px] text-text-muted">
+        <div class=header_cls>
             <Show
                 when=move || is_editing.get()
                 fallback=move || {

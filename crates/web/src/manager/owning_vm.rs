@@ -315,7 +315,7 @@ pub(in crate::manager) fn OwningVmControl(
         <Show when=move || button_state.get().is_visible()>
             <div
                 node_ref=container_ref
-                class="relative inline-flex items-center flex-none"
+                class="md:relative max-md:static inline-flex items-center flex-none"
                 on:click=move |event| event.stop_propagation()
             >
                 <OwningVmTriggerButton
@@ -473,7 +473,7 @@ fn StopVmConfirmPopover(
     view! {
         <div
             class=format!(
-                "{POP_SHEET} absolute top-[calc(100%+6px)] right-0 max-sm:fixed max-sm:top-[calc(var(--mobile-top-bar-h)+47px)] max-sm:left-3 max-sm:right-3 w-[min(340px,calc(100vw-24px))] max-sm:w-auto p-3 flex flex-col gap-2.5 z-[65]"
+                "{POP_SHEET} absolute top-[calc(100%+6px)] md:right-0 max-md:top-[calc(100%+4px)] max-md:left-3 max-md:right-3 w-[min(340px,calc(100vw-24px))] max-md:w-auto p-3 flex flex-col gap-2.5 z-[65]"
             )
             role="dialog"
             aria-label="Stop owning VM"

@@ -102,7 +102,7 @@ pub(in crate::manager) fn SchedulesControl(ctx: SchedulesControlCtx) -> impl Int
     let actions = build_card_actions(schedules, busy_ids, row_errors);
 
     view! {
-        <div class="relative inline-flex items-center flex-none">
+        <div class="md:relative max-md:static inline-flex items-center flex-none">
             <SchedulesTriggerButton
                 trigger_ref=trigger_ref
                 open=ctx.open
@@ -223,7 +223,7 @@ fn SchedulesPopover(
     view! {
         <div
             class=format!(
-                "{POP_SHEET} absolute top-[calc(100%+6px)] right-0 max-sm:fixed max-sm:top-[calc(var(--mobile-top-bar-h)+47px)] max-sm:left-3 max-sm:right-3 w-[min(460px,calc(100vw-24px))] max-sm:w-auto max-h-[min(72vh,560px)] flex flex-col overflow-hidden z-[65]"
+                "{POP_SHEET} absolute top-[calc(100%+6px)] md:right-0 max-md:top-[calc(100%+4px)] max-md:left-3 max-md:right-3 w-[min(460px,calc(100vw-24px))] max-md:w-auto max-h-[min(72vh,560px)] flex flex-col overflow-hidden z-[65]"
             )
             role="dialog"
             aria-label="Schedules"

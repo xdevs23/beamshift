@@ -525,18 +525,24 @@ fn resolve_worktree_badge(
     active_conversation: Option<&ManagerConversationDto>,
     pending_worktree: &WorktreeChoice,
     worktrees: &[ProjectWorktreeRecord],
+    is_local_project: bool,
 ) -> WorktreeBadgeDisplay {
     if let Some(conv) = active_conversation {
         let matched = conv
             .worktree_id
             .as_deref()
             .and_then(|id| worktrees.iter().find(|wt| wt.id == id));
+        let fallback_label = if conv.worktree_id.is_none() && is_local_project {
+            "Local checkout"
+        } else {
+            "Worktree"
+        };
         let label = conv
             .worktree_branch
             .as_deref()
             .filter(|branch| !branch.is_empty())
             .or_else(|| matched.map(worktree_branch_label))
-            .unwrap_or("Worktree")
+            .unwrap_or(fallback_label)
             .to_owned();
         return WorktreeBadgeDisplay {
             label,
@@ -569,6 +575,11 @@ fn resolve_worktree_badge(
             is_primary: false,
             selected_id: None,
         },
+        WorktreeChoice::Default if is_local_project => WorktreeBadgeDisplay {
+            label: String::from("Local checkout"),
+            is_primary: false,
+            selected_id: None,
+        },
         WorktreeChoice::Default => {
             if let Some(default_wt) = default_project_worktree(worktrees) {
                 WorktreeBadgeDisplay {
@@ -589,11 +600,13 @@ fn resolve_worktree_badge(
 
 #[component]
 pub(in crate::manager) fn SessionWorktreeSelector(ctx: CodingSessionControlsCtx) -> impl IntoView {
+    let is_local_project = ctx.adhoc.get_value().is_local_project;
     let badge = Memo::new(move |_| {
+        let local = is_local_project.get();
         ctx.active_conversation.with(|conv| {
             ctx.pending_worktree.with(|choice| {
                 ctx.worktrees
-                    .with(|list| resolve_worktree_badge(conv.as_ref(), choice, list))
+                    .with(|list| resolve_worktree_badge(conv.as_ref(), choice, list, local))
             })
         })
     });
@@ -612,14 +625,14 @@ pub(in crate::manager) fn SessionWorktreeSelector(ctx: CodingSessionControlsCtx)
             "bg-surface/80 hover:enabled:bg-surface-hi text-text hover:enabled:text-text-strong shadow-[inset_0_0_0_1px_var(--border)]"
         };
         format!(
-            "h-7 max-md:h-[38px] px-2 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] font-medium max-w-[180px] max-sm:max-w-[130px] min-w-0 cursor-pointer transition-colors flex-none disabled:opacity-50 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus {state}"
+            "h-7 max-md:h-[38px] px-2 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] font-medium max-w-[180px] max-md:max-w-full min-w-0 cursor-pointer transition-colors flex-[0_1_auto] disabled:opacity-50 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus {state}"
         )
     };
 
     view! {
         <Show when=move || ctx.is_managed_git.get()>
             <div
-                class="relative inline-flex items-center flex-none"
+                class="md:relative max-md:static inline-flex items-center min-w-0 flex-[0_1_auto]"
                 on:click=move |event| event.stop_propagation()
             >
                 <button
@@ -697,7 +710,7 @@ fn SessionWorktreePopover(
     view! {
         <div
             class=format!(
-                "{POP_SHEET} absolute top-[calc(100%+6px)] right-0 max-sm:fixed max-sm:top-[calc(var(--mobile-top-bar-h)+47px)] max-sm:left-3 max-sm:right-3 w-[min(320px,calc(100vw-24px))] max-sm:w-auto p-2 flex flex-col gap-1.5 z-[65]"
+                "{POP_SHEET} absolute top-[calc(100%+6px)] md:right-0 max-md:top-[calc(100%+4px)] max-md:left-3 max-md:right-3 w-[min(320px,calc(100vw-24px))] max-md:w-auto p-2 flex flex-col gap-1.5 z-[65]"
             )
             role="dialog"
             aria-label="Worktree selector"
@@ -953,13 +966,23 @@ mod tests {
         let feature = sample_worktree("wt-2", "feat/chat", false, 200);
         let list = [primary, feature];
 
-        let default_badge = resolve_worktree_badge(None, &WorktreeChoice::Default, &list);
+        let default_badge = resolve_worktree_badge(None, &WorktreeChoice::Default, &list, false);
         assert_eq!(default_badge.label, "feat/chat");
         assert!(!default_badge.is_primary);
         assert_eq!(default_badge.selected_id.as_deref(), Some("wt-2"));
 
-        let existing_badge =
-            resolve_worktree_badge(None, &WorktreeChoice::Existing(String::from("wt-1")), &list);
+        let local_default_badge =
+            resolve_worktree_badge(None, &WorktreeChoice::Default, &list, true);
+        assert_eq!(local_default_badge.label, "Local checkout");
+        assert!(!local_default_badge.is_primary);
+        assert_eq!(local_default_badge.selected_id, None);
+
+        let existing_badge = resolve_worktree_badge(
+            None,
+            &WorktreeChoice::Existing(String::from("wt-1")),
+            &list,
+            false,
+        );
         assert_eq!(existing_badge.label, "main");
         assert!(existing_badge.is_primary);
 
@@ -987,9 +1010,22 @@ mod tests {
             Some(&conv),
             &WorktreeChoice::CreateNew { branch: None },
             &list,
+            false,
         );
         assert_eq!(active_badge.label, "main");
         assert!(active_badge.is_primary);
         assert_eq!(active_badge.selected_id.as_deref(), Some("wt-1"));
+
+        let mut local_manual_conv = conv;
+        local_manual_conv.worktree_id = None;
+        local_manual_conv.worktree_branch = None;
+        let local_manual_badge = resolve_worktree_badge(
+            Some(&local_manual_conv),
+            &WorktreeChoice::Default,
+            &list,
+            true,
+        );
+        assert_eq!(local_manual_badge.label, "Local checkout");
+        assert_eq!(local_manual_badge.selected_id, None);
     }
 }

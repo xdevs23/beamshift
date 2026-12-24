@@ -2769,10 +2769,10 @@ async fn assert_vm_eviction_preserves_and_delivers_on_resume(
         "Must survive eviction",
     )?;
 
-    let outcome = fx
+    let (outcome, _) = fx
         .runtime
         .manager_runner
-        .stop_owning_vm(fx.other_conv_id, "vm-evict-preserve")
+        .stop_owning_vm(fx.other_conv_id, "vm-evict-preserve", None)
         .await;
     assert_eq!(outcome, StopOwningVmOutcome::Stopped);
     assert!(matches!(

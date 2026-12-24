@@ -272,9 +272,9 @@ async fn move_conversation_stops_active_turn_demotes_queue_keeps_attachments_and
     assert!(
         fixture
             .attachments
-            .claim_batch(
+            .claim_batch_for_owner(
                 StagedAttachmentSurface::Manager,
-                &target_project,
+                crate::staged_attachment_store::StagedAttachmentOwner::Project(&target_project),
                 std::slice::from_ref(&outcome.demoted_attachments[0].id),
             )
             .is_ok()

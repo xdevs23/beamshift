@@ -147,6 +147,25 @@ impl ManagerSessionStore for SqliteStore {
         })
     }
 
+    fn delete_manager_session(&self, conversation_id: ConversationId) -> Result<(), Self::Error> {
+        self.transact(move |tx| {
+            let deleted = tx
+                .execute(
+                    "DELETE FROM manager_sessions WHERE conversation_id = ?1;",
+                    params![conversation_id.as_i64()],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "delete_manager_session",
+                    source,
+                })?;
+            debug!(
+                conversation_id = conversation_id.as_i64(),
+                deleted, "deleted manager session record"
+            );
+            Ok(())
+        })
+    }
+
     fn list_active_manager_sessions(&self) -> Result<Vec<ManagerSessionRecord>, Self::Error> {
         self.with_connection(|connection| {
             let mut stmt = connection

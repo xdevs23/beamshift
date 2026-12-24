@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 
-use beamshift_contracts::{ManagerOwningVmDto, ManagerOwningVmState};
+use beamshift_contracts::{ManagerOwningVmDto, ManagerOwningVmState, ScratchSummary};
 use leptos::html::{Button, Div};
 use leptos::prelude::*;
 use web_sys::{HtmlElement, Node};
 
+use crate::chat_role::ChatSurfaceRole;
 use crate::icons::{IconAlertCircle, IconClose, IconStop};
 use crate::manager::composer::{ComposerActivity, ComposerPopover};
 use crate::manager::pickers::attach_window_escape;
@@ -16,6 +17,8 @@ use crate::styles::POP_SHEET;
 
 #[derive(Clone, Copy)]
 pub(in crate::manager) struct OwningVmControlCtx {
+    pub(in crate::manager) role: ChatSurfaceRole,
+    pub(in crate::manager) active_scratch: Memo<Option<ScratchSummary>>,
     pub(in crate::manager) owning_vm: Memo<Option<ManagerOwningVmDto>>,
     pub(in crate::manager) activity: Memo<ComposerActivity>,
     pub(in crate::manager) conversation_busy: Memo<bool>,
@@ -29,6 +32,7 @@ pub(in crate::manager) enum StopVmClickAction {
     None,
     StopDirectly,
     ConfirmActiveWork,
+    ConfirmScratch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,10 +129,23 @@ pub(in crate::manager) fn evaluate_stop_vm_state(
 }
 
 #[must_use]
-pub(in crate::manager) const fn plan_stop_vm_click(state: StopVmButtonState) -> StopVmClickAction {
+pub(in crate::manager) const fn requires_stop_vm_confirmation(
+    role: ChatSurfaceRole,
+    active_work: StopVmActiveWork,
+) -> bool {
+    matches!(role, ChatSurfaceRole::ScratchSession) || active_work.requires_confirmation()
+}
+
+#[must_use]
+pub(in crate::manager) const fn plan_stop_vm_click(
+    role: ChatSurfaceRole,
+    state: StopVmButtonState,
+) -> StopVmClickAction {
     match state {
         StopVmButtonState::Ready { active_work } => {
-            if active_work.requires_confirmation() {
+            if matches!(role, ChatSurfaceRole::ScratchSession) {
+                StopVmClickAction::ConfirmScratch
+            } else if active_work.requires_confirmation() {
                 StopVmClickAction::ConfirmActiveWork
             } else {
                 StopVmClickAction::StopDirectly
@@ -137,6 +154,30 @@ pub(in crate::manager) const fn plan_stop_vm_click(state: StopVmButtonState) -> 
         StopVmButtonState::Hidden
         | StopVmButtonState::Stopping { .. }
         | StopVmButtonState::ConversationBusy { .. } => StopVmClickAction::None,
+    }
+}
+
+#[must_use]
+pub(in crate::manager) fn scratch_stop_warning_message(
+    active_work: StopVmActiveWork,
+    scratch: Option<&ScratchSummary>,
+) -> String {
+    let delete_warning = match scratch {
+        Some(summary) => format!(
+            "Stopping this VM permanently deletes {} and everything created inside it.",
+            summary.path
+        ),
+        None => String::from(
+            "Stopping this VM permanently deletes its temporary scratch folder and everything created inside it.",
+        ),
+    };
+    match active_work {
+        StopVmActiveWork::Idle => delete_warning,
+        StopVmActiveWork::ActiveTurn
+        | StopVmActiveWork::Subagents
+        | StopVmActiveWork::TurnAndSubagents => {
+            format!("{} {delete_warning}", active_work.warning_message())
+        }
     }
 }
 
@@ -323,17 +364,11 @@ fn OwningVmTriggerButton(
                 }
             }
             aria-haspopup=move || {
-                button_state
-                    .get()
-                    .active_work()
-                    .requires_confirmation()
+                requires_stop_vm_confirmation(ctx.role, button_state.get().active_work())
                     .then_some("dialog")
             }
             aria-expanded=move || {
-                button_state
-                    .get()
-                    .active_work()
-                    .requires_confirmation()
+                requires_stop_vm_confirmation(ctx.role, button_state.get().active_work())
                     .then_some(if ctx.confirm_open.get() { "true" } else { "false" })
             }
             aria-disabled=move || if button_state.get().is_disabled() { "true" } else { "false" }
@@ -351,7 +386,7 @@ fn OwningVmTriggerButton(
             disabled=move || button_state.get().is_disabled()
             on:click=move |_| {
                 let current = button_state.get_untracked();
-                match plan_stop_vm_click(current) {
+                match plan_stop_vm_click(ctx.role, current) {
                     StopVmClickAction::None => {}
                     StopVmClickAction::StopDirectly => {
                         on_before_action.run(());
@@ -364,7 +399,7 @@ fn OwningVmTriggerButton(
                             restore_focus_from_popover(&trigger_ref, false);
                         }
                     }
-                    StopVmClickAction::ConfirmActiveWork => {
+                    StopVmClickAction::ConfirmActiveWork | StopVmClickAction::ConfirmScratch => {
                         on_before_action.run(());
                         ctx.confirm_open.update(|open| *open = !*open);
                     }
@@ -412,6 +447,7 @@ fn StopVmConfirmPopover(
 
     attach_window_escape(close_and_restore_focus);
 
+    let is_scratch = matches!(ctx.role, ChatSurfaceRole::ScratchSession);
     let vm_short_id = Memo::new(move |_| {
         ctx.owning_vm.with(|owning| {
             owning
@@ -421,12 +457,23 @@ fn StopVmConfirmPopover(
         })
     });
 
-    let warning_text = Memo::new(move |_| button_state.get().active_work().warning_message());
+    let heading_text = Memo::new(move |_| {
+        if is_scratch {
+            ctx.active_scratch.with(|scratch| match scratch {
+                Some(summary) if !summary.name.trim().is_empty() => {
+                    format!("Stop {}?", summary.name)
+                }
+                _ => String::from("Stop scratch VM?"),
+            })
+        } else {
+            String::from("Stop owning VM?")
+        }
+    });
 
     view! {
         <div
             class=format!(
-                "{POP_SHEET} absolute top-[calc(100%+6px)] right-0 max-sm:fixed max-sm:top-[calc(var(--mobile-top-bar-h)+47px)] max-sm:left-3 max-sm:right-3 w-[min(320px,calc(100vw-24px))] max-sm:w-auto p-3 flex flex-col gap-2.5 z-[65]"
+                "{POP_SHEET} absolute top-[calc(100%+6px)] right-0 max-sm:fixed max-sm:top-[calc(var(--mobile-top-bar-h)+47px)] max-sm:left-3 max-sm:right-3 w-[min(340px,calc(100vw-24px))] max-sm:w-auto p-3 flex flex-col gap-2.5 z-[65]"
             )
             role="dialog"
             aria-label="Stop owning VM"
@@ -436,7 +483,7 @@ fn StopVmConfirmPopover(
                     <IconAlertCircle class="!w-4 !h-4 text-danger-text flex-none mt-0.5" />
                     <div class="min-w-0">
                         <h2 class="text-[13px] font-semibold text-text-strong leading-snug">
-                            "Stop owning VM?"
+                            {move || heading_text.get()}
                         </h2>
                         {move || {
                             vm_short_id.get().map(|short_id| {
@@ -460,8 +507,35 @@ fn StopVmConfirmPopover(
                 </button>
             </div>
 
-            <p class="text-[12px] leading-relaxed text-text-muted">
-                {move || warning_text.get()}
+            <p class="text-[12px] leading-relaxed text-text-muted wrap-anywhere">
+                {move || {
+                    let active_work = button_state.get().active_work();
+                    if is_scratch {
+                        let scratch = ctx.active_scratch.get();
+                        match scratch {
+                            Some(summary) => {
+                                let active_prefix = active_work
+                                    .requires_confirmation()
+                                    .then(|| format!("{} ", active_work.warning_message()));
+                                view! {
+                                    <>
+                                        {active_prefix}
+                                        "Stops the isolated microVM and permanently deletes "
+                                        <span class="font-mono text-text">{summary.path}</span>
+                                        " with everything created in it."
+                                    </>
+                                }
+                                .into_any()
+                            }
+                            None => view! {
+                                <>{scratch_stop_warning_message(active_work, None)}</>
+                            }
+                            .into_any(),
+                        }
+                    } else {
+                        view! { <>{active_work.warning_message()}</> }.into_any()
+                    }
+                }}
             </p>
 
             <div class="flex items-center justify-end gap-1.5 pt-0.5">
@@ -509,11 +583,14 @@ fn StopVmConfirmPopover(
 
 #[cfg(test)]
 mod tests {
-    use beamshift_contracts::{ManagerOwningVmDto, ManagerOwningVmState};
+    use beamshift_contracts::{ManagerOwningVmDto, ManagerOwningVmState, ScratchSummary};
+
+    use crate::chat_role::ChatSurfaceRole;
 
     use super::{
         StopVmActiveWork, StopVmButtonState, StopVmClickAction, can_confirm_stop_vm,
-        evaluate_stop_vm_state, plan_stop_vm_click,
+        evaluate_stop_vm_state, plan_stop_vm_click, requires_stop_vm_confirmation,
+        scratch_stop_warning_message,
     };
 
     fn sample_vm(state: ManagerOwningVmState) -> ManagerOwningVmDto {
@@ -530,12 +607,19 @@ mod tests {
         assert!(!state.is_visible());
         assert!(state.is_disabled());
         assert!(!state.is_stopping());
-        assert_eq!(plan_stop_vm_click(state), StopVmClickAction::None);
+        assert_eq!(
+            plan_stop_vm_click(ChatSurfaceRole::Manager, state),
+            StopVmClickAction::None
+        );
+        assert_eq!(
+            plan_stop_vm_click(ChatSurfaceRole::ScratchSession, state),
+            StopVmClickAction::None
+        );
         assert!(!can_confirm_stop_vm(state));
     }
 
     #[test]
-    fn idle_owning_vm_stops_directly_without_confirmation() {
+    fn idle_owning_vm_stops_directly_for_project_roles_but_confirms_for_scratch() {
         let vm = sample_vm(ManagerOwningVmState::Idle);
         let state = evaluate_stop_vm_state(Some(&vm), None, false, false, false);
         assert_eq!(
@@ -548,7 +632,30 @@ mod tests {
         assert!(!state.is_disabled());
         assert!(!state.is_stopping());
         assert!(!state.active_work().requires_confirmation());
-        assert_eq!(plan_stop_vm_click(state), StopVmClickAction::StopDirectly);
+        assert!(!requires_stop_vm_confirmation(
+            ChatSurfaceRole::Manager,
+            state.active_work()
+        ));
+        assert!(!requires_stop_vm_confirmation(
+            ChatSurfaceRole::CodingSession,
+            state.active_work()
+        ));
+        assert_eq!(
+            plan_stop_vm_click(ChatSurfaceRole::Manager, state),
+            StopVmClickAction::StopDirectly
+        );
+        assert_eq!(
+            plan_stop_vm_click(ChatSurfaceRole::CodingSession, state),
+            StopVmClickAction::StopDirectly
+        );
+        assert!(requires_stop_vm_confirmation(
+            ChatSurfaceRole::ScratchSession,
+            state.active_work()
+        ));
+        assert_eq!(
+            plan_stop_vm_click(ChatSurfaceRole::ScratchSession, state),
+            StopVmClickAction::ConfirmScratch
+        );
         assert!(can_confirm_stop_vm(state));
     }
 
@@ -565,8 +672,12 @@ mod tests {
         );
         assert!(turn_only.active_work().requires_confirmation());
         assert_eq!(
-            plan_stop_vm_click(turn_only),
+            plan_stop_vm_click(ChatSurfaceRole::Manager, turn_only),
             StopVmClickAction::ConfirmActiveWork
+        );
+        assert_eq!(
+            plan_stop_vm_click(ChatSurfaceRole::ScratchSession, turn_only),
+            StopVmClickAction::ConfirmScratch
         );
 
         let bg_only = evaluate_stop_vm_state(Some(&vm), None, false, true, false);
@@ -578,7 +689,7 @@ mod tests {
         );
         assert!(bg_only.active_work().requires_confirmation());
         assert_eq!(
-            plan_stop_vm_click(bg_only),
+            plan_stop_vm_click(ChatSurfaceRole::Manager, bg_only),
             StopVmClickAction::ConfirmActiveWork
         );
 
@@ -591,13 +702,13 @@ mod tests {
         );
         assert!(both.active_work().requires_confirmation());
         assert_eq!(
-            plan_stop_vm_click(both),
+            plan_stop_vm_click(ChatSurfaceRole::Manager, both),
             StopVmClickAction::ConfirmActiveWork
         );
     }
 
     #[test]
-    fn warning_copy_distinguishes_active_turn_subagents_and_both() {
+    fn warning_copy_distinguishes_active_turn_subagents_and_scratch_deletion() {
         let turn_only = StopVmActiveWork::from_flags(true, false).warning_message();
         assert!(turn_only.contains("active turn"));
         assert!(!turn_only.contains("subagents"));
@@ -609,6 +720,20 @@ mod tests {
         let both = StopVmActiveWork::from_flags(true, true).warning_message();
         assert!(both.contains("active turn"));
         assert!(both.contains("subagents"));
+
+        let scratch = ScratchSummary {
+            name: String::from("calm-otter-1a2b3c4d"),
+            path: String::from("/tmp/beamshift-scratch-1000/calm-otter-1a2b3c4d"),
+        };
+        let idle_scratch = scratch_stop_warning_message(StopVmActiveWork::Idle, Some(&scratch));
+        assert!(idle_scratch.contains("permanently deletes"));
+        assert!(idle_scratch.contains(&scratch.path));
+
+        let busy_scratch =
+            scratch_stop_warning_message(StopVmActiveWork::ActiveTurn, Some(&scratch));
+        assert!(busy_scratch.contains("active turn"));
+        assert!(busy_scratch.contains(&scratch.path));
+        assert!(busy_scratch.contains("permanently deletes"));
     }
 
     #[test]
@@ -619,7 +744,14 @@ mod tests {
         assert!(stopping.is_visible());
         assert!(stopping.is_stopping());
         assert!(stopping.is_disabled());
-        assert_eq!(plan_stop_vm_click(stopping), StopVmClickAction::None);
+        assert_eq!(
+            plan_stop_vm_click(ChatSurfaceRole::Manager, stopping),
+            StopVmClickAction::None
+        );
+        assert_eq!(
+            plan_stop_vm_click(ChatSurfaceRole::ScratchSession, stopping),
+            StopVmClickAction::None
+        );
         assert!(!can_confirm_stop_vm(stopping));
 
         let other_vm_stopping =
@@ -627,14 +759,21 @@ mod tests {
         assert!(!other_vm_stopping.is_stopping());
         assert!(!other_vm_stopping.is_disabled());
         assert_eq!(
-            plan_stop_vm_click(other_vm_stopping),
+            plan_stop_vm_click(ChatSurfaceRole::Manager, other_vm_stopping),
             StopVmClickAction::StopDirectly
+        );
+        assert_eq!(
+            plan_stop_vm_click(ChatSurfaceRole::ScratchSession, other_vm_stopping),
+            StopVmClickAction::ConfirmScratch
         );
 
         let deleting_conv = evaluate_stop_vm_state(Some(&vm), None, false, false, true);
         assert!(deleting_conv.is_visible());
         assert!(deleting_conv.is_disabled());
-        assert_eq!(plan_stop_vm_click(deleting_conv), StopVmClickAction::None);
+        assert_eq!(
+            plan_stop_vm_click(ChatSurfaceRole::Manager, deleting_conv),
+            StopVmClickAction::None
+        );
         assert!(!can_confirm_stop_vm(deleting_conv));
     }
 }

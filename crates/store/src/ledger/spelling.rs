@@ -138,6 +138,7 @@ impl StoredSpelling for ApprovalDecisionKind {
 const STATUS_KIND_COLUMN: &str = "block_status.kind";
 const STATUS_INTERRUPTED: &str = "interrupted";
 const STATUS_COMPACTED: &str = "compacted";
+const STATUS_SCRATCH_FOLDER_RECREATED: &str = "scratch_folder_recreated";
 const COMPACTION_AUTOMATIC: &str = "automatic";
 const COMPACTION_MANUAL: &str = "manual";
 const COMPACTION_HANDOFF_PREFIX: &str = "handoff:";
@@ -146,6 +147,7 @@ const COMPACTION_HANDOFF_PREFIX: &str = "handoff:";
 pub(crate) enum StoredStatusKind {
     Interrupted,
     Compacted,
+    ScratchFolderRecreated,
 }
 
 impl StoredStatusKind {
@@ -153,6 +155,7 @@ impl StoredStatusKind {
         match self {
             Self::Interrupted => STATUS_INTERRUPTED,
             Self::Compacted => STATUS_COMPACTED,
+            Self::ScratchFolderRecreated => STATUS_SCRATCH_FOLDER_RECREATED,
         }
     }
 }
@@ -166,6 +169,10 @@ pub(crate) fn encode_status(kind: &StatusKind) -> (&'static str, Option<String>)
             StoredStatusKind::Compacted.spelling(),
             encode_compaction_cause(cause),
         ),
+        StatusKind::ScratchFolderRecreated { detail } => (
+            StoredStatusKind::ScratchFolderRecreated.spelling(),
+            detail.clone(),
+        ),
     }
 }
 
@@ -178,6 +185,7 @@ pub(crate) fn decode_status(
         STATUS_COMPACTED => Ok(StatusKind::Compacted {
             cause: decode_compaction_cause(detail.as_deref()),
         }),
+        STATUS_SCRATCH_FOLDER_RECREATED => Ok(StatusKind::ScratchFolderRecreated { detail }),
         other => Err(LedgerError::InvalidStoredValue {
             column: STATUS_KIND_COLUMN,
             raw: other.to_owned(),

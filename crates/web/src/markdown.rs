@@ -15,7 +15,8 @@ use wasm_bindgen_futures::spawn_local;
 pub(crate) use autolink::autolink_external_urls;
 pub(crate) use math::{MathKind, fallback_math_source, render_mathml};
 
-use crate::api::{project_file_url, project_worktree_file_url};
+use crate::api::{project_file_url, project_worktree_file_url, scratch_file_url};
+use crate::chat_role::ChatSurfaceRole;
 use crate::clipboard::write_text_to_clipboard;
 use crate::drawer_shell::COPY_FEEDBACK_MS;
 use crate::icons::{IconCheck, IconCopy};
@@ -26,6 +27,7 @@ pub struct MarkdownFileScope<'a> {
     pub project_id: &'a str,
     pub project_root: &'a str,
     pub worktree_id: Option<&'a str>,
+    pub scratch_conversation_id: Option<i64>,
     pub allow_vm_mount: bool,
 }
 
@@ -36,6 +38,7 @@ impl<'a> MarkdownFileScope<'a> {
             project_id: "",
             project_root: "",
             worktree_id: None,
+            scratch_conversation_id: None,
             allow_vm_mount: false,
         }
     }
@@ -46,6 +49,7 @@ impl<'a> MarkdownFileScope<'a> {
             project_id,
             project_root,
             worktree_id: None,
+            scratch_conversation_id: None,
             allow_vm_mount: false,
         }
     }
@@ -60,7 +64,38 @@ impl<'a> MarkdownFileScope<'a> {
             project_id,
             project_root,
             worktree_id,
+            scratch_conversation_id: None,
             allow_vm_mount: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn scratch(conversation_id: i64, scratch_root: &'a str) -> Self {
+        Self {
+            project_id: "",
+            project_root: scratch_root,
+            worktree_id: None,
+            scratch_conversation_id: Some(conversation_id),
+            allow_vm_mount: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn for_chat(
+        role: ChatSurfaceRole,
+        project_id: &'a str,
+        project_root: &'a str,
+        worktree_id: Option<&'a str>,
+        conversation_id: Option<i64>,
+    ) -> Self {
+        match role {
+            ChatSurfaceRole::ScratchSession => match conversation_id {
+                Some(conv_id) => Self::scratch(conv_id, project_root),
+                None => Self::none(),
+            },
+            ChatSurfaceRole::Manager | ChatSurfaceRole::CodingSession => {
+                Self::chat(project_id, project_root, worktree_id)
+            }
         }
     }
 }
@@ -853,14 +888,20 @@ fn format_project_href(
     relative_path: &str,
     fragment: Option<&str>,
 ) -> Option<String> {
-    if scope.project_id.is_empty() || relative_path.is_empty() {
+    if relative_path.is_empty() {
         return None;
     }
-    let base = match scope.worktree_id.filter(|id| !id.is_empty()) {
-        Some(worktree_id) => {
-            project_worktree_file_url(scope.project_id, worktree_id, relative_path)
+    let base = if let Some(conv_id) = scope.scratch_conversation_id {
+        scratch_file_url(conv_id, relative_path)
+    } else if !scope.project_id.is_empty() {
+        match scope.worktree_id.filter(|id| !id.is_empty()) {
+            Some(worktree_id) => {
+                project_worktree_file_url(scope.project_id, worktree_id, relative_path)
+            }
+            None => project_file_url(scope.project_id, relative_path),
         }
-        None => project_file_url(scope.project_id, relative_path),
+    } else {
+        return None;
     };
     Some(match fragment {
         Some(frag) => format!("{base}#{frag}"),

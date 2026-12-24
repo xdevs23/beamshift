@@ -25,6 +25,7 @@ pub enum ManagerRole {
 #[serde(rename_all = "snake_case")]
 pub enum ManagerStatusKind {
     Interrupted,
+    ScratchFolderRecreated,
     #[serde(other)]
     Unknown,
 }

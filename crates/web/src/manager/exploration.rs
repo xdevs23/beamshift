@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use leptos::prelude::*;
 use percent_encoding::percent_decode_str;
 
+use crate::chat_role::ChatSurfaceRole;
 use crate::icons::{
     IconBraces, IconCheck, IconChevronRight, IconColumns, IconExternalLink, IconFileSearch,
     IconFileText, IconPencil, IconSearch, IconTerminal, IconWrench,
@@ -216,9 +217,11 @@ fn CollapsedImageThumbsStrip(
 
 #[derive(Clone, Copy)]
 pub(super) struct ExplorationFileScope {
+    pub(super) role: ChatSurfaceRole,
     pub(super) project_id: Memo<String>,
     pub(super) project_root: Memo<String>,
     pub(super) worktree_id: Memo<Option<String>>,
+    pub(super) conversation_id: Memo<Option<i64>>,
 }
 
 fn render_running_dot_status() -> AnyView {
@@ -298,10 +301,17 @@ pub(super) fn StandaloneToolRow(
         let pid = file_scope.project_id.get();
         let root = file_scope.project_root.get();
         let wt_id = file_scope.worktree_id.get();
+        let conv_id = file_scope.conversation_id.get();
         stored_exec.with_value(|exec| {
             resolve_read_file_image_preview(
                 exec,
-                MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
+                MarkdownFileScope::for_chat(
+                    file_scope.role,
+                    &pid,
+                    &root,
+                    wt_id.as_deref(),
+                    conv_id,
+                ),
             )
         })
     });
@@ -489,7 +499,9 @@ fn ChainRow(
         let pid = file_scope.project_id.get();
         let root = file_scope.project_root.get();
         let wt_id = file_scope.worktree_id.get();
-        let scope = MarkdownFileScope::chat(&pid, &root, wt_id.as_deref());
+        let conv_id = file_scope.conversation_id.get();
+        let scope =
+            MarkdownFileScope::for_chat(file_scope.role, &pid, &root, wt_id.as_deref(), conv_id);
         stored_items.with_value(|items| collect_chain_image_previews(items, scope))
     });
     let is_row_expanded = Memo::new(move |_| key.with_value(|k| is_expanded(expanded, k)));
@@ -817,10 +829,17 @@ fn StepDetailsView(
         let pid = file_scope.project_id.get();
         let root = file_scope.project_root.get();
         let wt_id = file_scope.worktree_id.get();
+        let conv_id = file_scope.conversation_id.get();
         exec.with_value(|tool| {
             resolve_read_file_image_preview(
                 tool,
-                MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
+                MarkdownFileScope::for_chat(
+                    file_scope.role,
+                    &pid,
+                    &root,
+                    wt_id.as_deref(),
+                    conv_id,
+                ),
             )
         })
     });

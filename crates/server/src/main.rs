@@ -1249,6 +1249,7 @@ async fn initialize_runtime(
     inputs: StartupRuntimeInputs,
 ) -> Result<Option<InitializedRuntime>, ServerError> {
     let boot_id = Uuid::new_v4().to_string();
+    let daemon_manager_vms: Arc<OnceLock<Arc<ManagerVmPool>>> = Arc::new(OnceLock::new());
     let ConnectedRuntimeDaemon {
         state: connected,
         daemon_event_relay,
@@ -1256,6 +1257,7 @@ async fn initialize_runtime(
         shutdown_watcher,
     } = attach_runtime_daemon(AttachDaemonInputs {
         boot_id: &boot_id,
+        data_dir: inputs.paths.data_dir.clone(),
         daemon: inputs.daemon,
         component_rollouts: &inputs.component_rollouts,
         local_attachments: inputs.local_attachments,
@@ -1264,6 +1266,7 @@ async fn initialize_runtime(
         store: &inputs.store,
         bus: &inputs.bus,
         brokers: &inputs.brokers,
+        manager_vms: Arc::clone(&daemon_manager_vms),
         background_stop: &inputs.background_stop,
         shutdown: &inputs.shutdown,
         shutdown_watcher: inputs.shutdown_watcher,
@@ -1290,6 +1293,7 @@ async fn initialize_runtime(
                 board_notify: &board_notify,
                 shutdown: &inputs.background_stop,
                 shutdown_runner: &inputs.shutdown_runner,
+                daemon_manager_vms: &daemon_manager_vms,
                 handoff_started_at_ms: inputs.handoff_started_at_ms,
             },
             daemon_event_relay,
@@ -1435,6 +1439,7 @@ struct ConnectedRuntimeDaemon {
 
 struct AttachDaemonInputs<'a> {
     boot_id: &'a str,
+    data_dir: PathBuf,
     daemon: Arc<DaemonClient>,
     component_rollouts: &'a Arc<ComponentRolloutCoordinator>,
     local_attachments: Arc<LocalAttachmentStore>,
@@ -1443,6 +1448,7 @@ struct AttachDaemonInputs<'a> {
     store: &'a Arc<SqliteStore>,
     bus: &'a Arc<ChangeHub>,
     brokers: &'a VmBrokers,
+    manager_vms: Arc<OnceLock<Arc<ManagerVmPool>>>,
     background_stop: &'a CancellationToken,
     shutdown: &'a CancellationToken,
     shutdown_watcher: task::JoinHandle<()>,
@@ -1455,6 +1461,7 @@ async fn attach_runtime_daemon(
 ) -> Result<ConnectedRuntimeDaemon, ServerError> {
     let AttachDaemonInputs {
         boot_id,
+        data_dir,
         daemon,
         component_rollouts,
         local_attachments,
@@ -1463,6 +1470,7 @@ async fn attach_runtime_daemon(
         store,
         bus,
         brokers,
+        manager_vms,
         background_stop,
         shutdown,
         shutdown_watcher,
@@ -1488,10 +1496,12 @@ async fn attach_runtime_daemon(
     let rollouts_for_events = Arc::clone(component_rollouts);
     let daemon_handler = DaemonEventHandler::new(DaemonEventHandlerConfig {
         server_id: boot_id.to_owned(),
+        data_dir,
         store: Arc::clone(store),
         clipboard: Arc::clone(&brokers.clipboard),
         mcp_auth: Arc::clone(&brokers.mcp_auth),
         agentd: Arc::clone(&brokers.agentd),
+        manager_vms,
         scratch_cleanup: Arc::clone(&scratch_cleanup),
         local_attachments: Arc::clone(&local_attachments),
         opening_tabs: Arc::clone(&opening_tabs),
@@ -1549,6 +1559,7 @@ struct ManagerStartupInputs<'a> {
     board_notify: &'a Arc<Notify>,
     shutdown: &'a CancellationToken,
     shutdown_runner: &'a Arc<OnceLock<Arc<ManagerRunner>>>,
+    daemon_manager_vms: &'a Arc<OnceLock<Arc<ManagerVmPool>>>,
     handoff_started_at_ms: Option<i64>,
 }
 
@@ -1743,6 +1754,7 @@ fn start_manager_runtime(
         board_notify,
         shutdown,
         shutdown_runner,
+        daemon_manager_vms,
         handoff_started_at_ms,
     } = inputs;
     let pool = Arc::new(ManagerVmPool::new(ManagerVmPoolConfig {
@@ -1756,6 +1768,9 @@ fn start_manager_runtime(
         memory_samples: dashboard.subscribe_memory_samples(),
         shutdown: shutdown.clone(),
     }));
+    if daemon_manager_vms.set(Arc::clone(&pool)).is_err() {
+        debug!("daemon manager VM pool hook was already initialized");
+    }
     let (runner, wake_rx) = ManagerRunner::new(ManagerRunnerConfig {
         store: Arc::clone(store),
         harnesses: Arc::clone(harnesses),

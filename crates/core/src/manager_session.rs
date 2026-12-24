@@ -175,6 +175,8 @@ pub trait ManagerSessionStore: Send + Sync {
 
     fn clear_manager_session_vm(&self, conversation_id: ConversationId) -> Result<(), Self::Error>;
 
+    fn delete_manager_session(&self, conversation_id: ConversationId) -> Result<(), Self::Error>;
+
     fn list_active_manager_sessions(&self) -> Result<Vec<ManagerSessionRecord>, Self::Error>;
 
     fn get_manager_session_turn_cursor(

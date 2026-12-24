@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use beamshift_actor::lock_unpoison;
+use beamshift_confined_fs::{resolve_existing_path, resolve_with_existing_parent};
 use beamshift_contracts::ScratchSummary;
 use beamshift_core::ledger::LedgerStore;
 use beamshift_core::manager_session::ManagerSessionStore;
@@ -14,7 +16,8 @@ use beamshift_core::worktree::WorktreeStore;
 use beamshift_store::{SqliteStore, StoreError};
 use tracing::{debug, error, warn};
 
-use crate::scratch::{self, ProjectRoots, ScratchRemoval};
+use crate::manager_vm;
+use crate::scratch::{self, ProjectRoots, ScratchError, ScratchRemoval};
 use crate::vms;
 
 pub struct ScratchCleanup {
@@ -38,9 +41,18 @@ impl ScratchCleanup {
     }
 
     pub fn discard_stopped_vm_dir(&self, dir: &Path) -> Option<ScratchSummary> {
-        match self
-            .with_current_project_roots(|project_roots| discard_scratch_dir(dir, project_roots))
-        {
+        match self.with_current_project_roots(|project_roots| {
+            let running_vm_paths = active_vm_paths(project_roots);
+            if path_matches_any(dir, &running_vm_paths) {
+                warn!(
+                    path = %dir.display(),
+                    "kept scratch session folder because a VM is still running in it"
+                );
+                None
+            } else {
+                discard_scratch_dir(dir, project_roots)
+            }
+        }) {
             Ok(removed) => removed
                 .as_ref()
                 .and_then(scratch::summarize_scratch_session),
@@ -72,7 +84,8 @@ impl TabExitHook for ScratchCleanup {
             return;
         };
         let removed = self.with_current_project_roots(|project_roots| {
-            if active_vm_paths(project_roots).contains(&session.dir) {
+            let running_vm_paths = active_vm_paths(project_roots);
+            if path_matches_any(&session.dir, &running_vm_paths) {
                 None
             } else {
                 discard_scratch_dir(&session.dir, project_roots)
@@ -101,7 +114,41 @@ pub fn load_project_roots(store: &SqliteStore) -> Result<ProjectRoots, StoreErro
     Ok(ProjectRoots::from_root_paths(paths))
 }
 
-pub fn sweep_inactive_scratch_dirs(store: &SqliteStore, is_kept: impl Fn(&Path) -> bool) {
+pub fn load_existing_scratch_dirs(store: &SqliteStore) -> Result<HashSet<PathBuf>, StoreError> {
+    let conversations = store.list_scratch_conversations()?;
+    let mut dirs = HashSet::with_capacity(conversations.len());
+    for (_, scratch_session) in conversations {
+        insert_path_variants(&mut dirs, &scratch_session.dir);
+    }
+    Ok(dirs)
+}
+
+#[derive(Debug)]
+pub enum CreateUniqueScratchError {
+    Store(StoreError),
+    Scratch(ScratchError),
+}
+
+pub fn create_unique_scratch_session(
+    store: &SqliteStore,
+) -> Result<ScratchSession, CreateUniqueScratchError> {
+    let taken_dirs = load_existing_scratch_dirs(store).map_err(CreateUniqueScratchError::Store)?;
+    scratch::create_scratch_session_with_check(|dir| path_matches_any(dir, &taken_dirs))
+        .map_err(CreateUniqueScratchError::Scratch)
+}
+
+#[derive(Debug)]
+enum SweepCollectError {
+    Store(StoreError),
+    BootingRecords(io::Error),
+}
+
+pub fn sweep_inactive_scratch_dirs(
+    store: &SqliteStore,
+    data_dir: &Path,
+    extra_kept_dirs: &HashSet<PathBuf>,
+    is_kept: impl Fn(&Path) -> bool,
+) {
     let project_roots = match load_project_roots(store) {
         Ok(project_roots) => project_roots,
         Err(err) => {
@@ -109,12 +156,82 @@ pub fn sweep_inactive_scratch_dirs(store: &SqliteStore, is_kept: impl Fn(&Path) 
             return;
         }
     };
-    let mut vm_paths = active_vm_paths(&project_roots);
-    vm_paths.extend(active_scratch_session_dirs(store));
-    let is_active = |dir: &Path| vm_paths.contains(dir) || is_kept(dir);
+    let mut kept_dirs = match collect_protected_scratch_dirs(store, data_dir) {
+        Ok(dirs) => dirs,
+        Err(SweepCollectError::Store(err)) => {
+            error!(
+                %err,
+                "skipped scratch folder cleanup because scratch conversations could not be read"
+            );
+            return;
+        }
+        Err(SweepCollectError::BootingRecords(err)) => {
+            error!(
+                %err,
+                "skipped scratch folder cleanup because detached booting VM records could not be read"
+            );
+            return;
+        }
+    };
+    for vm_path in active_vm_paths(&project_roots) {
+        insert_path_variants(&mut kept_dirs, &vm_path);
+    }
+    for extra in extra_kept_dirs {
+        insert_path_variants(&mut kept_dirs, extra);
+    }
+    let is_active = |dir: &Path| path_matches_any(dir, &kept_dirs) || is_kept(dir);
     if let Err(err) = scratch::sweep_inactive_scratch_dirs(is_active, &project_roots) {
         error!(%err, "failed to clean up inactive scratch session folders");
     }
+}
+
+fn collect_protected_scratch_dirs(
+    store: &SqliteStore,
+    data_dir: &Path,
+) -> Result<HashSet<PathBuf>, SweepCollectError> {
+    let mut dirs = load_existing_scratch_dirs(store).map_err(SweepCollectError::Store)?;
+    let active_sessions = store
+        .list_active_manager_sessions()
+        .map_err(SweepCollectError::Store)?;
+    for session in active_sessions {
+        if let Some(scratch) = store
+            .get_scratch_session(session.conversation_id)
+            .map_err(SweepCollectError::Store)?
+        {
+            insert_path_variants(&mut dirs, &scratch.dir);
+        }
+    }
+    let booting_conv_ids = manager_vm::scan_detached_booting_conversation_ids(data_dir)
+        .map_err(SweepCollectError::BootingRecords)?;
+    for conv_id in booting_conv_ids {
+        if let Some(scratch) = store
+            .get_scratch_session(conv_id)
+            .map_err(SweepCollectError::Store)?
+        {
+            insert_path_variants(&mut dirs, &scratch.dir);
+        }
+    }
+    Ok(dirs)
+}
+
+fn insert_path_variants(set: &mut HashSet<PathBuf>, path: &Path) {
+    set.extend([path.to_path_buf()]);
+    if let Some(resolved) = resolve_existing_path(path)
+        .ok()
+        .or_else(|| resolve_with_existing_parent(path))
+    {
+        set.extend([resolved]);
+    }
+}
+
+fn path_matches_any(path: &Path, set: &HashSet<PathBuf>) -> bool {
+    if set.contains(path) {
+        return true;
+    }
+    resolve_existing_path(path)
+        .ok()
+        .or_else(|| resolve_with_existing_parent(path))
+        .is_some_and(|resolved| set.contains(&resolved))
 }
 
 fn discard_scratch_dir(dir: &Path, project_roots: &ProjectRoots) -> Option<ScratchSession> {
@@ -136,38 +253,96 @@ fn discard_scratch_dir(dir: &Path, project_roots: &ProjectRoots) -> Option<Scrat
 }
 
 fn active_vm_paths(project_roots: &ProjectRoots) -> HashSet<PathBuf> {
-    vms::discover_running_vms(None, project_roots)
-        .into_iter()
-        .filter_map(|vm| vm.project_path.map(PathBuf::from))
-        .collect()
+    let mut paths = HashSet::new();
+    for vm in vms::discover_running_vms(None, project_roots) {
+        if let Some(project_path) = vm.project_path {
+            insert_path_variants(&mut paths, Path::new(&project_path));
+        }
+    }
+    paths
 }
 
-fn active_scratch_session_dirs(store: &SqliteStore) -> HashSet<PathBuf> {
-    let sessions = match store.list_active_manager_sessions() {
-        Ok(sessions) => sessions,
-        Err(err) => {
-            warn!(
-                %err,
-                "failed to query active manager sessions while collecting active scratch folders"
-            );
-            return HashSet::new();
-        }
-    };
-    let mut dirs = HashSet::new();
-    for session in sessions {
-        match store.get_scratch_session(session.conversation_id) {
-            Ok(Some(scratch)) => {
-                dirs.extend([scratch.dir]);
-            }
-            Ok(None) => {}
-            Err(err) => {
-                warn!(
-                    conversation_id = session.conversation_id.as_i64(),
-                    %err,
-                    "failed to look up scratch folder for active manager session"
-                );
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use beamshift_core::ledger::LedgerStore;
+    use beamshift_store::SqliteStore;
+    use uuid::Uuid;
+
+    use super::{create_unique_scratch_session, sweep_inactive_scratch_dirs};
+    use crate::scratch;
+
+    struct CleanupDir(PathBuf);
+
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.0)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("failed to remove test dir {}: {err}", self.0.display());
             }
         }
     }
-    dirs
+
+    #[test]
+    fn sweep_protects_existing_scratch_conversations_and_tracked_dirs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let data_dir = std::env::temp_dir().join(format!("bs-sweep-protect-{}", Uuid::new_v4()));
+        fs::create_dir_all(&data_dir)?;
+        let _data_guard = CleanupDir(data_dir.clone());
+        let store = SqliteStore::open(&data_dir)?;
+
+        let db_scratch = create_unique_scratch_session(&store)
+            .map_err(|err| format!("failed to create db scratch dir: {err:?}"))?;
+        let _db_guard = CleanupDir(db_scratch.dir.clone());
+        let db_dir_str = db_scratch.dir.to_str().ok_or("non-utf8 path")?;
+        let (_conv, _) = store.create_scratch_conversation(&db_scratch.name, db_dir_str, &[])?;
+
+        let extra_kept = scratch::create_scratch_session_with_check(|_| false)?;
+        let _extra_guard = CleanupDir(extra_kept.dir.clone());
+
+        let orphan = scratch::create_scratch_session_with_check(|_| false)?;
+        let _orphan_guard = CleanupDir(orphan.dir.clone());
+
+        let extra_set = HashSet::from([extra_kept.dir.clone()]);
+        sweep_inactive_scratch_dirs(&store, &data_dir, &extra_set, |_| false);
+
+        assert!(db_scratch.dir.is_dir());
+        assert!(extra_kept.dir.is_dir());
+        assert!(!orphan.dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_fails_closed_on_store_error_or_booting_record_io_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let data_dir = std::env::temp_dir().join(format!("bs-sweep-failclosed-{}", Uuid::new_v4()));
+        fs::create_dir_all(&data_dir)?;
+        let _data_guard = CleanupDir(data_dir.clone());
+        let store = SqliteStore::open(&data_dir)?;
+
+        let victim = scratch::create_scratch_session_with_check(|_| false)?;
+        let _victim_guard = CleanupDir(victim.dir.clone());
+
+        let booting_records_blocker = data_dir.join("manager-booting-vms");
+        fs::write(&booting_records_blocker, "not a directory")?;
+        sweep_inactive_scratch_dirs(&store, &data_dir, &HashSet::new(), |_| false);
+        assert!(victim.dir.is_dir());
+        fs::remove_file(&booting_records_blocker)?;
+
+        store.transact(|tx| {
+            tx.execute_batch("DROP TABLE scratch_conversations;")
+                .map_err(|source| beamshift_store::StoreError::Query {
+                    operation: "drop scratch_conversations for fail-closed test",
+                    source,
+                })
+        })?;
+
+        sweep_inactive_scratch_dirs(&store, &data_dir, &HashSet::new(), |_| false);
+        assert!(victim.dir.is_dir());
+        Ok(())
+    }
 }

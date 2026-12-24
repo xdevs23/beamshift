@@ -634,6 +634,10 @@ fn status_to_dto(kind: StatusKind) -> ManagerBlockPayloadDto {
         StatusKind::Compacted { cause } => ManagerBlockPayloadDto::Compacted {
             reason: compaction_cause_to_dto(cause),
         },
+        StatusKind::ScratchFolderRecreated { detail } => ManagerBlockPayloadDto::Status {
+            kind: ManagerStatusKind::ScratchFolderRecreated,
+            detail,
+        },
     }
 }
 

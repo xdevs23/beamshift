@@ -1325,27 +1325,17 @@ pub async fn stop_vm(
         if !allowed {
             return Err(ApiError::not_found("vm_not_found", "VM is not running."));
         }
-        let scratch_dir = if conversation.kind == ConversationKind::Scratch {
-            let store = Arc::clone(&context.store);
-            task::spawn_blocking(move || store.get_scratch_session(conv_id))
-                .await
-                .map_err(|_| ApiError::internal("VM stop task failed"))?
-                .map_err(ApiError::from_store)?
-                .map(|scratch| scratch.dir)
-        } else {
-            None
-        };
-        if stop_manager_vm_if_owned(
+        if let Some(deleted_scratch) = stop_manager_vm_if_owned(
             &context.manager_vms,
             &context.manager_runner,
             &context.mcp_auth,
             &context.agentd,
             &context.bus,
+            Some(&context.scratch_cleanup),
             &valid_id,
         )
         .await?
         {
-            let deleted_scratch = discard_scratch_dir_if_present(&context, scratch_dir).await?;
             return Ok((StatusCode::OK, Json(StopVmResponse { deleted_scratch })));
         }
     }
@@ -1440,22 +1430,26 @@ pub(crate) async fn stop_manager_vm_if_owned(
     mcp_auth: &McpTokenBroker,
     agentd: &AgentdBroker,
     bus: &ChangeHub,
+    scratch_cleanup: Option<&Arc<crate::scratch_cleanup::ScratchCleanup>>,
     vm_id: &str,
-) -> Result<bool, ApiError> {
+) -> Result<Option<Option<ScratchSummary>>, ApiError> {
     let Some(conv_id) = manager_vms.conversation_for_vm(vm_id).await else {
-        return Ok(false);
+        return Ok(None);
     };
     let scope = manager_vms.conversation_change_scope(conv_id).await;
-    match manager_runner.stop_owning_vm(conv_id, vm_id).await {
+    let (outcome, deleted_scratch) = manager_runner
+        .stop_owning_vm(conv_id, vm_id, scratch_cleanup)
+        .await;
+    match outcome {
         StopOwningVmOutcome::Stopped => {
             mcp_auth.revoke_vm(vm_id).await;
             agentd.revoke_vm(vm_id).await;
             if let Some(scope) = scope {
                 bus.push(ChangeSignal::scoped(ChangeTopic::Tabs, scope));
             }
-            Ok(true)
+            Ok(Some(deleted_scratch))
         }
-        StopOwningVmOutcome::NotOwned => Ok(false),
+        StopOwningVmOutcome::NotOwned => Ok(None),
         StopOwningVmOutcome::EvictionFailed => {
             mcp_auth.revoke_vm(vm_id).await;
             agentd.revoke_vm(vm_id).await;

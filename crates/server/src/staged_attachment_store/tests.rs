@@ -324,7 +324,10 @@ async fn delete_project_and_reconcile_startup_preserve_fresh_and_expire_stale() 
     assert!(staged_b_meta.exists());
 
     let opened = restarted
-        .open_pending(&project_b, &staged_b.id)
+        .open_pending_for_owner(
+            super::StagedAttachmentOwner::Project(&project_b),
+            &staged_b.id,
+        )
         .map_err(|err| err.to_string())?;
     assert_eq!(opened.file_name, "report.pdf");
     drop(opened);

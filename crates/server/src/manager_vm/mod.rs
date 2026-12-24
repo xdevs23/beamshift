@@ -66,6 +66,7 @@ use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
 use crate::manager_runner::{ManagerRunnerError, resolve_vm_launch_mode};
 use crate::mcp_auth::{McpAccessPolicy, McpAuthError, McpTokenBroker};
 use crate::private_files::{PreviousAccess, create_private_dir};
+use crate::scratch::ScratchError;
 use crate::vms;
 
 pub use catalog_discovery::CatalogRefreshError;
@@ -137,6 +138,15 @@ pub fn workspace_dir_for(data_dir: &Path, conv_id: ConversationId) -> PathBuf {
     data_dir
         .join(MANAGER_WORKSPACES_DIR)
         .join(conversation_dir_name(conv_id))
+}
+
+pub(crate) fn scan_detached_booting_conversation_ids(
+    data_dir: &Path,
+) -> io::Result<Vec<ConversationId>> {
+    Ok(scan_detached_booting_records(data_dir)?
+        .into_iter()
+        .map(|entry| entry.conv_id)
+        .collect())
 }
 
 pub type BootStatusSink = Arc<dyn Fn(ManagerRunStatusDto) + Send + Sync>;
@@ -237,6 +247,7 @@ pub enum ManagerVmLeaseError {
     LauncherNotConfigured,
     Cancelled,
     InvalidCodingProjectDir { path: PathBuf },
+    PrepareScratchDir { path: PathBuf, source: ScratchError },
     InvalidVmIdFile { path: PathBuf },
     PreviousVmNotStopped { conv_id: ConversationId },
     LiveVmStillRunning { path: PathBuf, vm_id: VmId },
@@ -254,6 +265,37 @@ pub enum ManagerVmLeaseError {
     BlockingTask { source: task::JoinError },
 }
 
+impl ManagerVmLeaseError {
+    fn fmt_launcher_exit(
+        formatter: &mut fmt::Formatter<'_>,
+        status: Option<i32>,
+        stderr: &str,
+    ) -> fmt::Result {
+        if stderr.is_empty() {
+            write!(
+                formatter,
+                "manager VM launcher exited unexpectedly with status {status:?}"
+            )
+        } else {
+            write!(
+                formatter,
+                "manager VM launcher exited with status {status:?}: {stderr}"
+            )
+        }
+    }
+
+    fn fmt_exited_without_peer(formatter: &mut fmt::Formatter<'_>, stderr: &str) -> fmt::Result {
+        if stderr.is_empty() {
+            formatter.write_str("manager VM exited before agentd connected")
+        } else {
+            write!(
+                formatter,
+                "manager VM exited before agentd connected: {stderr}"
+            )
+        }
+    }
+}
+
 impl fmt::Display for ManagerVmLeaseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -261,89 +303,63 @@ impl fmt::Display for ManagerVmLeaseError {
                 formatter.write_str("manager VM launcher is not configured")
             }
             Self::Cancelled => formatter.write_str("manager VM launch cancelled"),
-            Self::InvalidCodingProjectDir { path } => {
-                write!(
-                    formatter,
-                    "session project directory {} is missing or invalid",
-                    path.display()
-                )
-            }
-            Self::InvalidVmIdFile { path } => {
-                write!(
-                    formatter,
-                    "host VM id file path {} is invalid",
-                    path.display()
-                )
-            }
-            Self::PreviousVmNotStopped { conv_id } => {
-                write!(
-                    formatter,
-                    "previous VM for conversation {} did not confirm stop before cold boot",
-                    conv_id.as_i64()
-                )
-            }
-            Self::LiveVmStillRunning { path, vm_id } => {
-                write!(
-                    formatter,
-                    "refusing to clear host VM id file {} while VM {} is still running",
-                    path.display(),
-                    vm_id
-                )
-            }
+            Self::InvalidCodingProjectDir { path } => write!(
+                formatter,
+                "session project directory {} is missing or invalid",
+                path.display()
+            ),
+            Self::PrepareScratchDir { path, .. } => write!(
+                formatter,
+                "failed to prepare scratch session directory {}",
+                path.display()
+            ),
+            Self::InvalidVmIdFile { path } => write!(
+                formatter,
+                "host VM id file path {} is invalid",
+                path.display()
+            ),
+            Self::PreviousVmNotStopped { conv_id } => write!(
+                formatter,
+                "previous VM for conversation {} did not confirm stop before cold boot",
+                conv_id.as_i64()
+            ),
+            Self::LiveVmStillRunning { path, vm_id } => write!(
+                formatter,
+                "refusing to clear host VM id file {} while VM {} is still running",
+                path.display(),
+                vm_id
+            ),
             Self::Store { .. } => formatter.write_str("failed to load manager VM state from store"),
             Self::ResolveLaunchMode { source } => source.fmt(formatter),
-            Self::PrepareDirectory { path, .. } => {
-                write!(
-                    formatter,
-                    "failed to prepare manager directory {}",
-                    path.display()
-                )
-            }
-            Self::ClearVmIdFile { path, .. } => {
-                write!(
-                    formatter,
-                    "failed to clear stale VM id file {}",
-                    path.display()
-                )
-            }
+            Self::PrepareDirectory { path, .. } => write!(
+                formatter,
+                "failed to prepare manager directory {}",
+                path.display()
+            ),
+            Self::ClearVmIdFile { path, .. } => write!(
+                formatter,
+                "failed to clear stale VM id file {}",
+                path.display()
+            ),
             Self::ProvisionMcp { .. } => {
                 formatter.write_str("failed to provision manager MCP credentials")
             }
             Self::ProvisionAgentd { .. } => {
                 formatter.write_str("failed to provision manager agentd credentials")
             }
-            Self::SpawnLauncher { path, .. } => {
-                write!(
-                    formatter,
-                    "failed to spawn manager VM launcher {}",
-                    path.display()
-                )
-            }
+            Self::SpawnLauncher { path, .. } => write!(
+                formatter,
+                "failed to spawn manager VM launcher {}",
+                path.display()
+            ),
             Self::WaitLauncher { .. } => {
                 formatter.write_str("failed to monitor manager VM launcher process")
             }
             Self::LauncherExited { status, stderr } => {
-                if stderr.is_empty() {
-                    write!(
-                        formatter,
-                        "manager VM launcher exited unexpectedly with status {status:?}"
-                    )
-                } else {
-                    write!(
-                        formatter,
-                        "manager VM launcher exited with status {status:?}: {stderr}"
-                    )
-                }
+                Self::fmt_launcher_exit(formatter, *status, stderr)
             }
             Self::LauncherExitedWithoutPeer { stderr } => {
-                if stderr.is_empty() {
-                    formatter.write_str("manager VM exited before agentd connected")
-                } else {
-                    write!(
-                        formatter,
-                        "manager VM exited before agentd connected: {stderr}"
-                    )
-                }
+                Self::fmt_exited_without_peer(formatter, stderr)
             }
             Self::WaitForPeer { .. } => formatter.write_str("manager VM agentd failed to connect"),
             Self::BlockingTask { .. } => {
@@ -360,6 +376,7 @@ impl Error for ManagerVmLeaseError {
             | Self::ClearVmIdFile { source, .. }
             | Self::SpawnLauncher { source, .. }
             | Self::WaitLauncher { source } => Some(source),
+            Self::PrepareScratchDir { source, .. } => Some(source),
             Self::Store { source } => Some(source),
             Self::ResolveLaunchMode { source } => Some(source.as_ref()),
             Self::ProvisionMcp { source } => Some(source),
@@ -417,6 +434,7 @@ pub struct ManagerVmLease {
     pub session_dir: PathBuf,
     pub mounted_git_dir: Option<PathBuf>,
     pub mounted_project_dir: Option<PathBuf>,
+    pub scratch_dir_recreated: bool,
 }
 
 impl ManagerVmLease {
@@ -592,6 +610,7 @@ struct ColdBootRequest<'a> {
     conv_id: ConversationId,
     project_id: Option<&'a ProjectId>,
     launch_mode: ValidatedLaunchMode,
+    scratch_dir_recreated: bool,
     workspace_dir: PathBuf,
     session_dir: PathBuf,
     cancel: &'a CancellationToken,
@@ -649,6 +668,7 @@ struct CompletedColdBoot {
     workspace_dir: PathBuf,
     session_dir: PathBuf,
     launch_mode: ValidatedLaunchMode,
+    scratch_dir_recreated: bool,
     child: Option<Child>,
     stderr_drain: Option<StderrDrainHandle>,
 }
@@ -958,7 +978,7 @@ impl ManagerVmPool {
             return Err(ManagerVmLeaseError::Cancelled);
         }
 
-        let validated_mode = self
+        let (validated_mode, scratch_dir_recreated) = self
             .validate_launch_mode(Some(conv_id), project_id, launch_mode)
             .await?;
         let session_dir = validated_mode.effective_session_dir(session_dir);
@@ -979,6 +999,7 @@ impl ManagerVmPool {
                     &workspace_dir,
                     &session_dir,
                     &validated_mode,
+                    scratch_dir_recreated,
                     cancel,
                 )
                 .await
@@ -1024,6 +1045,7 @@ impl ManagerVmPool {
                 conv_id,
                 project_id,
                 launch_mode: validated_mode,
+                scratch_dir_recreated,
                 workspace_dir,
                 session_dir,
                 cancel,
@@ -1043,7 +1065,7 @@ impl ManagerVmPool {
         conv_id: Option<ConversationId>,
         project_id: Option<&ProjectId>,
         launch_mode: &VmLaunchMode,
-    ) -> Result<ValidatedLaunchMode, ManagerVmLeaseError> {
+    ) -> Result<(ValidatedLaunchMode, bool), ManagerVmLeaseError> {
         let project_id = project_id.cloned();
         let launch_mode = launch_mode.clone();
         let data_dir = self.data_dir.clone();
@@ -1055,17 +1077,23 @@ impl ManagerVmPool {
                 project_dir,
             } => {
                 let Some(project_id) = project_id.as_ref() else {
-                    return Ok(ValidatedLaunchMode::Manager {
-                        git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
-                        project_dir: None,
-                    });
+                    return Ok((
+                        ValidatedLaunchMode::Manager {
+                            git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
+                            project_dir: None,
+                        },
+                        false,
+                    ));
                 };
-                Ok(ValidatedLaunchMode::Manager {
-                    git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
-                    project_dir: project_dir
-                        .as_ref()
-                        .and_then(|dir| validate_project_mount(dir, project_id, &data_dir)),
-                })
+                Ok((
+                    ValidatedLaunchMode::Manager {
+                        git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
+                        project_dir: project_dir
+                            .as_ref()
+                            .and_then(|dir| validate_project_mount(dir, project_id, &data_dir)),
+                    },
+                    false,
+                ))
             }
             VmLaunchMode::Coding {
                 project_dir,
@@ -1096,28 +1124,40 @@ impl ManagerVmPool {
                         &env,
                     )
                 });
-                Ok(ValidatedLaunchMode::Coding {
-                    worktree_id,
-                    project_dir: validated_project_dir,
-                    git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
-                    imported_mount,
-                })
+                Ok((
+                    ValidatedLaunchMode::Coding {
+                        worktree_id,
+                        project_dir: validated_project_dir,
+                        git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
+                        imported_mount,
+                    },
+                    false,
+                ))
             }
             VmLaunchMode::Scratch { scratch_dir } => {
                 let project_roots = crate::scratch_cleanup::load_project_roots(&store)
                     .map_err(|source| ManagerVmLeaseError::Store { source })?;
-                let session =
+                let ensured =
                     crate::scratch::ensure_scratch_dir_exists(&scratch_dir, &project_roots)
-                        .map_err(|_| ManagerVmLeaseError::InvalidCodingProjectDir {
+                        .map_err(|source| ManagerVmLeaseError::PrepareScratchDir {
                             path: scratch_dir.clone(),
+                            source,
                         })?;
-                let validated_scratch_dir = validate_project_mount_dir(&session.dir, &data_dir)
-                    .ok_or_else(|| ManagerVmLeaseError::InvalidCodingProjectDir {
-                        path: session.dir,
-                    })?;
-                Ok(ValidatedLaunchMode::Scratch {
-                    scratch_dir: validated_scratch_dir,
-                })
+                let validated_scratch_dir =
+                    validate_project_mount_dir(&ensured.session.dir, &data_dir).ok_or_else(
+                        || ManagerVmLeaseError::PrepareScratchDir {
+                            path: ensured.session.dir.clone(),
+                            source: ScratchError::InvalidSessionDir {
+                                dir: ensured.session.dir,
+                            },
+                        },
+                    )?;
+                Ok((
+                    ValidatedLaunchMode::Scratch {
+                        scratch_dir: validated_scratch_dir,
+                    },
+                    ensured.recreated,
+                ))
             }
         })
         .await
@@ -1189,6 +1229,7 @@ impl ManagerVmPool {
         let ColdBootRequest {
             conv_id,
             launch_mode,
+            scratch_dir_recreated,
             workspace_dir,
             session_dir,
             cancel,
@@ -1237,6 +1278,7 @@ impl ManagerVmPool {
             workspace_dir,
             session_dir,
             launch_mode,
+            scratch_dir_recreated,
             child,
             stderr_drain,
         };
@@ -1250,6 +1292,7 @@ impl ManagerVmPool {
             workspace_dir,
             session_dir,
             launch_mode,
+            scratch_dir_recreated,
             child,
             stderr_drain,
         } = boot;
@@ -1273,6 +1316,7 @@ impl ManagerVmPool {
             session_dir,
             mounted_git_dir,
             mounted_project_dir,
+            scratch_dir_recreated,
         }
     }
 
@@ -1310,6 +1354,17 @@ impl ManagerVmPool {
         } else {
             discover_booted_vm_id(conv_id, workspace_dir).await
         }
+    }
+
+    pub async fn tracked_scratch_dirs(&self) -> HashSet<PathBuf> {
+        let guard = self.vms.lock().await;
+        guard
+            .values()
+            .filter_map(|entry| match entry.launch_mode.as_ref() {
+                Some(ValidatedLaunchMode::Scratch { scratch_dir }) => Some(scratch_dir.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     pub async fn active_coding_worktree_ids(&self) -> HashSet<WorktreeId> {
@@ -1680,7 +1735,7 @@ impl ManagerVmPool {
                 default_session_dir,
             ));
         };
-        let validated = self
+        let (validated, _) = self
             .validate_launch_mode(Some(conv_id), project_id.as_ref(), &launch_mode)
             .await?;
         let session_dir = validated.effective_session_dir(default_session_dir);
@@ -2374,7 +2429,7 @@ impl ManagerVmPool {
             )
             .await
         {
-            Ok(validated) => validated,
+            Ok((validated, _)) => validated,
             Err(err) => {
                 warn!(
                     conversation_id = conv_id.as_i64(),
@@ -3010,6 +3065,7 @@ impl ManagerVmPool {
         workspace_dir: &Path,
         session_dir: &Path,
         launch_mode: &ValidatedLaunchMode,
+        scratch_dir_recreated: bool,
         cancel: &CancellationToken,
     ) -> Result<WarmVmAcquireOutcome, ManagerVmLeaseError> {
         let mut needs_cleanup = false;
@@ -3031,6 +3087,7 @@ impl ManagerVmPool {
                         session_dir: session_dir.to_path_buf(),
                         mounted_git_dir: launch_mode.mounted_git_dir(),
                         mounted_project_dir: launch_mode.mounted_project_dir(),
+                        scratch_dir_recreated,
                     }));
                 }
                 if mode_compatible && entry.adopted {
@@ -3081,6 +3138,7 @@ impl ManagerVmPool {
                     session_dir: session_dir.to_path_buf(),
                     mounted_git_dir: launch_mode.mounted_git_dir(),
                     mounted_project_dir: launch_mode.mounted_project_dir(),
+                    scratch_dir_recreated,
                 }));
             }
             dead_adopted = true;
@@ -5415,6 +5473,116 @@ mod launch_mode_tests {
             coding_envs.get(OsStr::new("BEAMSHIFT_MANAGER_GIT_DIR")),
             Some(&None)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn launcher_env_configures_scratch_mode_without_mcp_or_git_repo()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let data_dir = PathBuf::from("/tmp/beamshift-data");
+        let deny_socket = data_dir.join("run/manager-hostdo-deny.sock");
+        let workspace_dir = data_dir.join("manager-workspaces/conv-19");
+        let session_dir = data_dir.join("sessions/conv-19");
+        let scratch_dir = PathBuf::from("/tmp/beamshift-scratch-1000/calm-otter-1a2b3c4d");
+        let mcp_file = data_dir.join("credentials/mcp/conv-19.json");
+        let agentd_file = data_dir.join("credentials/agentd/conv-19.json");
+        let vm_id_file = super::vm_id_file_for(&data_dir, super::ConversationId::new(19));
+
+        let mut scratch_cmd = Command::new("true");
+        let scratch_cmd = apply_launcher_env(
+            &mut scratch_cmd,
+            &data_dir,
+            &deny_socket,
+            VmLauncherEnv {
+                workspace_dir: &workspace_dir,
+                session_dir: Some(&session_dir),
+                mode: VmLauncherMode::Scratch {
+                    scratch_dir: &scratch_dir,
+                    vm_id_file: &vm_id_file,
+                },
+                imported_mount: None,
+                mcp_host_file: Some(&mcp_file),
+                agentd_host_file: &agentd_file,
+            },
+        )?;
+        assert_eq!(
+            scratch_cmd.as_std().get_current_dir(),
+            Some(scratch_dir.as_path())
+        );
+        let envs = collect_envs(scratch_cmd);
+        let expected_hostdo = RunDirectory::new(&data_dir).hostdo_socket_path();
+        let expected_attachments = workspace_dir.join(super::WORKSPACE_ATTACHMENTS_DIR);
+        assert_eq!(
+            envs.get(OsStr::new("ULTRA_VM_APPROVAL_SOCKET")),
+            Some(&Some(expected_hostdo.into_os_string()))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("BEAMSHIFT_CODING_PROJECT_DIR")),
+            Some(&Some(scratch_dir.into_os_string()))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("BEAMSHIFT_CODING_ATTACHMENTS_DIR")),
+            Some(&Some(expected_attachments.into_os_string()))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("BEAMSHIFT_VM_ID_FILE")),
+            Some(&Some(vm_id_file.into_os_string()))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("BEAMSHIFT_AGENTD_HOST_FILE")),
+            Some(&Some(agentd_file.into_os_string()))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("BEAMSHIFT_MANAGER_SESSION_DIR")),
+            Some(&Some(session_dir.into_os_string()))
+        );
+        assert_eq!(envs.get(OsStr::new("BEAMSHIFT_MCP_HOST_FILE")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("BEAMSHIFT_GIT_REPO_DIR")), Some(&None));
+        assert_eq!(
+            envs.get(OsStr::new("BEAMSHIFT_MANAGER_GIT_DIR")),
+            Some(&None)
+        );
+        assert_eq!(
+            envs.get(OsStr::new("BEAMSHIFT_MANAGER_PROJECT_DIR")),
+            Some(&None)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn validate_launch_mode_preserves_prepare_scratch_dir_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::error::Error;
+
+        let dir = std::env::temp_dir().join(format!("bs-vm-scratch-err-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let fixture = TestPoolFixture::open(&dir, None).await?;
+
+        let bad_dir = PathBuf::from("/tmp/not-the-scratch-root/escape");
+        let err = fixture
+            .pool
+            .validate_launch_mode(
+                Some(super::ConversationId::new(1)),
+                None,
+                &super::VmLaunchMode::Scratch {
+                    scratch_dir: bad_dir.clone(),
+                },
+            )
+            .await
+            .err()
+            .ok_or("expected PrepareScratchDir error")?;
+        assert!(matches!(
+            err,
+            super::ManagerVmLeaseError::PrepareScratchDir {
+                ref path,
+                source: crate::scratch::ScratchError::InvalidSessionDir { .. },
+            } if path == &bad_dir
+        ));
+        assert!(err.source().is_some());
+        fixture.close().await;
+        if let Err(rm_err) = std::fs::remove_dir_all(&dir) {
+            eprintln!("cleanup failed for {}: {rm_err}", dir.display());
+        }
         Ok(())
     }
 

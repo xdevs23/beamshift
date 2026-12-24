@@ -1062,6 +1062,11 @@ pub fn project_worktree_file_url(
     format!("/api/projects/{encoded_id}/worktrees/{encoded_wt}/files/{encoded_path}")
 }
 
+pub fn scratch_file_url(conv_id: i64, relative_path: &str) -> String {
+    let encoded_path = encode_relative_path(relative_path);
+    format!("/api/scratch/conversations/{conv_id}/files/{encoded_path}")
+}
+
 fn encode_relative_path(relative_path: &str) -> String {
     relative_path
         .split('/')

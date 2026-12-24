@@ -9,7 +9,7 @@ use super::rows::{
     EmptyNote, FilterInput, FilterSize, HAIRLINE, PANE_SCROLL, no_projects_match_message,
     project_matches,
 };
-use super::{LaunchTarget, PaneEntry, SwitcherCtx, SwitcherPane};
+use super::{PaneEntry, SwitcherCtx, SwitcherPane};
 use crate::access::AccessCtx;
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::icons::{
@@ -21,7 +21,7 @@ use crate::project_display::{
     default_project_worktree, host_shell_label, is_managed_git, project_hover_title,
     project_subtitle, worktree_branch_label,
 };
-use crate::sessions::SessionRequest;
+use crate::sessions::{SessionOwner, SessionRequest};
 use crate::tiles::{ScratchPill, ScratchTile, TileSize, project_tile};
 
 const PANE_BAR: &str = "flex-none flex items-center gap-1.5 min-w-0 px-0.5 pt-0.5 pb-1.5";
@@ -163,7 +163,7 @@ fn CompactProjectRow(ctx: SwitcherCtx, project: ProjectRecord) -> impl IntoView 
             title=hover_title
             on:click=move |_| {
                 ctx.go(
-                    SwitcherPane::ChooseHarness(LaunchTarget::Project(target.clone())),
+                    SwitcherPane::ChooseHarness(target.clone()),
                     PaneEntry::Forward,
                 );
             }
@@ -202,11 +202,9 @@ struct HarnessAccessGates {
     create_worktree: Memo<bool>,
 }
 
-fn derive_harness_access_gates(target: &LaunchTarget) -> HarnessAccessGates {
+fn derive_harness_access_gates(project: &ProjectRecord) -> HarnessAccessGates {
     let access = use_context::<AccessCtx>();
-    let target_project_id = match target {
-        LaunchTarget::Project(project) => project.id.clone(),
-    };
+    let target_project_id = project.id.clone();
     let vm_use = {
         let pid = target_project_id.clone();
         Memo::new(move |_| access.is_some_and(|a| a.can_project_vm_use(&pid)))
@@ -225,38 +223,38 @@ fn derive_harness_access_gates(target: &LaunchTarget) -> HarnessAccessGates {
     }
 }
 
-fn launch_target_chip(target: &LaunchTarget) -> AnyView {
-    match target {
-        LaunchTarget::Project(project) => view! {
-            {project_tile(&project.id, &project.name, TileSize::Small)}
-            <span class="truncate">{project.name.clone()}</span>
-        }
-        .into_any(),
+fn launch_target_chip(project: &ProjectRecord) -> AnyView {
+    view! {
+        {project_tile(&project.id, &project.name, TileSize::Small)}
+        <span class="truncate">{project.name.clone()}</span>
     }
+    .into_any()
 }
 
 #[component]
-pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoView {
+pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: ProjectRecord) -> impl IntoView {
     let create_worktree = RwSignal::new(false);
-    let is_managed = matches!(&target, LaunchTarget::Project(project) if is_managed_git(project));
+    let is_managed = is_managed_git(&target);
     let gates = derive_harness_access_gates(&target);
     let chip = launch_target_chip(&target);
 
     let target_for_note = target.clone();
-    let folder = move || match &target_for_note {
-        LaunchTarget::Project(project) if is_managed_git(project) => {
+    let folder = move || {
+        if is_managed_git(&target_for_note) {
             let isolated = create_worktree.get();
             ctx.worktrees_by_project.with(|map| {
                 managed_project_launch_note(
-                    project,
-                    map.get(&project.id).map(Vec::as_slice),
+                    &target_for_note,
+                    map.get(&target_for_note.id).map(Vec::as_slice),
                     isolated,
                 )
             })
+        } else {
+            target_for_note.root_path.clone()
         }
-        LaunchTarget::Project(project) => project.root_path.clone(),
     };
 
+    let pid = target.id.clone();
     view! {
         <div class=PANE_BAR>
             <button
@@ -281,20 +279,13 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoVie
             <span class="font-mono text-[11px] text-text-faint truncate">{folder}</span>
         </div>
         <div class=PANE_SCROLL>
-            {match &target {
-                LaunchTarget::Project(project) => {
-                    let pid = project.id.clone();
-                    view! {
-                        <Show when=move || gates.vm_use.get()>
-                            <HeadlessChatLaunchRow
-                                project_id=pid.clone()
-                                is_managed=is_managed
-                                create_worktree=create_worktree
-                            />
-                        </Show>
-                    }
-                }
-            }}
+            <Show when=move || gates.vm_use.get()>
+                <HeadlessChatLaunchRow
+                    project_id=pid.clone()
+                    is_managed=is_managed
+                    create_worktree=create_worktree
+                />
+            </Show>
             {move || {
                 let Some(catalog) = ctx.vm_catalog.get() else {
                     let note = if ctx.vm_loading.get() {
@@ -425,19 +416,18 @@ struct HarnessOption {
 
 fn harness_options(
     catalog: &VmCatalogResponse,
-    target: &LaunchTarget,
+    project: &ProjectRecord,
     create_worktree: bool,
     allow_vm: bool,
     allow_local_shell: bool,
 ) -> Vec<HarnessOption> {
-    let isolated = matches!(target, LaunchTarget::Project(project) if is_managed_git(project))
-        && create_worktree;
+    let isolated = is_managed_git(project) && create_worktree;
     let vm_options = allow_vm.then(|| {
         catalog.entrypoints.iter().map(|entrypoint| HarnessOption {
             label: entrypoint.label.clone(),
             flag: entrypoint.flag.clone(),
             request: SessionRequest::LaunchVm {
-                owner: target.owner(),
+                owner: SessionOwner::Project(project.id.clone()),
                 entrypoint: Some(entrypoint.id.clone()),
                 harness: entrypoint.harness.clone(),
                 label: entrypoint.label.clone(),
@@ -447,23 +437,20 @@ fn harness_options(
             },
         })
     });
-    let host_option = match target {
-        LaunchTarget::Project(project) if allow_local_shell => {
-            let shell = host_shell_label(Some(catalog));
-            Some(HarnessOption {
-                label: String::from("Host shell"),
-                flag: format!("{shell} on host"),
-                request: SessionRequest::HostShell {
-                    project_id: project.id.clone(),
-                    label: shell,
-                    worktree_id: None,
-                    branch: None,
-                    create_worktree: isolated,
-                },
-            })
+    let host_option = allow_local_shell.then(|| {
+        let shell = host_shell_label(Some(catalog));
+        HarnessOption {
+            label: String::from("Host shell"),
+            flag: format!("{shell} on host"),
+            request: SessionRequest::HostShell {
+                project_id: project.id.clone(),
+                label: shell,
+                worktree_id: None,
+                branch: None,
+                create_worktree: isolated,
+            },
         }
-        LaunchTarget::Project(_) => None,
-    };
+    });
     vm_options
         .into_iter()
         .flatten()
@@ -569,7 +556,7 @@ mod tests {
         VmEntrypoint,
     };
 
-    use super::{LaunchTarget, harness_options, managed_project_launch_note};
+    use super::{harness_options, managed_project_launch_note};
     use crate::project_display::default_project_worktree;
     use crate::sessions::SessionRequest;
 
@@ -671,8 +658,8 @@ mod tests {
     #[test]
     fn harness_options_pass_create_worktree_only_for_managed_projects() {
         let catalog = sample_catalog();
-        let managed = LaunchTarget::Project(sample_project(ProjectSourceKindWire::ManagedGit));
-        let local = LaunchTarget::Project(sample_project(ProjectSourceKindWire::Local));
+        let managed = sample_project(ProjectSourceKindWire::ManagedGit);
+        let local = sample_project(ProjectSourceKindWire::Local);
 
         let managed_default = harness_options(&catalog, &managed, false, true, true);
         assert_eq!(managed_default.len(), 2);

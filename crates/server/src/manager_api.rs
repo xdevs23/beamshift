@@ -109,6 +109,7 @@ pub struct ManagerConversationQuery {
 pub enum ManagerApiError {
     Auth(ApiError),
     ProjectNotFound,
+    ProjectRequired,
     ConversationNotFound {
         id: i64,
     },
@@ -141,6 +142,7 @@ pub enum ManagerApiError {
     },
     AttachmentMaterialize,
     AttachmentCopyFailed,
+    ScratchCopyFailed,
     InvalidForkTarget {
         block_id: i64,
     },
@@ -312,6 +314,7 @@ impl ManagerApiError {
     fn status_and_code(&self) -> (StatusCode, &'static str) {
         match self {
             Self::ProjectNotFound => (StatusCode::NOT_FOUND, "project_not_found"),
+            Self::ProjectRequired => (StatusCode::BAD_REQUEST, "project_required"),
             Self::ConversationNotFound { .. } => (StatusCode::NOT_FOUND, "conversation_not_found"),
             Self::BlockNotFound { .. } => (StatusCode::NOT_FOUND, "block_not_found"),
             Self::EmptyMessage => (StatusCode::BAD_REQUEST, "empty_message"),
@@ -352,6 +355,7 @@ impl ManagerApiError {
             Self::AttachmentCopyFailed => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "attachment_copy_failed")
             }
+            Self::ScratchCopyFailed => (StatusCode::INTERNAL_SERVER_ERROR, "scratch_copy_failed"),
             Self::InvalidForkTarget { .. } => (StatusCode::BAD_REQUEST, "invalid_fork_target"),
             Self::HarnessConsentRequired { .. } => {
                 (StatusCode::FORBIDDEN, "harness_consent_required")
@@ -438,22 +442,6 @@ impl ManagerApiError {
                 display_name,
             } => format!("{display_name} ({harness}) requires consent before use."),
             Self::HarnessAuthRequired(details) => auth_required_message(details),
-            _ => return None,
-        })
-    }
-
-    fn message(&self) -> String {
-        if let Some(msg) = self.slash_command_or_title_message() {
-            return msg;
-        }
-        match self {
-            Self::ProjectNotFound => String::from("Project not found."),
-            Self::ConversationNotFound { id } => format!("Conversation {id} not found."),
-            Self::BlockNotFound {
-                conversation_id,
-                block_id,
-            } => format!("Block {block_id} not found in conversation {conversation_id}."),
-            Self::EmptyMessage => String::from("Message content cannot be empty."),
             Self::InvalidAttachmentId { id } => format!("Invalid attachment identifier {id}."),
             Self::DuplicateAttachmentId { id } => {
                 format!("Duplicate attachment identifier {id}.")
@@ -467,6 +455,28 @@ impl ManagerApiError {
             Self::AttachmentCopyFailed => {
                 String::from("Failed to copy attached files to the forked conversation.")
             }
+            Self::ScratchCopyFailed => {
+                String::from("Failed to copy scratch folder contents to the forked conversation.")
+            }
+            _ => return None,
+        })
+    }
+
+    fn message(&self) -> String {
+        if let Some(msg) = self.slash_command_or_title_message() {
+            return msg;
+        }
+        match self {
+            Self::ProjectNotFound => String::from("Project not found."),
+            Self::ProjectRequired => {
+                String::from("A project is required to start a new conversation on this endpoint.")
+            }
+            Self::ConversationNotFound { id } => format!("Conversation {id} not found."),
+            Self::BlockNotFound {
+                conversation_id,
+                block_id,
+            } => format!("Block {block_id} not found in conversation {conversation_id}."),
+            Self::EmptyMessage => String::from("Message content cannot be empty."),
             Self::InvalidForkTarget { block_id } => {
                 format!("Block {block_id} is not a valid fork target.")
             }
@@ -524,7 +534,13 @@ impl ManagerApiError {
             }
             Self::Auth(err) | Self::Worktree(err) => err.message().to_owned(),
             Self::Storage => String::from("Failed to access manager conversation storage."),
-            Self::InvalidDraftTarget
+            Self::InvalidAttachmentId { .. }
+            | Self::DuplicateAttachmentId { .. }
+            | Self::AttachmentNotFound { .. }
+            | Self::AttachmentMaterialize
+            | Self::AttachmentCopyFailed
+            | Self::ScratchCopyFailed
+            | Self::InvalidDraftTarget
             | Self::InvalidDraftRevision
             | Self::InvalidSlashCommand
             | Self::CommandBusy
@@ -1467,20 +1483,31 @@ pub async fn create_scratch_conversation(
         model: payload.model,
         reasoning_effort: payload.reasoning_effort,
     };
-    let scratch_session = task::spawn_blocking(scratch::create_scratch_session)
-        .await
-        .map_err(|_| ManagerApiError::Storage)?
-        .map_err(|err| {
+    let store_for_scratch = Arc::clone(&context.store);
+    let scratch_session = task::spawn_blocking(move || {
+        crate::scratch_cleanup::create_unique_scratch_session(&store_for_scratch)
+    })
+    .await
+    .map_err(|_| ManagerApiError::Storage)?
+    .map_err(|err| match err {
+        crate::scratch_cleanup::CreateUniqueScratchError::Store(err) => {
+            ManagerApiError::from_store(&err)
+        }
+        crate::scratch_cleanup::CreateUniqueScratchError::Scratch(err) => {
             error!(
                 error = &err as &dyn Error,
                 "failed to create scratch session folder"
             );
             ManagerApiError::Storage
-        })?;
+        }
+    })?;
     let Some(dir_str) = scratch_session.dir.to_str().map(str::to_owned) else {
-        let dir_to_clean = scratch_session.dir.clone();
-        let cleanup = Arc::clone(&context.scratch_cleanup);
-        drop(task::spawn_blocking(move || cleanup.discard_stopped_vm_dir(&dir_to_clean)).await);
+        discard_scratch_dir_on_rollback(
+            &context.scratch_cleanup,
+            scratch_session.dir.clone(),
+            "non_utf8_dir",
+        )
+        .await;
         return Err(ManagerApiError::Storage);
     };
     let scratch_name = scratch_session.name.clone();
@@ -2234,7 +2261,7 @@ fn commit_send_command(
     match input.conversation_id {
         None => {
             let Some(project_id) = input.project_id else {
-                return Err(ManagerApiError::ConversationNotFound { id: 0 });
+                return Err(ManagerApiError::ProjectRequired);
             };
             let initial_config = manager_conversation::resolve_initial_config(
                 store,
@@ -2650,7 +2677,7 @@ fn commit_new_conversation_send(
     claimed: ClaimedBatch,
 ) -> Result<SendManagerMessageResponse, ManagerApiError> {
     let Some(project_id) = input.project_id else {
-        return Err(ManagerApiError::ConversationNotFound { id: 0 });
+        return Err(ManagerApiError::ProjectRequired);
     };
     let cfg_block =
         resolve_initial_config_block(store, catalog, project_id, input.kind, input.selection)?;
@@ -3348,6 +3375,7 @@ async fn execute_scratch_fork_tx(
     fork_plan: ParsedForkPlan,
     selection: SelectionOverride,
     new_name: String,
+    new_dir: PathBuf,
     new_dir_str: String,
 ) -> Result<(Conversation, Vec<BlockId>), ManagerApiError> {
     let harnesses = Arc::clone(&context.harnesses);
@@ -3377,6 +3405,9 @@ async fn execute_scratch_fork_tx(
                 let parent_session = store
                     .get_manager_session(parent.id)
                     .map_err(|err| ManagerApiError::from_store(&err))?;
+                let parent_scratch = store
+                    .get_scratch_session(parent.id)
+                    .map_err(|err| ManagerApiError::from_store(&err))?;
                 let continuation = build_fork_continuation(
                     &catalog,
                     parent.id,
@@ -3385,6 +3416,25 @@ async fn execute_scratch_fork_tx(
                     fork_plan,
                     &selection,
                 )?;
+                if let Some(parent_scratch) = parent_scratch {
+                    let project_roots = crate::scratch_cleanup::load_project_roots(store)
+                        .map_err(|err| ManagerApiError::from_store(&err))?;
+                    scratch::copy_scratch_dir_contents(
+                        &parent_scratch.dir,
+                        &new_dir,
+                        &project_roots,
+                    )
+                    .map_err(|err| {
+                        error!(
+                            source_conversation_id = parent.id.as_i64(),
+                            source_dir = %parent_scratch.dir.display(),
+                            target_dir = %new_dir.display(),
+                            error = &err as &dyn Error,
+                            "failed to copy parent scratch folder contents for fork"
+                        );
+                        ManagerApiError::ScratchCopyFailed
+                    })?;
+                }
                 store
                     .fork_scratch_continuation(parent.id, &new_name, &new_dir_str, continuation)
                     .map_err(|err| ManagerApiError::from_store(&err))
@@ -3395,18 +3445,27 @@ async fn execute_scratch_fork_tx(
 }
 
 async fn create_fork_scratch_session(
+    store: &Arc<SqliteStore>,
     scratch_cleanup: &Arc<crate::scratch_cleanup::ScratchCleanup>,
 ) -> Result<(beamshift_core::terminal::ScratchSession, String), ManagerApiError> {
-    let new_scratch = task::spawn_blocking(scratch::create_scratch_session)
-        .await
-        .map_err(|_| ManagerApiError::Storage)?
-        .map_err(|err| {
+    let store_for_scratch = Arc::clone(store);
+    let new_scratch = task::spawn_blocking(move || {
+        crate::scratch_cleanup::create_unique_scratch_session(&store_for_scratch)
+    })
+    .await
+    .map_err(|_| ManagerApiError::Storage)?
+    .map_err(|err| match err {
+        crate::scratch_cleanup::CreateUniqueScratchError::Store(err) => {
+            ManagerApiError::from_store(&err)
+        }
+        crate::scratch_cleanup::CreateUniqueScratchError::Scratch(err) => {
             error!(
                 error = &err as &dyn Error,
                 "failed to create scratch folder for fork"
             );
             ManagerApiError::Storage
-        })?;
+        }
+    })?;
     let Some(new_dir_str) = new_scratch.dir.to_str().map(str::to_owned) else {
         discard_scratch_dir_on_rollback(scratch_cleanup, new_scratch.dir.clone(), "non_utf8_dir")
             .await;
@@ -3435,13 +3494,15 @@ pub async fn fork_scratch_conversation(
         model: payload.model,
         reasoning_effort: payload.reasoning_effort,
     };
-    let (new_scratch, new_dir_str) = create_fork_scratch_session(&context.scratch_cleanup).await?;
+    let (new_scratch, new_dir_str) =
+        create_fork_scratch_session(&context.store, &context.scratch_cleanup).await?;
     let (forked, appended_ids) = match execute_scratch_fork_tx(
         &context,
         conv_id,
         fork_plan,
         selection,
         new_scratch.name.clone(),
+        new_scratch.dir.clone(),
         new_dir_str,
     )
     .await
@@ -5277,9 +5338,9 @@ mod send_message_attachment_tests {
         let file_name = AttachmentFileName::sanitized_from_client_name("mockup.png");
         let first = env
             .attachments
-            .store(
+            .store_for_owner(
                 super::StagedAttachmentSurface::Manager,
-                &env.project_id,
+                super::StagedAttachmentOwner::Project(&env.project_id),
                 &file_name,
                 Body::from("png-one"),
             )
@@ -5322,9 +5383,9 @@ mod send_message_attachment_tests {
 
         let second = env
             .attachments
-            .store(
+            .store_for_owner(
                 super::StagedAttachmentSurface::Manager,
-                &env.project_id,
+                super::StagedAttachmentOwner::Project(&env.project_id),
                 &file_name,
                 Body::from("png-two"),
             )
@@ -5383,9 +5444,9 @@ mod send_message_attachment_tests {
         let name = AttachmentFileName::sanitized_from_client_name("spec.pdf");
         let staged = env
             .attachments
-            .store(
+            .store_for_owner(
                 super::StagedAttachmentSurface::Manager,
-                &env.project_id,
+                super::StagedAttachmentOwner::Project(&env.project_id),
                 &name,
                 Body::from("pdf-bytes"),
             )
@@ -5426,9 +5487,9 @@ mod send_message_attachment_tests {
         assert!(!outside.join("spec.pdf").exists());
         assert!(
             env.attachments
-                .claim_batch(
+                .claim_batch_for_owner(
                     super::StagedAttachmentSurface::Manager,
-                    &env.project_id,
+                    super::StagedAttachmentOwner::Project(&env.project_id),
                     &[staged.id],
                 )
                 .is_ok()
@@ -5484,9 +5545,9 @@ mod send_message_attachment_tests {
         let name = AttachmentFileName::sanitized_from_client_name("diagram.png");
         let staged = env
             .attachments
-            .store(
+            .store_for_owner(
                 super::StagedAttachmentSurface::Manager,
-                &env.project_id,
+                super::StagedAttachmentOwner::Project(&env.project_id),
                 &name,
                 Body::from("png-bytes"),
             )
@@ -5549,9 +5610,9 @@ mod send_message_attachment_tests {
         let part_name = AttachmentFileName::sanitized_from_client_name(".notes.part");
         let staged_part = env
             .attachments
-            .store(
+            .store_for_owner(
                 super::StagedAttachmentSurface::Manager,
-                &env.project_id,
+                super::StagedAttachmentOwner::Project(&env.project_id),
                 &part_name,
                 Body::from("part-body"),
             )
@@ -5579,9 +5640,9 @@ mod send_message_attachment_tests {
         let race_name = AttachmentFileName::sanitized_from_client_name("shared.txt");
         let staged_race = env
             .attachments
-            .store(
+            .store_for_owner(
                 super::StagedAttachmentSurface::Manager,
-                &env.project_id,
+                super::StagedAttachmentOwner::Project(&env.project_id),
                 &race_name,
                 Body::from("only-once"),
             )
@@ -8019,10 +8080,11 @@ mod create_conversation_tests {
             &fixture.mcp_auth,
             &fixture.agentd,
             &fixture.bus,
+            None,
             vm_id.as_str(),
         )
         .await;
-        assert!(matches!(handled, Ok(true)));
+        assert!(matches!(handled, Ok(Some(_))));
 
         let after_stop = load_conversation_response(
             &fixture.store,
@@ -8053,10 +8115,11 @@ mod create_conversation_tests {
             &fixture.mcp_auth,
             &fixture.agentd,
             &fixture.bus,
+            None,
             vm_id.as_str(),
         )
         .await;
-        assert!(matches!(second_stop, Ok(false)));
+        assert!(matches!(second_stop, Ok(None)));
 
         fixture.finish().await;
         Ok(())
@@ -8121,10 +8184,11 @@ mod create_conversation_tests {
             &fixture.mcp_auth,
             &fixture.agentd,
             &fixture.bus,
+            None,
             vm_id.as_str(),
         )
         .await;
-        assert!(matches!(handled, Ok(true)));
+        assert!(matches!(handled, Ok(Some(_))));
         assert!(!fixture.runner.is_turn_running(conv.id));
         assert!(!fixture.runner.has_background_work(conv.id));
         assert_eq!(background.stopped_conversations(), vec![conv.id]);
@@ -8226,10 +8290,11 @@ mod create_conversation_tests {
             &fixture.mcp_auth,
             &fixture.agentd,
             &fixture.bus,
+            None,
             vm_id.as_str(),
         )
         .await;
-        assert!(matches!(handled, Ok(true)));
+        assert!(matches!(handled, Ok(Some(_))));
 
         let blocks_after = fixture.store.list_blocks(conv.id)?;
         assert_eq!(blocks_after.len(), 3);
@@ -8288,7 +8353,10 @@ mod create_conversation_tests {
         background.set_active(conv.id, true);
         fixture.runner.wake(conv.id);
 
-        let outcome = fixture.runner.stop_owning_vm(conv.id, "vm-stale-x").await;
+        let (outcome, _) = fixture
+            .runner
+            .stop_owning_vm(conv.id, "vm-stale-x", None)
+            .await;
         assert_eq!(outcome, StopOwningVmOutcome::NotOwned);
         assert!(fixture.runner.is_turn_running(conv.id));
         assert!(fixture.runner.has_background_work(conv.id));
@@ -8370,10 +8438,11 @@ mod create_conversation_tests {
             &fixture.mcp_auth,
             &fixture.agentd,
             &fixture.bus,
+            None,
             orphan_vm_id.as_str(),
         )
         .await;
-        assert!(matches!(handled, Ok(true)));
+        assert!(matches!(handled, Ok(Some(_))));
         assert!(
             fixture
                 .store

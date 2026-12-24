@@ -304,6 +304,10 @@ enum TurnItem {
         key: String,
         reason: ManagerCompactionReason,
     },
+    ScratchFolderRecreated {
+        key: String,
+        detail: Option<String>,
+    },
     ScheduledWake {
         key: String,
         schedule_id: Option<i64>,
@@ -342,6 +346,7 @@ impl TurnItem {
             | Self::Assistant { key, .. }
             | Self::ModelSwitch { key, .. }
             | Self::Compacted { key, .. }
+            | Self::ScratchFolderRecreated { key, .. }
             | Self::ScheduledWake { key, .. }
             | Self::BoardNotification { key, .. }
             | Self::SubagentNotification { key, .. }
@@ -424,6 +429,7 @@ pub fn ManagerThreadView(
                     project_id=project_id
                     project_root=project_root
                     worktree_id=worktree_id
+                    conversation_id=conversation_id
                     attachment_base_url=attachment_base_url
                     ui=ui
                     callbacks=callbacks
@@ -632,6 +638,7 @@ fn KeyedTurnSlot(
     project_id: Memo<String>,
     project_root: Memo<String>,
     worktree_id: Memo<Option<String>>,
+    conversation_id: Memo<Option<i64>>,
     attachment_base_url: Memo<Option<String>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
@@ -687,6 +694,7 @@ fn KeyedTurnSlot(
                         project_id=project_id
                         project_root=project_root
                         worktree_id=worktree_id
+                        conversation_id=conversation_id
                         attachment_base_url=attachment_base_url
                         ui=ui
                         callbacks=callbacks
@@ -697,6 +705,7 @@ fn KeyedTurnSlot(
                 .into_any(),
                 TurnItem::Assistant { segments, .. } => view! {
                     <AssistantTurnItem
+                        role=role
                         segments=segments
                         show_working=show_working_row
                         inline_working=inline_working
@@ -704,6 +713,7 @@ fn KeyedTurnSlot(
                         project_id=project_id
                         project_root=project_root
                         worktree_id=worktree_id
+                        conversation_id=conversation_id
                         ui=ui
                         recovery_ctx=recovery_ctx
                         on_open_task=callbacks.open_task
@@ -731,6 +741,10 @@ fn KeyedTurnSlot(
                 .into_any(),
                 TurnItem::Compacted { reason, .. } => view! {
                     <CompactedDivider reason=reason />
+                }
+                .into_any(),
+                TurnItem::ScratchFolderRecreated { detail, .. } => view! {
+                    <ScratchFolderRecreatedDivider detail=detail />
                 }
                 .into_any(),
                 TurnItem::ScheduledWake {
@@ -919,6 +933,44 @@ fn CompactedDivider(reason: ManagerCompactionReason) -> impl IntoView {
                         }
                     })
                 }}
+            </span>
+            <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
+        </div>
+    }
+}
+
+#[component]
+fn ScratchFolderRecreatedDivider(detail: Option<String>) -> impl IntoView {
+    let detail_label = detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let aria_label = match &detail_label {
+        Some(path) => format!("Fresh temporary folder created ({path})"),
+        None => String::from("Fresh temporary folder created"),
+    };
+
+    view! {
+        <div
+            class="w-full flex items-center gap-3 min-w-0 py-0.5 select-none"
+            role="separator"
+            aria-label=aria_label
+        >
+            <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
+            <span class="inline-flex items-center gap-1.5 max-w-full min-w-0 px-2.5 py-1 rounded-full bg-well/80 shadow-[inset_0_0_0_1px_var(--border)] text-[11.5px] leading-[1.3] text-text-muted">
+                <IconRefreshCw class="!w-3 !h-3 text-text-muted/80 flex-none" />
+                <span class="font-medium text-text whitespace-nowrap flex-none">
+                    "Fresh temporary folder created"
+                </span>
+                {detail_label.map(|path| {
+                    let title = path.clone();
+                    view! {
+                        <span class="font-mono truncate min-w-0" title=title>
+                            {path}
+                        </span>
+                    }
+                })}
             </span>
             <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
         </div>
@@ -1284,6 +1336,7 @@ fn UserMessageItem(
     project_id: Memo<String>,
     project_root: Memo<String>,
     worktree_id: Memo<Option<String>>,
+    conversation_id: Memo<Option<i64>>,
     attachment_base_url: Memo<Option<String>>,
     ui: SpineUiState,
     callbacks: SpineCallbacks,
@@ -1315,6 +1368,7 @@ fn UserMessageItem(
                             project_id=project_id
                             project_root=project_root
                             worktree_id=worktree_id
+                            conversation_id=conversation_id
                             attachment_base_url=attachment_base_url
                             fork_open=fork_open
                             ui=ui
@@ -1346,6 +1400,7 @@ fn UserBubbleDisplay(
     project_id: Memo<String>,
     project_root: Memo<String>,
     worktree_id: Memo<Option<String>>,
+    conversation_id: Memo<Option<i64>>,
     attachment_base_url: Memo<Option<String>>,
     fork_open: Memo<bool>,
     ui: SpineUiState,
@@ -1375,10 +1430,11 @@ fn UserBubbleDisplay(
                     let pid = project_id.get();
                     let root = project_root.get();
                     let wt_id = worktree_id.get();
+                    let conv_id = conversation_id.get();
                     original.with_value(|raw| {
                         render_markdown_preserving_breaks(
                             raw,
-                            MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
+                            MarkdownFileScope::for_chat(role, &pid, &root, wt_id.as_deref(), conv_id),
                             "text-[14px] leading-[1.6] text-text-strong gap-2 [&_p]:leading-[1.7]",
                         )
                     })
@@ -1724,6 +1780,7 @@ fn final_copy_target(segments: &[AssistantSegment]) -> Option<(usize, String)> {
 
 #[component]
 fn AssistantTurnItem(
+    role: ChatSurfaceRole,
     segments: Vec<AssistantSegment>,
     show_working: Memo<bool>,
     inline_working: Memo<Option<InlineWorkingStatus>>,
@@ -1731,6 +1788,7 @@ fn AssistantTurnItem(
     project_id: Memo<String>,
     project_root: Memo<String>,
     worktree_id: Memo<Option<String>>,
+    conversation_id: Memo<Option<i64>>,
     ui: SpineUiState,
     recovery_ctx: SpineRecoveryCtx,
     on_open_task: Callback<i64>,
@@ -1754,6 +1812,7 @@ fn AssistantTurnItem(
                     match segment {
                         AssistantSegment::Spine(nodes) => view! {
                             <SpineRun
+                                role=role
                                 nodes=nodes
                                 show_trailing_working=is_last.then_some(show_working)
                                 trailing_inline_working=is_last.then_some(inline_working)
@@ -1762,6 +1821,7 @@ fn AssistantTurnItem(
                                 project_id=project_id
                                 project_root=project_root
                                 worktree_id=worktree_id
+                                conversation_id=conversation_id
                                 recovery_ctx=recovery_ctx
                                 on_open_task=on_open_task
                                 subagents=subagents
@@ -1777,9 +1837,16 @@ fn AssistantTurnItem(
                                         let pid = project_id.get();
                                         let root = project_root.get();
                                         let wt_id = worktree_id.get();
+                                        let conv_id = conversation_id.get();
                                         render_markdown_prose(
                                             &content,
-                                            MarkdownFileScope::chat(&pid, &root, wt_id.as_deref()),
+                                            MarkdownFileScope::for_chat(
+                                                role,
+                                                &pid,
+                                                &root,
+                                                wt_id.as_deref(),
+                                                conv_id,
+                                            ),
                                             streaming,
                                         )
                                     }}
@@ -1836,6 +1903,7 @@ fn AssistantTurnItem(
 
 #[component]
 fn SpineRun(
+    role: ChatSurfaceRole,
     nodes: Vec<SpineNode>,
     show_trailing_working: Option<Memo<bool>>,
     trailing_inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
@@ -1844,15 +1912,18 @@ fn SpineRun(
     project_id: Memo<String>,
     project_root: Memo<String>,
     worktree_id: Memo<Option<String>>,
+    conversation_id: Memo<Option<i64>>,
     recovery_ctx: SpineRecoveryCtx,
     on_open_task: Callback<i64>,
     subagents: Option<SubagentSpineContext>,
 ) -> impl IntoView {
     let total = nodes.len();
     let file_scope = ExplorationFileScope {
+        role,
         project_id,
         project_root,
         worktree_id,
+        conversation_id,
     };
     view! {
         <div class="flex flex-col gap-2 min-w-0">
@@ -2667,6 +2738,13 @@ fn boundary_turn_item(block: &ManagerBlockDto) -> Option<TurnItem> {
         ManagerBlockPayloadDto::Compacted { reason } => Some(TurnItem::Compacted {
             key: format!("cp-{}", block.id),
             reason: reason.clone(),
+        }),
+        ManagerBlockPayloadDto::Status {
+            kind: ManagerStatusKind::ScratchFolderRecreated,
+            detail,
+        } => Some(TurnItem::ScratchFolderRecreated {
+            key: format!("sr-{}", block.id),
+            detail: detail.clone(),
         }),
         ManagerBlockPayloadDto::ModelSwitch {
             from_harness,

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use beamshift_actor::lock_unpoison;
@@ -28,6 +28,7 @@ use crate::bus::ChangeHub;
 use crate::clipboard::ClipboardBroker;
 use crate::hostdo_reconcile;
 use crate::local_attachments::LocalAttachmentStore;
+use crate::manager_vm::ManagerVmPool;
 use crate::mcp_auth::McpTokenBroker;
 use crate::opening_tabs::{OpeningObservation, OpeningTabs};
 use crate::scratch_cleanup::{self, ScratchCleanup};
@@ -64,10 +65,12 @@ fn scope_for_tab_owner(owner: &TabOwner) -> ChangeScope {
 
 pub struct DaemonEventHandlerConfig {
     pub server_id: String,
+    pub data_dir: PathBuf,
     pub store: Arc<SqliteStore>,
     pub clipboard: Arc<ClipboardBroker>,
     pub mcp_auth: Arc<McpTokenBroker>,
     pub agentd: Arc<AgentdBroker>,
+    pub manager_vms: Arc<OnceLock<Arc<ManagerVmPool>>>,
     pub scratch_cleanup: Arc<ScratchCleanup>,
     pub local_attachments: Arc<LocalAttachmentStore>,
     pub opening_tabs: Arc<OpeningTabs>,
@@ -78,10 +81,12 @@ pub struct DaemonEventHandlerConfig {
 
 pub struct DaemonEventHandler {
     server_id: String,
+    data_dir: PathBuf,
     store: Arc<SqliteStore>,
     clipboard: Arc<ClipboardBroker>,
     mcp_auth: Arc<McpTokenBroker>,
     agentd: Arc<AgentdBroker>,
+    manager_vms: Arc<OnceLock<Arc<ManagerVmPool>>>,
     scratch_cleanup: Arc<ScratchCleanup>,
     local_attachments: Arc<LocalAttachmentStore>,
     opening_tabs: Arc<OpeningTabs>,
@@ -96,10 +101,12 @@ impl DaemonEventHandler {
     pub fn new(config: DaemonEventHandlerConfig) -> Self {
         Self {
             server_id: config.server_id,
+            data_dir: config.data_dir,
             store: config.store,
             clipboard: config.clipboard,
             mcp_auth: config.mcp_auth,
             agentd: config.agentd,
+            manager_vms: config.manager_vms,
             scratch_cleanup: config.scratch_cleanup,
             local_attachments: config.local_attachments,
             opening_tabs: config.opening_tabs,
@@ -301,12 +308,20 @@ impl DaemonEventHandler {
         self.agentd
             .reconcile_live_tabs(&adopted_tabs, move || kept_for_agentd.kept_tab_ids())
             .await;
+        let tracked_manager_scratch_dirs = match self.manager_vms.get() {
+            Some(pool) => pool.tracked_scratch_dirs().await,
+            None => HashSet::new(),
+        };
         let store = Arc::clone(&self.store);
+        let data_dir = self.data_dir.clone();
         let kept_for_scratch = Arc::clone(&kept);
         if let Err(err) = task::spawn_blocking(move || {
-            scratch_cleanup::sweep_inactive_scratch_dirs(&store, |dir| {
-                kept_for_scratch.keeps_scratch_dir(dir)
-            });
+            scratch_cleanup::sweep_inactive_scratch_dirs(
+                &store,
+                &data_dir,
+                &tracked_manager_scratch_dirs,
+                |dir| kept_for_scratch.keeps_scratch_dir(dir),
+            );
         })
         .await
         {

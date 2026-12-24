@@ -951,18 +951,18 @@ mod tests {
         };
 
         let png = manager_attachments
-            .store(
+            .store_for_owner(
                 StagedAttachmentSurface::Manager,
-                &fx.project_a,
+                crate::staged_attachment_store::StagedAttachmentOwner::Project(&fx.project_a),
                 &AttachmentFileName::sanitized_from_client_name("preview.png"),
                 Body::from(b"\x89PNG\r\n\x1a\nstaged-png".to_vec()),
             )
             .await
             .map_err(std::io::Error::other)?;
         let svg = manager_attachments
-            .store(
+            .store_for_owner(
                 StagedAttachmentSurface::Manager,
-                &fx.project_a,
+                crate::staged_attachment_store::StagedAttachmentOwner::Project(&fx.project_a),
                 &AttachmentFileName::sanitized_from_client_name("diagram.svg"),
                 Body::from(b"\x3csvg onload=alert(1)\x3e\x3c/svg\x3e".to_vec()),
             )
@@ -1023,7 +1023,11 @@ mod tests {
         }
 
         manager_attachments
-            .delete(StagedAttachmentSurface::Manager, &fx.project_a, &png.id)
+            .delete_for_owner(
+                StagedAttachmentSurface::Manager,
+                crate::staged_attachment_store::StagedAttachmentOwner::Project(&fx.project_a),
+                &png.id,
+            )
             .await
             .map_err(std::io::Error::other)?;
         assert_eq!(

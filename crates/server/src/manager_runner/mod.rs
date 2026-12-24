@@ -28,7 +28,7 @@ use beamshift_agent_protocol::{
 };
 use beamshift_contracts::{
     HarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto, RecoverManagerTurnMode,
-    SlashCommandDescriptor,
+    ScratchSummary, SlashCommandDescriptor,
 };
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
@@ -75,9 +75,10 @@ use crate::manager_catalog::{
 };
 use crate::manager_records::active_conversation_config;
 use crate::manager_vm::{
-    BootStatusSink, EvictMatchingVmOutcome, ManagerVmLease, ManagerVmLeaseError, ManagerVmPool,
-    VmLaunchMode, VmOwnership,
+    BootStatusSink, ConversationDirScope, EvictMatchingVmOutcome, ManagerVmLease,
+    ManagerVmLeaseError, ManagerVmPool, VmLaunchMode, VmOwnership,
 };
+use crate::scratch_cleanup::ScratchCleanup;
 use crate::title_generator::is_title_gen_session_key;
 
 use events::{
@@ -1351,13 +1352,14 @@ impl ManagerRunner {
         &self,
         conv_id: ConversationId,
         expected_vm_id: &str,
-    ) -> StopOwningVmOutcome {
-        let (outcome, had_active_work) = self
+        scratch_cleanup: Option<&Arc<ScratchCleanup>>,
+    ) -> (StopOwningVmOutcome, Option<ScratchSummary>) {
+        let (outcome, had_active_work, deleted_scratch) = self
             .with_conversation_stop_lock(conv_id, || async {
                 if self.manager_vms.vm_ownership(conv_id, expected_vm_id).await
                     != VmOwnership::Owned
                 {
-                    return (StopOwningVmOutcome::NotOwned, false);
+                    return (StopOwningVmOutcome::NotOwned, false, None);
                 }
                 let had_active_work = self.stop_active_work_for_vm_eviction(conv_id).await;
                 let outcome = match self
@@ -1371,11 +1373,19 @@ impl ManagerRunner {
                     EvictMatchingVmOutcome::VmChanged => StopOwningVmOutcome::NotOwned,
                     EvictMatchingVmOutcome::Failed => StopOwningVmOutcome::EvictionFailed,
                 };
-                (outcome, had_active_work)
+                let deleted_scratch = if outcome == StopOwningVmOutcome::Stopped
+                    && let Some(cleanup) = scratch_cleanup
+                {
+                    self.reset_and_discard_stopped_scratch(conv_id, cleanup)
+                        .await
+                } else {
+                    None
+                };
+                (outcome, had_active_work, deleted_scratch)
             })
             .await;
 
-        if had_active_work {
+        if had_active_work || deleted_scratch.is_some() {
             push_conversation_ledger(&self.store, &self.bus, conv_id).await;
         }
         if had_active_work || outcome == StopOwningVmOutcome::Stopped {
@@ -1383,7 +1393,71 @@ impl ManagerRunner {
             self.board_notify.notify_one();
             self.notify_conversation_idle(conv_id);
         }
-        outcome
+        (outcome, deleted_scratch)
+    }
+
+    async fn reset_and_discard_stopped_scratch(
+        &self,
+        conv_id: ConversationId,
+        scratch_cleanup: &Arc<ScratchCleanup>,
+    ) -> Option<ScratchSummary> {
+        let store = Arc::clone(&self.store);
+        let scratch_dir = match task::spawn_blocking(move || {
+            let Some(conversation) = store.get_conversation(conv_id)? else {
+                return Ok::<Option<std::path::PathBuf>, StoreError>(None);
+            };
+            if conversation.kind != ConversationKind::Scratch {
+                return Ok(None);
+            }
+            store.delete_manager_session(conv_id)?;
+            Ok(store
+                .get_scratch_session(conv_id)?
+                .map(|scratch| scratch.dir))
+        })
+        .await
+        {
+            Ok(Ok(Some(dir))) => dir,
+            Ok(Ok(None)) => return None,
+            Ok(Err(err)) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to reset scratch session state after VM stop"
+                );
+                return None;
+            }
+            Err(err) => {
+                error!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "scratch session reset task ended abnormally after VM stop"
+                );
+                return None;
+            }
+        };
+        if let Err(err) = self
+            .manager_vms
+            .remove_conversation_dirs(conv_id, ConversationDirScope::SessionOnly)
+            .await
+        {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                %err,
+                "failed to remove scratch conversation session directory after VM stop"
+            );
+        }
+        let cleanup = Arc::clone(scratch_cleanup);
+        match task::spawn_blocking(move || cleanup.discard_stopped_vm_dir(&scratch_dir)).await {
+            Ok(deleted) => deleted,
+            Err(err) => {
+                error!(
+                    conversation_id = conv_id.as_i64(),
+                    %err,
+                    "scratch folder discard task ended abnormally after VM stop"
+                );
+                None
+            }
+        }
     }
 
     async fn stop_active_work_for_vm_eviction(&self, conv_id: ConversationId) -> bool {
@@ -2130,6 +2204,7 @@ impl ManagerRunner {
             session_dir: vm_paths.session_dir,
             mounted_git_dir: None,
             mounted_project_dir: vm_paths.kind.coding_project_dir(),
+            scratch_dir_recreated: false,
         };
         let scheduled = self
             .register_reattached_turn(conv_id, turn_id.clone(), harness.clone(), peer_id)
@@ -2566,6 +2641,7 @@ impl ManagerRunner {
             session_dir: vm_paths.session_dir,
             mounted_git_dir: None,
             mounted_project_dir: vm_paths.kind.coding_project_dir(),
+            scratch_dir_recreated: false,
         };
         Ok(ReattachedTurnSetup {
             dispatch_kind,
@@ -3538,7 +3614,8 @@ impl ManagerRunner {
         turn_cancel: &CancellationToken,
     ) -> Result<ManagerVmLease, ManagerRunnerError> {
         let status_sink = self.make_boot_status_sink(conv_id, turn_id);
-        self.manager_vms
+        let lease = self
+            .manager_vms
             .acquire_vm(
                 conv_id,
                 ctx.conversation.project_id.as_ref(),
@@ -3550,7 +3627,46 @@ impl ManagerRunner {
             .map_err(|source| match source {
                 ManagerVmLeaseError::Cancelled => ManagerRunnerError::Cancelled,
                 other => ManagerRunnerError::AcquireVm { source: other },
+            })?;
+        if lease.scratch_dir_recreated && ctx.conversation.kind == ConversationKind::Scratch {
+            let detail = lease
+                .mounted_project_dir
+                .as_ref()
+                .and_then(|path| path.to_str().map(str::to_owned));
+            let store = Arc::clone(&self.store);
+            match task::spawn_blocking(move || {
+                store.append_blocks(
+                    conv_id,
+                    &[NewBlock::visible(BlockPayload::Status {
+                        kind: StatusKind::ScratchFolderRecreated { detail },
+                    })],
+                )
             })
+            .await
+            {
+                Ok(Ok(_)) => {
+                    self.bus.push(ChangeSignal::scoped(
+                        ChangeTopic::Ledger,
+                        ChangeScope::Scratch,
+                    ));
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to append scratch folder recreated status block"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        %err,
+                        "appending scratch folder recreated status block ended abnormally"
+                    );
+                }
+            }
+        }
+        Ok(lease)
     }
 
     fn map_run_turn_error(
@@ -5981,6 +6097,7 @@ mod tests {
             session_dir: fixture.temp_dir.path.join("sess"),
             mounted_git_dir: None,
             mounted_project_dir: None,
+            scratch_dir_recreated: false,
         };
         let config = ResolvedTurnConfig {
             harness: pi.clone(),
@@ -6297,6 +6414,7 @@ mod tests {
             session_dir: fixture.temp_dir.path.join(format!("sess-{}", case.turn_id)),
             mounted_git_dir: None,
             mounted_project_dir: None,
+            scratch_dir_recreated: false,
         };
         let stream_task = tokio::spawn({
             let cancel = cancel.clone();

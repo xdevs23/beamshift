@@ -2959,14 +2959,49 @@ async fn exercise_scratch_drafts_and_attachments(
     Ok(put_draft_body)
 }
 
-async fn assert_scratch_routes_forbidden_without_permission(
-    addr: SocketAddr,
-    forbidden_cookie: &str,
+type ForbiddenRequest = (&'static str, String, Option<String>);
+
+fn forbidden_scratch_conversation_requests(
     conv_id: i64,
     send_body: &str,
-    put_draft_body: &str,
-) -> Result<(), Box<dyn Error>> {
-    for (method, path, body) in [
+) -> Result<Vec<ForbiddenRequest>, Box<dyn Error>> {
+    use beamshift_contracts::{
+        ForkManagerContinuationKind, ForkManagerContinuationRequest, HarnessId,
+        ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
+        RenameManagerConversationRequest, SendSlashCommandRequest, UpdateManagerSettingsRequest,
+    };
+
+    let cmd_body = serde_json::to_string(&SendSlashCommandRequest {
+        conversation_id: Some(conv_id),
+        name: String::from("compact"),
+        args: String::new(),
+        harness: None,
+        model: None,
+        reasoning_effort: None,
+    })?;
+    let fork_body = serde_json::to_string(&ForkManagerContinuationRequest {
+        kind: ForkManagerContinuationKind::NewThread {
+            up_to_block_id: None,
+            content: None,
+        },
+        harness: None,
+        model: None,
+        reasoning_effort: None,
+    })?;
+    let settings_body = serde_json::to_string(&UpdateManagerSettingsRequest {
+        harness: HarnessId::parse("pi")?,
+        model: String::from("pi-fast"),
+        reasoning_effort: ReasoningEffortLevel::Medium,
+    })?;
+    let recover_body = serde_json::to_string(&RecoverManagerTurnRequest {
+        mode: RecoverManagerTurnMode::Retry,
+        target_block_id: 1,
+    })?;
+    let title_body = serde_json::to_string(&RenameManagerConversationRequest {
+        title: String::from("Denied"),
+    })?;
+    let base = format!("/api/scratch/conversations/{conv_id}");
+    Ok(vec![
         ("GET", "/api/scratch/conversation".to_owned(), None),
         (
             "POST",
@@ -2975,17 +3010,42 @@ async fn assert_scratch_routes_forbidden_without_permission(
         ),
         (
             "POST",
-            format!("/api/scratch/conversations/{conv_id}/messages"),
+            format!("{base}/messages"),
             Some(send_body.to_owned()),
         ),
+        ("POST", format!("{base}/commands"), Some(cmd_body)),
+        ("POST", format!("{base}/stop"), None),
+        ("POST", format!("{base}/fork"), Some(fork_body)),
+        ("PATCH", format!("{base}/settings"), Some(settings_body)),
+        ("DELETE", format!("{base}/queue/1"), None),
+        ("POST", format!("{base}/queue/1/steer"), None),
+        ("GET", format!("{base}/blocks?before_block_id=100"), None),
+        ("GET", format!("{base}/tail"), None),
+        ("POST", format!("{base}/recover"), Some(recover_body)),
+        ("PATCH", format!("{base}/title"), Some(title_body)),
+        ("POST", format!("{base}/title/regenerate"), None),
+        ("DELETE", base, None),
+    ])
+}
+
+fn forbidden_scratch_aux_requests(conv_id: i64, put_draft_body: &str) -> Vec<ForbiddenRequest> {
+    let att_id = Uuid::new_v4();
+    vec![
         (
             "POST",
-            format!("/api/scratch/conversations/{conv_id}/stop"),
+            "/api/scratch/attachments".to_owned(),
+            Some("payload".to_owned()),
+        ),
+        ("GET", format!("/api/scratch/attachments/{att_id}"), None),
+        ("DELETE", format!("/api/scratch/attachments/{att_id}"), None),
+        (
+            "GET",
+            format!("/api/scratch/conversations/{conv_id}/attachments/sample.txt"),
             None,
         ),
         (
-            "DELETE",
-            format!("/api/scratch/conversations/{conv_id}"),
+            "GET",
+            format!("/api/scratch/conversations/{conv_id}/files/report.txt"),
             None,
         ),
         (
@@ -3003,7 +3063,20 @@ async fn assert_scratch_routes_forbidden_without_permission(
             format!("/api/scratch/drafts?scope_kind=scratch_chat&target_id={conv_id}"),
             None,
         ),
-    ] {
+    ]
+}
+
+async fn assert_scratch_routes_forbidden_without_permission(
+    addr: SocketAddr,
+    forbidden_cookie: &str,
+    conv_id: i64,
+    send_body: &str,
+    put_draft_body: &str,
+) -> Result<(), Box<dyn Error>> {
+    for (method, path, body) in forbidden_scratch_conversation_requests(conv_id, send_body)?
+        .into_iter()
+        .chain(forbidden_scratch_aux_requests(conv_id, put_draft_body))
+    {
         let forbidden =
             http_request(addr, method, &path, Some(forbidden_cookie), body.as_deref()).await?;
         assert_eq!(
@@ -3012,7 +3085,249 @@ async fn assert_scratch_routes_forbidden_without_permission(
             "expected 403 for {method} {path}"
         );
     }
+
+    let mut dictate_req =
+        format!("ws://{addr}/ws/manager/dictate?scope_kind=scratch_chat&target_id={conv_id}")
+            .into_client_request()?;
+    assert!(
+        dictate_req
+            .headers_mut()
+            .insert("Cookie", HeaderValue::from_str(forbidden_cookie)?)
+            .is_none()
+    );
+    let dictate_err = tokio_tungstenite::connect_async(dictate_req)
+        .await
+        .err()
+        .ok_or("expected scratch dictation websocket without permission to fail")?;
+    assert!(
+        matches!(
+            dictate_err,
+            tokio_tungstenite::tungstenite::Error::Http(ref response)
+                if response.status() == StatusCode::FORBIDDEN
+        ),
+        "expected HTTP 403 on scratch dictate WS, got {dictate_err:?}"
+    );
     Ok(())
+}
+
+async fn assert_scratch_fork_copies_files_and_serves_them(
+    addr: SocketAddr,
+    scratch_cookie: &str,
+    conv_id: i64,
+    scratch_dir: &std::path::Path,
+) -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+
+    use beamshift_contracts::{
+        ForkManagerContinuationKind, ForkManagerContinuationRequest,
+        ForkManagerConversationResponse,
+    };
+
+    fs::create_dir_all(scratch_dir.join("out"))?;
+    fs::write(scratch_dir.join("out/report.html"), "<p>scratch report</p>")?;
+    symlink("/etc/hosts", scratch_dir.join("escape-hosts"))?;
+
+    let serve_parent = http_request(
+        addr,
+        "GET",
+        &format!("/api/scratch/conversations/{conv_id}/files/out/report.html"),
+        Some(scratch_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(serve_parent.status, StatusCode::OK);
+    assert_eq!(serve_parent.body, "<p>scratch report</p>");
+
+    let escape_parent = http_request(
+        addr,
+        "GET",
+        &format!("/api/scratch/conversations/{conv_id}/files/escape-hosts"),
+        Some(scratch_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(escape_parent.status, StatusCode::FORBIDDEN);
+
+    let fork_body = serde_json::to_string(&ForkManagerContinuationRequest {
+        kind: ForkManagerContinuationKind::NewThread {
+            up_to_block_id: None,
+            content: None,
+        },
+        harness: None,
+        model: None,
+        reasoning_effort: None,
+    })?;
+    let fork_resp = http_request(
+        addr,
+        "POST",
+        &format!("/api/scratch/conversations/{conv_id}/fork"),
+        Some(scratch_cookie),
+        Some(&fork_body),
+    )
+    .await?;
+    assert_eq!(fork_resp.status, StatusCode::CREATED);
+    let forked: ForkManagerConversationResponse = serde_json::from_str(&fork_resp.body)?;
+    let child_scratch = forked
+        .conversation
+        .scratch
+        .as_ref()
+        .ok_or("forked scratch conversation should include scratch summary")?;
+    let child_dir = std::path::PathBuf::from(&child_scratch.path);
+    assert_ne!(child_dir, scratch_dir);
+    assert_eq!(
+        fs::read_to_string(child_dir.join("out/report.html"))?,
+        "<p>scratch report</p>"
+    );
+    assert!(fs::symlink_metadata(child_dir.join("escape-hosts")).is_err());
+
+    let serve_child = http_request(
+        addr,
+        "GET",
+        &format!(
+            "/api/scratch/conversations/{}/files/out/report.html",
+            forked.conversation.id
+        ),
+        Some(scratch_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(serve_child.status, StatusCode::OK);
+    assert_eq!(serve_child.body, "<p>scratch report</p>");
+
+    let delete_child = http_request(
+        addr,
+        "DELETE",
+        &format!("/api/scratch/conversations/{}", forked.conversation.id),
+        Some(scratch_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(delete_child.status, StatusCode::NO_CONTENT);
+    assert!(!child_dir.exists());
+    Ok(())
+}
+
+async fn assert_requests_not_found(
+    addr: SocketAddr,
+    cookie: &str,
+    requests: &[(&str, String, Option<&str>)],
+) -> Result<(), Box<dyn Error>> {
+    for (method, path, body) in requests {
+        let resp = http_request(addr, method, path, Some(cookie), *body).await?;
+        assert_eq!(
+            resp.status,
+            StatusCode::NOT_FOUND,
+            "expected 404 for {method} {path}"
+        );
+    }
+    Ok(())
+}
+
+async fn assert_cross_scope_conversation_id_isolation(
+    server: &LiveTestServer,
+    scratch_cookie: &str,
+    scratch_conv_id: i64,
+) -> Result<(), Box<dyn Error>> {
+    let project_id = server.create_project("proj-cross-scope", "Cross Scope")?;
+    let project_mgr_conv = server.store().create_conversation(&project_id)?;
+    let project_coding_conv =
+        server
+            .store()
+            .create_conversation_for_kind(&project_id, ConversationKind::Coding, None)?;
+
+    let full_role = server.store().create_role("full-cross-scope")?;
+    for perm in [
+        Permission::HostScratchUse,
+        Permission::ProjectManagerRead,
+        Permission::ProjectManagerWrite,
+        Permission::ProjectVmUse,
+    ] {
+        let scope = if perm == Permission::HostScratchUse {
+            PermissionScope::Global
+        } else {
+            PermissionScope::Project(project_id.clone())
+        };
+        server.grant(full_role.id, perm, scope)?;
+    }
+    let (_, full_cookie) = server.redeem_role_cookie(full_role.id).await?;
+
+    for project_cid in [
+        project_mgr_conv.id.as_i64(),
+        project_coding_conv.id.as_i64(),
+    ] {
+        let requests = [
+            (
+                "GET",
+                format!("/api/scratch/conversations/{project_cid}/blocks?before_block_id=100"),
+                None,
+            ),
+            (
+                "GET",
+                format!("/api/scratch/conversations/{project_cid}/tail"),
+                None,
+            ),
+            (
+                "GET",
+                format!("/api/scratch/conversations/{project_cid}/files/readme.txt"),
+                None,
+            ),
+            (
+                "POST",
+                format!("/api/scratch/conversations/{project_cid}/stop"),
+                None,
+            ),
+            (
+                "PATCH",
+                format!("/api/scratch/conversations/{project_cid}/title"),
+                Some("{\"title\":\"Cross\"}"),
+            ),
+            (
+                "DELETE",
+                format!("/api/scratch/conversations/{project_cid}"),
+                None,
+            ),
+        ];
+        assert_requests_not_found(server.addr, scratch_cookie, &requests).await?;
+    }
+
+    let pid = project_id.as_str();
+    let project_requests = [
+        (
+            "GET",
+            format!(
+                "/api/projects/{pid}/manager/conversations/{scratch_conv_id}/blocks?before_block_id=100"
+            ),
+            None,
+        ),
+        (
+            "GET",
+            format!(
+                "/api/projects/{pid}/sessions/conversations/{scratch_conv_id}/blocks?before_block_id=100"
+            ),
+            None,
+        ),
+        (
+            "POST",
+            format!("/api/projects/{pid}/manager/conversations/{scratch_conv_id}/stop"),
+            None,
+        ),
+        (
+            "POST",
+            format!("/api/projects/{pid}/sessions/conversations/{scratch_conv_id}/stop"),
+            None,
+        ),
+        (
+            "DELETE",
+            format!("/api/projects/{pid}/manager/conversations/{scratch_conv_id}"),
+            None,
+        ),
+        (
+            "DELETE",
+            format!("/api/projects/{pid}/sessions/conversations/{scratch_conv_id}"),
+            None,
+        ),
+    ];
+    assert_requests_not_found(server.addr, &full_cookie, &project_requests).await
 }
 
 async fn assert_scratch_vm_stop_enforces_rbac_and_cleans_dir(
@@ -3020,7 +3335,8 @@ async fn assert_scratch_vm_stop_enforces_rbac_and_cleans_dir(
     scratch_cookie: &str,
     forbidden_cookie: &str,
 ) -> Result<(), Box<dyn Error>> {
-    use beamshift_contracts::StopVmResponse;
+    use beamshift_contracts::{HarnessId, StopVmResponse};
+    use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore};
 
     let vm_conv_resp = http_request(
         server.addr,
@@ -3041,13 +3357,16 @@ async fn assert_scratch_vm_stop_enforces_rbac_and_cleans_dir(
     let vm_scratch_dir = std::path::PathBuf::from(&vm_scratch.path);
     assert!(vm_scratch_dir.is_dir());
 
-    insert_tracked_vm_with_id(
-        &server.fixture.context.manager_vms,
-        beamshift_core::ledger::ConversationId::new(vm_conv.id),
-        VmId::parse("vm-scratch-stop-test")?,
-        false,
-    )
-    .await;
+    let conv_id = beamshift_core::ledger::ConversationId::new(vm_conv.id);
+    let vm_id = VmId::parse("vm-scratch-stop-test")?;
+    let seeded_session = server.store().upsert_manager_session(
+        conv_id,
+        &HarnessId::parse("pi")?,
+        Some(&HarnessSessionId::new("stale-scratch-session")),
+        Some(&vm_id),
+    )?;
+    assert_eq!(seeded_session.conversation_id, conv_id);
+    insert_tracked_vm_with_id(&server.fixture.context.manager_vms, conv_id, vm_id, false).await;
 
     let forbidden_stop_vm = http_request(
         server.addr,
@@ -3078,6 +3397,16 @@ async fn assert_scratch_vm_stop_enforces_rbac_and_cleans_dir(
         Some(vm_scratch.name.as_str())
     );
     assert!(!vm_scratch_dir.exists());
+    assert!(server.store().get_manager_session(conv_id)?.is_none());
+
+    let project_roots = crate::scratch_cleanup::load_project_roots(server.store())?;
+    let recreated = crate::scratch::ensure_scratch_dir_exists(&vm_scratch_dir, &project_roots)?;
+    assert!(recreated.recreated);
+    assert!(vm_scratch_dir.is_dir());
+    assert_eq!(
+        crate::scratch::remove_scratch_dir(&vm_scratch_dir, &project_roots)?,
+        crate::scratch::ScratchRemoval::Removed
+    );
     Ok(())
 }
 
@@ -3091,6 +3420,14 @@ async fn scratch_headless_routes_enforce_rbac_crud_and_folder_cleanup() -> Resul
             .await?;
     let put_draft_body =
         exercise_scratch_drafts_and_attachments(server.addr, &scratch_cookie, conv_id).await?;
+    assert_scratch_fork_copies_files_and_serves_them(
+        server.addr,
+        &scratch_cookie,
+        conv_id,
+        &scratch_dir,
+    )
+    .await?;
+    assert_cross_scope_conversation_id_isolation(&server, &scratch_cookie, conv_id).await?;
     assert_scratch_routes_forbidden_without_permission(
         server.addr,
         &forbidden_cookie,

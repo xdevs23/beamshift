@@ -227,6 +227,7 @@ fn autolinks_explicit_worktree_scope_to_worktree_file_endpoint() {
         project_id: "proj-managed",
         project_root: "/worktrees/wt-199",
         worktree_id: Some("wt-199"),
+        scratch_conversation_id: None,
         allow_vm_mount: false,
     };
     assert_eq!(
@@ -880,4 +881,53 @@ fn blocks_xss_and_unsafe_links_inside_latex_math() {
             }
         }
     }
+}
+
+#[test]
+fn scratch_markdown_file_links_resolve_to_scratch_file_endpoint_and_reject_escapes() {
+    use crate::chat_role::ChatSurfaceRole;
+
+    let scratch_root = "/tmp/beamshift-scratch-1000/calm-otter-1a2b3c4d";
+    let scope = MarkdownFileScope::for_chat(
+        ChatSurfaceRole::ScratchSession,
+        "",
+        scratch_root,
+        None,
+        Some(77),
+    );
+    assert_eq!(
+        super::safe_project_file_href("out/report.html", scope),
+        Some(String::from(
+            "/api/scratch/conversations/77/files/out/report.html"
+        ))
+    );
+    assert_eq!(
+        super::safe_project_file_href("./notes.txt:12:4", scope),
+        Some(String::from(
+            "/api/scratch/conversations/77/files/notes.txt#L12C4"
+        ))
+    );
+    assert_eq!(
+        super::safe_project_file_href(
+            "/tmp/beamshift-scratch-1000/calm-otter-1a2b3c4d/nested/chart.png",
+            scope,
+        ),
+        Some(String::from(
+            "/api/scratch/conversations/77/files/nested/chart.png"
+        ))
+    );
+    assert_eq!(super::safe_project_file_href("../outside.txt", scope), None);
+    assert_eq!(super::safe_project_file_href("/etc/passwd", scope), None);
+
+    let no_conv = MarkdownFileScope::for_chat(
+        ChatSurfaceRole::ScratchSession,
+        "",
+        scratch_root,
+        None,
+        None,
+    );
+    assert_eq!(
+        super::safe_project_file_href("out/report.html", no_conv),
+        None
+    );
 }

@@ -633,6 +633,10 @@ fn scratch_routes() -> Router<Arc<ServerContext>> {
             "/api/scratch/conversations/{conv_id}/attachments/{name}",
             get(manager_attachments_api::serve_scratch_conversation_attachment),
         )
+        .route(
+            "/api/scratch/conversations/{conv_id}/files/{*rel_path}",
+            get(files_api::serve_scratch_file),
+        )
 }
 
 async fn health(

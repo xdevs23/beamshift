@@ -28,9 +28,12 @@ pub const fn classify_block_turn_role(payload: &ManagerBlockPayloadDto) -> Block
         | ManagerBlockPayloadDto::BoardNotification { .. }
         | ManagerBlockPayloadDto::SubagentNotification { .. }
         | ManagerBlockPayloadDto::SlashCommand { .. } => BlockTurnRole::TurnTrigger,
-        ManagerBlockPayloadDto::ModelSwitch { .. } | ManagerBlockPayloadDto::Compacted { .. } => {
-            BlockTurnRole::StandaloneBoundary
-        }
+        ManagerBlockPayloadDto::ModelSwitch { .. }
+        | ManagerBlockPayloadDto::Compacted { .. }
+        | ManagerBlockPayloadDto::Status {
+            kind: crate::manager::ManagerStatusKind::ScratchFolderRecreated,
+            ..
+        } => BlockTurnRole::StandaloneBoundary,
         ManagerBlockPayloadDto::Text { .. }
         | ManagerBlockPayloadDto::Attachment { .. }
         | ManagerBlockPayloadDto::Thinking { .. }

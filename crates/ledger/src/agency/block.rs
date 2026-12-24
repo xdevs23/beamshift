@@ -71,7 +71,7 @@ impl Agency for Block {
             | BlockPayload::QueuedUserMessage { .. }
             | BlockPayload::QueuedRemoved { .. }
             | BlockPayload::Status {
-                kind: StatusKind::Compacted { .. },
+                kind: StatusKind::Compacted { .. } | StatusKind::ScratchFolderRecreated { .. },
             }
             | BlockPayload::ConversationConfig { .. }
             | BlockPayload::Title { .. } => None,
@@ -92,7 +92,7 @@ impl Agency for Block {
                 | BlockPayload::QueuedUserMessage { .. }
                 | BlockPayload::QueuedRemoved { .. }
                 | BlockPayload::Status {
-                    kind: StatusKind::Compacted { .. },
+                    kind: StatusKind::Compacted { .. } | StatusKind::ScratchFolderRecreated { .. },
                 }
                 | BlockPayload::ConversationConfig { .. }
                 | BlockPayload::Title { .. }

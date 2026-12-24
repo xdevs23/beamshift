@@ -460,8 +460,11 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                 <span class=preview_cls>
                                     {move || {
                                         if is_confirming.get() {
+                                            let is_scratch = current_entry
+                                                .with(|entry| entry.conversation.scratch.is_some());
                                             delete_confirmation_copy(
                                                 is_imported.get(),
+                                                is_scratch,
                                                 has_forked_children.get(),
                                             )
                                             .to_owned()
@@ -695,15 +698,24 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
 #[must_use]
 pub(super) const fn delete_confirmation_copy(
     is_imported: bool,
+    is_scratch: bool,
     has_forked_children: bool,
 ) -> &'static str {
-    match (is_imported, has_forked_children) {
-        (false, false) => "Delete this chat?",
-        (true, false) => {
+    match (is_imported, is_scratch, has_forked_children) {
+        (false, true, false) => {
+            "Delete this scratch session? Removes its temporary folder and any files inside it."
+        }
+        (false, true, true) => {
+            "Delete this scratch session? Removes its temporary folder and any files inside it; forked child chats will move up intact."
+        }
+        (false, false, false) => "Delete this chat?",
+        (true, _, false) => {
             "Delete this imported chat? Removes this chat here; original session stays untouched."
         }
-        (false, true) => "Delete this chat? Forked child chats will move up and stay intact.",
-        (true, true) => {
+        (false, false, true) => {
+            "Delete this chat? Forked child chats will move up and stay intact."
+        }
+        (true, _, true) => {
             "Delete this imported chat? Removes this chat here; original session stays untouched, and forked child chats will move up intact."
         }
     }

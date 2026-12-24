@@ -4,13 +4,15 @@ use std::collections::HashSet;
 use std::env;
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, Metadata};
-use std::io;
+use std::fs::{self, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
 use std::iter;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
-use beamshift_confined_fs::{resolve_existing_path, resolve_with_existing_parent};
+use beamshift_confined_fs::{
+    OpenRegularFileError, open_regular_file, resolve_existing_path, resolve_with_existing_parent,
+};
 use beamshift_contracts::ScratchSummary;
 use beamshift_core::terminal::ScratchSession;
 use tracing::warn;
@@ -20,6 +22,10 @@ use crate::private_files::{self, PreviousAccess};
 
 const SCRATCH_ROOT_PREFIX: &str = "beamshift-scratch";
 const OWN_PROCESS_DIR: &str = "/proc/self";
+const MAX_SCRATCH_COPY_DEPTH: usize = 64;
+const MAX_SCRATCH_COPY_ENTRIES: usize = 20_000;
+const MAX_SCRATCH_COPY_BYTES: u64 = 512 * 1024 * 1024;
+const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
 const NAME_ADJECTIVES: &[&str] = &[
     "amazing",
@@ -93,6 +99,15 @@ pub enum ScratchError {
     InvalidSessionDir {
         dir: PathBuf,
     },
+    CopySessionDir {
+        src: PathBuf,
+        dst: PathBuf,
+        source: io::Error,
+    },
+    CopyLimitExceeded {
+        path: PathBuf,
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for ScratchError {
@@ -146,6 +161,17 @@ impl fmt::Display for ScratchError {
                 "invalid scratch session folder: {}",
                 dir.display()
             ),
+            Self::CopySessionDir { src, dst, .. } => write!(
+                formatter,
+                "failed to copy scratch session folder from {} to {}",
+                src.display(),
+                dst.display()
+            ),
+            Self::CopyLimitExceeded { path, reason } => write!(
+                formatter,
+                "scratch session folder copy exceeded limit ({reason}) at {}",
+                path.display()
+            ),
         }
     }
 }
@@ -158,11 +184,13 @@ impl Error for ScratchError {
             | Self::PrepareRoot { source, .. }
             | Self::ResolveRoot { source, .. }
             | Self::ListRoot { source, .. }
-            | Self::CreateSessionDir { source, .. } => Some(source),
+            | Self::CreateSessionDir { source, .. }
+            | Self::CopySessionDir { source, .. } => Some(source),
             Self::RootIsSymlink { .. }
             | Self::RootNotDirectory { .. }
             | Self::RootWrongOwner { .. }
-            | Self::InvalidSessionDir { .. } => None,
+            | Self::InvalidSessionDir { .. }
+            | Self::CopyLimitExceeded { .. } => None,
         }
     }
 }
@@ -196,7 +224,15 @@ pub enum ScratchRemoval {
     KeptForeignFolder,
 }
 
-pub fn create_scratch_session() -> Result<ScratchSession, ScratchError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnsuredScratchDir {
+    pub session: ScratchSession,
+    pub recreated: bool,
+}
+
+pub fn create_scratch_session_with_check(
+    is_taken: impl Fn(&Path) -> bool,
+) -> Result<ScratchSession, ScratchError> {
     let root = prepare_scratch_root()?;
     loop {
         let [
@@ -204,20 +240,22 @@ pub fn create_scratch_session() -> Result<ScratchSession, ScratchError> {
             adjective_low,
             noun_high,
             noun_low,
-            suffix_high,
-            suffix_low,
+            suffix_0,
+            suffix_1,
+            suffix_2,
+            suffix_3,
             ..,
         ] = *Uuid::new_v4().as_bytes();
-        let pair_name = format!(
-            "{}-{}",
+        let name = format!(
+            "{}-{}-{suffix_0:02x}{suffix_1:02x}{suffix_2:02x}{suffix_3:02x}",
             pick_word(NAME_ADJECTIVES, [adjective_high, adjective_low]),
             pick_word(NAME_NOUNS, [noun_high, noun_low])
         );
-        if let Some(session) = try_create_session_dir(&root, &pair_name)? {
-            return Ok(session);
+        let candidate = root.join(&name);
+        if is_taken(&candidate) {
+            continue;
         }
-        let suffixed_name = format!("{pair_name}-{suffix_high:02x}{suffix_low:02x}");
-        if let Some(session) = try_create_session_dir(&root, &suffixed_name)? {
+        if let Some(session) = try_create_session_dir(&root, &name)? {
             return Ok(session);
         }
     }
@@ -226,7 +264,7 @@ pub fn create_scratch_session() -> Result<ScratchSession, ScratchError> {
 pub fn ensure_scratch_dir_exists(
     path: &Path,
     project_roots: &ProjectRoots,
-) -> Result<ScratchSession, ScratchError> {
+) -> Result<EnsuredScratchDir, ScratchError> {
     let root = prepare_scratch_root()?;
     let Some(parent) = path.parent() else {
         return Err(ScratchError::InvalidSessionDir {
@@ -259,15 +297,16 @@ pub fn ensure_scratch_dir_exists(
     if project_roots.holds_project_inside(&canonical_dir) {
         return Err(ScratchError::InvalidSessionDir { dir: canonical_dir });
     }
-    match fs::symlink_metadata(&canonical_dir) {
+    let recreated = match fs::symlink_metadata(&canonical_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(ScratchError::InvalidSessionDir { dir: canonical_dir });
             }
+            false
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             match private_files::create_new_private_dir(&canonical_dir) {
-                Ok(()) => {}
+                Ok(()) => true,
                 Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
                     let meta = fs::symlink_metadata(&canonical_dir).map_err(|source| {
                         ScratchError::CreateSessionDir {
@@ -278,6 +317,7 @@ pub fn ensure_scratch_dir_exists(
                     if meta.file_type().is_symlink() || !meta.is_dir() {
                         return Err(ScratchError::InvalidSessionDir { dir: canonical_dir });
                     }
+                    false
                 }
                 Err(source) => {
                     return Err(ScratchError::CreateSessionDir {
@@ -293,14 +333,251 @@ pub fn ensure_scratch_dir_exists(
                 source,
             });
         }
-    }
+    };
     if resolve_with_existing_parent(&canonical_dir).as_deref() != Some(canonical_dir.as_path()) {
         return Err(ScratchError::InvalidSessionDir { dir: canonical_dir });
     }
-    Ok(ScratchSession {
-        name: name.to_owned(),
-        dir: canonical_dir,
+    Ok(EnsuredScratchDir {
+        session: ScratchSession {
+            name: name.to_owned(),
+            dir: canonical_dir,
+        },
+        recreated,
     })
+}
+
+pub fn copy_scratch_dir_contents(
+    src_dir: &Path,
+    dst_dir: &Path,
+    project_roots: &ProjectRoots,
+) -> Result<(), ScratchError> {
+    match fs::symlink_metadata(src_dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(ScratchError::CopySessionDir {
+                src: src_dir.to_path_buf(),
+                dst: dst_dir.to_path_buf(),
+                source,
+            });
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(ScratchError::InvalidSessionDir {
+                dir: src_dir.to_path_buf(),
+            });
+        }
+        Ok(_) => {}
+    }
+    let Some(src_session) = identify_scratch_dir(src_dir, project_roots) else {
+        return Err(ScratchError::InvalidSessionDir {
+            dir: src_dir.to_path_buf(),
+        });
+    };
+    let Some(dst_session) = identify_scratch_dir(dst_dir, project_roots) else {
+        return Err(ScratchError::InvalidSessionDir {
+            dir: dst_dir.to_path_buf(),
+        });
+    };
+    if src_session.dir == dst_session.dir {
+        return Ok(());
+    }
+    let mut state = CopyBudgetState {
+        entries: 0,
+        bytes: 0,
+    };
+    copy_dir_recursive(
+        &src_session.dir,
+        &src_session.dir,
+        &dst_session.dir,
+        0,
+        &mut state,
+    )
+}
+
+struct CopyBudgetState {
+    entries: usize,
+    bytes: u64,
+}
+
+fn copy_dir_recursive(
+    src_root: &Path,
+    src_current: &Path,
+    dst_current: &Path,
+    depth: usize,
+    state: &mut CopyBudgetState,
+) -> Result<(), ScratchError> {
+    if depth > MAX_SCRATCH_COPY_DEPTH {
+        return Err(ScratchError::CopyLimitExceeded {
+            path: src_current.to_path_buf(),
+            reason: "maximum directory depth exceeded",
+        });
+    }
+    let read_dir = fs::read_dir(src_current).map_err(|source| ScratchError::CopySessionDir {
+        src: src_current.to_path_buf(),
+        dst: dst_current.to_path_buf(),
+        source,
+    })?;
+    for entry_result in read_dir {
+        let entry = entry_result.map_err(|source| ScratchError::CopySessionDir {
+            src: src_current.to_path_buf(),
+            dst: dst_current.to_path_buf(),
+            source,
+        })?;
+        state.entries = state.entries.saturating_add(1);
+        if state.entries > MAX_SCRATCH_COPY_ENTRIES {
+            return Err(ScratchError::CopyLimitExceeded {
+                path: entry.path(),
+                reason: "maximum entry count exceeded",
+            });
+        }
+        let file_name = entry.file_name();
+        let src_path = src_current.join(&file_name);
+        let dst_path = dst_current.join(&file_name);
+        let meta =
+            fs::symlink_metadata(&src_path).map_err(|source| ScratchError::CopySessionDir {
+                src: src_path.clone(),
+                dst: dst_path.clone(),
+                source,
+            })?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            copy_confined_symlink(src_root, &src_path, &dst_path)?;
+        } else if file_type.is_dir() {
+            fs::create_dir(&dst_path).map_err(|source| ScratchError::CopySessionDir {
+                src: src_path.clone(),
+                dst: dst_path.clone(),
+                source,
+            })?;
+            if let Err(err) = fs::set_permissions(&dst_path, meta.permissions()) {
+                warn!(path = %dst_path.display(), %err, "failed to preserve copied scratch directory permissions");
+            }
+            copy_dir_recursive(src_root, &src_path, &dst_path, depth + 1, state)?;
+        } else if file_type.is_file() {
+            copy_confined_file(&src_path, &dst_path, &meta, state)?;
+        } else {
+            warn!(
+                path = %src_path.display(),
+                "skipping special filesystem entry while copying scratch session folder"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn copy_confined_symlink(
+    src_root: &Path,
+    src_path: &Path,
+    dst_path: &Path,
+) -> Result<(), ScratchError> {
+    let target = fs::read_link(src_path).map_err(|source| ScratchError::CopySessionDir {
+        src: src_path.to_path_buf(),
+        dst: dst_path.to_path_buf(),
+        source,
+    })?;
+    if !symlink_stays_inside_root(src_root, src_path, &target) {
+        warn!(
+            path = %src_path.display(),
+            target = %target.display(),
+            "skipping symlink escaping scratch session folder during fork copy"
+        );
+        return Ok(());
+    }
+    symlink(&target, dst_path).map_err(|source| ScratchError::CopySessionDir {
+        src: src_path.to_path_buf(),
+        dst: dst_path.to_path_buf(),
+        source,
+    })
+}
+
+fn symlink_stays_inside_root(src_root: &Path, link_path: &Path, target: &Path) -> bool {
+    if target.is_absolute() {
+        return false;
+    }
+    let Some(link_parent) = link_path.parent() else {
+        return false;
+    };
+    let Ok(rel_parent) = link_parent.strip_prefix(src_root) else {
+        return false;
+    };
+    let mut normalized = Vec::new();
+    for component in rel_parent.components().chain(target.components()) {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(seg) => normalized.push(seg),
+            Component::ParentDir => {
+                if normalized.pop().is_none() {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    let candidate = link_parent.join(target);
+    match resolve_with_existing_parent(&candidate) {
+        Some(resolved) => resolved.starts_with(src_root),
+        None => false,
+    }
+}
+
+fn copy_confined_file(
+    src_path: &Path,
+    dst_path: &Path,
+    meta: &Metadata,
+    state: &mut CopyBudgetState,
+) -> Result<(), ScratchError> {
+    let (mut src_file, _) = open_regular_file(src_path, false).map_err(|err| {
+        let io_err = match err {
+            OpenRegularFileError::NotFound => io::Error::from(io::ErrorKind::NotFound),
+            OpenRegularFileError::NotRegular => {
+                io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")
+            }
+            OpenRegularFileError::PermissionDenied(err) | OpenRegularFileError::Io(err) => err,
+        };
+        ScratchError::CopySessionDir {
+            src: src_path.to_path_buf(),
+            dst: dst_path.to_path_buf(),
+            source: io_err,
+        }
+    })?;
+    let mut dst_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst_path)
+        .map_err(|source| ScratchError::CopySessionDir {
+            src: src_path.to_path_buf(),
+            dst: dst_path.to_path_buf(),
+            source,
+        })?;
+    let mut buffer = vec![0_u8; COPY_CHUNK_BYTES];
+    loop {
+        let read = src_file
+            .read(&mut buffer)
+            .map_err(|source| ScratchError::CopySessionDir {
+                src: src_path.to_path_buf(),
+                dst: dst_path.to_path_buf(),
+                source,
+            })?;
+        if read == 0 {
+            break;
+        }
+        state.bytes = state.bytes.saturating_add(read as u64);
+        if state.bytes > MAX_SCRATCH_COPY_BYTES {
+            return Err(ScratchError::CopyLimitExceeded {
+                path: src_path.to_path_buf(),
+                reason: "maximum total bytes exceeded",
+            });
+        }
+        dst_file
+            .write_all(&buffer[..read])
+            .map_err(|source| ScratchError::CopySessionDir {
+                src: src_path.to_path_buf(),
+                dst: dst_path.to_path_buf(),
+                source,
+            })?;
+    }
+    if let Err(err) = fs::set_permissions(dst_path, meta.permissions()) {
+        warn!(path = %dst_path.display(), %err, "failed to preserve copied scratch file permissions");
+    }
+    Ok(())
 }
 
 pub fn identify_scratch_dir(path: &Path, project_roots: &ProjectRoots) -> Option<ScratchSession> {
@@ -471,4 +748,184 @@ fn try_create_session_dir(root: &Path, name: &str) -> Result<Option<ScratchSessi
 
 fn pick_word(words: &[&'static str], seed: [u8; 2]) -> &'static str {
     words[usize::from(u16::from_be_bytes(seed)) % words.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use uuid::Uuid;
+
+    use super::{
+        ProjectRoots, ScratchError, copy_scratch_dir_contents, create_scratch_session_with_check,
+        ensure_scratch_dir_exists, identify_scratch_dir, prepare_scratch_root,
+    };
+
+    struct CleanupDir(PathBuf);
+
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.0)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("failed to remove test dir {}: {err}", self.0.display());
+            }
+        }
+    }
+
+    struct CleanupFile(PathBuf);
+
+    impl Drop for CleanupFile {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_file(&self.0)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("failed to remove test file {}: {err}", self.0.display());
+            }
+        }
+    }
+
+    #[test]
+    fn create_scratch_session_includes_hex_suffix_and_skips_taken_paths() -> Result<(), ScratchError>
+    {
+        let skipped = AtomicUsize::new(0);
+        let session =
+            create_scratch_session_with_check(|_| skipped.fetch_add(1, Ordering::SeqCst) < 2)?;
+        let _guard = CleanupDir(session.dir.clone());
+        assert_eq!(skipped.load(Ordering::SeqCst), 3);
+
+        let parts: Vec<&str> = session.name.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            3,
+            "expected adj-noun-8hex, got {}",
+            session.name
+        );
+        assert_eq!(parts[2].len(), 8);
+        assert!(parts[2].bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let empty_roots = ProjectRoots(HashSet::new());
+        assert_eq!(
+            identify_scratch_dir(&session.dir, &empty_roots),
+            Some(session)
+        );
+
+        let root = prepare_scratch_root()?;
+        let legacy_dir = root.join(format!("calm-otter-{}", Uuid::new_v4().simple()));
+        fs::create_dir(&legacy_dir).map_err(|source| ScratchError::CreateSessionDir {
+            dir: legacy_dir.clone(),
+            source,
+        })?;
+        let _legacy_guard = CleanupDir(legacy_dir.clone());
+        assert!(identify_scratch_dir(&legacy_dir, &empty_roots).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_scratch_dir_exists_validates_confinement_and_reports_recreation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = prepare_scratch_root()?;
+        let empty_roots = ProjectRoots(HashSet::new());
+
+        let traversal = root.join("sub").join("..").join("..").join("escape");
+        assert!(matches!(
+            ensure_scratch_dir_exists(&traversal, &empty_roots),
+            Err(ScratchError::InvalidSessionDir { .. })
+        ));
+
+        let wrong_parent = std::env::temp_dir().join(format!("not-scratch-{}", Uuid::new_v4()));
+        assert!(matches!(
+            ensure_scratch_dir_exists(&wrong_parent, &empty_roots),
+            Err(ScratchError::InvalidSessionDir { .. })
+        ));
+
+        let outside_dir =
+            std::env::temp_dir().join(format!("scratch-sym-target-{}", Uuid::new_v4()));
+        fs::create_dir_all(&outside_dir)?;
+        let _outside_guard = CleanupDir(outside_dir.clone());
+        let symlink_path = root.join(format!("sym-{}", Uuid::new_v4()));
+        symlink(&outside_dir, &symlink_path)?;
+        let _sym_guard = CleanupFile(symlink_path.clone());
+        assert!(matches!(
+            ensure_scratch_dir_exists(&symlink_path, &empty_roots),
+            Err(ScratchError::InvalidSessionDir { .. })
+        ));
+
+        let regular_file = root.join(format!("file-{}", Uuid::new_v4()));
+        fs::write(&regular_file, "not a dir")?;
+        let _file_guard = CleanupFile(regular_file.clone());
+        assert!(matches!(
+            ensure_scratch_dir_exists(&regular_file, &empty_roots),
+            Err(ScratchError::InvalidSessionDir { .. })
+        ));
+
+        let target_dir = root.join(format!("recreate-test-{}", Uuid::new_v4()));
+        let _target_guard = CleanupDir(target_dir.clone());
+        let nested_project = target_dir.join("repo");
+        let nested_project_str = nested_project.to_str().ok_or("non-utf8 path")?;
+        let roots_with_nested = ProjectRoots::from_root_paths([nested_project_str]);
+        assert!(matches!(
+            ensure_scratch_dir_exists(&target_dir, &roots_with_nested),
+            Err(ScratchError::InvalidSessionDir { .. })
+        ));
+
+        let first = ensure_scratch_dir_exists(&target_dir, &empty_roots)?;
+        assert!(first.recreated);
+        assert!(target_dir.is_dir());
+
+        let second = ensure_scratch_dir_exists(&target_dir, &empty_roots)?;
+        assert!(!second.recreated);
+        assert_eq!(second.session.dir, first.session.dir);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_scratch_dir_contents_copies_tree_and_skips_escaping_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let empty_roots = ProjectRoots(HashSet::new());
+        let src = create_scratch_session_with_check(|_| false)?;
+        let dst = create_scratch_session_with_check(|_| false)?;
+        let _src_guard = CleanupDir(src.dir.clone());
+        let _dst_guard = CleanupDir(dst.dir.clone());
+
+        let outside = std::env::temp_dir().join(format!("scratch-outside-{}", Uuid::new_v4()));
+        fs::create_dir_all(&outside)?;
+        let _outside_guard = CleanupDir(outside.clone());
+        let secret_file = outside.join("secret.txt");
+        fs::write(&secret_file, "top-secret")?;
+
+        fs::create_dir_all(src.dir.join("nested/sub"))?;
+        fs::write(src.dir.join("hello.txt"), "hello world")?;
+        fs::write(src.dir.join("nested/sub/data.json"), "{\"ok\":true}")?;
+        symlink("hello.txt", src.dir.join("local-link.txt"))?;
+        symlink(&secret_file, src.dir.join("abs-escape.txt"))?;
+        symlink("../outside-escape.txt", src.dir.join("rel-escape.txt"))?;
+
+        copy_scratch_dir_contents(&src.dir, &dst.dir, &empty_roots)?;
+
+        assert_eq!(
+            fs::read_to_string(dst.dir.join("hello.txt"))?,
+            "hello world"
+        );
+        assert_eq!(
+            fs::read_to_string(dst.dir.join("nested/sub/data.json"))?,
+            "{\"ok\":true}"
+        );
+        assert!(
+            fs::symlink_metadata(dst.dir.join("local-link.txt"))?
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(dst.dir.join("local-link.txt"))?,
+            "hello world"
+        );
+        assert!(fs::symlink_metadata(dst.dir.join("abs-escape.txt")).is_err());
+        assert!(fs::symlink_metadata(dst.dir.join("rel-escape.txt")).is_err());
+        Ok(())
+    }
 }

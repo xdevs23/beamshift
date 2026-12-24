@@ -701,19 +701,7 @@ async fn send_session_request(
             api::open_tab(project_id, &payload).await
         }
         SessionRequest::LaunchVm {
-            owner: SessionOwner::Scratch,
-            entrypoint,
-            ..
-        } => {
-            let payload = OpenScratchTabRequest::Launch {
-                entrypoint: entrypoint.clone(),
-                cols,
-                rows,
-            };
-            api::open_scratch_tab(&payload).await
-        }
-        SessionRequest::LaunchVm {
-            owner: SessionOwner::HostLogin,
+            owner: SessionOwner::Scratch | SessionOwner::HostLogin,
             ..
         }
         | SessionRequest::AttachVm {

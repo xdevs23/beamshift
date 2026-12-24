@@ -29,7 +29,6 @@ use crate::harness_policy::InvalidEntrypoint;
 use crate::mcp_auth::McpAccessPolicy;
 use crate::opening_tabs::OpeningTab;
 use crate::routes::ServerContext;
-use crate::scratch;
 
 pub async fn ensure_entrypoint_authenticated_for_api(
     context: &ServerContext,
@@ -85,12 +84,22 @@ pub async fn launch_scratch_tab(
         let opening = context.opening_tabs.begin(new_tab_id());
         let opening_tabs = Arc::clone(opening.tabs());
         let tab_id = opening.tab_id().clone();
+        let store = Arc::clone(&context.store);
         let session = task::spawn_blocking(move || {
-            opening_tabs.create_scratch_dir(&tab_id, scratch::create_scratch_session)
+            opening_tabs.create_scratch_dir(&tab_id, || {
+                crate::scratch_cleanup::create_unique_scratch_session(&store)
+            })
         })
         .await
         .map_err(|_| ApiError::internal("scratch session task failed"))?
-        .map_err(|err| ApiError::from_scratch(&err))?;
+        .map_err(|err| match err {
+            crate::scratch_cleanup::CreateUniqueScratchError::Store(err) => {
+                ApiError::from_store(err)
+            }
+            crate::scratch_cleanup::CreateUniqueScratchError::Scratch(err) => {
+                ApiError::from_scratch(&err)
+            }
+        })?;
         let dir = session.dir.clone();
         let opened =
             open_scratch_launch_tab(&context, &opening, session, entrypoint, label, size).await;

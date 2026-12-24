@@ -1149,7 +1149,13 @@ impl ActionCtx {
     }
 
     fn build_owning_vm_ctx(&self) -> OwningVmControlCtx {
+        let active_conversation = self.thread.active_conversation;
+        let active_scratch = Memo::new(move |_| {
+            active_conversation.with(|conv| conv.as_ref().and_then(|c| c.scratch.clone()))
+        });
         OwningVmControlCtx {
+            role: self.role,
+            active_scratch,
             owning_vm: self.thread.owning_vm,
             activity: self.thread.activity,
             conversation_busy: self.composer.deleting_active,
@@ -2028,6 +2034,16 @@ fn derive_worktree_and_root(
     session_props: Option<CodingSessionViewProps>,
 ) -> (Memo<Option<String>>, Memo<String>) {
     let worktree_id = derive_session_worktree_id(role, active_conversation);
+    if role == ChatSurfaceRole::ScratchSession {
+        let scratch_root = Memo::new(move |_| {
+            active_conversation.with(|conv| {
+                conv.as_ref()
+                    .and_then(|item| item.scratch.as_ref())
+                    .map_or_else(String::new, |scratch| scratch.path.clone())
+            })
+        });
+        return (worktree_id, scratch_root);
+    }
     let project_root = derive_effective_project_root(base_project_root, worktree_id, session_props);
     (worktree_id, project_root)
 }

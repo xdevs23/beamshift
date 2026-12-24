@@ -25,6 +25,7 @@ use beamshift_contracts::{
     MAX_CHECK_PATHS_TOTAL_BYTES, ResolvedPathEntry,
 };
 use beamshift_core::access::Permission;
+use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::project::{ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner};
 use beamshift_core::worktree::{WorktreeId, WorktreeStore};
@@ -44,6 +45,7 @@ use crate::http_ranges::{
     unsatisfiable_content_range,
 };
 use crate::routes::ServerContext;
+use crate::scratch;
 use crate::scratch_cleanup::load_project_roots;
 use crate::vm_files::{VmFileFailure, VmFileFetchOutcome, VmFileReadOptions};
 use crate::vms;
@@ -509,6 +511,36 @@ pub async fn serve_worktree_file(
         StatusCode::INTERNAL_SERVER_ERROR,
         "Failed to resolve worktree file.",
     )));
+
+    let canonical_target = match resolved {
+        Ok(path) => path,
+        Err((status, msg)) => return text_response(status, msg),
+    };
+
+    let force_download = query.download.unwrap_or(0) != 0 || !is_inline_asset(&canonical_target);
+    stream_local_file(canonical_target, force_download, &method, &headers).await
+}
+
+pub async fn serve_scratch_file(
+    session: AuthenticatedSession,
+    method: Method,
+    headers: HeaderMap,
+    State(context): State<Arc<ServerContext>>,
+    AxumPath((raw_conv_id, rel_path)): AxumPath<(i64, String)>,
+    Query(query): Query<ServeFileQuery>,
+) -> Response {
+    if let Err(err) = session.require_untargeted(Permission::HostScratchUse) {
+        return err.into_response();
+    }
+    let conv_id = ConversationId::new(raw_conv_id);
+    let store = Arc::clone(&context.store);
+    let resolved =
+        task::spawn_blocking(move || resolve_scratch_file_path(store.as_ref(), conv_id, &rel_path))
+            .await
+            .unwrap_or(Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to resolve scratch file.",
+            )));
 
     let canonical_target = match resolved {
         Ok(path) => path,
@@ -1112,6 +1144,46 @@ pub(crate) fn resolve_worktree_file_path(
     resolve_file_under_root(&worktree.path, rel)
 }
 
+pub(crate) fn resolve_scratch_file_path(
+    store: &SqliteStore,
+    conv_id: ConversationId,
+    rel_path: &str,
+) -> Result<PathBuf, (StatusCode, &'static str)> {
+    let conversation = store
+        .get_conversation(conv_id)
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to load scratch conversation.",
+            )
+        })?
+        .filter(|item| item.kind == ConversationKind::Scratch)
+        .ok_or((StatusCode::NOT_FOUND, "Scratch conversation not found."))?;
+    let scratch_session = store
+        .get_scratch_session(conversation.id)
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to load scratch session.",
+            )
+        })?
+        .ok_or((StatusCode::NOT_FOUND, "Scratch conversation not found."))?;
+    let project_roots = load_project_roots(store).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to load project roots.",
+        )
+    })?;
+    let identified =
+        scratch::identify_scratch_dir(&scratch_session.dir, &project_roots).ok_or((
+            StatusCode::NOT_FOUND,
+            "Scratch directory is not available on the server.",
+        ))?;
+    let rel =
+        validate_relative_file_path(rel_path).map_err(RelativeFilePathError::to_http_response)?;
+    resolve_file_under_root(&identified.dir, rel)
+}
+
 fn is_preview_on_click(path: &Path) -> bool {
     let ext = path
         .extension()
@@ -1426,6 +1498,73 @@ mod tests {
         assert_eq!(
             res,
             Err((StatusCode::NOT_FOUND, "Project has no primary worktree."))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_scratch_file_path_confines_files_and_rejects_escapes_and_project_ids()
+    -> Result<(), FilesApiTestError> {
+        use std::os::unix::fs::symlink;
+
+        use beamshift_core::ledger::LedgerStore;
+
+        let dir = TempDir::new("beamshift-files-api-scratch")?;
+        let store = SqliteStore::open(&dir.path)?;
+
+        let project_dir = dir.path.join("proj");
+        fs::create_dir_all(&project_dir)?;
+        let project = store.create_project(&NewProject {
+            id: ProjectId::new("proj-not-scratch"),
+            name: String::from("Proj"),
+            root_path: path_str(&project_dir)?,
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        let project_conv = store.create_conversation(&project.id)?;
+
+        let scratch_session = crate::scratch::create_scratch_session_with_check(|_| false)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let scratch_dir_guard = TempDir {
+            path: scratch_session.dir.clone(),
+        };
+        let scratch_file = scratch_dir_guard.path.join("out").join("report.html");
+        fs::create_dir_all(scratch_dir_guard.path.join("out"))?;
+        fs::write(&scratch_file, "<h1>ok</h1>")?;
+
+        let outside_secret = dir.path.join("outside.txt");
+        fs::write(&outside_secret, "secret")?;
+        symlink(&outside_secret, scratch_dir_guard.path.join("escape.txt"))?;
+
+        let (scratch_conv, _) = store.create_scratch_conversation(
+            &scratch_session.name,
+            &path_str(&scratch_dir_guard.path)?,
+            &[],
+        )?;
+
+        let resolved = super::resolve_scratch_file_path(&store, scratch_conv.id, "out/report.html");
+        assert_eq!(resolved, Ok(fs::canonicalize(&scratch_file)?));
+
+        let traversal = super::resolve_scratch_file_path(&store, scratch_conv.id, "../outside.txt");
+        assert_eq!(
+            traversal,
+            Err((StatusCode::FORBIDDEN, "Invalid file path."))
+        );
+
+        let sym_escape = super::resolve_scratch_file_path(&store, scratch_conv.id, "escape.txt");
+        assert_eq!(
+            sym_escape,
+            Err((
+                StatusCode::FORBIDDEN,
+                "File is outside the project directory."
+            ))
+        );
+
+        let wrong_kind =
+            super::resolve_scratch_file_path(&store, project_conv.id, "out/report.html");
+        assert_eq!(
+            wrong_kind,
+            Err((StatusCode::NOT_FOUND, "Scratch conversation not found."))
         );
         Ok(())
     }

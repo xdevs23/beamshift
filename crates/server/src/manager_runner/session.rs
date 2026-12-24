@@ -1433,6 +1433,7 @@ mod tests {
             session_dir: fixture.temp_dir.path.join("session-ok"),
             mounted_git_dir: None,
             mounted_project_dir: None,
+            scratch_dir_recreated: false,
         };
         let turn_id = TurnId::new(String::from("turn-handoff-ok"));
         let cancel = CancellationToken::new();
@@ -1480,6 +1481,7 @@ mod tests {
             session_dir: fixture.temp_dir.path.join("session-empty"),
             mounted_git_dir: None,
             mounted_project_dir: None,
+            scratch_dir_recreated: false,
         };
         let fallback_prepared = fixture
             .runner
@@ -1554,6 +1556,7 @@ mod tests {
             session_dir: fixture.temp_dir.path.join("session-stream"),
             mounted_git_dir: None,
             mounted_project_dir: None,
+            scratch_dir_recreated: false,
         };
         let cancel = CancellationToken::new();
         let turn_id = TurnId::new(String::from("turn-stream"));
@@ -1954,6 +1957,7 @@ mod tests {
             session_dir: PathBuf::from("/data/sessions/conv-7"),
             mounted_git_dir: None,
             mounted_project_dir: Some(PathBuf::from("/work/wt-1")),
+            scratch_dir_recreated: false,
         };
         let (session_dir, cwd, system_prompt) = super::resolve_peer_session_paths(
             beamshift_core::ledger::ConversationKind::Coding,
@@ -2252,6 +2256,7 @@ mod tests {
             session_dir: fixture.temp_dir.path.join("session-detach"),
             mounted_git_dir: None,
             mounted_project_dir: None,
+            scratch_dir_recreated: false,
         };
         let turn_id = TurnId::new(String::from("turn-detach"));
         let turn_cancel = CancellationToken::new();
@@ -2429,6 +2434,7 @@ mod tests {
             session_dir: fixture.temp_dir.path.join("session-fork-atomic"),
             mounted_git_dir: None,
             mounted_project_dir: Some(project_root),
+            scratch_dir_recreated: false,
         };
         let prepared = fixture
             .runner
@@ -2531,6 +2537,7 @@ mod tests {
             session_dir: fixture.temp_dir.path.join("session-resume-fail"),
             mounted_git_dir: None,
             mounted_project_dir: Some(project_root),
+            scratch_dir_recreated: false,
         };
         let resume_err = fixture
             .runner

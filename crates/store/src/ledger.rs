@@ -1298,18 +1298,16 @@ fn insert_scratch_metadata(
     conversation_id: ConversationId,
     name: &str,
     dir_path: &str,
+    operation: &'static str,
 ) -> Result<(), StoreError> {
     let scratch_inserted = execute(
         tx,
-        "insert forked scratch conversation metadata",
+        operation,
         "INSERT INTO scratch_conversations (conversation_id, name, dir_path)
          VALUES (?1, ?2, ?3);",
         params![conversation_id.as_i64(), name, dir_path],
     )?;
-    verify_single_row(
-        "insert forked scratch conversation metadata",
-        scratch_inserted,
-    )
+    verify_single_row(operation, scratch_inserted)
 }
 
 fn insert_fork(
@@ -1376,7 +1374,13 @@ fn insert_fork(
     verify_single_row("insert forked conversation", inserted)?;
     let child_id = ConversationId::new(tx.last_insert_rowid());
     if let Some((name, dir_path)) = scratch_meta {
-        insert_scratch_metadata(tx, child_id, name, dir_path)?;
+        insert_scratch_metadata(
+            tx,
+            child_id,
+            name,
+            dir_path,
+            "insert forked scratch conversation metadata",
+        )?;
     }
     if let Some(cutoff_id) = copy_cutoff {
         let shared = execute(
@@ -1541,14 +1545,13 @@ fn insert_scratch_conversation(
     )?;
     verify_single_row("insert scratch conversation", inserted)?;
     let conv_id = ConversationId::new(tx.last_insert_rowid());
-    let meta_inserted = execute(
+    insert_scratch_metadata(
         tx,
+        conv_id,
+        name,
+        dir_path,
         "insert scratch conversation metadata",
-        "INSERT INTO scratch_conversations (conversation_id, name, dir_path)
-         VALUES (?1, ?2, ?3);",
-        params![conv_id.as_i64(), name, dir_path],
     )?;
-    verify_single_row("insert scratch conversation metadata", meta_inserted)?;
     Ok(Conversation {
         id: conv_id,
         project_id: None,

@@ -99,6 +99,7 @@ pub enum CompactionCause {
 pub enum StatusKind {
     Interrupted { detail: Option<String> },
     Compacted { cause: CompactionCause },
+    ScratchFolderRecreated { detail: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

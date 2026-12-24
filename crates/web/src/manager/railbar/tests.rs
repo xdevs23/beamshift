@@ -722,21 +722,32 @@ fn inline_rename_flow_normalizes_submits_cancels_and_handles_blur() {
 }
 
 #[test]
-fn delete_confirmation_copy_clarifies_imported_and_forked_child_behavior() {
-    assert_eq!(delete_confirmation_copy(false, false), "Delete this chat?");
+fn delete_confirmation_copy_clarifies_imported_scratch_and_forked_child_behavior() {
     assert_eq!(
-        delete_confirmation_copy(true, false),
+        delete_confirmation_copy(false, false, false),
+        "Delete this chat?"
+    );
+    assert_eq!(
+        delete_confirmation_copy(true, false, false),
         "Delete this imported chat? Removes this chat here; original session stays untouched."
     );
 
-    let with_forks = delete_confirmation_copy(false, true);
+    let with_forks = delete_confirmation_copy(false, false, true);
     assert!(with_forks.contains("Forked child chats"));
     assert!(with_forks.contains("intact"));
 
     assert_eq!(
-        delete_confirmation_copy(true, true),
+        delete_confirmation_copy(true, false, true),
         "Delete this imported chat? Removes this chat here; original session stays untouched, and forked child chats will move up intact."
     );
+
+    let scratch_plain = delete_confirmation_copy(false, true, false);
+    assert!(scratch_plain.contains("temporary folder"));
+    assert!(scratch_plain.contains("files inside it"));
+
+    let scratch_with_forks = delete_confirmation_copy(false, true, true);
+    assert!(scratch_with_forks.contains("temporary folder"));
+    assert!(scratch_with_forks.contains("forked child chats"));
 
     let bounds = Some(sample_bounds());
     let list = vec![

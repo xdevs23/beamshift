@@ -3488,47 +3488,82 @@ fn seed_pre_v50_database(db_path: &std::path::Path) -> Result<(), LedgerTestErro
         )?,
         1
     );
-    assert_eq!(
-        conn.execute(
-            "INSERT INTO conversations
-                (id, project_id, inherited_block_count, last_processed_block_id, created_at,
-                 board_notifications_enabled, board_notifications_cursor, conversation_kind)
-             VALUES (42, 'proj-pre50', 0, 0, 200, 0, 0, 'manager');",
-            [],
-        )?,
-        1
-    );
-    assert_eq!(
-        conn.execute("DELETE FROM conversations WHERE id = 42;", [])?,
-        1
-    );
-    assert_eq!(
-        conn.execute(
-            "INSERT INTO server_drafts
-                (project_id, scope_kind, target_id, body, title, cleared, revision, updated_at)
-             VALUES ('proj-pre50', 'manager_chat', 'new', 'hello pre50', NULL, 0, 2, 300);",
-            [],
-        )?,
-        1
-    );
-    assert_eq!(
-        conn.execute(
-            "INSERT INTO server_draft_attachments
-                (project_id, scope_kind, target_id, position, attachment_id)
-             VALUES ('proj-pre50', 'manager_chat', 'new', 0, 'att-pre50');",
-            [],
-        )?,
-        1
-    );
-    assert_eq!(
-        conn.execute(
-            "INSERT INTO server_draft_quotes
-                (project_id, scope_kind, target_id, position, quote_id, label, text)
-             VALUES ('proj-pre50', 'manager_chat', 'new', 0, 'q0', 'Snippet', 'preserved');",
-            [],
-        )?,
-        1
-    );
+    seed_pre_v50_conversations_and_relations(&conn)?;
+    seed_pre_v50_drafts(&conn)?;
+    Ok(())
+}
+
+fn seed_pre_v50_conversations_and_relations(
+    conn: &rusqlite::Connection,
+) -> Result<(), LedgerTestError> {
+    for sql in [
+        "INSERT INTO conversations
+            (id, project_id, inherited_block_count, last_processed_block_id, created_at,
+             board_notifications_enabled, board_notifications_cursor, conversation_kind)
+         VALUES (10, 'proj-pre50', 0, 0, 150, 1, 5, 'manager');",
+        "INSERT INTO conversations
+            (id, project_id, inherited_block_count, last_processed_block_id, created_at,
+             board_notifications_enabled, board_notifications_cursor, conversation_kind)
+         VALUES (11, 'proj-pre50', 0, 0, 160, 0, 0, 'coding');",
+        "INSERT INTO conversations
+            (id, project_id, inherited_block_count, last_processed_block_id, created_at,
+             board_notifications_enabled, board_notifications_cursor, conversation_kind,
+             owner_conversation_id)
+         VALUES (12, 'proj-pre50', 0, 0, 170, 0, 0, 'subagent', 10);",
+        "INSERT INTO conversations
+            (id, project_id, inherited_block_count, last_processed_block_id, created_at,
+             board_notifications_enabled, board_notifications_cursor, conversation_kind)
+         VALUES (42, 'proj-pre50', 0, 0, 200, 0, 0, 'manager');",
+        "DELETE FROM conversations WHERE id = 42;",
+        "INSERT INTO blocks (id, block_type, frontend_visible, created_at)
+         VALUES (100, 'text', 1, 155);",
+        "INSERT INTO block_text (block_id, role, content, queued_from)
+         VALUES (100, 'user', 'preserved pre-v50 block', NULL);",
+        "INSERT INTO conversation_blocks (conversation_id, block_id)
+         VALUES (10, 100);",
+        "INSERT INTO manager_sessions (conversation_id, harness, harness_session_id, vm_id, updated_at)
+         VALUES (10, 'pi', 'sess-pre50', 'vm-pre50', 180);",
+        "INSERT INTO subagents
+            (id, parent_conversation_id, parent_subagent_id, project_id,
+             ledger_conversation_id, role, task_prompt, workspace_subdir,
+             harness, model, reasoning_effort, status, depth, nudge_count,
+             created_at, updated_at)
+         VALUES (1, 10, NULL, 'proj-pre50', 12, 'researcher', 'inspect',
+                 'sub-1', 'pi', 'pi-default', 'medium', 'running', 1, 0, 170, 175);",
+        "INSERT INTO imported_terminal_sessions
+            (conversation_id, project_id, harness, source_session_id, import_mode,
+             source_root, pending_fork, history_truncated, imported_turn_count, created_at)
+         VALUES (11, 'proj-pre50', 'cc', 'term-sess-1', 'resume',
+                 '/tmp/pre50', 0, 0, 3, 165);",
+        "INSERT INTO schedules
+            (id, owner_kind, project_id, conversation_id, label,
+             trigger_kind, trigger_payload, action_kind, action_payload,
+             misfire_policy, overlap_policy, status, next_fire_at,
+             created_at, updated_at)
+         VALUES (1, 'conversation', 'proj-pre50', 10, 'Morning check',
+                 'interval', '{\"every_secs\":3600}',
+                 'wake_manager_conversation', '{\"conversation_id\":10,\"prompt\":\"check\"}',
+                 'fire_once', 'coalesce', 'active', 999999, 180, 180);",
+    ] {
+        assert_eq!(conn.execute(sql, [])?, 1);
+    }
+    Ok(())
+}
+
+fn seed_pre_v50_drafts(conn: &rusqlite::Connection) -> Result<(), LedgerTestError> {
+    for sql in [
+        "INSERT INTO server_drafts
+            (project_id, scope_kind, target_id, body, title, cleared, revision, updated_at)
+         VALUES ('proj-pre50', 'manager_chat', 'new', 'hello pre50', NULL, 0, 2, 300);",
+        "INSERT INTO server_draft_attachments
+            (project_id, scope_kind, target_id, position, attachment_id)
+         VALUES ('proj-pre50', 'manager_chat', 'new', 0, 'att-pre50');",
+        "INSERT INTO server_draft_quotes
+            (project_id, scope_kind, target_id, position, quote_id, label, text)
+         VALUES ('proj-pre50', 'manager_chat', 'new', 0, 'q0', 'Snippet', 'preserved');",
+    ] {
+        assert_eq!(conn.execute(sql, [])?, 1);
+    }
     Ok(())
 }
 
@@ -3719,6 +3754,8 @@ fn migration_v50_upgrades_existing_data_preserves_sequence_and_enforces_scratch_
     let store = SqliteStore::open(&dir.path)?;
     assert_eq!(store.status()?.schema_version, SchemaVersion::new(50));
 
+    assert_v50_preserved_preexisting_rows(&store, &db_path)?;
+
     let migrated_draft = store
         .get_draft(&DraftKey::new(
             ProjectId::new("proj-pre50"),
@@ -3741,5 +3778,113 @@ fn migration_v50_upgrades_existing_data_preserves_sequence_and_enforces_scratch_
     let forked_id = assert_v50_scratch_crud_and_signals(&store)?;
     drop(store);
     assert_v50_schema_constraints(&db_path, forked_id)?;
+    Ok(())
+}
+
+fn assert_v50_preserved_preexisting_rows(
+    store: &SqliteStore,
+    db_path: &std::path::Path,
+) -> Result<(), LedgerTestError> {
+    use beamshift_core::imported_terminal_session::ImportedTerminalSessionStore;
+    use beamshift_core::ledger::ConversationKind;
+    use beamshift_core::manager_session::ManagerSessionStore;
+    use beamshift_core::schedule::{ScheduleId, ScheduleStore};
+    use beamshift_core::subagent::{SubagentId, SubagentStore};
+    use rusqlite::Connection;
+
+    let mgr_conv = store.get_conversation(ConversationId::new(10))?.ok_or(
+        LedgerTestError::MissingConversation(ConversationId::new(10)),
+    )?;
+    assert_eq!(mgr_conv.kind, ConversationKind::Manager);
+    assert!(mgr_conv.board_notifications_enabled);
+    assert_eq!(mgr_conv.board_notifications_cursor, 5);
+
+    let coding_conv = store.get_conversation(ConversationId::new(11))?.ok_or(
+        LedgerTestError::MissingConversation(ConversationId::new(11)),
+    )?;
+    assert_eq!(coding_conv.kind, ConversationKind::Coding);
+
+    let sub_conv = store.get_conversation(ConversationId::new(12))?.ok_or(
+        LedgerTestError::MissingConversation(ConversationId::new(12)),
+    )?;
+    assert_eq!(sub_conv.kind, ConversationKind::Subagent);
+
+    let blocks = store.list_blocks(ConversationId::new(10))?;
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].id, BlockId::new(100));
+    assert!(matches!(
+        &blocks[0].payload,
+        BlockPayload::Text {
+            role: Role::User,
+            content,
+            queued_from: None,
+        } if content == "preserved pre-v50 block"
+    ));
+
+    let session = store.get_manager_session(ConversationId::new(10))?.ok_or(
+        LedgerTestError::MissingConversation(ConversationId::new(10)),
+    )?;
+    assert_eq!(
+        session
+            .harness_session_id
+            .as_ref()
+            .map(beamshift_core::manager_session::HarnessSessionId::as_str),
+        Some("sess-pre50")
+    );
+    assert_eq!(
+        session
+            .vm_id
+            .as_ref()
+            .map(beamshift_core::manager_session::VmId::as_str),
+        Some("vm-pre50")
+    );
+
+    let subagent =
+        store
+            .get_subagent(SubagentId::new(1))?
+            .ok_or(LedgerTestError::MissingConversation(ConversationId::new(
+                12,
+            )))?;
+    assert_eq!(subagent.parent_conversation_id, ConversationId::new(10));
+    assert_eq!(subagent.ledger_conversation_id, ConversationId::new(12));
+    assert_eq!(subagent.role, "researcher");
+
+    let imported = store
+        .get_imported_terminal_session(ConversationId::new(11))?
+        .ok_or(LedgerTestError::MissingConversation(ConversationId::new(
+            11,
+        )))?;
+    assert_eq!(imported.source_session_id.as_str(), "term-sess-1");
+    assert_eq!(imported.imported_turn_count, 3);
+
+    let schedule =
+        store
+            .get_schedule(ScheduleId::new(1))?
+            .ok_or(LedgerTestError::MissingConversation(ConversationId::new(
+                10,
+            )))?;
+    assert_eq!(
+        schedule.owner,
+        beamshift_core::schedule::ScheduleOwner::Conversation {
+            project_id: ProjectId::new("proj-pre50"),
+            conversation_id: ConversationId::new(10),
+        }
+    );
+    assert_eq!(schedule.label.as_deref(), Some("Morning check"));
+
+    let conn = Connection::open(db_path)?;
+    crate::configure_connection(&conn)?;
+    let fk_violations: i64 = conn.query_row(
+        "SELECT count(*) FROM pragma_foreign_key_check;",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(fk_violations, 0);
+    let seq: i64 = conn.query_row(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'conversations';",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(seq, 42);
     Ok(())
 }

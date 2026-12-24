@@ -10,7 +10,7 @@ use web_sys::KeyboardEvent;
 use crate::board_draft_modal::focus_element;
 use crate::dom_events::{PendingAnimationFrame, ViewportState};
 use crate::harness_consent::HarnessConsentCtx;
-use crate::sessions::{SessionEntry, SessionOwner, SessionRequest, SessionTarget};
+use crate::sessions::{SessionEntry, SessionRequest, SessionTarget};
 use crate::shell::PopoverKind;
 use crate::styles::POP_SHEET;
 use crate::url_state::UrlState;
@@ -28,19 +28,6 @@ pub use dialogs::SwitcherDialogs;
 use main_pane::MainPane;
 use new_session::{ChooseHarnessPane, ChooseProjectPane};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LaunchTarget {
-    Project(ProjectRecord),
-}
-
-impl LaunchTarget {
-    fn owner(&self) -> SessionOwner {
-        match self {
-            Self::Project(project) => SessionOwner::Project(project.id.clone()),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitcherDialog {
     AllProjects,
@@ -51,7 +38,7 @@ pub enum SwitcherDialog {
 pub enum SwitcherPane {
     Main,
     ChooseProject,
-    ChooseHarness(LaunchTarget),
+    ChooseHarness(ProjectRecord),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -311,15 +311,6 @@ impl StagedAttachmentStore {
         remove_project_metadata(&self.root, project_uuid, &active_uploads).await;
     }
 
-    #[cfg(test)]
-    pub fn open_pending(
-        &self,
-        project_id: &ProjectId,
-        attachment_id: &str,
-    ) -> Result<OpenedPendingAttachment, StagedAttachmentResolveError> {
-        self.open_pending_for_owner(StagedAttachmentOwner::Project(project_id), attachment_id)
-    }
-
     pub fn open_pending_for_owner(
         &self,
         owner: StagedAttachmentOwner<'_>,

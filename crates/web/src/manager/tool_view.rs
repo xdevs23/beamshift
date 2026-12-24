@@ -330,11 +330,12 @@ pub fn resolve_read_file_image_preview(
     if !is_previewable_image_path(&raw_path) {
         return None;
     }
-    let href = safe_project_file_href(&raw_path, scope)?;
-    let alt = raw_path
+    let clean_path = raw_path.split('#').next().unwrap_or(&raw_path).trim();
+    let href = safe_project_file_href(clean_path, scope)?;
+    let alt = clean_path
         .rsplit('/')
         .find(|segment| !segment.is_empty())
-        .unwrap_or(&raw_path)
+        .unwrap_or(clean_path)
         .to_owned();
     Some(ReadFileImagePreview { href, alt })
 }
@@ -1339,6 +1340,99 @@ pub(super) mod tests {
         }
         assert!(!is_previewable_image_path("img/.png"));
         assert!(!is_previewable_image_path("dir.png/file.txt"));
+    }
+
+    #[test]
+    fn resolves_conversation_attachment_image_previews_and_rejects_cross_conversation() {
+        use crate::chat_role::ChatSurfaceRole;
+
+        let make_read = |path: &str| {
+            let mut exec = sample_tool(
+                10,
+                ManagerToolKind::FileRead,
+                path,
+                path,
+                ToolRunStatus::Done,
+                Some("Showing binary file of type image/png"),
+            );
+            exec.name = String::from("read_file");
+            exec.input = format!(r#"{{"Path":"{path}"}}"#);
+            exec
+        };
+
+        let manager_scope = MarkdownFileScope::for_chat(
+            ChatSurfaceRole::Manager,
+            "proj-1",
+            "/repo",
+            None,
+            Some(12),
+        );
+        let mgr_read = make_read(
+            "/home/simao/.local/share/beamshift/manager-workspaces/conv-12/attachments/mock.png#preview",
+        );
+        assert_eq!(
+            resolve_read_file_image_preview(&mgr_read, manager_scope),
+            Some(ReadFileImagePreview {
+                href: String::from(
+                    "/api/projects/proj-1/manager/conversations/12/attachments/mock.png"
+                ),
+                alt: String::from("mock.png"),
+            })
+        );
+
+        let session_scope = MarkdownFileScope::for_chat(
+            ChatSurfaceRole::CodingSession,
+            "proj-1",
+            "/repo/.worktrees/wt-1",
+            Some("wt-1"),
+            Some(301),
+        );
+        let session_read = make_read(
+            "/home/simao/.local/share/beamshift/manager-workspaces/conv-301/attachments/attached-shot.png",
+        );
+        assert_eq!(
+            resolve_read_file_image_preview(&session_read, session_scope),
+            Some(ReadFileImagePreview {
+                href: String::from(
+                    "/api/projects/proj-1/sessions/conversations/301/attachments/attached-shot.png"
+                ),
+                alt: String::from("attached-shot.png"),
+            })
+        );
+
+        let scratch_scope = MarkdownFileScope::for_chat(
+            ChatSurfaceRole::ScratchSession,
+            "",
+            "/tmp/beamshift-scratch/lab",
+            None,
+            Some(401),
+        );
+        let scratch_read = make_read(
+            "/home/simao/.local/share/beamshift/manager-workspaces/conv-401/attachments/cap.webp",
+        );
+        assert_eq!(
+            resolve_read_file_image_preview(&scratch_read, scratch_scope),
+            Some(ReadFileImagePreview {
+                href: String::from("/api/scratch/conversations/401/attachments/cap.webp"),
+                alt: String::from("cap.webp"),
+            })
+        );
+
+        let other_conv = make_read(
+            "/home/simao/.local/share/beamshift/manager-workspaces/conv-999/attachments/attached-shot.png",
+        );
+        assert_eq!(
+            resolve_read_file_image_preview(&other_conv, session_scope),
+            None
+        );
+
+        let traversal = make_read(
+            "/home/simao/.local/share/beamshift/manager-workspaces/conv-301/attachments/../leak.png",
+        );
+        assert_eq!(
+            resolve_read_file_image_preview(&traversal, session_scope),
+            None
+        );
     }
 
     #[test]

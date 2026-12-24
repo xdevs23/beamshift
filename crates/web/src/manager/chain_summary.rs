@@ -101,9 +101,30 @@ pub(super) enum ChainIconKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ChainClause {
+    pub text: String,
+    pub count: usize,
+}
+
+impl ChainClause {
+    fn new(text: impl Into<String>, count: usize) -> Self {
+        Self {
+            text: text.into(),
+            count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FittedChainClauses {
+    pub visible_clauses: Vec<String>,
+    pub hidden_item_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ChainHeader {
     pub title: String,
-    pub clauses: Vec<String>,
+    pub clauses: Vec<ChainClause>,
     pub live_target: Option<String>,
     pub chips: Vec<String>,
     pub overflow_count: usize,
@@ -111,7 +132,10 @@ pub(super) struct ChainHeader {
 
 impl ChainHeader {
     fn single(title: String, live_target: Option<String>) -> Self {
-        let clauses = vec![title.clone()];
+        let clauses = vec![ChainClause {
+            text: title.clone(),
+            count: 1,
+        }];
         Self {
             title,
             clauses,
@@ -122,12 +146,16 @@ impl ChainHeader {
     }
 
     fn from_clauses(
-        clauses: Vec<String>,
+        clauses: Vec<ChainClause>,
         live_target: Option<String>,
         chips: Vec<String>,
         overflow_count: usize,
     ) -> Self {
-        let title = clauses.join(" · ");
+        let title = clauses
+            .iter()
+            .map(|clause| clause.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
         Self {
             title,
             clauses,
@@ -136,6 +164,67 @@ impl ChainHeader {
             overflow_count,
         }
     }
+}
+
+fn usize_to_f64(value: usize) -> f64 {
+    f64::from(u32::try_from(value).unwrap_or(u32::MAX))
+}
+
+#[must_use]
+pub(super) fn fit_chain_clauses_to_width(
+    clauses: &[ChainClause],
+    clause_widths: &[f64],
+    sep_width: f64,
+    measure_more: impl Fn(usize) -> f64,
+    available_width: f64,
+) -> FittedChainClauses {
+    let all_visible = || FittedChainClauses {
+        visible_clauses: clauses.iter().map(|clause| clause.text.clone()).collect(),
+        hidden_item_count: 0,
+    };
+    if clauses.len() <= 1 || clause_widths.len() != clauses.len() || !available_width.is_finite() {
+        return all_visible();
+    }
+    let total_width =
+        clause_widths.iter().sum::<f64>() + sep_width * usize_to_f64(clauses.len() - 1);
+    if total_width <= available_width {
+        return all_visible();
+    }
+    for visible_count in (1..clauses.len()).rev() {
+        let prefix_width = clause_widths[..visible_count].iter().sum::<f64>()
+            + sep_width * usize_to_f64(visible_count - 1);
+        let hidden_item_count: usize = clauses[visible_count..]
+            .iter()
+            .map(|clause| clause.count.max(1))
+            .sum();
+        let needed = prefix_width + sep_width + measure_more(hidden_item_count);
+        if needed <= available_width {
+            return FittedChainClauses {
+                visible_clauses: clauses[..visible_count]
+                    .iter()
+                    .map(|clause| clause.text.clone())
+                    .collect(),
+                hidden_item_count,
+            };
+        }
+    }
+    let hidden_item_count: usize = clauses[1..].iter().map(|clause| clause.count.max(1)).sum();
+    FittedChainClauses {
+        visible_clauses: vec![clauses[0].text.clone()],
+        hidden_item_count,
+    }
+}
+
+#[must_use]
+pub(super) fn format_fitted_chain_text(fitted: &FittedChainClauses) -> String {
+    let mut parts = Vec::with_capacity(
+        fitted.visible_clauses.len() + usize::from(fitted.hidden_item_count > 0),
+    );
+    parts.extend(fitted.visible_clauses.iter().cloned());
+    if fitted.hidden_item_count > 0 {
+        parts.push(format!("{} more", fitted.hidden_item_count));
+    }
+    parts.join(" · ")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,7 +538,7 @@ impl<'a> ToolChainCounts<'a> {
 }
 
 fn push_counted_action(
-    clauses: &mut Vec<String>,
+    clauses: &mut Vec<ChainClause>,
     done: usize,
     running: usize,
     done_verb: &str,
@@ -459,29 +548,29 @@ fn push_counted_action(
 ) {
     match (done, running) {
         (0, 0) => {}
-        (0, active) => clauses.push(format!(
-            "{running_verb} {}",
-            plural(active, singular, plural_word)
-        )),
-        (finished, 0) => clauses.push(format!(
-            "{done_verb} {}",
-            plural(finished, singular, plural_word)
-        )),
+        (0, active) => clauses.push(ChainClause {
+            text: format!("{running_verb} {}", plural(active, singular, plural_word)),
+            count: active,
+        }),
+        (finished, 0) => clauses.push(ChainClause {
+            text: format!("{done_verb} {}", plural(finished, singular, plural_word)),
+            count: finished,
+        }),
         (finished, active) => {
-            clauses.push(format!(
-                "{done_verb} {}",
-                plural(finished, singular, plural_word)
-            ));
-            clauses.push(format!(
-                "{running_verb} {}",
-                plural(active, singular, plural_word)
-            ));
+            clauses.push(ChainClause {
+                text: format!("{done_verb} {}", plural(finished, singular, plural_word)),
+                count: finished,
+            });
+            clauses.push(ChainClause {
+                text: format!("{running_verb} {}", plural(active, singular, plural_word)),
+                count: active,
+            });
         }
     }
 }
 
 fn push_named_activity(
-    clauses: &mut Vec<String>,
+    clauses: &mut Vec<ChainClause>,
     done: usize,
     running: usize,
     single_done: &str,
@@ -491,17 +580,76 @@ fn push_named_activity(
 ) {
     match (done, running) {
         (0, 0) => {}
-        (1, 0) => clauses.push(String::from(single_done)),
-        (finished, 0) => clauses.push(format!("Ran {}", plural(finished, singular, plural_word))),
-        (0, 1) => clauses.push(String::from(single_running)),
-        (0, active) => clauses.push(format!("Running {}", plural(active, singular, plural_word))),
+        (1, 0) => clauses.push(ChainClause {
+            text: String::from(single_done),
+            count: 1,
+        }),
+        (finished, 0) => clauses.push(ChainClause {
+            text: format!("Ran {}", plural(finished, singular, plural_word)),
+            count: finished,
+        }),
+        (0, 1) => clauses.push(ChainClause {
+            text: String::from(single_running),
+            count: 1,
+        }),
+        (0, active) => clauses.push(ChainClause {
+            text: format!("Running {}", plural(active, singular, plural_word)),
+            count: active,
+        }),
         (finished, 1) => {
-            clauses.push(format!("Ran {}", plural(finished, singular, plural_word)));
-            clauses.push(String::from(single_running));
+            clauses.push(ChainClause {
+                text: format!("Ran {}", plural(finished, singular, plural_word)),
+                count: finished,
+            });
+            clauses.push(ChainClause {
+                text: String::from(single_running),
+                count: 1,
+            });
         }
         (finished, active) => {
-            clauses.push(format!("Ran {}", plural(finished, singular, plural_word)));
-            clauses.push(format!("Running {}", plural(active, singular, plural_word)));
+            clauses.push(ChainClause {
+                text: format!("Ran {}", plural(finished, singular, plural_word)),
+                count: finished,
+            });
+            clauses.push(ChainClause {
+                text: format!("Running {}", plural(active, singular, plural_word)),
+                count: active,
+            });
+        }
+    }
+}
+
+fn push_schema_clause(clauses: &mut Vec<ChainClause>, schema_tools: &[&CollapsibleTool]) {
+    if schema_tools.is_empty() {
+        return;
+    }
+    let summary = SchemaToolsSummary::from_tools(schema_tools.iter().copied());
+    let text = if summary.any_running {
+        let noun = schema_noun(summary.all_board, SchemaNounStyle::GroupTools);
+        format!("Loading {noun}")
+    } else {
+        summary.finished_summary(SchemaSummaryScope::MixedGroup)
+    };
+    clauses.push(ChainClause::new(text, summary.total.max(1)));
+}
+
+fn push_thinking_clauses(clauses: &mut Vec<ChainClause>, thinking_steps: &[&ThinkingStep]) {
+    let streaming_thinking = thinking_steps.iter().filter(|step| step.streaming).count();
+    let done_thinking = thinking_steps.len().saturating_sub(streaming_thinking);
+    match (done_thinking, streaming_thinking) {
+        (0, 0) => {}
+        (finished, 0) => clauses.push(ChainClause::new(
+            plural(finished, "thought", "thoughts"),
+            finished,
+        )),
+        (0, 1) => clauses.push(ChainClause::new("Thinking", 1)),
+        (0, active) => clauses.push(ChainClause::new(format!("Thinking ({active})"), active)),
+        (finished, active) => {
+            clauses.push(ChainClause::new(
+                plural(finished, "thought", "thoughts"),
+                finished,
+            ));
+            clauses.push(ChainClause::new("Thinking", active.max(1)));
         }
     }
 }
@@ -509,7 +657,7 @@ fn push_named_activity(
 fn format_chain_clauses(
     tools: &[&CollapsibleTool],
     thinking_steps: &[&ThinkingStep],
-) -> Vec<String> {
+) -> Vec<ChainClause> {
     let counts = ToolChainCounts::from_tools(tools);
     let mut clauses = Vec::new();
     let files_total = counts.file_reads.total();
@@ -519,11 +667,15 @@ fn format_chain_clauses(
         } else {
             "Explored"
         };
-        clauses.push(format!("{verb} {}", plural(files_total, "file", "files")));
+        clauses.push(ChainClause::new(
+            format!("{verb} {}", plural(files_total, "file", "files")),
+            files_total,
+        ));
     }
     if counts.searches.total() > 0 {
         if files_total > 0 {
-            clauses.push(plural(counts.searches.total(), "search", "searches"));
+            let total = counts.searches.total();
+            clauses.push(ChainClause::new(plural(total, "search", "searches"), total));
         } else {
             push_counted_action(
                 &mut clauses,
@@ -572,29 +724,10 @@ fn format_chain_clauses(
         "web search",
         "web searches",
     );
-    if !counts.schema_tools.is_empty() {
-        let summary = SchemaToolsSummary::from_tools(counts.schema_tools);
-        if summary.any_running {
-            let noun = schema_noun(summary.all_board, SchemaNounStyle::GroupTools);
-            clauses.push(format!("Loading {noun}"));
-        } else {
-            clauses.push(summary.finished_summary(SchemaSummaryScope::MixedGroup));
-        }
-    }
-    let streaming_thinking = thinking_steps.iter().filter(|step| step.streaming).count();
-    let done_thinking = thinking_steps.len().saturating_sub(streaming_thinking);
-    match (done_thinking, streaming_thinking) {
-        (0, 0) => {}
-        (finished, 0) => clauses.push(plural(finished, "thought", "thoughts")),
-        (0, 1) => clauses.push(String::from("Thinking")),
-        (0, active) => clauses.push(format!("Thinking ({active})")),
-        (finished, _) => {
-            clauses.push(plural(finished, "thought", "thoughts"));
-            clauses.push(String::from("Thinking"));
-        }
-    }
+    push_schema_clause(&mut clauses, &counts.schema_tools);
+    push_thinking_clauses(&mut clauses, thinking_steps);
     if clauses.is_empty() {
-        vec![String::from("Explored")]
+        vec![ChainClause::new("Explored", 1)]
     } else {
         clauses
     }
@@ -860,7 +993,10 @@ pub(super) fn resolve_chain_header(
         return (base_header.clone(), None);
     };
     let mut clauses = base_header.clauses.clone();
-    clauses.push(label.to_owned());
+    clauses.push(ChainClause {
+        text: label.to_owned(),
+        count: 1,
+    });
     let live_target = base_header
         .live_target
         .clone()
@@ -1010,11 +1146,19 @@ mod tests {
     use beamshift_contracts::ManagerToolKind;
 
     use super::{
-        ChainDisplayItem, ChainIconKind, CollapsibleTool, CollapsibleToolKind,
-        build_activity_chain_presentation, build_standalone_tool_header,
-        build_tool_chain_display_items, build_tool_chain_presentation, group_node_kind,
-        normalize_file_path, resolve_chain_header, schema_batch_summary, step_action_verb,
+        ChainClause, ChainDisplayItem, ChainIconKind, CollapsibleTool, CollapsibleToolKind,
+        FittedChainClauses, build_activity_chain_presentation, build_standalone_tool_header,
+        build_tool_chain_display_items, build_tool_chain_presentation, fit_chain_clauses_to_width,
+        format_fitted_chain_text, group_node_kind, normalize_file_path, resolve_chain_header,
+        schema_batch_summary, step_action_verb,
     };
+
+    fn clause(text: &str, count: usize) -> ChainClause {
+        ChainClause {
+            text: text.to_owned(),
+            count,
+        }
+    }
     use crate::manager::spine_chains::{QuietStep, ThinkingStep};
     use crate::manager::tool_view::tests::sample_tool;
     use crate::manager::tool_view::{
@@ -1532,7 +1676,10 @@ mod tests {
         ];
         let live_pres = build_activity_chain_presentation(live_items);
         assert_eq!(live_pres.header.title, "Ran 2 commands · Thinking");
-        assert_eq!(live_pres.header.clauses, vec!["Ran 2 commands", "Thinking"]);
+        assert_eq!(
+            live_pres.header.clauses,
+            vec![clause("Ran 2 commands", 2), clause("Thinking", 1)]
+        );
         assert_eq!(
             live_pres.header.live_target.as_deref(),
             Some("Reviewing output")
@@ -1579,12 +1726,12 @@ mod tests {
         assert_eq!(
             crowded_pres.header.clauses,
             vec![
-                "Explored 1 file",
-                "Ran 1 command",
-                "Running 1 command",
-                "Ran 2 board checks",
-                "Loaded board tools",
-                "2 thoughts",
+                clause("Explored 1 file", 1),
+                clause("Ran 1 command", 1),
+                clause("Running 1 command", 1),
+                clause("Ran 2 board checks", 2),
+                clause("Loaded board tools", 1),
+                clause("2 thoughts", 2),
             ]
         );
         assert!(
@@ -1592,7 +1739,7 @@ mod tests {
                 .header
                 .clauses
                 .iter()
-                .all(|clause| !clause.contains(" · "))
+                .all(|clause| !clause.text.contains(" · "))
         );
         assert_eq!(
             crowded_pres.header.title,
@@ -1662,10 +1809,10 @@ mod tests {
         assert_eq!(
             gap_header.clauses,
             vec![
-                "Explored 2 files",
-                "Ran 2 commands",
-                "1 thought",
-                "Working\u{2026}",
+                clause("Explored 2 files", 2),
+                clause("Ran 2 commands", 2),
+                clause("1 thought", 1),
+                clause("Working\u{2026}", 1),
             ]
         );
         assert_eq!(
@@ -1724,7 +1871,10 @@ mod tests {
         );
         assert_eq!(active_pace, Some(ShimmerPace::Fast));
         assert_eq!(active_header.title, "Exploring 1 file \u{00b7} 1 search");
-        assert_eq!(active_header.clauses, vec!["Exploring 1 file", "1 search"]);
+        assert_eq!(
+            active_header.clauses,
+            vec![clause("Exploring 1 file", 1), clause("1 search", 1)]
+        );
         assert_eq!(active_header.live_target.as_deref(), Some("needle"));
         assert!(active_header.chips.is_empty());
 
@@ -1735,7 +1885,10 @@ mod tests {
         assert_eq!(standalone_pace, Some(ShimmerPace::Calm));
         assert_eq!(
             standalone_gap.clauses,
-            vec!["Read spine.rs", "Compacting conversation\u{2026}"]
+            vec![
+                clause("Read spine.rs", 1),
+                clause("Compacting conversation\u{2026}", 1),
+            ]
         );
         assert_eq!(
             standalone_gap.title,
@@ -1762,5 +1915,99 @@ mod tests {
         assert_eq!(running_pace, Some(ShimmerPace::Fast));
         assert_eq!(running_resolved.title, "Reading\u{2026}");
         assert_eq!(running_resolved.live_target.as_deref(), Some("spine.rs"));
+    }
+
+    #[test]
+    fn fit_chain_clauses_to_width_collapses_tail_into_exact_item_count() {
+        let clauses = vec![
+            clause("Explored 3 files", 3),
+            clause("Edited 1 file", 1),
+            clause("Ran 4 commands", 4),
+            clause("Running 1 command", 1),
+            clause("5 thoughts", 5),
+        ];
+        let widths = [100.0, 80.0, 105.0, 125.0, 70.0];
+        let sep = 12.0;
+        let measure_more = |n: usize| if n >= 10 { 54.0 } else { 46.0 };
+
+        let all_fit = fit_chain_clauses_to_width(&clauses, &widths, sep, measure_more, 600.0);
+        assert_eq!(
+            all_fit,
+            FittedChainClauses {
+                visible_clauses: clauses.iter().map(|c| c.text.clone()).collect(),
+                hidden_item_count: 0,
+            }
+        );
+        assert_eq!(
+            format_fitted_chain_text(&all_fit),
+            "Explored 3 files · Edited 1 file · Ran 4 commands · Running 1 command · 5 thoughts"
+        );
+
+        let three_fit = fit_chain_clauses_to_width(&clauses, &widths, sep, measure_more, 380.0);
+        assert_eq!(
+            three_fit,
+            FittedChainClauses {
+                visible_clauses: vec![
+                    String::from("Explored 3 files"),
+                    String::from("Edited 1 file"),
+                    String::from("Ran 4 commands"),
+                ],
+                hidden_item_count: 6,
+            }
+        );
+        assert_eq!(
+            format_fitted_chain_text(&three_fit),
+            "Explored 3 files · Edited 1 file · Ran 4 commands · 6 more"
+        );
+
+        let two_fit = fit_chain_clauses_to_width(&clauses, &widths, sep, measure_more, 270.0);
+        assert_eq!(
+            two_fit,
+            FittedChainClauses {
+                visible_clauses: vec![
+                    String::from("Explored 3 files"),
+                    String::from("Edited 1 file"),
+                ],
+                hidden_item_count: 10,
+            }
+        );
+        assert_eq!(
+            format_fitted_chain_text(&two_fit),
+            "Explored 3 files · Edited 1 file · 10 more"
+        );
+
+        let fallback_one = fit_chain_clauses_to_width(&clauses, &widths, sep, measure_more, 140.0);
+        assert_eq!(
+            fallback_one,
+            FittedChainClauses {
+                visible_clauses: vec![String::from("Explored 3 files")],
+                hidden_item_count: 11,
+            }
+        );
+        assert_eq!(
+            format_fitted_chain_text(&fallback_one),
+            "Explored 3 files · 11 more"
+        );
+
+        let single = vec![clause("Explored 3 files", 3)];
+        assert_eq!(
+            fit_chain_clauses_to_width(&single, &[100.0], sep, measure_more, 40.0),
+            FittedChainClauses {
+                visible_clauses: vec![String::from("Explored 3 files")],
+                hidden_item_count: 0,
+            }
+        );
+
+        let zero_count_tail = vec![
+            clause("Explored 1 file", 1),
+            clause("Loaded board tools", 0),
+        ];
+        assert_eq!(
+            fit_chain_clauses_to_width(&zero_count_tail, &[90.0, 110.0], sep, measure_more, 160.0),
+            FittedChainClauses {
+                visible_clauses: vec![String::from("Explored 1 file")],
+                hidden_item_count: 1,
+            }
+        );
     }
 }

@@ -3,6 +3,7 @@
 pub mod chat_attachment_bento;
 pub mod chat_scroll_autoload;
 pub mod imported_chat_spine;
+pub mod mobile_surfaces;
 pub mod settings_title_generation;
 pub mod shell;
 pub mod supervision_stage;
@@ -32,6 +33,7 @@ pub const ALL_SCENES: &[SceneDefinition] = &[
     chat_attachment_bento::SCENE,
     chat_scroll_autoload::SCENE,
     imported_chat_spine::SCENE,
+    mobile_surfaces::SCENE,
     supervision_stage::SCENE,
 ];
 

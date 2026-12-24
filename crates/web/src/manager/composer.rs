@@ -614,7 +614,7 @@ fn ComposerFooterBar(
     textarea_ref: NodeRef<Textarea>,
 ) -> impl IntoView {
     view! {
-        <div class="flex items-center justify-between gap-2 max-sm:gap-1.5 px-2.5 pt-1.5 pb-2.5 max-sm:px-2 max-sm:pb-2 min-w-0">
+        <div class="flex items-center justify-between gap-2 max-sm:flex-wrap max-sm:gap-1.5 px-2.5 pt-1.5 pb-2.5 max-sm:px-2 max-sm:pb-2 min-w-0">
             <ComposerLeftBar
                 signals=signals
                 actions=actions
@@ -1495,7 +1495,7 @@ fn ComposerLeftBar(
     });
 
     view! {
-        <div class="flex items-center gap-1.5 max-sm:gap-1 min-w-0 flex-1">
+        <div class="flex items-center gap-1.5 max-sm:gap-1 min-w-0 flex-1 max-sm:flex-[1_1_auto]">
             <input
                 node_ref=file_picker_ref
                 type="file"
@@ -1695,7 +1695,7 @@ fn ModelTriggerButton(
     });
 
     view! {
-        <div class="relative max-sm:static inline-flex flex-[0_1_auto] min-w-0">
+        <div class="relative max-sm:static inline-flex flex-[0_1_auto] min-w-0 max-sm:min-w-[92px]">
             <button
                 node_ref=trigger_ref
                 type="button"
@@ -1704,7 +1704,12 @@ fn ModelTriggerButton(
                 aria-expanded=move || if signals.open_popover.get() == ComposerPopover::Model { "true" } else { "false" }
                 aria-label=move || active_model.with(|m| model_trigger_aria_label(m.as_ref()))
                 title=move || active_model.with(|m| model_trigger_title(m.as_ref()))
-                class=move || trigger_class(signals.open_popover.get() == ComposerPopover::Model)
+                class=move || {
+                    format!(
+                        "{} max-sm:min-w-[92px]",
+                        trigger_class(signals.open_popover.get() == ComposerPopover::Model)
+                    )
+                }
                 on:click=move |_| on_toggle.run(())
             >
                 <span class="font-semibold text-text-strong truncate max-w-[210px] max-sm:max-w-[118px] min-w-0">
@@ -1903,7 +1908,7 @@ fn ComposerRightBar(
     };
 
     view! {
-        <div class="flex items-center gap-1.5 flex-none">
+        <div class="flex items-center gap-1.5 flex-none max-sm:ml-auto">
             <Show when=move || activity.get().is_active()>
                 <button
                     type="button"

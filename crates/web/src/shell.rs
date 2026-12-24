@@ -152,7 +152,7 @@ pub fn WorkspaceSplit(
     }
 }
 
-const MOBILE_TOP_BAR_SURFACE: &str = "w-full flex items-center gap-0.5 pt-[max(0.25rem,env(safe-area-inset-top,0px))] pb-1 pl-[max(0.25rem,env(safe-area-inset-left,0px))] pr-[calc(3.25rem+env(safe-area-inset-right,0px))] bg-glass-fill backdrop-blur-2xl border-b border-border";
+const MOBILE_TOP_BAR_SURFACE: &str = "w-full flex items-center gap-0.5 max-sm:gap-px pt-[max(0.25rem,env(safe-area-inset-top,0px))] pb-1 pl-[max(0.25rem,env(safe-area-inset-left,0px))] pr-[calc(3.25rem+env(safe-area-inset-right,0px))] max-sm:pr-[calc(2.5rem+env(safe-area-inset-right,0px))] bg-glass-fill backdrop-blur-2xl border-b border-border";
 
 const STAGE_COUNT_BADGE: &str = "min-w-[18px] h-[18px] px-1 @max-top-islands:min-w-4 @max-top-islands:h-4 @max-top-islands:px-0.5 @max-compact-bar:min-w-[14px] @max-compact-bar:h-[14px] @max-compact-bar:px-1 rounded-md bg-active text-text text-[11px] @max-top-islands:text-[10px] @max-compact-bar:text-[9.5px] font-semibold font-mono grid place-items-center";
 
@@ -499,9 +499,9 @@ fn MobileTopIsland(
                         aria-current=move || on_overview.get().then_some("page")
                         class=move || {
                             if on_overview.get() {
-                                "w-8 @max-compact-bar:w-7 h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors"
+                                "w-8 @max-compact-bar:w-[26px] h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors"
                             } else {
-                                "w-8 @max-compact-bar:w-7 h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer text-text-muted hover:bg-hover hover:text-text-strong transition-colors"
+                                "w-8 @max-compact-bar:w-[26px] h-10 rounded-[10px] grid place-items-center flex-none cursor-pointer text-text-muted hover:bg-hover hover:text-text-strong transition-colors"
                             }
                         }
                         on:click=move |_| navigate_to_overview(ctx)
@@ -514,7 +514,7 @@ fn MobileTopIsland(
                     type="button"
                     aria-label="Switch project or session"
                     aria-expanded=move || if ctx.open_popover.get() == PopoverKind::Projects { "true" } else { "false" }
-                    class="h-10 px-1 rounded-[10px] bg-hover hover:bg-active aria-[expanded=true]:bg-active grid place-items-center flex-none cursor-pointer"
+                    class="h-10 px-1 @max-compact-bar:px-0.5 rounded-[10px] bg-hover hover:bg-active aria-[expanded=true]:bg-active grid place-items-center flex-none cursor-pointer"
                     on:click=move |_| switcher.toggle()
                 >
                     {move || match ctx.workspace.get() {
@@ -545,7 +545,7 @@ fn MobileTopIsland(
                 >
                     <nav
                         aria-label="Workspace views"
-                        class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] pr-1 [mask-image:linear-gradient(to_right,#000_calc(100%-12px),transparent_100%)] @compact-bar:[mask-image:none] @compact-bar:justify-center"
+                        class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [mask-image:linear-gradient(to_right,#000_calc(100%-8px),transparent_100%)] @compact-bar:[mask-image:none] @compact-bar:justify-center"
                     >
                         <StageNavButtons ctx=ctx />
                     </nav>
@@ -1326,7 +1326,7 @@ fn ConnectionTrigger(
             ),
         };
         let cls = if compact {
-            "w-8 @max-compact-bar:w-7 h-10 rounded-[9px] grid place-items-center hover:bg-hover flex-none cursor-pointer"
+            "w-8 @max-compact-bar:w-[20px] h-10 rounded-[9px] grid place-items-center hover:bg-hover flex-none cursor-pointer"
         } else if is_warn {
             "h-9 px-2.5 rounded-[9px] inline-flex items-center gap-2 text-xs font-medium text-warn hover:bg-hover cursor-pointer"
         } else {
@@ -1385,7 +1385,7 @@ fn HostCommandsTrigger(host_commands: HostCommandsCtx, compact: bool) -> impl In
                 let pending = open_count.get() > 0;
                 let size = match (compact, pending) {
                     (true, true) => "h-10 px-1 gap-0.5 justify-center flex-none",
-                    (true, false) => "h-10 px-1 gap-0.5 @max-compact-bar:w-7 @max-compact-bar:px-0 justify-center flex-none",
+                    (true, false) => "h-10 px-1 gap-0.5 @max-compact-bar:w-[26px] @max-compact-bar:px-0 justify-center flex-none",
                     (false, _) => "h-9 px-2 gap-1.5",
                 };
                 let tone = if pending {
@@ -1428,7 +1428,7 @@ fn ThemeToggleButton(
     compact: bool,
 ) -> impl IntoView {
     let cls = if compact {
-        "w-8 @max-compact-bar:w-7 h-10 rounded-[9px] grid place-items-center text-text-muted hover:bg-hover flex-none cursor-pointer"
+        "w-8 @max-compact-bar:w-[26px] h-10 rounded-[9px] grid place-items-center text-text-muted hover:bg-hover flex-none cursor-pointer"
     } else {
         "w-9 h-9 rounded-[9px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer"
     };

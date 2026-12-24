@@ -227,7 +227,8 @@ fn autolinks_explicit_worktree_scope_to_worktree_file_endpoint() {
         project_id: "proj-managed",
         project_root: "/worktrees/wt-199",
         worktree_id: Some("wt-199"),
-        scratch_conversation_id: None,
+        role: None,
+        conversation_id: None,
         allow_vm_mount: false,
     };
     assert_eq!(
@@ -928,6 +929,102 @@ fn scratch_markdown_file_links_resolve_to_scratch_file_endpoint_and_reject_escap
     );
     assert_eq!(
         super::safe_project_file_href("out/report.html", no_conv),
+        None
+    );
+}
+
+#[test]
+fn conversation_attachment_paths_resolve_for_all_chat_roles_and_reject_escapes() {
+    use crate::chat_role::ChatSurfaceRole;
+
+    let manager_scope =
+        MarkdownFileScope::for_chat(ChatSurfaceRole::Manager, "proj-1", "/repo", None, Some(42));
+    assert_eq!(
+        safe_project_file_href(
+            "/home/simao/.local/share/beamshift/manager-workspaces/conv-42/attachments/shot 1.png",
+            manager_scope,
+        ),
+        Some(String::from(
+            "/api/projects/proj-1/manager/conversations/42/attachments/shot%201.png"
+        ))
+    );
+    assert_eq!(
+        safe_project_file_href(
+            "/home/simao/.local/share/beamshift/manager-workspaces/conv-42/attachments/shot.png#zoom",
+            manager_scope,
+        ),
+        Some(String::from(
+            "/api/projects/proj-1/manager/conversations/42/attachments/shot.png#zoom"
+        ))
+    );
+
+    let session_scope = MarkdownFileScope::for_chat(
+        ChatSurfaceRole::CodingSession,
+        "proj-1",
+        "/repo/.worktrees/wt-1",
+        Some("wt-1"),
+        Some(301),
+    );
+    assert_eq!(
+        safe_project_file_href(
+            "/home/simao/.local/share/beamshift/manager-workspaces/conv-301/attachments/attached-shot.png",
+            session_scope,
+        ),
+        Some(String::from(
+            "/api/projects/proj-1/sessions/conversations/301/attachments/attached-shot.png"
+        ))
+    );
+
+    let scratch_scope = MarkdownFileScope::for_chat(
+        ChatSurfaceRole::ScratchSession,
+        "",
+        "/tmp/beamshift-scratch/lab",
+        None,
+        Some(77),
+    );
+    assert_eq!(
+        safe_project_file_href(
+            "/var/lib/beamshift/manager-workspaces/conv-77/attachments/diagram.webp",
+            scratch_scope,
+        ),
+        Some(String::from(
+            "/api/scratch/conversations/77/attachments/diagram.webp"
+        ))
+    );
+
+    assert_eq!(
+        safe_project_file_href(
+            "/home/simao/.local/share/beamshift/manager-workspaces/conv-999/attachments/attached-shot.png",
+            session_scope,
+        ),
+        None
+    );
+    assert_eq!(
+        safe_project_file_href(
+            "/home/simao/.local/share/beamshift/manager-workspaces/conv-301/attachments/../secret.png",
+            session_scope,
+        ),
+        None
+    );
+    assert_eq!(
+        safe_project_file_href(
+            "/home/simao/.local/share/beamshift/manager-workspaces/conv-301/attachments/nested/shot.png",
+            session_scope,
+        ),
+        None
+    );
+    assert_eq!(
+        safe_project_file_href(
+            "/home/simao/.local/share/beamshift/manager-workspaces/conv-301/attachments/",
+            session_scope,
+        ),
+        None
+    );
+    assert_eq!(
+        safe_project_file_href(
+            "/home/simao/.local/share/beamshift/manager-workspaces/conv-301/attachments/attached-shot.png",
+            MarkdownFileScope::chat("proj-1", "/repo", None),
+        ),
         None
     );
 }

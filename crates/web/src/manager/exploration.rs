@@ -1,20 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::borrow::Cow;
+#[cfg(target_arch = "wasm32")]
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
+use leptos::html::Span;
 use leptos::prelude::*;
 use percent_encoding::percent_decode_str;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+#[cfg(target_arch = "wasm32")]
+use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
+use web_sys::{Event, EventTarget, ResizeObserver};
 
 use crate::chat_role::ChatSurfaceRole;
+use crate::dom_events::AttachedEventListener;
 use crate::icons::{
     IconBraces, IconCheck, IconChevronRight, IconColumns, IconExternalLink, IconFileSearch,
     IconFileText, IconPencil, IconSearch, IconTerminal, IconWrench,
 };
 use crate::manager::chain_summary::{
     ChainDisplayItem, ChainHeader, ChainIconKind, ChainPresentation, CollapsibleTool,
-    CollapsibleToolKind, build_activity_chain_presentation, build_standalone_tool_header,
-    build_tool_chain_presentation, disambiguate_file_paths, resolve_chain_header,
+    CollapsibleToolKind, FittedChainClauses, build_activity_chain_presentation,
+    build_standalone_tool_header, build_tool_chain_presentation, disambiguate_file_paths,
+    fit_chain_clauses_to_width, format_fitted_chain_text, resolve_chain_header,
     schema_batch_summary, step_action_verb, step_target_text,
 };
 use crate::manager::spine_chains::{QuietStep, ThinkingChainStepRow};
@@ -29,7 +40,222 @@ use crate::markdown::MarkdownFileScope;
 use crate::shimmer::{ShimmerLine, ShimmerMode, ShimmerSegment};
 
 const MAX_COLLAPSED_IMAGE_THUMBS: usize = 3;
+const CLAUSE_FIT_SAFETY_PX: f64 = 4.0;
+const LIVE_TARGET_GAP_PX: f64 = 10.0;
+const FALLBACK_CLAUSE_FONT: &str = "500 13px system-ui, sans-serif";
+const FALLBACK_MONO_FONT: &str = "400 12px ui-monospace, monospace";
 const OVERFLOW_BADGE_CLASS: &str = "h-5 px-1.5 rounded-[5px] bg-well shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[11px] text-text-muted inline-flex items-center whitespace-nowrap flex-none";
+
+#[derive(Debug, Clone, PartialEq)]
+struct ChainHeaderMeasure {
+    available_width: f64,
+    clause_font: String,
+    mono_font: String,
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static CHAIN_MEASURE_CTX: RefCell<Option<CanvasRenderingContext2d>> = const { RefCell::new(None) };
+}
+
+#[cfg(target_arch = "wasm32")]
+fn measure_text_px(font: &str, text: &str) -> Option<f64> {
+    CHAIN_MEASURE_CTX.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            let canvas = web_sys::window()?
+                .document()?
+                .create_element("canvas")
+                .ok()?
+                .dyn_into::<HtmlCanvasElement>()
+                .ok()?;
+            let ctx = canvas
+                .get_context("2d")
+                .ok()??
+                .dyn_into::<CanvasRenderingContext2d>()
+                .ok()?;
+            *guard = Some(ctx);
+        }
+        let ctx = guard.as_ref()?;
+        ctx.set_font(font);
+        let width = ctx.measure_text(text).ok()?.width();
+        (width.is_finite() && width >= 0.0).then_some(width)
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn measure_text_px(_font: &str, text: &str) -> Option<f64> {
+    let char_count = f64::from(u32::try_from(text.chars().count()).unwrap_or(u32::MAX));
+    Some(char_count * 7.2)
+}
+
+fn read_header_measure(el: &web_sys::Element) -> Option<ChainHeaderMeasure> {
+    let width = f64::from(el.client_width());
+    if width <= 0.0 {
+        return None;
+    }
+    let style = web_sys::window().and_then(|win| win.get_computed_style(el).ok().flatten());
+    let clause_font = style
+        .as_ref()
+        .and_then(|cs| {
+            let weight = cs.get_property_value("font-weight").ok()?;
+            let size = cs.get_property_value("font-size").ok()?;
+            let family = cs.get_property_value("font-family").ok()?;
+            let (w, s, f) = (weight.trim(), size.trim(), family.trim());
+            (!s.is_empty() && !f.is_empty()).then(|| {
+                if w.is_empty() {
+                    format!("{s} {f}")
+                } else {
+                    format!("{w} {s} {f}")
+                }
+            })
+        })
+        .unwrap_or_else(|| String::from(FALLBACK_CLAUSE_FONT));
+    let mono_font = style
+        .as_ref()
+        .and_then(|cs| {
+            let family = cs.get_property_value("--font-mono").ok()?;
+            let trimmed = family.trim();
+            (!trimmed.is_empty()).then(|| format!("400 12px {trimmed}"))
+        })
+        .unwrap_or_else(|| String::from(FALLBACK_MONO_FONT));
+    Some(ChainHeaderMeasure {
+        available_width: width,
+        clause_font,
+        mono_font,
+    })
+}
+
+fn update_header_measure(header_ref: NodeRef<Span>, measure: RwSignal<Option<ChainHeaderMeasure>>) {
+    let Some(span) = header_ref.try_get_untracked().flatten() else {
+        return;
+    };
+    let el: &web_sys::Element = span.as_ref();
+    let Some(next) = read_header_measure(el) else {
+        return;
+    };
+    if measure.is_disposed() {
+        return;
+    }
+    let unchanged = measure.with_untracked(|current| {
+        current.as_ref().is_some_and(|prev| {
+            (prev.available_width - next.available_width).abs() < 0.5
+                && prev.clause_font == next.clause_font
+                && prev.mono_font == next.mono_font
+        })
+    });
+    if !unchanged {
+        measure.set(Some(next));
+    }
+}
+
+fn install_chain_header_measure_observer(
+    header_ref: NodeRef<Span>,
+    measure: RwSignal<Option<ChainHeaderMeasure>>,
+) {
+    let observer_slot =
+        StoredValue::new_local(Option::<(ResizeObserver, Closure<dyn FnMut()>)>::None);
+    let attach = Effect::new(move |_| {
+        let Some(span) = header_ref.get() else {
+            return;
+        };
+        update_header_measure(header_ref, measure);
+        if observer_slot.with_value(Option::is_some) {
+            return;
+        }
+        let callback = Closure::<dyn FnMut()>::new(move || {
+            update_header_measure(header_ref, measure);
+        });
+        match ResizeObserver::new(callback.as_ref().unchecked_ref()) {
+            Ok(observer) => {
+                let el: &web_sys::Element = span.as_ref();
+                observer.observe(el);
+                observer_slot.set_value(Some((observer, callback)));
+            }
+            Err(err) => {
+                leptos::logging::warn!("chain header ResizeObserver creation failed: {err:?}");
+            }
+        }
+    });
+
+    let font_listener = StoredValue::new_local(Option::<AttachedEventListener>::None);
+    if let Some(fonts) = web_sys::window()
+        .and_then(|win| win.document())
+        .map(|doc| doc.fonts())
+    {
+        let on_fonts_loaded = Rc::new(Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+            update_header_measure(header_ref, measure);
+        }));
+        let font_target: EventTarget = fonts.into();
+        font_listener.set_value(AttachedEventListener::attach(
+            font_target,
+            "loadingdone",
+            &on_fonts_loaded,
+        ));
+    }
+
+    on_cleanup(move || {
+        attach.stop();
+        if let Some((observer, _cb)) = observer_slot.try_update_value(Option::take).flatten() {
+            observer.disconnect();
+        }
+        if let Some(listener) = font_listener.try_update_value(Option::take).flatten() {
+            drop(listener);
+        }
+    });
+}
+
+fn fit_chain_header_for_measure(
+    header: &ChainHeader,
+    measure: Option<&ChainHeaderMeasure>,
+    running_pace: Option<ShimmerPace>,
+) -> (FittedChainClauses, bool) {
+    let all_visible = || FittedChainClauses {
+        visible_clauses: header
+            .clauses
+            .iter()
+            .map(|clause| clause.text.clone())
+            .collect(),
+        hidden_item_count: 0,
+    };
+    let Some(measured) = measure.filter(|m| m.available_width > 0.0) else {
+        return (
+            all_visible(),
+            running_pace.is_some() && header.live_target.is_some(),
+        );
+    };
+    let budget = (measured.available_width - CLAUSE_FIT_SAFETY_PX).max(0.0);
+    let sep_width = measure_text_px(&measured.clause_font, " · ").unwrap_or(10.0);
+    let clause_widths: Vec<f64> = header
+        .clauses
+        .iter()
+        .map(|clause| measure_text_px(&measured.clause_font, &clause.text).unwrap_or(0.0))
+        .collect();
+    let fitted = fit_chain_clauses_to_width(
+        &header.clauses,
+        &clause_widths,
+        sep_width,
+        |hidden| {
+            let label = format!("{hidden} more");
+            measure_text_px(&measured.clause_font, &label).unwrap_or(48.0)
+        },
+        budget,
+    );
+    let show_live_target = if running_pace.is_some() && fitted.hidden_item_count == 0 {
+        header.live_target.as_deref().is_some_and(|target| {
+            let clauses_width = clause_widths.iter().sum::<f64>()
+                + sep_width
+                    * f64::from(
+                        u32::try_from(header.clauses.len().saturating_sub(1)).unwrap_or(u32::MAX),
+                    );
+            let target_width = measure_text_px(&measured.mono_font, target).unwrap_or(0.0);
+            clauses_width + LIVE_TARGET_GAP_PX + target_width <= budget
+        })
+    } else {
+        false
+    };
+    (fitted, show_live_target)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CollapsedImageThumbItem {
@@ -441,49 +667,103 @@ pub(super) fn ActivityChainRow(
     }
 }
 
-fn render_chain_header_content(header: ChainHeader, running_pace: Option<ShimmerPace>) -> AnyView {
-    if running_pace.is_some() {
-        let (mode, segments, tooltip) = standalone_header_shimmer_parts(header, running_pace);
-        return view! {
-            <ShimmerLine
-                segments=segments
-                mode=mode
-                container_class="block truncate flex-1 min-w-0 leading-[20px]"
-                title=tooltip
-            />
-        }
-        .into_any();
+fn chain_header_wrapper_class(is_running: bool) -> &'static str {
+    if is_running {
+        "flex-1 min-w-0 flex items-center leading-[20px] text-[13px] font-medium overflow-hidden"
+    } else {
+        "flex-1 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1 leading-[20px] text-[13px] font-medium"
     }
+}
 
-    let title_tooltip = header.title.clone();
-    let has_chips = !header.chips.is_empty();
+fn render_running_chain_header(
+    header: ChainHeader,
+    pace: ShimmerPace,
+    fitted: &FittedChainClauses,
+    show_live_target: bool,
+) -> AnyView {
+    let tooltip = match header.live_target.as_deref() {
+        Some(target) => format!("{} — {target}", header.title),
+        None => header.title.clone(),
+    };
+    let fitted_text = format_fitted_chain_text(fitted);
+    let mut segments = vec![
+        ShimmerSegment::new(
+            fitted_text,
+            "text-[13px] font-medium tabular-nums",
+            "text-text",
+        )
+        .with_title(tooltip.clone()),
+    ];
+    if show_live_target && let Some(target) = header.live_target {
+        let target_title = target.clone();
+        segments.push(
+            ShimmerSegment::new(target, "font-mono text-[12px]", "text-text-muted")
+                .with_title(target_title),
+        );
+    }
     view! {
-        <span class="flex-1 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1 leading-[20px]">
-            <span class="flex-[0_1_auto] min-w-0 max-w-full overflow-hidden" title=title_tooltip>
-                <span class="flex flex-wrap items-center -ml-3 gap-y-0.5 leading-[20px]">
-                    {header
-                        .clauses
-                        .into_iter()
-                        .map(|clause| {
-                            view! {
-                                <span class="inline-flex items-center max-w-full whitespace-nowrap">
-                                    <span
-                                        class="w-3 text-center text-[13px] text-text-muted/70 select-none flex-none"
-                                        aria-hidden="true"
-                                    >
-                                        "·"
-                                    </span>
-                                    <span class="text-[13px] font-medium text-text tabular-nums min-w-0 truncate">
-                                        {clause}
-                                    </span>
-                                </span>
-                            }
-                        })
-                        .collect_view()}
-                </span>
+        <ShimmerLine
+            segments=segments
+            mode=ShimmerMode::from(pace)
+            container_class="block truncate flex-1 min-w-0 leading-[20px]"
+            title=tooltip
+        />
+    }
+    .into_any()
+}
+
+fn render_finished_chain_clauses(fitted: FittedChainClauses) -> impl IntoView {
+    let visible = fitted.visible_clauses;
+    let hidden_count = fitted.hidden_item_count;
+    view! {
+        {visible
+            .into_iter()
+            .enumerate()
+            .map(|(idx, clause)| {
+                view! {
+                    {(idx > 0).then(|| view! {
+                        <span class="text-text-muted/70 select-none" aria-hidden="true">
+                            " · "
+                        </span>
+                    })}
+                    <span>{clause}</span>
+                }
+            })
+            .collect_view()}
+        {(hidden_count > 0).then(|| view! {
+            <span class="text-text-muted/70 select-none" aria-hidden="true">
+                " · "
             </span>
-            {has_chips.then(|| render_preview_chips(header.chips, header.overflow_count))}
-        </span>
+            <span class="text-text-muted">{format!("{hidden_count} more")}</span>
+        })}
+    }
+}
+
+fn render_chain_header_content(
+    header: ChainHeader,
+    running_pace: Option<ShimmerPace>,
+    measure: Option<&ChainHeaderMeasure>,
+) -> AnyView {
+    let (fitted, show_live_target) = fit_chain_header_for_measure(&header, measure, running_pace);
+    if let Some(pace) = running_pace {
+        return render_running_chain_header(header, pace, &fitted, show_live_target);
+    }
+    let title_tooltip = header.title;
+    let has_chips = !header.chips.is_empty();
+    let chips = header.chips;
+    let overflow = header.overflow_count;
+
+    view! {
+        <>
+            <span
+                data-chain-clauses="true"
+                class="flex-[0_1_auto] min-w-0 max-w-full whitespace-nowrap overflow-hidden text-ellipsis text-[13px] font-medium text-text tabular-nums leading-[20px]"
+                title=title_tooltip
+            >
+                {render_finished_chain_clauses(fitted)}
+            </span>
+            {has_chips.then(|| render_preview_chips(chips, overflow))}
+        </>
     }
     .into_any()
 }
@@ -511,6 +791,9 @@ fn ChainRow(
         let working = inline_working.and_then(|signal| signal.get());
         base_header.with_value(|hdr| resolve_chain_header(hdr, base_running_pace, working.as_ref()))
     });
+    let header_ref = NodeRef::<Span>::new();
+    let header_measure = RwSignal::new(Option::<ChainHeaderMeasure>::None);
+    install_chain_header_measure_observer(header_ref, header_measure);
     let chain_image_previews = Memo::new(move |_| {
         let pid = file_scope.project_id.get();
         let root = file_scope.project_root.get();
@@ -540,19 +823,22 @@ fn ChainRow(
                 <button
                     type="button"
                     aria-expanded=move || aria_expanded_str(is_row_expanded.get())
-                    class=move || {
-                        if resolved.with(|(_, pace)| pace.is_some()) {
-                            "w-full min-h-[34px] px-2 pl-1.5 py-[7px] rounded-[9px] flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
-                        } else {
-                            "w-full min-h-[34px] px-2 pl-1.5 py-[7px] rounded-[9px] flex items-start gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
-                        }
-                    }
+                    class="w-full min-h-[34px] px-2 pl-1.5 py-[7px] rounded-[9px] flex items-start gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
                     on:click=move |_| key.with_value(|k| toggle_expand(expanded, k))
                 >
-                    {move || {
-                        let (header, running_pace) = resolved.get();
-                        render_chain_header_content(header, running_pace)
-                    }}
+                    <span
+                        node_ref=header_ref
+                        class=move || {
+                            chain_header_wrapper_class(resolved.with(|(_, pace)| pace.is_some()))
+                        }
+                    >
+                        {move || {
+                            let (header, running_pace) = resolved.get();
+                            header_measure.with(|measure| {
+                                render_chain_header_content(header, running_pace, measure.as_ref())
+                            })
+                        }}
+                    </span>
                     <CollapsedImageThumbsStrip
                         is_row_expanded=is_row_expanded
                         collapsed_thumbs=collapsed_thumbs
@@ -562,11 +848,7 @@ fn ChainRow(
                     />
                     <span class=move || {
                         let base = rotating_chevron_class(is_row_expanded.get());
-                        if resolved.with(|(_, pace)| pace.is_some()) {
-                            String::from(base)
-                        } else {
-                            format!("mt-[4px] {base}")
-                        }
+                        format!("mt-[4px] {base}")
                     }>
                         <IconChevronRight class="!w-3 !h-3" />
                     </span>
@@ -996,7 +1278,7 @@ mod tests {
     use beamshift_contracts::ManagerToolKind;
 
     use crate::manager::chain_summary::{
-        ChainDisplayItem, ChainHeader, CollapsibleTool, CollapsibleToolKind,
+        ChainClause, ChainDisplayItem, ChainHeader, CollapsibleTool, CollapsibleToolKind,
     };
     use crate::manager::spine_chains::ThinkingStep;
     use crate::manager::tool_view::tests::sample_tool;
@@ -1358,7 +1640,10 @@ mod tests {
     fn live_tool_headers_merge_title_and_target_into_single_shimmer_sweep() {
         let header = ChainHeader {
             title: String::from("Reading 2 files"),
-            clauses: vec![String::from("Reading 2 files")],
+            clauses: vec![ChainClause {
+                text: String::from("Reading 2 files"),
+                count: 2,
+            }],
             live_target: Some(String::from("crates/web/src/shimmer.rs")),
             chips: Vec::new(),
             overflow_count: 0,

@@ -15,7 +15,10 @@ use wasm_bindgen_futures::spawn_local;
 pub(crate) use autolink::autolink_external_urls;
 pub(crate) use math::{MathKind, fallback_math_source, render_mathml};
 
-use crate::api::{project_file_url, project_worktree_file_url, scratch_file_url};
+use crate::api::{
+    chat_conversation_attachments_base_url, encode_path_segment, project_file_url,
+    project_worktree_file_url, scratch_file_url,
+};
 use crate::chat_role::ChatSurfaceRole;
 use crate::clipboard::write_text_to_clipboard;
 use crate::drawer_shell::COPY_FEEDBACK_MS;
@@ -27,7 +30,8 @@ pub struct MarkdownFileScope<'a> {
     pub project_id: &'a str,
     pub project_root: &'a str,
     pub worktree_id: Option<&'a str>,
-    pub scratch_conversation_id: Option<i64>,
+    pub role: Option<ChatSurfaceRole>,
+    pub conversation_id: Option<i64>,
     pub allow_vm_mount: bool,
 }
 
@@ -38,7 +42,8 @@ impl<'a> MarkdownFileScope<'a> {
             project_id: "",
             project_root: "",
             worktree_id: None,
-            scratch_conversation_id: None,
+            role: None,
+            conversation_id: None,
             allow_vm_mount: false,
         }
     }
@@ -49,7 +54,8 @@ impl<'a> MarkdownFileScope<'a> {
             project_id,
             project_root,
             worktree_id: None,
-            scratch_conversation_id: None,
+            role: None,
+            conversation_id: None,
             allow_vm_mount: false,
         }
     }
@@ -64,7 +70,8 @@ impl<'a> MarkdownFileScope<'a> {
             project_id,
             project_root,
             worktree_id,
-            scratch_conversation_id: None,
+            role: None,
+            conversation_id: None,
             allow_vm_mount: true,
         }
     }
@@ -75,7 +82,8 @@ impl<'a> MarkdownFileScope<'a> {
             project_id: "",
             project_root: scratch_root,
             worktree_id: None,
-            scratch_conversation_id: Some(conversation_id),
+            role: Some(ChatSurfaceRole::ScratchSession),
+            conversation_id: Some(conversation_id),
             allow_vm_mount: true,
         }
     }
@@ -93,9 +101,14 @@ impl<'a> MarkdownFileScope<'a> {
                 Some(conv_id) => Self::scratch(conv_id, project_root),
                 None => Self::none(),
             },
-            ChatSurfaceRole::Manager | ChatSurfaceRole::CodingSession => {
-                Self::chat(project_id, project_root, worktree_id)
-            }
+            ChatSurfaceRole::Manager | ChatSurfaceRole::CodingSession => Self {
+                project_id,
+                project_root,
+                worktree_id,
+                role: Some(role),
+                conversation_id,
+                allow_vm_mount: true,
+            },
         }
     }
 }
@@ -272,8 +285,10 @@ fn resolve_project_file_path(
         return None;
     }
     if path_part.starts_with('/') {
-        let rel = strip_project_root(path_part, scope)?;
-        return format_project_href(scope, &rel, fragment);
+        if let Some(rel) = strip_project_root(path_part, scope) {
+            return format_project_href(scope, &rel, fragment);
+        }
+        return resolve_conversation_attachment_href(path_part, fragment, scope);
     }
     if path_part.contains("://") || path_part.contains(':') {
         return None;
@@ -825,8 +840,7 @@ fn resolve_safe_href(raw: &str, scope: MarkdownFileScope<'_>) -> Option<String> 
         return match target {
             LinkTarget::ExternalUrl(url) => Some(url),
             LinkTarget::LocalFile { path, fragment } => {
-                let rel = strip_project_root(&path, scope)?;
-                format_project_href(scope, &rel, fragment.as_deref())
+                resolve_project_file_path(&path, fragment.as_deref(), scope)
             }
         };
     }
@@ -883,6 +897,54 @@ fn strip_project_root(absolute_path: &str, scope: MarkdownFileScope<'_>) -> Opti
     None
 }
 
+fn resolve_conversation_attachment_href(
+    absolute_path: &str,
+    fragment: Option<&str>,
+    scope: MarkdownFileScope<'_>,
+) -> Option<String> {
+    let role = scope.role?;
+    let cid = scope.conversation_id.filter(|&id| id > 0)?;
+    if !absolute_path.starts_with('/')
+        || absolute_path.contains('\\')
+        || absolute_path.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for segment in absolute_path.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        segments.push(segment);
+    }
+    if segments.len() < 4 {
+        return None;
+    }
+    let tail = &segments[segments.len() - 4..];
+    let expected_conv = format!("conv-{cid}");
+    if tail[0] != "manager-workspaces" || tail[1] != expected_conv || tail[2] != "attachments" {
+        return None;
+    }
+    let filename = tail[3];
+    if filename.is_empty() || filename == "." || filename == ".." {
+        return None;
+    }
+    let project_id = (!scope.project_id.is_empty()).then_some(scope.project_id);
+    let base = chat_conversation_attachments_base_url(role, project_id, cid);
+    if base.is_empty() {
+        return None;
+    }
+    let encoded = encode_path_segment(filename);
+    let url = format!("{base}/{encoded}");
+    Some(match fragment {
+        Some(frag) => format!("{url}#{frag}"),
+        None => url,
+    })
+}
+
 fn format_project_href(
     scope: MarkdownFileScope<'_>,
     relative_path: &str,
@@ -891,7 +953,8 @@ fn format_project_href(
     if relative_path.is_empty() {
         return None;
     }
-    let base = if let Some(conv_id) = scope.scratch_conversation_id {
+    let base = if matches!(scope.role, Some(ChatSurfaceRole::ScratchSession)) {
+        let conv_id = scope.conversation_id?;
         scratch_file_url(conv_id, relative_path)
     } else if !scope.project_id.is_empty() {
         match scope.worktree_id.filter(|id| !id.is_empty()) {

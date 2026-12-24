@@ -433,11 +433,7 @@ impl SubagentFixture {
             bus: &self.bus,
             schedule_notify: &self.schedule_notify,
             subagents: &self.runtime.subagents,
-            claim_runtime: crate::task_claims::ClaimLivenessRuntime::Live {
-                store: &self.store,
-                manager_vms: None,
-                daemon: None,
-            },
+            claim_runtime: crate::mcp_tools::test_claim_runtime(&self.store),
         }
     }
 

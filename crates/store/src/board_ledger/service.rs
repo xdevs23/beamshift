@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use beamshift_core::access::AccessLinkId;
 use beamshift_core::board::{
-    BoardStore, Milestone, MilestoneDependency, MilestoneDependencyId, MilestoneId, MilestonePatch,
-    NewMilestone, NewMilestoneDependency, NewTask, NewTaskRelation, ProjectBoard,
+    BoardStore, FieldPatch, Milestone, MilestoneDependency, MilestoneDependencyId, MilestoneId,
+    MilestonePatch, NewMilestone, NewMilestoneDependency, NewTask, NewTaskRelation, ProjectBoard,
     SnippetWriteGuard, Task, TaskId, TaskPatch, TaskRelation, TaskRelationId, TaskWriteGuard,
 };
 use beamshift_core::board_comment::{
@@ -717,6 +717,13 @@ impl BoardStore for SqliteStore {
                     });
                 }
                 let mut working = cache.checkout_mutable_in_tx(tx, &guard.project_id)?;
+                crate::task_claims::ensure_actor_not_revoked_in_tx(
+                    tx,
+                    working.fold(),
+                    &guard.project_id,
+                    &guard.actor,
+                    &[task_id],
+                )?;
                 drop(
                     validate_draft_write_guarded(working.fold(), task_id, &guard)
                         .map_err(map_board_rule_error)?,
@@ -926,6 +933,15 @@ impl BoardStore for SqliteStore {
             move |tx| {
                 let project_id = resolve_guarded_task_project(tx, task_id, guard.as_ref())?;
                 let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                if let Some(active_guard) = guard.as_ref() {
+                    crate::task_claims::ensure_actor_not_revoked_in_tx(
+                        tx,
+                        working.fold(),
+                        &project_id,
+                        &active_guard.actor,
+                        &[task_id],
+                    )?;
+                }
                 drop(
                     validate_comment_write(
                         working.fold(),
@@ -1069,6 +1085,15 @@ impl BoardStore for SqliteStore {
             move |tx| {
                 let project_id = resolve_guarded_task_project(tx, task_id, guard.as_ref())?;
                 let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                if let Some(active_guard) = guard.as_ref() {
+                    crate::task_claims::ensure_actor_not_revoked_in_tx(
+                        tx,
+                        working.fold(),
+                        &project_id,
+                        &active_guard.actor,
+                        &[task_id],
+                    )?;
+                }
                 drop(
                     validate_task_writable(working.fold(), task_id, guard.as_ref())
                         .map_err(map_board_rule_error)?,
@@ -1301,8 +1326,20 @@ impl SqliteStore {
                     drop(lookup_access_link_label_in_tx(tx, link_id)?);
                 }
                 let mut working = cache.checkout_mutable_in_tx(tx, &input.project_id)?;
-                let _resolved = validate_new_task(working.fold(), &input, guard.as_ref())
-                    .map_err(map_board_rule_error)?;
+                if let Some(active_guard) = guard.as_ref()
+                    && let Some(parent_id) = input.parent_task_id
+                {
+                    crate::task_claims::ensure_actor_not_revoked_in_tx(
+                        tx,
+                        working.fold(),
+                        &input.project_id,
+                        &active_guard.actor,
+                        &[parent_id],
+                    )?;
+                }
+                let _: beamshift_core::board_ledger::ResolvedNewTask =
+                    validate_new_task(working.fold(), &input, guard.as_ref())
+                        .map_err(map_board_rule_error)?;
                 let task_id = TaskId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::Task)?);
                 let facts =
                     plan_create_task(working.fold(), task_id, &input, guard.as_ref(), &actor)
@@ -1341,9 +1378,33 @@ impl SqliteStore {
             move |tx| {
                 let project_id = resolve_guarded_task_project(tx, id, guard.as_ref())?;
                 let fold = cache.sync_fold_in_tx(tx, &project_id)?;
+                if let Some(active_guard) = guard.as_ref() {
+                    let mut check_ids = vec![id];
+                    if let FieldPatch::Set(new_parent_id) = patch.parent_task_id {
+                        check_ids.push(new_parent_id);
+                    }
+                    crate::task_claims::ensure_actor_not_revoked_in_tx(
+                        tx,
+                        &fold,
+                        &project_id,
+                        &active_guard.actor,
+                        &check_ids,
+                    )?;
+                }
                 let existing = fold
                     .visible_task(id)
                     .ok_or(StoreError::TaskNotFound { id: id.as_i64() })?;
+                if let FieldPatch::Set(new_parent_id) = patch.parent_task_id
+                    && existing.parent_task_id != Some(new_parent_id)
+                {
+                    crate::task_claims::check_reparent_claim_conflict_in_tx(
+                        tx,
+                        &fold,
+                        &project_id,
+                        id,
+                        new_parent_id,
+                    )?;
+                }
                 let facts = plan_update_task(&fold, id, &patch, guard.as_ref())
                     .map_err(map_board_rule_error)?;
                 if facts.is_empty() {
@@ -1406,6 +1467,15 @@ impl SqliteStore {
                 }
                 ensure_project_exists(tx, &input.project_id)?;
                 let mut working = cache.checkout_mutable_in_tx(tx, &input.project_id)?;
+                if let Some(active_guard) = guard.as_ref() {
+                    crate::task_claims::ensure_actor_not_revoked_in_tx(
+                        tx,
+                        working.fold(),
+                        &input.project_id,
+                        &active_guard.actor,
+                        &[input.from_task_id, input.to_task_id],
+                    )?;
+                }
                 let relation_id = TaskRelationId::new(allocate_entity_id_in_tx(
                     tx,
                     BoardEntityKind::TaskRelation,
@@ -1457,6 +1527,15 @@ impl SqliteStore {
                 else {
                     return Ok(None);
                 };
+                if let Some(active_guard) = guard.as_ref() {
+                    crate::task_claims::ensure_actor_not_revoked_in_tx(
+                        tx,
+                        &fold,
+                        &project_id,
+                        &active_guard.actor,
+                        &[removed.from_task_id, removed.to_task_id],
+                    )?;
+                }
                 let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
                 append_facts_in_tx(tx, &mut working, actor, now, facts)?;
                 Ok(Some((removed, project_id, working)))
@@ -1493,6 +1572,15 @@ impl SqliteStore {
                     guard.as_ref().map(|active| &active.write),
                 )?;
                 let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                if let Some(active_guard) = guard.as_ref() {
+                    crate::task_claims::ensure_actor_not_revoked_in_tx(
+                        tx,
+                        working.fold(),
+                        &project_id,
+                        &active_guard.write.actor,
+                        &[task_id],
+                    )?;
+                }
                 drop(
                     validate_snippet_write(working.fold(), task_id, guard.as_ref())
                         .map_err(map_board_rule_error)?,
@@ -1557,6 +1645,15 @@ impl SqliteStore {
                 let Some(existing) = fold.visible_task_snippet(id) else {
                     return Ok(None);
                 };
+                if let Some(active_guard) = guard.as_ref() {
+                    crate::task_claims::ensure_actor_not_revoked_in_tx(
+                        tx,
+                        &fold,
+                        &project_id,
+                        &active_guard.write.actor,
+                        &[existing.task_id],
+                    )?;
+                }
                 match validate_snippet_write(&fold, existing.task_id, guard.as_ref()) {
                     Ok(_) => {}
                     Err(BoardRuleError::TaskNotFound { .. }) if guard.is_some() => return Ok(None),
@@ -1598,6 +1695,15 @@ impl SqliteStore {
             move |tx| {
                 let project_id = resolve_guarded_task_project(tx, task_id, guard.as_ref())?;
                 let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
+                if let Some(active_guard) = guard.as_ref() {
+                    crate::task_claims::ensure_actor_not_revoked_in_tx(
+                        tx,
+                        working.fold(),
+                        &project_id,
+                        &active_guard.actor,
+                        &[task_id],
+                    )?;
+                }
                 drop(
                     validate_task_writable(working.fold(), task_id, guard.as_ref())
                         .map_err(map_board_rule_error)?,

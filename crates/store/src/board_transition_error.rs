@@ -85,17 +85,13 @@ impl fmt::Display for BoardTransitionError {
                 task_id,
                 parent_task_id,
                 parent_status,
-            } => {
-                let direction = match parent_status {
-                    TaskStatus::InReview | TaskStatus::Done => "back to",
-                    TaskStatus::Recorded | TaskStatus::Ready | TaskStatus::InProgress => "to",
-                };
-                write!(
-                    formatter,
-                    "Cannot change sub-task #{task_id} status while parent task #{parent_task_id} is {}. Move the parent task {direction} {in_progress} first.",
-                    parent_status.display_label()
-                )
-            }
+            } => fmt_subtask_move_requires_parent(
+                formatter,
+                *task_id,
+                *parent_task_id,
+                *parent_status,
+                in_progress,
+            ),
             Self::CannotCreateSubtaskUnderParentStatus {
                 parent_task_id,
                 parent_status,
@@ -150,3 +146,30 @@ impl fmt::Display for BoardTransitionError {
 }
 
 impl Error for BoardTransitionError {}
+
+fn fmt_subtask_move_requires_parent(
+    formatter: &mut fmt::Formatter<'_>,
+    task_id: TaskId,
+    parent_task_id: TaskId,
+    parent_status: TaskStatus,
+    in_progress: &str,
+) -> fmt::Result {
+    match parent_status {
+        TaskStatus::Recorded => write!(
+            formatter,
+            "Cannot change sub-task #{task_id} status while parent task #{parent_task_id} is {}. Move the parent task to {} or {in_progress} first.",
+            parent_status.display_label(),
+            TaskStatus::Ready.display_label(),
+        ),
+        TaskStatus::InReview | TaskStatus::Done => write!(
+            formatter,
+            "Cannot change sub-task #{task_id} status while parent task #{parent_task_id} is {}. Move the parent task back to {in_progress} first.",
+            parent_status.display_label(),
+        ),
+        TaskStatus::Ready | TaskStatus::InProgress => write!(
+            formatter,
+            "Cannot change sub-task #{task_id} status while parent task #{parent_task_id} is {}. Move the parent task to {in_progress} first.",
+            parent_status.display_label(),
+        ),
+    }
+}

@@ -291,11 +291,7 @@ async fn invoke_tool(
         bus: &bus,
         schedule_notify: &schedule_notify,
         subagents: &runtime.subagents,
-        claim_runtime: crate::task_claims::ClaimLivenessRuntime::Live {
-            store,
-            manager_vms: None,
-            daemon: None,
-        },
+        claim_runtime: super::test_claim_runtime(store),
     };
     let outcome = match call_tool(&ctx, actor, tool.as_str(), Some(arguments)).await {
         ToolInvocation::Result(result) => Ok(result),

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    MilestoneRecord, PatchField, TaskClaimDto, TaskRecord, UpdateMilestoneRequest,
-    UpdateTaskRequest,
+    ClaimJumpTargetWire, MilestoneRecord, PatchField, TaskClaimDto, TaskRecord,
+    UpdateMilestoneRequest, UpdateTaskRequest,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -307,8 +307,7 @@ fn ActiveTaskClaimCard(
         isolation_mode,
         canonical_path,
         owner_label,
-        owner_conversation_id,
-        owner_tab_id,
+        jump_target,
         owner_alive,
         ..
     } = active;
@@ -324,7 +323,7 @@ fn ActiveTaskClaimCard(
         "bg-warn-bg text-warn"
     };
     let status_label = if owner_alive { "Live" } else { "Stopped" };
-    let can_jump = owner_conversation_id.is_some() || owner_tab_id.is_some();
+    let known_jump = jump_target.filter(|target| !matches!(target, ClaimJumpTargetWire::Unknown));
     let mode_label = isolation_mode.display_label();
     let owner_jump_label = owner_label.clone();
 
@@ -346,15 +345,14 @@ fn ActiveTaskClaimCard(
                 </span>
             </div>
             <div class="flex items-center justify-between gap-2 min-w-0 flex-wrap">
-                {if can_jump {
-                    let jump_tab = owner_tab_id.clone();
+                {if let Some(target) = known_jump {
                     view! {
                         <button
                             type="button"
                             class=format!("{BTN} !min-h-7 !px-2.5 !text-[12.2px] !gap-1.5 max-w-full")
                             title=format!("Open {owner_jump_label}")
                             on:click=move |_| {
-                                ctx.open_claim_session(owner_conversation_id, jump_tab.clone());
+                                ctx.open_claim_session(target.clone());
                             }
                         >
                             <span class="truncate">{owner_label}</span>
@@ -375,7 +373,7 @@ fn ActiveTaskClaimCard(
                         disabled=move || releasing.get()
                         on:click=move |_| on_release.run(())
                     >
-                        <IconClose class="!w-3 h-3" />
+                        <IconClose class="!w-3 !h-3" />
                         <span>{move || if releasing.get() { "Releasing…" } else { "Force release" }}</span>
                     </button>
                 </Show>

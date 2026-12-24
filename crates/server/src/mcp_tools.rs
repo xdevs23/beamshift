@@ -20,7 +20,7 @@ mod tests;
 mod types;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -46,7 +46,9 @@ use beamshift_core::board_evidence::{
 use beamshift_core::board_request::{NewTaskRequest, TaskRequestRejection, TaskRequestStatus};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpSubject};
 use beamshift_core::subagent::MAX_SUBAGENT_DEPTH;
-use beamshift_core::task_claim::{ClaimIsolationModeParseError, TaskClaimRevocation};
+use beamshift_core::task_claim::{
+    ClaimIsolationModeParseError, SubjectLiveness, TaskClaimRevocation,
+};
 use beamshift_core::task_snippet::TaskSnippetRejection;
 use beamshift_store::{LedgerError, ScheduleStoreError, SqliteStore, StoreError, TaskWriteRefusal};
 use serde::de::DeserializeOwned;
@@ -62,7 +64,9 @@ use crate::board_events_api::{
 use crate::bus::ChangeHub;
 use crate::draft_storage::OpenManagedDraftError;
 use crate::subagent_manager::SubagentManager;
-use crate::task_claims::{ClaimLivenessRuntime, ClaimPathError};
+#[cfg(test)]
+use crate::task_claims::LiveClaimLivenessProbe;
+use crate::task_claims::{ClaimPathError, ClaimRuntime};
 
 use media::MAX_MCP_TEXT_BYTES;
 use scope::{index_task_scopes, is_draft_authorized_in_snapshot};
@@ -87,7 +91,7 @@ pub struct McpToolContext<'a> {
     pub bus: &'a ChangeHub,
     pub schedule_notify: &'a Notify,
     pub subagents: &'a Arc<SubagentManager>,
-    pub claim_runtime: ClaimLivenessRuntime<'a>,
+    pub claim_runtime: ClaimRuntime,
 }
 
 pub enum ToolInvocation {
@@ -547,11 +551,25 @@ enum ToolCallError {
     ClaimPath(Box<ClaimPathError>),
     ClaimRevoked(Box<TaskClaimRevocation>),
     TaskNotClaimed(i64),
+    TaskClaimedByAnotherSession {
+        task_id: i64,
+        claimed_task_id: i64,
+        owner_label: String,
+        liveness: SubjectLiveness,
+    },
     ConflictingDraftTargetFilters,
     InvalidDraftMaxBytes,
-    DraftOffsetOutOfRange { offset_bytes: u64, size_bytes: u64 },
-    DraftOffsetNotCharBoundary { offset_bytes: u64 },
-    DraftMaxBytesTooSmall { max_bytes: usize, offset_bytes: u64 },
+    DraftOffsetOutOfRange {
+        offset_bytes: u64,
+        size_bytes: u64,
+    },
+    DraftOffsetNotCharBoundary {
+        offset_bytes: u64,
+    },
+    DraftMaxBytesTooSmall {
+        max_bytes: usize,
+        offset_bytes: u64,
+    },
     Title(BoardTextRejection),
     Description(BoardTextRejection),
     Author(AuthorLabelRejection),
@@ -635,6 +653,7 @@ fn is_unexpected_store_error(err: &StoreError) -> bool {
             | StoreError::TaskNotFound { .. }
             | StoreError::TaskWriteRefused(_)
             | StoreError::TaskClaimConflict(_)
+            | StoreError::TaskClaimRevoked(_)
             | StoreError::TaskClaimNotOwned { .. }
             | StoreError::BoardLink(_)
             | StoreError::BoardTransition(_)
@@ -701,7 +720,8 @@ impl fmt::Display for ToolCallError {
             Self::InvalidClaimIsolationMode(_)
             | Self::ClaimPath(_)
             | Self::ClaimRevoked(_)
-            | Self::TaskNotClaimed(_) => self.format_claim_error(formatter),
+            | Self::TaskNotClaimed(_)
+            | Self::TaskClaimedByAnotherSession { .. } => self.format_claim_error(formatter),
             Self::ConflictingDraftTargetFilters
             | Self::InvalidDraftMaxBytes
             | Self::DraftOffsetOutOfRange { .. }
@@ -725,6 +745,28 @@ impl fmt::Display for ToolCallError {
             ),
             Self::Schedule(err) => err.fmt(formatter),
             Self::Subagent(err) => err.fmt(formatter),
+            Self::NoFieldsToUpdate
+            | Self::ReplyRequiresParentComment
+            | Self::TrackNotAllowedForCreate(_)
+            | Self::CreateStatusNotAllowed(_)
+            | Self::TargetStatusNotAllowed(_)
+            | Self::TaskNotFound
+            | Self::MilestoneNotFound
+            | Self::DraftNotFound
+            | Self::AttachmentNotFound
+            | Self::AttachmentIo(_)
+            | Self::RelationNotFound
+            | Self::SnippetNotFound
+            | Self::Store(_)
+            | Self::StorageJoin(_)
+            | Self::SerializeOutput(_) => self.format_policy_or_store_error(formatter),
+        }
+    }
+}
+
+impl ToolCallError {
+    fn format_policy_or_store_error(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::NoFieldsToUpdate => formatter.write_str("No fields specified to update."),
             Self::ReplyRequiresParentComment => formatter.write_str(
                 "Your session may only reply to existing comments (provide parent_comment_id).",
@@ -751,11 +793,9 @@ impl fmt::Display for ToolCallError {
             Self::Store(err) => format_store_error(err, formatter),
             Self::StorageJoin(_) => formatter.write_str("Storage task failed."),
             Self::SerializeOutput(_) => formatter.write_str("Failed to format tool output."),
+            _ => Ok(()),
         }
     }
-}
-
-impl ToolCallError {
     fn format_claim_error(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidClaimIsolationMode(err) => format_allowed_values(
@@ -772,6 +812,29 @@ impl ToolCallError {
             }
             Self::TaskNotClaimed(id) => {
                 write!(formatter, "Task #{id} does not have an active claim.")
+            }
+            Self::TaskClaimedByAnotherSession {
+                task_id,
+                claimed_task_id,
+                owner_label,
+                liveness,
+            } => {
+                let state_note = match liveness {
+                    SubjectLiveness::Alive => "still running",
+                    SubjectLiveness::Unknown => "liveness could not be verified",
+                    SubjectLiveness::Dead => "stopped",
+                };
+                if task_id == claimed_task_id {
+                    write!(
+                        formatter,
+                        "Cannot modify task #{task_id}: it is actively claimed by {owner_label} ({state_note}). Coordinate with that session or wait until it stops or releases the claim."
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "Cannot modify task #{task_id}: sub-task #{claimed_task_id} is actively claimed by {owner_label} ({state_note}). Coordinate with that session or wait until it stops or releases the claim."
+                    )
+                }
             }
             _ => Ok(()),
         }
@@ -880,7 +943,8 @@ impl Error for ToolCallError {
             | Self::RelationNotFound
             | Self::SnippetNotFound
             | Self::ClaimRevoked(_)
-            | Self::TaskNotClaimed(_) => None,
+            | Self::TaskNotClaimed(_)
+            | Self::TaskClaimedByAnotherSession { .. } => None,
         }
     }
 }
@@ -917,6 +981,9 @@ fn format_store_error(err: &StoreError, formatter: &mut fmt::Formatter<'_>) -> f
             "Your session is not allowed to move task #{id} from '{from}' to '{to}'."
         ),
         StoreError::TaskClaimConflict(conflict) => fmt::Display::fmt(conflict, formatter),
+        StoreError::TaskClaimRevoked(rev) => {
+            formatter.write_str(&claims::format_revocation_stop_message(rev))
+        }
         StoreError::TaskClaimNotOwned {
             task_id,
             owner_label,
@@ -987,11 +1054,11 @@ async fn dispatch_board_tool(
 ) -> Result<CallToolResult, ToolCallError> {
     match tool {
         BoardTool::GetOverview => {
-            handle_get_overview_with_liveness(ctx.claim_runtime, principal, arguments).await
+            handle_get_overview_with_liveness(&ctx.claim_runtime, principal, arguments).await
         }
         BoardTool::GetChanges => handle_get_changes(ctx.store, principal, arguments).await,
         BoardTool::GetTask => {
-            handle_get_task_with_liveness(ctx.claim_runtime, principal, arguments).await
+            handle_get_task_with_liveness(&ctx.claim_runtime, principal, arguments).await
         }
         BoardTool::GetAttachment => {
             get_attachment::handle_get_attachment(ctx.store, ctx.data_dir, principal, arguments)
@@ -1002,8 +1069,12 @@ async fn dispatch_board_tool(
             drafts::handle_get_draft(ctx.store, ctx.data_dir, principal, arguments).await
         }
         BoardTool::CreateTask => handle_create_task(ctx.store, principal, arguments).await,
-        BoardTool::UpdateTask => handle_update_task(ctx.store, principal, arguments).await,
-        BoardTool::MoveTaskStatus => handle_move_task_status(ctx.store, principal, arguments).await,
+        BoardTool::UpdateTask => {
+            handle_update_task_with_liveness(&ctx.claim_runtime, principal, arguments).await
+        }
+        BoardTool::MoveTaskStatus => {
+            handle_move_task_status_with_liveness(&ctx.claim_runtime, principal, arguments).await
+        }
         BoardTool::AddComment => handle_add_comment(ctx.store, principal, arguments).await,
         BoardTool::AddEvidence => handle_add_evidence(ctx.store, principal, arguments).await,
         BoardTool::CreateRequest => handle_create_request(ctx.store, principal, arguments).await,
@@ -1080,25 +1151,32 @@ async fn dispatch_board_tool(
 }
 
 #[cfg(test)]
+pub(crate) fn test_claim_runtime(store: &Arc<SqliteStore>) -> ClaimRuntime {
+    ClaimRuntime::with_probe(
+        Arc::clone(store),
+        Arc::new(LiveClaimLivenessProbe {
+            store: Arc::clone(store),
+            manager_vms: None,
+            daemon: None,
+            mcp_auth: None,
+        }),
+        None,
+        None,
+    )
+}
+
+#[cfg(test)]
 async fn handle_get_overview(
     store: &Arc<SqliteStore>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
-    handle_get_overview_with_liveness(
-        ClaimLivenessRuntime::Live {
-            store,
-            manager_vms: None,
-            daemon: None,
-        },
-        principal,
-        arguments,
-    )
-    .await
+    let runtime = test_claim_runtime(store);
+    handle_get_overview_with_liveness(&runtime, principal, arguments).await
 }
 
 async fn handle_get_overview_with_liveness(
-    claim_runtime: ClaimLivenessRuntime<'_>,
+    claim_runtime: &ClaimRuntime,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -1117,8 +1195,6 @@ async fn handle_get_overview_with_liveness(
     let store = Arc::clone(claim_runtime.store());
     let project_id = principal.project_id.clone();
     let board = run_store(move || store.load_board(&project_id)).await?;
-    let mut claims_by_task =
-        claims::load_project_claim_outputs(claim_runtime, &principal.project_id).await?;
     let latest_cursor = board.latest_cursor;
     let keys = compute_task_keys(&board.tasks);
     let (counts, milestone_draft_counts) = compute_board_counts(&board, principal);
@@ -1134,7 +1210,7 @@ async fn handle_get_overview_with_liveness(
             MilestoneOutput::from_milestone(milestone, Some(draft_count))
         })
         .collect();
-    let tasks = board
+    let filtered_tasks: Vec<&Task> = board
         .tasks
         .iter()
         .filter(|task| status_filter.is_none_or(|wanted| task.status == wanted))
@@ -1145,6 +1221,16 @@ async fn handle_get_overview_with_liveness(
         })
         .filter(|task| task_type_filter.is_none_or(|wanted| task.task_type == wanted))
         .filter(|task| milestone_filter.is_none_or(|wanted| task.milestone_id == Some(wanted)))
+        .collect();
+    let visible_task_ids: HashSet<TaskId> = filtered_tasks.iter().map(|task| task.id).collect();
+    let mut claims_by_task = claims::load_claim_outputs_for_tasks(
+        claim_runtime,
+        &principal.project_id,
+        Some(&visible_task_ids),
+    )
+    .await?;
+    let tasks = filtered_tasks
+        .into_iter()
         .map(|task| {
             let count = counts.get(&task.id).copied().unwrap_or_default();
             OverviewTaskOutput {
@@ -1209,7 +1295,7 @@ async fn handle_get_changes(
     })
     .await?;
     let revocations =
-        claims::load_pending_revocation_outputs(store, principal, filter_task_id).await?;
+        claims::consume_pending_revocation_outputs(store, principal, filter_task_id).await?;
 
     encode_json_result(&BoardChangesOutput::from_page(&page, revocations))
 }
@@ -1257,20 +1343,23 @@ async fn handle_get_task(
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
-    handle_get_task_with_liveness(
-        ClaimLivenessRuntime::Live {
-            store,
-            manager_vms: None,
-            daemon: None,
-        },
-        principal,
-        arguments,
-    )
-    .await
+    let runtime = test_claim_runtime(store);
+    handle_get_task_with_liveness(&runtime, principal, arguments).await
+}
+
+fn collect_task_and_subtask_ids(board: &ProjectBoard, task_id: TaskId) -> HashSet<TaskId> {
+    let mut ids = HashSet::new();
+    ids.extend([task_id]);
+    for candidate in &board.tasks {
+        if candidate.parent_task_id == Some(task_id) {
+            ids.extend([candidate.id]);
+        }
+    }
+    ids
 }
 
 async fn handle_get_task_with_liveness(
-    claim_runtime: ClaimLivenessRuntime<'_>,
+    claim_runtime: &ClaimRuntime,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -1281,17 +1370,23 @@ async fn handle_get_task_with_liveness(
     let store = Arc::clone(claim_runtime.store());
     let project_id = principal.project_id.clone();
     let board = run_store(move || store.load_board(&project_id)).await?;
-    let mut claims_by_task =
-        claims::load_project_claim_outputs(claim_runtime, &principal.project_id).await?;
-    let revocations =
-        claims::load_pending_revocation_outputs(claim_runtime.store(), principal, Some(task_id))
-            .await?;
     let keys = compute_task_keys(&board.tasks);
     let task = board
         .tasks
         .iter()
         .find(|candidate| candidate.id == task_id)
         .ok_or(ToolCallError::TaskNotFound)?;
+
+    let relevant_ids = collect_task_and_subtask_ids(&board, task_id);
+    let mut claims_by_task = claims::load_claim_outputs_for_tasks(
+        claim_runtime,
+        &principal.project_id,
+        Some(&relevant_ids),
+    )
+    .await?;
+    let revocations =
+        claims::load_pending_revocation_outputs(claim_runtime.store(), principal, Some(task_id))
+            .await?;
 
     let subtasks = board
         .tasks
@@ -1318,7 +1413,7 @@ async fn handle_get_task_with_liveness(
             board
                 .comments
                 .iter()
-                .filter(|comment| comment.task_id == task_id)
+                .filter(|c| c.task_id == task_id)
                 .map(CommentOutput::from)
                 .collect()
         });
@@ -1430,8 +1525,18 @@ async fn handle_create_task(
     encode_json_result(&TaskMutationOutput::from_task(&created))
 }
 
+#[cfg(test)]
 async fn handle_update_task(
     store: &Arc<SqliteStore>,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    let runtime = test_claim_runtime(store);
+    handle_update_task_with_liveness(&runtime, principal, arguments).await
+}
+
+async fn handle_update_task_with_liveness(
+    claim_runtime: &ClaimRuntime,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -1477,7 +1582,15 @@ async fn handle_update_task(
     let task_type = args.task_type.as_deref().map(parse_task_type).transpose()?;
 
     let task_id = TaskId::new(args.task_id);
-    claims::ensure_not_revoked(store, principal, task_id).await?;
+    claims::ensure_no_live_foreign_claim(
+        claim_runtime,
+        principal,
+        task_id,
+        status,
+        track.is_some(),
+        args.parent_task_id.is_changed(),
+    )
+    .await?;
     let guard = principal.task_write_guard(status.is_some() || args.parent_task_id.is_changed());
     let patch = TaskPatch {
         title,
@@ -1488,14 +1601,24 @@ async fn handle_update_task(
         milestone_id: args.milestone_id.into_field_patch(MilestoneId::new),
         parent_task_id: args.parent_task_id.into_field_patch(TaskId::new),
     };
-    let store = Arc::clone(store);
+    let store = Arc::clone(claim_runtime.store());
     let updated = run_store(move || store.update_task(task_id, &patch, Some(&guard))).await?;
 
     encode_json_result(&TaskMutationOutput::from_task(&updated))
 }
 
+#[cfg(test)]
 async fn handle_move_task_status(
     store: &Arc<SqliteStore>,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    let runtime = test_claim_runtime(store);
+    handle_move_task_status_with_liveness(&runtime, principal, arguments).await
+}
+
+async fn handle_move_task_status_with_liveness(
+    claim_runtime: &ClaimRuntime,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -1507,13 +1630,21 @@ async fn handle_move_task_status(
     }
 
     let task_id = TaskId::new(args.task_id);
-    claims::ensure_not_revoked(store, principal, task_id).await?;
+    claims::ensure_no_live_foreign_claim(
+        claim_runtime,
+        principal,
+        task_id,
+        Some(status),
+        false,
+        false,
+    )
+    .await?;
     let guard = principal.task_write_guard(true);
     let patch = TaskPatch {
         status: Some(status),
         ..TaskPatch::default()
     };
-    let store = Arc::clone(store);
+    let store = Arc::clone(claim_runtime.store());
     let updated = run_store(move || store.update_task(task_id, &patch, Some(&guard))).await?;
 
     encode_json_result(&TaskMutationOutput::from_task(&updated))
@@ -1540,7 +1671,6 @@ async fn handle_add_comment(
     )
     .map_err(ToolCallError::Comment)?;
     let task_id = TaskId::new(args.task_id);
-    claims::ensure_not_revoked(store, principal, task_id).await?;
     let guard = principal.task_write_guard(false);
     let store = Arc::clone(store);
     let created =
@@ -1571,7 +1701,6 @@ async fn handle_add_evidence(
     )
     .map_err(ToolCallError::Evidence)?;
     let task_id = TaskId::new(args.task_id);
-    claims::ensure_not_revoked(store, principal, task_id).await?;
     let guard = principal.task_write_guard(false);
     let store = Arc::clone(store);
     let created =

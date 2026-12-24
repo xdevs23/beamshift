@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use crate::access::AccessLinkId;
 use crate::board::{
@@ -294,6 +294,7 @@ pub struct BoardFold {
     project_id: ProjectId,
     latest_row_id: BoardRowId,
     pub(crate) subtask_counters: BTreeMap<TaskId, u32>,
+    pub(crate) active_subtask_counts: BTreeMap<TaskId, usize>,
     pub(crate) tasks: BTreeMap<TaskId, RawTaskState>,
     pub(crate) milestones: BTreeMap<MilestoneId, RawMilestoneState>,
     pub(crate) task_relations: BTreeMap<TaskRelationId, RawTaskRelationState>,
@@ -312,6 +313,7 @@ impl BoardFold {
             project_id,
             latest_row_id: BoardRowId::ZERO,
             subtask_counters: BTreeMap::new(),
+            active_subtask_counts: BTreeMap::new(),
             tasks: BTreeMap::new(),
             milestones: BTreeMap::new(),
             task_relations: BTreeMap::new(),
@@ -563,12 +565,42 @@ impl BoardFold {
             .or_insert_with(|| RawTaskState::new(task_id, created_at))
     }
 
+    fn task_active_subtask_parent(task: &RawTaskState) -> Option<TaskId> {
+        if !task.deleted && task.stored_status.is_some() {
+            task.parent_task_id
+        } else {
+            None
+        }
+    }
+
+    fn update_active_subtask_parent(&mut self, before: Option<TaskId>, after: Option<TaskId>) {
+        if before == after {
+            return;
+        }
+        if let Some(old_parent) = before
+            && let Entry::Occupied(mut entry) = self.active_subtask_counts.entry(old_parent)
+        {
+            if *entry.get() <= 1 {
+                let _: usize = entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+        if let Some(new_parent) = after {
+            *self.active_subtask_counts.entry(new_parent).or_insert(0) += 1;
+        }
+    }
+
     fn apply_task_parent_fact(
         &mut self,
         created_at: i64,
         task_id: TaskId,
         parent_task_id: Option<TaskId>,
     ) -> Result<(), BoardLedgerFoldError> {
+        let before = self
+            .tasks
+            .get(&task_id)
+            .and_then(Self::task_active_subtask_parent);
         let current_parent = self
             .tasks
             .get(&task_id)
@@ -595,6 +627,8 @@ impl BoardFold {
         task.parent_task_id = parent_task_id;
         task.subtask_number = next_subtask_number;
         task.updated_at = created_at;
+        let after = Self::task_active_subtask_parent(task);
+        self.update_active_subtask_parent(before, after);
         Ok(())
     }
 
@@ -618,9 +652,15 @@ impl BoardFold {
                 task.updated_at = created_at;
             }
             BoardFact::TaskStoredStatus { task_id, status } => {
+                let before = self
+                    .tasks
+                    .get(task_id)
+                    .and_then(Self::task_active_subtask_parent);
                 let task = self.task_entry_mut(*task_id, created_at);
                 task.stored_status = *status;
                 task.updated_at = created_at;
+                let after = Self::task_active_subtask_parent(task);
+                self.update_active_subtask_parent(before, after);
             }
             BoardFact::TaskParent {
                 task_id,
@@ -655,9 +695,15 @@ impl BoardFold {
                 task.updated_at = created_at;
             }
             BoardFact::TaskDeleted { task_id, deleted } => {
+                let before = self
+                    .tasks
+                    .get(task_id)
+                    .and_then(Self::task_active_subtask_parent);
                 let task = self.task_entry_mut(*task_id, created_at);
                 task.deleted = *deleted;
                 task.updated_at = created_at;
+                let after = Self::task_active_subtask_parent(task);
+                self.update_active_subtask_parent(before, after);
             }
             _ => {}
         }
@@ -1275,11 +1321,7 @@ impl BoardFold {
                 is_paused_by_parent(raw.stored_status, Some(parent_stored)),
             )
         } else {
-            let has_active_subtask_status = self.tasks.values().any(|child| {
-                child.parent_task_id == Some(raw.id)
-                    && !child.deleted
-                    && child.stored_status.is_some()
-            });
+            let has_active_subtask_status = self.active_subtask_counts.contains_key(&raw.id);
             (
                 derive_parent_effective_status(raw.stored_status, has_active_subtask_status),
                 false,

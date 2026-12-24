@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::mcp_tools::{self, McpToolContext, ToolDefinition, ToolInvocation};
 use crate::routes::ServerContext;
-use crate::task_claims::ClaimLivenessRuntime;
+use crate::task_claims::ClaimRuntime;
 
 const JSONRPC_VERSION: &str = "2.0";
 const PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -24,32 +24,31 @@ Beamshift Board Workflow Guide
 
 Statuses: recorded, ready, in_progress, in_review, done. Task types: bug, feature, todo (default), chore, research (independent per task and subtask).
 
-Subtask status derivation:
+Subtask & parent status derivation:
 - Every task payload returns its effective `status`, its backing `stored_status`, and `paused_by_parent`.
-- Top-level tasks derive `status` from `stored_status` (`null` derives to `recorded`, e.g. after promoting an untouched subtask).
+- Top-level tasks derive `status` from `stored_status` (`null` derives to `recorded`, e.g. after promoting an untouched subtask); a stored-`ready` parent automatically displays as `in_progress` once any subtask has work (`stored_status != null`).
 - Subtasks start with `stored_status: null` (inheriting from their parent) and never store `recorded` or `ready`.
 - While a parent is `recorded`, every subtask has effective `status: recorded`; any prior `stored_status` (`in_progress`, `in_review`, `done`) is preserved untouched with `paused_by_parent: true`.
-- While a parent is `ready`, every subtask has effective `status: ready`.
-- While a parent is `in_progress`, subtasks with `stored_status: null` have effective `status: ready`; subtasks with stored work resume their stored status.
+- While a parent is `ready` or `in_progress`, subtasks with `stored_status: null` have effective `status: ready`; subtasks with stored work resume their stored status.
 
 Transition rules:
-- Create subtasks under parents in `recorded`, `ready`, or `in_progress` (omit `status` and `track` so they inherit from the parent).
-- Subtasks inherit their parent's `track`; change the parent task's `track` instead.
-- Subtasks can only change status (`ready`, `in_progress`, `in_review`, or `done` where permitted) while their parent task is `in_progress`. Moving a subtask back to `ready` clears `stored_status` to `null`.
+- Create subtasks under parents in `recorded`, `ready`, or `in_progress` (omit `status` and `track` so they inherit from the parent). Subtasks inherit their parent's `track`; change the parent task's `track` instead.
+- Subtasks can change status (`ready`, `in_progress`, `in_review`, or `done` where permitted) while their parent task is `ready` or `in_progress`. Moving a subtask back to `ready` clears `stored_status` to `null`.
 - Moving a task out of `recorded` (promoting to `ready`) is user-only and not permitted via MCP. Never set a subtask directly to `recorded`; only the Project Manager (from `ready` or `in_progress`) or the user shelves a parent task.
-- A parent task cannot move to `in_review` or `done` until every subtask is `done`.
-- A parent task with any started or completed subtask (`stored_status != null`) cannot move back to `ready`; keep it `in_progress` or shelve it into `recorded` (Project Manager or user).
+- A parent task cannot move to `in_review` or `done` until every subtask is `done`, and cannot move back to `ready` while any subtask has stored work (`stored_status != null`).
+
+Manual task claiming & isolation:
+- Use `board_claim_task` (`worktree`, `in_tree`, or `read_only`) before working on a manual-track task, and `board_release_claim` when stepping away. Only one active claim per task, no overlapping paths, `in_tree` excludes `worktree`, and either a parent or its subtasks may be claimed.
+- Take over a claim (`force_takeover: true` or `board_force_unclaim_task`) only when the holder's session is stopped. Check `revocations` in `board_get_changes`/`board_get_task`; if forcibly evicted, stop working unless you re-claim.
 
 Role permissions:
 - Top-level tasks move between `ready`, `in_progress`, and `in_review` via MCP; Project Manager may also shelve top-level `ready` or `in_progress` tasks back to `recorded`. Moving out of `recorded` (promoting to `ready`), shelving `in_review` or `done` tasks, and marking top-level tasks `done` are user-only and not permitted via MCP.
-- Subtasks can be marked `done` (or reopened while their parent is `in_progress`) by the Project Manager, manual sessions, and the user, so completed parents can move to `in_review`. Orchestrated agents move subtasks up to `in_review`.
+- Subtasks can be marked `done` (or reopened while their parent is `ready` or `in_progress`) by the Project Manager, manual sessions, and the user, so completed parents can move to `in_review`. Orchestrated agents move subtasks up to `in_review`.
 - Project Manager only: use `board_add_snippet` and `board_delete_snippet` to attach or remove verbatim user quotes on tasks.
 
-Change polling:
-- Use `board_get_changes` with `after_cursor` (from `board_get_overview.latest_cursor` or a prior `next_cursor`) to poll updates; check `status` (`bootstrap`, `up_to_date`, `changes_available`, `filtered_empty`) so empty events are never misread.
-
-Drafts:
-- Use `board_list_drafts` to discover task or milestone drafts and `board_get_draft` to read their contents (`offset_bytes`/`max_bytes` paginate text drafts).";
+Change polling & drafts:
+- Use `board_get_changes` with `after_cursor` (from `board_get_overview.latest_cursor` or a prior `next_cursor`) to poll updates (`status`: `bootstrap`, `up_to_date`, `changes_available`, `filtered_empty`) and claim revocations.
+- Use `board_list_drafts` and `board_get_draft` (`offset_bytes`/`max_bytes` paginate text drafts) to inspect task or milestone drafts.";
 
 const JSONRPC_PARSE_ERROR: i32 = -32700;
 const JSONRPC_INVALID_REQUEST: i32 = -32600;
@@ -228,7 +227,7 @@ pub async fn handle_post(
                 bus: &context.bus,
                 schedule_notify: &context.schedule_notify,
                 subagents: &context.subagents,
-                claim_runtime: ClaimLivenessRuntime::from_context(&context),
+                claim_runtime: ClaimRuntime::from_context(&context),
             };
             match mcp_tools::call_tool(&tool_ctx, &principal, &params.name, params.arguments).await
             {

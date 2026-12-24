@@ -19,6 +19,7 @@ use beamshift_core::project::UnknownProjectSourceKind;
 use beamshift_core::server_draft::UnknownDraftScopeKind;
 use beamshift_core::task_claim::{
     ClaimConflict, ClaimIsolationModeParseError, ClaimRevocationReasonParseError,
+    TaskClaimRevocation,
 };
 use beamshift_core::{HarnessId, InvalidHarnessId};
 
@@ -529,6 +530,7 @@ pub enum StoreError {
     },
     TaskWriteRefused(TaskWriteRefusal),
     TaskClaimConflict(ClaimConflict),
+    TaskClaimRevoked(Box<TaskClaimRevocation>),
     TaskClaimNotOwned {
         task_id: i64,
         owner_label: String,
@@ -627,6 +629,20 @@ impl fmt::Display for StoreError {
             Self::TaskNotFound { id } => write!(f, "task #{id} not found"),
             Self::TaskWriteRefused(err) => err.fmt(f),
             Self::TaskClaimConflict(err) => err.fmt(f),
+            Self::TaskClaimRevoked(rev) => match &rev.new_owner_label {
+                Some(new_owner) => write!(
+                    f,
+                    "STOP: Your claim on task #{} was revoked ({} by {new_owner}). Stop working on this task unless you re-claim it.",
+                    rev.task_id,
+                    rev.reason.describe()
+                ),
+                None => write!(
+                    f,
+                    "STOP: Your claim on task #{} was revoked ({}). Stop working on this task unless you re-claim it.",
+                    rev.task_id,
+                    rev.reason.describe()
+                ),
+            },
             Self::TaskClaimNotOwned {
                 task_id,
                 owner_label,
@@ -861,6 +877,7 @@ impl Error for StoreError {
             | Self::ProjectNotFound { .. }
             | Self::MilestoneNotFound { .. }
             | Self::TaskNotFound { .. }
+            | Self::TaskClaimRevoked(_)
             | Self::TaskClaimNotOwned { .. }
             | Self::DraftNotFound { .. }
             | Self::ParentCommentNotFound { .. }

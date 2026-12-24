@@ -2,11 +2,46 @@
 
 use std::error::Error;
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 
 use crate::board::{Task, TaskId, TaskStatus, TaskTrack};
 use crate::mcp_auth::McpSubject;
 use crate::project::ProjectId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubjectLiveness {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+impl SubjectLiveness {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Alive => "alive",
+            Self::Dead => "dead",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_definitely_dead(self) -> bool {
+        matches!(self, Self::Dead)
+    }
+
+    #[must_use]
+    pub const fn is_alive_or_unknown(self) -> bool {
+        matches!(self, Self::Alive | Self::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedClaimHolder {
+    pub owner_subject: McpSubject,
+    pub claimed_at: i64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClaimIsolationMode {
@@ -98,6 +133,14 @@ impl ClaimRevocationReason {
     }
 
     #[must_use]
+    pub const fn is_forcible_eviction(self) -> bool {
+        matches!(
+            self,
+            Self::TakenOver | Self::ForceReleased | Self::TaskShelved | Self::TaskDeleted
+        )
+    }
+
+    #[must_use]
     pub const fn describe(self) -> &'static str {
         match self {
             Self::TakenOver => "taken over by another session",
@@ -186,6 +229,9 @@ pub enum ClaimConflict {
     TaskAlreadyClaimed {
         existing: Box<TaskClaim>,
     },
+    AlreadyHeldByCaller {
+        existing: Box<TaskClaim>,
+    },
     PathAlreadyClaimed {
         path: String,
         existing: Box<TaskClaim>,
@@ -207,6 +253,17 @@ pub enum ClaimConflict {
     OwnerStillRunning {
         existing: Box<TaskClaim>,
     },
+    OwnerLivenessUnknown {
+        existing: Box<TaskClaim>,
+    },
+    TakeoverHolderChanged {
+        existing: Box<TaskClaim>,
+    },
+    ReparentClaimConflict {
+        task_id: TaskId,
+        parent_task_id: TaskId,
+        existing: Box<TaskClaim>,
+    },
 }
 
 impl ClaimConflict {
@@ -214,12 +271,16 @@ impl ClaimConflict {
     pub fn conflicting_claim(&self) -> Option<&TaskClaim> {
         match self {
             Self::TaskAlreadyClaimed { existing }
+            | Self::AlreadyHeldByCaller { existing }
             | Self::PathAlreadyClaimed { existing, .. }
             | Self::InTreeBlocksWorktree { existing }
             | Self::WorktreeBlocksInTree { existing }
             | Self::ParentTaskClaimed { existing, .. }
             | Self::SubtaskClaimed { existing, .. }
-            | Self::OwnerStillRunning { existing } => Some(existing.as_ref()),
+            | Self::OwnerStillRunning { existing }
+            | Self::OwnerLivenessUnknown { existing }
+            | Self::TakeoverHolderChanged { existing }
+            | Self::ReparentClaimConflict { existing, .. } => Some(existing.as_ref()),
             Self::NotManualTrack { .. }
             | Self::TaskNotClaimable { .. }
             | Self::MissingCanonicalPath { .. }
@@ -235,12 +296,16 @@ impl ClaimConflict {
             Self::MissingCanonicalPath { .. } => "missing_canonical_path",
             Self::UnexpectedCanonicalPath => "unexpected_canonical_path",
             Self::TaskAlreadyClaimed { .. } => "task_already_claimed",
+            Self::AlreadyHeldByCaller { .. } => "already_claimed_by_self",
             Self::PathAlreadyClaimed { .. } => "path_already_claimed",
             Self::InTreeBlocksWorktree { .. } => "in_tree_blocks_worktree",
             Self::WorktreeBlocksInTree { .. } => "worktree_blocks_in_tree",
             Self::ParentTaskClaimed { .. } => "parent_task_claimed",
             Self::SubtaskClaimed { .. } => "subtask_claimed",
             Self::OwnerStillRunning { .. } => "owner_still_running",
+            Self::OwnerLivenessUnknown { .. } => "owner_liveness_unknown",
+            Self::TakeoverHolderChanged { .. } => "takeover_holder_changed",
+            Self::ReparentClaimConflict { .. } => "reparent_claim_conflict",
         }
     }
 }
@@ -281,9 +346,14 @@ impl fmt::Display for ClaimConflict {
                 "Task #{} is already claimed by {} ({}).",
                 existing.task_id, existing.owner_label, existing.isolation_mode
             ),
+            Self::AlreadyHeldByCaller { existing } => write!(
+                formatter,
+                "Your session already holds the active claim on task #{} ({}).",
+                existing.task_id, existing.isolation_mode
+            ),
             Self::PathAlreadyClaimed { path, existing } => write!(
                 formatter,
-                "Working directory '{path}' is already claimed for task #{} by {}.",
+                "Working directory '{path}' overlaps an active claim for task #{} by {}.",
                 existing.task_id, existing.owner_label
             ),
             Self::InTreeBlocksWorktree { existing } => write!(
@@ -317,21 +387,48 @@ impl fmt::Display for ClaimConflict {
                 "Cannot take over task #{} because {} is still running.",
                 existing.task_id, existing.owner_label
             ),
+            Self::OwnerLivenessUnknown { existing } => write!(
+                formatter,
+                "Cannot take over task #{} because liveness of {} could not be verified.",
+                existing.task_id, existing.owner_label
+            ),
+            Self::TakeoverHolderChanged { existing } => write!(
+                formatter,
+                "Cannot complete takeover for task #{} because the active claim holder changed to {}.",
+                existing.task_id, existing.owner_label
+            ),
+            Self::ReparentClaimConflict {
+                task_id,
+                parent_task_id,
+                existing,
+            } => write!(
+                formatter,
+                "Cannot reparent task #{task_id} under parent task #{parent_task_id} while both have active claims (parent claimed by {}).",
+                existing.owner_label
+            ),
         }
     }
 }
 
 impl Error for ClaimConflict {}
 
+#[derive(Debug, Clone)]
+pub struct ClaimConflictCheck<'a> {
+    pub target: &'a Task,
+    pub visible_subtask_ids: &'a [TaskId],
+    pub active_claims: &'a [TaskClaim],
+    pub caller_subject: &'a McpSubject,
+    pub isolation_mode: ClaimIsolationMode,
+    pub canonical_path: Option<&'a str>,
+    pub force_takeover: bool,
+    pub existing_same_task_owner_liveness: Option<SubjectLiveness>,
+    pub expected_holder: Option<&'a ExpectedClaimHolder>,
+}
+
 pub fn evaluate_claim_conflicts(
-    target: &Task,
-    visible_subtask_ids: &[TaskId],
-    active_claims: &[TaskClaim],
-    isolation_mode: ClaimIsolationMode,
-    canonical_path: Option<&str>,
-    force_takeover: bool,
-    existing_same_task_owner_alive: Option<bool>,
+    check: &ClaimConflictCheck<'_>,
 ) -> Result<Option<TaskClaim>, ClaimConflict> {
+    let target = check.target;
     if target.track != TaskTrack::Manual {
         return Err(ClaimConflict::NotManualTrack {
             task_id: target.id,
@@ -339,7 +436,7 @@ pub fn evaluate_claim_conflicts(
         });
     }
 
-    let normalized_path = validate_claim_path_presence(isolation_mode, canonical_path)?;
+    let normalized_path = validate_claim_path_presence(check.isolation_mode, check.canonical_path)?;
 
     if target.paused_by_parent
         || !matches!(target.status, TaskStatus::Ready | TaskStatus::InProgress)
@@ -351,31 +448,62 @@ pub fn evaluate_claim_conflicts(
         });
     }
 
-    let existing_on_task = active_claims
+    let existing_on_task = check
+        .active_claims
         .iter()
         .find(|claim| claim.task_id == target.id);
     if let Some(existing) = existing_on_task {
-        if !force_takeover {
+        if existing.owner_subject == *check.caller_subject {
+            return Err(ClaimConflict::AlreadyHeldByCaller {
+                existing: Box::new(existing.clone()),
+            });
+        }
+        if !check.force_takeover {
             return Err(ClaimConflict::TaskAlreadyClaimed {
                 existing: Box::new(existing.clone()),
             });
         }
-        if existing_same_task_owner_alive != Some(false) {
-            return Err(ClaimConflict::OwnerStillRunning {
+        if let Some(expected) = check.expected_holder
+            && (existing.owner_subject != expected.owner_subject
+                || existing.claimed_at != expected.claimed_at)
+        {
+            return Err(ClaimConflict::TakeoverHolderChanged {
                 existing: Box::new(existing.clone()),
             });
+        }
+        match check.existing_same_task_owner_liveness {
+            Some(SubjectLiveness::Dead) => {}
+            Some(SubjectLiveness::Alive) => {
+                return Err(ClaimConflict::OwnerStillRunning {
+                    existing: Box::new(existing.clone()),
+                });
+            }
+            Some(SubjectLiveness::Unknown) | None => {
+                return Err(ClaimConflict::OwnerLivenessUnknown {
+                    existing: Box::new(existing.clone()),
+                });
+            }
         }
     }
 
     check_other_claim_conflicts(
         target,
-        visible_subtask_ids,
-        active_claims,
-        isolation_mode,
+        check.visible_subtask_ids,
+        check.active_claims,
+        check.isolation_mode,
         normalized_path,
     )?;
 
     Ok(existing_on_task.cloned())
+}
+
+#[must_use]
+pub fn claim_paths_overlap(left: &str, right: &str) -> bool {
+    let left_path = Path::new(left);
+    let right_path = Path::new(right);
+    left_path == right_path
+        || left_path.starts_with(right_path)
+        || right_path.starts_with(left_path)
 }
 
 fn validate_claim_path_presence(
@@ -430,9 +558,12 @@ fn check_other_claim_conflicts(
     }
 
     if let Some(path) = normalized_path
-        && let Some(path_claim) = other_claims
-            .clone()
-            .find(|claim| claim.canonical_path.as_deref() == Some(path))
+        && let Some(path_claim) = other_claims.clone().find(|claim| {
+            claim
+                .canonical_path
+                .as_deref()
+                .is_some_and(|existing_path| claim_paths_overlap(existing_path, path))
+        })
     {
         return Err(ClaimConflict::PathAlreadyClaimed {
             path: path.to_owned(),
@@ -484,7 +615,8 @@ mod tests {
     use crate::project::ProjectId;
 
     use super::{
-        ClaimConflict, ClaimIsolationMode, ClaimRevocationReason, TaskClaim,
+        ClaimConflict, ClaimConflictCheck, ClaimIsolationMode, ClaimRevocationReason,
+        ExpectedClaimHolder, SubjectLiveness, TaskClaim, claim_paths_overlap,
         evaluate_claim_conflicts,
     };
 
@@ -531,6 +663,10 @@ mod tests {
         }
     }
 
+    fn session(id: i64) -> McpSubject {
+        McpSubject::CodingConversation(ConversationId::new(id))
+    }
+
     #[test]
     fn modes_and_reasons_round_trip() {
         for &mode in ClaimIsolationMode::ALL {
@@ -548,21 +684,29 @@ mod tests {
             assert_eq!(ClaimRevocationReason::from_str(reason.as_str()), Ok(reason));
         }
         assert!(ClaimRevocationReason::from_str("bogus").is_err());
+        assert!(ClaimRevocationReason::TakenOver.is_forcible_eviction());
+        assert!(ClaimRevocationReason::ForceReleased.is_forcible_eviction());
+        assert!(ClaimRevocationReason::TaskShelved.is_forcible_eviction());
+        assert!(ClaimRevocationReason::TaskDeleted.is_forcible_eviction());
+        assert!(!ClaimRevocationReason::StatusChanged.is_forcible_eviction());
     }
 
     #[test]
     fn enforces_manual_track_and_claimable_statuses() {
+        let caller = session(99);
         let orchestrated = make_task(1, None, TaskStatus::Ready, TaskTrack::Orchestrated, false);
         assert!(matches!(
-            evaluate_claim_conflicts(
-                &orchestrated,
-                &[],
-                &[],
-                ClaimIsolationMode::Worktree,
-                Some("/wt/1"),
-                false,
-                None,
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &orchestrated,
+                visible_subtask_ids: &[],
+                active_claims: &[],
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/1"),
+                force_takeover: false,
+                existing_same_task_owner_liveness: None,
+                expected_holder: None,
+            }),
             Err(ClaimConflict::NotManualTrack {
                 track: TaskTrack::Orchestrated,
                 ..
@@ -572,30 +716,34 @@ mod tests {
         for status in [TaskStatus::Recorded, TaskStatus::InReview, TaskStatus::Done] {
             let task = make_task(2, None, status, TaskTrack::Manual, false);
             assert!(matches!(
-                evaluate_claim_conflicts(
-                    &task,
-                    &[],
-                    &[],
-                    ClaimIsolationMode::Worktree,
-                    Some("/wt/2"),
-                    false,
-                    None,
-                ),
+                evaluate_claim_conflicts(&ClaimConflictCheck {
+                    target: &task,
+                    visible_subtask_ids: &[],
+                    active_claims: &[],
+                    caller_subject: &caller,
+                    isolation_mode: ClaimIsolationMode::Worktree,
+                    canonical_path: Some("/wt/2"),
+                    force_takeover: false,
+                    existing_same_task_owner_liveness: None,
+                    expected_holder: None,
+                }),
                 Err(ClaimConflict::TaskNotClaimable { .. })
             ));
         }
 
         let paused = make_task(3, Some(1), TaskStatus::Ready, TaskTrack::Manual, true);
         assert!(matches!(
-            evaluate_claim_conflicts(
-                &paused,
-                &[],
-                &[],
-                ClaimIsolationMode::Worktree,
-                Some("/wt/3"),
-                false,
-                None,
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &paused,
+                visible_subtask_ids: &[],
+                active_claims: &[],
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/3"),
+                force_takeover: false,
+                existing_same_task_owner_liveness: None,
+                expected_holder: None,
+            }),
             Err(ClaimConflict::TaskNotClaimable {
                 paused_by_parent: true,
                 ..
@@ -605,6 +753,7 @@ mod tests {
 
     #[test]
     fn allows_unlimited_concurrent_worktrees_on_distinct_tasks_and_paths() {
+        let caller = session(99);
         let task2 = make_task(2, None, TaskStatus::Ready, TaskTrack::Manual, false);
         let existing = vec![
             make_claim(1, ClaimIsolationMode::Worktree, Some("/wt/1"), 10),
@@ -612,21 +761,23 @@ mod tests {
             make_claim(4, ClaimIsolationMode::ReadOnly, None, 12),
         ];
         assert_eq!(
-            evaluate_claim_conflicts(
-                &task2,
-                &[],
-                &existing,
-                ClaimIsolationMode::Worktree,
-                Some("/wt/2"),
-                false,
-                None,
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &task2,
+                visible_subtask_ids: &[],
+                active_claims: &existing,
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/2"),
+                force_takeover: false,
+                existing_same_task_owner_liveness: None,
+                expected_holder: None,
+            }),
             Ok(None)
         );
     }
 
     #[test]
-    fn enforces_one_task_one_path_and_identity_agnostic_same_agent_refusal() {
+    fn enforces_one_task_one_path_self_claim_and_ancestor_descendant_overlap() {
         let task1 = make_task(1, None, TaskStatus::InProgress, TaskTrack::Manual, false);
         let task2 = make_task(2, None, TaskStatus::Ready, TaskTrack::Manual, false);
         let existing = vec![make_claim(
@@ -636,35 +787,62 @@ mod tests {
             10,
         )];
 
+        let same_caller = session(10);
+        let other_caller = session(11);
+
         assert!(matches!(
-            evaluate_claim_conflicts(
-                &task1,
-                &[],
-                &existing,
-                ClaimIsolationMode::Worktree,
-                Some("/wt/other"),
-                false,
-                None,
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &task1,
+                visible_subtask_ids: &[],
+                active_claims: &existing,
+                caller_subject: &other_caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/other"),
+                force_takeover: false,
+                existing_same_task_owner_liveness: None,
+                expected_holder: None,
+            }),
             Err(ClaimConflict::TaskAlreadyClaimed { .. })
         ));
 
         assert!(matches!(
-            evaluate_claim_conflicts(
-                &task2,
-                &[],
-                &existing,
-                ClaimIsolationMode::Worktree,
-                Some("/wt/shared"),
-                false,
-                None,
-            ),
-            Err(ClaimConflict::PathAlreadyClaimed { .. })
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &task1,
+                visible_subtask_ids: &[],
+                active_claims: &existing,
+                caller_subject: &same_caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/other"),
+                force_takeover: false,
+                existing_same_task_owner_liveness: None,
+                expected_holder: None,
+            }),
+            Err(ClaimConflict::AlreadyHeldByCaller { .. })
         ));
+
+        for overlapping in ["/wt/shared", "/wt/shared/src", "/wt"] {
+            assert!(claim_paths_overlap("/wt/shared", overlapping));
+            assert!(matches!(
+                evaluate_claim_conflicts(&ClaimConflictCheck {
+                    target: &task2,
+                    visible_subtask_ids: &[],
+                    active_claims: &existing,
+                    caller_subject: &other_caller,
+                    isolation_mode: ClaimIsolationMode::Worktree,
+                    canonical_path: Some(overlapping),
+                    force_takeover: false,
+                    existing_same_task_owner_liveness: None,
+                    expected_holder: None,
+                }),
+                Err(ClaimConflict::PathAlreadyClaimed { .. })
+            ));
+        }
+        assert!(!claim_paths_overlap("/wt/shared", "/wt/shared-2"));
     }
 
     #[test]
     fn enforces_in_tree_and_worktree_mutual_exclusion() {
+        let caller = session(99);
         let task2 = make_task(2, None, TaskStatus::Ready, TaskTrack::Manual, false);
         let wt_claims = vec![make_claim(
             1,
@@ -673,48 +851,55 @@ mod tests {
             10,
         )];
         assert!(matches!(
-            evaluate_claim_conflicts(
-                &task2,
-                &[],
-                &wt_claims,
-                ClaimIsolationMode::InTree,
-                Some("/repo"),
-                false,
-                None,
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &task2,
+                visible_subtask_ids: &[],
+                active_claims: &wt_claims,
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::InTree,
+                canonical_path: Some("/repo"),
+                force_takeover: false,
+                existing_same_task_owner_liveness: None,
+                expected_holder: None,
+            }),
             Err(ClaimConflict::WorktreeBlocksInTree { .. })
         ));
 
         let in_tree_claims = vec![make_claim(1, ClaimIsolationMode::InTree, Some("/repo"), 10)];
         assert!(matches!(
-            evaluate_claim_conflicts(
-                &task2,
-                &[],
-                &in_tree_claims,
-                ClaimIsolationMode::Worktree,
-                Some("/wt/2"),
-                false,
-                None,
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &task2,
+                visible_subtask_ids: &[],
+                active_claims: &in_tree_claims,
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/2"),
+                force_takeover: false,
+                existing_same_task_owner_liveness: None,
+                expected_holder: None,
+            }),
             Err(ClaimConflict::InTreeBlocksWorktree { .. })
         ));
 
         assert_eq!(
-            evaluate_claim_conflicts(
-                &task2,
-                &[],
-                &in_tree_claims,
-                ClaimIsolationMode::ReadOnly,
-                None,
-                false,
-                None,
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &task2,
+                visible_subtask_ids: &[],
+                active_claims: &in_tree_claims,
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::ReadOnly,
+                canonical_path: None,
+                force_takeover: false,
+                existing_same_task_owner_liveness: None,
+                expected_holder: None,
+            }),
             Ok(None)
         );
     }
 
     #[test]
     fn enforces_read_only_same_task_only_and_parent_subtask_either_or() {
+        let caller = session(99);
         let parent = make_task(10, None, TaskStatus::Ready, TaskTrack::Manual, false);
         let sub1 = make_task(11, Some(10), TaskStatus::Ready, TaskTrack::Manual, false);
         let sub2 = make_task(12, Some(10), TaskStatus::Ready, TaskTrack::Manual, false);
@@ -726,27 +911,31 @@ mod tests {
             20,
         )];
         assert!(matches!(
-            evaluate_claim_conflicts(
-                &parent,
-                &[TaskId::new(11), TaskId::new(12)],
-                &sub1_claim,
-                ClaimIsolationMode::Worktree,
-                Some("/wt/parent"),
-                false,
-                None,
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &parent,
+                visible_subtask_ids: &[TaskId::new(11), TaskId::new(12)],
+                active_claims: &sub1_claim,
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/parent"),
+                force_takeover: false,
+                existing_same_task_owner_liveness: None,
+                expected_holder: None,
+            }),
             Err(ClaimConflict::SubtaskClaimed { .. })
         ));
         assert_eq!(
-            evaluate_claim_conflicts(
-                &sub2,
-                &[],
-                &sub1_claim,
-                ClaimIsolationMode::Worktree,
-                Some("/wt/sub2"),
-                false,
-                None,
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &sub2,
+                visible_subtask_ids: &[],
+                active_claims: &sub1_claim,
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/sub2"),
+                force_takeover: false,
+                existing_same_task_owner_liveness: None,
+                expected_holder: None,
+            }),
             Ok(None)
         );
 
@@ -757,74 +946,123 @@ mod tests {
             21,
         )];
         assert!(matches!(
-            evaluate_claim_conflicts(
-                &sub1,
-                &[],
-                &parent_claim,
-                ClaimIsolationMode::Worktree,
-                Some("/wt/sub1"),
-                false,
-                None,
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &sub1,
+                visible_subtask_ids: &[],
+                active_claims: &parent_claim,
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/sub1"),
+                force_takeover: false,
+                existing_same_task_owner_liveness: None,
+                expected_holder: None,
+            }),
             Err(ClaimConflict::ParentTaskClaimed { .. })
         ));
 
         let read_only_claim = vec![make_claim(11, ClaimIsolationMode::ReadOnly, None, 22)];
         assert!(matches!(
-            evaluate_claim_conflicts(
-                &sub1,
-                &[],
-                &read_only_claim,
-                ClaimIsolationMode::Worktree,
-                Some("/wt/sub1"),
-                false,
-                None,
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &sub1,
+                visible_subtask_ids: &[],
+                active_claims: &read_only_claim,
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/sub1"),
+                force_takeover: false,
+                existing_same_task_owner_liveness: None,
+                expected_holder: None,
+            }),
             Err(ClaimConflict::TaskAlreadyClaimed { .. })
         ));
         assert_eq!(
-            evaluate_claim_conflicts(
-                &sub2,
-                &[],
-                &read_only_claim,
-                ClaimIsolationMode::InTree,
-                Some("/repo"),
-                false,
-                None,
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &sub2,
+                visible_subtask_ids: &[],
+                active_claims: &read_only_claim,
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::InTree,
+                canonical_path: Some("/repo"),
+                force_takeover: false,
+                existing_same_task_owner_liveness: None,
+                expected_holder: None,
+            }),
             Ok(None)
         );
     }
 
     #[test]
-    fn dead_session_takeover_replaces_same_task_and_reuses_path_only_when_dead() {
+    fn dead_session_takeover_checks_liveness_and_expected_holder_cas() {
+        let caller = session(31);
         let task1 = make_task(1, None, TaskStatus::InProgress, TaskTrack::Manual, false);
         let existing = make_claim(1, ClaimIsolationMode::Worktree, Some("/wt/1"), 30);
         let claims = vec![existing.clone()];
+        let expected_match = ExpectedClaimHolder {
+            owner_subject: existing.owner_subject.clone(),
+            claimed_at: existing.claimed_at,
+        };
+        let expected_stale = ExpectedClaimHolder {
+            owner_subject: session(29),
+            claimed_at: existing.claimed_at,
+        };
 
         assert!(matches!(
-            evaluate_claim_conflicts(
-                &task1,
-                &[],
-                &claims,
-                ClaimIsolationMode::Worktree,
-                Some("/wt/1"),
-                true,
-                Some(true),
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &task1,
+                visible_subtask_ids: &[],
+                active_claims: &claims,
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/1"),
+                force_takeover: true,
+                existing_same_task_owner_liveness: Some(SubjectLiveness::Alive),
+                expected_holder: Some(&expected_match),
+            }),
             Err(ClaimConflict::OwnerStillRunning { .. })
         ));
 
+        assert!(matches!(
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &task1,
+                visible_subtask_ids: &[],
+                active_claims: &claims,
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/1"),
+                force_takeover: true,
+                existing_same_task_owner_liveness: Some(SubjectLiveness::Unknown),
+                expected_holder: Some(&expected_match),
+            }),
+            Err(ClaimConflict::OwnerLivenessUnknown { .. })
+        ));
+
+        assert!(matches!(
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &task1,
+                visible_subtask_ids: &[],
+                active_claims: &claims,
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/1"),
+                force_takeover: true,
+                existing_same_task_owner_liveness: Some(SubjectLiveness::Dead),
+                expected_holder: Some(&expected_stale),
+            }),
+            Err(ClaimConflict::TakeoverHolderChanged { .. })
+        ));
+
         assert_eq!(
-            evaluate_claim_conflicts(
-                &task1,
-                &[],
-                &claims,
-                ClaimIsolationMode::Worktree,
-                Some("/wt/1"),
-                true,
-                Some(false),
-            ),
+            evaluate_claim_conflicts(&ClaimConflictCheck {
+                target: &task1,
+                visible_subtask_ids: &[],
+                active_claims: &claims,
+                caller_subject: &caller,
+                isolation_mode: ClaimIsolationMode::Worktree,
+                canonical_path: Some("/wt/1"),
+                force_takeover: true,
+                existing_same_task_owner_liveness: Some(SubjectLiveness::Dead),
+                expected_holder: Some(&expected_match),
+            }),
             Ok(Some(existing))
         );
     }

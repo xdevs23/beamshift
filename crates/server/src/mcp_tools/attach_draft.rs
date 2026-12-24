@@ -214,15 +214,27 @@ async fn verify_task_allows_draft(
 ) -> Result<(), ToolCallError> {
     let store = Arc::clone(store);
     let project_id = principal.project_id.clone();
-    let task = run_store(move || {
-        store
+    let subject = principal.sub.clone();
+    let (task, revocation) = run_store(move || {
+        let task = store
             .get_task(task_id)?
             .filter(|candidate| candidate.project_id == project_id)
             .ok_or(StoreError::TaskNotFound {
                 id: task_id.as_i64(),
-            })
+            })?;
+        let mut rev = store.active_claim_revocation_for_task(&project_id, &subject, task_id)?;
+        if rev.is_none()
+            && let Some(parent_id) = task.parent_task_id
+        {
+            rev = store.active_claim_revocation_for_task(&project_id, &subject, parent_id)?;
+        }
+        Ok((task, rev))
     })
     .await?;
+
+    if let Some(rev) = revocation {
+        return Err(ToolCallError::ClaimRevoked(Box::new(rev)));
+    }
 
     if !principal.allows_track(task.track) {
         return Err(ToolCallError::Store(

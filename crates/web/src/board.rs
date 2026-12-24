@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use beamshift_contracts::{BoardSnapshot, ProjectRecord, TaskStatusWire};
+use beamshift_contracts::{BoardSnapshot, ClaimJumpTargetWire, ProjectRecord, TaskStatusWire};
 use leptos::html;
 use leptos::prelude::*;
 use web_sys::{Element, KeyboardEvent};
@@ -28,7 +28,8 @@ use crate::styles::{
     STAGE_ICON_BOX,
 };
 use crate::url_state::{
-    BoardItem, UrlState, normalize_collapsed_lanes, sync_hash_set_with_url, sync_signal_with_url,
+    BoardItem, ChatRouteTarget, UrlState, normalize_collapsed_lanes, sync_hash_set_with_url,
+    sync_signal_with_url,
 };
 
 const FIELD: &str = "w-full min-h-9 max-md:min-h-11 px-[11px] py-2 rounded-[9px] bg-field text-text-strong text-[13.5px] max-md:text-[16px] shadow-[inset_0_0_0_1px_var(--border)] hover:shadow-[inset_0_0_0_1px_var(--border-strong)] focus:outline-none focus:shadow-[inset_0_0_0_1px_var(--focus)] placeholder:text-text-muted transition-shadow";
@@ -122,21 +123,30 @@ fn build_board_context(
                 .get()
                 .and_then(|pid| sidepane.live_title_for_item(&pid, item))
         }),
-        open_claim_session: Callback::new(
-            move |(conversation_id, tab_id): (Option<i64>, Option<String>)| {
-                if let Some(pid) = project_id.get_untracked() {
-                    if let Some(conv_id) = conversation_id {
-                        sidepane.set_url_state.update(|current| {
-                            current.open_project_headless_chat(pid, Some(conv_id));
-                        });
-                    } else if let Some(tid) = tab_id {
-                        sidepane.set_url_state.update(|current| {
-                            current.open_project_terminal(pid, Some(tid));
-                        });
+        open_claim_session: Callback::new(move |target: ClaimJumpTargetWire| {
+            if let Some(pid) = project_id.get_untracked() {
+                sidepane.set_url_state.update(|current| match target {
+                    ClaimJumpTargetWire::ManagerChat { conversation_id } => {
+                        current.open_project_manager_chat(
+                            pid,
+                            ChatRouteTarget::Selected(conversation_id),
+                        );
                     }
-                }
-            },
-        ),
+                    ClaimJumpTargetWire::SessionChat { conversation_id } => {
+                        current.open_project_headless_chat(pid, Some(conversation_id));
+                    }
+                    ClaimJumpTargetWire::TerminalTab { tab_id } => {
+                        current.open_project_terminal(pid, Some(tab_id));
+                    }
+                    ClaimJumpTargetWire::Unknown => {}
+                });
+            }
+        }),
+        clear_task_claim: Callback::new(move |task_id: i64| {
+            if let Some(pid) = project_id.get_untracked() {
+                sidepane.board_cache.clear_task_claim(&pid, task_id);
+            }
+        }),
     };
     let ctx = BoardCtx::new(BoardCtxInit {
         snapshot,

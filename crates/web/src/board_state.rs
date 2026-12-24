@@ -3,10 +3,10 @@
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    BoardDraftRecord, BoardSnapshot, CommentBlockRecord, MilestoneRecord, PatchField,
-    StatusBuckets, SubTaskRecord, TaskClaimDto, TaskCommentRecord, TaskEvidenceRecord, TaskRecord,
-    TaskRequestRecord, TaskRequestStatusWire, TaskSnippetRecord, TaskStatusWire, TaskTrackWire,
-    TaskTypeWire, UpdateTaskRequest,
+    BoardDraftRecord, BoardSnapshot, ClaimJumpTargetWire, CommentBlockRecord, MilestoneRecord,
+    PatchField, StatusBuckets, SubTaskRecord, TaskClaimDto, TaskCommentRecord, TaskEvidenceRecord,
+    TaskRecord, TaskRequestRecord, TaskRequestStatusWire, TaskSnippetRecord, TaskStatusWire,
+    TaskTrackWire, TaskTypeWire, UpdateTaskRequest,
 };
 use leptos::prelude::*;
 
@@ -616,7 +616,8 @@ pub struct BoardCtxCallbacks {
     pub is_item_selected: Callback<BoardItem, bool>,
     pub is_item_open: Callback<BoardItem, bool>,
     pub live_title: Callback<BoardItem, Option<String>>,
-    pub open_claim_session: Callback<(Option<i64>, Option<String>)>,
+    pub open_claim_session: Callback<ClaimJumpTargetWire>,
+    pub clear_task_claim: Callback<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -699,11 +700,13 @@ impl BoardCtx {
         self.callbacks.close_draft.run(());
     }
 
-    pub fn open_claim_session(self, conversation_id: Option<i64>, tab_id: Option<String>) {
+    pub fn open_claim_session(self, target: ClaimJumpTargetWire) {
         self.menu.set(BoardMenu::None);
-        self.callbacks
-            .open_claim_session
-            .run((conversation_id, tab_id));
+        self.callbacks.open_claim_session.run(target);
+    }
+
+    pub fn clear_task_claim(self, task_id: i64) {
+        self.callbacks.clear_task_claim.run(task_id);
     }
 
     pub fn toggle_menu(self, menu: BoardMenu) {

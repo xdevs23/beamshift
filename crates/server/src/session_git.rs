@@ -27,10 +27,13 @@ use parse::{
     NumstatEntry, build_untracked_diff_response, decode_text_or_binary, parse_numstat_z,
     parse_porcelain_v2_z, parse_unified_diff,
 };
+pub(crate) use process::{
+    CappedGitOutput, MAX_SMALL_OUTPUT_BYTES, MAX_STATUS_BYTES, extract_concise_git_error,
+    run_git_readonly_raw,
+};
 use process::{
-    CappedGitOutput, MAX_DIFF_BYTES, MAX_SMALL_OUTPUT_BYTES, MAX_STATUS_BYTES,
-    extract_concise_git_error, is_dubious_ownership_error, run_git_network_checked,
-    run_git_readonly_checked, run_git_readonly_raw, run_git_readonly_stdout_capped,
+    MAX_DIFF_BYTES, is_dubious_ownership_error, run_git_network_checked, run_git_readonly_checked,
+    run_git_readonly_stdout_capped,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

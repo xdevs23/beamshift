@@ -686,15 +686,17 @@ fn demote_validates_parent_status_and_normalizes_backing_status() -> Result<(), 
         None,
     )?;
 
-    assert!(matches!(
-        set_parent(&store, active_top.id, FieldPatch::Set(ready_parent.id)),
-        Err(StoreError::BoardTransition(
-            BoardTransitionError::CannotNestActiveTaskUnderReadyParent {
-                task_status: TaskStatus::InProgress,
-                ..
-            }
-        ))
-    ));
+    let nested_active_under_ready =
+        set_parent(&store, active_top.id, FieldPatch::Set(ready_parent.id))?;
+    assert_eq!(
+        nested_active_under_ready.stored_status,
+        Some(TaskStatus::InProgress)
+    );
+    assert_eq!(nested_active_under_ready.status, TaskStatus::InProgress);
+    let ready_parent_now = store.get_task(ready_parent.id)?.ok_or("missing parent")?;
+    assert_eq!(ready_parent_now.status, TaskStatus::InProgress);
+    assert_eq!(ready_parent_now.stored_status, Some(TaskStatus::Ready));
+
     assert!(matches!(
         set_parent(&store, recorded_top.id, FieldPatch::Set(done_parent.id)),
         Err(StoreError::BoardTransition(
@@ -709,8 +711,11 @@ fn demote_validates_parent_status_and_normalizes_backing_status() -> Result<(), 
     assert_eq!(nested_under_ready.stored_status, None);
     assert_eq!(nested_under_ready.status, TaskStatus::Ready);
 
-    let nested_under_recorded =
-        set_parent(&store, active_top.id, FieldPatch::Set(recorded_parent.id))?;
+    let nested_under_recorded = set_parent(
+        &store,
+        nested_active_under_ready.id,
+        FieldPatch::Set(recorded_parent.id),
+    )?;
     assert_eq!(
         nested_under_recorded.stored_status,
         Some(TaskStatus::InProgress)

@@ -1015,6 +1015,22 @@ impl ClaimIsolationModeWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClaimJumpTargetWire {
+    SessionChat {
+        conversation_id: i64,
+    },
+    ManagerChat {
+        conversation_id: i64,
+    },
+    TerminalTab {
+        tab_id: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskClaimDto {
     pub task_id: i64,
     pub isolation_mode: ClaimIsolationModeWire,
@@ -1023,9 +1039,7 @@ pub struct TaskClaimDto {
     pub owner_subject: String,
     pub owner_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_conversation_id: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_tab_id: Option<String>,
+    pub jump_target: Option<ClaimJumpTargetWire>,
     pub owner_alive: bool,
     pub claimed_at: i64,
 }

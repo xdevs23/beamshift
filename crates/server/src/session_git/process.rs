@@ -11,11 +11,11 @@ use tracing::warn;
 
 use super::{SessionGitError, SessionGitOperation};
 
-pub(super) const MAX_STATUS_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_STATUS_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_DIFF_BYTES: usize = 512 * 1024;
 pub(super) const MAX_SYNC_OUTPUT_BYTES: usize = 512 * 1024;
 pub(super) const MAX_STDERR_BYTES: usize = 512 * 1024;
-pub(super) const MAX_SMALL_OUTPUT_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_SMALL_OUTPUT_BYTES: usize = 64 * 1024;
 pub(super) const READONLY_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const NETWORK_GIT_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const PRODUCTION_ALLOWED_PROTOCOLS: &str = "https:ssh";
@@ -25,10 +25,10 @@ const MAX_ERROR_MESSAGE_CHARS: usize = 600;
 const POST_KILL_STDERR_GRACE: Duration = Duration::from_millis(50);
 const CHILD_WAIT_POLL_STEP: Duration = Duration::from_millis(10);
 
-pub(super) struct CappedGitOutput {
-    pub(super) stdout: Vec<u8>,
-    pub(super) stderr: Vec<u8>,
-    pub(super) status: ExitStatus,
+pub(crate) struct CappedGitOutput {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) status: ExitStatus,
     pub(super) stdout_truncated: bool,
 }
 
@@ -68,6 +68,8 @@ fn configure_readonly_git_command<'a>(cmd: &'a mut Command, repo_dir: &Path) -> 
             "core.untrackedCache=false",
             "-c",
             "core.sshCommand=/bin/false",
+            "-c",
+            "protocol.ext.allow=never",
             "-c",
             "core.quotePath=false",
             "-c",
@@ -353,7 +355,7 @@ pub(super) fn run_command_with_timeout(
     })
 }
 
-pub(super) fn run_git_readonly_raw(
+pub(crate) fn run_git_readonly_raw(
     repo_dir: &Path,
     operation: SessionGitOperation,
     max_stdout_bytes: usize,
@@ -446,7 +448,7 @@ fn map_failed_git_output(
     }
 }
 
-pub(super) fn extract_concise_git_error(output: &CappedGitOutput) -> String {
+pub(crate) fn extract_concise_git_error(output: &CappedGitOutput) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let source = if stderr.trim().is_empty() {
         String::from_utf8_lossy(&output.stdout)

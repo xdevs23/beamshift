@@ -629,6 +629,17 @@ pub struct ManagedVmSnapshot {
     pub started_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackedVmState {
+    NotTracked,
+    Evicting,
+    Booting,
+    Active {
+        agentd_connected: bool,
+        vm_id: Option<VmId>,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ManagedVmPhase {
     Booting,
@@ -788,6 +799,24 @@ impl ManagerVmPool {
     #[must_use]
     pub const fn harnesses(&self) -> &Arc<HarnessPolicy> {
         &self.harnesses
+    }
+
+    pub async fn tracked_vm_state(&self, conv_id: ConversationId) -> TrackedVmState {
+        let guard = self.vms.lock().await;
+        let Some(entry) = guard.get(&conv_id) else {
+            return TrackedVmState::NotTracked;
+        };
+        match entry.phase {
+            ManagedVmPhase::Evicting => TrackedVmState::Evicting,
+            ManagedVmPhase::Booting => TrackedVmState::Booting,
+            ManagedVmPhase::Active => TrackedVmState::Active {
+                agentd_connected: self
+                    .agentd
+                    .connected_peer_for_conversation(conv_id)
+                    .is_some(),
+                vm_id: entry.vm_id.clone(),
+            },
+        }
     }
 
     pub async fn has_live_vm(&self, conv_id: ConversationId) -> bool {

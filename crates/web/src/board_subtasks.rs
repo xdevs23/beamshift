@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    CreateTaskRequest, PatchField, SubTaskRecord, TaskClaimDto, TaskRecord, TaskStatusWire,
-    TaskTypeWire, UpdateTaskRequest,
+    ClaimJumpTargetWire, CreateTaskRequest, PatchField, SubTaskRecord, TaskClaimDto, TaskRecord,
+    TaskStatusWire, TaskTypeWire, UpdateTaskRequest,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -208,49 +208,118 @@ where
 }
 
 #[component]
-fn SubtaskClaimPill(ctx: BoardCtx, active: TaskClaimDto) -> impl IntoView {
+fn SubtaskClaimPill(
+    ctx: BoardCtx,
+    subtask_id: i64,
+    active: TaskClaimDto,
+    can_write: Memo<bool>,
+) -> impl IntoView {
     let dot = if active.owner_alive {
         DOT_LIVE
     } else {
         DOT_OFF
     };
-    let mode_label = active.isolation_mode.display_label();
-    let tooltip = match &active.canonical_path {
-        Some(path) => format!("Open {} ({mode_label}) · {path}", active.owner_label),
-        None => format!("Open {} ({mode_label})", active.owner_label),
-    };
-    let conv_id = active.owner_conversation_id;
-    let tab_id = active.owner_tab_id;
-    let can_jump = conv_id.is_some() || tab_id.is_some();
-    if can_jump {
-        view! {
-            <button
-                type="button"
-                class="inline-flex items-center gap-1 h-6 px-2 rounded-md bg-surface-hi hover:bg-active shadow-[inset_0_0_0_1px_var(--border)] text-[11.2px] font-medium text-text-strong whitespace-nowrap flex-none cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
-                title=tooltip.clone()
-                aria-label=tooltip
-                on:click=move |event| {
-                    event.stop_propagation();
-                    ctx.open_claim_session(conv_id, tab_id.clone());
-                }
-            >
-                <span class=dot aria-hidden="true"></span>
-                <span>{active.owner_label}</span>
-                <IconArrowUpRight class="!w-3 !h-3 text-text-muted" />
-            </button>
-        }
-        .into_any()
+    let status_word = if active.owner_alive {
+        "live"
     } else {
-        view! {
-            <span
-                class="inline-flex items-center gap-1 h-6 px-2 rounded-md bg-surface text-[11.2px] font-medium text-text-muted whitespace-nowrap flex-none"
-                title=tooltip
-            >
-                <span class=dot aria-hidden="true"></span>
-                <span>{active.owner_label}</span>
-            </span>
+        "stopped"
+    };
+    let mode_label = active.isolation_mode.display_label();
+    let known_jump = active
+        .jump_target
+        .filter(|target| !matches!(target, ClaimJumpTargetWire::Unknown));
+    let tooltip = match (&known_jump, &active.canonical_path) {
+        (Some(_), Some(path)) => {
+            format!(
+                "Open {} ({status_word}, {mode_label}) · {path}",
+                active.owner_label
+            )
         }
-        .into_any()
+        (Some(_), None) => format!("Open {} ({status_word}, {mode_label})", active.owner_label),
+        (None, Some(path)) => {
+            format!(
+                "Claimed by {} ({status_word}, {mode_label}) · {path}",
+                active.owner_label
+            )
+        }
+        (None, None) => format!(
+            "Claimed by {} ({status_word}, {mode_label})",
+            active.owner_label
+        ),
+    };
+    let releasing = RwSignal::new(false);
+    let release_label = format!("Force release claim by {}", active.owner_label);
+    let on_force_release = move |event: web_sys::MouseEvent| {
+        event.stop_propagation();
+        if releasing.get_untracked() {
+            return;
+        }
+        releasing.set(true);
+        spawn_local(async move {
+            match api::force_release_task_claim(subtask_id).await {
+                Ok(()) => {
+                    ctx.clear_task_claim(subtask_id);
+                    if !releasing.is_disposed() {
+                        releasing.set(false);
+                    }
+                    ctx.show_toast
+                        .run((String::from("Released sub-task claim"), false));
+                }
+                Err(err) => {
+                    if !releasing.is_disposed() {
+                        releasing.set(false);
+                    }
+                    ctx.show_toast.run((err.to_string(), true));
+                }
+            }
+        });
+    };
+
+    view! {
+        <span class="inline-flex items-center gap-1 flex-none">
+            {if let Some(target) = known_jump {
+                view! {
+                    <button
+                        type="button"
+                        class="inline-flex items-center gap-1 h-6 px-2 rounded-md bg-surface-hi hover:bg-active shadow-[inset_0_0_0_1px_var(--border)] text-[11.2px] font-medium text-text-strong whitespace-nowrap flex-none cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                        title=tooltip.clone()
+                        aria-label=tooltip
+                        on:click=move |event| {
+                            event.stop_propagation();
+                            ctx.open_claim_session(target.clone());
+                        }
+                    >
+                        <span class=dot aria-hidden="true"></span>
+                        <span>{active.owner_label}</span>
+                        <IconArrowUpRight class="!w-3 !h-3 text-text-muted" />
+                    </button>
+                }
+                .into_any()
+            } else {
+                view! {
+                    <span
+                        class="inline-flex items-center gap-1 h-6 px-2 rounded-md bg-surface text-[11.2px] font-medium text-text-muted whitespace-nowrap flex-none"
+                        title=tooltip
+                    >
+                        <span class=dot aria-hidden="true"></span>
+                        <span>{active.owner_label}</span>
+                    </span>
+                }
+                .into_any()
+            }}
+            <Show when=move || can_write.get()>
+                <button
+                    type="button"
+                    class="bs-ghost-danger inline-grid place-items-center w-6 h-6 rounded-md flex-none cursor-pointer disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-focus"
+                    title="Force release claim"
+                    aria-label=release_label.clone()
+                    disabled=move || releasing.get()
+                    on:click=on_force_release
+                >
+                    <IconClose class="!w-3 !h-3" />
+                </button>
+            </Show>
+        </span>
     }
 }
 
@@ -489,7 +558,7 @@ fn SubtaskRow(
                 }
             />
             {move || claim.get().map(|active| view! {
-                <SubtaskClaimPill ctx=ctx active=active />
+                <SubtaskClaimPill ctx=ctx subtask_id=id active=active can_write=can_write />
             })}
             <Show when=move || can_write.get()>
                 <button

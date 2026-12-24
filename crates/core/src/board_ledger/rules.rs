@@ -984,14 +984,6 @@ fn resolve_reparent_status_transition(
         TaskStatus::Recorded | TaskStatus::Ready => None,
         TaskStatus::InProgress | TaskStatus::InReview | TaskStatus::Done => Some(candidate),
     };
-    if p_stored == TaskStatus::Ready && next_stored.is_some() {
-        return Err(BoardTransitionError::CannotNestActiveTaskUnderReadyParent {
-            task_id: existing.id,
-            parent_task_id: target_parent,
-            task_status: candidate,
-        }
-        .into());
-    }
     Ok(StatusResolution {
         effective: derive_effective_status(next_stored, Some(p_stored)),
         stored: next_stored,

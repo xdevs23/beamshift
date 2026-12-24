@@ -1730,6 +1730,23 @@ impl McpTokenBroker {
         lock_unpoison(&self.registry).jti_by_vm.contains_key(vm_id)
     }
 
+    pub fn vm_id_for_tab(&self, tab_id: &TabId) -> Option<String> {
+        let reg = lock_unpoison(&self.registry);
+        if let Some(jti) = reg.jti_by_tab.get(tab_id)
+            && let Some(vm_id) = reg
+                .by_jti
+                .get(jti)
+                .and_then(|session| session.vm_id.clone())
+        {
+            return Some(vm_id);
+        }
+        reg.by_jti.values().find_map(|session| {
+            let matches_tab = session.active_tab.as_ref() == Some(tab_id)
+                || matches!(&session.subject, McpSubject::Tab(subject_tab) if subject_tab == tab_id);
+            matches_tab.then(|| session.vm_id.clone()).flatten()
+        })
+    }
+
     pub fn has_subagent_session(&self, subagent_id: SubagentId) -> bool {
         lock_unpoison(&self.registry)
             .jti_by_subagent

@@ -7,7 +7,7 @@ mod views;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use beamshift_contracts::{ProjectRecord, TaskStatusWire, TaskTypeWire};
+use beamshift_contracts::{ClaimJumpTargetWire, ProjectRecord, TaskStatusWire, TaskTypeWire};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -20,7 +20,8 @@ use crate::board_state::{
 };
 use crate::board_task_type::TypeFilter;
 use crate::url_state::{
-    BoardItem, Stage, UrlDraftOverlay, UrlSidepaneOverlay, UrlState, sync_signal_with_url,
+    BoardItem, ChatRouteTarget, Stage, UrlDraftOverlay, UrlSidepaneOverlay, UrlState,
+    sync_signal_with_url,
 };
 
 pub use state::SidepaneTab;
@@ -618,7 +619,8 @@ impl SidepaneCtx {
         let pid_selected = project_id.clone();
         let pid_is_open = project_id.clone();
         let pid_live = project_id.clone();
-        let pid_claim = project_id;
+        let pid_claim = project_id.clone();
+        let pid_clear_claim = project_id;
         let promote_target = close_target.clone();
         let callbacks = BoardCtxCallbacks {
             open_item: Callback::new(move |item: BoardItem| self.open_item(&pid_open, item)),
@@ -650,19 +652,27 @@ impl SidepaneCtx {
             live_title: Callback::new(move |item: BoardItem| {
                 self.live_title_for_item(&pid_live, item)
             }),
-            open_claim_session: Callback::new(
-                move |(conversation_id, tab_id): (Option<i64>, Option<String>)| {
-                    if let Some(conv_id) = conversation_id {
-                        self.set_url_state.update(|current| {
-                            current.open_project_headless_chat(pid_claim.clone(), Some(conv_id));
-                        });
-                    } else if let Some(tid) = tab_id {
-                        self.set_url_state.update(|current| {
-                            current.open_project_terminal(pid_claim.clone(), Some(tid));
-                        });
+            open_claim_session: Callback::new(move |target: ClaimJumpTargetWire| {
+                let pid = pid_claim.clone();
+                self.set_url_state.update(|current| match target {
+                    ClaimJumpTargetWire::ManagerChat { conversation_id } => {
+                        current.open_project_manager_chat(
+                            pid,
+                            ChatRouteTarget::Selected(conversation_id),
+                        );
                     }
-                },
-            ),
+                    ClaimJumpTargetWire::SessionChat { conversation_id } => {
+                        current.open_project_headless_chat(pid, Some(conversation_id));
+                    }
+                    ClaimJumpTargetWire::TerminalTab { tab_id } => {
+                        current.open_project_terminal(pid, Some(tab_id));
+                    }
+                    ClaimJumpTargetWire::Unknown => {}
+                });
+            }),
+            clear_task_claim: Callback::new(move |task_id: i64| {
+                self.board_cache.clear_task_claim(&pid_clear_claim, task_id);
+            }),
         };
 
         BoardCtx::new(BoardCtxInit {

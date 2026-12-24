@@ -26,7 +26,7 @@ use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::project::ProjectId;
 use beamshift_core::server_draft::{DraftScopeKind, ServerDraftStore};
 use beamshift_core::task_claim::ClaimRevocationReason;
-use beamshift_store::{BoardTransitionError, SqliteStore, StoreError};
+use beamshift_store::{BoardTransitionError, ForceReleaseTaskClaimInput, SqliteStore, StoreError};
 use tokio::task;
 use tracing::{error, warn};
 
@@ -38,7 +38,7 @@ use crate::board_relations_api::{milestone_dependency_to_record, task_relation_t
 use crate::board_requests_api::task_request_to_record;
 use crate::board_snippets_api::task_snippet_to_record;
 use crate::routes::ServerContext;
-use crate::task_claims::{ClaimLivenessRuntime, build_claim_dto, build_project_claim_dtos};
+use crate::task_claims::{ClaimRuntime, build_claim_dto, build_project_claim_dtos};
 
 pub struct BoardApiError {
     status: StatusCode,
@@ -140,6 +140,9 @@ impl BoardApiError {
             ),
             StoreError::BoardLink(refusal) => Self::from_board_link(refusal),
             StoreError::BoardTransition(refusal) => Self::from_board_transition(refusal),
+            StoreError::TaskClaimConflict(conflict) => {
+                Self::conflict(conflict.code(), conflict.to_string())
+            }
             other => {
                 error!(%other, "board storage operation failed");
                 Self::internal("Failed to persist board change.")
@@ -239,8 +242,8 @@ pub async fn get_board(
     .map_err(|_| BoardApiError::internal("Storage task failed."))?
     .map_err(|err| BoardApiError::from_store(&err))?;
 
-    let claims_by_task =
-        build_project_claim_dtos(ClaimLivenessRuntime::from_context(&context), &claims).await;
+    let runtime = ClaimRuntime::from_context(&context);
+    let claims_by_task = build_project_claim_dtos(&runtime, &claims).await;
     Ok(Json(build_board_snapshot_with_claims(
         project_id,
         board,
@@ -457,7 +460,8 @@ pub async fn update_task(
 
     let claim_dto = match claim {
         Some(active) => {
-            Some(build_claim_dto(ClaimLivenessRuntime::from_context(&context), &active).await)
+            let runtime = ClaimRuntime::from_context(&context);
+            Some(build_claim_dto(&runtime, &active).await)
         }
         None => None,
     };
@@ -484,14 +488,16 @@ pub async fn force_release_task_claim(
     let store = Arc::clone(&context.store);
     let pid_for_release = project_id.clone();
     let released = task::spawn_blocking(move || {
-        store.force_release_task_claim(
-            &pid_for_release,
+        store.force_release_task_claim(&ForceReleaseTaskClaimInput {
+            project_id: pid_for_release,
             task_id,
-            ClaimRevocationReason::ForceReleased,
-            None,
-            false,
-            &actor,
-        )
+            reason: ClaimRevocationReason::ForceReleased,
+            new_owner_label: None,
+            return_to_ready: false,
+            expected_holder: None,
+            write_guard: None,
+            actor,
+        })
     })
     .await
     .map_err(|_| BoardApiError::internal("Storage task failed."))?

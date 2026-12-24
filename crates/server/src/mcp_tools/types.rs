@@ -12,7 +12,9 @@ use beamshift_core::board_event::BoardChangesPage;
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::board_request::TaskRequest;
 use beamshift_core::mcp_auth::McpPrincipal;
-use beamshift_core::task_claim::{ClaimIsolationMode, TaskClaim, TaskClaimRevocation};
+use beamshift_core::task_claim::{
+    ClaimIsolationMode, SubjectLiveness, TaskClaim, TaskClaimRevocation,
+};
 use beamshift_core::task_snippet::TaskSnippet;
 use beamshift_guest_wire::{BoardChangesStatusWire, BoardNotificationEvent};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -302,18 +304,20 @@ pub(crate) struct ClaimOutput {
     pub owner_subject: String,
     pub owner_label: String,
     pub owner_alive: bool,
+    pub owner_liveness: &'static str,
     pub claimed_at: i64,
 }
 
 impl ClaimOutput {
-    pub(crate) fn from_claim(claim: &TaskClaim, owner_alive: bool) -> Self {
+    pub(crate) fn from_claim(claim: &TaskClaim, liveness: SubjectLiveness) -> Self {
         Self {
             task_id: claim.task_id.as_i64(),
             isolation_mode: claim.isolation_mode.as_str(),
             canonical_path: claim.canonical_path.clone(),
             owner_subject: claim.owner_subject.to_string(),
             owner_label: claim.owner_label.clone(),
-            owner_alive,
+            owner_alive: liveness == SubjectLiveness::Alive,
+            owner_liveness: liveness.as_str(),
             claimed_at: claim.claimed_at,
         }
     }
@@ -363,6 +367,9 @@ pub(crate) struct ClaimConflictOutput {
 pub(crate) struct ReleaseClaimOutput {
     pub released: bool,
     pub task_id: i64,
+    pub returned_to_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_owner_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

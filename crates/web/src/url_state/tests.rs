@@ -27,11 +27,11 @@ use super::query::{
     MAX_URL_COLLAPSED_LANES, MAX_URL_EXPANDED_KEYS, MAX_URL_EXPANDED_VMS, MAX_URL_SIDEPANE_TABS,
 };
 use super::{
-    ChatRouteTarget, SessionsView, Stage, UrlActivityOverlay, UrlBoardView, UrlDashboardView,
-    UrlDraftOverlay, UrlGitOverlay, UrlImportOverlay, UrlSettingsOverlay, UrlSidepaneOverlay,
-    UrlState, UrlSupervisionView, UrlTransferOverlay, WorkspaceTarget, apply_inbound_url_sync,
-    apply_outbound_url_sync, normalize_collapsed_lanes, normalize_expanded_keys,
-    normalize_expanded_vm_ids,
+    ChatRouteTarget, SessionsView, SheetView, Stage, UrlActivityOverlay, UrlBoardView,
+    UrlDashboardView, UrlDraftOverlay, UrlGitOverlay, UrlImportOverlay, UrlSettingsOverlay,
+    UrlSidepaneOverlay, UrlState, UrlSupervisionView, UrlTransferOverlay, WorkspaceTarget,
+    apply_inbound_url_sync, apply_outbound_url_sync, normalize_collapsed_lanes,
+    normalize_expanded_keys, normalize_expanded_vm_ids,
 };
 
 #[test]
@@ -640,4 +640,33 @@ fn url_sync_step_helpers_prevent_initial_clobber_and_handle_outbound_and_popstat
         apply_outbound_url_sync(Some(&next_from_user), &popstate_closed, &popstate_closed),
         None
     );
+}
+
+#[test]
+fn host_login_url_roundtrips_and_clears_blocking_overlays() {
+    let parsed = UrlState::parse_url("/login/tab-auth-1");
+    assert_eq!(parsed.host_login_tab(), Some("tab-auth-1"));
+    assert_eq!(parsed.stage(), Stage::Sessions);
+    assert!(parsed.is_terminal_mode());
+    assert_eq!(parsed.to_url(), "/login/tab-auth-1");
+
+    let mut state = UrlState::parse_url(
+        "/p/p1/sessions/chat/7?settings=harnesses&switcher=projects&git=1&import=1&transfer=7",
+    );
+    state.view = SheetView::AddProject;
+    assert!(state.overlays.settings.is_some());
+    assert!(state.overlays.switcher.is_some());
+    assert!(state.overlays.git.is_some());
+    assert!(state.overlays.import.is_some());
+
+    state.open_host_login_terminal(String::from("login-tab-9"));
+    assert_eq!(state.host_login_tab(), Some("login-tab-9"));
+    assert_eq!(state.overlays.settings, None);
+    assert_eq!(state.overlays.switcher, None);
+    assert_eq!(state.overlays.git, None);
+    assert_eq!(state.overlays.import, None);
+    assert_eq!(state.overlays.transfer, None);
+    assert_eq!(state.overlays.unlock, None);
+    assert_eq!(state.view, SheetView::None);
+    assert_eq!(state.to_url(), "/login/login-tab-9");
 }

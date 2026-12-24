@@ -98,7 +98,7 @@ impl HarnessPolicy {
     }
 
     #[must_use]
-    pub fn login_args_for(&self, id: &HarnessId, provider: Option<&str>) -> Vec<String> {
+    pub fn login_args_for(&self, id: &HarnessId, provider: Option<&str>) -> Option<Vec<String>> {
         self.layer.login_args_for(id, provider)
     }
 

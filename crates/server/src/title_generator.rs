@@ -79,6 +79,7 @@ pub(crate) struct TitleDeriveRequest {
 #[derive(Debug)]
 pub(crate) enum TitleDeriveError {
     VmNotWarm,
+    HarnessAuthRequired { message: String },
     VmLease(ManagerVmLeaseError),
     Agentd(AgentdBridgeError),
     SessionKey(InvalidSessionKey),
@@ -98,6 +99,7 @@ impl fmt::Display for TitleDeriveError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::VmNotWarm => formatter.write_str("manager VM is not warm"),
+            Self::HarnessAuthRequired { message } => formatter.write_str(message),
             Self::VmLease(err) => write!(formatter, "failed to acquire manager VM: {err}"),
             Self::Agentd(err) => write!(formatter, "agentd title derivation failed: {err}"),
             Self::SessionKey(err) => write!(formatter, "invalid title session key: {err}"),
@@ -133,6 +135,7 @@ impl Error for TitleDeriveError {
             Self::Store(source) => Some(source),
             Self::Task(source) => Some(source),
             Self::VmNotWarm
+            | Self::HarnessAuthRequired { .. }
             | Self::UnexpectedToolUse { .. }
             | Self::TurnFailed { .. }
             | Self::TurnCancelled

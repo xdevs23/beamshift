@@ -398,3 +398,75 @@ async fn idle_shutdown_refuses_live_exited_background_boot_and_opening_tabs()
     assert_eq!(runtime.try_begin_idle_shutdown(), Ok(()));
     Ok(())
 }
+
+#[tokio::test]
+async fn open_tab_spawns_host_command_and_reports_exit_status()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use beamshift_contracts::HarnessId;
+    use beamshift_core::change::{ChangeBus, ChangeSignal};
+    use beamshift_core::terminal::{
+        TabExitHook, TabId, TabKind, TabMeta, TabState, TerminalBackend,
+    };
+
+    struct NoopHooks;
+    impl ChangeBus for NoopHooks {
+        fn publish(&self, _signal: ChangeSignal) {}
+    }
+    impl TabExitHook for NoopHooks {
+        fn tab_exited(&self, _meta: &TabMeta) {}
+    }
+
+    let hooks = Arc::new(NoopHooks);
+    let runtime = PtyRuntime::new(
+        sample_toolchain(),
+        Arc::clone(&hooks) as Arc<dyn ChangeBus>,
+        None,
+        hooks as Arc<dyn TabExitHook>,
+    );
+    let size = TerminalSize::new(80, 24).ok_or("invalid terminal size")?;
+    let tab_id = TabId::new("host-cmd-tab-1");
+    let harness = HarnessId::parse("cc")?;
+    let opened = runtime.open_tab_with_host_files(
+        tab_id.clone(),
+        LaunchSpec::HostCommand {
+            owner: TabOwner::HostLogin {
+                harness: harness.clone(),
+            },
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                String::from("-c"),
+                String::from("printf 'host-login-ready\\n'; exit 0"),
+            ],
+            workdir: std::env::temp_dir().to_string_lossy().into_owned(),
+            label: String::from("Claude Code login"),
+        },
+        size,
+        &[],
+        &sample_toolchain(),
+    )?;
+    assert_eq!(opened.id, tab_id);
+    assert_eq!(opened.kind, TabKind::Local);
+    assert_eq!(opened.owner, TabOwner::HostLogin { harness });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let meta = runtime
+            .get_tab(&tab_id)?
+            .ok_or("host command tab vanished")?;
+        if let TabState::Exited { code } = meta.state {
+            assert_eq!(code, 0);
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("host command tab did not exit within timeout".into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert!(runtime.close_tab(&tab_id)?);
+    assert_eq!(runtime.try_begin_idle_shutdown(), Ok(()));
+    Ok(())
+}

@@ -3,13 +3,28 @@
 use std::ffi::{OsStr, OsString};
 
 use beamshift_harness::{
-    HarnessAuthSpec, HarnessAuthStatus, owned_login_args, run_auth_check_command,
+    AuthCommandOutput, HarnessAuthSpec, HarnessAuthStatus, owned_login_args,
+    run_auth_check_command, summarize_auth_command_output,
 };
 
 pub(crate) const CODEX_AUTH_SPEC: HarnessAuthSpec = HarnessAuthSpec {
     flake_attr: "harness-codex",
     login_args: &["login"],
+    requires_provider_for_login: false,
 };
+
+fn is_codex_not_logged_in(output: &AuthCommandOutput) -> bool {
+    output.stdout.to_ascii_lowercase().contains("not logged in")
+        || output.stderr.to_ascii_lowercase().contains("not logged in")
+}
+
+fn unknown_codex_exit(output: &AuthCommandOutput) -> HarnessAuthStatus {
+    let reason = match summarize_auth_command_output(output) {
+        Some(summary) => format!("Codex auth check failed ({}): {summary}", output.status),
+        None => format!("Codex auth check exited unexpectedly ({}).", output.status),
+    };
+    HarnessAuthStatus::Unknown { reason }
+}
 
 pub(crate) async fn check_codex_auth(
     program: &OsStr,
@@ -17,14 +32,14 @@ pub(crate) async fn check_codex_auth(
 ) -> HarnessAuthStatus {
     match run_auth_check_command(program, prefix_args, &["login", "status"]).await {
         Ok(output) if output.status.success() => HarnessAuthStatus::Authenticated,
-        Ok(output) if output.status.code() == Some(1) => HarnessAuthStatus::Unauthenticated {
-            detail: String::from("Codex is not signed in."),
-            provider: None,
-            login_args: owned_login_args(CODEX_AUTH_SPEC.login_args),
-        },
-        Ok(output) => HarnessAuthStatus::Unknown {
-            reason: format!("Codex auth check exited unexpectedly ({}).", output.status),
-        },
+        Ok(output) if output.status.code() == Some(1) && is_codex_not_logged_in(&output) => {
+            HarnessAuthStatus::Unauthenticated {
+                detail: String::from("Codex is not signed in."),
+                provider: None,
+                login_args: Some(owned_login_args(CODEX_AUTH_SPEC.login_args)),
+            }
+        }
+        Ok(output) => unknown_codex_exit(&output),
         Err(err) => HarnessAuthStatus::Unknown {
             reason: format!("Failed to run Codex auth check: {err}"),
         },
@@ -84,6 +99,7 @@ mod tests {
         if let Some(spec) = spec {
             assert_eq!(spec.flake_attr, "harness-codex");
             assert_eq!(spec.login_args, &["login"]);
+            assert!(!spec.requires_provider_for_login);
         }
 
         let ok_script = write_script(
@@ -100,7 +116,11 @@ mod tests {
             .await;
         assert_eq!(status, HarnessAuthStatus::Authenticated);
 
-        let unauth_script = write_script(&dir.path, "unauth.sh", "#!/bin/sh\nexit 1\n")?;
+        let unauth_script = write_script(
+            &dir.path,
+            "unauth.sh",
+            "#!/bin/sh\nprintf 'Not logged in\\n' >&2\nexit 1\n",
+        )?;
         let status = driver
             .check_auth_with_command(
                 unauth_script.as_os_str(),
@@ -113,9 +133,37 @@ mod tests {
             HarnessAuthStatus::Unauthenticated {
                 detail: String::from("Codex is not signed in."),
                 provider: None,
-                login_args: vec![String::from("login")],
+                login_args: Some(vec![String::from("login")]),
             }
         );
+
+        let bare_exit_one = write_script(&dir.path, "bare1.sh", "#!/bin/sh\nexit 1\n")?;
+        let status = driver
+            .check_auth_with_command(
+                bare_exit_one.as_os_str(),
+                &[],
+                HarnessAuthCheckTarget::default(),
+            )
+            .await;
+        assert!(matches!(status, HarnessAuthStatus::Unknown { .. }));
+
+        let nix_err_script = write_script(
+            &dir.path,
+            "nix-err.sh",
+            "#!/bin/sh\nprintf 'error: flake does not provide attribute harness-codex\\n' >&2\nexit 1\n",
+        )?;
+        let status = driver
+            .check_auth_with_command(
+                nix_err_script.as_os_str(),
+                &[],
+                HarnessAuthCheckTarget::default(),
+            )
+            .await;
+        assert!(matches!(
+            status,
+            HarnessAuthStatus::Unknown { ref reason }
+                if reason.contains("does not provide attribute harness-codex")
+        ));
 
         let err_script = write_script(&dir.path, "err.sh", "#!/bin/sh\nexit 2\n")?;
         let status = driver

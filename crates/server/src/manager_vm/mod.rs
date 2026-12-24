@@ -742,8 +742,47 @@ impl ManagerVmPool {
         &self.toolchain
     }
 
+    #[must_use]
+    pub const fn harnesses(&self) -> &Arc<HarnessPolicy> {
+        &self.harnesses
+    }
+
     pub async fn has_live_vm(&self, conv_id: ConversationId) -> bool {
-        self.vms.lock().await.contains_key(&conv_id)
+        let adopted_vm_id = {
+            let guard = self.vms.lock().await;
+            let Some(entry) = guard.get(&conv_id) else {
+                return false;
+            };
+            match entry.phase {
+                ManagedVmPhase::Evicting => return false,
+                ManagedVmPhase::Booting => return true,
+                ManagedVmPhase::Active => {
+                    if self
+                        .agentd
+                        .connected_peer_for_conversation(conv_id)
+                        .is_some()
+                    {
+                        return true;
+                    }
+                    if !entry.adopted {
+                        return false;
+                    }
+                    let adopted_at = entry.adopted_at.unwrap_or(entry.last_active_at);
+                    if adopted_at.elapsed() >= ADOPTED_RECONNECT_TIMEOUT {
+                        return false;
+                    }
+                    entry.vm_id.clone()
+                }
+            }
+        };
+        let Some(vm_id) = adopted_vm_id else {
+            return false;
+        };
+        let vm_id_owned = vm_id.as_str().to_owned();
+        matches!(
+            task::spawn_blocking(move || try_is_vm_running(&vm_id_owned)).await,
+            Ok(Ok(true))
+        )
     }
 
     #[must_use]

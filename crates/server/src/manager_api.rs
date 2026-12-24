@@ -87,7 +87,7 @@ use crate::manager_records::{
     stored_config_to_conversation_config, streaming_tail_to_dto,
 };
 use crate::manager_runner::{
-    ActiveSteerState, ManagerRunner, SteerActiveTurnError, SteerAttemptMode,
+    ActiveSteerState, ManagerRunner, PreverifiedTurnAuth, SteerActiveTurnError, SteerAttemptMode,
 };
 use crate::manager_vm::{CatalogRefreshError, ConversationDirScope, ManagerVmPool};
 use crate::routes::ServerContext;
@@ -1442,7 +1442,7 @@ async fn send_message_for_kind(
         return Err(ManagerApiError::EmptyMessage);
     }
 
-    ensure_cold_conversation_harness_authenticated(
+    let verified_auth = ensure_conversation_harness_authenticated(
         &session,
         &context,
         &project_id,
@@ -1496,7 +1496,30 @@ async fn send_message_for_kind(
     )
     .await;
 
-    let conv_id = ConversationId::new(response.conversation_id);
+    record_auth_binding_and_wake(
+        &context,
+        &session,
+        ConversationId::new(response.conversation_id),
+        BlockId::new(response.block_id),
+        verified_auth,
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+async fn record_auth_binding_and_wake(
+    context: &ServerContext,
+    session: &AuthenticatedSession,
+    conv_id: ConversationId,
+    block_id: BlockId,
+    verified_auth: Option<ResolvedSendAuthTarget>,
+) {
+    if let Some(verified) = verified_auth {
+        context
+            .manager_runner
+            .record_preverified_auth(conv_id, verified.into_turn_auth(block_id));
+    }
     context
         .manager_vms
         .record_conversation_access_binding(
@@ -1506,8 +1529,6 @@ async fn send_message_for_kind(
         )
         .await;
     context.manager_runner.wake(conv_id);
-
-    Ok((StatusCode::CREATED, Json(response)))
 }
 
 struct DirectSteerInput<'a> {
@@ -1789,7 +1810,7 @@ async fn send_command_for_kind(
         model: payload.model,
         reasoning_effort: payload.reasoning_effort,
     };
-    ensure_cold_conversation_harness_authenticated(
+    let verified_auth = ensure_conversation_harness_authenticated(
         &session,
         &context,
         &project_id,
@@ -1824,6 +1845,12 @@ async fn send_command_for_kind(
     .await?;
 
     let conv_id = ConversationId::new(response.conversation.id);
+    if let Some(verified) = verified_auth {
+        context.manager_runner.record_preverified_auth(
+            conv_id,
+            verified.into_turn_auth(BlockId::new(response.command_block_id)),
+        );
+    }
     context
         .manager_vms
         .record_conversation_access_binding(
@@ -2085,6 +2112,19 @@ struct ResolvedSendAuthTarget {
     harness: HarnessId,
     model: Option<String>,
     provider: Option<String>,
+    switched_harness_or_provider: bool,
+}
+
+impl ResolvedSendAuthTarget {
+    fn into_turn_auth(self, block_id: BlockId) -> PreverifiedTurnAuth {
+        PreverifiedTurnAuth {
+            block_id,
+            harness: self.harness,
+            provider: self.provider,
+            model: self.model,
+            verified_at: std::time::Instant::now(),
+        }
+    }
 }
 
 fn resolve_send_auth_target(
@@ -2100,24 +2140,44 @@ fn resolve_send_auth_target(
     validate_selection_override(&catalog, selection)?;
     ensure_project_exists(store, project_id)?;
 
-    let (harness, model) = match conversation_id {
+    let (harness, model, previous) = match conversation_id {
         None => {
             let cfg = manager_conversation::resolve_initial_config(
                 store, &catalog, project_id, kind, selection,
             )
             .map_err(ManagerApiError::from_service)?;
-            (cfg.harness, Some(cfg.model))
+            (cfg.harness, Some(cfg.model), None)
         }
         Some(raw_cid) => {
             let conv_id = ConversationId::new(raw_cid);
             drop(load_project_conversation_by_kind(
                 store, project_id, kind, conv_id,
             )?);
-            let blocks = store
-                .list_blocks(conv_id)
-                .map_err(|err| ManagerApiError::from_store(&err))?;
-            let existing_config = active_conversation_config(&blocks);
-            if selection.is_present() {
+            let existing_config = store
+                .latest_conversation_config(conv_id)
+                .map_err(|err| ManagerApiError::from_store(&err))?
+                .and_then(stored_config_to_conversation_config);
+            let session_record = if existing_config.is_none() {
+                store
+                    .get_manager_session(conv_id)
+                    .map_err(|err| ManagerApiError::from_store(&err))?
+            } else {
+                None
+            };
+            let previous = existing_config
+                .as_ref()
+                .map(|cfg| {
+                    let prev_provider =
+                        resolve_model_provider(&loaded.models, &cfg.harness, &cfg.model)
+                            .map(str::to_owned);
+                    (cfg.harness.clone(), prev_provider)
+                })
+                .or_else(|| {
+                    session_record
+                        .as_ref()
+                        .map(|record| (record.harness.clone(), None))
+                });
+            let (harness, model) = if selection.is_present() {
                 let resolved = manager_conversation::resolve_selection_for_existing(
                     &catalog,
                     existing_config.as_ref(),
@@ -2130,10 +2190,7 @@ fn resolve_send_auth_target(
                     manager_conversation::ensure_existing_config_allowed(&catalog, active_cfg)
                         .map_err(ManagerApiError::from_service)?;
                 (validated.harness, Some(validated.model))
-            } else if let Some(session_record) = store
-                .get_manager_session(conv_id)
-                .map_err(|err| ManagerApiError::from_store(&err))?
-            {
+            } else if let Some(session_record) = session_record {
                 manager_conversation::ensure_session_harness_usable(
                     &catalog,
                     &session_record.harness,
@@ -2146,7 +2203,8 @@ fn resolve_send_auth_target(
                 )
                 .map_err(ManagerApiError::from_service)?;
                 (cfg.harness, Some(cfg.model))
-            }
+            };
+            (harness, model, previous)
         }
     };
 
@@ -2154,28 +2212,37 @@ fn resolve_send_auth_target(
         .as_deref()
         .and_then(|model_id| resolve_model_provider(&loaded.models, &harness, model_id))
         .map(str::to_owned);
+    let switched_harness_or_provider = match previous {
+        Some((prev_harness, prev_provider)) => prev_harness != harness || prev_provider != provider,
+        None => false,
+    };
     Ok(ResolvedSendAuthTarget {
         harness,
         model,
         provider,
+        switched_harness_or_provider,
     })
 }
 
-async fn ensure_cold_conversation_harness_authenticated(
+async fn ensure_conversation_harness_authenticated(
     session: &AuthenticatedSession,
     context: &ServerContext,
     project_id: &ProjectId,
     kind: ConversationKind,
     conversation_id: Option<i64>,
     selection: &SelectionOverride,
-) -> Result<(), ManagerApiError> {
-    if let Some(raw_cid) = conversation_id
-        && context
-            .manager_vms
-            .has_live_vm(ConversationId::new(raw_cid))
-            .await
-    {
-        return Ok(());
+) -> Result<Option<ResolvedSendAuthTarget>, ManagerApiError> {
+    let has_warm_vm = match conversation_id {
+        Some(raw_cid) => {
+            context
+                .manager_vms
+                .has_live_vm(ConversationId::new(raw_cid))
+                .await
+        }
+        None => false,
+    };
+    if has_warm_vm && !selection.is_present() {
+        return Ok(None);
     }
     let harnesses = Arc::clone(&context.harnesses);
     let pid = project_id.clone();
@@ -2188,6 +2255,9 @@ async fn ensure_cold_conversation_harness_authenticated(
         resolve_send_auth_target(store, &harnesses, &pid, kind, conversation_id, &sel)
     })
     .await?;
+    if has_warm_vm && !target.switched_harness_or_provider {
+        return Ok(None);
+    }
     let can_run_host_login = session.allows_untargeted(Permission::HostHarnessesManage);
     match check_harness_auth(
         &context.harnesses,
@@ -2201,7 +2271,9 @@ async fn ensure_cold_conversation_harness_authenticated(
     )
     .await
     {
-        HarnessAuthCheckOutcome::Authenticated | HarnessAuthCheckOutcome::NotRequired => Ok(()),
+        HarnessAuthCheckOutcome::Authenticated | HarnessAuthCheckOutcome::NotRequired => {
+            Ok(Some(target))
+        }
         HarnessAuthCheckOutcome::Unauthenticated(details) => {
             Err(ManagerApiError::HarnessAuthRequired(Box::new(details)))
         }
@@ -2211,7 +2283,7 @@ async fn ensure_cold_conversation_harness_authenticated(
                 %reason,
                 "could not verify harness authentication before headless VM launch; proceeding"
             );
-            Ok(())
+            Ok(Some(target))
         }
     }
 }

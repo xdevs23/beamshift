@@ -501,3 +501,70 @@ async fn client_gates_tab_operations_when_tabs_capability_absent() -> Result<(),
     assert!(server.await?);
     Ok(())
 }
+
+#[tokio::test]
+async fn client_refuses_host_command_when_daemon_lacks_host_command_capability()
+-> Result<(), Box<dyn Error>> {
+    use beamshift_contracts::HarnessId;
+    use beamshift_core::terminal::{LaunchSpec, TabOwner};
+
+    let dir = TempDataDir::new()?;
+    let run_dir = RunDirectory::new(&dir.path());
+    run_dir.create()?;
+    let listener = UnixListener::bind(run_dir.socket_path())?;
+
+    let server = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return false;
+        };
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = FrameReader::new(read_half);
+        let mut writer = FrameWriter::new(write_half);
+        if let Ok(Some(ObservedClientHello::Rpc(ObservedRpc::Ping))) = reader.read().await {
+            let reply = FuturePong::Pong {
+                daemon_pid: 92,
+                capabilities: vec!["tabs"],
+                extra: 0,
+            };
+            return writer.write(&reply).await.is_ok();
+        }
+        false
+    });
+
+    let client = DaemonClient::connect_or_spawn(
+        dir.path(),
+        PathBuf::from("/nonexistent-daemon"),
+        sample_toolchain_wire(),
+    )
+    .await?;
+    assert!(client.capabilities().supports(&DaemonCapability::Tabs));
+    assert!(
+        !client
+            .capabilities()
+            .supports(&DaemonCapability::HostCommand)
+    );
+
+    let Some(size) = TerminalSize::new(80, 24) else {
+        return Err("invalid test terminal size".into());
+    };
+    let spec = LaunchSpec::HostCommand {
+        owner: TabOwner::HostLogin {
+            harness: HarnessId::parse("cc")?,
+        },
+        program: PathBuf::from("nix"),
+        args: vec![String::from("run")],
+        workdir: String::from("/tmp"),
+        label: String::from("Claude Code login"),
+    };
+    let result = client
+        .open_tab(TabId::new("host-login-1"), spec, size, Vec::new())
+        .await;
+    assert!(matches!(
+        result,
+        Err(DaemonClientError::UnsupportedCapability(
+            DaemonCapability::HostCommand
+        ))
+    ));
+    assert!(server.await?);
+    Ok(())
+}

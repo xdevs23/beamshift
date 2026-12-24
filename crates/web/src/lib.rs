@@ -259,7 +259,13 @@ fn App() -> impl IntoView {
         set_url_state,
     );
     provide_context(harness_consent);
-    let harness_auth = HarnessAuthCtx::new(set_url_state, set_tabs_rev, show_toast);
+    let harness_auth = HarnessAuthCtx::new(
+        url_state,
+        set_url_state,
+        set_tabs_rev,
+        set_ledger_rev,
+        show_toast,
+    );
     provide_context(harness_auth);
     provide_context(ManagerMaterializerCtx::new());
     setup_harness_consent_loader(catalog_rev, harness_consent);
@@ -366,6 +372,7 @@ fn App() -> impl IntoView {
         tabs_fresh,
         active_project,
         session_deps,
+        harness_auth,
         show_toast,
     });
     let current_stage = Memo::new(move |_| url_state.with(UrlState::stage));
@@ -514,6 +521,20 @@ fn App() -> impl IntoView {
 
     setup_project_ui_tracking(active_project, url_state, tabs, session_deps.closed_tab_ids);
 
+    let host_login_exit_return = Effect::new(move |_| {
+        if let Some(tab) = active_tab.get()
+            && tab.owner.host_login_harness().is_some()
+            && matches!(
+                tab.state,
+                beamshift_contracts::TabStateWire::Exited { code: 0 }
+            )
+            && harness_auth.has_return_for_tab_untracked(&tab.id)
+        {
+            harness_auth.return_from_host_login(&tab.id, true);
+        }
+    });
+    on_cleanup(move || host_login_exit_return.stop());
+
     let active_tab_id = Memo::new(move |_| active_tab.get().map(|tab| tab.id));
     let active_session_target = Memo::new(move |_| {
         url_state.with(|state| {
@@ -565,6 +586,7 @@ fn App() -> impl IntoView {
     setup_vanished_vm_tracking(session_deps, tabs_fresh);
     setup_vm_reattach(
         session_deps,
+        harness_auth,
         tabs_fresh,
         vms_fresh,
         all_vms,
@@ -694,7 +716,7 @@ fn App() -> impl IntoView {
         }
     });
 
-    let on_close_tab = build_close_tab_callback(session_deps);
+    let on_close_tab = build_close_tab_callback(session_deps, harness_auth);
 
     let on_stop_vm = build_stop_vm_callback(session_deps, stopping_vm, set_stopping_vm);
 
@@ -1419,6 +1441,7 @@ struct TabsLoaderDeps {
     tabs_fresh: RwSignal<bool>,
     active_project: Memo<Option<ProjectRecord>>,
     session_deps: SessionActionDeps,
+    harness_auth: HarnessAuthCtx,
     show_toast: Callback<(String, bool)>,
 }
 
@@ -1431,6 +1454,7 @@ fn setup_tabs_loader(deps: &TabsLoaderDeps) {
         tabs_fresh,
         active_project,
         session_deps,
+        harness_auth,
         show_toast,
     } = *deps;
     let req_seq = RwSignal::new(0_u64);
@@ -1454,7 +1478,11 @@ fn setup_tabs_loader(deps: &TabsLoaderDeps) {
                     set_all_tabs.set(list);
                     tabs_fresh.set(true);
                     if reconcile {
-                        reconcile_url_with_tabs(session_deps, active_project.get_untracked());
+                        reconcile_url_with_tabs(
+                            session_deps,
+                            harness_auth,
+                            active_project.get_untracked(),
+                        );
                     }
                 }
                 Err(err) => {

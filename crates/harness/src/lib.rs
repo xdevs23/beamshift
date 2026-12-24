@@ -21,7 +21,7 @@ pub use attachments::{
 };
 pub use auth::{
     AuthCommandOutput, HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus,
-    owned_login_args, run_auth_check_command,
+    owned_login_args, run_auth_check_command, summarize_auth_command_output,
 };
 pub use beamshift_contracts::{
     HarnessId, InvalidHarnessId, MAX_HARNESS_ID_LEN, ReasoningEffortLevel,

@@ -15,7 +15,8 @@ use crate::api::ApiError;
 use crate::harness_policy::HarnessPolicy;
 
 pub const DEFAULT_BEAMSHIFT_FLAKE: &str = "github:xdevs23/beamshift";
-const MAX_PROVIDER_LEN: usize = 64;
+const MAX_PROVIDER_LEN: usize = 128;
+const MAX_MODEL_LEN: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessAuthCheckOutcome {
@@ -80,22 +81,64 @@ pub fn format_nix_login_command(
     }
 }
 
-pub fn validate_login_provider(raw: Option<&str>) -> Result<Option<String>, ApiError> {
-    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+#[must_use]
+pub fn format_nix_login_command_template(spec: HarnessAuthSpec, toolchain: &VmToolchain) -> String {
+    let flake_ref = configured_flake_ref(toolchain).unwrap_or(DEFAULT_BEAMSHIFT_FLAKE);
+    let installable = format!("{flake_ref}#{}", spec.flake_attr);
+    if spec.login_args.is_empty() {
+        format!("nix run {} -- <provider>", shell_quote_arg(&installable))
+    } else {
+        let args = spec
+            .login_args
+            .iter()
+            .map(|arg| shell_quote_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "nix run {} -- {args} <provider>",
+            shell_quote_arg(&installable)
+        )
+    }
+}
+
+fn validate_non_flag_arg(
+    raw: Option<&str>,
+    max_len: usize,
+    code: &'static str,
+    message: &'static str,
+) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else {
         return Ok(None);
     };
-    if trimmed.len() > MAX_PROVIDER_LEN
-        || trimmed.starts_with('-')
-        || !trimmed
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return Err(ApiError::bad_request(
-            "invalid_provider",
-            "Provider name contains unsupported characters.",
-        ));
+    if raw.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(code, message));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > max_len || trimmed.starts_with('-') {
+        return Err(ApiError::bad_request(code, message));
     }
     Ok(Some(trimmed.to_owned()))
+}
+
+pub fn validate_login_provider(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    validate_non_flag_arg(
+        raw,
+        MAX_PROVIDER_LEN,
+        "invalid_provider",
+        "Provider name is invalid.",
+    )
+}
+
+pub fn validate_check_model(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    validate_non_flag_arg(
+        raw,
+        MAX_MODEL_LEN,
+        "invalid_model",
+        "Model name is invalid.",
+    )
 }
 
 pub fn build_host_login_command(
@@ -113,7 +156,24 @@ pub fn build_host_login_command(
             ),
         ));
     };
-    let login_args = harnesses.login_args_for(harness, provider);
+    let Some(login_args) = harnesses.login_args_for(harness, provider) else {
+        if spec.requires_provider_for_login {
+            return Err(ApiError::bad_request(
+                "provider_required",
+                format!(
+                    "Select a provider to sign in to {}.",
+                    harnesses.display_name(harness)
+                ),
+            ));
+        }
+        return Err(ApiError::bad_request(
+            "harness_auth_unsupported",
+            format!(
+                "{} does not support host sign-in.",
+                harnesses.display_name(harness)
+            ),
+        ));
+    };
     if let Some(flake_ref) = configured_flake_ref(toolchain) {
         let mut args = vec![
             String::from("run"),
@@ -202,14 +262,22 @@ pub async fn check_harness_auth(
             provider,
             login_args,
         } => {
-            let login_command = format_nix_login_command(spec, toolchain, &login_args);
+            let requires_provider = spec.requires_provider_for_login;
+            let login_command = match login_args.as_deref() {
+                Some(args) => Some(format_nix_login_command(spec, toolchain, args)),
+                None if requires_provider => {
+                    Some(format_nix_login_command_template(spec, toolchain))
+                }
+                None => None,
+            };
             HarnessAuthCheckOutcome::Unauthenticated(HarnessAuthRequiredDetails {
                 harness: harness.clone(),
                 display_name: harnesses.display_name(harness).to_owned(),
                 provider,
                 detail: (!detail.trim().is_empty()).then_some(detail),
-                login_command: Some(login_command),
+                login_command,
                 can_run_host_login,
+                requires_provider,
             })
         }
         HarnessAuthStatus::Unknown { reason } => HarnessAuthCheckOutcome::Unknown { reason },
@@ -264,9 +332,16 @@ pub fn outcome_to_check_response(
     outcome: HarnessAuthCheckOutcome,
 ) -> HarnessAuthCheckResponse {
     let display_name = harnesses.display_name(harness).to_owned();
-    let default_login_command = harnesses.auth_spec(harness).map(|spec| {
-        let login_args = harnesses.login_args_for(harness, provider_hint);
-        format_nix_login_command(spec, toolchain, &login_args)
+    let auth_spec = harnesses.auth_spec(harness);
+    let requires_provider = auth_spec.is_some_and(|spec| spec.requires_provider_for_login);
+    let default_login_command = auth_spec.and_then(|spec| {
+        if let Some(login_args) = harnesses.login_args_for(harness, provider_hint) {
+            Some(format_nix_login_command(spec, toolchain, &login_args))
+        } else if spec.requires_provider_for_login {
+            Some(format_nix_login_command_template(spec, toolchain))
+        } else {
+            None
+        }
     });
     match outcome {
         HarnessAuthCheckOutcome::NotRequired => HarnessAuthCheckResponse {
@@ -276,7 +351,8 @@ pub fn outcome_to_check_response(
             provider: provider_hint.map(str::to_owned),
             detail: None,
             login_command: None,
-            can_run_host_login,
+            can_run_host_login: false,
+            requires_provider: false,
         },
         HarnessAuthCheckOutcome::Authenticated => HarnessAuthCheckResponse {
             harness: harness.clone(),
@@ -286,6 +362,7 @@ pub fn outcome_to_check_response(
             detail: None,
             login_command: default_login_command,
             can_run_host_login,
+            requires_provider,
         },
         HarnessAuthCheckOutcome::Unauthenticated(details) => HarnessAuthCheckResponse {
             harness: details.harness,
@@ -295,6 +372,7 @@ pub fn outcome_to_check_response(
             detail: details.detail,
             login_command: details.login_command,
             can_run_host_login: details.can_run_host_login,
+            requires_provider: details.requires_provider,
         },
         HarnessAuthCheckOutcome::Unknown { reason } => HarnessAuthCheckResponse {
             harness: harness.clone(),
@@ -304,6 +382,7 @@ pub fn outcome_to_check_response(
             detail: Some(reason),
             login_command: default_login_command,
             can_run_host_login,
+            requires_provider,
         },
     }
 }
@@ -314,7 +393,8 @@ mod tests {
     use beamshift_isolated_vm::VmToolchain;
 
     use super::{
-        DEFAULT_BEAMSHIFT_FLAKE, format_nix_login_command, shell_quote_arg, validate_login_provider,
+        DEFAULT_BEAMSHIFT_FLAKE, format_nix_login_command, format_nix_login_command_template,
+        shell_quote_arg, validate_check_model, validate_login_provider,
     };
 
     #[test]
@@ -322,6 +402,7 @@ mod tests {
         let spec = HarnessAuthSpec {
             flake_attr: "harness-cc",
             login_args: &["auth", "login"],
+            requires_provider_for_login: false,
         };
         let default_tc = VmToolchain::with_default_nix();
         let cmd = format_nix_login_command(
@@ -341,17 +422,56 @@ mod tests {
         let cmd = format_nix_login_command(spec, &spaced_tc, &[]);
         assert_eq!(cmd, "nix run '/my projects/beamshift#harness-cc'");
         assert_eq!(shell_quote_arg("a'b"), "'a'\\''b'");
+
+        let pi_spec = HarnessAuthSpec {
+            flake_attr: "harness-pi",
+            login_args: &["auth", "login"],
+            requires_provider_for_login: true,
+        };
+        assert_eq!(
+            format_nix_login_command_template(pi_spec, &default_tc),
+            format!("nix run {DEFAULT_BEAMSHIFT_FLAKE}#harness-pi -- auth login <provider>")
+        );
+        assert_eq!(
+            format_nix_login_command(
+                pi_spec,
+                &default_tc,
+                &[
+                    String::from("auth"),
+                    String::from("login"),
+                    String::from("my gw"),
+                ],
+            ),
+            format!("nix run {DEFAULT_BEAMSHIFT_FLAKE}#harness-pi -- auth login 'my gw'")
+        );
     }
 
     #[test]
-    fn validate_login_provider_rejects_flags_and_shell_metacharacters() {
+    fn validate_login_provider_and_model_allow_custom_names_and_reject_flags_or_controls() {
         assert_eq!(
             validate_login_provider(Some(" anthropic ")).ok(),
             Some(Some(String::from("anthropic")))
         );
+        assert_eq!(
+            validate_login_provider(Some("my gw")).ok(),
+            Some(Some(String::from("my gw")))
+        );
+        assert_eq!(
+            validate_login_provider(Some("custom/gw")).ok(),
+            Some(Some(String::from("custom/gw")))
+        );
         assert_eq!(validate_login_provider(Some("  ")).ok(), Some(None));
         assert!(validate_login_provider(Some("--help")).is_err());
-        assert!(validate_login_provider(Some("openai;rm -rf /")).is_err());
-        assert!(validate_login_provider(Some("a/b")).is_err());
+        assert!(validate_login_provider(Some("-p")).is_err());
+        assert!(validate_login_provider(Some("openai\nwhoami")).is_err());
+        assert!(validate_login_provider(Some("openai\0bad")).is_err());
+        assert!(validate_login_provider(Some(&"a".repeat(129))).is_err());
+
+        assert_eq!(
+            validate_check_model(Some("anthropic/claude-sonnet-4-5")).ok(),
+            Some(Some(String::from("anthropic/claude-sonnet-4-5")))
+        );
+        assert!(validate_check_model(Some("--json")).is_err());
+        assert!(validate_check_model(Some("model\r\n")).is_err());
     }
 }

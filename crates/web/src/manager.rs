@@ -59,7 +59,7 @@ use crate::draft_sync::{
     merge_source_into_target_server_draft_bg, persist_server_draft_bg, quotes_to_dtos,
 };
 use crate::git_panel::{GitPanelCtx, bind_coding_session_git_context};
-use crate::harness_auth::HarnessAuthCtx;
+use crate::harness_auth::{AuthRetryAction, HarnessAuthCtx};
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote,
@@ -5727,6 +5727,59 @@ fn handle_send_outcome(
     }
 }
 
+fn build_retry_plan_after_restore(
+    ctx: &ActionCtx,
+    origin: &SendOrigin<'_>,
+    still_on_origin: bool,
+    restored_conv_id: Option<i64>,
+    saved_retry: (String, Vec<String>, Vec<String>),
+) -> SendAuthRetryPlan {
+    let post_restore_thread = if still_on_origin {
+        ctx.thread_target
+            .try_get_untracked()
+            .unwrap_or(origin.thread)
+    } else if let Some(cid) = restored_conv_id {
+        ThreadTarget::Selected(cid)
+    } else {
+        origin.thread
+    };
+    let post_restore_epoch = if still_on_origin {
+        ctx.thread_epoch.try_get_untracked().unwrap_or(origin.epoch)
+    } else {
+        origin.epoch
+    };
+    let post_restore_conv_id = restored_conv_id.or_else(|| match post_restore_thread {
+        ThreadTarget::Selected(cid) => Some(cid),
+        ThreadTarget::Latest | ThreadTarget::NewChat => {
+            origin.draft_key.and_then(|key| key.conversation_id)
+        }
+    });
+    let (draft, quotes, attachment_ids) = saved_retry;
+    SendAuthRetryPlan {
+        project_id: origin.project_id.to_owned(),
+        thread: post_restore_thread,
+        epoch: post_restore_epoch,
+        conversation_id: post_restore_conv_id,
+        draft,
+        quotes,
+        attachment_ids,
+        harness: origin
+            .requested_harness
+            .clone()
+            .or_else(|| ctx.model.harness.try_get_untracked().flatten()),
+        model: ctx
+            .model
+            .model_id
+            .try_get_untracked()
+            .filter(|id| !id.is_empty()),
+        reasoning_effort: ctx
+            .model
+            .effort
+            .try_get_untracked()
+            .filter(|level| *level != ReasoningEffortLevel::Unknown),
+    }
+}
+
 fn handle_send_error(
     ctx: &ActionCtx,
     mut origin: SendOrigin<'_>,
@@ -5752,6 +5805,16 @@ fn handle_send_error(
                 cid,
             )
         });
+    let restored_conv_id = origin.materialized.as_ref().map(|conv| conv.id);
+    let saved_retry = (
+        saved.draft.clone(),
+        saved.quotes.clone(),
+        saved
+            .attachments
+            .as_ref()
+            .map(crate::staged_attachments::StagedSendAttachments::attachment_ids)
+            .unwrap_or_default(),
+    );
     let verify_key = if origin_deleted {
         if let Some(attachments) = saved.attachments {
             attachments.discard_on_server();
@@ -5796,12 +5859,15 @@ fn handle_send_error(
             consent_ctx.handle_consent_required_error(err, origin.requested_harness.clone(), None)
         })
         && !ctx.harness_auth.is_some_and(|auth_ctx| {
-            let model_hint = ctx
-                .model
-                .model_id
-                .try_get_untracked()
-                .filter(|id| !id.is_empty());
-            let retry_cb = build_send_auth_retry_callback(ctx, &origin);
+            let plan = build_retry_plan_after_restore(
+                ctx,
+                &origin,
+                still_on_origin,
+                restored_conv_id,
+                saved_retry.clone(),
+            );
+            let model_hint = plan.model.clone();
+            let retry_cb = build_send_auth_retry_callback(ctx, auth_ctx, plan);
             auth_ctx.handle_auth_required_error(err, model_hint, Some(retry_cb))
         })
     {
@@ -5818,18 +5884,141 @@ fn handle_send_error(
     }
 }
 
-fn build_send_auth_retry_callback(ctx: &ActionCtx, origin: &SendOrigin<'_>) -> Callback<()> {
+struct SendAuthRetryPlan {
+    project_id: String,
+    thread: ThreadTarget,
+    epoch: u64,
+    conversation_id: Option<i64>,
+    draft: String,
+    quotes: Vec<String>,
+    attachment_ids: Vec<String>,
+    harness: Option<HarnessId>,
+    model: Option<String>,
+    reasoning_effort: Option<ReasoningEffortLevel>,
+}
+
+fn dispatch_detached_auth_retry(
+    role: ChatSurfaceRole,
+    auth_ctx: HarnessAuthCtx,
+    show_toast: Callback<(String, bool)>,
+    plan: SendAuthRetryPlan,
+) {
+    let set_url_state = auth_ctx.set_url_state();
+    spawn_local(async move {
+        let mut target_conv_id = plan.conversation_id;
+        if role == ChatSurfaceRole::CodingSession && target_conv_id.is_none() {
+            let create_req = CreateManagerConversationRequest {
+                harness: plan.harness.clone(),
+                model: plan.model.clone(),
+                reasoning_effort: plan.reasoning_effort,
+                worktree_id: None,
+                branch: None,
+                create_worktree: false,
+            };
+            match api::create_conversation(role, &plan.project_id, &create_req).await {
+                Ok(created) => target_conv_id = Some(created.conversation.id),
+                Err(err) => {
+                    show_toast.run((err.to_string(), true));
+                    return;
+                }
+            }
+        }
+        let outcome = if let Some(parsed) = parse_slash_command_input(&plan.draft) {
+            let req = SendSlashCommandRequest {
+                conversation_id: target_conv_id,
+                name: parsed.name,
+                args: parsed.args,
+                harness: plan.harness.clone(),
+                model: plan.model.clone(),
+                reasoning_effort: plan.reasoning_effort,
+            };
+            api::send_slash_command(role, &plan.project_id, &req)
+                .await
+                .map(|resp| resp.conversation.id)
+        } else {
+            let content = compose_message_content(&plan.quotes, &plan.draft);
+            if content.trim().is_empty() && plan.attachment_ids.is_empty() {
+                show_toast.run((String::from("Signed in."), false));
+                return;
+            }
+            let draft_target_id = Some(chat_draft_target_id(target_conv_id));
+            let req = SendManagerMessageRequest {
+                conversation_id: target_conv_id,
+                content,
+                harness: plan.harness.clone(),
+                model: plan.model.clone(),
+                reasoning_effort: plan.reasoning_effort,
+                attachment_ids: plan.attachment_ids.clone(),
+                delivery_mode: MessageDeliveryMode::Queue,
+                draft_target_id,
+                draft_revision: Some(0),
+            };
+            api::send_conversation_message(role, &plan.project_id, &req)
+                .await
+                .map(|resp| resp.conversation_id)
+        };
+        match outcome {
+            Ok(sent_conv_id) => {
+                delete_server_draft_bg(
+                    DraftSyncTarget::for_chat(role, &plan.project_id, target_conv_id),
+                    None,
+                );
+                ProjectUiState::update(&plan.project_id, |state| {
+                    state.set_chat_conversation_id(role, Some(sent_conv_id));
+                });
+                if !set_url_state.is_disposed() {
+                    let pid = plan.project_id.clone();
+                    set_url_state.update(|current| match role {
+                        ChatSurfaceRole::Manager => {
+                            current.open_project_manager_chat(
+                                pid,
+                                ChatRouteTarget::Selected(sent_conv_id),
+                            );
+                        }
+                        ChatSurfaceRole::CodingSession => {
+                            current.open_project_headless_chat(pid, Some(sent_conv_id));
+                        }
+                    });
+                }
+                auth_ctx.bump_ledger_rev();
+            }
+            Err(err) => {
+                if !auth_ctx.handle_auth_required_error(&err, plan.model.clone(), None) {
+                    show_toast.run((err.to_string(), true));
+                }
+            }
+        }
+    });
+}
+
+fn build_send_auth_retry_callback(
+    ctx: &ActionCtx,
+    auth_ctx: HarnessAuthCtx,
+    plan: SendAuthRetryPlan,
+) -> AuthRetryAction {
     let retry_ctx = *ctx;
-    let retry_pid = origin.project_id.to_owned();
-    let retry_thread = origin.thread;
-    let retry_epoch = origin.epoch;
-    Callback::new(move |()| {
-        let live_pid = retry_ctx.thread.project_id.try_get_untracked();
+    let role = ctx.role;
+    let show_toast = ctx.show_toast;
+    std::rc::Rc::new(move || {
+        let plan = SendAuthRetryPlan {
+            project_id: plan.project_id.clone(),
+            thread: plan.thread,
+            epoch: plan.epoch,
+            conversation_id: plan.conversation_id,
+            draft: plan.draft.clone(),
+            quotes: plan.quotes.clone(),
+            attachment_ids: plan.attachment_ids.clone(),
+            harness: plan.harness.clone(),
+            model: plan.model.clone(),
+            reasoning_effort: plan.reasoning_effort,
+        };
+        let Some(live_pid) = retry_ctx.thread.project_id.try_get_untracked() else {
+            dispatch_detached_auth_retry(role, auth_ctx, show_toast, plan);
+            return;
+        };
         let live_epoch = retry_ctx.thread_epoch.try_get_untracked();
-        if live_pid.as_deref() != Some(retry_pid.as_str()) || live_epoch != Some(retry_epoch) {
-            retry_ctx
-                .show_toast
-                .run((String::from("Signed in."), false));
+        if live_pid != plan.project_id || live_epoch != Some(plan.epoch) {
+            show_toast.run((String::from("Signed in."), false));
             return;
         }
         let draft = retry_ctx
@@ -5847,13 +6036,14 @@ fn build_send_auth_retry_callback(ctx: &ActionCtx, origin: &SendOrigin<'_>) -> C
             .active_conversation
             .try_get_untracked()
             .flatten()
-            .map(|conv| conv.id);
+            .map(|conv| conv.id)
+            .or(plan.conversation_id);
         if let Some(parsed) = parse_slash_command_input(&draft) {
             dispatch_slash_command_from_composer(
                 &retry_ctx,
-                retry_pid.clone(),
-                retry_thread,
-                retry_epoch,
+                plan.project_id,
+                plan.thread,
+                plan.epoch,
                 target_conv_id,
                 draft,
                 parsed,
@@ -5864,9 +6054,9 @@ fn build_send_auth_retry_callback(ctx: &ActionCtx, origin: &SendOrigin<'_>) -> C
         {
             dispatch_message_from_composer(
                 &retry_ctx,
-                retry_pid.clone(),
-                retry_thread,
-                retry_epoch,
+                plan.project_id,
+                plan.thread,
+                plan.epoch,
                 target_conv_id,
                 ComposerMessageInput {
                     draft,

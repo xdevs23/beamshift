@@ -11,13 +11,14 @@ use crate::attachments::AttachmentController;
 use crate::attachments_ui::AttachFilesDesktop;
 use crate::client_state::SessionsMode;
 use crate::git_panel::GitStatusTrigger;
+use crate::harness_auth::HarnessAuthCtx;
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::host_commands::{HostCommandRail, HostCommandsCtx};
 use crate::hotbar::{HotbarCtx, ProjectHotbar};
 use crate::icons::{
-    IconChevronDown, IconChevronRight, IconClose, IconColumns, IconHome, IconLock,
-    IconMessageSquare, IconMonitor, IconMoon, IconPlus, IconRadar, IconShield, IconSquareDashed,
-    IconStop, IconSun, IconTerminal,
+    IconChevronDown, IconChevronRight, IconClose, IconColumns, IconCornerUpLeft, IconHome,
+    IconLock, IconMessageSquare, IconMonitor, IconMoon, IconPlus, IconRadar, IconShield,
+    IconSquareDashed, IconStop, IconSun, IconTerminal,
 };
 use crate::manager::SessionsModeSwitcher;
 use crate::project_display::{
@@ -187,6 +188,18 @@ pub fn TopIslands(
         matches!(ctx.workspace.get(), Workspace::Project(_))
             && ctx.url_state.with(|state| state.stage() == Stage::Sessions)
     });
+    let harness_auth = use_context::<HarnessAuthCtx>();
+    let active_host_login_return_tab = Memo::new(move |_| {
+        if ctx.workspace.get() != Workspace::HostLogin {
+            return None;
+        }
+        let tab_id = ctx
+            .url_state
+            .with(|state| state.host_login_tab().map(str::to_owned))?;
+        harness_auth
+            .is_some_and(|auth| auth.active_return_for_tab(&tab_id))
+            .then_some(tab_id)
+    });
 
     view! {
         <div class=move || {
@@ -204,6 +217,13 @@ pub fn TopIslands(
                 >
                     <StageNavButtons ctx=ctx />
                 </nav>
+                <Show when=move || active_host_login_return_tab.with(Option::is_some)>
+                    <HostLoginReturnButton
+                        tab_id=active_host_login_return_tab
+                        harness_auth=harness_auth
+                        compact=false
+                    />
+                </Show>
                 <SystemIsland ctx=ctx active_vm_id=active_vm_id />
             </div>
             <div class=move || {
@@ -224,7 +244,36 @@ pub fn TopIslands(
             switcher=switcher
             active_vm_id=active_vm_id
             show_sessions_attachment=show_sessions_attachment
+            active_host_login_return_tab=active_host_login_return_tab
+            harness_auth=harness_auth
         />
+    }
+}
+
+#[component]
+fn HostLoginReturnButton(
+    tab_id: Memo<Option<String>>,
+    harness_auth: Option<HarnessAuthCtx>,
+    compact: bool,
+) -> impl IntoView {
+    let class = if compact {
+        "h-8 px-2.5 rounded-[9px] inline-flex items-center gap-1.5 text-[12px] font-semibold bg-brand text-brand-ink hover:brightness-110 transition-all cursor-pointer flex-none whitespace-nowrap"
+    } else {
+        "pointer-events-auto h-[46px] px-3.5 rounded-[14px] inline-flex items-center gap-1.5 text-[13px] font-semibold bg-brand text-brand-ink shadow-[0_8px_24px_-12px_var(--shade)] hover:brightness-110 transition-all cursor-pointer flex-none whitespace-nowrap"
+    };
+    view! {
+        <button
+            type="button"
+            class=class
+            on:click=move |_| {
+                if let (Some(auth), Some(id)) = (harness_auth, tab_id.get_untracked()) {
+                    auth.return_from_host_login(&id, true);
+                }
+            }
+        >
+            <IconCornerUpLeft class="!w-3.5 !h-3.5" />
+            <span>"Return & continue"</span>
+        </button>
     }
 }
 
@@ -413,6 +462,8 @@ fn MobileTopIsland(
     switcher: SwitcherCtx,
     active_vm_id: Memo<Option<String>>,
     show_sessions_attachment: Memo<bool>,
+    active_host_login_return_tab: Memo<Option<String>>,
+    harness_auth: Option<HarnessAuthCtx>,
 ) -> impl IntoView {
     let access = expect_context::<AccessCtx>();
     let can_overview = Memo::new(move |_| access.can_host_dashboard_read());
@@ -492,6 +543,14 @@ fn MobileTopIsland(
                     >
                         <StageNavButtons ctx=ctx />
                     </nav>
+                </Show>
+
+                <Show when=move || active_host_login_return_tab.with(Option::is_some)>
+                    <HostLoginReturnButton
+                        tab_id=active_host_login_return_tab
+                        harness_auth=harness_auth
+                        compact=true
+                    />
                 </Show>
 
                 <Show when=move || show_sessions_attachment.get()>

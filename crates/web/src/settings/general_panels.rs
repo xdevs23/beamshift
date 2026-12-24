@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use beamshift_contracts::{
     HarnessAuthCheckRequest, HarnessAuthCheckResponse, HarnessAuthRequiredDetails,
@@ -228,6 +229,7 @@ fn build_check_auth_callback(
                         detail: resp.detail.clone(),
                         login_command: resp.login_command.clone(),
                         can_run_host_login: resp.can_run_host_login,
+                        requires_provider: resp.requires_provider,
                     };
                     if !auth_states.is_disposed() {
                         auth_states.update(|map| {
@@ -236,7 +238,7 @@ fn build_check_auth_callback(
                     }
                     if is_unauth && let Some(auth_ctx) = harness_auth {
                         let refresh_harness = harness.clone();
-                        let on_authed = Callback::new(move |()| {
+                        let on_authed = Rc::new(move || {
                             if !auth_states.is_disposed() {
                                 auth_states.update(|map| {
                                     if let Some(entry) = map.get_mut(&refresh_harness) {
@@ -283,6 +285,7 @@ fn HarnessConsentRow(
     let block_id = entry.harness.clone();
     let check_id = entry.harness.clone();
     let state_id = entry.harness.clone();
+    let unknown_detail_id = entry.harness.clone();
     let aria_label = format!("{} consent", entry.display_name);
 
     view! {
@@ -303,18 +306,42 @@ fn HarnessConsentRow(
                 <span class="text-[11.6px] text-text-muted font-mono truncate">
                     {subtitle}
                 </span>
+                {move || {
+                    let reason = auth_states.with(|map| {
+                        map.get(&unknown_detail_id)
+                            .filter(|resp| resp.state == HarnessAuthStateWire::Unknown)
+                            .and_then(|resp| resp.detail.as_deref())
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_owned)
+                    });
+                    reason.map(|text| view! {
+                        <span class="text-[11.4px] text-warn leading-[1.35] break-words">
+                            {text}
+                        </span>
+                    })
+                }}
             </div>
             <div class="flex items-center gap-2 flex-none">
                 {is_allowed.then(|| {
                     let badge_id = state_id.clone();
+                    let title_id = state_id.clone();
                     let btn_id = check_id.clone();
                     let is_checking_this = move || {
                         checking_auth_harness
                             .with(|slot| slot.as_ref() == Some(&state_id))
                     };
+                    let button_title = move || {
+                        auth_states.with(|map| {
+                            map.get(&title_id)
+                                .filter(|resp| resp.state == HarnessAuthStateWire::Unknown)
+                                .and_then(|resp| resp.detail.clone())
+                        })
+                    };
                     view! {
                         <button
                             type="button"
+                            title=button_title
                             class="bs-seg-btn rounded-md px-2 text-[11.5px] text-text-muted hover:text-text-strong hover:bg-hover cursor-pointer"
                             disabled=move || checking_auth_harness.with(Option::is_some)
                             on:click=move |_| on_check_auth.run(btn_id.clone())

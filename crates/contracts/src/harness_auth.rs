@@ -34,6 +34,8 @@ pub struct HarnessAuthCheckResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_command: Option<String>,
     pub can_run_host_login: bool,
+    #[serde(default)]
+    pub requires_provider: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +49,8 @@ pub struct HarnessAuthRequiredDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_command: Option<String>,
     pub can_run_host_login: bool,
+    #[serde(default)]
+    pub requires_provider: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,8 +66,7 @@ pub struct UnknownErrorDetails;
 
 impl<'de> Deserialize<'de> for UnknownErrorDetails {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let _ignored: serde::de::IgnoredAny = serde::de::IgnoredAny::deserialize(deserializer)?;
-        Ok(Self)
+        serde::de::IgnoredAny::deserialize(deserializer).map(|serde::de::IgnoredAny| Self)
     }
 }
 
@@ -95,6 +98,7 @@ mod tests {
                 "nix run github:xdevs23/beamshift#harness-cc -- auth login",
             )),
             can_run_host_login: true,
+            requires_provider: false,
         };
         let error = ApiErrorResponse {
             code: String::from("harness_auth_required"),

@@ -156,9 +156,9 @@ impl HarnessLayer {
     }
 
     #[must_use]
-    pub fn login_args_for(&self, id: &HarnessId, provider: Option<&str>) -> Vec<String> {
+    pub fn login_args_for(&self, id: &HarnessId, provider: Option<&str>) -> Option<Vec<String>> {
         self.get(id)
-            .map_or_else(Vec::new, |driver| driver.login_args_for(provider))
+            .and_then(|driver| driver.login_args_for(provider))
     }
 
     pub async fn check_auth_with_command(

@@ -6,16 +6,21 @@ use std::sync::Arc;
 
 use beamshift_agent_protocol::{HarnessTurnEvent, SessionKey, StartSessionSpec};
 use beamshift_core::ledger::{ConversationId, LedgerStore};
+use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::manager_session::TurnId;
 use beamshift_core::project::{ProjectId, ProjectStore};
+use beamshift_harness::HarnessAuthCheckTarget;
 use beamshift_store::SqliteStore;
 use tokio::sync::mpsc;
 use tokio::task;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBroker, RunTurnParams, SequencedTurnEvent};
+use crate::harness_auth::{
+    HarnessAuthCheckOutcome, auth_required_message, check_harness_auth, resolve_model_provider,
+};
 use crate::manager_runner::{ManagerRunner, resolve_vm_launch_mode};
 use crate::manager_vm::{ManagerVmLeaseError, ManagerVmPool, VmLaunchMode};
 
@@ -74,6 +79,7 @@ impl AgentdTitleDeriver {
         if request.require_warm_vm {
             return Err(TitleDeriveError::VmNotWarm);
         }
+        self.ensure_cold_boot_harness_auth(request, cancel).await?;
         let launch_mode = self.load_launch_mode(conv_id, &request.project_id).await?;
         let lease = self
             .manager_vms
@@ -86,6 +92,58 @@ impl AgentdTitleDeriver {
             conv_id,
         );
         Ok((lease.peer_id, guard))
+    }
+
+    async fn ensure_cold_boot_harness_auth(
+        &self,
+        request: &TitleDeriveRequest,
+        cancel: &CancellationToken,
+    ) -> Result<(), TitleDeriveError> {
+        let store = Arc::clone(&self.store);
+        let harness = request.harness.clone();
+        let model = request.model.clone();
+        let provider = task::spawn_blocking(move || {
+            let models = store
+                .list_catalog_models()
+                .map_err(TitleDeriveError::Store)?;
+            Ok::<Option<String>, TitleDeriveError>(
+                resolve_model_provider(&models, &harness, &model).map(str::to_owned),
+            )
+        })
+        .await
+        .map_err(TitleDeriveError::Task)??;
+
+        let outcome = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(TitleDeriveError::TurnCancelled),
+            outcome = check_harness_auth(
+                self.manager_vms.harnesses(),
+                self.manager_vms.toolchain(),
+                &request.harness,
+                HarnessAuthCheckTarget {
+                    provider: provider.as_deref(),
+                    model: Some(&request.model),
+                },
+                false,
+            ) => outcome,
+        };
+        match outcome {
+            HarnessAuthCheckOutcome::Authenticated | HarnessAuthCheckOutcome::NotRequired => Ok(()),
+            HarnessAuthCheckOutcome::Unauthenticated(details) => {
+                Err(TitleDeriveError::HarnessAuthRequired {
+                    message: auth_required_message(&details),
+                })
+            }
+            HarnessAuthCheckOutcome::Unknown { reason } => {
+                warn!(
+                    conversation_id = request.conversation_id.as_i64(),
+                    harness = %request.harness,
+                    %reason,
+                    "could not verify harness authentication before title derivation cold boot; proceeding"
+                );
+                Ok(())
+            }
+        }
     }
 
     async fn load_launch_mode(

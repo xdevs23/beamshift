@@ -23,6 +23,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, DISCOVERY_PREFIX, persist_catalog_updates};
+use crate::harness_auth::{HarnessAuthCheckOutcome, auth_required_message, check_harness_auth};
 
 use super::{
     BootPeerTarget, BootVmProbe, ManagerVmLeaseError, ManagerVmPool, StderrDrainHandle,
@@ -554,6 +555,52 @@ impl ManagerVmPool {
         .await;
     }
 
+    async fn filter_authenticated_harnesses_for_discovery(
+        &self,
+        allowed_harnesses: &[HarnessId],
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<HarnessId>, Vec<HarnessDiscoveryError>), CatalogRefreshError> {
+        let mut authenticated = Vec::with_capacity(allowed_harnesses.len());
+        let mut auth_errors = Vec::new();
+        for harness in allowed_harnesses {
+            if cancel.is_cancelled() || self.shutdown.is_cancelled() {
+                return Err(CatalogRefreshError::Cancelled);
+            }
+            let outcome = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(CatalogRefreshError::Cancelled),
+                () = self.shutdown.cancelled() => return Err(CatalogRefreshError::Cancelled),
+                outcome = check_harness_auth(
+                    &self.harnesses,
+                    &self.toolchain,
+                    harness,
+                    beamshift_harness::HarnessAuthCheckTarget::default(),
+                    false,
+                ) => outcome,
+            };
+            match outcome {
+                HarnessAuthCheckOutcome::Authenticated | HarnessAuthCheckOutcome::NotRequired => {
+                    authenticated.push(harness.clone());
+                }
+                HarnessAuthCheckOutcome::Unauthenticated(details) => {
+                    auth_errors.push(HarnessDiscoveryError {
+                        harness: harness.clone(),
+                        message: auth_required_message(&details),
+                    });
+                }
+                HarnessAuthCheckOutcome::Unknown { reason } => {
+                    warn!(
+                        harness = %harness,
+                        %reason,
+                        "could not verify harness authentication before catalog discovery; proceeding"
+                    );
+                    authenticated.push(harness.clone());
+                }
+            }
+        }
+        Ok((authenticated, auth_errors))
+    }
+
     async fn run_catalog_refresh(
         &self,
         discovery_id: Uuid,
@@ -567,6 +614,16 @@ impl ManagerVmPool {
             return Err(CatalogRefreshError::LauncherNotConfigured);
         }
 
+        let (authenticated_harnesses, mut auth_errors) = self
+            .filter_authenticated_harnesses_for_discovery(allowed_harnesses, cancel)
+            .await?;
+        if authenticated_harnesses.is_empty() {
+            return Ok(CatalogRefreshReport {
+                updated_harnesses: 0,
+                errors: auth_errors,
+            });
+        }
+
         self.evict_idle_under_pressure_excluding(None).await;
         if cancel.is_cancelled() || self.shutdown.is_cancelled() {
             return Err(CatalogRefreshError::Cancelled);
@@ -574,7 +631,7 @@ impl ManagerVmPool {
 
         let booted = self.boot_discovery_vm(discovery_id, cancel).await?;
         let requested_harnesses = match self
-            .recheck_allowed_harnesses(allowed_harnesses, cancel)
+            .recheck_allowed_harnesses(&authenticated_harnesses, cancel)
             .await
         {
             Ok(harnesses) => harnesses,
@@ -587,7 +644,7 @@ impl ManagerVmPool {
             self.cleanup_booted_discovery_vm(booted).await;
             return Ok(CatalogRefreshReport {
                 updated_harnesses: 0,
-                errors: Vec::new(),
+                errors: auth_errors,
             });
         }
         let discover_outcome = self
@@ -601,12 +658,13 @@ impl ManagerVmPool {
             .await;
         self.cleanup_booted_discovery_vm(booted).await;
 
-        let (discovered, errors) =
+        let (discovered, mut errors) =
             discover_outcome.map_err(CatalogRefreshError::from_agentd_error)?;
+        auth_errors.append(&mut errors);
         let updated_harnesses = self.persist_discovered_catalog(discovered, cancel).await?;
         Ok(CatalogRefreshReport {
             updated_harnesses,
-            errors,
+            errors: auth_errors,
         })
     }
 

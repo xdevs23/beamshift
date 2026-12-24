@@ -469,3 +469,42 @@ fn daemon_build_hash_roundtrips_in_ready_pong_and_welcome() -> Result<(), Box<dy
     assert_eq!(serde_json::from_str::<ServerEvent>(&welcome_json)?, welcome);
     Ok(())
 }
+
+#[test]
+fn host_command_launch_spec_and_host_login_owner_roundtrip() -> Result<(), Box<dyn Error>> {
+    use beamshift_contracts::HarnessId;
+    use beamshift_core::terminal::{LaunchSpec, TabOwner};
+
+    use crate::protocol::TabOwnerWire;
+
+    let harness = HarnessId::parse("pi")?;
+    let spec = LaunchSpec::HostCommand {
+        owner: TabOwner::HostLogin {
+            harness: harness.clone(),
+        },
+        program: PathBuf::from("nix"),
+        args: vec![
+            String::from("run"),
+            String::from("github:xdevs23/beamshift#harness-pi"),
+            String::from("--"),
+            String::from("auth"),
+            String::from("login"),
+            String::from("my gw"),
+        ],
+        workdir: String::from("/home/tester"),
+        label: String::from("Pi login (my gw)"),
+    };
+
+    let wire: LaunchSpecWire = spec.clone().into();
+    let encoded = serde_json::to_string(&wire)?;
+    let decoded_wire: LaunchSpecWire = serde_json::from_str(&encoded)?;
+    assert_eq!(decoded_wire, wire);
+    let roundtripped: LaunchSpec = decoded_wire.into();
+    assert_eq!(roundtripped, spec);
+
+    let owner_wire: TabOwnerWire = TabOwner::HostLogin { harness }.into();
+    let owner_json = serde_json::to_string(&owner_wire)?;
+    let decoded_owner: TabOwnerWire = serde_json::from_str(&owner_json)?;
+    assert_eq!(decoded_owner, owner_wire);
+    Ok(())
+}

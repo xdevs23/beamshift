@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use beamshift_contracts::{
     OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, RunningVmSummary,
@@ -74,7 +75,7 @@ fn spawn_session_open(
                         SessionRequest::AttachVm { .. } | SessionRequest::HostShell { .. } => None,
                     };
                     let retry_request = request.clone();
-                    let retry_cb = Callback::new(move |()| {
+                    let consent_retry_cb = Callback::new(move |()| {
                         spawn_session_open(
                             deps,
                             harness_consent,
@@ -82,9 +83,24 @@ fn spawn_session_open(
                             retry_request.clone(),
                         );
                     });
-                    if !harness_consent.handle_consent_required_error(&err, harness, Some(retry_cb))
-                        && !harness_auth.handle_auth_required_error(&err, None, Some(retry_cb))
-                    {
+                    let auth_retry_request = request.clone();
+                    let auth_retry_action = Rc::new(move || {
+                        spawn_session_open(
+                            deps,
+                            harness_consent,
+                            harness_auth,
+                            auth_retry_request.clone(),
+                        );
+                    });
+                    if !harness_consent.handle_consent_required_error(
+                        &err,
+                        harness,
+                        Some(consent_retry_cb),
+                    ) && !harness_auth.handle_auth_required_error(
+                        &err,
+                        None,
+                        Some(auth_retry_action),
+                    ) {
                         deps.show_toast.run((err.to_string(), true));
                     }
                 }
@@ -213,8 +229,14 @@ pub fn build_select_project_callback(deps: SessionActionDeps) -> Callback<String
     })
 }
 
-pub fn build_close_tab_callback(deps: SessionActionDeps) -> Callback<String> {
+pub fn build_close_tab_callback(
+    deps: SessionActionDeps,
+    harness_auth: HarnessAuthCtx,
+) -> Callback<String> {
     Callback::new(move |tab_id: String| {
+        if harness_auth.finish_host_login_and_return(&tab_id, true) {
+            return;
+        }
         let closing = collect_tabs(deps, |tab| tab.id == tab_id);
         let previous_active = active_tab_memories(&closing);
         forget_closed_tabs(deps, &closing);
@@ -303,7 +325,11 @@ pub fn build_stop_vm_callback(
     })
 }
 
-pub fn reconcile_url_with_tabs(deps: SessionActionDeps, active_project: Option<ProjectRecord>) {
+pub fn reconcile_url_with_tabs(
+    deps: SessionActionDeps,
+    harness_auth: HarnessAuthCtx,
+    active_project: Option<ProjectRecord>,
+) {
     let current = deps.url_state.get_untracked();
     if let Some(scratch_tab) = current.scratch_tab() {
         let alive = deps.all_tabs.with_untracked(|tabs| {
@@ -320,7 +346,7 @@ pub fn reconcile_url_with_tabs(deps: SessionActionDeps, active_project: Option<P
             tabs.iter()
                 .any(|tab| tab.id == login_tab && tab.owner.host_login_harness().is_some())
         });
-        if !alive {
+        if !alive && !harness_auth.finish_host_login_and_return(login_tab, false) {
             leave_scratch(deps);
         }
         return;
@@ -360,6 +386,7 @@ pub fn pick_project_tab(tabs: &[TabSummary], project_id: &str) -> Option<String>
 
 pub fn setup_vm_reattach(
     deps: SessionActionDeps,
+    harness_auth: HarnessAuthCtx,
     tabs_fresh: RwSignal<bool>,
     vms_fresh: RwSignal<bool>,
     all_vms: ReadSignal<Option<VmCatalogResponse>>,
@@ -427,7 +454,7 @@ pub fn setup_vm_reattach(
                 resumes_terminal,
             ));
         }
-        reconcile_url_with_tabs(deps, active_project.get_untracked());
+        reconcile_url_with_tabs(deps, harness_auth, active_project.get_untracked());
     });
 }
 

@@ -245,6 +245,13 @@ pub async fn check_tab_paths(
     if let Err(err) = session.require_tab_access(&tab) {
         return err.into_response();
     }
+    if matches!(tab.owner, TabOwner::HostLogin { .. }) {
+        return ApiError::forbidden(
+            "forbidden",
+            "Path checks are not permitted for host login tabs.",
+        )
+        .into_response();
+    }
 
     let paths = filter_check_paths(payload.paths);
     if paths.is_empty() {

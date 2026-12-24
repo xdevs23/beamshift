@@ -50,7 +50,8 @@ use crate::routes::ServerContext;
 use crate::scratch::{self, ProjectRoots, ScratchError};
 use crate::scratch_cleanup::load_project_roots;
 use crate::tab_launch::{
-    complete_detached, launch_scratch_tab, open_reserved_project_tab, open_terminal_tab,
+    complete_detached, ensure_entrypoint_authenticated_for_api, launch_scratch_tab,
+    open_reserved_project_tab, open_terminal_tab,
 };
 use crate::vms;
 use crate::worktrees_api;
@@ -872,6 +873,49 @@ pub(crate) fn require_worktree_write_if_creating(
     Ok(())
 }
 
+async fn open_tab_launch(
+    session: AuthenticatedSession,
+    context: Arc<ServerContext>,
+    pid: ProjectId,
+    entrypoint: Option<String>,
+    worktree: SessionWorktreeOptions,
+    cols: u16,
+    rows: u16,
+) -> Result<(StatusCode, Json<OpenTabResponse>), ApiError> {
+    session.require_project(Permission::ProjectVmUse, &pid)?;
+    require_worktree_write_if_creating(
+        &session,
+        &pid,
+        worktree.create_worktree,
+        worktree.branch.as_deref(),
+    )?;
+    let (normalized, label) = normalize_entrypoint(&context.harnesses, entrypoint.as_deref())?;
+    ensure_entrypoint_allowed_async(&context.store, &context.harnesses, normalized.as_deref())
+        .await?;
+    let size = clamp_terminal_size(cols, rows)?;
+    let can_run_host_login = session.allows_untargeted(Permission::HostHarnessesManage);
+    ensure_entrypoint_authenticated_for_api(&context, normalized.as_deref(), can_run_host_login)
+        .await?;
+    let policy = McpAccessPolicy::bound(
+        session.session.role_id,
+        Some(session.session.link_id),
+        Arc::clone(&session.permissions),
+    );
+    let opened = launch_project_tab(
+        context,
+        pid,
+        ProjectTabLaunch::Vm {
+            entrypoint: normalized,
+            label,
+        },
+        worktree,
+        size,
+        Some(policy),
+    )
+    .await?;
+    Ok(open_tab_response(StatusCode::CREATED, opened))
+}
+
 pub async fn open_tab(
     session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
@@ -889,41 +933,20 @@ pub async fn open_tab(
             cols,
             rows,
         } => {
-            session.require_project(Permission::ProjectVmUse, &pid)?;
-            require_worktree_write_if_creating(&session, &pid, create_worktree, branch.as_deref())?;
-            let (normalized, label) =
-                normalize_entrypoint(&context.harnesses, entrypoint.as_deref())?;
-            ensure_entrypoint_allowed_async(
-                &context.store,
-                &context.harnesses,
-                normalized.as_deref(),
-            )
-            .await?;
-            let size = clamp_terminal_size(cols, rows)?;
-            let can_run_host_login = session.allows_untargeted(Permission::HostHarnessesManage);
-            let policy = McpAccessPolicy::bound(
-                session.session.role_id,
-                Some(session.session.link_id),
-                Arc::clone(&session.permissions),
-            );
-            let opened = launch_project_tab(
+            open_tab_launch(
+                session,
                 context,
                 pid,
-                ProjectTabLaunch::Vm {
-                    entrypoint: normalized,
-                    label,
-                },
+                entrypoint,
                 SessionWorktreeOptions {
                     worktree_id,
                     branch,
                     create_worktree,
                 },
-                size,
-                Some(policy),
-                can_run_host_login,
+                cols,
+                rows,
             )
-            .await?;
-            Ok(open_tab_response(StatusCode::CREATED, opened))
+            .await
         }
         OpenTabRequest::Attach { vm_id, cols, rows } => {
             session.require_project(Permission::ProjectVmUse, &pid)?;
@@ -943,7 +966,7 @@ pub async fn open_tab(
                     vm_id: trimmed.clone(),
                     label: short_vm_label(&trimmed),
                 };
-                let open = open_reserved_project_tab(&context, spec, size, Some(&policy), false);
+                let open = open_reserved_project_tab(&context, spec, size, Some(&policy));
                 let result = open_vm_attach_tab_once(&context, trimmed, Some(pid), open).await;
                 drop(lifecycle_guard);
                 result
@@ -971,7 +994,6 @@ pub async fn open_tab(
                 },
                 size,
                 None,
-                false,
             )
             .await?;
             Ok(open_tab_response(StatusCode::CREATED, opened))
@@ -1000,7 +1022,6 @@ async fn launch_project_tab(
     worktree: SessionWorktreeOptions,
     size: TerminalSize,
     policy: Option<McpAccessPolicy>,
-    can_run_host_login: bool,
 ) -> Result<TabMeta, ApiError> {
     complete_detached(async move {
         let lifecycle_guard = context.project_lifecycle_lock.lock().await;
@@ -1021,9 +1042,7 @@ async fn launch_project_tab(
                 label: beamshift_core::host_shell::host_shell_name(),
             },
         };
-        let opened =
-            open_reserved_project_tab(&context, spec, size, policy.as_ref(), can_run_host_login)
-                .await;
+        let opened = open_reserved_project_tab(&context, spec, size, policy.as_ref()).await;
         if opened.is_err()
             && let Some(rollback) = resolved.worktree_rollback
         {
@@ -1125,8 +1144,13 @@ pub async fn open_scratch_tab(
             .await?;
             let size = clamp_terminal_size(cols, rows)?;
             let can_run_host_login = session.allows_untargeted(Permission::HostHarnessesManage);
-            let opened =
-                launch_scratch_tab(context, normalized, label, size, can_run_host_login).await?;
+            ensure_entrypoint_authenticated_for_api(
+                &context,
+                normalized.as_deref(),
+                can_run_host_login,
+            )
+            .await?;
+            let opened = launch_scratch_tab(context, normalized, label, size).await?;
             Ok(open_tab_response(StatusCode::CREATED, opened))
         }
         OpenScratchTabRequest::Attach { vm_id, cols, rows } => {
@@ -1502,7 +1526,7 @@ async fn attach_scratch_vm(
         vm_id,
         label,
     };
-    open_terminal_tab(context, spec, size, None, false).await
+    open_terminal_tab(context, spec, size, None).await
 }
 
 fn find_vm_scratch_dir(

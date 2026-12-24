@@ -824,6 +824,10 @@ impl UrlState {
 
     pub fn open_host_login_terminal(&mut self, tab_id: String) {
         self.clear_project_scoped_overlays();
+        self.overlays.settings = None;
+        self.overlays.switcher = None;
+        self.overlays.unlock = None;
+        self.close_sheet();
         self.target = WorkspaceTarget::HostLogin { tab_id };
     }
 

@@ -20,6 +20,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
@@ -428,6 +429,17 @@ impl Drop for WaitingSteerGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PreverifiedTurnAuth {
+    pub block_id: BlockId,
+    pub harness: HarnessId,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub verified_at: Instant,
+}
+
+const PREVERIFIED_AUTH_TTL: Duration = Duration::from_secs(60);
+
 pub struct ManagerRunner {
     store: Arc<SqliteStore>,
     harnesses: Arc<HarnessPolicy>,
@@ -440,6 +452,7 @@ pub struct ManagerRunner {
     active_turns: Arc<StdMutex<HashMap<ConversationId, ActiveTurnHandle>>>,
     pending_wakes: Arc<StdMutex<HashSet<ConversationId>>>,
     pending_recoveries: StdMutex<HashMap<ConversationId, PendingRecovery>>,
+    preverified_auth: StdMutex<HashMap<ConversationId, PreverifiedTurnAuth>>,
     background_work: StdMutex<Vec<Arc<dyn BackgroundWorkController>>>,
     vm_liveness_lock: AsyncMutex<()>,
     stop_locks: StdMutex<HashMap<ConversationId, Arc<AsyncMutex<()>>>>,
@@ -591,6 +604,7 @@ impl ManagerRunner {
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
             pending_wakes: Arc::new(StdMutex::new(HashSet::new())),
             pending_recoveries: StdMutex::new(HashMap::new()),
+            preverified_auth: StdMutex::new(HashMap::new()),
             background_work: StdMutex::new(Vec::new()),
             vm_liveness_lock: AsyncMutex::new(()),
             stop_locks: StdMutex::new(HashMap::new()),
@@ -3436,20 +3450,55 @@ impl ManagerRunner {
         })
     }
 
+    pub fn record_preverified_auth(&self, conv_id: ConversationId, auth: PreverifiedTurnAuth) {
+        drop(lock_unpoison(&self.preverified_auth).insert(conv_id, auth));
+    }
+
+    fn take_matching_preverified_auth(
+        &self,
+        conv_id: ConversationId,
+        tail_block_id: Option<BlockId>,
+        harness: &HarnessId,
+        provider: Option<&str>,
+        model: &str,
+    ) -> bool {
+        let Some(entry) = lock_unpoison(&self.preverified_auth).remove(&conv_id) else {
+            return false;
+        };
+        if entry.verified_at.elapsed() >= PREVERIFIED_AUTH_TTL {
+            return false;
+        }
+        tail_block_id == Some(entry.block_id)
+            && entry.harness == *harness
+            && entry.provider.as_deref() == provider
+            && entry
+                .model
+                .as_deref()
+                .is_none_or(|recorded| recorded == model)
+    }
+
     async fn ensure_cold_boot_harness_auth(
         &self,
         conv_id: ConversationId,
         ctx: &TurnContext,
         config: &ResolvedTurnConfig,
     ) -> Result<(), ManagerRunnerError> {
-        if self.manager_vms.has_live_vm(conv_id).await {
-            return Ok(());
-        }
-        self.verify_harness_allowed(&config.harness).await?;
         let provider =
             resolve_model_provider(&ctx.models, &config.harness, &config.model).or_else(|| {
                 resolve_model_provider(&ctx.discovered_models, &config.harness, &config.model)
             });
+        let tail_block_id = ctx.blocks.last().map(|block| block.id);
+        let preverified = self.take_matching_preverified_auth(
+            conv_id,
+            tail_block_id,
+            &config.harness,
+            provider,
+            &config.model,
+        );
+        if self.manager_vms.has_live_vm(conv_id).await || preverified {
+            return Ok(());
+        }
+        self.verify_harness_allowed(&config.harness).await?;
         match check_harness_auth(
             &self.harnesses,
             self.manager_vms.toolchain(),

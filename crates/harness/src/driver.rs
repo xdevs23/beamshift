@@ -448,9 +448,10 @@ pub trait HarnessDriver: Send + Sync {
         None
     }
 
-    fn login_args_for(&self, _provider: Option<&str>) -> Vec<String> {
-        self.auth_spec().map_or_else(Vec::new, |spec| {
-            crate::auth::owned_login_args(spec.login_args)
+    fn login_args_for(&self, _provider: Option<&str>) -> Option<Vec<String>> {
+        self.auth_spec().and_then(|spec| {
+            (!spec.requires_provider_for_login)
+                .then(|| crate::auth::owned_login_args(spec.login_args))
         })
     }
 

@@ -92,7 +92,7 @@ impl HarnessDriver for PiDriver {
         Some(PI_AUTH_SPEC)
     }
 
-    fn login_args_for(&self, provider: Option<&str>) -> Vec<String> {
+    fn login_args_for(&self, provider: Option<&str>) -> Option<Vec<String>> {
         pi_login_args_for(provider)
     }
 

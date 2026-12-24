@@ -10,6 +10,7 @@ use serde::Deserialize;
 pub(crate) const CC_AUTH_SPEC: HarnessAuthSpec = HarnessAuthSpec {
     flake_attr: "harness-cc",
     login_args: &["auth", "login"],
+    requires_provider_for_login: false,
 };
 
 #[derive(Deserialize)]
@@ -33,7 +34,7 @@ pub(crate) async fn check_cc_auth(program: &OsStr, prefix_args: &[OsString]) -> 
         Ok(_) => HarnessAuthStatus::Unauthenticated {
             detail: String::from("Claude Code is not signed in."),
             provider: None,
-            login_args: owned_login_args(CC_AUTH_SPEC.login_args),
+            login_args: Some(owned_login_args(CC_AUTH_SPEC.login_args)),
         },
         Err(_) => HarnessAuthStatus::Unknown {
             reason: format!(
@@ -130,7 +131,7 @@ mod tests {
             HarnessAuthStatus::Unauthenticated {
                 detail: String::from("Claude Code is not signed in."),
                 provider: None,
-                login_args: vec![String::from("auth"), String::from("login")],
+                login_args: Some(vec![String::from("auth"), String::from("login")]),
             }
         );
 

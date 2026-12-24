@@ -31,15 +31,36 @@ use crate::opening_tabs::OpeningTab;
 use crate::routes::ServerContext;
 use crate::scratch;
 
+pub async fn ensure_entrypoint_authenticated_for_api(
+    context: &ServerContext,
+    entrypoint: Option<&str>,
+    can_run_host_login: bool,
+) -> Result<(), ApiError> {
+    if let Some(harness) = context
+        .harnesses
+        .classify_terminal_entrypoint(entrypoint)
+        .map_err(InvalidEntrypoint::into_api_error)?
+    {
+        ensure_harness_authenticated_for_api(
+            &context.harnesses,
+            context.manager_vms.toolchain(),
+            &harness,
+            HarnessAuthCheckTarget::default(),
+            can_run_host_login,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub async fn open_terminal_tab(
     context: Arc<ServerContext>,
     spec: LaunchSpec,
     size: TerminalSize,
     policy: Option<McpAccessPolicy>,
-    can_run_host_login: bool,
 ) -> Result<TabMeta, ApiError> {
     complete_detached(async move {
-        open_reserved_project_tab(&context, spec, size, policy.as_ref(), can_run_host_login).await
+        open_reserved_project_tab(&context, spec, size, policy.as_ref()).await
     })
     .await
 }
@@ -49,10 +70,9 @@ pub async fn open_reserved_project_tab(
     spec: LaunchSpec,
     size: TerminalSize,
     policy: Option<&McpAccessPolicy>,
-    can_run_host_login: bool,
 ) -> Result<TabMeta, ApiError> {
     let opening = context.opening_tabs.begin(new_tab_id());
-    open_reserved_tab(context, &opening, spec, size, policy, can_run_host_login).await
+    open_reserved_tab(context, &opening, spec, size, policy).await
 }
 
 pub async fn launch_scratch_tab(
@@ -60,7 +80,6 @@ pub async fn launch_scratch_tab(
     entrypoint: Option<String>,
     label: String,
     size: TerminalSize,
-    can_run_host_login: bool,
 ) -> Result<TabMeta, ApiError> {
     complete_detached(async move {
         let opening = context.opening_tabs.begin(new_tab_id());
@@ -73,16 +92,8 @@ pub async fn launch_scratch_tab(
         .map_err(|_| ApiError::internal("scratch session task failed"))?
         .map_err(|err| ApiError::from_scratch(&err))?;
         let dir = session.dir.clone();
-        let opened = open_scratch_launch_tab(
-            &context,
-            &opening,
-            session,
-            entrypoint,
-            label,
-            size,
-            can_run_host_login,
-        )
-        .await;
+        let opened =
+            open_scratch_launch_tab(&context, &opening, session, entrypoint, label, size).await;
         if opened.is_err()
             && let Err(err) = tokio::fs::remove_dir(&dir).await
         {
@@ -109,7 +120,6 @@ async fn open_scratch_launch_tab(
     entrypoint: Option<String>,
     label: String,
     size: TerminalSize,
-    can_run_host_login: bool,
 ) -> Result<TabMeta, ApiError> {
     let workdir = session
         .dir
@@ -123,7 +133,7 @@ async fn open_scratch_launch_tab(
         entrypoint,
         label,
     };
-    open_reserved_tab(context, opening, spec, size, None, can_run_host_login).await
+    open_reserved_tab(context, opening, spec, size, None).await
 }
 
 struct AttachedVmCredentials {
@@ -137,25 +147,10 @@ async fn open_reserved_tab(
     spec: LaunchSpec,
     size: TerminalSize,
     policy: Option<&McpAccessPolicy>,
-    can_run_host_login: bool,
 ) -> Result<TabMeta, ApiError> {
     if let LaunchSpec::LaunchVm { entrypoint, .. } = &spec {
         ensure_entrypoint_allowed_async(&context.store, &context.harnesses, entrypoint.as_deref())
             .await?;
-        if let Some(harness) = context
-            .harnesses
-            .classify_terminal_entrypoint(entrypoint.as_deref())
-            .map_err(InvalidEntrypoint::into_api_error)?
-        {
-            ensure_harness_authenticated_for_api(
-                &context.harnesses,
-                context.manager_vms.toolchain(),
-                &harness,
-                HarnessAuthCheckTarget::default(),
-                can_run_host_login,
-            )
-            .await?;
-        }
     }
     let tab_id = opening.tab_id().clone();
     let attached = attached_vm_credentials(&spec);

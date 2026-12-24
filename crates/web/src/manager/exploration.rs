@@ -139,12 +139,6 @@ fn build_collapsed_image_thumbs(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ThumbStripVariant {
-    ChainHeader,
-    StepRow,
-}
-
 #[component]
 fn CollapsedImageThumbsStrip(
     is_row_expanded: Memo<bool>,
@@ -152,32 +146,12 @@ fn CollapsedImageThumbsStrip(
     has_thumbs: Memo<bool>,
     failed_hrefs: RwSignal<HashSet<String>>,
     push_right: bool,
-    variant: ThumbStripVariant,
 ) -> impl IntoView {
-    let container_cls = match (variant, push_right) {
-        (ThumbStripVariant::ChainHeader, true) => {
-            "ml-auto -my-[3px] h-[26px] self-center inline-flex items-center gap-1 flex-none"
-        }
-        (ThumbStripVariant::ChainHeader, false) => {
-            "-my-[3px] h-[26px] self-center inline-flex items-center gap-1 flex-none"
-        }
-        (ThumbStripVariant::StepRow, true) => {
-            "ml-auto -my-[2px] h-[22px] self-center inline-flex items-center gap-1 flex-none"
-        }
-        (ThumbStripVariant::StepRow, false) => {
-            "-my-[2px] h-[22px] self-center inline-flex items-center gap-1 flex-none"
-        }
+    let container_cls = if push_right {
+        "ml-auto -my-[3px] h-[26px] self-center inline-flex items-center gap-1 flex-none"
+    } else {
+        "-my-[3px] h-[26px] self-center inline-flex items-center gap-1 flex-none"
     };
-    let thumb_cls = match variant {
-        ThumbStripVariant::ChainHeader => {
-            "h-[26px] w-[28px] sm:w-[32px] rounded-[5px] overflow-hidden bg-well shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong)] flex-none block"
-        }
-        ThumbStripVariant::StepRow => {
-            "h-[22px] w-[24px] sm:w-[28px] rounded-[4px] overflow-hidden bg-well shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong)] flex-none block"
-        }
-    };
-    let chain_attr = (variant == ThumbStripVariant::ChainHeader).then_some("true");
-    let step_attr = (variant == ThumbStripVariant::StepRow).then_some("true");
     let visible_thumbs = Memo::new(move |_| {
         collapsed_thumbs.with(|thumbs| {
             thumbs
@@ -198,8 +172,7 @@ fn CollapsedImageThumbsStrip(
     view! {
         <Show when=move || !is_row_expanded.get() && has_thumbs.get()>
             <span
-                data-chain-image-thumbs=chain_attr
-                data-step-image-thumb=step_attr
+                data-chain-image-thumbs="true"
                 aria-hidden="true"
                 class=container_cls
             >
@@ -212,7 +185,7 @@ fn CollapsedImageThumbsStrip(
                         let title = item.title;
                         view! {
                             <span
-                                class=thumb_cls
+                                class="h-[26px] w-[28px] sm:w-[32px] rounded-[5px] overflow-hidden bg-well shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong)] flex-none block"
                                 title=title
                             >
                                 <img
@@ -395,7 +368,6 @@ pub(super) fn StandaloneToolRow(
                         has_thumbs=has_thumbs
                         failed_hrefs=failed_hrefs
                         push_right=true
-                        variant=ThumbStripVariant::ChainHeader
                     />
                     <span class=move || {
                         let base = rotating_chevron_class(is_row_expanded.get());
@@ -587,7 +559,6 @@ fn ChainRow(
                         has_thumbs=has_thumbs
                         failed_hrefs=failed_hrefs
                         push_right=false
-                        variant=ThumbStripVariant::ChainHeader
                     />
                     <span class=move || {
                         let base = rotating_chevron_class(is_row_expanded.get());
@@ -797,9 +768,19 @@ fn ChainStepRow(
     let is_step_expanded = Memo::new(move |_| item_key.with_value(|k| is_expanded(expanded, k)));
     let image_preview = tool_image_preview_memo(stored_exec, file_scope);
     let failed_hrefs = RwSignal::new(HashSet::<String>::new());
-    let collapsed_thumbs =
-        single_tool_collapsed_thumbs_memo(is_step_expanded, image_preview, failed_hrefs);
-    let has_thumbs = Memo::new(move |_| collapsed_thumbs.with(Option::is_some));
+    let step_thumb = Memo::new(move |_| {
+        if is_step_expanded.get() {
+            return None;
+        }
+        let preview = image_preview.get()?;
+        if failed_hrefs.with(|failed| failed.contains(&preview.href)) {
+            return None;
+        }
+        Some(CollapsedImageThumbItem {
+            href: preview.href,
+            title: preview.alt,
+        })
+    });
 
     let row_cls = if nested {
         "w-full min-h-[30px] px-2.5 py-1 flex items-center gap-2 min-w-0 hover:bg-hover/60 cursor-pointer transition-colors text-left"
@@ -816,21 +797,41 @@ fn ChainStepRow(
                 class=row_cls
                 on:click=move |_| item_key.with_value(|k| toggle_expand(expanded, k))
             >
-                <span class="text-text-muted flex-none" aria-hidden="true">
-                    {render_tool_kind_icon(kind)}
-                </span>
+                {move || {
+                    if let Some(thumb) = step_thumb.get() {
+                        let err_href = thumb.href.clone();
+                        view! {
+                            <span
+                                data-step-image-thumb="true"
+                                aria-hidden="true"
+                                title=thumb.title
+                                class="-mx-[2px] -my-[2px] w-[18px] h-[18px] rounded-[4px] overflow-hidden bg-well shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong)] flex-none block"
+                            >
+                                <img
+                                    src=thumb.href
+                                    alt=""
+                                    loading="lazy"
+                                    class="w-full h-full object-cover block"
+                                    on:error=move |_| {
+                                        failed_hrefs.maybe_update(|set| set.insert(err_href.clone()));
+                                    }
+                                />
+                            </span>
+                        }
+                        .into_any()
+                    } else {
+                        view! {
+                            <span class="text-text-muted flex-none" aria-hidden="true">
+                                {render_tool_kind_icon(kind)}
+                            </span>
+                        }
+                        .into_any()
+                    }
+                }}
                 <ShimmerLine
                     segments=shimmer_segments
                     mode=shimmer_mode
                     title=target_tooltip
-                />
-                <CollapsedImageThumbsStrip
-                    is_row_expanded=is_step_expanded
-                    collapsed_thumbs=collapsed_thumbs
-                    has_thumbs=has_thumbs
-                    failed_hrefs=failed_hrefs
-                    push_right=false
-                    variant=ThumbStripVariant::StepRow
                 />
                 {if is_running {
                     render_running_dot_status()

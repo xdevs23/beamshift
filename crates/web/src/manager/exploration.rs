@@ -139,6 +139,12 @@ fn build_collapsed_image_thumbs(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThumbStripVariant {
+    ChainHeader,
+    StepRow,
+}
+
 #[component]
 fn CollapsedImageThumbsStrip(
     is_row_expanded: Memo<bool>,
@@ -146,12 +152,32 @@ fn CollapsedImageThumbsStrip(
     has_thumbs: Memo<bool>,
     failed_hrefs: RwSignal<HashSet<String>>,
     push_right: bool,
+    variant: ThumbStripVariant,
 ) -> impl IntoView {
-    let container_cls = if push_right {
-        "ml-auto -my-[3px] h-[26px] self-center inline-flex items-center gap-1 flex-none"
-    } else {
-        "-my-[3px] h-[26px] self-center inline-flex items-center gap-1 flex-none"
+    let container_cls = match (variant, push_right) {
+        (ThumbStripVariant::ChainHeader, true) => {
+            "ml-auto -my-[3px] h-[26px] self-center inline-flex items-center gap-1 flex-none"
+        }
+        (ThumbStripVariant::ChainHeader, false) => {
+            "-my-[3px] h-[26px] self-center inline-flex items-center gap-1 flex-none"
+        }
+        (ThumbStripVariant::StepRow, true) => {
+            "ml-auto -my-[2px] h-[22px] self-center inline-flex items-center gap-1 flex-none"
+        }
+        (ThumbStripVariant::StepRow, false) => {
+            "-my-[2px] h-[22px] self-center inline-flex items-center gap-1 flex-none"
+        }
     };
+    let thumb_cls = match variant {
+        ThumbStripVariant::ChainHeader => {
+            "h-[26px] w-[28px] sm:w-[32px] rounded-[5px] overflow-hidden bg-well shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong)] flex-none block"
+        }
+        ThumbStripVariant::StepRow => {
+            "h-[22px] w-[24px] sm:w-[28px] rounded-[4px] overflow-hidden bg-well shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong)] flex-none block"
+        }
+    };
+    let chain_attr = (variant == ThumbStripVariant::ChainHeader).then_some("true");
+    let step_attr = (variant == ThumbStripVariant::StepRow).then_some("true");
     let visible_thumbs = Memo::new(move |_| {
         collapsed_thumbs.with(|thumbs| {
             thumbs
@@ -172,7 +198,8 @@ fn CollapsedImageThumbsStrip(
     view! {
         <Show when=move || !is_row_expanded.get() && has_thumbs.get()>
             <span
-                data-chain-image-thumbs="true"
+                data-chain-image-thumbs=chain_attr
+                data-step-image-thumb=step_attr
                 aria-hidden="true"
                 class=container_cls
             >
@@ -185,7 +212,7 @@ fn CollapsedImageThumbsStrip(
                         let title = item.title;
                         view! {
                             <span
-                                class="h-[26px] w-[28px] sm:w-[32px] rounded-[5px] overflow-hidden bg-well shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong)] flex-none block"
+                                class=thumb_cls
                                 title=title
                             >
                                 <img
@@ -213,6 +240,45 @@ fn CollapsedImageThumbsStrip(
             </span>
         </Show>
     }
+}
+
+fn tool_image_preview_memo(
+    exec: StoredValue<ToolExecution>,
+    file_scope: ExplorationFileScope,
+) -> Memo<Option<ReadFileImagePreview>> {
+    Memo::new(move |_| {
+        let pid = file_scope.project_id.get();
+        let root = file_scope.project_root.get();
+        let wt_id = file_scope.worktree_id.get();
+        let conv_id = file_scope.conversation_id.get();
+        exec.with_value(|tool| {
+            resolve_read_file_image_preview(
+                tool,
+                MarkdownFileScope::for_chat(
+                    file_scope.role,
+                    &pid,
+                    &root,
+                    wt_id.as_deref(),
+                    conv_id,
+                ),
+            )
+        })
+    })
+}
+
+fn single_tool_collapsed_thumbs_memo(
+    is_row_expanded: Memo<bool>,
+    image_preview: Memo<Option<ReadFileImagePreview>>,
+    failed_hrefs: RwSignal<HashSet<String>>,
+) -> Memo<Option<CollapsedImageThumbs>> {
+    Memo::new(move |_| {
+        if is_row_expanded.get() {
+            return None;
+        }
+        let preview = image_preview.get()?;
+        failed_hrefs
+            .with(|failed| build_collapsed_image_thumbs(std::slice::from_ref(&preview), failed))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -297,34 +363,11 @@ pub(super) fn StandaloneToolRow(
         base_header
             .with_value(|header| resolve_chain_header(header, base_running_pace, working.as_ref()))
     });
-    let image_preview = Memo::new(move |_| {
-        let pid = file_scope.project_id.get();
-        let root = file_scope.project_root.get();
-        let wt_id = file_scope.worktree_id.get();
-        let conv_id = file_scope.conversation_id.get();
-        stored_exec.with_value(|exec| {
-            resolve_read_file_image_preview(
-                exec,
-                MarkdownFileScope::for_chat(
-                    file_scope.role,
-                    &pid,
-                    &root,
-                    wt_id.as_deref(),
-                    conv_id,
-                ),
-            )
-        })
-    });
+    let image_preview = tool_image_preview_memo(stored_exec, file_scope);
     let is_row_expanded = Memo::new(move |_| item_key.with_value(|k| is_expanded(expanded, k)));
     let failed_hrefs = RwSignal::new(HashSet::<String>::new());
-    let collapsed_thumbs = Memo::new(move |_| {
-        if is_row_expanded.get() {
-            return None;
-        }
-        let preview = image_preview.get()?;
-        failed_hrefs
-            .with(|failed| build_collapsed_image_thumbs(std::slice::from_ref(&preview), failed))
-    });
+    let collapsed_thumbs =
+        single_tool_collapsed_thumbs_memo(is_row_expanded, image_preview, failed_hrefs);
     let has_thumbs = Memo::new(move |_| collapsed_thumbs.with(Option::is_some));
 
     view! {
@@ -352,6 +395,7 @@ pub(super) fn StandaloneToolRow(
                         has_thumbs=has_thumbs
                         failed_hrefs=failed_hrefs
                         push_right=true
+                        variant=ThumbStripVariant::ChainHeader
                     />
                     <span class=move || {
                         let base = rotating_chevron_class(is_row_expanded.get());
@@ -543,6 +587,7 @@ fn ChainRow(
                         has_thumbs=has_thumbs
                         failed_hrefs=failed_hrefs
                         push_right=false
+                        variant=ThumbStripVariant::ChainHeader
                     />
                     <span class=move || {
                         let base = rotating_chevron_class(is_row_expanded.get());
@@ -749,6 +794,12 @@ fn ChainStepRow(
     let target = step_target_text(&tool);
     let target_tooltip = target.clone();
     let stored_exec = StoredValue::new(tool.tool);
+    let is_step_expanded = Memo::new(move |_| item_key.with_value(|k| is_expanded(expanded, k)));
+    let image_preview = tool_image_preview_memo(stored_exec, file_scope);
+    let failed_hrefs = RwSignal::new(HashSet::<String>::new());
+    let collapsed_thumbs =
+        single_tool_collapsed_thumbs_memo(is_step_expanded, image_preview, failed_hrefs);
+    let has_thumbs = Memo::new(move |_| collapsed_thumbs.with(Option::is_some));
 
     let row_cls = if nested {
         "w-full min-h-[30px] px-2.5 py-1 flex items-center gap-2 min-w-0 hover:bg-hover/60 cursor-pointer transition-colors text-left"
@@ -761,9 +812,7 @@ fn ChainStepRow(
         <div class="min-w-0">
             <button
                 type="button"
-                aria-expanded=move || {
-                    aria_expanded_str(item_key.with_value(|k| is_expanded(expanded, k)))
-                }
+                aria-expanded=move || aria_expanded_str(is_step_expanded.get())
                 class=row_cls
                 on:click=move |_| item_key.with_value(|k| toggle_expand(expanded, k))
             >
@@ -775,6 +824,14 @@ fn ChainStepRow(
                     mode=shimmer_mode
                     title=target_tooltip
                 />
+                <CollapsedImageThumbsStrip
+                    is_row_expanded=is_step_expanded
+                    collapsed_thumbs=collapsed_thumbs
+                    has_thumbs=has_thumbs
+                    failed_hrefs=failed_hrefs
+                    push_right=false
+                    variant=ThumbStripVariant::StepRow
+                />
                 {if is_running {
                     render_running_dot_status()
                 } else {
@@ -783,13 +840,11 @@ fn ChainStepRow(
                     }
                     .into_any()
                 }}
-                <span class=move || {
-                    rotating_chevron_class(item_key.with_value(|k| is_expanded(expanded, k)))
-                }>
+                <span class=move || rotating_chevron_class(is_step_expanded.get())>
                     <IconChevronRight class="!w-3 !h-3" />
                 </span>
             </button>
-            <Show when=move || item_key.with_value(|k| is_expanded(expanded, k))>
+            <Show when=move || is_step_expanded.get()>
                 <div class="px-3 pb-2.5 pt-1 flex flex-col gap-2 min-w-0">
                     <StepDetailsView
                         kind=kind
@@ -825,24 +880,7 @@ fn StepDetailsView(
     };
     let formatted_output =
         StoredValue::new(exec.with_value(|tool| tool.output.as_deref().map(pretty_json)));
-    let image_preview = Memo::new(move |_| {
-        let pid = file_scope.project_id.get();
-        let root = file_scope.project_root.get();
-        let wt_id = file_scope.worktree_id.get();
-        let conv_id = file_scope.conversation_id.get();
-        exec.with_value(|tool| {
-            resolve_read_file_image_preview(
-                tool,
-                MarkdownFileScope::for_chat(
-                    file_scope.role,
-                    &pid,
-                    &root,
-                    wt_id.as_deref(),
-                    conv_id,
-                ),
-            )
-        })
-    });
+    let image_preview = tool_image_preview_memo(exec, file_scope);
 
     view! {
         {command_text.map(|command| {

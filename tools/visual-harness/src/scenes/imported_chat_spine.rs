@@ -233,6 +233,16 @@ struct ExpandChainStatePayload {
     aria_expanded: Option<String>,
     target_strip_count: usize,
     remaining_page_strips: usize,
+    step_thumb_count: usize,
+    step_thumbs_decoded: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpandStepStatePayload {
+    clicked_step_expanded: Option<String>,
+    clicked_step_thumb_count: usize,
+    remaining_step_thumbs: usize,
 }
 
 fn push_read_file_pair(
@@ -1180,14 +1190,17 @@ async fn check_expand_removes_chain_thumbnails(ctx: &mut SceneRunContext<'_>) ->
 
     ctx.page
         .wait_for_condition(
-            "clicked image chain expanded and hid its collapsed thumbnail strip",
+            "clicked image chain expanded, hid its header strip, and decoded inline step thumbnails",
             r#"(() => {
                 const buttons = Array.from(document.querySelectorAll('main button[aria-expanded]'));
                 const target = buttons.find(btn => (btn.textContent || '').includes('Explored 2 files'));
+                const stepImgs = Array.from(document.querySelectorAll('[data-step-image-thumb="true"] img'));
                 return Boolean(
                     target
                     && target.getAttribute('aria-expanded') === 'true'
                     && !target.querySelector('[data-chain-image-thumbs="true"]')
+                    && stepImgs.length >= 2
+                    && stepImgs.every(img => img.complete && img.naturalWidth > 0)
                 );
             })()"#,
             Duration::from_secs(10),
@@ -1200,10 +1213,14 @@ async fn check_expand_removes_chain_thumbnails(ctx: &mut SceneRunContext<'_>) ->
             r#"(() => {
                 const buttons = Array.from(document.querySelectorAll('main button[aria-expanded]'));
                 const target = buttons.find(btn => (btn.textContent || '').includes('Explored 2 files'));
+                const stepThumbs = Array.from(document.querySelectorAll('[data-step-image-thumb="true"]'));
+                const stepImgs = Array.from(document.querySelectorAll('[data-step-image-thumb="true"] img'));
                 return {
                     ariaExpanded: target ? target.getAttribute('aria-expanded') : null,
                     targetStripCount: target ? target.querySelectorAll('[data-chain-image-thumbs="true"]').length : 0,
                     remainingPageStrips: document.querySelectorAll('[data-chain-image-thumbs="true"]').length,
+                    stepThumbCount: stepThumbs.length,
+                    stepThumbsDecoded: stepImgs.filter(img => img.complete && img.naturalWidth > 0).length,
                 };
             })()"#,
         )
@@ -1215,6 +1232,7 @@ async fn check_expand_removes_chain_thumbnails(ctx: &mut SceneRunContext<'_>) ->
     let passed = state.aria_expanded.as_deref() == Some("true")
         && state.target_strip_count == 0
         && state.remaining_page_strips == 3;
+    let step_thumbs_ok = state.step_thumb_count == 3 && state.step_thumbs_decoded == 3;
 
     ctx.check(MeasurementRecord {
         predicate: String::from(
@@ -1222,6 +1240,68 @@ async fn check_expand_removes_chain_thumbnails(ctx: &mut SceneRunContext<'_>) ->
         ),
         passed,
         actual: json!(state),
+        diagnostic: false,
+    });
+    ctx.check(MeasurementRecord {
+        predicate: String::from(
+            "Expanded image chain single-line step rows render decoded inline [data-step-image-thumb=\"true\"] thumbnails",
+        ),
+        passed: step_thumbs_ok,
+        actual: json!(state),
+        diagnostic: false,
+    });
+
+    check_expand_single_step_hides_inline_thumb(ctx).await
+}
+
+async fn check_expand_single_step_hides_inline_thumb(
+    ctx: &mut SceneRunContext<'_>,
+) -> HarnessResult<()> {
+    ctx.page
+        .click_by_selector_and_text(r#"main button[aria-expanded="false"]"#, "shots/b.png")
+        .await?;
+
+    ctx.page
+        .wait_for_condition(
+            "clicked single step expanded and hid its inline thumbnail while keeping sibling step thumbnails",
+            r#"(() => {
+                const buttons = Array.from(document.querySelectorAll('main button[aria-expanded]'));
+                const step = buttons.find(btn => (btn.textContent || '').includes('shots/b.png'));
+                return Boolean(
+                    step
+                    && step.getAttribute('aria-expanded') === 'true'
+                    && !step.querySelector('[data-step-image-thumb="true"]')
+                );
+            })()"#,
+            Duration::from_secs(10),
+        )
+        .await?;
+
+    let raw_step = ctx
+        .page
+        .eval_json(
+            r#"(() => {
+                const buttons = Array.from(document.querySelectorAll('main button[aria-expanded]'));
+                const step = buttons.find(btn => (btn.textContent || '').includes('shots/b.png'));
+                return {
+                    clickedStepExpanded: step ? step.getAttribute('aria-expanded') : null,
+                    clickedStepThumbCount: step ? step.querySelectorAll('[data-step-image-thumb="true"]').length : 0,
+                    remainingStepThumbs: document.querySelectorAll('[data-step-image-thumb="true"]').length,
+                };
+            })()"#,
+        )
+        .await?;
+    let step_state: ExpandStepStatePayload = serde_json::from_value(raw_step)
+        .map_err(|err| HarnessError::json("decode expand step state payload", err))?;
+
+    ctx.check(MeasurementRecord {
+        predicate: String::from(
+            "Expanding a single image step hides its inline [data-step-image-thumb=\"true\"] while keeping sibling step thumbnails",
+        ),
+        passed: step_state.clicked_step_expanded.as_deref() == Some("true")
+            && step_state.clicked_step_thumb_count == 0
+            && step_state.remaining_step_thumbs == 2,
+        actual: json!(step_state),
         diagnostic: false,
     });
     Ok(())

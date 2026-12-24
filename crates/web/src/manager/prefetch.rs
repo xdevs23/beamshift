@@ -305,7 +305,7 @@ impl ScrollPrefetchEstimator {
             None => {
                 self.velocity_px_per_ms = 0.0;
                 self.pending_upward_px = 0.0;
-                self.has_upward_intent = viewport.scroll_top.abs() > SCROLL_JITTER_PX;
+                self.has_upward_intent = false;
                 self.last_sample = Some(ScrollSample::from_viewport(
                     viewport,
                     remaining_px,
@@ -781,6 +781,7 @@ mod tests {
         );
 
         estimator.reset_for_thread();
+        estimator.seed_viewport_without_intent(vp(-3460.0, 5000.0, 1000.0), 100.0);
         assert_eq!(
             estimator.record_scroll(vp(-3500.0, 5000.0, 1000.0), 300.0, true),
             PrefetchDecision::Fetch {
@@ -798,6 +799,7 @@ mod tests {
         );
 
         estimator.reset_for_thread();
+        estimator.seed_viewport_without_intent(vp(-3460.0, 5000.0, 1000.0), 200.0);
         assert_eq!(
             estimator.record_scroll(vp(-3500.0, 5000.0, 1000.0), 400.0, true),
             PrefetchDecision::Fetch {
@@ -862,6 +864,22 @@ mod tests {
         assert_eq!(
             short_est.record_upward_wheel_short_thread(short_vp, -40.0, 20.0, true),
             PrefetchDecision::Idle
+        );
+    }
+
+    #[test]
+    fn first_unseeded_nonzero_scroll_sample_does_not_assume_upward_intent() {
+        let mut estimator = ScrollPrefetchEstimator::new();
+        assert_eq!(
+            estimator.record_scroll(vp(-3500.0, 5000.0, 1000.0), 100.0, true),
+            PrefetchDecision::Idle
+        );
+        assert!(!estimator.has_upward_intent);
+        assert_eq!(
+            estimator.record_scroll(vp(-3540.0, 5000.0, 1000.0), 300.0, true),
+            PrefetchDecision::Fetch {
+                limit: DEFAULT_PREFETCH_LIMIT
+            }
         );
     }
 

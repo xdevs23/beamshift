@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -613,6 +613,7 @@ impl ChromiumProcess {
 
         let closing = Arc::new(AtomicBool::new(false));
         let child_sessions = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let (load_tx, load_rx) = watch::channel(0_u64);
         let event_task = spawn_session_event_loop(
             SessionEventLoopArgs {
                 client: Arc::clone(&self.client),
@@ -622,6 +623,7 @@ impl ChromiumProcess {
                 boundary,
                 closing: Arc::clone(&closing),
                 child_sessions: Arc::clone(&child_sessions),
+                load_tx,
             },
             events_rx,
         );
@@ -633,6 +635,7 @@ impl ChromiumProcess {
             session_id,
             closing,
             child_sessions,
+            load_rx,
             event_task,
         })
     }
@@ -991,6 +994,7 @@ pub struct PageSession {
     session_id: String,
     closing: Arc<AtomicBool>,
     child_sessions: Arc<Mutex<HashSet<String>>>,
+    load_rx: watch::Receiver<u64>,
     event_task: JoinHandle<()>,
 }
 
@@ -1012,6 +1016,51 @@ impl PageSession {
                 format!("{url}: {err_text}"),
             ));
         }
+        Ok(())
+    }
+
+    pub async fn reload(&self) -> HarnessResult<()> {
+        let mut rx = self.load_rx.clone();
+        let before = *rx.borrow_and_update();
+        self.client
+            .call_unit(
+                Some(&self.session_id),
+                "Page.reload",
+                json!({ "ignoreCache": false }),
+            )
+            .await?;
+        let waited = tokio::time::timeout(Duration::from_secs(15), async {
+            while *rx.borrow_and_update() <= before {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        if waited.is_err() || *rx.borrow() <= before {
+            return Err(HarnessError::cdp(
+                "Page.reload",
+                "timed out waiting for Page.loadEventFired after reload",
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn wheel_at(&self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> HarnessResult<()> {
+        self.client
+            .call_unit(
+                Some(&self.session_id),
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseWheel",
+                    "x": x,
+                    "y": y,
+                    "deltaX": delta_x,
+                    "deltaY": delta_y,
+                }),
+            )
+            .await?;
+        self.wait_next_real_frame().await?;
         Ok(())
     }
 
@@ -1767,6 +1816,7 @@ struct EventLoopCtx {
     boundary: BoundaryHandle,
     closing: Arc<AtomicBool>,
     child_sessions: Arc<Mutex<HashSet<String>>>,
+    load_tx: watch::Sender<u64>,
     request_urls: HashMap<String, String>,
     blocked_req_ids: HashMap<String, String>,
 }
@@ -1779,6 +1829,7 @@ struct SessionEventLoopArgs {
     boundary: BoundaryHandle,
     closing: Arc<AtomicBool>,
     child_sessions: Arc<Mutex<HashSet<String>>>,
+    load_tx: watch::Sender<u64>,
 }
 
 fn spawn_session_event_loop(
@@ -1794,6 +1845,7 @@ fn spawn_session_event_loop(
             boundary: args.boundary,
             closing: args.closing,
             child_sessions: args.child_sessions,
+            load_tx: args.load_tx,
             request_urls: HashMap::new(),
             blocked_req_ids: HashMap::new(),
         };
@@ -1933,6 +1985,9 @@ async fn handle_attached_child(ctx: &EventLoopCtx, ev: &CdpEvent) {
 
 async fn handle_session_event(ctx: &mut EventLoopCtx, ev: &CdpEvent) {
     match ev.method.as_str() {
+        "Page.loadEventFired" => {
+            ctx.load_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+        }
         "Target.attachedToTarget" => handle_attached_child(ctx, ev).await,
         "Target.detachedFromTarget" => {
             if let Some(child_sid) = ev.params.get("sessionId").and_then(Value::as_str) {

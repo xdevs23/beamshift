@@ -77,7 +77,7 @@ fn DrawerScrollableBody(
         <div class="relative flex-1 min-h-0">
             <div
                 node_ref=scroll_ref
-                class="absolute inset-0 flex flex-col-reverse overflow-y-auto overflow-x-hidden overscroll-contain"
+                class="absolute inset-0 flex flex-col-reverse overflow-y-auto overflow-x-hidden overscroll-contain [overflow-anchor:none]"
                 on:scroll=move |_| {
                     if let Some(el) = scroll_ref.get_untracked() {
                         let pinned = is_scroll_pinned_to_bottom(el.scroll_top());

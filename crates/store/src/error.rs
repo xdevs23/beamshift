@@ -483,6 +483,7 @@ pub enum StoreError {
         operation: &'static str,
     },
     BlankTitleGenerationModel,
+    InvalidDraftScope,
     InvalidDraftTargetId,
     BlankDraftAttachmentId,
     DraftAttachmentIdTooLarge,
@@ -568,45 +569,26 @@ impl fmt::Display for StoreError {
         match self {
             Self::CreateDirectory { path, .. } => fmt_path_err(f, "create data directory", path),
             Self::OpenDatabase { path, .. } => fmt_path_err(f, "open SQLite database", path),
-            Self::ConfigurePragma { pragma, .. } => {
-                write!(f, "failed to configure SQLite pragma {pragma}")
-            }
-            Self::VerifyPragma {
-                pragma,
-                expected,
-                actual,
-            } => fmt_verify_pragma(f, pragma, expected, actual),
-            Self::UnexpectedRowCount {
-                operation,
-                expected,
-                actual,
-            } => fmt_row_count(f, operation, *expected, *actual),
+            Self::ConfigurePragma { .. }
+            | Self::VerifyPragma { .. }
+            | Self::UnexpectedRowCount { .. }
+            | Self::Migration { .. }
+            | Self::Query { .. }
+            | Self::InvalidSchemaVersion { .. }
+            | Self::InvalidTimestamp { .. }
+            | Self::InvalidCount { .. }
+            | Self::BlankTurnId { .. }
+            | Self::TurnEventSeqOverflow { .. }
+            | Self::RandomSource { .. } => fmt_sqlite_store_error(self, f),
             Self::BeginTransaction { .. } => f.write_str("failed to start SQLite transaction"),
             Self::CommitTransaction { .. } => f.write_str("failed to commit SQLite transaction"),
-            Self::Migration { version, name, .. } => {
-                write!(f, "failed to apply migration {version} ({name})")
-            }
             Self::ForeignKeyViolation(err) => err.fmt(f),
-            Self::Query { operation, .. } => {
-                write!(f, "failed to execute SQLite query for {operation}")
-            }
             Self::Clock { .. } => f.write_str("system clock is before Unix epoch"),
-            Self::InvalidSchemaVersion { raw } => {
-                write!(f, "stored schema version {raw} is out of u32 range")
-            }
-            Self::InvalidTimestamp { raw } => {
-                write!(f, "timestamp {raw} ms exceeds SQLite integer range")
-            }
-            Self::InvalidCount { operation, raw, .. } => {
-                write!(f, "SQLite {operation} returned invalid count {raw}")
-            }
-            Self::BlankTurnId { operation } => {
-                write!(f, "SQLite {operation} received a blank turn id")
-            }
             Self::BlankTitleGenerationModel => {
                 f.write_str("title generation override model cannot be blank")
             }
-            Self::InvalidDraftTargetId
+            Self::InvalidDraftScope
+            | Self::InvalidDraftTargetId
             | Self::BlankDraftAttachmentId
             | Self::DraftAttachmentIdTooLarge
             | Self::DraftBodyTooLarge
@@ -616,12 +598,6 @@ impl fmt::Display for StoreError {
             | Self::InvalidDraftQuote
             | Self::InvalidExpectedRevision
             | Self::DraftPositionOverflow { .. } => fmt_draft_store_error(self, f),
-            Self::TurnEventSeqOverflow { operation, raw, .. } => {
-                fmt_turn_seq_overflow(f, operation, *raw)
-            }
-            Self::RandomSource { code } => {
-                write!(f, "OS random number generator failed (code {code})")
-            }
             Self::Writer(_) => f.write_str("SQLite writer failed"),
             Self::Ledger(_) => f.write_str("ledger operation failed"),
             Self::DuplicateRootPath { root_path } => {
@@ -668,8 +644,54 @@ impl fmt::Display for StoreError {
     }
 }
 
+fn fmt_sqlite_store_error(err: &StoreError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match err {
+        StoreError::ConfigurePragma { pragma, .. } => {
+            write!(f, "failed to configure SQLite pragma {pragma}")
+        }
+        StoreError::VerifyPragma {
+            pragma,
+            expected,
+            actual,
+        } => fmt_verify_pragma(f, pragma, expected, actual),
+        StoreError::UnexpectedRowCount {
+            operation,
+            expected,
+            actual,
+        } => fmt_row_count(f, operation, *expected, *actual),
+        StoreError::Migration { version, name, .. } => {
+            write!(f, "failed to apply migration {version} ({name})")
+        }
+        StoreError::Query { operation, .. } => {
+            write!(f, "failed to execute SQLite query for {operation}")
+        }
+        StoreError::InvalidSchemaVersion { raw } => {
+            write!(f, "stored schema version {raw} is out of u32 range")
+        }
+        StoreError::InvalidTimestamp { raw } => {
+            write!(f, "timestamp {raw} ms exceeds SQLite integer range")
+        }
+        StoreError::InvalidCount { operation, raw, .. } => {
+            write!(f, "SQLite {operation} returned invalid count {raw}")
+        }
+        StoreError::BlankTurnId { operation } => {
+            write!(f, "SQLite {operation} received a blank turn id")
+        }
+        StoreError::TurnEventSeqOverflow { operation, raw, .. } => {
+            fmt_turn_seq_overflow(f, operation, *raw)
+        }
+        StoreError::RandomSource { code } => {
+            write!(f, "OS random number generator failed (code {code})")
+        }
+        _ => Ok(()),
+    }
+}
+
 fn fmt_draft_store_error(err: &StoreError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match err {
+        StoreError::InvalidDraftScope => {
+            f.write_str("server draft scope does not match project ownership")
+        }
         StoreError::InvalidDraftTargetId => f.write_str("server draft target id is invalid"),
         StoreError::BlankDraftAttachmentId => {
             f.write_str("server draft attachment id cannot be blank")
@@ -825,6 +847,7 @@ impl Error for StoreError {
             | Self::CommentAttachmentSizeOverflow { .. }
             | Self::BlankTurnId { .. }
             | Self::BlankTitleGenerationModel
+            | Self::InvalidDraftScope
             | Self::InvalidDraftTargetId
             | Self::BlankDraftAttachmentId
             | Self::DraftAttachmentIdTooLarge

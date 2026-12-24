@@ -319,6 +319,76 @@ fn latest_allowed_project_config(
     Ok(Some(config))
 }
 
+fn latest_allowed_scratch_config(
+    store: &SqliteStore,
+    catalog: &AllowedCatalog<'_>,
+) -> Result<Option<ConversationConfig>, ConversationServiceError> {
+    let stored = store
+        .latest_scratch_conversation_config()
+        .map_err(ConversationServiceError::Store)?;
+    let Some(config) = stored.and_then(stored_config_to_conversation_config) else {
+        return Ok(None);
+    };
+    if ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &config.harness).is_err()
+        || normalize_custom_model_slug(&config.model).is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(config))
+}
+
+pub(crate) fn resolve_initial_scratch_config(
+    store: &SqliteStore,
+    catalog: &AllowedCatalog<'_>,
+    selection: &SelectionOverride,
+) -> Result<ConversationConfig, ConversationServiceError> {
+    validate_selection_override(catalog, selection)?;
+    let fallback = if selection.harness.is_none() && selection.model.is_none() {
+        latest_allowed_scratch_config(store, catalog)?
+    } else {
+        None
+    };
+    let selection_ctx = catalog.selection_ctx();
+    let resolve_with = |existing: Option<&ConversationConfig>| {
+        resolve_config(
+            &selection_ctx,
+            existing,
+            selection.harness.as_ref(),
+            selection.model.as_deref(),
+            selection.reasoning_effort,
+        )
+    };
+    let initial_config = match (fallback.as_ref(), resolve_with(fallback.as_ref())) {
+        (
+            Some(_),
+            Err(
+                CatalogSelectionError::UnsupportedReasoningEffort
+                | CatalogSelectionError::ModelNotAllowed
+                | CatalogSelectionError::AllowlistEmpty,
+            ),
+        ) => resolve_with(None).map_err(ConversationServiceError::InvalidSelection)?,
+        (_, outcome) => outcome.map_err(ConversationServiceError::InvalidSelection)?,
+    };
+    ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &initial_config.harness)?;
+    Ok(initial_config)
+}
+
+pub(crate) fn commit_create_scratch_conversation(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    scratch_name: &str,
+    scratch_dir: &str,
+    selection: &SelectionOverride,
+) -> Result<Conversation, ConversationServiceError> {
+    let loaded = load_allowed_catalog_models(store, harnesses)?;
+    let catalog = loaded.as_ref(harnesses);
+    let cfg_block = resolve_initial_scratch_config(store, &catalog, selection).map(config_block)?;
+    let (conversation, _) = store
+        .create_scratch_conversation(scratch_name, scratch_dir, &[cfg_block])
+        .map_err(ConversationServiceError::Store)?;
+    Ok(conversation)
+}
+
 pub(crate) fn resolve_initial_config(
     store: &SqliteStore,
     catalog: &AllowedCatalog<'_>,

@@ -90,6 +90,9 @@ pub enum ScratchError {
         dir: PathBuf,
         source: io::Error,
     },
+    InvalidSessionDir {
+        dir: PathBuf,
+    },
 }
 
 impl fmt::Display for ScratchError {
@@ -138,6 +141,11 @@ impl fmt::Display for ScratchError {
                 "failed to create scratch session folder: {}",
                 dir.display()
             ),
+            Self::InvalidSessionDir { dir } => write!(
+                formatter,
+                "invalid scratch session folder: {}",
+                dir.display()
+            ),
         }
     }
 }
@@ -153,7 +161,8 @@ impl Error for ScratchError {
             | Self::CreateSessionDir { source, .. } => Some(source),
             Self::RootIsSymlink { .. }
             | Self::RootNotDirectory { .. }
-            | Self::RootWrongOwner { .. } => None,
+            | Self::RootWrongOwner { .. }
+            | Self::InvalidSessionDir { .. } => None,
         }
     }
 }
@@ -212,6 +221,86 @@ pub fn create_scratch_session() -> Result<ScratchSession, ScratchError> {
             return Ok(session);
         }
     }
+}
+
+pub fn ensure_scratch_dir_exists(
+    path: &Path,
+    project_roots: &ProjectRoots,
+) -> Result<ScratchSession, ScratchError> {
+    let root = prepare_scratch_root()?;
+    let Some(parent) = path.parent() else {
+        return Err(ScratchError::InvalidSessionDir {
+            dir: path.to_path_buf(),
+        });
+    };
+    let parent_matches = parent == root
+        || resolve_existing_path(parent).is_ok_and(|resolved_parent| resolved_parent == root);
+    if !parent_matches {
+        return Err(ScratchError::InvalidSessionDir {
+            dir: path.to_path_buf(),
+        });
+    }
+    let Some(Component::Normal(file_name)) = path.components().next_back() else {
+        return Err(ScratchError::InvalidSessionDir {
+            dir: path.to_path_buf(),
+        });
+    };
+    let Some(name) = file_name.to_str() else {
+        return Err(ScratchError::InvalidSessionDir {
+            dir: path.to_path_buf(),
+        });
+    };
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return Err(ScratchError::InvalidSessionDir {
+            dir: path.to_path_buf(),
+        });
+    }
+    let canonical_dir = root.join(name);
+    if project_roots.holds_project_inside(&canonical_dir) {
+        return Err(ScratchError::InvalidSessionDir { dir: canonical_dir });
+    }
+    match fs::symlink_metadata(&canonical_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(ScratchError::InvalidSessionDir { dir: canonical_dir });
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            match private_files::create_new_private_dir(&canonical_dir) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&canonical_dir).map_err(|source| {
+                        ScratchError::CreateSessionDir {
+                            dir: canonical_dir.clone(),
+                            source,
+                        }
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(ScratchError::InvalidSessionDir { dir: canonical_dir });
+                    }
+                }
+                Err(source) => {
+                    return Err(ScratchError::CreateSessionDir {
+                        dir: canonical_dir,
+                        source,
+                    });
+                }
+            }
+        }
+        Err(source) => {
+            return Err(ScratchError::CreateSessionDir {
+                dir: canonical_dir,
+                source,
+            });
+        }
+    }
+    if resolve_with_existing_parent(&canonical_dir).as_deref() != Some(canonical_dir.as_path()) {
+        return Err(ScratchError::InvalidSessionDir { dir: canonical_dir });
+    }
+    Ok(ScratchSession {
+        name: name.to_owned(),
+        dir: canonical_dir,
+    })
 }
 
 pub fn identify_scratch_dir(path: &Path, project_roots: &ProjectRoots) -> Option<ScratchSession> {

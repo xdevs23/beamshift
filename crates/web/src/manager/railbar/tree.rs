@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::ManagerConversationDto;
 
+use crate::chat_role::ChatScope;
+
 pub(super) use super::recency::{
     LocalCalendarBounds, RecencyGroup, classify_recency, conversation_preview,
     conversation_timestamp_ms, conversation_title, current_local_calendar_bounds, format_chat_age,
@@ -78,16 +80,15 @@ impl ActivityFingerprint {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct UnreadTracker {
-    project_id: String,
+    scope: Option<ChatScope>,
     initialized: bool,
     seen: HashMap<i64, ActivityFingerprint>,
     unread: HashSet<i64>,
 }
 
 impl UnreadTracker {
-    pub(super) fn reset_for_project(&mut self, project_id: &str) {
-        self.project_id.clear();
-        self.project_id.push_str(project_id);
+    pub(super) fn reset_for_scope(&mut self, scope: Option<&ChatScope>) {
+        self.scope = scope.cloned();
         self.initialized = false;
         self.seen.clear();
         self.unread.clear();
@@ -95,13 +96,13 @@ impl UnreadTracker {
 
     pub(super) fn observe_snapshot(
         &mut self,
-        project_id: &str,
+        scope: Option<&ChatScope>,
         conversations: &[ManagerConversationDto],
         active_id: Option<i64>,
         hidden_ids: &HashSet<i64>,
     ) -> bool {
-        if self.project_id != project_id {
-            self.reset_for_project(project_id);
+        if self.scope.as_ref() != scope {
+            self.reset_for_scope(scope);
         }
         let prev_unread = self.unread.clone();
         let present_ids: HashSet<i64> = conversations.iter().map(|conv| conv.id).collect();

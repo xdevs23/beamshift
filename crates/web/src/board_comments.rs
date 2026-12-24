@@ -34,14 +34,14 @@ const BOARD_ATTACHMENT_ENDPOINT: StagedAttachmentEndpoint = StagedAttachmentEndp
     preview: None,
 };
 
-fn board_attachments_url(project_id: &str) -> String {
+fn board_attachments_url(project_id: Option<&str>) -> String {
     format!(
         "/api/projects/{}/board/attachments",
-        encode_path_segment(project_id)
+        encode_path_segment(project_id.unwrap_or_default())
     )
 }
 
-fn board_attachment_delete_url(project_id: &str, attachment_id: &str) -> String {
+fn board_attachment_delete_url(project_id: Option<&str>, attachment_id: &str) -> String {
     format!(
         "{}/{}",
         board_attachments_url(project_id),
@@ -315,7 +315,7 @@ fn CommentCard(
         ctx.project_id
             .get()
             .filter(|pid| !pid.is_empty())
-            .map(|pid| board_attachments_url(&pid))
+            .map(|pid| board_attachments_url(Some(&pid)))
     });
 
     view! {
@@ -617,9 +617,14 @@ fn TaskCommentComposer(
     let body = RwSignal::new(String::new());
     let save = RwSignal::new(SaveState::Idle);
     let is_saving = Memo::new(move |_| save.with(SaveState::is_saving));
-    let scope_id = Memo::new(move |_| ctx.project_id.get().unwrap_or_default());
+    let scope = Memo::new(move |_| {
+        ctx.project_id
+            .get()
+            .filter(|pid| !pid.is_empty())
+            .map(crate::chat_role::ChatScope::Project)
+    });
     let attachments = StagedAttachmentController::new_persistent_single(
-        scope_id,
+        scope,
         BOARD_ATTACHMENT_ENDPOINT,
         ctx.show_toast,
     );
@@ -637,10 +642,10 @@ fn TaskCommentComposer(
         if !body.is_disposed() && body.get_untracked() != next_body {
             body.set(next_body);
         }
-        let pid = scope_id.try_get_untracked().unwrap_or_default();
-        if !pid.is_empty() {
+        if let Some(current_scope) = scope.try_get_untracked().flatten() {
             let remote_attachments = update.map_or_else(Vec::new, |item| item.attachments);
-            attachments.hydrate_single_server_attachments(&pid, remote_attachments);
+            attachments
+                .hydrate_single_server_attachments(current_scope.project_id(), remote_attachments);
         }
     });
     let sync_attachments = Effect::new(move |_| {

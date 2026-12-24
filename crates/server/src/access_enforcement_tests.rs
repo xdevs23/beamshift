@@ -2694,3 +2694,428 @@ async fn list_vms_omits_host_shell_without_project_shell_local() -> Result<(), B
 
     server.finish().await
 }
+
+async fn seed_scratch_test_cookies(
+    server: &LiveTestServer,
+) -> Result<(beamshift_contracts::HarnessId, String, String), Box<dyn Error>> {
+    use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
+
+    let pi = beamshift_contracts::HarnessId::parse("pi")?;
+    let seeded = server.store().replace_harness_models_if_allowed(
+        &pi,
+        CatalogWriteGate::Unconditional,
+        &[CatalogModel {
+            harness: pi.clone(),
+            id: String::from("pi-fast"),
+            name: String::from("Pi Fast"),
+            provider: None,
+            context: Some(String::from("128k")),
+            default_effort: beamshift_core::ledger::ReasoningEffort::Medium,
+            supported_efforts: vec![
+                beamshift_core::ledger::ReasoningEffort::Low,
+                beamshift_core::ledger::ReasoningEffort::Medium,
+                beamshift_core::ledger::ReasoningEffort::High,
+            ],
+        }],
+    )?;
+    assert!(seeded);
+
+    let scratch_role = server.store().create_role("scratch-user")?;
+    server.grant(
+        scratch_role.id,
+        Permission::HostScratchUse,
+        PermissionScope::Global,
+    )?;
+    let (_, scratch_cookie) = server.redeem_role_cookie(scratch_role.id).await?;
+
+    let no_scratch_role = server.store().create_role("no-scratch-user")?;
+    let p1 = server.create_project("proj-no-scratch", "No Scratch")?;
+    server.grant(
+        no_scratch_role.id,
+        Permission::ProjectVmUse,
+        PermissionScope::Project(p1),
+    )?;
+    let (_, forbidden_cookie) = server.redeem_role_cookie(no_scratch_role.id).await?;
+    Ok((pi, scratch_cookie, forbidden_cookie))
+}
+
+async fn create_and_fetch_scratch_conversation(
+    addr: SocketAddr,
+    scratch_cookie: &str,
+) -> Result<(i64, std::path::PathBuf), Box<dyn Error>> {
+    use beamshift_contracts::ManagerConversationResponse;
+
+    let created_resp = http_request(
+        addr,
+        "POST",
+        "/api/scratch/conversations",
+        Some(scratch_cookie),
+        Some("{}"),
+    )
+    .await?;
+    assert_eq!(created_resp.status, StatusCode::CREATED);
+    let created_payload: beamshift_contracts::CreateManagerConversationResponse =
+        serde_json::from_str(&created_resp.body)?;
+    let created = created_payload.conversation;
+    assert_eq!(created.project_id, None);
+    let scratch_meta = created
+        .scratch
+        .as_ref()
+        .ok_or("scratch conversation should include scratch summary")?;
+    let scratch_dir = std::path::PathBuf::from(&scratch_meta.path);
+    assert!(scratch_dir.is_dir());
+
+    let snapshot_resp = http_request(
+        addr,
+        "GET",
+        &format!("/api/scratch/conversation?conversation_id={}", created.id),
+        Some(scratch_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(snapshot_resp.status, StatusCode::OK);
+    let snapshot: ManagerConversationResponse = serde_json::from_str(&snapshot_resp.body)?;
+    assert_eq!(
+        snapshot.active_conversation.as_ref().map(|conv| conv.id),
+        Some(created.id)
+    );
+    assert_eq!(
+        snapshot
+            .active_conversation
+            .as_ref()
+            .and_then(|conv| conv.project_id.as_deref()),
+        None
+    );
+    assert!(
+        snapshot
+            .conversations
+            .iter()
+            .any(|conv| conv.id == created.id)
+    );
+    Ok((created.id, scratch_dir))
+}
+
+async fn exercise_scratch_conversation_messages_and_settings(
+    addr: SocketAddr,
+    scratch_cookie: &str,
+    pi: &beamshift_contracts::HarnessId,
+) -> Result<(i64, std::path::PathBuf, String), Box<dyn Error>> {
+    use beamshift_contracts::{
+        RenameManagerConversationRequest, SendManagerMessageRequest, SendManagerMessageResponse,
+        UpdateManagerSettingsRequest,
+    };
+
+    let (conv_id, scratch_dir) =
+        create_and_fetch_scratch_conversation(addr, scratch_cookie).await?;
+
+    let rename_body = serde_json::to_string(&RenameManagerConversationRequest {
+        title: String::from("Quick experiment"),
+    })?;
+    let rename_resp = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/scratch/conversations/{conv_id}/title"),
+        Some(scratch_cookie),
+        Some(&rename_body),
+    )
+    .await?;
+    assert_eq!(rename_resp.status, StatusCode::OK);
+
+    let settings_body = serde_json::to_string(&UpdateManagerSettingsRequest {
+        harness: pi.clone(),
+        model: String::from("pi-fast"),
+        reasoning_effort: beamshift_contracts::ReasoningEffortLevel::High,
+    })?;
+    let settings_resp = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/scratch/conversations/{conv_id}/settings"),
+        Some(scratch_cookie),
+        Some(&settings_body),
+    )
+    .await?;
+    assert_eq!(settings_resp.status, StatusCode::OK);
+
+    let send_body = serde_json::to_string(&SendManagerMessageRequest {
+        conversation_id: Some(conv_id),
+        content: String::from("Hello scratch agent"),
+        attachment_ids: Vec::new(),
+        harness: Some(pi.clone()),
+        model: Some(String::from("pi-fast")),
+        reasoning_effort: Some(beamshift_contracts::ReasoningEffortLevel::Medium),
+        delivery_mode: beamshift_contracts::MessageDeliveryMode::Queue,
+        draft_target_id: None,
+        draft_revision: None,
+    })?;
+    let send_resp = http_request(
+        addr,
+        "POST",
+        &format!("/api/scratch/conversations/{conv_id}/messages"),
+        Some(scratch_cookie),
+        Some(&send_body),
+    )
+    .await?;
+    assert_eq!(send_resp.status, StatusCode::CREATED);
+    let sent: SendManagerMessageResponse = serde_json::from_str(&send_resp.body)?;
+    assert_eq!(sent.conversation_id, conv_id);
+
+    let stop_turn_resp = http_request(
+        addr,
+        "POST",
+        &format!("/api/scratch/conversations/{conv_id}/stop"),
+        Some(scratch_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(stop_turn_resp.status, StatusCode::OK);
+    Ok((conv_id, scratch_dir, send_body))
+}
+
+async fn exercise_scratch_drafts_and_attachments(
+    addr: SocketAddr,
+    scratch_cookie: &str,
+    conv_id: i64,
+) -> Result<String, Box<dyn Error>> {
+    use beamshift_contracts::{
+        DraftScopeKindWire, GetServerDraftResponse, PutServerDraftRequest, PutServerDraftResponse,
+    };
+
+    let put_draft_body = serde_json::to_string(&PutServerDraftRequest {
+        scope_kind: DraftScopeKindWire::ScratchChat,
+        target_id: conv_id.to_string(),
+        body: String::from("draft scratch note"),
+        title: None,
+        attachment_ids: Vec::new(),
+        quotes: Vec::new(),
+        expected_revision: None,
+    })?;
+    let put_draft_resp = http_request(
+        addr,
+        "PUT",
+        "/api/scratch/drafts",
+        Some(scratch_cookie),
+        Some(&put_draft_body),
+    )
+    .await?;
+    assert_eq!(put_draft_resp.status, StatusCode::OK);
+    let saved_draft: PutServerDraftResponse = serde_json::from_str(&put_draft_resp.body)?;
+    let saved_draft_dto = saved_draft
+        .draft
+        .as_ref()
+        .ok_or("saved scratch draft response should contain draft")?;
+    assert_eq!(saved_draft_dto.project_id, None);
+    assert_eq!(saved_draft_dto.scope_kind, DraftScopeKindWire::ScratchChat);
+
+    let get_draft_resp = http_request(
+        addr,
+        "GET",
+        &format!("/api/scratch/drafts?scope_kind=scratch_chat&target_id={conv_id}"),
+        Some(scratch_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(get_draft_resp.status, StatusCode::OK);
+    let loaded_draft: GetServerDraftResponse = serde_json::from_str(&get_draft_resp.body)?;
+    assert_eq!(
+        loaded_draft.draft.as_ref().map(|d| d.body.as_str()),
+        Some("draft scratch note")
+    );
+
+    let upload_resp = http_request_with_headers(
+        addr,
+        "POST",
+        "/api/scratch/attachments",
+        Some(scratch_cookie),
+        &[
+            (ATTACHMENT_FILENAME_HEADER, "scratch.txt"),
+            ("Content-Type", "text/plain"),
+        ],
+        Some("scratch attachment bytes"),
+    )
+    .await?;
+    assert_eq!(upload_resp.status, StatusCode::OK);
+    let uploaded: ManagerAttachmentUploadResponse = serde_json::from_str(&upload_resp.body)?;
+
+    let fetch_att_resp = http_request(
+        addr,
+        "GET",
+        &format!("/api/scratch/attachments/{}", uploaded.id),
+        Some(scratch_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(fetch_att_resp.status, StatusCode::OK);
+    assert_eq!(fetch_att_resp.body, "scratch attachment bytes");
+
+    let delete_att_resp = http_request(
+        addr,
+        "DELETE",
+        &format!("/api/scratch/attachments/{}", uploaded.id),
+        Some(scratch_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(delete_att_resp.status, StatusCode::NO_CONTENT);
+    Ok(put_draft_body)
+}
+
+async fn assert_scratch_routes_forbidden_without_permission(
+    addr: SocketAddr,
+    forbidden_cookie: &str,
+    conv_id: i64,
+    send_body: &str,
+    put_draft_body: &str,
+) -> Result<(), Box<dyn Error>> {
+    for (method, path, body) in [
+        ("GET", "/api/scratch/conversation".to_owned(), None),
+        (
+            "POST",
+            "/api/scratch/conversations".to_owned(),
+            Some("{}".to_owned()),
+        ),
+        (
+            "POST",
+            format!("/api/scratch/conversations/{conv_id}/messages"),
+            Some(send_body.to_owned()),
+        ),
+        (
+            "POST",
+            format!("/api/scratch/conversations/{conv_id}/stop"),
+            None,
+        ),
+        (
+            "DELETE",
+            format!("/api/scratch/conversations/{conv_id}"),
+            None,
+        ),
+        (
+            "GET",
+            format!("/api/scratch/drafts?scope_kind=scratch_chat&target_id={conv_id}"),
+            None,
+        ),
+        (
+            "PUT",
+            "/api/scratch/drafts".to_owned(),
+            Some(put_draft_body.to_owned()),
+        ),
+        (
+            "DELETE",
+            format!("/api/scratch/drafts?scope_kind=scratch_chat&target_id={conv_id}"),
+            None,
+        ),
+    ] {
+        let forbidden =
+            http_request(addr, method, &path, Some(forbidden_cookie), body.as_deref()).await?;
+        assert_eq!(
+            forbidden.status,
+            StatusCode::FORBIDDEN,
+            "expected 403 for {method} {path}"
+        );
+    }
+    Ok(())
+}
+
+async fn assert_scratch_vm_stop_enforces_rbac_and_cleans_dir(
+    server: &LiveTestServer,
+    scratch_cookie: &str,
+    forbidden_cookie: &str,
+) -> Result<(), Box<dyn Error>> {
+    use beamshift_contracts::StopVmResponse;
+
+    let vm_conv_resp = http_request(
+        server.addr,
+        "POST",
+        "/api/scratch/conversations",
+        Some(scratch_cookie),
+        Some("{}"),
+    )
+    .await?;
+    assert_eq!(vm_conv_resp.status, StatusCode::CREATED);
+    let vm_conv_payload: beamshift_contracts::CreateManagerConversationResponse =
+        serde_json::from_str(&vm_conv_resp.body)?;
+    let vm_conv = vm_conv_payload.conversation;
+    let vm_scratch = vm_conv
+        .scratch
+        .as_ref()
+        .ok_or("second scratch conversation should include scratch summary")?;
+    let vm_scratch_dir = std::path::PathBuf::from(&vm_scratch.path);
+    assert!(vm_scratch_dir.is_dir());
+
+    insert_tracked_vm_with_id(
+        &server.fixture.context.manager_vms,
+        beamshift_core::ledger::ConversationId::new(vm_conv.id),
+        VmId::parse("vm-scratch-stop-test")?,
+        false,
+    )
+    .await;
+
+    let forbidden_stop_vm = http_request(
+        server.addr,
+        "POST",
+        "/api/vms/vm-scratch-stop-test/stop",
+        Some(forbidden_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(forbidden_stop_vm.status, StatusCode::NOT_FOUND);
+    assert!(vm_scratch_dir.is_dir());
+
+    let stop_vm_resp = http_request(
+        server.addr,
+        "POST",
+        "/api/vms/vm-scratch-stop-test/stop",
+        Some(scratch_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(stop_vm_resp.status, StatusCode::OK);
+    let stopped_vm: StopVmResponse = serde_json::from_str(&stop_vm_resp.body)?;
+    assert_eq!(
+        stopped_vm
+            .deleted_scratch
+            .as_ref()
+            .map(|summary| summary.name.as_str()),
+        Some(vm_scratch.name.as_str())
+    );
+    assert!(!vm_scratch_dir.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn scratch_headless_routes_enforce_rbac_crud_and_folder_cleanup() -> Result<(), Box<dyn Error>>
+{
+    let server = LiveTestServer::start("bs-scratch-rbac").await?;
+    let (pi, scratch_cookie, forbidden_cookie) = seed_scratch_test_cookies(&server).await?;
+    let (conv_id, scratch_dir, send_body) =
+        exercise_scratch_conversation_messages_and_settings(server.addr, &scratch_cookie, &pi)
+            .await?;
+    let put_draft_body =
+        exercise_scratch_drafts_and_attachments(server.addr, &scratch_cookie, conv_id).await?;
+    assert_scratch_routes_forbidden_without_permission(
+        server.addr,
+        &forbidden_cookie,
+        conv_id,
+        &send_body,
+        &put_draft_body,
+    )
+    .await?;
+
+    let delete_conv_resp = http_request(
+        server.addr,
+        "DELETE",
+        &format!("/api/scratch/conversations/{conv_id}"),
+        Some(&scratch_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(delete_conv_resp.status, StatusCode::NO_CONTENT);
+    assert!(!scratch_dir.exists());
+
+    assert_scratch_vm_stop_enforces_rbac_and_cleans_dir(
+        &server,
+        &scratch_cookie,
+        &forbidden_cookie,
+    )
+    .await?;
+    server.finish().await
+}

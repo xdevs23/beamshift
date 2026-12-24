@@ -601,71 +601,111 @@ pub async fn revoke_access_link(id: i64) -> Result<RevokeAccessLinkResponse, Cli
 
 pub(crate) fn chat_snapshot_url(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conversation_id: Option<i64>,
-) -> String {
-    let encoded_id = encode_path_segment(project_id);
+) -> Option<String> {
     let base = match role {
-        ChatSurfaceRole::Manager => format!("/api/projects/{encoded_id}/manager"),
+        ChatSurfaceRole::Manager => {
+            let encoded_id = encode_path_segment(project_id?);
+            format!("/api/projects/{encoded_id}/manager")
+        }
         ChatSurfaceRole::CodingSession => {
+            let encoded_id = encode_path_segment(project_id?);
             format!("/api/projects/{encoded_id}/sessions/conversation")
         }
+        ChatSurfaceRole::ScratchSession => String::from("/api/scratch/conversation"),
     };
-    match conversation_id {
+    Some(match conversation_id {
         Some(cid) => format!("{base}?conversation_id={cid}"),
         None => base,
-    }
+    })
 }
 
-pub(crate) fn chat_conversations_url(role: ChatSurfaceRole, project_id: &str) -> String {
-    let encoded_id = encode_path_segment(project_id);
-    let segment = role.route_segment();
-    format!("/api/projects/{encoded_id}/{segment}/conversations")
+pub(crate) fn chat_conversations_url(
+    role: ChatSurfaceRole,
+    project_id: Option<&str>,
+) -> Option<String> {
+    match role {
+        ChatSurfaceRole::Manager | ChatSurfaceRole::CodingSession => {
+            let encoded_id = encode_path_segment(project_id?);
+            let segment = role.route_segment();
+            Some(format!(
+                "/api/projects/{encoded_id}/{segment}/conversations"
+            ))
+        }
+        ChatSurfaceRole::ScratchSession => Some(String::from("/api/scratch/conversations")),
+    }
 }
 
 pub(crate) fn chat_conversation_url(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
-) -> String {
-    format!("{}/{conv_id}", chat_conversations_url(role, project_id))
+) -> Option<String> {
+    chat_conversations_url(role, project_id).map(|base| format!("{base}/{conv_id}"))
 }
 
 pub(crate) fn chat_send_message_url(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: Option<i64>,
 ) -> Option<String> {
-    let encoded_id = encode_path_segment(project_id);
     match role {
-        ChatSurfaceRole::Manager => Some(format!("/api/projects/{encoded_id}/manager/messages")),
-        ChatSurfaceRole::CodingSession => conv_id
-            .map(|id| format!("/api/projects/{encoded_id}/sessions/conversations/{id}/messages")),
+        ChatSurfaceRole::Manager => {
+            let encoded_id = encode_path_segment(project_id?);
+            Some(format!("/api/projects/{encoded_id}/manager/messages"))
+        }
+        ChatSurfaceRole::CodingSession => {
+            let encoded_id = encode_path_segment(project_id?);
+            conv_id.map(|id| {
+                format!("/api/projects/{encoded_id}/sessions/conversations/{id}/messages")
+            })
+        }
+        ChatSurfaceRole::ScratchSession => {
+            conv_id.map(|id| format!("/api/scratch/conversations/{id}/messages"))
+        }
     }
 }
 
 pub(crate) fn send_slash_command_url(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: Option<i64>,
 ) -> Option<String> {
-    let encoded_id = encode_path_segment(project_id);
     match role {
-        ChatSurfaceRole::Manager => Some(format!("/api/projects/{encoded_id}/manager/commands")),
-        ChatSurfaceRole::CodingSession => conv_id
-            .map(|id| format!("/api/projects/{encoded_id}/sessions/conversations/{id}/commands")),
+        ChatSurfaceRole::Manager => {
+            let encoded_id = encode_path_segment(project_id?);
+            Some(format!("/api/projects/{encoded_id}/manager/commands"))
+        }
+        ChatSurfaceRole::CodingSession => {
+            let encoded_id = encode_path_segment(project_id?);
+            conv_id.map(|id| {
+                format!("/api/projects/{encoded_id}/sessions/conversations/{id}/commands")
+            })
+        }
+        ChatSurfaceRole::ScratchSession => {
+            conv_id.map(|id| format!("/api/scratch/conversations/{id}/commands"))
+        }
     }
 }
 
-pub(crate) fn chat_attachments_upload_url(role: ChatSurfaceRole, project_id: &str) -> String {
-    let encoded_id = encode_path_segment(project_id);
-    let segment = role.route_segment();
-    format!("/api/projects/{encoded_id}/{segment}/attachments")
+pub(crate) fn chat_attachments_upload_url(
+    role: ChatSurfaceRole,
+    project_id: Option<&str>,
+) -> String {
+    match role {
+        ChatSurfaceRole::ScratchSession => String::from("/api/scratch/attachments"),
+        ChatSurfaceRole::Manager | ChatSurfaceRole::CodingSession => {
+            let encoded_id = encode_path_segment(project_id.unwrap_or_default());
+            let segment = role.route_segment();
+            format!("/api/projects/{encoded_id}/{segment}/attachments")
+        }
+    }
 }
 
 pub(crate) fn chat_attachment_delete_url(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     attachment_id: &str,
 ) -> String {
     format!(
@@ -677,7 +717,7 @@ pub(crate) fn chat_attachment_delete_url(
 
 pub(crate) fn chat_attachment_preview_url(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     attachment_id: &str,
 ) -> String {
     chat_attachment_delete_url(role, project_id, attachment_id)
@@ -685,87 +725,89 @@ pub(crate) fn chat_attachment_preview_url(
 
 pub(crate) fn chat_conversation_attachments_base_url(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
 ) -> String {
-    format!(
-        "{}/attachments",
-        chat_conversation_url(role, project_id, conv_id)
-    )
+    chat_conversation_url(role, project_id, conv_id)
+        .map(|base| format!("{base}/attachments"))
+        .unwrap_or_default()
 }
 
 pub(crate) fn chat_conversation_blocks_url(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
     before_block_id: i64,
     limit: Option<usize>,
-) -> String {
+) -> Option<String> {
     let base = format!(
         "{}/blocks?before_block_id={before_block_id}",
-        chat_conversation_url(role, project_id, conv_id)
+        chat_conversation_url(role, project_id, conv_id)?
     );
-    match limit {
+    Some(match limit {
         Some(count) => format!("{base}&limit={count}"),
         None => base,
-    }
+    })
 }
 
 pub(crate) fn chat_conversation_tail_url(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
     after_block_id: Option<i64>,
-) -> String {
-    let base = format!("{}/tail", chat_conversation_url(role, project_id, conv_id));
-    match after_block_id {
+) -> Option<String> {
+    let base = format!("{}/tail", chat_conversation_url(role, project_id, conv_id)?);
+    Some(match after_block_id {
         Some(block_id) => format!("{base}?after_block_id={block_id}"),
         None => base,
-    }
+    })
 }
 
 pub async fn fetch_conversation(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conversation_id: Option<i64>,
 ) -> Result<ManagerConversationResponse, ClientApiError> {
-    let url = chat_snapshot_url(role, project_id, conversation_id);
+    let url =
+        chat_snapshot_url(role, project_id, conversation_id).ok_or(ClientApiError::RequestBuild)?;
     get_json(&url).await
 }
 
 pub async fn fetch_conversation_blocks(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
     before_block_id: i64,
     limit: Option<usize>,
 ) -> Result<ManagerBlocksPageResponse, ClientApiError> {
-    let url = chat_conversation_blocks_url(role, project_id, conv_id, before_block_id, limit);
+    let url = chat_conversation_blocks_url(role, project_id, conv_id, before_block_id, limit)
+        .ok_or(ClientApiError::RequestBuild)?;
     get_json(&url).await
 }
 
 pub async fn fetch_conversation_tail(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
     after_block_id: Option<i64>,
 ) -> Result<ManagerBlocksTailResponse, ClientApiError> {
-    let url = chat_conversation_tail_url(role, project_id, conv_id, after_block_id);
+    let url = chat_conversation_tail_url(role, project_id, conv_id, after_block_id)
+        .ok_or(ClientApiError::RequestBuild)?;
     get_json(&url).await
 }
 
 pub async fn create_conversation(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     payload: &CreateManagerConversationRequest,
 ) -> Result<CreateManagerConversationResponse, ClientApiError> {
-    let url = chat_conversations_url(role, project_id);
+    let url = chat_conversations_url(role, project_id).ok_or(ClientApiError::RequestBuild)?;
     receive_json("POST", &url, payload).await
 }
 
 pub async fn send_conversation_message(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     payload: &SendManagerMessageRequest,
 ) -> Result<SendManagerMessageResponse, ClientApiError> {
     let url = chat_send_message_url(role, project_id, payload.conversation_id)
@@ -775,7 +817,7 @@ pub async fn send_conversation_message(
 
 pub async fn send_slash_command(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     req: &SendSlashCommandRequest,
 ) -> Result<SendSlashCommandResponse, ClientApiError> {
     let url = send_slash_command_url(role, project_id, req.conversation_id)
@@ -788,10 +830,9 @@ pub async fn update_session_worktree(
     conv_id: i64,
     payload: &UpdateSessionWorktreeRequest,
 ) -> Result<UpdateSessionWorktreeResponse, ClientApiError> {
-    let url = format!(
-        "{}/worktree",
-        chat_conversation_url(ChatSurfaceRole::CodingSession, project_id, conv_id)
-    );
+    let base = chat_conversation_url(ChatSurfaceRole::CodingSession, Some(project_id), conv_id)
+        .ok_or(ClientApiError::RequestBuild)?;
+    let url = format!("{base}/worktree");
     receive_json("PATCH", &url, payload).await
 }
 
@@ -818,89 +859,96 @@ pub async fn check_url_exists(url: &str) -> Result<bool, ClientApiError> {
 
 pub async fn fork_conversation(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
     payload: &ForkManagerContinuationRequest,
 ) -> Result<ForkManagerConversationResponse, ClientApiError> {
-    let url = format!("{}/fork", chat_conversation_url(role, project_id, conv_id));
+    let base =
+        chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
+    let url = format!("{base}/fork");
     receive_json("POST", &url, payload).await
 }
 
 pub async fn stop_conversation(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
 ) -> Result<StopManagerConversationResponse, ClientApiError> {
-    let url = format!("{}/stop", chat_conversation_url(role, project_id, conv_id));
+    let base =
+        chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
+    let url = format!("{base}/stop");
     request_json("POST", &url).await
 }
 
 pub async fn recover_conversation(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
     payload: &RecoverManagerTurnRequest,
 ) -> Result<RecoverManagerTurnResponse, ClientApiError> {
-    let url = format!(
-        "{}/recover",
-        chat_conversation_url(role, project_id, conv_id)
-    );
+    let base =
+        chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
+    let url = format!("{base}/recover");
     receive_json("POST", &url, payload).await
 }
 
 pub async fn update_conversation_settings(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
     payload: &UpdateManagerSettingsRequest,
 ) -> Result<ManagerConversationSettingsDto, ClientApiError> {
-    let url = format!(
-        "{}/settings",
-        chat_conversation_url(role, project_id, conv_id)
-    );
+    let base =
+        chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
+    let url = format!("{base}/settings");
     receive_json("PATCH", &url, payload).await
 }
 
 pub async fn withdraw_conversation_queued_message(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
     block_id: i64,
 ) -> Result<(), ClientApiError> {
-    let url = format!(
-        "{}/queue/{block_id}",
-        chat_conversation_url(role, project_id, conv_id)
-    );
+    let base =
+        chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
+    let url = format!("{base}/queue/{block_id}");
     send_json::<()>("DELETE", &url, None).await
 }
 
 pub async fn steer_conversation_queued_message(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
     block_id: i64,
 ) -> Result<(), ClientApiError> {
-    let url = format!(
-        "{}/queue/{block_id}/steer",
-        chat_conversation_url(role, project_id, conv_id)
-    );
+    let base =
+        chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
+    let url = format!("{base}/queue/{block_id}/steer");
     send_json::<()>("POST", &url, None).await
 }
 
 pub async fn delete_conversation(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
 ) -> Result<(), ClientApiError> {
-    let url = chat_conversation_url(role, project_id, conv_id);
+    let url =
+        chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
     send_json::<()>("DELETE", &url, None).await
 }
 
-pub fn delete_conversation_keepalive(role: ChatSurfaceRole, project_id: &str, conv_id: i64) {
+pub fn delete_conversation_keepalive(
+    role: ChatSurfaceRole,
+    project_id: Option<&str>,
+    conv_id: i64,
+) {
     let Some(window) = web_sys::window() else {
         return;
     };
-    let url = chat_conversation_url(role, project_id, conv_id);
+    let Some(url) = chat_conversation_url(role, project_id, conv_id) else {
+        return;
+    };
     let init = RequestInit::new();
     init.set_method("DELETE");
     init.set_mode(RequestMode::SameOrigin);
@@ -949,14 +997,13 @@ pub async fn set_manager_board_notifications(
 
 pub async fn rename_conversation(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conversation_id: i64,
     title: &str,
 ) -> Result<RenameManagerConversationResponse, ClientApiError> {
-    let url = format!(
-        "{}/title",
-        chat_conversation_url(role, project_id, conversation_id)
-    );
+    let base = chat_conversation_url(role, project_id, conversation_id)
+        .ok_or(ClientApiError::RequestBuild)?;
+    let url = format!("{base}/title");
     let payload = RenameManagerConversationRequest {
         title: title.to_owned(),
     };
@@ -965,39 +1012,36 @@ pub async fn rename_conversation(
 
 pub async fn regenerate_conversation_title(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conversation_id: i64,
 ) -> Result<RegenerateManagerTitleResponse, ClientApiError> {
-    let url = format!(
-        "{}/title/regenerate",
-        chat_conversation_url(role, project_id, conversation_id)
-    );
+    let base = chat_conversation_url(role, project_id, conversation_id)
+        .ok_or(ClientApiError::RequestBuild)?;
+    let url = format!("{base}/title/regenerate");
     request_json("POST", &url).await
 }
 
 pub async fn fetch_subagent_detail(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
     subagent_id: i64,
 ) -> Result<ManagerSubagentDetailResponse, ClientApiError> {
-    let url = format!(
-        "{}/subagents/{subagent_id}",
-        chat_conversation_url(role, project_id, conv_id)
-    );
+    let base =
+        chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
+    let url = format!("{base}/subagents/{subagent_id}");
     get_json(&url).await
 }
 
 pub async fn stop_subagent(
     role: ChatSurfaceRole,
-    project_id: &str,
+    project_id: Option<&str>,
     conv_id: i64,
     subagent_id: i64,
 ) -> Result<StopManagerSubagentResponse, ClientApiError> {
-    let url = format!(
-        "{}/subagents/{subagent_id}/stop",
-        chat_conversation_url(role, project_id, conv_id)
-    );
+    let base =
+        chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
+    let url = format!("{base}/subagents/{subagent_id}/stop");
     request_json("POST", &url).await
 }
 
@@ -1328,18 +1372,28 @@ pub enum PutServerDraftOutcome {
     Conflict(ServerDraftConflictResponse),
 }
 
+pub(crate) fn server_draft_base_url(
+    project_id: Option<&str>,
+    scope_kind: DraftScopeKindWire,
+) -> Option<String> {
+    if scope_kind == DraftScopeKindWire::ScratchChat {
+        return Some(String::from("/api/scratch/drafts"));
+    }
+    let pid = project_id.filter(|value| !value.is_empty())?;
+    let encoded_project = encode_path_segment(pid);
+    Some(format!("/api/projects/{encoded_project}/drafts"))
+}
+
 pub(crate) fn server_draft_query_url(
-    project_id: &str,
+    project_id: Option<&str>,
     scope_kind: DraftScopeKindWire,
     target_id: &str,
     expected_revision: Option<i64>,
 ) -> Option<String> {
     let scope_str = scope_kind.as_str()?;
-    let encoded_project = encode_path_segment(project_id);
+    let base = server_draft_base_url(project_id, scope_kind)?;
     let encoded_target = encode_path_segment(target_id);
-    let mut url = format!(
-        "/api/projects/{encoded_project}/drafts?scope_kind={scope_str}&target_id={encoded_target}"
-    );
+    let mut url = format!("{base}?scope_kind={scope_str}&target_id={encoded_target}");
     if let Some(rev) = expected_revision {
         url.push_str("&expected_revision=");
         url.push_str(&rev.to_string());
@@ -1348,7 +1402,7 @@ pub(crate) fn server_draft_query_url(
 }
 
 pub async fn fetch_server_draft(
-    project_id: &str,
+    project_id: Option<&str>,
     scope_kind: DraftScopeKindWire,
     target_id: &str,
 ) -> Result<GetServerDraftResponse, ClientApiError> {
@@ -1358,11 +1412,11 @@ pub async fn fetch_server_draft(
 }
 
 pub async fn put_server_draft(
-    project_id: &str,
+    project_id: Option<&str>,
     payload: &PutServerDraftRequest,
 ) -> Result<PutServerDraftOutcome, ClientApiError> {
-    let encoded_project = encode_path_segment(project_id);
-    let url = format!("/api/projects/{encoded_project}/drafts");
+    let url = server_draft_base_url(project_id, payload.scope_kind)
+        .ok_or(ClientApiError::RequestBuild)?;
     let encoded = serde_json::to_string(payload).map_err(|_| ClientApiError::RequestBuild)?;
     let response = execute_request("PUT", &url, Some(&encoded)).await?;
     let text = read_text(&response).await?;
@@ -1381,15 +1435,16 @@ pub async fn put_server_draft(
 
 const KEEPALIVE_MAX_BODY_BYTES: usize = 60_000;
 
-pub fn put_server_draft_keepalive(project_id: &str, payload: &PutServerDraftRequest) {
+pub fn put_server_draft_keepalive(project_id: Option<&str>, payload: &PutServerDraftRequest) {
     let Some(window) = web_sys::window() else {
         return;
     };
     let Ok(encoded) = serde_json::to_string(payload) else {
         return;
     };
-    let encoded_project = encode_path_segment(project_id);
-    let url = format!("/api/projects/{encoded_project}/drafts");
+    let Some(url) = server_draft_base_url(project_id, payload.scope_kind) else {
+        return;
+    };
     let init = RequestInit::new();
     init.set_method("PUT");
     init.set_mode(RequestMode::SameOrigin);
@@ -1418,7 +1473,7 @@ pub fn put_server_draft_keepalive(project_id: &str, payload: &PutServerDraftRequ
 }
 
 pub async fn delete_server_draft(
-    project_id: &str,
+    project_id: Option<&str>,
     scope_kind: DraftScopeKindWire,
     target_id: &str,
     expected_revision: Option<i64>,
@@ -1453,22 +1508,22 @@ mod tests {
 
     #[test]
     fn chat_role_endpoint_urls_match_backend_routes() {
-        let pid = "proj-1";
+        let pid = Some("proj-1");
         assert_eq!(
-            chat_snapshot_url(ChatSurfaceRole::Manager, pid, None),
-            "/api/projects/proj-1/manager"
+            chat_snapshot_url(ChatSurfaceRole::Manager, pid, None).as_deref(),
+            Some("/api/projects/proj-1/manager")
         );
         assert_eq!(
-            chat_snapshot_url(ChatSurfaceRole::Manager, pid, Some(12)),
-            "/api/projects/proj-1/manager?conversation_id=12"
+            chat_snapshot_url(ChatSurfaceRole::Manager, pid, Some(12)).as_deref(),
+            Some("/api/projects/proj-1/manager?conversation_id=12")
         );
         assert_eq!(
-            chat_conversations_url(ChatSurfaceRole::Manager, pid),
-            "/api/projects/proj-1/manager/conversations"
+            chat_conversations_url(ChatSurfaceRole::Manager, pid).as_deref(),
+            Some("/api/projects/proj-1/manager/conversations")
         );
         assert_eq!(
-            chat_conversation_url(ChatSurfaceRole::Manager, pid, 7),
-            "/api/projects/proj-1/manager/conversations/7"
+            chat_conversation_url(ChatSurfaceRole::Manager, pid, 7).as_deref(),
+            Some("/api/projects/proj-1/manager/conversations/7")
         );
         assert_eq!(
             chat_send_message_url(ChatSurfaceRole::Manager, pid, None),
@@ -1496,20 +1551,20 @@ mod tests {
         );
 
         assert_eq!(
-            chat_snapshot_url(ChatSurfaceRole::CodingSession, pid, None),
-            "/api/projects/proj-1/sessions/conversation"
+            chat_snapshot_url(ChatSurfaceRole::CodingSession, pid, None).as_deref(),
+            Some("/api/projects/proj-1/sessions/conversation")
         );
         assert_eq!(
-            chat_snapshot_url(ChatSurfaceRole::CodingSession, pid, Some(12)),
-            "/api/projects/proj-1/sessions/conversation?conversation_id=12"
+            chat_snapshot_url(ChatSurfaceRole::CodingSession, pid, Some(12)).as_deref(),
+            Some("/api/projects/proj-1/sessions/conversation?conversation_id=12")
         );
         assert_eq!(
-            chat_conversations_url(ChatSurfaceRole::CodingSession, pid),
-            "/api/projects/proj-1/sessions/conversations"
+            chat_conversations_url(ChatSurfaceRole::CodingSession, pid).as_deref(),
+            Some("/api/projects/proj-1/sessions/conversations")
         );
         assert_eq!(
-            chat_conversation_url(ChatSurfaceRole::CodingSession, pid, 7),
-            "/api/projects/proj-1/sessions/conversations/7"
+            chat_conversation_url(ChatSurfaceRole::CodingSession, pid, 7).as_deref(),
+            Some("/api/projects/proj-1/sessions/conversations/7")
         );
         assert_eq!(
             chat_send_message_url(ChatSurfaceRole::CodingSession, pid, None),
@@ -1543,26 +1598,89 @@ mod tests {
             chat_conversation_attachments_base_url(ChatSurfaceRole::CodingSession, pid, 7),
             "/api/projects/proj-1/sessions/conversations/7/attachments"
         );
+
+        assert_eq!(
+            chat_snapshot_url(ChatSurfaceRole::ScratchSession, None, None).as_deref(),
+            Some("/api/scratch/conversation")
+        );
+        assert_eq!(
+            chat_snapshot_url(ChatSurfaceRole::ScratchSession, None, Some(12)).as_deref(),
+            Some("/api/scratch/conversation?conversation_id=12")
+        );
+        assert_eq!(
+            chat_conversations_url(ChatSurfaceRole::ScratchSession, None).as_deref(),
+            Some("/api/scratch/conversations")
+        );
+        assert_eq!(
+            chat_conversation_url(ChatSurfaceRole::ScratchSession, None, 7).as_deref(),
+            Some("/api/scratch/conversations/7")
+        );
+        assert_eq!(
+            chat_send_message_url(ChatSurfaceRole::ScratchSession, None, None),
+            None
+        );
+        assert_eq!(
+            chat_send_message_url(ChatSurfaceRole::ScratchSession, None, Some(7)),
+            Some(String::from("/api/scratch/conversations/7/messages"))
+        );
+        assert_eq!(
+            send_slash_command_url(ChatSurfaceRole::ScratchSession, None, Some(7)),
+            Some(String::from("/api/scratch/conversations/7/commands"))
+        );
+        assert_eq!(
+            chat_attachments_upload_url(ChatSurfaceRole::ScratchSession, None),
+            "/api/scratch/attachments"
+        );
+        assert_eq!(
+            chat_attachment_delete_url(ChatSurfaceRole::ScratchSession, None, "att-1"),
+            "/api/scratch/attachments/att-1"
+        );
+        assert_eq!(
+            chat_conversation_attachments_base_url(ChatSurfaceRole::ScratchSession, None, 7),
+            "/api/scratch/conversations/7/attachments"
+        );
+        assert_eq!(
+            super::server_draft_query_url(
+                None,
+                beamshift_contracts::DraftScopeKindWire::ScratchChat,
+                "new",
+                None
+            )
+            .as_deref(),
+            Some("/api/scratch/drafts?scope_kind=scratch_chat&target_id=new")
+        );
     }
 
     #[test]
     fn chat_conversation_blocks_url_appends_optional_limit() {
-        let pid = "proj-1";
+        let pid = Some("proj-1");
         assert_eq!(
-            chat_conversation_blocks_url(ChatSurfaceRole::Manager, pid, 7, 420, None),
-            "/api/projects/proj-1/manager/conversations/7/blocks?before_block_id=420"
+            chat_conversation_blocks_url(ChatSurfaceRole::Manager, pid, 7, 420, None).as_deref(),
+            Some("/api/projects/proj-1/manager/conversations/7/blocks?before_block_id=420")
         );
         assert_eq!(
-            chat_conversation_blocks_url(ChatSurfaceRole::Manager, pid, 7, 420, Some(360)),
-            "/api/projects/proj-1/manager/conversations/7/blocks?before_block_id=420&limit=360"
+            chat_conversation_blocks_url(ChatSurfaceRole::Manager, pid, 7, 420, Some(360))
+                .as_deref(),
+            Some(
+                "/api/projects/proj-1/manager/conversations/7/blocks?before_block_id=420&limit=360"
+            )
         );
         assert_eq!(
-            chat_conversation_blocks_url(ChatSurfaceRole::CodingSession, pid, 9, 100, None),
-            "/api/projects/proj-1/sessions/conversations/9/blocks?before_block_id=100"
+            chat_conversation_blocks_url(ChatSurfaceRole::CodingSession, pid, 9, 100, None)
+                .as_deref(),
+            Some("/api/projects/proj-1/sessions/conversations/9/blocks?before_block_id=100")
         );
         assert_eq!(
-            chat_conversation_blocks_url(ChatSurfaceRole::CodingSession, pid, 9, 100, Some(360)),
-            "/api/projects/proj-1/sessions/conversations/9/blocks?before_block_id=100&limit=360"
+            chat_conversation_blocks_url(ChatSurfaceRole::CodingSession, pid, 9, 100, Some(360))
+                .as_deref(),
+            Some(
+                "/api/projects/proj-1/sessions/conversations/9/blocks?before_block_id=100&limit=360"
+            )
+        );
+        assert_eq!(
+            chat_conversation_blocks_url(ChatSurfaceRole::ScratchSession, None, 5, 80, Some(100))
+                .as_deref(),
+            Some("/api/scratch/conversations/5/blocks?before_block_id=80&limit=100")
         );
     }
 }

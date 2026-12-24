@@ -385,7 +385,14 @@ pub fn ManagerThreadView(
     let attachment_base_url = Memo::new(move |_| {
         let pid = project_id.get();
         let cid = conversation_id.get()?;
-        (!pid.is_empty()).then(|| conversation_attachments_base_url(role, &pid, cid))
+        match role {
+            ChatSurfaceRole::ScratchSession => {
+                Some(conversation_attachments_base_url(role, None, cid))
+            }
+            ChatSurfaceRole::Manager | ChatSurfaceRole::CodingSession => {
+                (!pid.is_empty()).then(|| conversation_attachments_base_url(role, Some(&pid), cid))
+            }
+        }
     });
     let turns = Memo::new(move |_| {
         let running = active_working.get();

@@ -46,6 +46,29 @@ const TEMP_UPLOADS_DIR: &str = ".tmp";
 pub const DEFAULT_STAGED_ATTACHMENT_TTL: Duration = Duration::from_hours(24);
 pub const STAGED_ATTACHMENT_CLEANUP_INTERVAL: Duration = Duration::from_hours(1);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedAttachmentOwner<'a> {
+    Project(&'a ProjectId),
+    Scratch,
+}
+
+impl<'a> StagedAttachmentOwner<'a> {
+    #[must_use]
+    pub fn from_project_id(project_id: Option<&'a ProjectId>) -> Self {
+        match project_id {
+            Some(pid) => Self::Project(pid),
+            None => Self::Scratch,
+        }
+    }
+
+    pub(crate) fn bucket_uuid(self) -> Option<Uuid> {
+        match self {
+            Self::Project(project_id) => Uuid::parse_str(project_id.as_str()).ok(),
+            Self::Scratch => Some(Uuid::nil()),
+        }
+    }
+}
+
 pub struct StagedAttachmentStore {
     root: ConfinedRoot,
     in_flight: InFlightMap,
@@ -150,8 +173,19 @@ impl StagedAttachmentStore {
         name: &AttachmentFileName,
         body: Body,
     ) -> Result<StagedAttachment, StagedAttachmentStoreError> {
-        let project_uuid = Uuid::parse_str(project_id.as_str())
-            .map_err(|_| StagedAttachmentStoreError::InvalidProjectId)?;
+        self.store_for_owner(StagedAttachmentOwner::Project(project_id), name, body)
+            .await
+    }
+
+    pub async fn store_for_owner(
+        &self,
+        owner: StagedAttachmentOwner<'_>,
+        name: &AttachmentFileName,
+        body: Body,
+    ) -> Result<StagedAttachment, StagedAttachmentStoreError> {
+        let project_uuid = owner
+            .bucket_uuid()
+            .ok_or(StagedAttachmentStoreError::InvalidProjectId)?;
         let upload_uuid = Uuid::new_v4();
         let temp_dir = self
             .root
@@ -211,8 +245,18 @@ impl StagedAttachmentStore {
         project_id: &ProjectId,
         attachment_id: &str,
     ) -> Result<PendingDeleteOutcome, StagedAttachmentDeleteError> {
-        let project_uuid = Uuid::parse_str(project_id.as_str())
-            .map_err(|_| StagedAttachmentDeleteError::InvalidProjectId)?;
+        self.delete_pending_for_owner(StagedAttachmentOwner::Project(project_id), attachment_id)
+            .await
+    }
+
+    pub async fn delete_pending_for_owner(
+        &self,
+        owner: StagedAttachmentOwner<'_>,
+        attachment_id: &str,
+    ) -> Result<PendingDeleteOutcome, StagedAttachmentDeleteError> {
+        let project_uuid = owner
+            .bucket_uuid()
+            .ok_or(StagedAttachmentDeleteError::InvalidProjectId)?;
         let upload_uuid = Uuid::parse_str(attachment_id)
             .map_err(|_| StagedAttachmentDeleteError::InvalidAttachmentId)?;
         let delete_guard = match acquire_delete_guard(&self.in_flight, (project_uuid, upload_uuid))
@@ -267,13 +311,23 @@ impl StagedAttachmentStore {
         remove_project_metadata(&self.root, project_uuid, &active_uploads).await;
     }
 
+    #[cfg(test)]
     pub fn open_pending(
         &self,
         project_id: &ProjectId,
         attachment_id: &str,
     ) -> Result<OpenedPendingAttachment, StagedAttachmentResolveError> {
-        let project_uuid = Uuid::parse_str(project_id.as_str())
-            .map_err(|_| StagedAttachmentResolveError::InvalidProjectId)?;
+        self.open_pending_for_owner(StagedAttachmentOwner::Project(project_id), attachment_id)
+    }
+
+    pub fn open_pending_for_owner(
+        &self,
+        owner: StagedAttachmentOwner<'_>,
+        attachment_id: &str,
+    ) -> Result<OpenedPendingAttachment, StagedAttachmentResolveError> {
+        let project_uuid = owner
+            .bucket_uuid()
+            .ok_or(StagedAttachmentResolveError::InvalidProjectId)?;
         let upload_uuid = Uuid::parse_str(attachment_id).map_err(|_| {
             StagedAttachmentResolveError::InvalidAttachmentId {
                 id: attachment_id.to_owned(),
@@ -307,7 +361,16 @@ impl StagedAttachmentStore {
         project_id: &ProjectId,
         attachment_id: &str,
     ) -> Option<StagedAttachment> {
-        let opened = self.open_pending(project_id, attachment_id).ok()?;
+        self.inspect_pending_for_owner(StagedAttachmentOwner::Project(project_id), attachment_id)
+    }
+
+    #[must_use]
+    pub fn inspect_pending_for_owner(
+        &self,
+        owner: StagedAttachmentOwner<'_>,
+        attachment_id: &str,
+    ) -> Option<StagedAttachment> {
+        let opened = self.open_pending_for_owner(owner, attachment_id).ok()?;
         let file = opened
             .upload_dir
             .open_regular_file_nofollow(OsStr::new(&opened.file_name))
@@ -325,11 +388,20 @@ impl StagedAttachmentStore {
         project_id: &ProjectId,
         attachment_ids: &[String],
     ) -> Result<ClaimedStagedBatch, StagedAttachmentResolveError> {
+        self.claim_batch_for_owner(StagedAttachmentOwner::Project(project_id), attachment_ids)
+    }
+
+    pub fn claim_batch_for_owner(
+        &self,
+        owner: StagedAttachmentOwner<'_>,
+        attachment_ids: &[String],
+    ) -> Result<ClaimedStagedBatch, StagedAttachmentResolveError> {
         if attachment_ids.is_empty() {
             return Ok(ClaimedStagedBatch::empty());
         }
-        let project_uuid = Uuid::parse_str(project_id.as_str())
-            .map_err(|_| StagedAttachmentResolveError::InvalidProjectId)?;
+        let project_uuid = owner
+            .bucket_uuid()
+            .ok_or(StagedAttachmentResolveError::InvalidProjectId)?;
         let project_segment = project_uuid.to_string();
         let mut seen = HashSet::with_capacity(attachment_ids.len());
         let mut parsed = Vec::with_capacity(attachment_ids.len());

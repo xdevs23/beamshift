@@ -3,19 +3,21 @@
 use beamshift_contracts::ManagerConversationResponse;
 use leptos::prelude::*;
 
+use crate::chat_role::ChatScope;
+
 use super::ThreadTarget;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ConversationLoadContext {
-    pub(super) project_id: String,
+    pub(super) scope: ChatScope,
     pub(super) target: ThreadTarget,
     pub(super) epoch: u64,
 }
 
 impl ConversationLoadContext {
-    pub(super) const fn new(project_id: String, target: ThreadTarget, epoch: u64) -> Self {
+    pub(super) const fn new(scope: ChatScope, target: ThreadTarget, epoch: u64) -> Self {
         Self {
-            project_id,
+            scope,
             target,
             epoch,
         }
@@ -94,7 +96,7 @@ impl LoaderState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ConversationLoadState {
     phase: ConversationLoadPhase,
-    loaded_project_id: Option<String>,
+    loaded_scope: Option<ChatScope>,
     loaded_context: Option<ConversationLoadContext>,
     error: Option<(ConversationLoadContext, String)>,
 }
@@ -103,7 +105,7 @@ impl ConversationLoadState {
     pub(super) const fn new() -> Self {
         Self {
             phase: ConversationLoadPhase::Pending,
-            loaded_project_id: None,
+            loaded_scope: None,
             loaded_context: None,
             error: None,
         }
@@ -128,7 +130,7 @@ impl ConversationLoadState {
     }
 
     fn record_snapshot_loaded(&mut self, context: ConversationLoadContext) {
-        self.loaded_project_id = Some(context.project_id.clone());
+        self.loaded_scope = Some(context.scope.clone());
         self.loaded_context = Some(context);
         self.error = None;
     }
@@ -157,39 +159,42 @@ impl ConversationLoadState {
 
     fn reset_for_project_switch(&mut self) {
         self.phase = ConversationLoadPhase::Pending;
-        self.loaded_project_id = None;
+        self.loaded_scope = None;
         self.loaded_context = None;
         self.error = None;
     }
 
-    fn is_fetching_context(&self, project_id: &str, target: ThreadTarget, epoch: u64) -> bool {
-        if project_id.is_empty() {
+    fn is_fetching_context(
+        &self,
+        scope: Option<&ChatScope>,
+        target: ThreadTarget,
+        epoch: u64,
+    ) -> bool {
+        let Some(scope) = scope else {
             return false;
-        }
+        };
         match &self.phase {
             ConversationLoadPhase::Pending | ConversationLoadPhase::InFlight(_) => true,
             ConversationLoadPhase::Settled(settled) => {
-                settled.project_id != project_id
-                    || settled.target != target
-                    || settled.epoch != epoch
+                settled.scope != *scope || settled.target != target || settled.epoch != epoch
             }
         }
     }
 
     fn error_for_context(
         &self,
-        project_id: &str,
+        scope: &ChatScope,
         target: ThreadTarget,
         epoch: u64,
     ) -> Option<&str> {
         let (err_ctx, msg) = self.error.as_ref()?;
-        (err_ctx.project_id == project_id && err_ctx.target == target && err_ctx.epoch == epoch)
+        (err_ctx.scope == *scope && err_ctx.target == target && err_ctx.epoch == epoch)
             .then_some(msg.as_str())
     }
 
-    fn error_for_project(&self, project_id: &str) -> Option<&str> {
+    fn error_for_scope(&self, scope: &ChatScope) -> Option<&str> {
         let (err_ctx, msg) = self.error.as_ref()?;
-        (err_ctx.project_id == project_id).then_some(msg.as_str())
+        (err_ctx.scope == *scope).then_some(msg.as_str())
     }
 }
 
@@ -333,37 +338,40 @@ impl ConversationLoadController {
     }
 }
 
-fn snapshot_matches_project(
+fn snapshot_matches_scope(
     snapshot: Option<&ManagerConversationResponse>,
     load_state: &ConversationLoadState,
-    project_id: &str,
+    scope: Option<&ChatScope>,
 ) -> bool {
-    if project_id.is_empty() {
+    let Some(scope) = scope else {
         return false;
-    }
+    };
     let Some(resp) = snapshot else {
         return false;
     };
-    if load_state.loaded_project_id.as_deref() == Some(project_id) {
+    if load_state.loaded_scope.as_ref() == Some(scope) {
         return true;
     }
     resp.active_conversation
         .as_ref()
-        .is_some_and(|conv| conv.project_id == project_id)
+        .is_some_and(|conv| conv.project_id.as_deref() == scope.project_id())
         || resp
             .conversations
             .first()
-            .is_some_and(|conv| conv.project_id == project_id)
+            .is_some_and(|conv| conv.project_id.as_deref() == scope.project_id())
 }
 
 fn snapshot_matches_active_target(
     snapshot: Option<&ManagerConversationResponse>,
     load_state: &ConversationLoadState,
-    project_id: &str,
+    scope: Option<&ChatScope>,
     target: ThreadTarget,
     epoch: u64,
 ) -> bool {
-    if !snapshot_matches_project(snapshot, load_state, project_id) {
+    let Some(active_scope) = scope else {
+        return false;
+    };
+    if !snapshot_matches_scope(snapshot, load_state, Some(active_scope)) {
         return false;
     }
     match target {
@@ -374,25 +382,25 @@ fn snapshot_matches_active_target(
                 .is_some_and(|conv| conv.id == id)
         }),
         ThreadTarget::Latest => load_state.loaded_context.as_ref().is_some_and(|loaded| {
-            loaded.project_id == project_id
+            loaded.scope == *active_scope
                 && loaded.target == ThreadTarget::Latest
                 && loaded.epoch == epoch
         }),
     }
 }
 
-pub(super) fn snapshot_for_project<'a>(
-    project_id: &str,
+pub(super) fn snapshot_for_scope<'a>(
+    scope: Option<&ChatScope>,
     snapshot: Option<&'a ManagerConversationResponse>,
     load_state: &ConversationLoadState,
 ) -> Option<&'a ManagerConversationResponse> {
-    snapshot_matches_project(snapshot, load_state, project_id)
+    snapshot_matches_scope(snapshot, load_state, scope)
         .then_some(snapshot)
         .flatten()
 }
 
 pub(super) fn snapshot_for_active_target<'a>(
-    project_id: &str,
+    scope: Option<&ChatScope>,
     target: ThreadTarget,
     epoch: u64,
     snapshot: Option<&'a ManagerConversationResponse>,
@@ -401,68 +409,68 @@ pub(super) fn snapshot_for_active_target<'a>(
     if target == ThreadTarget::NewChat {
         return None;
     }
-    snapshot_matches_active_target(snapshot, load_state, project_id, target, epoch)
+    snapshot_matches_active_target(snapshot, load_state, scope, target, epoch)
         .then_some(snapshot)
         .flatten()
 }
 
 fn is_loading_chats_state(
-    project_id: &str,
+    scope: Option<&ChatScope>,
     target: ThreadTarget,
     epoch: u64,
     snapshot: Option<&ManagerConversationResponse>,
     load_state: &ConversationLoadState,
 ) -> bool {
-    !project_id.is_empty()
-        && !snapshot_matches_project(snapshot, load_state, project_id)
-        && load_state.is_fetching_context(project_id, target, epoch)
+    scope.is_some()
+        && !snapshot_matches_scope(snapshot, load_state, scope)
+        && load_state.is_fetching_context(scope, target, epoch)
 }
 
 fn is_loading_active_chat_state(
-    project_id: &str,
+    scope: Option<&ChatScope>,
     target: ThreadTarget,
     epoch: u64,
     snapshot: Option<&ManagerConversationResponse>,
     load_state: &ConversationLoadState,
 ) -> bool {
-    !project_id.is_empty()
+    scope.is_some()
         && target != ThreadTarget::NewChat
-        && !snapshot_matches_active_target(snapshot, load_state, project_id, target, epoch)
-        && load_state.is_fetching_context(project_id, target, epoch)
+        && !snapshot_matches_active_target(snapshot, load_state, scope, target, epoch)
+        && load_state.is_fetching_context(scope, target, epoch)
 }
 
 fn chats_load_error_state(
-    project_id: &str,
+    scope: Option<&ChatScope>,
     target: ThreadTarget,
     epoch: u64,
     snapshot: Option<&ManagerConversationResponse>,
     load_state: &ConversationLoadState,
 ) -> Option<String> {
-    if project_id.is_empty()
-        || snapshot_matches_project(snapshot, load_state, project_id)
-        || load_state.is_fetching_context(project_id, target, epoch)
+    let active_scope = scope?;
+    if snapshot_matches_scope(snapshot, load_state, Some(active_scope))
+        || load_state.is_fetching_context(Some(active_scope), target, epoch)
     {
         return None;
     }
-    load_state.error_for_project(project_id).map(str::to_owned)
+    load_state.error_for_scope(active_scope).map(str::to_owned)
 }
 
 fn active_chat_load_error_state(
-    project_id: &str,
+    scope: Option<&ChatScope>,
     target: ThreadTarget,
     epoch: u64,
     snapshot: Option<&ManagerConversationResponse>,
     load_state: &ConversationLoadState,
 ) -> Option<String> {
-    if project_id.is_empty()
-        || target == ThreadTarget::NewChat
-        || snapshot_matches_active_target(snapshot, load_state, project_id, target, epoch)
-        || load_state.is_fetching_context(project_id, target, epoch)
+    let active_scope = scope?;
+    if target == ThreadTarget::NewChat
+        || snapshot_matches_active_target(snapshot, load_state, Some(active_scope), target, epoch)
+        || load_state.is_fetching_context(Some(active_scope), target, epoch)
     {
         return None;
     }
     load_state
-        .error_for_context(project_id, target, epoch)
+        .error_for_context(active_scope, target, epoch)
         .map(str::to_owned)
 }
 
@@ -475,47 +483,61 @@ pub(super) struct LoadingSignals {
 }
 
 pub(super) fn derive_loading_signals(
-    project_id: Memo<String>,
+    scope: Memo<Option<ChatScope>>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
     load_state: RwSignal<ConversationLoadState>,
 ) -> LoadingSignals {
     let is_loading_chats = Memo::new(move |_| {
-        let pid = project_id.get();
-        let target = thread_target.get();
-        let epoch = thread_epoch.get();
-        snapshot.with(|snap| {
-            load_state
-                .with(|state| is_loading_chats_state(&pid, target, epoch, snap.as_ref(), state))
-        })
-    });
-    let is_loading_active_chat = Memo::new(move |_| {
-        let pid = project_id.get();
+        let active_scope = scope.get();
         let target = thread_target.get();
         let epoch = thread_epoch.get();
         snapshot.with(|snap| {
             load_state.with(|state| {
-                is_loading_active_chat_state(&pid, target, epoch, snap.as_ref(), state)
+                is_loading_chats_state(active_scope.as_ref(), target, epoch, snap.as_ref(), state)
+            })
+        })
+    });
+    let is_loading_active_chat = Memo::new(move |_| {
+        let active_scope = scope.get();
+        let target = thread_target.get();
+        let epoch = thread_epoch.get();
+        snapshot.with(|snap| {
+            load_state.with(|state| {
+                is_loading_active_chat_state(
+                    active_scope.as_ref(),
+                    target,
+                    epoch,
+                    snap.as_ref(),
+                    state,
+                )
             })
         })
     });
     let chats_load_error = Memo::new(move |_| {
-        let pid = project_id.get();
-        let target = thread_target.get();
-        let epoch = thread_epoch.get();
-        snapshot.with(|snap| {
-            load_state
-                .with(|state| chats_load_error_state(&pid, target, epoch, snap.as_ref(), state))
-        })
-    });
-    let active_chat_load_error = Memo::new(move |_| {
-        let pid = project_id.get();
+        let active_scope = scope.get();
         let target = thread_target.get();
         let epoch = thread_epoch.get();
         snapshot.with(|snap| {
             load_state.with(|state| {
-                active_chat_load_error_state(&pid, target, epoch, snap.as_ref(), state)
+                chats_load_error_state(active_scope.as_ref(), target, epoch, snap.as_ref(), state)
+            })
+        })
+    });
+    let active_chat_load_error = Memo::new(move |_| {
+        let active_scope = scope.get();
+        let target = thread_target.get();
+        let epoch = thread_epoch.get();
+        snapshot.with(|snap| {
+            load_state.with(|state| {
+                active_chat_load_error_state(
+                    active_scope.as_ref(),
+                    target,
+                    epoch,
+                    snap.as_ref(),
+                    state,
+                )
             })
         })
     });
@@ -543,13 +565,19 @@ mod tests {
         active_chat_load_error_state, chats_load_error_state, is_loading_active_chat_state,
         is_loading_chats_state,
     };
+    use crate::chat_role::ChatScope;
     use crate::manager::new_chat::seed_optimistic_sent_conversation;
     use crate::manager::{ThreadTarget, derive_thread_signals};
+
+    fn scope_for(project_id: &str) -> ChatScope {
+        ChatScope::Project(project_id.to_owned())
+    }
 
     fn conv_for(project_id: &str, id: i64) -> ManagerConversationDto {
         ManagerConversationDto {
             id,
-            project_id: project_id.to_owned(),
+            project_id: Some(project_id.to_owned()),
+            scratch: None,
             parent_id: None,
             inherited_block_count: 0,
             last_processed_block_id: 0,
@@ -647,16 +675,17 @@ mod tests {
 
     #[test]
     fn initial_load_with_latest_loads_chats_and_active_chat() {
+        let p1 = scope_for("proj-1");
         let pending = ConversationLoadState::new();
         assert!(is_loading_chats_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Latest,
             0,
             None,
             &pending
         ));
         assert!(is_loading_active_chat_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Latest,
             0,
             None,
@@ -665,18 +694,18 @@ mod tests {
 
         let mut in_flight = ConversationLoadState::new();
         in_flight.begin_fetch(
-            ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Latest, 0),
+            ConversationLoadContext::new(p1.clone(), ThreadTarget::Latest, 0),
             true,
         );
         assert!(is_loading_chats_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Latest,
             0,
             None,
             &in_flight
         ));
         assert!(is_loading_active_chat_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Latest,
             0,
             None,
@@ -684,14 +713,14 @@ mod tests {
         ));
 
         assert!(!is_loading_chats_state(
-            "",
+            None,
             ThreadTarget::Latest,
             0,
             None,
             &pending
         ));
         assert!(!is_loading_active_chat_state(
-            "",
+            None,
             ThreadTarget::Latest,
             0,
             None,
@@ -701,21 +730,22 @@ mod tests {
 
     #[test]
     fn explicit_new_chat_never_loads_active_chat_even_while_list_loads() {
+        let p1 = scope_for("proj-1");
         let mut in_flight = ConversationLoadState::new();
         in_flight.begin_fetch(
-            ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::NewChat, 0),
+            ConversationLoadContext::new(p1.clone(), ThreadTarget::NewChat, 0),
             true,
         );
 
         assert!(is_loading_chats_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::NewChat,
             0,
             None,
             &in_flight
         ));
         assert!(!is_loading_active_chat_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::NewChat,
             0,
             None,
@@ -724,19 +754,19 @@ mod tests {
 
         let snap = snapshot_with_active("proj-1", 10);
         in_flight.record_snapshot_loaded(ConversationLoadContext::new(
-            String::from("proj-1"),
+            p1.clone(),
             ThreadTarget::NewChat,
             0,
         ));
         assert!(!is_loading_chats_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::NewChat,
             0,
             Some(&snap),
             &in_flight
         ));
         assert!(!is_loading_active_chat_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::NewChat,
             0,
             Some(&snap),
@@ -746,22 +776,22 @@ mod tests {
 
     #[test]
     fn switching_to_selected_conversation_loads_active_chat_without_reloading_list() {
+        let p1 = scope_for("proj-1");
         let snap = snapshot_with_active("proj-1", 10);
         let mut state = ConversationLoadState::new();
-        let initial_ctx =
-            ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Latest, 0);
+        let initial_ctx = ConversationLoadContext::new(p1.clone(), ThreadTarget::Latest, 0);
         state.record_snapshot_loaded(initial_ctx.clone());
         state.settle(initial_ctx);
 
         assert!(!is_loading_chats_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Selected(20),
             1,
             Some(&snap),
             &state
         ));
         assert!(is_loading_active_chat_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Selected(20),
             1,
             Some(&snap),
@@ -769,18 +799,18 @@ mod tests {
         ));
 
         state.begin_fetch(
-            ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Selected(20), 1),
+            ConversationLoadContext::new(p1.clone(), ThreadTarget::Selected(20), 1),
             true,
         );
         assert!(!is_loading_chats_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Selected(20),
             1,
             Some(&snap),
             &state
         ));
         assert!(is_loading_active_chat_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Selected(20),
             1,
             Some(&snap),
@@ -788,7 +818,7 @@ mod tests {
         ));
 
         assert!(!is_loading_active_chat_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Selected(10),
             1,
             Some(&snap),
@@ -796,19 +826,18 @@ mod tests {
         ));
 
         let next_snap = snapshot_with_active("proj-1", 20);
-        let settled_20 =
-            ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Selected(20), 1);
+        let settled_20 = ConversationLoadContext::new(p1.clone(), ThreadTarget::Selected(20), 1);
         state.record_snapshot_loaded(settled_20.clone());
         state.settle(settled_20);
         assert!(!is_loading_chats_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Selected(20),
             1,
             Some(&next_snap),
             &state
         ));
         assert!(!is_loading_active_chat_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Selected(20),
             1,
             Some(&next_snap),
@@ -818,41 +847,43 @@ mod tests {
 
     #[test]
     fn loaded_empty_snapshot_stops_loading_and_shows_empty_state() {
+        let p1 = scope_for("proj-1");
+        let p2 = scope_for("proj-2");
         let empty = empty_snapshot();
         let mut state = ConversationLoadState::new();
-        let ctx = ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Latest, 0);
+        let ctx = ConversationLoadContext::new(p1.clone(), ThreadTarget::Latest, 0);
         state.begin_fetch(ctx.clone(), true);
         state.record_snapshot_loaded(ctx.clone());
         state.settle(ctx);
 
         assert!(!is_loading_chats_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Latest,
             0,
             Some(&empty),
             &state
         ));
         assert!(!is_loading_active_chat_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Latest,
             0,
             Some(&empty),
             &state
         ));
         assert_eq!(
-            chats_load_error_state("proj-1", ThreadTarget::Latest, 0, Some(&empty), &state),
+            chats_load_error_state(Some(&p1), ThreadTarget::Latest, 0, Some(&empty), &state),
             None
         );
 
         assert!(is_loading_chats_state(
-            "proj-2",
+            Some(&p2),
             ThreadTarget::Latest,
             1,
             Some(&empty),
             &state
         ));
         assert!(is_loading_active_chat_state(
-            "proj-2",
+            Some(&p2),
             ThreadTarget::Latest,
             1,
             Some(&empty),
@@ -862,23 +893,23 @@ mod tests {
 
     #[test]
     fn background_refresh_on_loaded_snapshot_does_not_flash_loading() {
+        let p1 = scope_for("proj-1");
         let snap = snapshot_with_active("proj-1", 10);
         let mut state = ConversationLoadState::new();
-        let latest_ctx =
-            ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Latest, 0);
+        let latest_ctx = ConversationLoadContext::new(p1.clone(), ThreadTarget::Latest, 0);
         state.record_snapshot_loaded(latest_ctx.clone());
         state.settle(latest_ctx.clone());
         state.begin_fetch(latest_ctx, false);
 
         assert!(!is_loading_chats_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Latest,
             0,
             Some(&snap),
             &state
         ));
         assert!(!is_loading_active_chat_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Latest,
             0,
             Some(&snap),
@@ -886,18 +917,18 @@ mod tests {
         ));
 
         state.begin_fetch(
-            ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Selected(10), 1),
+            ConversationLoadContext::new(p1.clone(), ThreadTarget::Selected(10), 1),
             true,
         );
         assert!(!is_loading_chats_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Selected(10),
             1,
             Some(&snap),
             &state
         ));
         assert!(!is_loading_active_chat_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Selected(10),
             1,
             Some(&snap),
@@ -911,6 +942,9 @@ mod tests {
         let snap_10 = rich_snapshot_with_active("proj-1", 10)?;
         let root_owner = Owner::new();
         root_owner.with(|| {
+            let p1 = scope_for("proj-1");
+            let scope_sig = RwSignal::new(Some(p1.clone()));
+            let scope = Memo::new(move |_| scope_sig.get());
             let pid = RwSignal::new(String::from("proj-1"));
             let project_id = Memo::new(move |_| pid.get());
             let thread_target = RwSignal::new(ThreadTarget::Selected(10));
@@ -919,20 +953,22 @@ mod tests {
             let controller = ConversationLoadController::new();
             let sending_raw = RwSignal::new(false);
             let sending = Memo::new(move |_| sending_raw.get());
-            let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
+            let awaiting_run_snapshot = RwSignal::new(HashSet::<(ChatScope, i64)>::new());
 
             let signals = derive_thread_signals(
+                crate::manager::ActiveSnapshotInputs {
+                    scope,
+                    thread_target,
+                    thread_epoch,
+                    snapshot,
+                    load_state: controller.state_signal(),
+                },
                 project_id,
-                thread_target,
-                thread_epoch,
-                snapshot,
-                controller.state_signal(),
                 sending,
                 awaiting_run_snapshot,
             );
 
-            let ctx_10 =
-                ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Selected(10), 0);
+            let ctx_10 = ConversationLoadContext::new(p1.clone(), ThreadTarget::Selected(10), 0);
             let gen_10 = controller.begin_fetch(ctx_10.clone(), true);
             assert!(gen_10.is_some());
             set_snapshot.set(Some(snap_10));
@@ -951,11 +987,7 @@ mod tests {
 
             thread_epoch.set(1);
             thread_target.set(ThreadTarget::Selected(404));
-            let ctx_404 = ConversationLoadContext::new(
-                String::from("proj-1"),
-                ThreadTarget::Selected(404),
-                1,
-            );
+            let ctx_404 = ConversationLoadContext::new(p1.clone(), ThreadTarget::Selected(404), 1);
             let gen_404 = controller.begin_fetch(ctx_404.clone(), true);
             assert!(gen_404.is_some());
             assert!(signals.is_loading_active_chat.get_untracked());
@@ -976,8 +1008,7 @@ mod tests {
             assert!(!signals.activity.get_untracked().is_active());
             assert_eq!(signals.selected_conversation_id.get_untracked(), None);
 
-            let ctx_latest =
-                ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Latest, 2);
+            let ctx_latest = ConversationLoadContext::new(p1, ThreadTarget::Latest, 2);
             let gen_latest = controller.begin_fetch(ctx_latest.clone(), true);
             assert!(gen_latest.is_some());
             assert!(signals.is_loading_active_chat.get_untracked());
@@ -1004,6 +1035,9 @@ mod tests {
     fn pagehide_delete_generation_reset_never_leaves_loading_stuck() {
         let root_owner = Owner::new();
         root_owner.with(|| {
+            let p1 = scope_for("proj-1");
+            let scope_sig = RwSignal::new(Some(p1.clone()));
+            let scope = Memo::new(move |_| scope_sig.get());
             let pid = RwSignal::new(String::from("proj-1"));
             let project_id = Memo::new(move |_| pid.get());
             let thread_target = RwSignal::new(ThreadTarget::Selected(20));
@@ -1012,20 +1046,22 @@ mod tests {
             let controller = ConversationLoadController::new();
             let sending_raw = RwSignal::new(false);
             let sending = Memo::new(move |_| sending_raw.get());
-            let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
+            let awaiting_run_snapshot = RwSignal::new(HashSet::<(ChatScope, i64)>::new());
 
             let signals = derive_thread_signals(
+                crate::manager::ActiveSnapshotInputs {
+                    scope,
+                    thread_target,
+                    thread_epoch,
+                    snapshot,
+                    load_state: controller.state_signal(),
+                },
                 project_id,
-                thread_target,
-                thread_epoch,
-                snapshot,
-                controller.state_signal(),
                 sending,
                 awaiting_run_snapshot,
             );
 
-            let ctx =
-                ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Selected(20), 1);
+            let ctx = ConversationLoadContext::new(p1, ThreadTarget::Selected(20), 1);
             let fetch_gen = controller.begin_fetch(ctx.clone(), true);
             assert!(fetch_gen.is_some());
             assert!(signals.is_loading_active_chat.get_untracked());
@@ -1047,6 +1083,9 @@ mod tests {
         let snap_10 = rich_snapshot_with_active("proj-1", 10)?;
         let root_owner = Owner::new();
         root_owner.with(|| {
+            let p1 = scope_for("proj-1");
+            let scope_sig = RwSignal::new(Some(p1.clone()));
+            let scope = Memo::new(move |_| scope_sig.get());
             let pid = RwSignal::new(String::from("proj-1"));
             let project_id = Memo::new(move |_| pid.get());
             let thread_target = RwSignal::new(ThreadTarget::NewChat);
@@ -1055,28 +1094,30 @@ mod tests {
             let controller = ConversationLoadController::new();
             let sending_raw = RwSignal::new(false);
             let sending = Memo::new(move |_| sending_raw.get());
-            let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
+            let awaiting_run_snapshot = RwSignal::new(HashSet::<(ChatScope, i64)>::new());
 
             let signals = derive_thread_signals(
+                crate::manager::ActiveSnapshotInputs {
+                    scope,
+                    thread_target,
+                    thread_epoch,
+                    snapshot,
+                    load_state: controller.state_signal(),
+                },
                 project_id,
-                thread_target,
-                thread_epoch,
-                snapshot,
-                controller.state_signal(),
                 sending,
                 awaiting_run_snapshot,
             );
 
-            let initial_ctx =
-                ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::NewChat, 1);
+            let initial_ctx = ConversationLoadContext::new(p1.clone(), ThreadTarget::NewChat, 1);
             controller.record_snapshot_loaded(initial_ctx.clone());
             assert!(!signals.is_loading_active_chat.get_untracked());
 
             set_snapshot.update(|snap| {
-                seed_optimistic_sent_conversation(snap, "proj-1", ThreadTarget::NewChat, 42, None);
+                seed_optimistic_sent_conversation(snap, &p1, ThreadTarget::NewChat, 42, None);
             });
             awaiting_run_snapshot.update(|pending| {
-                assert!(pending.insert((String::from("proj-1"), 42)));
+                assert!(pending.insert((p1.clone(), 42)));
             });
             thread_epoch.set(2);
             thread_target.set(ThreadTarget::Selected(42));
@@ -1096,8 +1137,7 @@ mod tests {
             assert!(signals.subagents.get_untracked().is_empty());
             assert!(signals.active_working.get_untracked());
 
-            let fetch_ctx =
-                ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Selected(42), 2);
+            let fetch_ctx = ConversationLoadContext::new(p1, ThreadTarget::Selected(42), 2);
             let fetch_gen = controller.begin_fetch(fetch_ctx.clone(), true);
             assert!(fetch_gen.is_some());
             assert!(!signals.is_loading_active_chat.get_untracked());
@@ -1111,6 +1151,9 @@ mod tests {
         let snap_10 = rich_snapshot_with_active("proj-1", 10)?;
         let root_owner = Owner::new();
         root_owner.with(|| {
+            let p1 = scope_for("proj-1");
+            let scope_sig = RwSignal::new(Some(p1.clone()));
+            let scope = Memo::new(move |_| scope_sig.get());
             let pid = RwSignal::new(String::from("proj-1"));
             let project_id = Memo::new(move |_| pid.get());
             let thread_target = RwSignal::new(ThreadTarget::Selected(10));
@@ -1119,20 +1162,22 @@ mod tests {
             let controller = ConversationLoadController::new();
             let sending_raw = RwSignal::new(false);
             let sending = Memo::new(move |_| sending_raw.get());
-            let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
+            let awaiting_run_snapshot = RwSignal::new(HashSet::<(ChatScope, i64)>::new());
 
             let signals = derive_thread_signals(
+                crate::manager::ActiveSnapshotInputs {
+                    scope,
+                    thread_target,
+                    thread_epoch,
+                    snapshot,
+                    load_state: controller.state_signal(),
+                },
                 project_id,
-                thread_target,
-                thread_epoch,
-                snapshot,
-                controller.state_signal(),
                 sending,
                 awaiting_run_snapshot,
             );
 
-            let ctx_10 =
-                ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Selected(10), 0);
+            let ctx_10 = ConversationLoadContext::new(p1.clone(), ThreadTarget::Selected(10), 0);
             let gen_10 = controller.begin_fetch(ctx_10.clone(), true);
             set_snapshot.set(Some(snap_10));
             controller.record_snapshot_loaded(ctx_10.clone());
@@ -1146,8 +1191,7 @@ mod tests {
 
             thread_epoch.set(1);
             thread_target.set(ThreadTarget::Selected(20));
-            let ctx_20 =
-                ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Selected(20), 1);
+            let ctx_20 = ConversationLoadContext::new(p1, ThreadTarget::Selected(20), 1);
             let gen_20 = controller.begin_fetch(ctx_20.clone(), true);
             assert!(gen_20.is_some());
             assert!(signals.is_loading_active_chat.get_untracked());
@@ -1230,32 +1274,33 @@ mod tests {
 
     #[test]
     fn initial_project_fetch_error_surfaces_in_both_chat_list_and_active_pane() {
+        let p1 = scope_for("proj-1");
         let mut state = ConversationLoadState::new();
-        let ctx = ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Latest, 0);
+        let ctx = ConversationLoadContext::new(p1.clone(), ThreadTarget::Latest, 0);
         state.begin_fetch(ctx.clone(), true);
         state.record_error(ctx.clone(), String::from("network down"));
         state.settle(ctx);
 
         assert!(!is_loading_chats_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Latest,
             0,
             None,
             &state
         ));
         assert!(!is_loading_active_chat_state(
-            "proj-1",
+            Some(&p1),
             ThreadTarget::Latest,
             0,
             None,
             &state
         ));
         assert_eq!(
-            chats_load_error_state("proj-1", ThreadTarget::Latest, 0, None, &state).as_deref(),
+            chats_load_error_state(Some(&p1), ThreadTarget::Latest, 0, None, &state).as_deref(),
             Some("network down")
         );
         assert_eq!(
-            active_chat_load_error_state("proj-1", ThreadTarget::Latest, 0, None, &state)
+            active_chat_load_error_state(Some(&p1), ThreadTarget::Latest, 0, None, &state)
                 .as_deref(),
             Some("network down")
         );

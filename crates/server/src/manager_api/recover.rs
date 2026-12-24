@@ -11,7 +11,7 @@ use beamshift_contracts::{
     RecoverManagerTurnMode, RecoverManagerTurnRequest, RecoverManagerTurnResponse,
 };
 use beamshift_core::access::{AccessLinkId, Permission, RoleId};
-use beamshift_core::change::{ChangeSignal, ChangeTopic};
+use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, CasOutcome, Conversation, ConversationId, ConversationKind,
     LedgerStore,
@@ -32,8 +32,8 @@ use crate::manager_vm::ManagerVmPool;
 use crate::routes::ServerContext;
 
 use super::{
-    ManagerApiError, ensure_manager_harness_allowed, ensure_project_exists,
-    load_allowed_catalog_models, load_project_conversation_by_kind, run_storage,
+    ManagerApiError, ensure_manager_harness_allowed, ensure_scope_exists,
+    load_allowed_catalog_models, load_scoped_conversation_by_kind, run_storage,
 };
 
 #[derive(Clone)]
@@ -70,6 +70,10 @@ where
         .route(
             "/api/projects/{id}/sessions/conversations/{conv_id}/recover",
             post(recover_session_conversation),
+        )
+        .route(
+            "/api/scratch/conversations/{conv_id}/recover",
+            post(recover_scratch_conversation),
         )
 }
 
@@ -136,9 +140,9 @@ pub async fn recover_conversation(
         .require_project(Permission::ProjectManagerWrite, &pid)
         .map_err(ManagerApiError::Auth)?;
     let conv_id = ConversationId::new(raw_conv_id);
-    let response = recover_project_conversation_for_kind(
+    let response = recover_scoped_conversation_for_kind(
         &state,
-        pid,
+        Some(pid),
         ConversationKind::Manager,
         conv_id,
         payload,
@@ -159,9 +163,9 @@ pub async fn recover_session_conversation(
         .require_project(Permission::ProjectVmUse, &pid)
         .map_err(ManagerApiError::Auth)?;
     let conv_id = ConversationId::new(raw_conv_id);
-    let response = recover_project_conversation_for_kind(
+    let response = recover_scoped_conversation_for_kind(
         &state,
-        pid,
+        Some(pid),
         ConversationKind::Coding,
         conv_id,
         payload,
@@ -171,17 +175,39 @@ pub async fn recover_session_conversation(
     Ok((StatusCode::OK, Json(response)))
 }
 
+pub async fn recover_scratch_conversation(
+    session: AuthenticatedSession,
+    State(state): State<RecoverApiState>,
+    Path(raw_conv_id): Path<i64>,
+    Json(payload): Json<RecoverManagerTurnRequest>,
+) -> Result<(StatusCode, Json<RecoverManagerTurnResponse>), ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    let conv_id = ConversationId::new(raw_conv_id);
+    let response = recover_scoped_conversation_for_kind(
+        &state,
+        None,
+        ConversationKind::Scratch,
+        conv_id,
+        payload,
+        Some((session.session.role_id, Some(session.session.link_id))),
+    )
+    .await?;
+    Ok((StatusCode::OK, Json(response)))
+}
+
 struct RecoveryCommitInput<'a> {
-    project_id: &'a ProjectId,
+    project_id: Option<&'a ProjectId>,
     kind: ConversationKind,
     conv_id: ConversationId,
     mode: RecoverManagerTurnMode,
     target_block_id: BlockId,
 }
 
-async fn recover_project_conversation_for_kind(
+async fn recover_scoped_conversation_for_kind(
     state: &RecoverApiState,
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     kind: ConversationKind,
     conv_id: ConversationId,
     request: RecoverManagerTurnRequest,
@@ -205,7 +231,7 @@ async fn recover_project_conversation_for_kind(
                     &harnesses_for_recover,
                     &runner_for_storage,
                     &RecoveryCommitInput {
-                        project_id: &recover_project_id,
+                        project_id: recover_project_id.as_ref(),
                         kind,
                         conv_id,
                         mode,
@@ -233,9 +259,10 @@ async fn recover_project_conversation_for_kind(
         })
         .await?;
 
+    let scope = project_id.map_or(ChangeScope::Scratch, ChangeScope::Project);
     state
         .bus
-        .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+        .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
     Ok(RecoverManagerTurnResponse {
         conversation_id: conv_id.as_i64(),
         mode,
@@ -282,8 +309,8 @@ fn commit_turn_recovery(
         mode,
         target_block_id,
     } = *input;
-    ensure_project_exists(store, project_id)?;
-    drop(load_project_conversation_by_kind(
+    ensure_scope_exists(store, project_id)?;
+    drop(load_scoped_conversation_by_kind(
         store, project_id, kind, conv_id,
     )?);
 
@@ -304,7 +331,7 @@ fn commit_turn_recovery(
 
     let loaded = load_allowed_catalog_models(store, harnesses)?;
     for _ in 0..MAX_CAS_ATTEMPTS {
-        let conversation = load_project_conversation_by_kind(store, project_id, kind, conv_id)?;
+        let conversation = load_scoped_conversation_by_kind(store, project_id, kind, conv_id)?;
         let blocks = store
             .list_blocks(conv_id)
             .map_err(|err| ManagerApiError::from_store(&err))?;
@@ -398,7 +425,7 @@ mod tests {
         fork_project_conversation_continuation, load_conversation_response,
     };
 
-    use super::{RecoverApiState, recover_project_conversation_for_kind, recover_routes};
+    use super::{RecoverApiState, recover_routes, recover_scoped_conversation_for_kind};
 
     async fn recover_project_conversation(
         state: &RecoverApiState,
@@ -406,9 +433,9 @@ mod tests {
         conv_id: beamshift_core::ledger::ConversationId,
         request: RecoverManagerTurnRequest,
     ) -> Result<RecoverManagerTurnResponse, ManagerApiError> {
-        recover_project_conversation_for_kind(
+        recover_scoped_conversation_for_kind(
             state,
-            project_id,
+            Some(project_id),
             beamshift_core::ledger::ConversationKind::Manager,
             conv_id,
             request,

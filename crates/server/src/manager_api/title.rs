@@ -11,7 +11,7 @@ use beamshift_contracts::{
     RenameManagerConversationResponse,
 };
 use beamshift_core::access::Permission;
-use beamshift_core::change::{ChangeSignal, ChangeTopic};
+use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
     ConversationId, ConversationKind, LedgerStore, TitleSource, TitleWriteGuard, TitleWriteOutcome,
     normalize_manual_conversation_title,
@@ -25,9 +25,7 @@ use crate::bus::ChangeHub;
 use crate::routes::ServerContext;
 use crate::title_generator::{TitleGenerator, TitleRegenerateError};
 
-use super::{
-    ManagerApiError, ensure_project_exists, load_project_conversation_by_kind, run_storage,
-};
+use super::{ManagerApiError, ensure_scope_exists, load_scoped_conversation_by_kind, run_storage};
 
 #[derive(Clone)]
 pub struct TitleApiState {
@@ -68,6 +66,14 @@ where
             "/api/projects/{id}/sessions/conversations/{conv_id}/title/regenerate",
             post(regenerate_session_title),
         )
+        .route(
+            "/api/scratch/conversations/{conv_id}/title",
+            patch(rename_scratch_conversation),
+        )
+        .route(
+            "/api/scratch/conversations/{conv_id}/title/regenerate",
+            post(regenerate_scratch_title),
+        )
 }
 
 async fn rename_conversation(
@@ -80,7 +86,14 @@ async fn rename_conversation(
     session
         .require_project(Permission::ProjectManagerWrite, &pid)
         .map_err(ManagerApiError::Auth)?;
-    rename_conversation_for_kind(state, pid, raw_conv_id, ConversationKind::Manager, payload).await
+    rename_conversation_for_kind(
+        state,
+        Some(pid),
+        raw_conv_id,
+        ConversationKind::Manager,
+        payload,
+    )
+    .await
 }
 
 async fn rename_session_conversation(
@@ -93,12 +106,31 @@ async fn rename_session_conversation(
     session
         .require_project(Permission::ProjectVmUse, &pid)
         .map_err(ManagerApiError::Auth)?;
-    rename_conversation_for_kind(state, pid, raw_conv_id, ConversationKind::Coding, payload).await
+    rename_conversation_for_kind(
+        state,
+        Some(pid),
+        raw_conv_id,
+        ConversationKind::Coding,
+        payload,
+    )
+    .await
+}
+
+async fn rename_scratch_conversation(
+    session: AuthenticatedSession,
+    State(state): State<TitleApiState>,
+    Path(raw_conv_id): Path<i64>,
+    Json(payload): Json<RenameManagerConversationRequest>,
+) -> Result<Json<RenameManagerConversationResponse>, ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    rename_conversation_for_kind(state, None, raw_conv_id, ConversationKind::Scratch, payload).await
 }
 
 async fn rename_conversation_for_kind(
     state: TitleApiState,
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     raw_conv_id: i64,
     kind: ConversationKind,
     payload: RenameManagerConversationRequest,
@@ -107,20 +139,22 @@ async fn rename_conversation_for_kind(
         .map_err(ManagerApiError::InvalidTitle)?;
     let conv_id = ConversationId::new(raw_conv_id);
     let title_for_store = title.clone();
-    let bus_project_id = project_id.clone();
+    let bus_scope = project_id
+        .clone()
+        .map_or(ChangeScope::Scratch, ChangeScope::Project);
 
     run_storage(&state.store, move |store| {
-        ensure_project_exists(store, &project_id)?;
-        drop(load_project_conversation_by_kind(
+        ensure_scope_exists(store, project_id.as_ref())?;
+        drop(load_scoped_conversation_by_kind(
             store,
-            &project_id,
+            project_id.as_ref(),
             kind,
             conv_id,
         )?);
         match store
             .append_title_block(
                 conv_id,
-                Some(&project_id),
+                project_id.as_ref(),
                 &title_for_store,
                 TitleSource::Manual,
                 None,
@@ -138,10 +172,9 @@ async fn rename_conversation_for_kind(
     .await?;
 
     state.title_generator.clear_throttle(conv_id);
-    state.bus.push(ChangeSignal::for_project(
-        ChangeTopic::Ledger,
-        bus_project_id,
-    ));
+    state
+        .bus
+        .push(ChangeSignal::scoped(ChangeTopic::Ledger, bus_scope));
     Ok(Json(RenameManagerConversationResponse {
         conversation_id: conv_id.as_i64(),
         title,
@@ -170,6 +203,26 @@ async fn regenerate_session_title(
         .require_project(Permission::ProjectVmUse, &pid)
         .map_err(ManagerApiError::Auth)?;
     regenerate_title_for_kind(state, pid, raw_conv_id, ConversationKind::Coding).await
+}
+
+async fn regenerate_scratch_title(
+    session: AuthenticatedSession,
+    State(state): State<TitleApiState>,
+    Path(raw_conv_id): Path<i64>,
+) -> Result<Json<RegenerateManagerTitleResponse>, ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    let conv_id = ConversationId::new(raw_conv_id);
+    let title = state
+        .title_generator
+        .regenerate_scratch_title(conv_id)
+        .await
+        .map_err(map_regenerate_error)?;
+    Ok(Json(RegenerateManagerTitleResponse {
+        conversation_id: conv_id.as_i64(),
+        title,
+    }))
 }
 
 async fn regenerate_title_for_kind(

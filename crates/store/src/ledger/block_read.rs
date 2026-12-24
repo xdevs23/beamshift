@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use beamshift_core::attachment::StoredAttachment;
@@ -12,6 +13,7 @@ use beamshift_core::ledger::{
 use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::ScheduleId;
 use beamshift_core::subagent::{SubagentId, SubagentStatus};
+use beamshift_core::terminal::ScratchSession;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::StoreError;
@@ -119,6 +121,31 @@ const SUMMARY_BASE_SQL: &str = "SELECT
        AND conv.conversation_kind = ?2
      ORDER BY conv.id ASC;";
 
+const SCRATCH_SUMMARY_BASE_SQL: &str = "SELECT
+        conv.id,
+        conv.inherited_block_count,
+        MAX(
+            conv.created_at,
+            COALESCE(
+                (SELECT MAX(b.created_at)
+                 FROM conversation_blocks AS cb
+                 JOIN blocks AS b ON b.id = cb.block_id
+                 WHERE cb.conversation_id = conv.id
+                   AND b.block_type <> ?2),
+                conv.created_at
+            )
+        ) AS last_activity_at,
+        (EXISTS(SELECT 1 FROM block_streaming_text WHERE conversation_id = conv.id)
+         OR EXISTS(SELECT 1 FROM block_streaming_thinking WHERE conversation_id = conv.id)
+         OR EXISTS(SELECT 1 FROM block_streaming_tool_call WHERE conversation_id = conv.id))
+            AS has_streaming_tails,
+        sc.name,
+        sc.dir_path
+     FROM conversations AS conv
+     JOIN scratch_conversations AS sc ON sc.conversation_id = conv.id
+     WHERE conv.conversation_kind = ?1
+     ORDER BY conv.id ASC;";
+
 const LATEST_TITLE_SQL: &str = "SELECT bt.title
      FROM conversation_blocks AS cb
      JOIN block_title AS bt ON bt.block_id = cb.block_id
@@ -168,30 +195,12 @@ fn prepare_summary_stmt<'conn>(
         .map_err(|source| StoreError::Query { operation, source })
 }
 
-pub fn read_conversation_summaries(
+fn build_conversation_summaries_from_rows(
     connection: &Connection,
-    project_id: &ProjectId,
-    kind: ConversationKind,
+    rows: Vec<(i64, i64, i64, bool)>,
 ) -> Result<Vec<ConversationSummary>, StoreError> {
-    let kind_spelling = kind.spelling();
-    let title_kind = BlockKind::Title.spelling();
     let user_role = Role::User.spelling();
     let assistant_role = Role::Assistant.spelling();
-
-    let rows = query_rows(
-        connection,
-        "list conversation summaries",
-        SUMMARY_BASE_SQL,
-        params![project_id.as_str(), kind_spelling, title_kind],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, bool>(3)?,
-            ))
-        },
-    )?;
 
     let mut latest_title_stmt = prepare_summary_stmt(
         connection,
@@ -257,6 +266,75 @@ pub fn read_conversation_summaries(
     Ok(summaries)
 }
 
+pub fn read_conversation_summaries(
+    connection: &Connection,
+    project_id: &ProjectId,
+    kind: ConversationKind,
+) -> Result<Vec<ConversationSummary>, StoreError> {
+    let kind_spelling = kind.spelling();
+    let title_kind = BlockKind::Title.spelling();
+
+    let rows = query_rows(
+        connection,
+        "list conversation summaries",
+        SUMMARY_BASE_SQL,
+        params![project_id.as_str(), kind_spelling, title_kind],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        },
+    )?;
+
+    build_conversation_summaries_from_rows(connection, rows)
+}
+
+pub fn read_scratch_conversation_summaries(
+    connection: &Connection,
+) -> Result<Vec<(ConversationSummary, ScratchSession)>, StoreError> {
+    let kind_spelling = ConversationKind::Scratch.spelling();
+    let title_kind = BlockKind::Title.spelling();
+
+    let raw_rows = query_rows(
+        connection,
+        "list scratch conversation summaries",
+        SCRATCH_SUMMARY_BASE_SQL,
+        params![kind_spelling, title_kind],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        },
+    )?;
+
+    let mut base_rows = Vec::with_capacity(raw_rows.len());
+    let mut sessions = Vec::with_capacity(raw_rows.len());
+    for (id, inherited_block_count, last_activity_at, has_streaming_tails, name, dir_path) in
+        raw_rows
+    {
+        base_rows.push((
+            id,
+            inherited_block_count,
+            last_activity_at,
+            has_streaming_tails,
+        ));
+        sessions.push(ScratchSession {
+            name,
+            dir: PathBuf::from(dir_path),
+        });
+    }
+    let summaries = build_conversation_summaries_from_rows(connection, base_rows)?;
+    Ok(summaries.into_iter().zip(sessions).collect())
+}
+
 pub fn read_latest_conversation_config(
     connection: &Connection,
     conversation_id: ConversationId,
@@ -300,6 +378,29 @@ pub fn read_latest_project_conversation_config(
         .optional()
         .map_err(|source| StoreError::Query {
             operation: "read latest project conversation config",
+            source,
+        })?;
+    decode_stored_conversation_config(stored)
+}
+
+pub fn read_latest_scratch_conversation_config(
+    connection: &Connection,
+) -> Result<Option<StoredConversationConfig>, StoreError> {
+    let stored: Option<(String, String, String)> = connection
+        .query_row(
+            "SELECT c.harness, c.model, c.reasoning_effort
+             FROM conversations AS conv
+             JOIN conversation_blocks AS cb ON cb.conversation_id = conv.id
+             JOIN block_conversation_config AS c ON c.block_id = cb.block_id
+             WHERE conv.conversation_kind = ?1
+             ORDER BY c.block_id DESC
+             LIMIT 1;",
+            params![ConversationKind::Scratch.spelling()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "read latest scratch conversation config",
             source,
         })?;
     decode_stored_conversation_config(stored)

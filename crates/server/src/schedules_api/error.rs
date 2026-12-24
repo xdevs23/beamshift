@@ -98,6 +98,7 @@ impl SchedulesApiError {
             | StoreError::Access(_)
             | StoreError::BlankTurnId { .. }
             | StoreError::BlankTitleGenerationModel
+            | StoreError::InvalidDraftScope
             | StoreError::InvalidDraftTargetId
             | StoreError::BlankDraftAttachmentId
             | StoreError::DraftAttachmentIdTooLarge

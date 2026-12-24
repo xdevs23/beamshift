@@ -670,3 +670,64 @@ fn host_login_url_roundtrips_and_clears_blocking_overlays() {
     assert_eq!(state.view, SheetView::None);
     assert_eq!(state.to_url(), "/login/login-tab-9");
 }
+
+#[test]
+fn scratch_chat_urls_round_trip_and_preserve_scratch_terminal_tabs() {
+    let latest = UrlState::parse_path("/scratch");
+    assert_eq!(
+        latest.target,
+        WorkspaceTarget::ScratchChat {
+            target: ChatRouteTarget::Latest
+        }
+    );
+    assert!(latest.is_headless_chat_mode());
+    assert!(latest.is_chat_surface());
+    assert!(!latest.is_terminal_mode());
+    assert!(latest.is_scratch_workspace());
+    assert_eq!(latest.project_id(), None);
+    assert_eq!(latest.to_url(), "/scratch");
+
+    let latest_alias = UrlState::parse_path("/scratch/chat");
+    assert_eq!(latest_alias.target, latest.target);
+    assert_eq!(latest_alias.to_url(), "/scratch");
+
+    let new_chat = UrlState::parse_path("/scratch/chat/new");
+    assert_eq!(
+        new_chat.target,
+        WorkspaceTarget::ScratchChat {
+            target: ChatRouteTarget::NewChat
+        }
+    );
+    assert_eq!(
+        new_chat.chat_route_target(ChatSurfaceRole::ScratchSession),
+        Some(ChatRouteTarget::NewChat)
+    );
+    assert_eq!(new_chat.to_url(), "/scratch/chat/new");
+
+    let selected = UrlState::parse_path("/scratch/chat/42");
+    assert_eq!(
+        selected.target,
+        WorkspaceTarget::ScratchChat {
+            target: ChatRouteTarget::Selected(42)
+        }
+    );
+    assert_eq!(selected.scratch_chat_conversation_id(), Some(42));
+    assert_eq!(selected.to_url(), "/scratch/chat/42");
+
+    let terminal_tab = UrlState::parse_path("/scratch/tab-9");
+    assert_eq!(
+        terminal_tab.target,
+        WorkspaceTarget::Scratch {
+            tab_id: String::from("tab-9")
+        }
+    );
+    assert!(terminal_tab.is_terminal_mode());
+    assert!(!terminal_tab.is_headless_chat_mode());
+    assert_eq!(terminal_tab.to_url(), "/scratch/tab-9");
+
+    let mut nav = UrlState::parse_url("/p/p1/sessions/chat/7?git=1&import=1");
+    nav.open_scratch_chat_target(ChatRouteTarget::Selected(88));
+    assert_eq!(nav.overlays.git, None);
+    assert_eq!(nav.overlays.import, None);
+    assert_eq!(nav.to_url(), "/scratch/chat/88");
+}

@@ -40,6 +40,10 @@ pub enum ManagerRunnerError {
         path: PathBuf,
     },
     CodingWorktreeMissing,
+    LoadScratchSession {
+        source: StoreError,
+    },
+    ScratchSessionMissing,
     ProjectNotFound,
     ConversationNotFound,
     LoadSession {
@@ -110,6 +114,9 @@ impl ManagerRunnerError {
             Self::PersistWorktree { source } => {
                 Some(("Failed to persist conversation worktree", source))
             }
+            Self::LoadScratchSession { source } => {
+                Some(("Failed to load scratch session metadata", source))
+            }
             Self::LoadSession { source } => Some(("Failed to load manager session state", source)),
             Self::LoadParentSession { source } => {
                 Some(("Failed to load parent manager session state", source))
@@ -142,6 +149,9 @@ impl fmt::Display for ManagerRunnerError {
             }
             Self::CodingWorktreeMissing => formatter
                 .write_str("No existing worktree directory is available on disk for this session."),
+            Self::ScratchSessionMissing => {
+                formatter.write_str("Scratch session metadata not found.")
+            }
             Self::ProjectNotFound => {
                 formatter.write_str("Project not found for manager conversation.")
             }
@@ -197,6 +207,7 @@ impl fmt::Display for ManagerRunnerError {
             | Self::LoadPrimaryWorktree { .. }
             | Self::LoadWorktrees { .. }
             | Self::PersistWorktree { .. }
+            | Self::LoadScratchSession { .. }
             | Self::LoadSession { .. }
             | Self::LoadParentSession { .. }
             | Self::LoadCatalog { .. }
@@ -217,6 +228,7 @@ impl Error for ManagerRunnerError {
             | Self::LoadPrimaryWorktree { source }
             | Self::LoadWorktrees { source }
             | Self::PersistWorktree { source }
+            | Self::LoadScratchSession { source }
             | Self::LoadSession { source }
             | Self::LoadParentSession { source }
             | Self::LoadCatalog { source }
@@ -231,6 +243,7 @@ impl Error for ManagerRunnerError {
             | Self::ConversationNotFound
             | Self::CodingProjectDirMissing { .. }
             | Self::CodingWorktreeMissing
+            | Self::ScratchSessionMissing
             | Self::UnknownHarness { .. }
             | Self::HarnessConsentRequired { .. }
             | Self::HarnessAuthRequired(_)

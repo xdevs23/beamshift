@@ -352,7 +352,11 @@ fn ProjectIsland(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
                             <>
                                 <ScratchTile size=TileSize::Regular />
                                 <span class="text-[13px] font-semibold text-text-strong truncate">
-                                    {move || ctx.active_scratch.get().map(|scratch| scratch.name)}
+                                    {move || {
+                                        ctx.active_scratch
+                                            .get()
+                                            .map_or_else(|| String::from("Scratch"), |scratch| scratch.name)
+                                    }}
                                 </span>
                                 <ScratchPill />
                             </>
@@ -392,7 +396,9 @@ fn ProjectIsland(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
 fn can_stop_workspace_vm(access: AccessCtx, url_state: &UrlState) -> bool {
     match &url_state.target {
         WorkspaceTarget::Project { id, .. } => access.can_project_vm_stop(id),
-        WorkspaceTarget::Scratch { .. } => access.can_host_scratch_use(),
+        WorkspaceTarget::Scratch { .. } | WorkspaceTarget::ScratchChat { .. } => {
+            access.can_host_scratch_use()
+        }
         WorkspaceTarget::HostLogin { .. } | WorkspaceTarget::None => false,
     }
 }

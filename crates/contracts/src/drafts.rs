@@ -9,6 +9,7 @@ use crate::ManagerAttachmentUploadResponse;
 pub enum DraftScopeKindWire {
     ManagerChat,
     CodingChat,
+    ScratchChat,
     BoardTask,
     BoardComment,
     #[serde(other)]
@@ -21,6 +22,7 @@ impl DraftScopeKindWire {
         match self {
             Self::ManagerChat => Some("manager_chat"),
             Self::CodingChat => Some("coding_chat"),
+            Self::ScratchChat => Some("scratch_chat"),
             Self::BoardTask => Some("board_task"),
             Self::BoardComment => Some("board_comment"),
             Self::Unknown => None,
@@ -37,7 +39,8 @@ pub struct ServerDraftQuoteDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerDraftDto {
-    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub scope_kind: DraftScopeKindWire,
     pub target_id: String,
     pub body: String,
@@ -122,7 +125,7 @@ mod tests {
         assert_eq!(decoded, req);
 
         let dto = ServerDraftDto {
-            project_id: String::from("p1"),
+            project_id: Some(String::from("p1")),
             scope_kind: DraftScopeKindWire::BoardTask,
             target_id: String::from("new"),
             body: String::from("details"),

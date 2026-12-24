@@ -119,6 +119,9 @@ pub enum WorkspaceTarget {
     Scratch {
         tab_id: String,
     },
+    ScratchChat {
+        target: ChatRouteTarget,
+    },
     HostLogin {
         tab_id: String,
     },
@@ -324,6 +327,27 @@ impl UrlState {
                 edit_project: decode_segment(encoded_id),
                 ..Self::empty()
             },
+            ["scratch"] | ["scratch", "chat"] => Self {
+                target: WorkspaceTarget::ScratchChat {
+                    target: ChatRouteTarget::Latest,
+                },
+                ..Self::empty()
+            },
+            ["scratch", "chat", "new"] => Self {
+                target: WorkspaceTarget::ScratchChat {
+                    target: ChatRouteTarget::NewChat,
+                },
+                ..Self::empty()
+            },
+            ["scratch", "chat", raw_cid] => Self {
+                target: WorkspaceTarget::ScratchChat {
+                    target: raw_cid
+                        .parse::<i64>()
+                        .ok()
+                        .map_or(ChatRouteTarget::Latest, ChatRouteTarget::Selected),
+                },
+                ..Self::empty()
+            },
             ["scratch", encoded_tab] => Self {
                 target: decode_segment(encoded_tab).map_or(WorkspaceTarget::None, |tab_id| {
                     WorkspaceTarget::Scratch { tab_id }
@@ -375,6 +399,11 @@ impl UrlState {
         match &self.target {
             WorkspaceTarget::None => String::from("/"),
             WorkspaceTarget::Scratch { tab_id } => format!("/scratch/{}", encode_segment(tab_id)),
+            WorkspaceTarget::ScratchChat { target } => match target {
+                ChatRouteTarget::Latest => String::from("/scratch"),
+                ChatRouteTarget::Selected(cid) => format!("/scratch/chat/{cid}"),
+                ChatRouteTarget::NewChat => String::from("/scratch/chat/new"),
+            },
             WorkspaceTarget::HostLogin { tab_id } => format!("/login/{}", encode_segment(tab_id)),
             WorkspaceTarget::Project {
                 id,
@@ -448,7 +477,9 @@ impl UrlState {
         match &self.target {
             WorkspaceTarget::None => Stage::Manager,
             WorkspaceTarget::Project { stage, .. } => *stage,
-            WorkspaceTarget::Scratch { .. } | WorkspaceTarget::HostLogin { .. } => Stage::Sessions,
+            WorkspaceTarget::Scratch { .. }
+            | WorkspaceTarget::ScratchChat { .. }
+            | WorkspaceTarget::HostLogin { .. } => Stage::Sessions,
         }
     }
 
@@ -475,11 +506,12 @@ impl UrlState {
     pub const fn is_headless_chat_mode(&self) -> bool {
         matches!(
             &self.target,
-            WorkspaceTarget::Project {
-                stage: Stage::Sessions,
-                sessions_view: SessionsView::Chat { .. },
-                ..
-            }
+            WorkspaceTarget::ScratchChat { .. }
+                | WorkspaceTarget::Project {
+                    stage: Stage::Sessions,
+                    sessions_view: SessionsView::Chat { .. },
+                    ..
+                }
         )
     }
 
@@ -487,14 +519,16 @@ impl UrlState {
     pub const fn is_chat_surface(&self) -> bool {
         matches!(
             &self.target,
-            WorkspaceTarget::Project {
-                stage: Stage::Manager,
-                ..
-            } | WorkspaceTarget::Project {
-                stage: Stage::Sessions,
-                sessions_view: SessionsView::Chat { .. },
-                ..
-            }
+            WorkspaceTarget::ScratchChat { .. }
+                | WorkspaceTarget::Project {
+                    stage: Stage::Manager,
+                    ..
+                }
+                | WorkspaceTarget::Project {
+                    stage: Stage::Sessions,
+                    sessions_view: SessionsView::Chat { .. },
+                    ..
+                }
         )
     }
 
@@ -509,6 +543,7 @@ impl UrlState {
             WorkspaceTarget::None
             | WorkspaceTarget::Project { .. }
             | WorkspaceTarget::Scratch { .. }
+            | WorkspaceTarget::ScratchChat { .. }
             | WorkspaceTarget::HostLogin { .. } => None,
         }
     }
@@ -532,6 +567,7 @@ impl UrlState {
             WorkspaceTarget::None
             | WorkspaceTarget::Project { .. }
             | WorkspaceTarget::Scratch { .. }
+            | WorkspaceTarget::ScratchChat { .. }
             | WorkspaceTarget::HostLogin { .. } => None,
         }
     }
@@ -545,10 +581,30 @@ impl UrlState {
     }
 
     #[must_use]
+    pub const fn scratch_chat_target(&self) -> Option<ChatRouteTarget> {
+        match &self.target {
+            WorkspaceTarget::ScratchChat { target } => Some(*target),
+            WorkspaceTarget::None
+            | WorkspaceTarget::Project { .. }
+            | WorkspaceTarget::Scratch { .. }
+            | WorkspaceTarget::HostLogin { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn scratch_chat_conversation_id(&self) -> Option<i64> {
+        match self.scratch_chat_target() {
+            Some(target) => target.conversation_id(),
+            None => None,
+        }
+    }
+
+    #[must_use]
     pub const fn chat_route_target(&self, role: ChatSurfaceRole) -> Option<ChatRouteTarget> {
         match role {
             ChatSurfaceRole::Manager => self.manager_chat_target(),
             ChatSurfaceRole::CodingSession => self.sessions_chat_target(),
+            ChatSurfaceRole::ScratchSession => self.scratch_chat_target(),
         }
     }
 
@@ -571,7 +627,8 @@ impl UrlState {
                     ..
                 },
                 ChatSurfaceRole::CodingSession,
-            ) => {
+            )
+            | (WorkspaceTarget::ScratchChat { target }, ChatSurfaceRole::ScratchSession) => {
                 *target = next;
             }
             _ => {}
@@ -595,6 +652,7 @@ impl UrlState {
             WorkspaceTarget::Project { id, .. } => Some(id),
             WorkspaceTarget::None
             | WorkspaceTarget::Scratch { .. }
+            | WorkspaceTarget::ScratchChat { .. }
             | WorkspaceTarget::HostLogin { .. } => None,
         }
     }
@@ -609,6 +667,7 @@ impl UrlState {
             WorkspaceTarget::None
             | WorkspaceTarget::Project { .. }
             | WorkspaceTarget::Scratch { .. }
+            | WorkspaceTarget::ScratchChat { .. }
             | WorkspaceTarget::HostLogin { .. } => None,
         }
     }
@@ -619,8 +678,17 @@ impl UrlState {
             WorkspaceTarget::Scratch { tab_id } => Some(tab_id),
             WorkspaceTarget::None
             | WorkspaceTarget::Project { .. }
+            | WorkspaceTarget::ScratchChat { .. }
             | WorkspaceTarget::HostLogin { .. } => None,
         }
+    }
+
+    #[must_use]
+    pub const fn is_scratch_workspace(&self) -> bool {
+        matches!(
+            self.target,
+            WorkspaceTarget::Scratch { .. } | WorkspaceTarget::ScratchChat { .. }
+        )
     }
 
     #[must_use]
@@ -629,7 +697,8 @@ impl UrlState {
             WorkspaceTarget::HostLogin { tab_id } => Some(tab_id),
             WorkspaceTarget::None
             | WorkspaceTarget::Project { .. }
-            | WorkspaceTarget::Scratch { .. } => None,
+            | WorkspaceTarget::Scratch { .. }
+            | WorkspaceTarget::ScratchChat { .. } => None,
         }
     }
 
@@ -639,6 +708,7 @@ impl UrlState {
             WorkspaceTarget::Project { board_item, .. } => *board_item,
             WorkspaceTarget::None
             | WorkspaceTarget::Scratch { .. }
+            | WorkspaceTarget::ScratchChat { .. }
             | WorkspaceTarget::HostLogin { .. } => None,
         }
     }
@@ -705,6 +775,7 @@ impl UrlState {
             WorkspaceTarget::None
             | WorkspaceTarget::Project { .. }
             | WorkspaceTarget::Scratch { .. }
+            | WorkspaceTarget::ScratchChat { .. }
             | WorkspaceTarget::HostLogin { .. } => {
                 let sessions_view = if preserve_terminal {
                     SessionsView::Terminal { tab: None }
@@ -820,6 +891,17 @@ impl UrlState {
     pub fn open_scratch_terminal(&mut self, tab_id: String) {
         self.clear_project_scoped_overlays();
         self.target = WorkspaceTarget::Scratch { tab_id };
+    }
+
+    pub fn open_scratch_chat_target(&mut self, target: ChatRouteTarget) {
+        let same_scratch_chat = matches!(self.target, WorkspaceTarget::ScratchChat { .. });
+        let same_target = self.scratch_chat_target() == Some(target);
+        if !same_scratch_chat {
+            self.clear_project_scoped_overlays();
+        } else if !same_target {
+            self.clear_chat_thread_overlays();
+        }
+        self.target = WorkspaceTarget::ScratchChat { target };
     }
 
     pub fn open_host_login_terminal(&mut self, tab_id: String) {

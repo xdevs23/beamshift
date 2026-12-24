@@ -231,7 +231,7 @@ fn migration_30_backfills_matching_manager_drafts_and_ignores_invalid_or_cross_p
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(49));
+    assert_eq!(status.schema_version, SchemaVersion::new(50));
     assert!(status.foreign_keys_enabled);
 
     let expected = [
@@ -642,7 +642,7 @@ fn moving_or_deleting_conversation_clears_draft_links_and_pending_rejections()
     );
 
     let moved = store.move_conversation(&proj_a, conv_move.id, &proj_b)?;
-    assert_eq!(moved.conversation.project_id, proj_b);
+    assert_eq!(moved.conversation.project_id, Some(proj_b));
     let loaded_move = store
         .get_board_draft(draft_move.id)?
         .ok_or(DraftTestError::MissingDraft(draft_move.id))?;

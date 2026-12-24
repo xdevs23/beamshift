@@ -14,6 +14,7 @@ use crate::api::{self, ClientApiError};
 use crate::attachment_drop::{DragDropState, DroppedItems};
 use crate::attachments::{StreamingFileUpload, whole_percent};
 use crate::attachments_ui::file_list_items;
+use crate::chat_role::ChatScope;
 use crate::client_state::{ChatDraftKey, PersistedStagedAttachment};
 use crate::draft_sync::DraftSyncTarget;
 use crate::float_convert::float_to_u64;
@@ -30,9 +31,9 @@ const WAIT_FOR_CHAT_MESSAGE: &str = "Wait for the chat to load before attaching 
 
 #[derive(Debug, Clone, Copy)]
 pub struct StagedAttachmentEndpoint {
-    pub upload: fn(&str) -> String,
-    pub delete: fn(&str, &str) -> String,
-    pub preview: Option<fn(&str, &str) -> String>,
+    pub upload: fn(Option<&str>) -> String,
+    pub delete: fn(Option<&str>, &str) -> String,
+    pub preview: Option<fn(Option<&str>, &str) -> String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +58,7 @@ pub enum StagedAttachmentStatus {
         bytes_total: f64,
     },
     Ready {
-        scope_id: String,
+        scope_id: Option<String>,
         server_id: String,
         server_name: String,
     },
@@ -103,13 +104,13 @@ impl StagedAttachmentStatus {
     }
 
     #[must_use]
-    pub fn server_target(&self) -> Option<(&str, &str)> {
+    pub fn server_target(&self) -> Option<(Option<&str>, &str)> {
         match self {
             Self::Ready {
                 scope_id,
                 server_id,
                 ..
-            } => Some((scope_id.as_str(), server_id.as_str())),
+            } => Some((scope_id.as_deref(), server_id.as_str())),
             Self::Uploading { .. } | Self::Failed { .. } => None,
         }
     }
@@ -133,7 +134,7 @@ impl PendingStagedAttachment {
                 scope_id,
                 server_id,
                 server_name,
-            } if !scope_id.is_empty() && !server_id.is_empty() => Some(PersistedStagedAttachment {
+            } if !server_id.is_empty() => Some(PersistedStagedAttachment {
                 scope_id: scope_id.clone(),
                 server_id: server_id.clone(),
                 file_name: self.file_name.clone(),
@@ -150,7 +151,7 @@ impl PendingStagedAttachment {
 
 pub struct StagedSendAttachments {
     items: Vec<PendingStagedAttachment>,
-    delete_url: fn(&str, &str) -> String,
+    delete_url: fn(Option<&str>, &str) -> String,
 }
 
 impl StagedSendAttachments {
@@ -175,9 +176,7 @@ impl StagedSendAttachments {
     pub fn discard_on_server(self) {
         let delete_url = self.delete_url;
         for item in &self.items {
-            if let Some((scope_id, server_id)) = item.status.server_target()
-                && !scope_id.is_empty()
-            {
+            if let Some((scope_id, server_id)) = item.status.server_target() {
                 delete_server_attachment_bg(delete_url(scope_id, server_id));
             }
         }
@@ -196,7 +195,7 @@ impl Drop for StagedSendAttachments {
 pub struct StagedAttachmentController {
     pub items: RwSignal<Vec<PendingStagedAttachment>>,
     pub last_announcement: RwSignal<String>,
-    scope_id: Memo<String>,
+    scope: Memo<Option<ChatScope>>,
     endpoint: StagedAttachmentEndpoint,
     store: StoredValue<StagedAttachmentBucketStore, LocalStorage>,
     in_flight: StoredValue<HashMap<u64, StreamingFileUpload>, LocalStorage>,
@@ -205,12 +204,12 @@ pub struct StagedAttachmentController {
 
 impl StagedAttachmentController {
     pub fn new_persistent_single(
-        scope_id: Memo<String>,
+        scope: Memo<Option<ChatScope>>,
         endpoint: StagedAttachmentEndpoint,
         show_toast: Callback<(String, bool)>,
     ) -> Self {
         Self::create(
-            scope_id,
+            scope,
             endpoint,
             StagedAttachmentBucketStore::new_persistent_single(endpoint),
             show_toast,
@@ -218,12 +217,12 @@ impl StagedAttachmentController {
     }
 
     pub fn new_persistent_chat(
-        scope_id: Memo<String>,
+        scope: Memo<Option<ChatScope>>,
         endpoint: StagedAttachmentEndpoint,
         show_toast: Callback<(String, bool)>,
     ) -> Self {
         Self::create(
-            scope_id,
+            scope,
             endpoint,
             StagedAttachmentBucketStore::new_persistent_chat(endpoint),
             show_toast,
@@ -231,7 +230,7 @@ impl StagedAttachmentController {
     }
 
     fn create(
-        scope_id: Memo<String>,
+        scope: Memo<Option<ChatScope>>,
         endpoint: StagedAttachmentEndpoint,
         bucket_store: StagedAttachmentBucketStore,
         show_toast: Callback<(String, bool)>,
@@ -241,7 +240,7 @@ impl StagedAttachmentController {
         let controller = Self {
             items,
             last_announcement,
-            scope_id,
+            scope,
             endpoint,
             store: StoredValue::new_local(bucket_store),
             in_flight: StoredValue::new_local(HashMap::new()),
@@ -317,7 +316,7 @@ impl StagedAttachmentController {
 
     pub fn hydrate_single_server_attachments(
         self,
-        scope_id: &str,
+        scope_id: Option<&str>,
         attachments: Vec<ManagerAttachmentUploadResponse>,
     ) {
         if let Some(effects) = self.store.try_update_value(|store| {
@@ -330,7 +329,7 @@ impl StagedAttachmentController {
     pub fn hydrate_chat_server_attachments(
         self,
         key: &ChatDraftKey,
-        scope_id: &str,
+        scope_id: Option<&str>,
         attachments: Vec<ManagerAttachmentUploadResponse>,
     ) {
         if let Some(effects) = self.store.try_update_value(|store| {
@@ -353,9 +352,16 @@ impl StagedAttachmentController {
             .unwrap_or(false)
     }
 
+    fn matches_live_project(self, project_id: Option<&str>) -> bool {
+        self.scope
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|scope| scope.project_id() == project_id)
+    }
+
     pub fn verify_bucket_attachments(self, key: &ChatDraftKey) {
-        let in_current_project = !self.store.is_disposed()
-            && self.scope_id.try_get_untracked().as_deref() == Some(key.project_id.as_str());
+        let in_current_project =
+            !self.store.is_disposed() && self.matches_live_project(key.project_id.as_deref());
         if in_current_project
             && let Some(checks) = self.store.try_with_value(|store| {
                 store.server_checks_for_bucket(&AttachmentBucketKey::Chat(key.clone()))
@@ -391,20 +397,17 @@ impl StagedAttachmentController {
         if files.is_empty() {
             return;
         }
-        let Some(scope) = self
-            .scope_id
-            .try_get_untracked()
-            .filter(|scope| !scope.is_empty())
-        else {
+        let Some(scope) = self.scope.try_get_untracked().flatten() else {
             return;
         };
         if !self.has_active_bucket() {
             self.notify_wait_for_chat();
             return;
         }
-        let url = (self.endpoint.upload)(&scope);
+        let scope_id = scope.project_id();
+        let url = (self.endpoint.upload)(scope_id);
         for file in files {
-            self.start_file_upload(&scope, &url, &file);
+            self.start_file_upload(scope_id, &url, &file);
         }
     }
 
@@ -470,8 +473,8 @@ impl StagedAttachmentController {
         if staged.is_empty() {
             return;
         }
-        let in_current_project = !self.items.is_disposed()
-            && self.scope_id.try_get_untracked().as_deref() == Some(key.project_id.as_str());
+        let in_current_project =
+            !self.items.is_disposed() && self.matches_live_project(key.project_id.as_deref());
         if in_current_project {
             let restored = staged.into_items();
             if let Some(effects) = self.store.try_update_value(|store| {
@@ -490,14 +493,14 @@ impl StagedAttachmentController {
     pub fn prepend_server_attachments_for(
         self,
         key: &ChatDraftKey,
-        scope_id: &str,
+        scope_id: Option<&str>,
         attachments: Vec<ManagerAttachmentUploadResponse>,
     ) {
-        if attachments.is_empty() || scope_id.is_empty() {
+        if attachments.is_empty() {
             return;
         }
-        let in_current_project = !self.items.is_disposed()
-            && self.scope_id.try_get_untracked().as_deref() == Some(key.project_id.as_str());
+        let in_current_project =
+            !self.items.is_disposed() && self.matches_live_project(key.project_id.as_deref());
         if in_current_project
             && let Some(effects) = self.store.try_update_value(|store| {
                 store.prepend_server_attachments_for(
@@ -520,7 +523,7 @@ impl StagedAttachmentController {
     ) {
         let same_live_project = !self.items.is_disposed()
             && from.project_id == to.project_id
-            && self.scope_id.try_get_untracked().as_deref() == Some(from.project_id.as_str());
+            && self.matches_live_project(from.project_id.as_deref());
         if same_live_project
             && let Some(effects) = self
                 .store
@@ -548,13 +551,12 @@ impl StagedAttachmentController {
 
     pub fn migrate_detached_materialization_bucket(
         self,
-        project_id: &str,
+        project_id: Option<&str>,
         attempt: u64,
         to: &ChatDraftKey,
         fallback_detached: &[PersistedStagedAttachment],
     ) {
-        let same_live_project = !self.store.is_disposed()
-            && self.scope_id.try_get_untracked().as_deref() == Some(project_id);
+        let same_live_project = !self.store.is_disposed() && self.matches_live_project(project_id);
         if same_live_project
             && let Some(effects) = self.store.try_update_value(|store| {
                 store.migrate_detached_materialization_bucket(
@@ -571,7 +573,7 @@ impl StagedAttachmentController {
 
     pub fn discard_detached_materialization_bucket(
         self,
-        project_id: &str,
+        project_id: Option<&str>,
         attempt: u64,
         fallback_detached: &[PersistedStagedAttachment],
     ) {
@@ -584,7 +586,7 @@ impl StagedAttachmentController {
         for item in fallback_detached {
             if item.is_valid() {
                 delete_server_attachment_bg((self.endpoint.delete)(
-                    &item.scope_id,
+                    item.scope_id.as_deref(),
                     &item.server_id,
                 ));
             }
@@ -600,16 +602,20 @@ impl StagedAttachmentController {
             already_deleted_urls.extend(effects.delete_server_urls.iter().cloned());
             self.apply_effects(effects);
         }
-        let target = DraftSyncTarget::for_chat(key.role, &key.project_id, key.conversation_id);
+        let target =
+            DraftSyncTarget::for_chat(key.role, key.project_id.as_deref(), key.conversation_id);
         let delete_url = self.endpoint.delete;
         spawn_local(async move {
-            if let Ok(fetched) =
-                api::fetch_server_draft(&target.project_id, target.scope_kind, &target.target_id)
-                    .await
+            if let Ok(fetched) = api::fetch_server_draft(
+                target.project_id.as_deref(),
+                target.scope_kind,
+                &target.target_id,
+            )
+            .await
                 && let Some(draft) = fetched.draft
             {
                 for attachment_id in draft.attachment_ids {
-                    let url = delete_url(&target.project_id, &attachment_id);
+                    let url = delete_url(target.project_id.as_deref(), &attachment_id);
                     if already_deleted_urls.insert(url.clone()) {
                         delete_server_attachment_bg(url);
                     }
@@ -620,21 +626,18 @@ impl StagedAttachmentController {
 
     pub fn discard_server_attachments(
         self,
-        scope_id: &str,
+        scope_id: Option<&str>,
         attachments: Vec<ManagerAttachmentUploadResponse>,
     ) {
-        if scope_id.is_empty() {
-            return;
-        }
         for attachment in attachments {
             delete_server_attachment_bg((self.endpoint.delete)(scope_id, &attachment.id));
         }
     }
 
-    pub fn reset_for_project_switch(self, next_scope_id: &str) {
+    pub fn reset_for_project_switch(self, next_scope: Option<&ChatScope>) {
         if let Some(effects) = self
             .store
-            .try_update_value(|store| store.reset_for_project_switch(next_scope_id))
+            .try_update_value(|store| store.reset_for_project_switch(next_scope))
         {
             self.apply_effects(effects);
         }
@@ -693,7 +696,7 @@ impl StagedAttachmentController {
                         store.mark_server_attachment_missing(
                             &check.bucket,
                             check.local_id,
-                            &check.scope_id,
+                            check.scope_id.as_deref(),
                             &check.server_id,
                         )
                     })
@@ -709,7 +712,7 @@ impl StagedAttachmentController {
         }
     }
 
-    fn start_file_upload(self, scope_id: &str, url: &str, file: &File) {
+    fn start_file_upload(self, scope_id: Option<&str>, url: &str, file: &File) {
         let mime = file.type_();
         let file_name = resolve_display_name(&file.name(), &mime);
         let raw_size = file.size().max(0.0);
@@ -743,14 +746,16 @@ impl StagedAttachmentController {
         };
         self.apply_effects(begin_effects);
 
-        let upload_scope_id = scope_id.to_owned();
+        let upload_scope_id = scope_id.map(str::to_owned);
         let toast_name = file_name.clone();
         match StreamingFileUpload::send::<ManagerAttachmentUploadResponse>(
             url,
             file,
             &file_name,
             move |loaded, total| self.handle_progress(local_id, loaded, total),
-            move |outcome| self.handle_finished(local_id, &upload_scope_id, &toast_name, outcome),
+            move |outcome| {
+                self.handle_finished(local_id, upload_scope_id.as_deref(), &toast_name, outcome);
+            },
         ) {
             Ok(upload) => {
                 if self
@@ -782,7 +787,7 @@ impl StagedAttachmentController {
     fn handle_finished(
         self,
         local_id: u64,
-        upload_scope_id: &str,
+        upload_scope_id: Option<&str>,
         file_name: &str,
         outcome: Result<ManagerAttachmentUploadResponse, ClientApiError>,
     ) {
@@ -792,9 +797,7 @@ impl StagedAttachmentController {
                 .flatten(),
         );
         if self.store.is_disposed() {
-            if let Ok(resp) = outcome
-                && !upload_scope_id.is_empty()
-            {
+            if let Ok(resp) = outcome {
                 delete_server_attachment_bg((self.endpoint.delete)(upload_scope_id, &resp.id));
             }
             return;
@@ -830,13 +833,16 @@ impl StagedAttachmentController {
 pub fn build_restored_staged_attachment(
     local_id: u64,
     persisted: PersistedStagedAttachment,
-    preview_url_fn: Option<fn(&str, &str) -> String>,
+    preview_url_fn: Option<fn(Option<&str>, &str) -> String>,
 ) -> PendingStagedAttachment {
     let preview_url = persisted
         .is_image
         .then(|| {
             preview_url_fn.map(|build| {
-                AttachmentPreviewUrl::Server(build(&persisted.scope_id, &persisted.server_id))
+                AttachmentPreviewUrl::Server(build(
+                    persisted.scope_id.as_deref(),
+                    &persisted.server_id,
+                ))
             })
         })
         .flatten();
@@ -856,9 +862,9 @@ pub fn build_restored_staged_attachment(
 
 pub fn build_ready_server_attachment(
     local_id: u64,
-    scope_id: &str,
+    scope_id: Option<&str>,
     attachment: ManagerAttachmentUploadResponse,
-    preview_url_fn: Option<fn(&str, &str) -> String>,
+    preview_url_fn: Option<fn(Option<&str>, &str) -> String>,
 ) -> PendingStagedAttachment {
     let is_image = is_image_file("", &attachment.name);
     let preview_url = is_image
@@ -874,7 +880,7 @@ pub fn build_ready_server_attachment(
         is_image,
         preview_url,
         status: StagedAttachmentStatus::Ready {
-            scope_id: scope_id.to_owned(),
+            scope_id: scope_id.map(str::to_owned),
             server_id: attachment.id,
             server_name: attachment.name,
         },
@@ -888,17 +894,17 @@ pub fn prepend_restored_attachments(
     if restored.is_empty() {
         return;
     }
-    let restored_targets: HashSet<(String, String)> = restored
+    let restored_targets: HashSet<(Option<String>, String)> = restored
         .iter()
         .filter_map(|item| {
             item.status
                 .server_target()
-                .map(|(scope, id)| (scope.to_owned(), id.to_owned()))
+                .map(|(scope, id)| (scope.map(str::to_owned), id.to_owned()))
         })
         .collect();
     for item in existing.drain(..) {
         let duplicate = item.status.server_target().is_some_and(|(scope, id)| {
-            restored_targets.contains(&(scope.to_owned(), id.to_owned()))
+            restored_targets.contains(&(scope.map(str::to_owned), id.to_owned()))
         });
         if !duplicate {
             restored.push(item);
@@ -1256,7 +1262,7 @@ mod tests {
                 "blob:preview-{local_id}"
             ))),
             status: StagedAttachmentStatus::Ready {
-                scope_id: String::from("proj-1"),
+                scope_id: Some(String::from("proj-1")),
                 server_id: format!("srv-{local_id}"),
                 server_name: String::from(name),
             },
@@ -1298,13 +1304,16 @@ mod tests {
 
     #[test]
     fn builds_ready_server_attachment_and_restored_attachment_with_server_preview_urls() {
-        fn preview(scope: &str, id: &str) -> String {
-            format!("/api/projects/{scope}/manager/attachments/{id}")
+        fn preview(scope: Option<&str>, id: &str) -> String {
+            match scope {
+                Some(project_id) => format!("/api/projects/{project_id}/manager/attachments/{id}"),
+                None => format!("/api/scratch/attachments/{id}"),
+            }
         }
 
         let item = build_ready_server_attachment(
             7,
-            "proj-target",
+            Some("proj-target"),
             ManagerAttachmentUploadResponse {
                 id: String::from("upload-uuid"),
                 name: String::from("shot.png"),
@@ -1324,13 +1333,13 @@ mod tests {
         );
         assert_eq!(
             item.status.server_target(),
-            Some(("proj-target", "upload-uuid"))
+            Some((Some("proj-target"), "upload-uuid"))
         );
 
         let restored_doc = build_restored_staged_attachment(
             8,
             PersistedStagedAttachment {
-                scope_id: String::from("proj-target"),
+                scope_id: Some(String::from("proj-target")),
                 server_id: String::from("doc-uuid"),
                 file_name: String::from("spec.pdf"),
                 server_name: String::from("spec.pdf"),
@@ -1340,6 +1349,27 @@ mod tests {
             Some(preview),
         );
         assert_eq!(restored_doc.preview_url, None);
+
+        let scratch_item = build_ready_server_attachment(
+            9,
+            None,
+            ManagerAttachmentUploadResponse {
+                id: String::from("scratch-uuid"),
+                name: String::from("clip.png"),
+                size_bytes: 2048,
+            },
+            Some(preview),
+        );
+        assert_eq!(
+            scratch_item.preview_url,
+            Some(AttachmentPreviewUrl::Server(String::from(
+                "/api/scratch/attachments/scratch-uuid"
+            )))
+        );
+        assert_eq!(
+            scratch_item.status.server_target(),
+            Some((None, "scratch-uuid"))
+        );
     }
 
     #[test]
@@ -1446,14 +1476,14 @@ mod tests {
         assert_eq!(uploading.uploaded_percent(), 64);
 
         let ready = StagedAttachmentStatus::Ready {
-            scope_id: String::from("proj-1"),
+            scope_id: Some(String::from("proj-1")),
             server_id: String::from("id-1"),
             server_name: String::from("a.png"),
         };
         assert!(ready.is_ready());
         assert_eq!(ready.uploaded_percent(), 100);
         assert_eq!(ready.server_id(), Some("id-1"));
-        assert_eq!(ready.server_target(), Some(("proj-1", "id-1")));
+        assert_eq!(ready.server_target(), Some((Some("proj-1"), "id-1")));
 
         let failed = StagedAttachmentStatus::Failed {
             message: String::from("network error"),

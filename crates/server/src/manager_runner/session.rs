@@ -22,7 +22,7 @@ use crate::manager_vm::ManagerVmLease;
 use super::error::ManagerRunnerError;
 use super::prompt::{
     ResolvedTurnConfig, SessionSeed, coding_system_prompt, first_trailing_user_block_id,
-    manager_system_prompt, resolve_prior_harness_config,
+    manager_system_prompt, resolve_prior_harness_config, scratch_system_prompt,
 };
 use super::{
     ManagerRunner, StartedPeerSession, TurnContext, TurnId, compacting_history_status,
@@ -167,6 +167,25 @@ fn resolve_peer_session_paths(
                         kind: "attachments",
                     })?;
             let prompt = coding_system_prompt(&cwd, attachments_str);
+            (cwd, prompt)
+        }
+        ConversationKind::Scratch => {
+            let scratch_dir = lease
+                .mounted_project_dir
+                .as_deref()
+                .ok_or(ManagerRunnerError::ScratchSessionMissing)?;
+            let cwd = scratch_dir
+                .to_str()
+                .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "scratch" })?
+                .to_owned();
+            let attachments_dir = lease.workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR);
+            let attachments_str =
+                attachments_dir
+                    .to_str()
+                    .ok_or(ManagerRunnerError::InvalidPathEncoding {
+                        kind: "attachments",
+                    })?;
+            let prompt = scratch_system_prompt(&cwd, attachments_str);
             (cwd, prompt)
         }
         ConversationKind::Manager | ConversationKind::Subagent => {
@@ -1600,7 +1619,7 @@ mod tests {
         TurnContext {
             conversation: Conversation {
                 id: ConversationId::new(2),
-                project_id: ProjectId::new("proj-fork"),
+                project_id: Some(ProjectId::new("proj-fork")),
                 kind: beamshift_core::ledger::ConversationKind::Manager,
                 worktree_id: None,
                 parent_id: Some(ConversationId::new(1)),

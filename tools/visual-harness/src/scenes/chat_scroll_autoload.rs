@@ -259,7 +259,8 @@ fn make_conversation_dto(
 ) -> ManagerConversationDto {
     ManagerConversationDto {
         id,
-        project_id: String::from(PROJECT_ID),
+        project_id: Some(String::from(PROJECT_ID)),
+        scratch: None,
         parent_id: None,
         inherited_block_count: 0,
         last_processed_block_id: last_block_id,

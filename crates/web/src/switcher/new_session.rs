@@ -131,8 +131,8 @@ fn ScratchLaunchButton(ctx: SwitcherCtx) -> impl IntoView {
                 type="button"
                 data-nav=""
                 class="flex-none w-full min-h-[46px] max-md:min-h-[52px] pl-2 pr-2.5 py-1.5 rounded-[9px] flex items-center gap-2.5 text-left hover:bg-hover focus-visible:bg-hover focus-visible:outline-none transition-colors cursor-pointer"
-                title="Start in a temporary folder"
-                on:click=move |_| ctx.go(SwitcherPane::ChooseHarness(LaunchTarget::Scratch), PaneEntry::Forward)
+                title="Start a headless scratch session in a temporary folder"
+                on:click=move |_| ctx.open_scratch_chat.run(())
             >
                 <ScratchTile size=TileSize::Regular />
                 <span class="flex-1 min-w-0 flex flex-col">
@@ -205,27 +205,18 @@ struct HarnessAccessGates {
 fn derive_harness_access_gates(target: &LaunchTarget) -> HarnessAccessGates {
     let access = use_context::<AccessCtx>();
     let target_project_id = match target {
-        LaunchTarget::Project(project) => Some(project.id.clone()),
-        LaunchTarget::Scratch => None,
+        LaunchTarget::Project(project) => project.id.clone(),
     };
     let vm_use = {
         let pid = target_project_id.clone();
-        Memo::new(move |_| match (&pid, access) {
-            (Some(project_id), Some(a)) => a.can_project_vm_use(project_id),
-            (None, Some(a)) => a.can_host_scratch_use(),
-            (_, None) => false,
-        })
+        Memo::new(move |_| access.is_some_and(|a| a.can_project_vm_use(&pid)))
     };
     let shell_local = {
         let pid = target_project_id.clone();
-        Memo::new(move |_| match (&pid, access) {
-            (Some(project_id), Some(a)) => a.can_project_shell_local(project_id),
-            _ => false,
-        })
+        Memo::new(move |_| access.is_some_and(|a| a.can_project_shell_local(&pid)))
     };
-    let create_worktree = Memo::new(move |_| match (&target_project_id, access) {
-        (Some(project_id), Some(a)) => a.can_project_worktrees_write(project_id),
-        _ => false,
+    let create_worktree = Memo::new(move |_| {
+        access.is_some_and(|a| a.can_project_worktrees_write(&target_project_id))
     });
     HarnessAccessGates {
         vm_use,
@@ -239,14 +230,6 @@ fn launch_target_chip(target: &LaunchTarget) -> AnyView {
         LaunchTarget::Project(project) => view! {
             {project_tile(&project.id, &project.name, TileSize::Small)}
             <span class="truncate">{project.name.clone()}</span>
-        }
-        .into_any(),
-        LaunchTarget::Scratch => view! {
-            <ScratchTile size=TileSize::Small />
-            <span class="truncate">
-                "No project "
-                <span class="font-medium text-text-muted">"· Scratch"</span>
-            </span>
         }
         .into_any(),
     }
@@ -272,7 +255,6 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoVie
             })
         }
         LaunchTarget::Project(project) => project.root_path.clone(),
-        LaunchTarget::Scratch => String::from(SCRATCH_FOLDER_NOTE),
     };
 
     view! {
@@ -302,7 +284,7 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoVie
             {match &target {
                 LaunchTarget::Project(project) => {
                     let pid = project.id.clone();
-                    Some(view! {
+                    view! {
                         <Show when=move || gates.vm_use.get()>
                             <HeadlessChatLaunchRow
                                 project_id=pid.clone()
@@ -310,9 +292,8 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: LaunchTarget) -> impl IntoVie
                                 create_worktree=create_worktree
                             />
                         </Show>
-                    })
+                    }
                 }
-                LaunchTarget::Scratch => None,
             }}
             {move || {
                 let Some(catalog) = ctx.vm_catalog.get() else {
@@ -481,7 +462,7 @@ fn harness_options(
                 },
             })
         }
-        LaunchTarget::Project(_) | LaunchTarget::Scratch => None,
+        LaunchTarget::Project(_) => None,
     };
     vm_options
         .into_iter()

@@ -234,7 +234,7 @@ fn migration_v25_upgrades_v24_db_and_enforces_check_constraints() -> Result<(), 
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(49));
+    assert_eq!(status.schema_version, SchemaVersion::new(50));
     assert!(status.foreign_keys_enabled);
     let project = store
         .get_project(&ProjectId::new("proj-v24"))?
@@ -984,7 +984,7 @@ fn move_conversation_updates_schedule_project_and_forks_do_not_copy_schedules()
     );
 
     let moved = store.move_conversation(&source_project, conv.id, &target_project)?;
-    assert_eq!(moved.conversation.project_id, target_project);
+    assert_eq!(moved.conversation.project_id, Some(target_project.clone()));
 
     let remaining_source = store.list_schedules(&ScheduleFilter {
         project_id: Some(source_project.clone()),

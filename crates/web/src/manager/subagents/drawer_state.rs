@@ -150,7 +150,8 @@ fn spawn_detail_fetch_loop(
             generation,
         };
         loop {
-            let outcome = api::fetch_subagent_detail(ctx.role, &pid, conv_id, subagent_id).await;
+            let outcome =
+                api::fetch_subagent_detail(ctx.role, Some(&pid), conv_id, subagent_id).await;
             let same_generation = signals
                 .loader_state
                 .try_get_value()

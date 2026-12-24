@@ -157,6 +157,8 @@ pub struct VmObservabilityRecord {
     pub entrypoint: Option<String>,
     pub launcher_version: Option<String>,
     pub tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<i64>,
     pub uptime_seconds: Option<u64>,
     pub health: VmHealthStatusWire,
     pub health_summary: String,

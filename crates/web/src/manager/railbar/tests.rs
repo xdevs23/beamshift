@@ -4,6 +4,8 @@ use std::collections::HashSet;
 
 use beamshift_contracts::{MAX_CONVERSATION_TITLE_CHARS, ManagerConversationDto, TitleRejection};
 
+use crate::chat_role::ChatScope;
+
 use super::chat_list::delete_confirmation_copy;
 use super::delete_flow::{
     ConfirmDeleteInput, ConfirmDeletePlan, DeleteFlowEffects, DeleteFlowState, DeleteNavigation,
@@ -11,7 +13,7 @@ use super::delete_flow::{
 };
 use super::recency::{conversation_timestamp_ms, format_chat_age_with};
 use super::rename_flow::{RenameCommit, RenameFlowState, RenameSurface, format_title_rejection};
-use super::state::hidden_ids_for_project;
+use super::state::hidden_ids_for_scope;
 use super::tree::{
     FilterMode, GuideColumn, LocalCalendarBounds, RecencyGroup, UnreadTracker, build_grouped_tree,
     classify_recency, flatten_tree_ids, pick_next_active_after_delete, visible_effective_parent,
@@ -40,7 +42,8 @@ fn chat(
 ) -> ManagerConversationDto {
     ManagerConversationDto {
         id,
-        project_id: String::from("proj-1"),
+        project_id: Some(String::from("proj-1")),
+        scratch: None,
         parent_id,
         inherited_block_count: 0,
         last_processed_block_id: id,
@@ -401,8 +404,9 @@ fn active_chat_deletion_picks_next_then_previous_then_empty_and_announces_name()
         ),
     ];
 
+    let proj_scope = ChatScope::Project(String::from("proj-1"));
     let plan_first = plan_confirm_delete(
-        "proj-1",
+        &proj_scope,
         &list,
         &HashSet::new(),
         &HashSet::new(),
@@ -414,7 +418,7 @@ fn active_chat_deletion_picks_next_then_previous_then_empty_and_announces_name()
         plan_first,
         Some(ConfirmDeletePlan {
             pending: PendingDelete {
-                project_id: String::from("proj-1"),
+                scope: proj_scope.clone(),
                 conversation_id: 20,
                 title: String::from("First chat"),
                 was_active: true,
@@ -426,7 +430,7 @@ fn active_chat_deletion_picks_next_then_previous_then_empty_and_announces_name()
 
     let only_one = vec![chat(10, None, Some("Last chat"), "Solo", NOW_MS, false)];
     let plan_last = plan_confirm_delete(
-        "proj-1",
+        &proj_scope,
         &only_one,
         &HashSet::new(),
         &HashSet::new(),
@@ -438,7 +442,7 @@ fn active_chat_deletion_picks_next_then_previous_then_empty_and_announces_name()
         plan_last,
         Some(ConfirmDeletePlan {
             pending: PendingDelete {
-                project_id: String::from("proj-1"),
+                scope: proj_scope,
                 conversation_id: 10,
                 title: String::from("Last chat"),
                 was_active: true,
@@ -458,6 +462,7 @@ fn delete_flow_state_handles_superseding_undo_timer_expiry_and_failure_restore()
         chat(10, None, Some("Gamma"), "Three", NOW_MS - 180_000, false),
     ];
     let empty = HashSet::new();
+    let proj_scope = ChatScope::Project(String::from("proj-1"));
 
     let mut flow = DeleteFlowState::default();
     flow.request_confirm(30);
@@ -468,7 +473,7 @@ fn delete_flow_state_handles_superseding_undo_timer_expiry_and_failure_restore()
     assert!(!flow.cancel_confirm());
 
     let first_delete = flow.start_pending_delete(&ConfirmDeleteInput {
-        project_id: "proj-1",
+        scope: &proj_scope,
         conversations: &list,
         hidden_ids: &empty,
         unread_ids: &empty,
@@ -501,7 +506,7 @@ fn delete_flow_state_handles_superseding_undo_timer_expiry_and_failure_restore()
     assert_eq!(flow.pending_delete, None);
 
     let redelete = flow.start_pending_delete(&ConfirmDeleteInput {
-        project_id: "proj-1",
+        scope: &proj_scope,
         conversations: &list,
         hidden_ids: &empty,
         unread_ids: &empty,
@@ -513,7 +518,7 @@ fn delete_flow_state_handles_superseding_undo_timer_expiry_and_failure_restore()
     assert_eq!(redelete.navigation, DeleteNavigation::Select(20));
 
     let superseding = flow.start_pending_delete(&ConfirmDeleteInput {
-        project_id: "proj-1",
+        scope: &proj_scope,
         conversations: &list,
         hidden_ids: &empty,
         unread_ids: &empty,
@@ -524,7 +529,7 @@ fn delete_flow_state_handles_superseding_undo_timer_expiry_and_failure_restore()
     assert_eq!(
         superseding,
         DeleteFlowEffects {
-            commit: Some((String::from("proj-1"), 30)),
+            commit: Some((proj_scope.clone(), 30)),
             navigation: DeleteNavigation::Select(10),
             timer: UndoTimerAction::Restart,
             announcement: Some(String::from("Deleted Beta. Switched to Gamma.")),
@@ -542,7 +547,7 @@ fn delete_flow_state_handles_superseding_undo_timer_expiry_and_failure_restore()
     assert_eq!(
         expiry_commit,
         DeleteFlowEffects {
-            commit: Some((String::from("proj-1"), 20)),
+            commit: Some((proj_scope.clone(), 20)),
             navigation: DeleteNavigation::Stay,
             timer: UndoTimerAction::Cancel,
             announcement: None,
@@ -553,7 +558,7 @@ fn delete_flow_state_handles_superseding_undo_timer_expiry_and_failure_restore()
 
     let in_flight = HashSet::from([20]);
     let hidden_during_commit =
-        hidden_ids_for_project("proj-1", flow.pending_delete.as_ref(), &in_flight);
+        hidden_ids_for_scope(Some(&proj_scope), flow.pending_delete.as_ref(), &in_flight);
     let while_deleting = build_grouped_tree(
         &list,
         &hidden_during_commit,
@@ -565,7 +570,7 @@ fn delete_flow_state_handles_superseding_undo_timer_expiry_and_failure_restore()
     assert_eq!(flatten_tree_ids(&while_deleting), vec![30, 10]);
 
     let after_failed_commit =
-        hidden_ids_for_project("proj-1", flow.pending_delete.as_ref(), &empty);
+        hidden_ids_for_scope(Some(&proj_scope), flow.pending_delete.as_ref(), &empty);
     let restored_after_failure = build_grouped_tree(
         &list,
         &after_failed_commit,
@@ -580,20 +585,21 @@ fn delete_flow_state_handles_superseding_undo_timer_expiry_and_failure_restore()
 #[test]
 fn unread_tracker_ignores_initial_load_marks_background_updates_and_clears_on_select() {
     let mut tracker = UnreadTracker::default();
+    let proj_scope = ChatScope::Project(String::from("proj-1"));
     let initial = vec![
         chat(1, None, Some("Active"), "Hello", NOW_MS - 60_000, false),
         chat(2, None, Some("Other"), "Working", NOW_MS - 120_000, true),
     ];
     let hidden = HashSet::new();
 
-    assert!(!tracker.observe_snapshot("proj-1", &initial, Some(1), &hidden));
+    assert!(!tracker.observe_snapshot(Some(&proj_scope), &initial, Some(1), &hidden));
     assert!(tracker.unread_ids().is_empty());
 
     let updated = vec![
         chat(1, None, Some("Active"), "Still active", NOW_MS, false),
         chat(2, None, Some("Other"), "Finished reply", NOW_MS, false),
     ];
-    assert!(tracker.observe_snapshot("proj-1", &updated, Some(1), &hidden));
+    assert!(tracker.observe_snapshot(Some(&proj_scope), &updated, Some(1), &hidden));
     assert!(!tracker.unread_ids().contains(&1));
     assert!(tracker.unread_ids().contains(&2));
 

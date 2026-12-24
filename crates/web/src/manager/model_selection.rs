@@ -7,6 +7,7 @@ use beamshift_contracts::{
 
 use super::ThreadTarget;
 use super::pickers::derive_harness_efforts;
+use crate::chat_role::ChatScope;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SnapshotSelectionPlan {
@@ -249,19 +250,19 @@ pub(super) fn plan_snapshot_selection(
     }
 }
 
-pub(super) fn snapshot_fallback_for_project<'a>(
+pub(super) fn snapshot_fallback_for_scope<'a>(
     snapshot: Option<&'a ManagerConversationResponse>,
-    project_id: &str,
+    scope: &ChatScope,
 ) -> Option<&'a ManagerConversationSettingsDto> {
     let resp = snapshot?;
     if resp
         .active_conversation
         .as_ref()
-        .is_some_and(|conv| conv.project_id != project_id)
+        .is_some_and(|conv| conv.project_id.as_deref() != scope.project_id())
         || resp
             .conversations
             .first()
-            .is_some_and(|conv| conv.project_id != project_id)
+            .is_some_and(|conv| conv.project_id.as_deref() != scope.project_id())
     {
         return None;
     }
@@ -280,8 +281,9 @@ mod tests {
 
     use super::{
         SnapshotSelectionPlan, plan_snapshot_selection, reconcile_catalog_selection,
-        resolve_new_chat_selection, snapshot_fallback_for_project,
+        resolve_new_chat_selection, snapshot_fallback_for_scope,
     };
+    use crate::chat_role::ChatScope;
     use crate::client_state::ProjectUiState;
     use crate::manager::ThreadTarget;
 
@@ -386,7 +388,8 @@ mod tests {
     ) -> ManagerConversationResponse {
         let conv = ManagerConversationDto {
             id: 1,
-            project_id: project_id.to_owned(),
+            project_id: Some(project_id.to_owned()),
+            scratch: None,
             parent_id: None,
             inherited_block_count: 0,
             last_processed_block_id: 0,
@@ -671,11 +674,17 @@ mod tests {
         );
 
         assert_eq!(
-            snapshot_fallback_for_project(Some(&snapshot), "proj-a"),
+            snapshot_fallback_for_scope(
+                Some(&snapshot),
+                &ChatScope::Project(String::from("proj-a"))
+            ),
             Some(&server_latest)
         );
         assert_eq!(
-            snapshot_fallback_for_project(Some(&snapshot), "proj-b"),
+            snapshot_fallback_for_scope(
+                Some(&snapshot),
+                &ChatScope::Project(String::from("proj-b"))
+            ),
             None
         );
         Ok(())
@@ -748,7 +757,10 @@ mod tests {
             }
         );
 
-        let fallback = snapshot_fallback_for_project(Some(&older_snapshot), "proj-a");
+        let fallback = snapshot_fallback_for_scope(
+            Some(&older_snapshot),
+            &ChatScope::Project(String::from("proj-a")),
+        );
         assert_eq!(fallback, Some(&remembered_x));
         assert_eq!(
             resolve_new_chat_selection(Some(&remembered_x), fallback, Some(&catalog), |_| None),

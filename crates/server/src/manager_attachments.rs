@@ -18,19 +18,22 @@ use crate::attachment_name::AttachmentFileName;
 use crate::staged_attachment_store::{
     ClaimedStagedBatch, MaterializedStagedBatch, OpenedPendingAttachment, PendingDeleteOutcome,
     StagedAttachment, StagedAttachmentDeleteError, StagedAttachmentMaterializeError,
-    StagedAttachmentOpenError, StagedAttachmentResolveError, StagedAttachmentStore,
-    StagedAttachmentStoreError, remove_dir_if_empty, remove_tree_sync_logged,
+    StagedAttachmentOpenError, StagedAttachmentOwner, StagedAttachmentResolveError,
+    StagedAttachmentStore, StagedAttachmentStoreError, remove_dir_if_empty,
+    remove_tree_sync_logged,
 };
 
 const PENDING_UPLOADS_SUBDIR: &str = "manager/pending-uploads";
 const MANAGER_SURFACE_SUBDIR: &str = "manager";
 const SESSIONS_SURFACE_SUBDIR: &str = "sessions";
+const SCRATCH_SURFACE_SUBDIR: &str = "scratch";
 pub const WORKSPACE_ATTACHMENTS_DIR: &str = "attachments";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StagedAttachmentSurface {
     Manager,
     Sessions,
+    Scratch,
 }
 
 impl StagedAttachmentSurface {
@@ -38,6 +41,7 @@ impl StagedAttachmentSurface {
     pub const fn for_conversation_kind(kind: ConversationKind) -> Self {
         match kind {
             ConversationKind::Coding => Self::Sessions,
+            ConversationKind::Scratch => Self::Scratch,
             ConversationKind::Manager | ConversationKind::Subagent => Self::Manager,
         }
     }
@@ -53,6 +57,7 @@ pub type ManagerAttachmentMaterializeError = StagedAttachmentMaterializeError;
 pub struct ManagerAttachmentStore {
     manager: StagedAttachmentStore,
     sessions: StagedAttachmentStore,
+    scratch: StagedAttachmentStore,
 }
 
 pub struct ClaimedBatch {
@@ -167,6 +172,7 @@ impl ManagerAttachmentStore {
         Ok(Self {
             manager: StagedAttachmentStore::open(root.join(MANAGER_SURFACE_SUBDIR))?,
             sessions: StagedAttachmentStore::open(root.join(SESSIONS_SURFACE_SUBDIR))?,
+            scratch: StagedAttachmentStore::open(root.join(SCRATCH_SURFACE_SUBDIR))?,
         })
     }
 
@@ -174,19 +180,23 @@ impl ManagerAttachmentStore {
         match surface {
             StagedAttachmentSurface::Manager => &self.manager,
             StagedAttachmentSurface::Sessions => &self.sessions,
+            StagedAttachmentSurface::Scratch => &self.scratch,
         }
     }
 
     pub async fn reconcile_startup(&self, max_age: Duration) {
         self.manager.reconcile_startup(max_age).await;
         self.sessions.reconcile_startup(max_age).await;
+        self.scratch.reconcile_startup(max_age).await;
     }
 
     pub async fn prune_expired(&self, max_age: Duration) {
         self.manager.prune_expired(max_age).await;
         self.sessions.prune_expired(max_age).await;
+        self.scratch.prune_expired(max_age).await;
     }
 
+    #[cfg(test)]
     pub async fn store(
         &self,
         surface: StagedAttachmentSurface,
@@ -194,20 +204,51 @@ impl ManagerAttachmentStore {
         name: &AttachmentFileName,
         body: Body,
     ) -> Result<StagedManagerAttachment, ManagerAttachmentStoreError> {
+        self.store_for_owner(
+            surface,
+            StagedAttachmentOwner::Project(project_id),
+            name,
+            body,
+        )
+        .await
+    }
+
+    pub async fn store_for_owner(
+        &self,
+        surface: StagedAttachmentSurface,
+        owner: StagedAttachmentOwner<'_>,
+        name: &AttachmentFileName,
+        body: Body,
+    ) -> Result<StagedManagerAttachment, ManagerAttachmentStoreError> {
         self.surface_store(surface)
-            .store(project_id, name, body)
+            .store_for_owner(owner, name, body)
             .await
     }
 
+    #[cfg(test)]
     pub async fn delete(
         &self,
         surface: StagedAttachmentSurface,
         project_id: &ProjectId,
         attachment_id: &str,
     ) -> Result<(), ManagerAttachmentDeleteError> {
+        self.delete_for_owner(
+            surface,
+            StagedAttachmentOwner::Project(project_id),
+            attachment_id,
+        )
+        .await
+    }
+
+    pub async fn delete_for_owner(
+        &self,
+        surface: StagedAttachmentSurface,
+        owner: StagedAttachmentOwner<'_>,
+        attachment_id: &str,
+    ) -> Result<(), ManagerAttachmentDeleteError> {
         match self
             .surface_store(surface)
-            .delete_pending(project_id, attachment_id)
+            .delete_pending_for_owner(owner, attachment_id)
             .await?
         {
             PendingDeleteOutcome::Deleted
@@ -222,14 +263,28 @@ impl ManagerAttachmentStore {
         self.sessions.delete_project_pending(project_id).await;
     }
 
+    #[cfg(test)]
     pub fn open_pending(
         &self,
         surface: StagedAttachmentSurface,
         project_id: &ProjectId,
         attachment_id: &str,
     ) -> Result<OpenedPendingAttachment, ManagerAttachmentResolveError> {
+        self.open_pending_for_owner(
+            surface,
+            StagedAttachmentOwner::Project(project_id),
+            attachment_id,
+        )
+    }
+
+    pub fn open_pending_for_owner(
+        &self,
+        surface: StagedAttachmentSurface,
+        owner: StagedAttachmentOwner<'_>,
+        attachment_id: &str,
+    ) -> Result<OpenedPendingAttachment, ManagerAttachmentResolveError> {
         self.surface_store(surface)
-            .open_pending(project_id, attachment_id)
+            .open_pending_for_owner(owner, attachment_id)
     }
 
     #[must_use]
@@ -239,23 +294,52 @@ impl ManagerAttachmentStore {
         project_id: &ProjectId,
         attachment_id: &str,
     ) -> Option<StagedManagerAttachment> {
-        self.surface_store(surface)
-            .inspect_pending(project_id, attachment_id)
+        self.inspect_pending_for_owner(
+            surface,
+            StagedAttachmentOwner::Project(project_id),
+            attachment_id,
+        )
     }
 
+    #[must_use]
+    pub fn inspect_pending_for_owner(
+        &self,
+        surface: StagedAttachmentSurface,
+        owner: StagedAttachmentOwner<'_>,
+        attachment_id: &str,
+    ) -> Option<StagedManagerAttachment> {
+        self.surface_store(surface)
+            .inspect_pending_for_owner(owner, attachment_id)
+    }
+
+    #[cfg(test)]
     pub fn claim_batch(
         &self,
         surface: StagedAttachmentSurface,
         project_id: &ProjectId,
         attachment_ids: &[String],
     ) -> Result<ClaimedBatch, ManagerAttachmentResolveError> {
+        self.claim_batch_for_owner(
+            surface,
+            StagedAttachmentOwner::Project(project_id),
+            attachment_ids,
+        )
+    }
+
+    pub fn claim_batch_for_owner(
+        &self,
+        surface: StagedAttachmentSurface,
+        owner: StagedAttachmentOwner<'_>,
+        attachment_ids: &[String],
+    ) -> Result<ClaimedBatch, ManagerAttachmentResolveError> {
         Ok(ClaimedBatch {
             batch: self
                 .surface_store(surface)
-                .claim_batch(project_id, attachment_ids)?,
+                .claim_batch_for_owner(owner, attachment_ids)?,
         })
     }
 
+    #[cfg(test)]
     pub fn restage_from_workspace(
         &self,
         surface: StagedAttachmentSurface,
@@ -263,8 +347,24 @@ impl ManagerAttachmentStore {
         workspace_dir: &Path,
         attachment: &StoredAttachment,
     ) -> Result<StagedManagerAttachment, ManagerAttachmentRestageError> {
-        let project_uuid = Uuid::parse_str(project_id.as_str())
-            .map_err(|_| ManagerAttachmentRestageError::InvalidProjectId)?;
+        self.restage_from_workspace_for_owner(
+            surface,
+            StagedAttachmentOwner::Project(project_id),
+            workspace_dir,
+            attachment,
+        )
+    }
+
+    pub fn restage_from_workspace_for_owner(
+        &self,
+        surface: StagedAttachmentSurface,
+        owner: StagedAttachmentOwner<'_>,
+        workspace_dir: &Path,
+        attachment: &StoredAttachment,
+    ) -> Result<StagedManagerAttachment, ManagerAttachmentRestageError> {
+        let project_uuid = owner
+            .bucket_uuid()
+            .ok_or(ManagerAttachmentRestageError::InvalidProjectId)?;
         let workspace =
             ConfinedDir::open_nofollow(workspace_dir).map_err(|source| match source {
                 ConfinedPathError::NotFound => ManagerAttachmentRestageError::NotFound,

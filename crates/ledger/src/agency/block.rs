@@ -195,7 +195,7 @@ mod tests {
     fn make_conversation(last_processed_block_id: i64) -> Conversation {
         Conversation {
             id: ConversationId::new(1),
-            project_id: ProjectId::new("proj-test"),
+            project_id: Some(ProjectId::new("proj-test")),
             kind: ConversationKind::Manager,
             worktree_id: None,
             parent_id: None,

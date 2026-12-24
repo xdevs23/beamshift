@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::ProjectRecord;
+use beamshift_contracts::{ProjectRecord, ScratchSummary};
 use leptos::prelude::*;
 
 use crate::access::AccessCtx;
@@ -8,7 +8,10 @@ use crate::host_commands::HostCommandsCtx;
 use crate::icons::{
     IconChevronRight, IconFolder, IconMessageSquare, IconPlus, IconSearch, IconTerminal,
 };
-use crate::manager::{CodingSessionChatView, CodingSessionViewProps, ManagerChatView};
+use crate::manager::{
+    CodingSessionChatView, CodingSessionViewProps, ManagerChatView, ScratchSessionChatView,
+    ScratchSessionViewProps,
+};
 use crate::project_display::{ProjectSubtitleRow, project_hover_title, project_subtitle};
 use crate::styles::{BTN, BTN_PRIMARY, ROW_BTN, STAGE_CARD, STAGE_ICON_BOX};
 use crate::supervision::SupervisionView;
@@ -304,6 +307,37 @@ pub fn SessionsChatStage(
                 session_props=session_props
             />
         </ProjectGatedStage>
+    }
+}
+
+#[component]
+pub fn ScratchChatStage(
+    url_state: ReadSignal<UrlState>,
+    ledger_rev: ReadSignal<u64>,
+    catalog_rev: ReadSignal<u64>,
+    set_url_state: WriteSignal<UrlState>,
+    show_toast: Callback<(String, bool)>,
+    voice_model: VoiceModelStatus,
+    on_backdrop_click: Callback<()>,
+    on_active_scratch_change: Callback<Option<ScratchSummary>>,
+) -> impl IntoView {
+    view! {
+        <main
+            class="fixed top-0 left-0 right-0 bottom-[var(--kb-inset,0px)] z-[1] flex flex-col overflow-hidden"
+            on:click=move |_| on_backdrop_click.run(())
+        >
+            <ScratchSessionChatView
+                ledger_rev=ledger_rev
+                catalog_rev=catalog_rev
+                set_url_state=set_url_state
+                show_toast=show_toast
+                voice_model=voice_model
+                scratch_props=ScratchSessionViewProps {
+                    url_state,
+                    on_active_scratch_change,
+                }
+            />
+        </main>
     }
 }
 

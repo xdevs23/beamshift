@@ -33,9 +33,9 @@ use crate::routes::ServerContext;
 
 use super::{
     ActiveConversationState, LiveStateInputs, ManagerApiError, ProjectConversationsQuery,
-    ProjectMetadataQuery, assemble_conversation_live_state, build_project_conversation_dtos,
-    ensure_project_exists, load_project_conversation_by_kind,
-    resolve_project_settings_and_commands, run_storage,
+    ProjectMetadataQuery, assemble_conversation_live_state, build_scoped_conversation_dtos,
+    ensure_scope_exists, load_scoped_conversation_by_kind, resolve_scoped_settings_and_commands,
+    run_storage,
 };
 
 pub(super) const DEFAULT_PAGE_TARGET_TURNS: usize = 20;
@@ -96,6 +96,14 @@ where
         .route(
             "/api/projects/{id}/sessions/conversations/{conv_id}/tail",
             get(get_session_conversation_tail),
+        )
+        .route(
+            "/api/scratch/conversations/{conv_id}/blocks",
+            get(get_scratch_conversation_blocks),
+        )
+        .route(
+            "/api/scratch/conversations/{conv_id}/tail",
+            get(get_scratch_conversation_tail),
         )
 }
 
@@ -430,7 +438,7 @@ fn load_incremental_tail_dtos(
 }
 
 pub(crate) struct ConversationTailRequest {
-    pub project_id: ProjectId,
+    pub project_id: Option<ProjectId>,
     pub kind: ConversationKind,
     pub conv_id: ConversationId,
     pub after_block_id: Option<BlockId>,
@@ -449,7 +457,7 @@ async fn get_conversation_blocks(
     let response = load_conversation_blocks_for_kind(
         &state.store,
         &state.harnesses,
-        pid,
+        Some(pid),
         ConversationKind::Manager,
         ConversationId::new(raw_conv_id),
         BlockId::new(query.before_block_id),
@@ -472,8 +480,30 @@ async fn get_session_conversation_blocks(
     let response = load_conversation_blocks_for_kind(
         &state.store,
         &state.harnesses,
-        pid,
+        Some(pid),
         ConversationKind::Coding,
+        ConversationId::new(raw_conv_id),
+        BlockId::new(query.before_block_id),
+        query.limit,
+    )
+    .await?;
+    Ok(Json(response))
+}
+
+async fn get_scratch_conversation_blocks(
+    session: AuthenticatedSession,
+    State(state): State<PaginationApiState>,
+    Path(raw_conv_id): Path<i64>,
+    Query(query): Query<ConversationBlocksQuery>,
+) -> Result<Json<ManagerBlocksPageResponse>, ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    let response = load_conversation_blocks_for_kind(
+        &state.store,
+        &state.harnesses,
+        None,
+        ConversationKind::Scratch,
         ConversationId::new(raw_conv_id),
         BlockId::new(query.before_block_id),
         query.limit,
@@ -495,7 +525,7 @@ async fn get_conversation_tail(
     let response = load_conversation_tail_for_kind(
         &state,
         ConversationTailRequest {
-            project_id: pid,
+            project_id: Some(pid),
             kind: ConversationKind::Manager,
             conv_id: ConversationId::new(raw_conv_id),
             after_block_id: query.after_block_id.map(BlockId::new),
@@ -518,8 +548,30 @@ async fn get_session_conversation_tail(
     let response = load_conversation_tail_for_kind(
         &state,
         ConversationTailRequest {
-            project_id: pid,
+            project_id: Some(pid),
             kind: ConversationKind::Coding,
+            conv_id: ConversationId::new(raw_conv_id),
+            after_block_id: query.after_block_id.map(BlockId::new),
+        },
+    )
+    .await?;
+    Ok(Json(response))
+}
+
+async fn get_scratch_conversation_tail(
+    session: AuthenticatedSession,
+    State(state): State<PaginationApiState>,
+    Path(raw_conv_id): Path<i64>,
+    Query(query): Query<ConversationTailQuery>,
+) -> Result<Json<ManagerBlocksTailResponse>, ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    let response = load_conversation_tail_for_kind(
+        &state,
+        ConversationTailRequest {
+            project_id: None,
+            kind: ConversationKind::Scratch,
             conv_id: ConversationId::new(raw_conv_id),
             after_block_id: query.after_block_id.map(BlockId::new),
         },
@@ -531,7 +583,7 @@ async fn get_session_conversation_tail(
 pub(crate) async fn load_conversation_blocks_for_kind(
     store: &Arc<SqliteStore>,
     harnesses: &Arc<HarnessPolicy>,
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     kind: ConversationKind,
     conv_id: ConversationId,
     before_block_id: BlockId,
@@ -539,8 +591,8 @@ pub(crate) async fn load_conversation_blocks_for_kind(
 ) -> Result<ManagerBlocksPageResponse, ManagerApiError> {
     let harnesses = Arc::clone(harnesses);
     run_storage(store, move |store| {
-        ensure_project_exists(store, &project_id)?;
-        let conv = load_project_conversation_by_kind(store, &project_id, kind, conv_id)?;
+        ensure_scope_exists(store, project_id.as_ref())?;
+        let conv = load_scoped_conversation_by_kind(store, project_id.as_ref(), kind, conv_id)?;
         let catalog_models =
             load_display_catalog_models(store).map_err(|err| ManagerApiError::from_store(&err))?;
         let mcp_schema_prefixes: Vec<String> = harnesses
@@ -644,10 +696,10 @@ fn load_conversation_tail_sync(
     harnesses: &HarnessPolicy,
     request: &ConversationTailRequest,
 ) -> Result<ManagerBlocksTailResponse, ManagerApiError> {
-    ensure_project_exists(store, &request.project_id)?;
-    let conv = load_project_conversation_by_kind(
+    ensure_scope_exists(store, request.project_id.as_ref())?;
+    let conv = load_scoped_conversation_by_kind(
         store,
-        &request.project_id,
+        request.project_id.as_ref(),
         request.kind,
         request.conv_id,
     )?;
@@ -674,7 +726,7 @@ fn load_conversation_tail_sync(
         store,
         manager_runner,
         LiveStateInputs {
-            project_id: &request.project_id,
+            project_id: request.project_id.as_ref(),
             conv: &read.conv,
             raw_tails: read.raw_tails,
             latest_config: read.latest_config,
@@ -683,23 +735,23 @@ fn load_conversation_tail_sync(
             mcp_schema_prefixes: &prefix_refs,
         },
     )?;
-    let (latest_project_settings, available_commands) = resolve_project_settings_and_commands(
+    let (latest_project_settings, available_commands) = resolve_scoped_settings_and_commands(
         store,
         manager_runner,
         harnesses,
         &ProjectMetadataQuery {
-            project_id: &request.project_id,
+            project_id: request.project_id.as_ref(),
             kind: request.kind,
             active_id: Some(read.conv.id),
             active_settings: live.settings.as_ref(),
         },
     )?;
-    let (conversations, active_conversation) = build_project_conversation_dtos(
+    let (conversations, active_conversation) = build_scoped_conversation_dtos(
         store,
         manager_runner,
         harnesses,
         &ProjectConversationsQuery {
-            project_id: &request.project_id,
+            project_id: request.project_id.as_ref(),
             kind: request.kind,
             active_id: Some(read.conv.id),
             active_is_busy: live.is_running || live.has_background_work,
@@ -876,7 +928,7 @@ mod tests {
         Ok(load_conversation_tail_for_kind(
             &state,
             ConversationTailRequest {
-                project_id: project_id.clone(),
+                project_id: Some(project_id.clone()),
                 kind: ConversationKind::Manager,
                 conv_id,
                 after_block_id: after,
@@ -954,7 +1006,7 @@ mod tests {
             let older = load_conversation_blocks_for_kind(
                 &fixture.store,
                 &fixture.harnesses,
-                project_id.clone(),
+                Some(project_id.clone()),
                 ConversationKind::Manager,
                 conv_id,
                 BlockId::new(before),
@@ -1072,7 +1124,7 @@ mod tests {
         let older = load_conversation_blocks_for_kind(
             &fixture.store,
             &fixture.harnesses,
-            project_id.clone(),
+            Some(project_id.clone()),
             ConversationKind::Manager,
             conv.id,
             BlockId::new(expected_turn_start_id),
@@ -1121,7 +1173,7 @@ mod tests {
         let older = load_conversation_blocks_for_kind(
             &fixture.store,
             &fixture.harnesses,
-            project_id.clone(),
+            Some(project_id.clone()),
             ConversationKind::Manager,
             conv_id,
             BlockId::new(before),

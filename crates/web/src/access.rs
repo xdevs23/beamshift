@@ -554,7 +554,7 @@ impl ResolvedAccess {
 
     #[must_use]
     pub fn can_read_headless_sessions(&self) -> bool {
-        self.can_any_project(&["project", "vm"], "read")
+        self.can_any_project(&["project", "vm"], "read") || self.can_host_scratch_use()
     }
 
     #[must_use]
@@ -634,7 +634,7 @@ impl ResolvedAccess {
                     changed = true;
                 }
             }
-            WorkspaceTarget::Scratch { .. } => {
+            WorkspaceTarget::Scratch { .. } | WorkspaceTarget::ScratchChat { .. } => {
                 if !self.can_host_scratch_use() {
                     if self.can_host_dashboard_read() {
                         next.switch_project(None);

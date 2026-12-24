@@ -31,14 +31,12 @@ use new_session::{ChooseHarnessPane, ChooseProjectPane};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchTarget {
     Project(ProjectRecord),
-    Scratch,
 }
 
 impl LaunchTarget {
     fn owner(&self) -> SessionOwner {
         match self {
             Self::Project(project) => SessionOwner::Project(project.id.clone()),
-            Self::Scratch => SessionOwner::Scratch,
         }
     }
 }
@@ -96,6 +94,7 @@ pub struct SwitcherCtx {
     pub select_project: Callback<String>,
     pub select_session: Callback<SessionEntry>,
     pub open_session: Callback<SessionRequest>,
+    pub open_scratch_chat: Callback<()>,
     pub add_project: Callback<()>,
     pub edit_project: Callback<ProjectRecord>,
 }
@@ -168,6 +167,7 @@ pub(crate) fn active_session_target_for_view(
     } else if url_state.is_headless_chat_mode() {
         url_state
             .sessions_chat_conversation_id()
+            .or_else(|| url_state.scratch_chat_conversation_id())
             .map(SessionTarget::Headless)
     } else {
         None
@@ -390,6 +390,18 @@ mod tests {
             &other_headless
         ));
         assert!(!is_active_session_target(chat_active.as_ref(), &tab_entry));
+
+        let scratch_chat_url = UrlState::parse_path("/scratch/chat/42");
+        let scratch_chat_active =
+            active_session_target_for_view(&scratch_chat_url, Some(String::from("tab-1")));
+        assert!(is_active_session_target(
+            scratch_chat_active.as_ref(),
+            &headless_entry
+        ));
+        assert!(!is_active_session_target(
+            scratch_chat_active.as_ref(),
+            &tab_entry
+        ));
 
         for stage in [Stage::Manager, Stage::Board, Stage::Supervision] {
             let mut stage_url = UrlState::parse_path("/p/proj-a");

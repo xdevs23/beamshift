@@ -340,6 +340,7 @@ pub struct VmAssembleInputs<'a> {
     pub projects: &'a [Project],
     pub worktrees: &'a [ProjectWorktree],
     pub tabs: &'a [TabMeta],
+    pub vm_conversations: &'a HashMap<String, i64>,
     pub mcp_auth: &'a McpTokenBroker,
 }
 
@@ -372,6 +373,7 @@ pub fn assemble_vm_records(
         worktrees: inputs.worktrees,
         project_by_id: &project_by_id,
         tabs: inputs.tabs,
+        vm_conversations: inputs.vm_conversations,
         mcp_auth: inputs.mcp_auth,
     };
 
@@ -391,6 +393,7 @@ struct VmAssembleContext<'a> {
     worktrees: &'a [ProjectWorktree],
     project_by_id: &'a HashMap<&'a str, &'a Project>,
     tabs: &'a [TabMeta],
+    vm_conversations: &'a HashMap<String, i64>,
     mcp_auth: &'a McpTokenBroker,
 }
 
@@ -438,6 +441,8 @@ fn build_vm_record(
     let (health, health_summary) = classify_health(&record, &raw_host, &probe, &subsystems);
     let guest = GuestMemoryFields::from_probe(probe);
 
+    let conversation_id = ctx.vm_conversations.get(&record.id).copied();
+
     VmObservabilityRecord {
         id: record.id,
         pid: record.pid,
@@ -448,6 +453,7 @@ fn build_vm_record(
         entrypoint,
         launcher_version,
         tab_id: matching_tab.map(|tab| tab.id.as_str().to_owned()),
+        conversation_id,
         uptime_seconds,
         health,
         health_summary,

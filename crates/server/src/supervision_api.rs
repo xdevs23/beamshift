@@ -25,6 +25,7 @@ use crate::headless_sessions_api::ConversationMetadataLoader;
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::ManagedVmSnapshot;
 use crate::routes::ServerContext;
+use crate::scratch;
 use crate::subagent_api::derive_running_subagent_activity;
 
 type SupervisionHttpResponse = ([(HeaderName, HeaderValue); 1], Json<SupervisionResponse>);
@@ -122,7 +123,7 @@ fn select_eligible_conversations(
             continue;
         }
         let mut subagents = running_by_parent.remove(&conv.id).unwrap_or_default();
-        subagents.retain(|run| run.project_id == conv.project_id);
+        subagents.retain(|run| conv.project_id.as_ref() == Some(&run.project_id));
         let is_eligible = vm_snapshots.contains_key(&conv.id)
             || manager_runner.is_busy(conv.id)
             || !subagents.is_empty();
@@ -156,10 +157,24 @@ fn build_agent_dtos(
             continue;
         };
         let meta = metadata_loader.load(&conv, vm_snapshots.get(&conv.id))?;
-        let project_name = project_names
-            .get(&conv.project_id)
-            .cloned()
-            .unwrap_or_else(|| conv.project_id.as_str().to_owned());
+        let scratch_summary = if conv.kind == ConversationKind::Scratch {
+            store
+                .get_scratch_session(conv.id)
+                .map_err(ApiError::from_store)?
+                .as_ref()
+                .and_then(scratch::summarize_scratch_session)
+        } else {
+            None
+        };
+        let project_name = match conv.project_id.as_ref() {
+            Some(project_id) => project_names
+                .get(project_id)
+                .cloned()
+                .unwrap_or_else(|| project_id.as_str().to_owned()),
+            None => scratch_summary
+                .as_ref()
+                .map_or_else(|| String::from("Scratch"), |item| item.name.clone()),
+        };
 
         let ordered_subagents = order_running_subagents(raw_subagents);
         let mut running_subagents = Vec::with_capacity(ordered_subagents.len());
@@ -184,8 +199,9 @@ fn build_agent_dtos(
 
         agents.push(SupervisionAgentDto {
             conversation_id: conv.id.as_i64(),
-            project_id: conv.project_id.into_inner(),
+            project_id: conv.project_id.map(ProjectId::into_inner),
             project_name,
+            scratch: scratch_summary,
             kind,
             title: meta.title,
             harness: meta.harness,
@@ -269,14 +285,17 @@ fn order_running_subagents(runs: Vec<SubagentRun>) -> Vec<(SubagentRun, u32)> {
 }
 
 fn conversation_permitted(conv: &Conversation, permissions: &EffectiveRolePermissions) -> bool {
-    match conv.kind {
-        ConversationKind::Manager => {
-            permissions.allows_project(Permission::ProjectManagerRead, &conv.project_id)
+    match (conv.kind, conv.project_id.as_ref()) {
+        (ConversationKind::Manager, Some(project_id)) => {
+            permissions.allows_project(Permission::ProjectManagerRead, project_id)
         }
-        ConversationKind::Coding => {
-            permissions.allows_project(Permission::ProjectVmRead, &conv.project_id)
+        (ConversationKind::Coding, Some(project_id)) => {
+            permissions.allows_project(Permission::ProjectVmRead, project_id)
         }
-        ConversationKind::Subagent => false,
+        (ConversationKind::Scratch, None) => {
+            permissions.allows_untargeted(Permission::HostScratchUse)
+        }
+        _ => false,
     }
 }
 
@@ -284,6 +303,7 @@ const fn kind_to_wire(kind: ConversationKind) -> Option<SupervisionAgentKindWire
     match kind {
         ConversationKind::Manager => Some(SupervisionAgentKindWire::Manager),
         ConversationKind::Coding => Some(SupervisionAgentKindWire::Coding),
+        ConversationKind::Scratch => Some(SupervisionAgentKindWire::Scratch),
         ConversationKind::Subagent => None,
     }
 }
@@ -974,6 +994,95 @@ mod tests {
 
         assert_eq!(response.agents[2].conversation_id, idle_newer.id.as_i64());
         assert_eq!(response.agents[3].conversation_id, idle_older.id.as_i64());
+
+        fixture.shutdown_context().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_supervision_gates_scratch_agents_on_host_scratch_use() -> Result<(), ApiTestError>
+    {
+        let (fixture, defer_signal) = StopVmRouteFixture::new("bs-sup-scratch").await?;
+        drop(defer_signal);
+        let project_id = create_project(&fixture, "proj-sup", "Supervision App")?;
+        let manager_conv = create_configured_conversation(
+            &fixture,
+            &project_id,
+            ConversationKind::Manager,
+            None,
+            "claude",
+            "claude-opus-4-6",
+            Some("Project PM"),
+        )?;
+        insert_tracked_vm_with_id(
+            &fixture.context.manager_vms,
+            manager_conv.id,
+            VmId::parse("vm-sup-pm")?,
+            false,
+        )
+        .await;
+
+        let scratch_dir = fixture.dir.path.join("scratch-sup");
+        fs::create_dir_all(&scratch_dir)?;
+        let (scratch_conv, _) = fixture.context.store.create_scratch_conversation(
+            "scratch-sup-1",
+            &scratch_dir.to_string_lossy(),
+            &[NewBlock::hidden(BlockPayload::ConversationConfig {
+                harness: String::from("pi"),
+                model: String::from("pi-fast"),
+                reasoning_effort: ReasoningEffort::Medium,
+            })],
+        )?;
+        insert_tracked_vm_with_id(
+            &fixture.context.manager_vms,
+            scratch_conv.id,
+            VmId::parse("vm-sup-scratch")?,
+            false,
+        )
+        .await;
+
+        let project_only = session_with_grants(
+            &fixture,
+            "sup-manager-only",
+            &[(
+                Permission::ProjectManagerRead,
+                PermissionScope::Project(project_id.clone()),
+            )],
+        )?;
+        let project_only_resp = call_supervision(project_only, &fixture).await?;
+        assert_eq!(project_only_resp.agents.len(), 1);
+        assert_eq!(
+            project_only_resp.agents[0].conversation_id,
+            manager_conv.id.as_i64()
+        );
+        assert_eq!(
+            project_only_resp.agents[0].kind,
+            SupervisionAgentKindWire::Manager
+        );
+
+        let scratch_only = session_with_grants(
+            &fixture,
+            "sup-scratch-only",
+            &[(Permission::HostScratchUse, PermissionScope::Global)],
+        )?;
+        let scratch_only_resp = call_supervision(scratch_only, &fixture).await?;
+        assert_eq!(scratch_only_resp.agents.len(), 1);
+        let scratch_agent = &scratch_only_resp.agents[0];
+        assert_eq!(scratch_agent.conversation_id, scratch_conv.id.as_i64());
+        assert_eq!(scratch_agent.kind, SupervisionAgentKindWire::Scratch);
+        assert_eq!(scratch_agent.project_id, None);
+        assert_eq!(scratch_agent.project_name, "scratch-sup-1");
+        assert_eq!(
+            scratch_agent
+                .scratch
+                .as_ref()
+                .map(|summary| summary.name.as_str()),
+            Some("scratch-sup-1")
+        );
+
+        let owner = owner_session(&fixture.context.store)?;
+        let owner_resp = call_supervision(owner, &fixture).await?;
+        assert_eq!(owner_resp.agents.len(), 2);
 
         fixture.shutdown_context().await;
         Ok(())

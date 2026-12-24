@@ -13,6 +13,7 @@ use crate::chat_role::ChatSurfaceRole;
 use crate::url_state::{Stage, UrlState};
 
 const PROJECT_UI_KEY_PREFIX: &str = "beamshift:project-ui:";
+const SCRATCH_UI_KEY: &str = "beamshift:scratch-ui";
 const MANAGER_MODEL_PREFS_KEY: &str = "beamshift:manager-model-prefs";
 const MANAGER_RAIL_MODE_KEY: &str = "beamshift:manager-rail-mode";
 const MAX_RECENT_MODELS: usize = 5;
@@ -314,6 +315,7 @@ impl ProjectUiState {
         let (new_chat, conversation_id) = match role {
             ChatSurfaceRole::Manager => (self.manager_new_chat, self.manager_conversation_id),
             ChatSurfaceRole::CodingSession => (self.session_new_chat, self.session_conversation_id),
+            ChatSurfaceRole::ScratchSession => (false, None),
         };
         if new_chat {
             PersistedManagerTarget::NewChat
@@ -328,6 +330,7 @@ impl ProjectUiState {
         match role {
             ChatSurfaceRole::Manager => self.manager_conversation_id,
             ChatSurfaceRole::CodingSession => self.session_conversation_id,
+            ChatSurfaceRole::ScratchSession => None,
         }
     }
 
@@ -345,6 +348,7 @@ impl ProjectUiState {
                 self.session_conversation_id = conversation_id;
                 self.session_new_chat = false;
             }
+            ChatSurfaceRole::ScratchSession => {}
         }
     }
 
@@ -358,6 +362,7 @@ impl ProjectUiState {
                 self.session_conversation_id = None;
                 self.session_new_chat = true;
             }
+            ChatSurfaceRole::ScratchSession => {}
         }
     }
 
@@ -368,6 +373,7 @@ impl ProjectUiState {
         match role {
             ChatSurfaceRole::Manager => self.manager_selection.as_ref(),
             ChatSurfaceRole::CodingSession => self.session_selection.as_ref(),
+            ChatSurfaceRole::ScratchSession => None,
         }
     }
 
@@ -382,6 +388,7 @@ impl ProjectUiState {
         match role {
             ChatSurfaceRole::Manager => self.manager_selection = Some(selection),
             ChatSurfaceRole::CodingSession => self.session_selection = Some(selection),
+            ChatSurfaceRole::ScratchSession => {}
         }
     }
 
@@ -545,10 +552,91 @@ pub fn setup_project_ui_tracking(
     });
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchUiState {
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    conversation_id: Option<i64>,
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    new_chat: bool,
+    #[serde(default, deserialize_with = "default_when_malformed")]
+    selection: Option<ManagerConversationSettingsDto>,
+}
+
+impl ScratchUiState {
+    #[must_use]
+    pub fn load() -> Self {
+        local_storage()
+            .and_then(|storage| storage.get_item(SCRATCH_UI_KEY).ok().flatten())
+            .map_or_else(Self::default, |raw| {
+                serde_json::from_str(&raw).unwrap_or_else(|error| {
+                    leptos::logging::warn!("discarding unreadable scratch UI state: {error}");
+                    Self::default()
+                })
+            })
+    }
+
+    pub fn update<R>(change: impl FnOnce(&mut Self) -> R) -> R {
+        let mut state = Self::load();
+        let before = state.clone();
+        let result = change(&mut state);
+        if state != before {
+            state.save();
+        }
+        result
+    }
+
+    #[must_use]
+    pub const fn target(&self) -> PersistedManagerTarget {
+        if self.new_chat {
+            PersistedManagerTarget::NewChat
+        } else if let Some(cid) = self.conversation_id {
+            PersistedManagerTarget::Selected(cid)
+        } else {
+            PersistedManagerTarget::Latest
+        }
+    }
+
+    pub const fn set_conversation_id(&mut self, conversation_id: Option<i64>) {
+        self.conversation_id = conversation_id;
+        self.new_chat = false;
+    }
+
+    pub const fn set_new_chat(&mut self) {
+        self.conversation_id = None;
+        self.new_chat = true;
+    }
+
+    #[must_use]
+    pub const fn selection(&self) -> Option<&ManagerConversationSettingsDto> {
+        self.selection.as_ref()
+    }
+
+    pub fn set_selection(&mut self, selection: ManagerConversationSettingsDto) {
+        if selection.model.trim().is_empty() {
+            return;
+        }
+        self.selection = Some(selection);
+    }
+
+    fn save(&self) {
+        let Some(storage) = local_storage() else {
+            return;
+        };
+        match serde_json::to_string(self) {
+            Ok(encoded) => {
+                if let Err(error) = storage.set_item(SCRATCH_UI_KEY, &encoded) {
+                    leptos::logging::warn!("could not store scratch UI state: {error:?}");
+                }
+            }
+            Err(error) => leptos::logging::warn!("could not encode scratch UI state: {error}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChatDraftKey {
     pub role: ChatSurfaceRole,
-    pub project_id: String,
+    pub project_id: Option<String>,
     pub conversation_id: Option<i64>,
 }
 
@@ -556,12 +644,12 @@ impl ChatDraftKey {
     #[must_use]
     pub fn new(
         role: ChatSurfaceRole,
-        project_id: impl Into<String>,
+        project_id: Option<&str>,
         conversation_id: Option<i64>,
     ) -> Self {
         Self {
             role,
-            project_id: project_id.into(),
+            project_id: project_id.map(str::to_owned),
             conversation_id,
         }
     }
@@ -569,7 +657,8 @@ impl ChatDraftKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedStagedAttachment {
-    pub scope_id: String,
+    #[serde(default)]
+    pub scope_id: Option<String>,
     pub server_id: String,
     pub file_name: String,
     pub server_name: String,
@@ -580,7 +669,7 @@ pub struct PersistedStagedAttachment {
 impl PersistedStagedAttachment {
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        !self.scope_id.is_empty() && !self.server_id.is_empty()
+        !self.server_id.is_empty()
     }
 }
 

@@ -31,7 +31,7 @@ use beamshift_contracts::{
     SlashCommandDescriptor,
 };
 use beamshift_core::attachment::StoredAttachment;
-use beamshift_core::change::{ChangeSignal, ChangeTopic};
+use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::imported_terminal_session::{
     ImportedTerminalSessionRecord, ImportedTerminalSessionStore,
 };
@@ -45,7 +45,7 @@ use beamshift_core::manager_session::{
     HarnessSessionId, ManagerSessionRecord, ManagerSessionStore, TurnId, TurnReplayCursor,
 };
 use beamshift_core::model_curation::ModelCurationConfig;
-use beamshift_core::project::{ProjectId, ProjectStore};
+use beamshift_core::project::ProjectStore;
 use beamshift_core::subagent::SubagentStore;
 use beamshift_harness::COMPACT_COMMAND_NAME;
 use beamshift_ledger::agency::{
@@ -112,7 +112,7 @@ impl TurnActivityState {
 
 struct ActiveTurnHandle {
     turn_id: TurnId,
-    project_id: Option<ProjectId>,
+    change_scope: Option<ChangeScope>,
     harness: Option<HarnessId>,
     active_config: Option<ConversationConfig>,
     turn_start_block_id: Option<BlockId>,
@@ -701,14 +701,14 @@ impl ManagerRunner {
         })
         .await;
         match recovered {
-            Ok(Ok(projects)) if !projects.is_empty() => {
+            Ok(Ok(scopes)) if !scopes.is_empty() => {
                 info!(
-                    count = projects.len(),
+                    count = scopes.len(),
                     "recovered interrupted manager conversations on startup"
                 );
-                for project_id in projects {
+                for scope in scopes {
                     self.bus
-                        .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+                        .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
                 }
             }
             Ok(Ok(_)) => {}
@@ -1572,15 +1572,18 @@ impl ManagerRunner {
         }
     }
 
-    async fn lookup_conversation_project_id(&self, conv_id: ConversationId) -> Option<ProjectId> {
+    async fn lookup_conversation_change_scope(
+        &self,
+        conv_id: ConversationId,
+    ) -> Option<ChangeScope> {
         let store = Arc::clone(&self.store);
-        match task::spawn_blocking(move || store.conversation_project_id(conv_id)).await {
-            Ok(Ok(project_id)) => project_id,
+        match task::spawn_blocking(move || store.conversation_change_scope(conv_id)).await {
+            Ok(Ok(scope)) => scope,
             Ok(Err(err)) => {
                 warn!(
                     conversation_id = conv_id.as_i64(),
                     %err,
-                    "failed to look up conversation project_id"
+                    "failed to look up conversation change scope"
                 );
                 None
             }
@@ -1588,7 +1591,7 @@ impl ManagerRunner {
                 warn!(
                     conversation_id = conv_id.as_i64(),
                     %err,
-                    "conversation project_id lookup task failed"
+                    "conversation change scope lookup task failed"
                 );
                 None
             }
@@ -1596,7 +1599,7 @@ impl ManagerRunner {
     }
 
     async fn register_active_turn(&self, conv_id: ConversationId) -> ScheduledTurn {
-        let project_id = self.lookup_conversation_project_id(conv_id).await;
+        let change_scope = self.lookup_conversation_change_scope(conv_id).await;
         let turn_id = TurnId::new(Uuid::new_v4().to_string());
         let turn_cancel = CancellationToken::new();
         let (done_tx, done_rx) = watch::channel(false);
@@ -1608,7 +1611,7 @@ impl ManagerRunner {
                     conv_id,
                     ActiveTurnHandle {
                         turn_id: turn_id.clone(),
-                        project_id: project_id.clone(),
+                        change_scope: change_scope.clone(),
                         harness: None,
                         active_config: None,
                         turn_start_block_id: None,
@@ -1634,9 +1637,9 @@ impl ManagerRunner {
                 );
             }
         }
-        if let Some(project_id) = project_id {
+        if let Some(scope) = change_scope {
             self.bus
-                .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+                .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
         }
         ScheduledTurn {
             guard: ActiveTurnGuard {
@@ -1659,7 +1662,7 @@ impl ManagerRunner {
         harness: HarnessId,
         peer_id: Uuid,
     ) -> ScheduledTurn {
-        let project_id = self.lookup_conversation_project_id(conv_id).await;
+        let change_scope = self.lookup_conversation_change_scope(conv_id).await;
         let turn_cancel = CancellationToken::new();
         let (done_tx, done_rx) = watch::channel(false);
         let steer_gate = Arc::new(SteerCommitGate::new());
@@ -1670,7 +1673,7 @@ impl ManagerRunner {
                     conv_id,
                     ActiveTurnHandle {
                         turn_id: turn_id.clone(),
-                        project_id: project_id.clone(),
+                        change_scope: change_scope.clone(),
                         harness: Some(harness),
                         active_config: None,
                         turn_start_block_id: None,
@@ -1696,9 +1699,9 @@ impl ManagerRunner {
                 );
             }
         }
-        if let Some(project_id) = project_id {
+        if let Some(scope) = change_scope {
             self.bus
-                .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+                .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
         }
         ScheduledTurn {
             guard: ActiveTurnGuard {
@@ -3538,7 +3541,7 @@ impl ManagerRunner {
         self.manager_vms
             .acquire_vm(
                 conv_id,
-                &ctx.conversation.project_id,
+                ctx.conversation.project_id.as_ref(),
                 &ctx.vm_launch_mode,
                 turn_cancel,
                 Some(status_sink),
@@ -4100,10 +4103,13 @@ impl ManagerRunner {
             if let Some(updated_trailing) = extract_trailing_user_prompt(&ctx.blocks) {
                 *trailing_prompt = updated_trailing;
             }
-            self.bus.push(ChangeSignal::for_project(
-                ChangeTopic::Ledger,
-                ctx.conversation.project_id.clone(),
-            ));
+            let scope = ctx
+                .conversation
+                .project_id
+                .clone()
+                .map_or(ChangeScope::Scratch, ChangeScope::Project);
+            self.bus
+                .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
         }
         Ok(())
     }
@@ -4145,15 +4151,22 @@ impl ManagerRunner {
             let blocks = store
                 .list_blocks(conv_id)
                 .map_err(|source| ManagerRunnerError::LoadBlocks { source })?;
-            let Some(project) = store
-                .get_project(&conversation.project_id)
-                .map_err(|source| ManagerRunnerError::LoadProject { source })?
-            else {
-                return Err(ManagerRunnerError::ProjectNotFound);
+            let project = match conversation.project_id.as_ref() {
+                Some(project_id) => {
+                    let Some(project) = store
+                        .get_project(project_id)
+                        .map_err(|source| ManagerRunnerError::LoadProject { source })?
+                    else {
+                        return Err(ManagerRunnerError::ProjectNotFound);
+                    };
+                    Some(project)
+                }
+                None if conversation.kind == ConversationKind::Scratch => None,
+                None => return Err(ManagerRunnerError::ProjectNotFound),
             };
             let vm_launch_mode = resolve_vm_launch_mode(
                 &store,
-                &project,
+                project.as_ref(),
                 conv_id,
                 conversation.kind,
                 conversation.worktree_id.as_ref(),
@@ -4415,9 +4428,9 @@ fn recover_conversations_in_store(
     store: &SqliteStore,
     skip_ids: &HashSet<ConversationId>,
     handoff_started_at_ms: Option<i64>,
-) -> Result<Vec<ProjectId>, StoreError> {
+) -> Result<Vec<ChangeScope>, StoreError> {
     let conversations = store.list_all_conversations()?;
-    let mut recovered_projects = Vec::new();
+    let mut recovered_scopes = Vec::new();
     for conversation in conversations {
         if skip_ids.contains(&conversation.id) {
             continue;
@@ -4428,17 +4441,20 @@ fn recover_conversations_in_store(
                 continue;
             }
         }
+        let scope = conversation
+            .project_id
+            .map_or(ChangeScope::Scratch, ChangeScope::Project);
         if recover_conversation_blocks(
             store,
             conversation.id,
             RESTART_INTERRUPTED_TOOL_ERROR,
             true,
-        )? && !recovered_projects.contains(&conversation.project_id)
+        )? && !recovered_scopes.contains(&scope)
         {
-            recovered_projects.push(conversation.project_id);
+            recovered_scopes.push(scope);
         }
     }
-    Ok(recovered_projects)
+    Ok(recovered_scopes)
 }
 
 fn is_fresh_handoff_trigger(
@@ -4658,7 +4674,7 @@ fn apply_run_status_update(
     turn_id: &TurnId,
     mut next: ManagerRunStatusDto,
 ) {
-    let push_project_id = {
+    let push_scope = {
         let mut guard = lock_unpoison(active_turns);
         let Some(handle) = guard
             .get_mut(&conv_id)
@@ -4689,10 +4705,10 @@ fn apply_run_status_update(
             None => true,
         };
         handle.run_status = Some(next);
-        should_push.then(|| handle.project_id.clone()).flatten()
+        should_push.then(|| handle.change_scope.clone()).flatten()
     };
-    if let Some(project_id) = push_project_id {
-        bus.push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+    if let Some(scope) = push_scope {
+        bus.push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
     }
 }
 
@@ -5002,7 +5018,9 @@ mod tests {
         (
             ActiveTurnHandle {
                 turn_id: turn_id.clone(),
-                project_id: Some(beamshift_core::project::ProjectId::new("proj-test")),
+                change_scope: Some(beamshift_core::change::ChangeScope::Project(
+                    beamshift_core::project::ProjectId::new("proj-test"),
+                )),
                 harness: None,
                 active_config: None,
                 turn_start_block_id: None,
@@ -6131,7 +6149,7 @@ mod tests {
                 conv.id,
                 ActiveTurnHandle {
                     turn_id: TurnId::new("turn-steer-guard"),
-                    project_id: Some(project_id),
+                    change_scope: Some(beamshift_core::change::ChangeScope::Project(project_id)),
                     harness: None,
                     active_config: None,
                     turn_start_block_id: None,
@@ -6472,7 +6490,7 @@ mod tests {
                 conv.id,
                 ActiveTurnHandle {
                     turn_id: turn_id.clone(),
-                    project_id: Some(project_id),
+                    change_scope: Some(beamshift_core::change::ChangeScope::Project(project_id)),
                     harness: Some(HarnessId::parse("agy")?),
                     active_config: None,
                     turn_start_block_id: None,
@@ -6678,7 +6696,7 @@ mod tests {
                 conv.id,
                 ActiveTurnHandle {
                     turn_id: turn_id.clone(),
-                    project_id: Some(project_id),
+                    change_scope: Some(beamshift_core::change::ChangeScope::Project(project_id)),
                     harness: Some(HarnessId::parse("agy")?),
                     active_config: None,
                     turn_start_block_id: None,

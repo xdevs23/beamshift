@@ -349,6 +349,14 @@ fn build_dashboard_nav(
                 current.open_scratch_terminal(tab_id);
             });
         }
+        VmJumpAction::OpenScratchChat { conversation_id } => {
+            deps.session_deps.set_url_state.update(|current| {
+                current.close_sheet();
+                current.open_scratch_chat_target(crate::url_state::ChatRouteTarget::Selected(
+                    conversation_id,
+                ));
+            });
+        }
         VmJumpAction::AttachProjectVm { project_id, vm_id } => {
             deps.on_open_session.run(SessionRequest::AttachVm {
                 owner: SessionOwner::Project(project_id),

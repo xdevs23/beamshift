@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_contracts::ScratchSummary;
+use beamshift_core::ledger::LedgerStore;
+use beamshift_core::manager_session::ManagerSessionStore;
 use beamshift_core::project::ProjectStore;
 use beamshift_core::terminal::{ScratchSession, TabExitHook, TabMeta, TabOwner};
 use beamshift_core::worktree::WorktreeStore;
@@ -107,7 +109,8 @@ pub fn sweep_inactive_scratch_dirs(store: &SqliteStore, is_kept: impl Fn(&Path) 
             return;
         }
     };
-    let vm_paths = active_vm_paths(&project_roots);
+    let mut vm_paths = active_vm_paths(&project_roots);
+    vm_paths.extend(active_scratch_session_dirs(store));
     let is_active = |dir: &Path| vm_paths.contains(dir) || is_kept(dir);
     if let Err(err) = scratch::sweep_inactive_scratch_dirs(is_active, &project_roots) {
         error!(%err, "failed to clean up inactive scratch session folders");
@@ -137,4 +140,34 @@ fn active_vm_paths(project_roots: &ProjectRoots) -> HashSet<PathBuf> {
         .into_iter()
         .filter_map(|vm| vm.project_path.map(PathBuf::from))
         .collect()
+}
+
+fn active_scratch_session_dirs(store: &SqliteStore) -> HashSet<PathBuf> {
+    let sessions = match store.list_active_manager_sessions() {
+        Ok(sessions) => sessions,
+        Err(err) => {
+            warn!(
+                %err,
+                "failed to query active manager sessions while collecting active scratch folders"
+            );
+            return HashSet::new();
+        }
+    };
+    let mut dirs = HashSet::new();
+    for session in sessions {
+        match store.get_scratch_session(session.conversation_id) {
+            Ok(Some(scratch)) => {
+                dirs.extend([scratch.dir]);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(
+                    conversation_id = session.conversation_id.as_i64(),
+                    %err,
+                    "failed to look up scratch folder for active manager session"
+                );
+            }
+        }
+    }
+    dirs
 }

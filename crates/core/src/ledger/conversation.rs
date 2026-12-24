@@ -14,10 +14,11 @@ pub enum ConversationKind {
     Manager,
     Coding,
     Subagent,
+    Scratch,
 }
 
 impl ConversationKind {
-    pub const ALL: &'static [Self] = &[Self::Manager, Self::Coding, Self::Subagent];
+    pub const ALL: &'static [Self] = &[Self::Manager, Self::Coding, Self::Subagent, Self::Scratch];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -25,12 +26,13 @@ impl ConversationKind {
             Self::Manager => "manager",
             Self::Coding => "coding",
             Self::Subagent => "subagent",
+            Self::Scratch => "scratch",
         }
     }
 
     #[must_use]
     pub const fn is_user_facing(self) -> bool {
-        matches!(self, Self::Manager | Self::Coding)
+        matches!(self, Self::Manager | Self::Coding | Self::Scratch)
     }
 }
 
@@ -61,6 +63,7 @@ impl FromStr for ConversationKind {
             "manager" => Ok(Self::Manager),
             "coding" => Ok(Self::Coding),
             "subagent" => Ok(Self::Subagent),
+            "scratch" => Ok(Self::Scratch),
             other => Err(ConversationKindParseError {
                 raw: other.to_owned(),
             }),
@@ -92,7 +95,7 @@ impl fmt::Display for ConversationId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conversation {
     pub id: ConversationId,
-    pub project_id: ProjectId,
+    pub project_id: Option<ProjectId>,
     pub kind: ConversationKind,
     pub worktree_id: Option<WorktreeId>,
     pub parent_id: Option<ConversationId>,

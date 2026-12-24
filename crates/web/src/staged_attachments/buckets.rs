@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::ManagerAttachmentUploadResponse;
 
+use crate::chat_role::ChatScope;
 use crate::client_state::{ChatDraftKey, PersistedStagedAttachment};
 
 use super::{
@@ -16,14 +17,17 @@ use super::{
 pub enum AttachmentBucketKey {
     Single,
     Chat(ChatDraftKey),
-    DetachedMaterialization { project_id: String, attempt: u64 },
+    DetachedMaterialization {
+        project_id: Option<String>,
+        attempt: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ServerAttachmentCheck {
     pub bucket: AttachmentBucketKey,
     pub local_id: u64,
-    pub scope_id: String,
+    pub scope_id: Option<String>,
     pub server_id: String,
     pub url: String,
 }
@@ -125,13 +129,13 @@ impl StagedAttachmentBucketStore {
             return None;
         };
         let (scope_id, server_id) = item.status.server_target()?;
-        if scope_id.is_empty() || server_id.is_empty() {
+        if server_id.is_empty() {
             return None;
         }
         Some(ServerAttachmentCheck {
             bucket: bucket.clone(),
             local_id,
-            scope_id: scope_id.to_owned(),
+            scope_id: scope_id.map(str::to_owned),
             server_id: server_id.to_owned(),
             url: url.clone(),
         })
@@ -141,7 +145,7 @@ impl StagedAttachmentBucketStore {
         &mut self,
         bucket: &AttachmentBucketKey,
         local_id: u64,
-        scope_id: &str,
+        scope_id: Option<&str>,
         server_id: &str,
     ) -> Option<BucketMutationEffects> {
         let list = self.buckets.get_mut(bucket)?;
@@ -237,14 +241,12 @@ impl StagedAttachmentBucketStore {
     pub(super) fn finish_upload(
         &mut self,
         local_id: u64,
-        upload_scope_id: &str,
+        upload_scope_id: Option<&str>,
         outcome: Result<ManagerAttachmentUploadResponse, String>,
     ) -> FinishUploadOutcome {
         let mut effects = BucketMutationEffects::default();
         let Some(bucket) = self.in_flight_bucket.remove(&local_id) else {
-            if let Ok(resp) = outcome
-                && !upload_scope_id.is_empty()
-            {
+            if let Ok(resp) = outcome {
                 effects
                     .delete_server_urls
                     .push((self.endpoint.delete)(upload_scope_id, &resp.id));
@@ -265,7 +267,7 @@ impl StagedAttachmentBucketStore {
                 {
                     item.size_bytes = resp.size_bytes;
                     item.status = StagedAttachmentStatus::Ready {
-                        scope_id: upload_scope_id.to_owned(),
+                        scope_id: upload_scope_id.map(str::to_owned),
                         server_id: resp.id.clone(),
                         server_name: resp.name,
                     };
@@ -273,7 +275,7 @@ impl StagedAttachmentBucketStore {
                 }
                 if attached {
                     effects.active_items_changed = is_active;
-                } else if !upload_scope_id.is_empty() {
+                } else {
                     effects
                         .delete_server_urls
                         .push((self.endpoint.delete)(upload_scope_id, &resp.id));
@@ -374,10 +376,10 @@ impl StagedAttachmentBucketStore {
     pub(super) fn prepend_server_attachments_for(
         &mut self,
         target: &AttachmentBucketKey,
-        scope_id: &str,
+        scope_id: Option<&str>,
         attachments: Vec<ManagerAttachmentUploadResponse>,
     ) -> BucketMutationEffects {
-        if attachments.is_empty() || scope_id.is_empty() {
+        if attachments.is_empty() {
             return BucketMutationEffects::default();
         }
         let mut effects = BucketMutationEffects::default();
@@ -469,14 +471,14 @@ impl StagedAttachmentBucketStore {
 
     pub(super) fn migrate_detached_materialization_bucket(
         &mut self,
-        project_id: &str,
+        project_id: Option<&str>,
         attempt: u64,
         to: &ChatDraftKey,
         fallback_detached: &[PersistedStagedAttachment],
     ) -> BucketMutationEffects {
         let mut effects = BucketMutationEffects::default();
         let detached_key = AttachmentBucketKey::DetachedMaterialization {
-            project_id: project_id.to_owned(),
+            project_id: project_id.map(str::to_owned),
             attempt,
         };
         let to_key = AttachmentBucketKey::Chat(to.clone());
@@ -498,12 +500,12 @@ impl StagedAttachmentBucketStore {
 
     pub(super) fn discard_detached_materialization_bucket(
         &mut self,
-        project_id: &str,
+        project_id: Option<&str>,
         attempt: u64,
         fallback_detached: &[PersistedStagedAttachment],
     ) -> BucketMutationEffects {
         let detached_key = AttachmentBucketKey::DetachedMaterialization {
-            project_id: project_id.to_owned(),
+            project_id: project_id.map(str::to_owned),
             attempt,
         };
         self.delete_bucket_key(&detached_key, fallback_detached.to_vec())
@@ -526,8 +528,7 @@ impl StagedAttachmentBucketStore {
             for item in removed {
                 collect_blob_url(&item, &mut effects.revoke_blob_urls);
                 if let Some((scope_id, server_id)) = item.status.server_target()
-                    && !scope_id.is_empty()
-                    && deleted_targets.insert((scope_id.to_owned(), server_id.to_owned()))
+                    && deleted_targets.insert((scope_id.map(str::to_owned), server_id.to_owned()))
                 {
                     effects
                         .delete_server_urls
@@ -540,7 +541,7 @@ impl StagedAttachmentBucketStore {
                 && deleted_targets.insert((persisted.scope_id.clone(), persisted.server_id.clone()))
             {
                 effects.delete_server_urls.push((self.endpoint.delete)(
-                    &persisted.scope_id,
+                    persisted.scope_id.as_deref(),
                     &persisted.server_id,
                 ));
             }
@@ -554,7 +555,7 @@ impl StagedAttachmentBucketStore {
     pub(super) fn hydrate_server_attachments(
         &mut self,
         target: &AttachmentBucketKey,
-        scope_id: &str,
+        scope_id: Option<&str>,
         attachments: Vec<ManagerAttachmentUploadResponse>,
     ) -> BucketMutationEffects {
         let mut effects = BucketMutationEffects::default();
@@ -612,11 +613,11 @@ impl StagedAttachmentBucketStore {
 
     pub(super) fn reset_for_project_switch(
         &mut self,
-        next_project_id: &str,
+        next_scope: Option<&ChatScope>,
     ) -> BucketMutationEffects {
         match self.mode {
-            BucketMode::PersistentSingle => self.reset_single_for_project_switch(next_project_id),
-            BucketMode::PersistentChat => self.reset_persistent_for_project_switch(next_project_id),
+            BucketMode::PersistentSingle => self.reset_single_for_project_switch(next_scope),
+            BucketMode::PersistentChat => self.reset_persistent_for_project_switch(next_scope),
         }
     }
 
@@ -635,7 +636,10 @@ impl StagedAttachmentBucketStore {
         effects
     }
 
-    fn reset_single_for_project_switch(&mut self, next_scope_id: &str) -> BucketMutationEffects {
+    fn reset_single_for_project_switch(
+        &mut self,
+        next_scope: Option<&ChatScope>,
+    ) -> BucketMutationEffects {
         let mut effects = BucketMutationEffects::default();
         effects
             .abort_local_ids
@@ -644,11 +648,11 @@ impl StagedAttachmentBucketStore {
         if let Some(list) = self.buckets.get_mut(&AttachmentBucketKey::Single) {
             let mut keep = Vec::new();
             for item in list.drain(..) {
-                if !next_scope_id.is_empty()
+                if let Some(scope) = next_scope
                     && item
                         .status
                         .server_target()
-                        .is_some_and(|(scope, _)| scope == next_scope_id)
+                        .is_some_and(|(item_scope, _)| item_scope == scope.project_id())
                 {
                     keep.push(item);
                 } else {
@@ -671,20 +675,20 @@ impl StagedAttachmentBucketStore {
 
     fn reset_persistent_for_project_switch(
         &mut self,
-        next_project_id: &str,
+        next_scope: Option<&ChatScope>,
     ) -> BucketMutationEffects {
         let mut effects = BucketMutationEffects::default();
         let evicted_keys: Vec<AttachmentBucketKey> = self
             .buckets
             .keys()
-            .filter(|key| !bucket_matches_project(key, next_project_id))
+            .filter(|key| !bucket_matches_scope(key, next_scope))
             .cloned()
             .collect();
         let in_flight_evicted: Vec<u64> = self
             .in_flight_bucket
             .iter()
             .filter_map(|(&local_id, key)| {
-                (!bucket_matches_project(key, next_project_id)).then_some(local_id)
+                (!bucket_matches_scope(key, next_scope)).then_some(local_id)
             })
             .collect();
         for local_id in in_flight_evicted {
@@ -701,7 +705,7 @@ impl StagedAttachmentBucketStore {
         if self
             .active_bucket
             .as_ref()
-            .is_some_and(|key| !bucket_matches_project(key, next_project_id))
+            .is_some_and(|key| !bucket_matches_scope(key, next_scope))
         {
             self.active_bucket = None;
             effects.active_items_changed = true;
@@ -758,32 +762,29 @@ impl StagedAttachmentBucketStore {
 }
 
 fn collect_server_delete(
-    delete_url: fn(&str, &str) -> String,
+    delete_url: fn(Option<&str>, &str) -> String,
     item: &PendingStagedAttachment,
     out: &mut Vec<String>,
 ) {
-    if let Some((scope_id, server_id)) = item.status.server_target()
-        && !scope_id.is_empty()
-    {
+    if let Some((scope_id, server_id)) = item.status.server_target() {
         out.push(delete_url(scope_id, server_id));
     }
 }
 
 fn collect_server_checks(
-    preview_fn: fn(&str, &str) -> String,
+    preview_fn: fn(Option<&str>, &str) -> String,
     bucket: &AttachmentBucketKey,
     items: &[PendingStagedAttachment],
     out: &mut Vec<ServerAttachmentCheck>,
 ) {
     for item in items {
         if let Some((scope_id, server_id)) = item.status.server_target()
-            && !scope_id.is_empty()
             && !server_id.is_empty()
         {
             out.push(ServerAttachmentCheck {
                 bucket: bucket.clone(),
                 local_id: item.local_id,
-                scope_id: scope_id.to_owned(),
+                scope_id: scope_id.map(str::to_owned),
                 server_id: server_id.to_owned(),
                 url: preview_fn(scope_id, server_id),
             });
@@ -791,16 +792,18 @@ fn collect_server_checks(
     }
 }
 
-fn bucket_matches_project(key: &AttachmentBucketKey, project_id: &str) -> bool {
-    !project_id.is_empty()
-        && match key {
-            AttachmentBucketKey::Single => false,
-            AttachmentBucketKey::Chat(chat) => chat.project_id == project_id,
-            AttachmentBucketKey::DetachedMaterialization {
-                project_id: bucket_pid,
-                ..
-            } => bucket_pid == project_id,
-        }
+fn bucket_matches_scope(key: &AttachmentBucketKey, scope: Option<&ChatScope>) -> bool {
+    let Some(scope) = scope else {
+        return false;
+    };
+    match key {
+        AttachmentBucketKey::Single => false,
+        AttachmentBucketKey::Chat(chat) => chat.project_id.as_deref() == scope.project_id(),
+        AttachmentBucketKey::DetachedMaterialization {
+            project_id: bucket_pid,
+            ..
+        } => bucket_pid.as_deref() == scope.project_id(),
+    }
 }
 
 fn collect_blob_url(item: &PendingStagedAttachment, out: &mut Vec<String>) {
@@ -830,16 +833,25 @@ mod tests {
         AttachmentPreviewUrl, StagedAttachmentEndpoint, StagedAttachmentStatus,
     };
 
-    fn test_upload_url(scope: &str) -> String {
-        format!("/api/projects/{scope}/manager/attachments")
+    fn test_upload_url(scope: Option<&str>) -> String {
+        format!(
+            "/api/projects/{}/manager/attachments",
+            scope.unwrap_or_default()
+        )
     }
 
-    fn test_delete_url(scope: &str, id: &str) -> String {
-        format!("/api/projects/{scope}/manager/attachments/{id}")
+    fn test_delete_url(scope: Option<&str>, id: &str) -> String {
+        format!(
+            "/api/projects/{}/manager/attachments/{id}",
+            scope.unwrap_or_default()
+        )
     }
 
-    fn test_preview_url(scope: &str, id: &str) -> String {
-        format!("/api/projects/{scope}/manager/attachments/{id}")
+    fn test_preview_url(scope: Option<&str>, id: &str) -> String {
+        format!(
+            "/api/projects/{}/manager/attachments/{id}",
+            scope.unwrap_or_default()
+        )
     }
 
     const TEST_ENDPOINT: StagedAttachmentEndpoint = StagedAttachmentEndpoint {
@@ -849,7 +861,7 @@ mod tests {
     };
 
     fn chat_key(project_id: &str, conversation_id: Option<i64>) -> ChatDraftKey {
-        ChatDraftKey::new(ChatSurfaceRole::Manager, project_id, conversation_id)
+        ChatDraftKey::new(ChatSurfaceRole::Manager, Some(project_id), conversation_id)
     }
 
     #[test]
@@ -879,7 +891,7 @@ mod tests {
 
         let done = store.finish_upload(
             local_id,
-            "proj-1",
+            Some("proj-1"),
             Ok(ManagerAttachmentUploadResponse {
                 id: String::from("srv-1"),
                 name: String::from("shot.png"),
@@ -936,7 +948,7 @@ mod tests {
 
         let done = store.finish_upload(
             local_id,
-            "proj-1",
+            Some("proj-1"),
             Ok(ManagerAttachmentUploadResponse {
                 id: String::from("srv-delayed"),
                 name: String::from("delayed.png"),
@@ -977,7 +989,7 @@ mod tests {
             .ok_or("upload should begin")?;
         drop(store.finish_upload(
             ready_id,
-            "proj-1",
+            Some("proj-1"),
             Ok(ManagerAttachmentUploadResponse {
                 id: String::from("srv-ready"),
                 name: String::from("ready.png"),
@@ -996,7 +1008,9 @@ mod tests {
             )
             .ok_or("second upload should begin")?;
 
-        let reset_fx = store.reset_for_project_switch("proj-2");
+        let reset_fx = store.reset_for_project_switch(Some(&crate::chat_role::ChatScope::Project(
+            String::from("proj-2"),
+        )));
         assert_eq!(reset_fx.abort_local_ids, vec![inflight_id]);
         assert_eq!(reset_fx.revoke_blob_urls.len(), 2);
         assert!(reset_fx.delete_server_urls.is_empty());
@@ -1005,7 +1019,7 @@ mod tests {
         drop(store.switch_bucket(Some(bucket_a.clone())));
         let hydrate_fx = store.hydrate_server_attachments(
             &bucket_a,
-            "proj-1",
+            Some("proj-1"),
             vec![ManagerAttachmentUploadResponse {
                 id: String::from("srv-ready"),
                 name: String::from("ready.png"),
@@ -1045,7 +1059,7 @@ mod tests {
             .ok_or("upload a")?;
         drop(store.finish_upload(
             id_a,
-            "proj-1",
+            Some("proj-1"),
             Ok(ManagerAttachmentUploadResponse {
                 id: String::from("srv-a"),
                 name: String::from("a.png"),
@@ -1072,7 +1086,7 @@ mod tests {
             .ok_or("upload send")?;
         drop(store.finish_upload(
             id_send,
-            "proj-1",
+            Some("proj-1"),
             Ok(ManagerAttachmentUploadResponse {
                 id: String::from("srv-send"),
                 name: String::from("send.png"),
@@ -1119,7 +1133,7 @@ mod tests {
             .ok_or("upload one")?;
         drop(store.finish_upload(
             ready_id,
-            "proj-1",
+            Some("proj-1"),
             Ok(ManagerAttachmentUploadResponse {
                 id: String::from("srv-one"),
                 name: String::from("one.png"),
@@ -1142,7 +1156,7 @@ mod tests {
 
         let done_two = store.finish_upload(
             inflight_id,
-            "proj-1",
+            Some("proj-1"),
             Ok(ManagerAttachmentUploadResponse {
                 id: String::from("srv-two"),
                 name: String::from("two.png"),
@@ -1154,7 +1168,7 @@ mod tests {
         assert_eq!(
             store.active_items()[1].status,
             StagedAttachmentStatus::Ready {
-                scope_id: String::from("proj-1"),
+                scope_id: Some(String::from("proj-1")),
                 server_id: String::from("srv-two"),
                 server_name: String::from("two.png"),
             }
@@ -1176,7 +1190,7 @@ mod tests {
             .ok_or("upload board")?;
         drop(store.finish_upload(
             local_id,
-            "proj-1",
+            Some("proj-1"),
             Ok(ManagerAttachmentUploadResponse {
                 id: String::from("srv-board"),
                 name: String::from("board.png"),
@@ -1200,7 +1214,7 @@ mod tests {
         drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_b))));
         let prepend_fx = store.prepend_server_attachments_for(
             &AttachmentBucketKey::Chat(chat_a.clone()),
-            "proj-1",
+            Some("proj-1"),
             vec![ManagerAttachmentUploadResponse {
                 id: String::from("srv-demoted"),
                 name: String::from("queued.png"),
@@ -1240,7 +1254,7 @@ mod tests {
             .ok_or("upload ready")?;
         drop(store.finish_upload(
             ready_id,
-            "proj-1",
+            Some("proj-1"),
             Ok(ManagerAttachmentUploadResponse {
                 id: String::from("srv-ready"),
                 name: String::from("ready.png"),
@@ -1270,7 +1284,7 @@ mod tests {
 
         let done_inflight = store.finish_upload(
             inflight_id,
-            "proj-1",
+            Some("proj-1"),
             Ok(ManagerAttachmentUploadResponse {
                 id: String::from("srv-post-blur"),
                 name: String::from("post-blur.png"),
@@ -1281,7 +1295,12 @@ mod tests {
         assert!(!done_inflight.is_active);
         assert!(done_inflight.effects.delete_server_urls.is_empty());
 
-        drop(store.migrate_detached_materialization_bucket("proj-1", 7, &created_chat, &persisted));
+        drop(store.migrate_detached_materialization_bucket(
+            Some("proj-1"),
+            7,
+            &created_chat,
+            &persisted,
+        ));
         drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(created_chat))));
         assert_eq!(store.active_items().len(), 2);
         assert_eq!(
@@ -1307,7 +1326,7 @@ mod tests {
             .ok_or("upload discarded")?;
         drop(store.finish_upload(
             fail_id,
-            "proj-1",
+            Some("proj-1"),
             Ok(ManagerAttachmentUploadResponse {
                 id: String::from("srv-discarded"),
                 name: String::from("discarded.png"),
@@ -1316,7 +1335,7 @@ mod tests {
         ));
         let (discard_persisted, _) = store.park_bucket_for_materialization(&new_chat, 8);
         let discard_fx =
-            store.discard_detached_materialization_bucket("proj-1", 8, &discard_persisted);
+            store.discard_detached_materialization_bucket(Some("proj-1"), 8, &discard_persisted);
         assert_eq!(discard_fx.revoke_blob_urls, vec!["blob:discarded"]);
         assert_eq!(
             discard_fx.delete_server_urls,
@@ -1334,7 +1353,7 @@ mod tests {
         drop(store.switch_bucket(Some(bucket_a.clone())));
         drop(store.hydrate_server_attachments(
             &bucket_a,
-            "proj-1",
+            Some("proj-1"),
             vec![ManagerAttachmentUploadResponse {
                 id: String::from("srv-expired"),
                 name: String::from("gone.png"),
@@ -1354,7 +1373,7 @@ mod tests {
             .mark_server_attachment_missing(
                 &check.bucket,
                 check.local_id,
-                &check.scope_id,
+                check.scope_id.as_deref(),
                 &check.server_id,
             )
             .unwrap_or_default();

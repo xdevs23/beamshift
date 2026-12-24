@@ -49,7 +49,8 @@ const HANDOFF_FLUSH_TIMEOUT: Duration = Duration::from_millis(750);
 
 #[derive(Debug, Deserialize)]
 pub struct DictateQuery {
-    pub project_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub scope_kind: DraftScopeKindWire,
     pub target_id: String,
     #[serde(default)]
@@ -110,7 +111,13 @@ impl fmt::Display for VoiceTarget {
             Self::ChatDraft(draft) => write!(
                 formatter,
                 "draft {}:{}:{}",
-                draft.key.project_id, draft.key.scope_kind, draft.key.target_id
+                draft
+                    .key
+                    .project_id
+                    .as_ref()
+                    .map_or("scratch", |id| id.as_str()),
+                draft.key.scope_kind,
+                draft.key.target_id
             ),
         }
     }
@@ -197,6 +204,7 @@ pub async fn upgrade_dictate(
     let scope_kind = match query.scope_kind {
         DraftScopeKindWire::ManagerChat => DraftScopeKind::ManagerChat,
         DraftScopeKindWire::CodingChat => DraftScopeKind::CodingChat,
+        DraftScopeKindWire::ScratchChat => DraftScopeKind::ScratchChat,
         DraftScopeKindWire::BoardTask
         | DraftScopeKindWire::BoardComment
         | DraftScopeKindWire::Unknown => {
@@ -207,10 +215,6 @@ pub async fn upgrade_dictate(
             .into_response();
         }
     };
-    if query.project_id.trim().is_empty() {
-        return ApiError::bad_request("invalid_project_id", "Project identifier is required.")
-            .into_response();
-    }
     if !is_valid_draft_target_id(&query.target_id) {
         return ApiError::bad_request("invalid_target_id", "Invalid draft target identifier.")
             .into_response();
@@ -220,33 +224,48 @@ pub async fn upgrade_dictate(
             .into_response();
     }
 
-    let pid = ProjectId::new(query.project_id);
-    let required_permission = match scope_kind {
-        DraftScopeKind::ManagerChat => Permission::ProjectManagerWrite,
-        DraftScopeKind::CodingChat => Permission::ProjectVmUse,
-        DraftScopeKind::BoardTask | DraftScopeKind::BoardComment => Permission::ProjectBoardWrite,
+    let (pid, draft_key) = if scope_kind == DraftScopeKind::ScratchChat {
+        if let Err(error) = session.require_untargeted(Permission::HostScratchUse) {
+            return error.into_response();
+        }
+        (None, DraftKey::scratch(query.target_id))
+    } else {
+        let Some(raw_project_id) = query.project_id.filter(|value| !value.trim().is_empty()) else {
+            return ApiError::bad_request("invalid_project_id", "Project identifier is required.")
+                .into_response();
+        };
+        let pid = ProjectId::new(raw_project_id);
+        let required_permission = match scope_kind {
+            DraftScopeKind::ManagerChat => Permission::ProjectManagerWrite,
+            DraftScopeKind::CodingChat => Permission::ProjectVmUse,
+            DraftScopeKind::BoardTask | DraftScopeKind::BoardComment => {
+                Permission::ProjectBoardWrite
+            }
+            DraftScopeKind::ScratchChat => Permission::HostScratchUse,
+        };
+        if let Err(error) = session.require_project(required_permission, &pid) {
+            return error.into_response();
+        }
+        let store = Arc::clone(&context.store);
+        let pid_for_check = pid.clone();
+        let project_exists =
+            match task::spawn_blocking(move || store.get_project(&pid_for_check)).await {
+                Ok(Ok(project)) => project.is_some(),
+                Ok(Err(error)) => return ApiError::from_store(error).into_response(),
+                Err(_) => return ApiError::internal("storage task failed").into_response(),
+            };
+        if !project_exists {
+            return ApiError::not_found("project_not_found", "Project not found.").into_response();
+        }
+        let key = DraftKey::new(pid.clone(), scope_kind, query.target_id);
+        (Some(pid), key)
     };
-    if let Err(error) = session.require_project(required_permission, &pid) {
-        return error.into_response();
-    }
-
-    let store = Arc::clone(&context.store);
-    let pid_for_check = pid.clone();
-    let project_exists = match task::spawn_blocking(move || store.get_project(&pid_for_check)).await
-    {
-        Ok(Ok(project)) => project.is_some(),
-        Ok(Err(error)) => return ApiError::from_store(error).into_response(),
-        Err(_) => return ApiError::internal("storage task failed").into_response(),
-    };
-    if !project_exists {
-        return ApiError::not_found("project_not_found", "Project not found.").into_response();
-    }
 
     let socket_guard = match register_and_verify_socket(
         &context,
         &session,
         SocketPermissionCheck::Dictate {
-            project_id: pid.clone(),
+            project_id: pid,
             scope_kind,
         },
         true,
@@ -258,7 +277,7 @@ pub async fn upgrade_dictate(
     };
 
     let target = VoiceTarget::ChatDraft(ChatDraftTarget {
-        key: DraftKey::new(pid, scope_kind, query.target_id),
+        key: draft_key,
         actor_link_id: session.session.link_id,
         insert: query.insert_offset.map(DictationInsert::at_utf16),
         base_revision: query.base_revision,

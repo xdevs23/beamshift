@@ -421,7 +421,7 @@ fn assert_detached_child_preserved(
     let detached_child = store
         .get_conversation(child_id)?
         .ok_or(LedgerTestError::MissingConversation(child_id))?;
-    assert_eq!(detached_child.project_id, *source_project);
+    assert_eq!(detached_child.project_id.as_ref(), Some(source_project));
     assert_eq!(detached_child.parent_id, None);
     assert_eq!(detached_child.inherited_block_count, expected_inherited);
     let child_blocks = store.list_blocks(child_id)?;
@@ -514,7 +514,7 @@ fn move_conversation_updates_project_detaches_lineage_and_clears_runtime_state()
     ));
 
     assert_eq!(moved.id, middle.id);
-    assert_eq!(moved.project_id, target);
+    assert_eq!(moved.project_id, Some(target.clone()));
     assert_eq!(moved.parent_id, None);
     assert_eq!(moved.inherited_block_count, interrupt_block.id.as_i64());
     assert_eq!(
@@ -597,7 +597,7 @@ fn move_conversation_demotes_queued_messages_atomically_and_preserves_source_on_
     let unchanged = store
         .get_conversation(conv.id)?
         .ok_or(LedgerTestError::MissingConversation(conv.id))?;
-    assert_eq!(unchanged.project_id, project_a);
+    assert_eq!(unchanged.project_id, Some(project_a.clone()));
     let unchanged_blocks = store.list_blocks(conv.id)?;
     assert_eq!(unchanged_blocks.len(), 3);
     assert!(unchanged_blocks.iter().all(|block| !matches!(
@@ -615,7 +615,7 @@ fn move_conversation_demotes_queued_messages_atomically_and_preserves_source_on_
     assert_eq!(remaining_queued, vec!["queued one", "queued two"]);
 
     let moved = store.move_conversation(&project_a, conv.id, &project_b)?;
-    assert_eq!(moved.conversation.project_id, project_b);
+    assert_eq!(moved.conversation.project_id, Some(project_b.clone()));
     assert_eq!(
         moved.demoted_messages,
         vec![
@@ -687,7 +687,7 @@ fn fork_conversation_to_project_shares_blocks_and_preserves_source() -> Result<(
     let forked = store.fork_conversation_to_project(&source, conv.id, &target)?;
 
     assert_ne!(forked.id, conv.id);
-    assert_eq!(forked.project_id, target);
+    assert_eq!(forked.project_id, Some(target.clone()));
     assert_eq!(forked.parent_id, None);
     assert_eq!(forked.inherited_block_count, ids[1].as_i64());
     assert_eq!(forked.last_processed_block_id, ids[1].as_i64());
@@ -706,7 +706,7 @@ fn fork_conversation_to_project_shares_blocks_and_preserves_source() -> Result<(
 
     let empty = store.create_conversation(&source)?;
     let empty_fork = store.fork_conversation_to_project(&source, empty.id, &target)?;
-    assert_eq!(empty_fork.project_id, target);
+    assert_eq!(empty_fork.project_id, Some(target.clone()));
     assert_eq!(empty_fork.inherited_block_count, 0);
     assert!(store.list_blocks(empty_fork.id)?.is_empty());
     Ok(())
@@ -1087,7 +1087,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(49));
+    assert_eq!(status.schema_version, SchemaVersion::new(50));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);
@@ -1211,7 +1211,7 @@ fn migration_26_upgrades_v25_db_and_scheduled_wake_preserves_history_on_schedule
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(49));
+    assert_eq!(status.schema_version, SchemaVersion::new(50));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v25");
@@ -1337,7 +1337,7 @@ fn migration_27_upgrades_v26_db_and_board_notification_block_round_trips_and_cas
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(49));
+    assert_eq!(status.schema_version, SchemaVersion::new(50));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v26");
@@ -1653,7 +1653,7 @@ fn latest_project_conversation_config_returns_most_recent_block_per_project()
         &proj_b,
         &[config_block("agy", "gemini-4-neon", ReasoningEffort::Low)],
     )?;
-    assert_eq!(beta_first.project_id, proj_b);
+    assert_eq!(beta_first.project_id, Some(proj_b.clone()));
 
     let expected_beta = Some(stored_config("agy", "gemini-4-neon", ReasoningEffort::Low));
     assert_eq!(
@@ -1805,7 +1805,7 @@ fn migration_29_upgrades_v28_db_and_subagent_notification_round_trips_and_nullif
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(49));
+    assert_eq!(status.schema_version, SchemaVersion::new(50));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v28");
@@ -2167,7 +2167,7 @@ fn list_conversation_summaries_excludes_other_projects_subagents_and_non_chat_bl
             queued_from: None,
         })],
     )?;
-    assert_eq!(other_proj_conv.project_id, proj_b);
+    assert_eq!(other_proj_conv.project_id, Some(proj_b.clone()));
 
     let (non_chat_conv, _) = store.create_conversation_with_blocks(
         &proj_a,
@@ -2364,7 +2364,7 @@ fn title_block_roundtrip_latest_precedence_and_fork_isolation() -> Result<(), Le
 
     let dir = TempDirGuard::new("title-blocks")?;
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(49));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(50));
 
     let project_id = ProjectId::new("proj-titles");
     let project = store.create_project(&NewProject {
@@ -2686,7 +2686,7 @@ fn migration_v34_preserves_conversations_sequence_and_draft_clear_trigger()
     seed_pre_v34_conversation_db(&db_path)?;
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(49));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(50));
 
     let manager = store
         .get_conversation(ConversationId::new(5))?
@@ -3463,5 +3463,283 @@ fn agency_tail_blocks_match_full_history_for_queue_and_recovery() -> Result<(), 
         recoverable_tail(&conv_after_interrupt, &agency_after_interrupt),
         recoverable_tail(&conv_after_interrupt, &full_after_interrupt)
     );
+    Ok(())
+}
+
+fn seed_pre_v50_database(db_path: &std::path::Path) -> Result<(), LedgerTestError> {
+    use beamshift_core::store::SchemaVersion;
+    use rusqlite::Connection;
+
+    let mut conn = Connection::open(db_path)?;
+    crate::configure_connection(&conn)?;
+    let pre_v50: Vec<_> = crate::migrations::MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|migration| migration.version < SchemaVersion::new(50))
+        .collect();
+    let registry = crate::build_permission_registry()?;
+    crate::apply_migrations(&mut conn, &pre_v50, &registry)?;
+
+    assert_eq!(
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+             VALUES ('proj-pre50', 'Pre50', '/tmp/pre50', 100, 100);",
+            [],
+        )?,
+        1
+    );
+    assert_eq!(
+        conn.execute(
+            "INSERT INTO conversations
+                (id, project_id, inherited_block_count, last_processed_block_id, created_at,
+                 board_notifications_enabled, board_notifications_cursor, conversation_kind)
+             VALUES (42, 'proj-pre50', 0, 0, 200, 0, 0, 'manager');",
+            [],
+        )?,
+        1
+    );
+    assert_eq!(
+        conn.execute("DELETE FROM conversations WHERE id = 42;", [])?,
+        1
+    );
+    assert_eq!(
+        conn.execute(
+            "INSERT INTO server_drafts
+                (project_id, scope_kind, target_id, body, title, cleared, revision, updated_at)
+             VALUES ('proj-pre50', 'manager_chat', 'new', 'hello pre50', NULL, 0, 2, 300);",
+            [],
+        )?,
+        1
+    );
+    assert_eq!(
+        conn.execute(
+            "INSERT INTO server_draft_attachments
+                (project_id, scope_kind, target_id, position, attachment_id)
+             VALUES ('proj-pre50', 'manager_chat', 'new', 0, 'att-pre50');",
+            [],
+        )?,
+        1
+    );
+    assert_eq!(
+        conn.execute(
+            "INSERT INTO server_draft_quotes
+                (project_id, scope_kind, target_id, position, quote_id, label, text)
+             VALUES ('proj-pre50', 'manager_chat', 'new', 0, 'q0', 'Snippet', 'preserved');",
+            [],
+        )?,
+        1
+    );
+    Ok(())
+}
+
+fn assert_v50_schema_constraints(
+    db_path: &std::path::Path,
+    forked_conv_id: ConversationId,
+) -> Result<(), LedgerTestError> {
+    use rusqlite::{Connection, params};
+
+    let conn = Connection::open(db_path)?;
+    crate::configure_connection(&conn)?;
+    assert!(
+        conn.execute(
+            "INSERT INTO conversations
+                (project_id, inherited_block_count, last_processed_block_id, created_at, conversation_kind)
+             VALUES (NULL, 0, 0, 500, 'manager');",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO conversations
+                (project_id, inherited_block_count, last_processed_block_id, created_at, conversation_kind)
+             VALUES ('proj-pre50', 0, 0, 500, 'scratch');",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO conversations
+                (project_id, inherited_block_count, last_processed_block_id, created_at, board_notifications_enabled, conversation_kind)
+             VALUES (NULL, 0, 0, 500, 1, 'scratch');",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO scratch_conversations (conversation_id, name, dir_path)
+             VALUES (?1, 'dup-dir', '/tmp/beamshift-scratch-1000/calm-falcon');",
+            params![forked_conv_id.as_i64()],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO server_drafts
+                (project_id, scope_kind, target_id, body, cleared, revision, updated_at)
+             VALUES ('proj-pre50', 'scratch_chat', 'new', 'bad', 0, 1, 500);",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO server_drafts
+                (project_id, scope_kind, target_id, body, cleared, revision, updated_at)
+             VALUES (NULL, 'coding_chat', 'new', 'bad', 0, 1, 500);",
+            [],
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+fn assert_v50_scratch_crud_and_signals(
+    store: &SqliteStore,
+) -> Result<ConversationId, LedgerTestError> {
+    use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
+    use beamshift_core::ledger::{ConversationKind, ForkContinuation};
+    use beamshift_core::server_draft::{
+        DraftKey, ServerDraftStore, UpsertServerDraft, UpsertServerDraftOutcome,
+    };
+
+    let consumer = store.change_log().consumer();
+    drop(consumer.drain());
+    let (scratch_conv, block_ids) = store.create_scratch_conversation(
+        "brisk-otter",
+        "/tmp/beamshift-scratch-1000/brisk-otter",
+        &[
+            NewBlock::hidden(BlockPayload::ConversationConfig {
+                harness: String::from("pi"),
+                model: String::from("pi-default"),
+                reasoning_effort: ReasoningEffort::Medium,
+            }),
+            NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("hello scratch"),
+                queued_from: None,
+            }),
+        ],
+    )?;
+    assert!(scratch_conv.id.as_i64() > 42);
+    assert_eq!(scratch_conv.project_id, None);
+    assert_eq!(scratch_conv.kind, ConversationKind::Scratch);
+    assert_eq!(block_ids.len(), 2);
+
+    let signals = store.resolve_table_change_signals(consumer.drain())?;
+    assert!(signals.contains(&ChangeSignal::scoped(
+        ChangeTopic::Ledger,
+        ChangeScope::Scratch
+    )));
+    assert_eq!(
+        store.conversation_change_scope(scratch_conv.id)?,
+        Some(ChangeScope::Scratch)
+    );
+
+    let session = store
+        .get_scratch_session(scratch_conv.id)?
+        .ok_or(LedgerTestError::MissingConversation(scratch_conv.id))?;
+    assert_eq!(session.name, "brisk-otter");
+    assert_eq!(
+        session.dir,
+        std::path::PathBuf::from("/tmp/beamshift-scratch-1000/brisk-otter")
+    );
+    assert_eq!(store.list_scratch_conversations()?.len(), 1);
+    let summaries = store.list_scratch_conversation_summaries()?;
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].0.title.as_deref(), Some("hello scratch"));
+    assert_eq!(
+        store
+            .latest_scratch_conversation_config()?
+            .as_ref()
+            .map(|c| c.model.as_str()),
+        Some("pi-default")
+    );
+
+    let (forked_scratch, forked_ids) = store.fork_scratch_continuation(
+        scratch_conv.id,
+        "calm-falcon",
+        "/tmp/beamshift-scratch-1000/calm-falcon",
+        ForkContinuation::Edit {
+            up_to_block_id: None,
+            blocks: vec![NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: String::from("edited scratch"),
+                queued_from: None,
+            })],
+        },
+    )?;
+    assert_eq!(forked_scratch.project_id, None);
+    assert_eq!(forked_scratch.kind, ConversationKind::Scratch);
+    assert_eq!(forked_ids.len(), 1);
+
+    let saved_scratch_draft = store.upsert_draft(
+        &DraftKey::scratch("new"),
+        &UpsertServerDraft {
+            body: String::from("ephemeral note"),
+            ..UpsertServerDraft::default()
+        },
+        Some(0),
+        None,
+    )?;
+    assert!(matches!(
+        saved_scratch_draft,
+        UpsertServerDraftOutcome::Saved(_)
+    ));
+    let draft_signals = store.resolve_table_change_signals(consumer.drain())?;
+    assert!(draft_signals.contains(&ChangeSignal::scoped(
+        ChangeTopic::CodingDrafts,
+        ChangeScope::Scratch
+    )));
+
+    let deleted_meta = store.delete_scratch_conversation(scratch_conv.id)?;
+    assert_eq!(
+        deleted_meta.as_ref().map(|s| s.name.as_str()),
+        Some("brisk-otter")
+    );
+    assert!(store.get_conversation(scratch_conv.id)?.is_none());
+    assert!(store.get_scratch_session(scratch_conv.id)?.is_none());
+    Ok(forked_scratch.id)
+}
+
+#[test]
+fn migration_v50_upgrades_existing_data_preserves_sequence_and_enforces_scratch_constraints()
+-> Result<(), LedgerTestError> {
+    use beamshift_core::server_draft::{
+        DraftKey, DraftScopeKind, ServerDraftQuote, ServerDraftStore,
+    };
+    use beamshift_core::store::{Database, SchemaVersion};
+
+    let dir = TempDirGuard::new("migration-v50")?;
+    let db_path = dir.path.join("state.db");
+    seed_pre_v50_database(&db_path)?;
+
+    let store = SqliteStore::open(&dir.path)?;
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(50));
+
+    let migrated_draft = store
+        .get_draft(&DraftKey::new(
+            ProjectId::new("proj-pre50"),
+            DraftScopeKind::ManagerChat,
+            "new",
+        ))?
+        .ok_or(LedgerTestError::MissingConversation(ConversationId::new(1)))?;
+    assert_eq!(migrated_draft.body, "hello pre50");
+    assert_eq!(migrated_draft.revision, 2);
+    assert_eq!(migrated_draft.attachment_ids, vec!["att-pre50"]);
+    assert_eq!(
+        migrated_draft.quotes,
+        vec![ServerDraftQuote {
+            quote_id: String::from("q0"),
+            label: String::from("Snippet"),
+            text: String::from("preserved"),
+        }]
+    );
+
+    let forked_id = assert_v50_scratch_crud_and_signals(&store)?;
+    drop(store);
+    assert_v50_schema_constraints(&db_path, forked_id)?;
     Ok(())
 }

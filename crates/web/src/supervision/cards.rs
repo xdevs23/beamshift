@@ -15,7 +15,7 @@ use crate::icons::{
 };
 use crate::manager::{format_elapsed_ms, subagent_role_label};
 use crate::styles::RimTone;
-use crate::tiles::{TileSize, project_tile};
+use crate::tiles::{ScratchTile, TileSize, project_tile};
 
 use super::model::{
     SupervisionNavTarget, format_agent_status, format_harness_model, navigation_target_for_agent,
@@ -207,11 +207,12 @@ fn SupervisionAgentCard(
                 }
             >
                 {move || {
-                    project_identity
-                        .get()
-                        .map(|(project_id, project_name)| {
-                            project_tile(&project_id, &project_name, TileSize::Regular)
-                        })
+                    project_identity.get().map(|(project_id, project_name)| {
+                        match project_id {
+                            Some(pid) => project_tile(&pid, &project_name, TileSize::Regular).into_any(),
+                            None => view! { <ScratchTile size=TileSize::Regular /> }.into_any(),
+                        }
+                    })
                 }}
 
                 <div class="flex-1 min-w-0 flex flex-col gap-0.5">
@@ -231,7 +232,9 @@ fn SupervisionAgentCard(
                                     view! { <IconMessageSquare class="!w-3 !h-3 text-text-faint" /> }
                                         .into_any()
                                 }
-                                SupervisionAgentKindWire::Coding | SupervisionAgentKindWire::Unknown => {
+                                SupervisionAgentKindWire::Coding
+                                | SupervisionAgentKindWire::Scratch
+                                | SupervisionAgentKindWire::Unknown => {
                                     view! { <IconTerminal class="!w-3 !h-3 text-text-faint" /> }
                                         .into_any()
                                 }

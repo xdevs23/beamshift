@@ -88,6 +88,30 @@ impl SqliteStore {
         )
     }
 
+    pub fn conversation_change_scope(
+        &self,
+        id: ConversationId,
+    ) -> Result<Option<ChangeScope>, StoreError> {
+        self.with_connection(move |connection| {
+            let row: Option<(Option<String>, String)> = connection
+                .query_row(
+                    "SELECT project_id, conversation_kind FROM conversations WHERE id = ?1;",
+                    params![id.as_i64()],
+                    |entry| Ok((entry.get(0)?, entry.get(1)?)),
+                )
+                .optional()
+                .map_err(|source| StoreError::Query {
+                    operation: "conversation_change_scope",
+                    source,
+                })?;
+            Ok(row.and_then(|(project_id, kind)| match project_id {
+                Some(pid) => Some(ChangeScope::Project(ProjectId::new(pid))),
+                None if kind == "scratch" => Some(ChangeScope::Scratch),
+                None => None,
+            }))
+        })
+    }
+
     pub fn resolve_table_change_signals(
         &self,
         changes: Vec<TableChange>,
@@ -168,11 +192,11 @@ fn query_optional_project_id(
     operation: &'static str,
     id: i64,
 ) -> Result<Option<ProjectId>, StoreError> {
-    let raw: Option<String> = connection
+    let raw: Option<Option<String>> = connection
         .query_row(sql, params![id], |row| row.get(0))
         .optional()
         .map_err(|source| StoreError::Query { operation, source })?;
-    Ok(raw.map(ProjectId::new))
+    Ok(raw.flatten().map(ProjectId::new))
 }
 
 fn resolve_role_id_for_table_change(
@@ -230,29 +254,48 @@ fn resolve_single_table_change(
         "server_drafts" | "server_draft_attachments" | "server_draft_quotes" => {
             resolve_server_draft_change_signal(connection, change.table.as_str(), change.rowid)
         }
+        "scratch_conversations" => Ok(Some(ChangeSignal::scoped(
+            ChangeTopic::Ledger,
+            ChangeScope::Scratch,
+        ))),
         table => {
             let Some(topic) = change.topic() else {
                 return Ok(None);
             };
-            let Some(project_id) =
-                resolve_table_change_project_id(connection, table, change.rowid)?
-            else {
+            let Some(scope) = resolve_table_change_scope(connection, table, change.rowid)? else {
                 return Ok(None);
             };
-            Ok(Some(ChangeSignal::for_project(topic, project_id)))
+            Ok(Some(ChangeSignal::scoped(topic, scope)))
         }
     }
 }
 
-fn resolve_table_change_project_id(
+fn resolve_table_change_scope(
     connection: &Connection,
     table: &str,
     rowid: i64,
-) -> Result<Option<ProjectId>, StoreError> {
+) -> Result<Option<ChangeScope>, StoreError> {
+    if let Some(sql) = ledger_table_scope_sql(table) {
+        let row: Option<(Option<String>, String)> = connection
+            .query_row(sql, params![rowid], |entry| {
+                Ok((entry.get(0)?, entry.get(1)?))
+            })
+            .optional()
+            .map_err(|source| StoreError::Query {
+                operation: "resolve_ledger_table_change_scope",
+                source,
+            })?;
+        return Ok(row.and_then(|(project_id, kind)| match project_id {
+            Some(pid) => Some(ChangeScope::Project(ProjectId::new(pid))),
+            None if kind == "scratch" => Some(ChangeScope::Scratch),
+            None => None,
+        }));
+    }
     let Some(sql) = project_id_sql_for_table(table) else {
         return Ok(None);
     };
     query_optional_project_id(connection, sql, "resolve_table_change_project_id", rowid)
+        .map(|opt| opt.map(ChangeScope::Project))
 }
 
 fn resolve_server_draft_change_signal(
@@ -263,14 +306,20 @@ fn resolve_server_draft_change_signal(
     let sql = match table {
         "server_drafts" => "SELECT project_id, scope_kind FROM server_drafts WHERE rowid = ?1;",
         "server_draft_attachments" => {
-            "SELECT project_id, scope_kind FROM server_draft_attachments WHERE rowid = ?1;"
+            "SELECT d.project_id, d.scope_kind
+             FROM server_draft_attachments AS a
+             JOIN server_drafts AS d ON d.id = a.draft_id
+             WHERE a.rowid = ?1;"
         }
         "server_draft_quotes" => {
-            "SELECT project_id, scope_kind FROM server_draft_quotes WHERE rowid = ?1;"
+            "SELECT d.project_id, d.scope_kind
+             FROM server_draft_quotes AS q
+             JOIN server_drafts AS d ON d.id = q.draft_id
+             WHERE q.rowid = ?1;"
         }
         _ => return Ok(None),
     };
-    let row: Option<(String, String)> = connection
+    let row: Option<(Option<String>, String)> = connection
         .query_row(sql, params![rowid], |entry| {
             Ok((entry.get(0)?, entry.get(1)?))
         })
@@ -284,10 +333,11 @@ fn resolve_server_draft_change_signal(
     };
     let scope_kind =
         DraftScopeKind::from_str(&raw_scope).map_err(StoredValueError::DraftScopeKind)?;
-    Ok(Some(ChangeSignal::for_project(
-        scope_kind.change_topic(),
-        ProjectId::new(project_id),
-    )))
+    let scope = match project_id {
+        Some(pid) => ChangeScope::Project(ProjectId::new(pid)),
+        None => ChangeScope::Scratch,
+    };
+    Ok(Some(ChangeSignal::scoped(scope_kind.change_topic(), scope)))
 }
 
 fn project_id_sql_for_table(table: &str) -> Option<&'static str> {
@@ -295,7 +345,12 @@ fn project_id_sql_for_table(table: &str) -> Option<&'static str> {
         "projects" => Some("SELECT id FROM projects WHERE rowid = ?1;"),
         "project_worktrees" => Some("SELECT project_id FROM project_worktrees WHERE rowid = ?1;"),
         "schedules" => Some("SELECT project_id FROM schedules WHERE rowid = ?1;"),
-        _ => board_table_project_id_sql(table).or_else(|| ledger_table_project_id_sql(table)),
+        "standing_grants" => Some("SELECT project_id FROM standing_grants WHERE rowid = ?1;"),
+        "subagents" => Some("SELECT project_id FROM subagents WHERE rowid = ?1;"),
+        "imported_terminal_sessions" => {
+            Some("SELECT project_id FROM imported_terminal_sessions WHERE rowid = ?1;")
+        }
+        _ => board_table_project_id_sql(table),
     }
 }
 
@@ -313,40 +368,37 @@ fn board_table_project_id_sql(table: &str) -> Option<&'static str> {
     Some(sql)
 }
 
-fn ledger_table_project_id_sql(table: &str) -> Option<&'static str> {
+fn ledger_table_scope_sql(table: &str) -> Option<&'static str> {
     let sql = match table {
-        "conversations" => "SELECT project_id FROM conversations WHERE rowid = ?1;",
-        "standing_grants" => "SELECT project_id FROM standing_grants WHERE rowid = ?1;",
-        "subagents" => "SELECT project_id FROM subagents WHERE rowid = ?1;",
-        "imported_terminal_sessions" => {
-            "SELECT project_id FROM imported_terminal_sessions WHERE rowid = ?1;"
+        "conversations" => {
+            "SELECT project_id, conversation_kind FROM conversations WHERE rowid = ?1;"
         }
         "conversation_blocks" => {
-            "SELECT c.project_id
+            "SELECT c.project_id, c.conversation_kind
              FROM conversation_blocks AS cb
              JOIN conversations AS c ON c.id = cb.conversation_id
              WHERE cb.rowid = ?1;"
         }
         "block_streaming_text" => {
-            "SELECT c.project_id
+            "SELECT c.project_id, c.conversation_kind
              FROM block_streaming_text AS s
              JOIN conversations AS c ON c.id = s.conversation_id
              WHERE s.rowid = ?1;"
         }
         "block_streaming_thinking" => {
-            "SELECT c.project_id
+            "SELECT c.project_id, c.conversation_kind
              FROM block_streaming_thinking AS s
              JOIN conversations AS c ON c.id = s.conversation_id
              WHERE s.rowid = ?1;"
         }
         "block_streaming_tool_call" => {
-            "SELECT c.project_id
+            "SELECT c.project_id, c.conversation_kind
              FROM block_streaming_tool_call AS s
              JOIN conversations AS c ON c.id = s.conversation_id
              WHERE s.rowid = ?1;"
         }
         "block_queued_attachment" => {
-            "SELECT c.project_id
+            "SELECT c.project_id, c.conversation_kind
              FROM block_queued_attachment AS a
              JOIN conversation_blocks AS cb ON cb.block_id = a.block_id
              JOIN conversations AS c ON c.id = cb.conversation_id
@@ -354,14 +406,14 @@ fn ledger_table_project_id_sql(table: &str) -> Option<&'static str> {
              LIMIT 1;"
         }
         "blocks" => {
-            "SELECT c.project_id
+            "SELECT c.project_id, c.conversation_kind
              FROM conversation_blocks AS cb
              JOIN conversations AS c ON c.id = cb.conversation_id
              WHERE cb.block_id = ?1
              LIMIT 1;"
         }
         other if other.starts_with("block_") => {
-            "SELECT c.project_id
+            "SELECT c.project_id, c.conversation_kind
              FROM conversation_blocks AS cb
              JOIN conversations AS c ON c.id = cb.conversation_id
              WHERE cb.block_id = ?1

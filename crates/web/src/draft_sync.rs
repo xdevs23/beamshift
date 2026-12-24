@@ -41,7 +41,7 @@ impl DraftsRevs {
     pub const fn signal_for_scope(self, scope: DraftScopeKindWire) -> Option<ReadSignal<u64>> {
         match scope {
             DraftScopeKindWire::ManagerChat => Some(self.manager),
-            DraftScopeKindWire::CodingChat => Some(self.coding),
+            DraftScopeKindWire::CodingChat | DraftScopeKindWire::ScratchChat => Some(self.coding),
             DraftScopeKindWire::BoardTask | DraftScopeKindWire::BoardComment => Some(self.board),
             DraftScopeKindWire::Unknown => None,
         }
@@ -239,7 +239,7 @@ pub enum BoardTaskDraftField {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DraftSyncTarget {
-    pub project_id: String,
+    pub project_id: Option<String>,
     pub scope_kind: DraftScopeKindWire,
     pub target_id: String,
 }
@@ -252,19 +252,49 @@ impl DraftSyncTarget {
         target_id: impl Into<String>,
     ) -> Self {
         Self {
-            project_id: project_id.into(),
+            project_id: Some(project_id.into()),
             scope_kind,
             target_id: target_id.into(),
         }
     }
 
     #[must_use]
-    pub fn for_chat(role: ChatSurfaceRole, project_id: &str, conversation_id: Option<i64>) -> Self {
-        Self::new(
-            project_id,
-            chat_draft_scope(role),
-            chat_draft_target_id(conversation_id),
-        )
+    pub fn for_scratch_chat(conversation_id: Option<i64>) -> Self {
+        Self {
+            project_id: None,
+            scope_kind: DraftScopeKindWire::ScratchChat,
+            target_id: chat_draft_target_id(conversation_id),
+        }
+    }
+
+    #[must_use]
+    pub fn for_chat(
+        role: ChatSurfaceRole,
+        project_id: Option<&str>,
+        conversation_id: Option<i64>,
+    ) -> Self {
+        match role {
+            ChatSurfaceRole::ScratchSession => Self::for_scratch_chat(conversation_id),
+            ChatSurfaceRole::Manager | ChatSurfaceRole::CodingSession => Self {
+                project_id: project_id.map(str::to_owned),
+                scope_kind: chat_draft_scope(role),
+                target_id: chat_draft_target_id(conversation_id),
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        if self.target_id.is_empty() {
+            return false;
+        }
+        if self.scope_kind == DraftScopeKindWire::ScratchChat {
+            self.project_id.is_none()
+        } else {
+            self.project_id
+                .as_deref()
+                .is_some_and(|pid| !pid.is_empty())
+        }
     }
 
     #[must_use]
@@ -312,6 +342,7 @@ pub const fn chat_draft_scope(role: ChatSurfaceRole) -> DraftScopeKindWire {
     match role {
         ChatSurfaceRole::Manager => DraftScopeKindWire::ManagerChat,
         ChatSurfaceRole::CodingSession => DraftScopeKindWire::CodingChat,
+        ChatSurfaceRole::ScratchSession => DraftScopeKindWire::ScratchChat,
     }
 }
 
@@ -979,7 +1010,7 @@ pub fn flush_all_dirty_keepalive() {
                 quotes: normalized.quotes,
                 expected_revision,
             };
-            api::put_server_draft_keepalive(&target.project_id, &request);
+            api::put_server_draft_keepalive(target.project_id.as_deref(), &request);
         }
     }
 }
@@ -996,11 +1027,13 @@ fn legacy_local_storage_keys(target: &DraftSyncTarget) -> Option<(String, String
     let prefix = match target.scope_kind {
         DraftScopeKindWire::ManagerChat => "beamshift:manager-draft:",
         DraftScopeKindWire::CodingChat => "beamshift:session-draft:",
-        DraftScopeKindWire::BoardTask
+        DraftScopeKindWire::ScratchChat
+        | DraftScopeKindWire::BoardTask
         | DraftScopeKindWire::BoardComment
         | DraftScopeKindWire::Unknown => return None,
     };
-    let text_key = format!("{prefix}{}:{}", target.project_id, target.target_id);
+    let project_id = target.project_id.as_deref()?;
+    let text_key = format!("{prefix}{project_id}:{}", target.target_id);
     let extras_key = format!("{text_key}:extras");
     Some((text_key, extras_key))
 }
@@ -1477,9 +1510,12 @@ impl DraftSyncController {
 
     fn spawn_fetch(self, target: DraftSyncTarget, epoch: u64, is_initial: bool) {
         spawn_local(async move {
-            let outcome =
-                api::fetch_server_draft(&target.project_id, target.scope_kind, &target.target_id)
-                    .await;
+            let outcome = api::fetch_server_draft(
+                target.project_id.as_deref(),
+                target.scope_kind,
+                &target.target_id,
+            )
+            .await;
             if self.generation.try_get_value() != Some(epoch) {
                 return;
             }
@@ -1647,7 +1683,7 @@ impl DraftSyncController {
                 quotes: current.quotes.clone(),
                 expected_revision,
             };
-            match api::put_server_draft(&target.project_id, &request).await {
+            match api::put_server_draft(target.project_id.as_deref(), &request).await {
                 Ok(PutServerDraftOutcome::Saved(saved)) => {
                     let server_rev = saved
                         .revision
@@ -1840,14 +1876,15 @@ async fn finish_detached_in_flight(
             quotes: normalized.quotes.clone(),
             expected_revision: saved_revision,
         };
-        match api::put_server_draft(&target.project_id, &req).await {
+        match api::put_server_draft(target.project_id.as_deref(), &req).await {
             Ok(PutServerDraftOutcome::Saved(_)) => {}
             Ok(PutServerDraftOutcome::Conflict(conflict)) => {
                 let retry = PutServerDraftRequest {
                     expected_revision: conflict.revision,
                     ..req
                 };
-                if let Err(err) = api::put_server_draft(&target.project_id, &retry).await {
+                if let Err(err) = api::put_server_draft(target.project_id.as_deref(), &retry).await
+                {
                     leptos::logging::warn!("handoff draft retry failed: {err}");
                 }
             }
@@ -1856,7 +1893,7 @@ async fn finish_detached_in_flight(
     } else if cleared_by_send
         && let Some(rev) = saved_revision
         && let Err(err) = api::delete_server_draft(
-            &target.project_id,
+            target.project_id.as_deref(),
             target.scope_kind,
             &target.target_id,
             Some(rev),
@@ -1876,7 +1913,7 @@ fn persist_server_draft_bg_with_rev(
     snapshot: DraftSnapshot,
     expected_revision: Option<i64>,
 ) {
-    if target.project_id.is_empty() || target.target_id.is_empty() {
+    if !target.is_valid() {
         return;
     }
     let normalized = snapshot.normalized();
@@ -1890,14 +1927,15 @@ fn persist_server_draft_bg_with_rev(
             quotes: normalized.quotes,
             expected_revision,
         };
-        match api::put_server_draft(&target.project_id, &request).await {
+        match api::put_server_draft(target.project_id.as_deref(), &request).await {
             Ok(PutServerDraftOutcome::Saved(_)) => {}
             Ok(PutServerDraftOutcome::Conflict(conflict)) => {
                 let retry = PutServerDraftRequest {
                     expected_revision: conflict.revision,
                     ..request
                 };
-                if let Err(err) = api::put_server_draft(&target.project_id, &retry).await {
+                if let Err(err) = api::put_server_draft(target.project_id.as_deref(), &retry).await
+                {
                     leptos::logging::warn!("background draft save retry failed: {err}");
                 }
             }
@@ -1911,24 +1949,27 @@ pub fn merge_and_persist_server_draft_bg(
     incoming: DraftSnapshot,
     prepend_body: bool,
 ) {
-    if target.project_id.is_empty() || target.target_id.is_empty() || incoming.is_empty() {
+    if !target.is_valid() || incoming.is_empty() {
         return;
     }
     let incoming = incoming.normalized();
     spawn_local(async move {
-        let (existing_snap, mut expected_rev) =
-            match api::fetch_server_draft(&target.project_id, target.scope_kind, &target.target_id)
-                .await
-            {
-                Ok(resp) => (
-                    resp.draft
-                        .as_ref()
-                        .map(DraftSnapshot::from_dto)
-                        .unwrap_or_default(),
-                    Some(resp.revision.unwrap_or(0)),
-                ),
-                Err(_) => (DraftSnapshot::default(), None),
-            };
+        let (existing_snap, mut expected_rev) = match api::fetch_server_draft(
+            target.project_id.as_deref(),
+            target.scope_kind,
+            &target.target_id,
+        )
+        .await
+        {
+            Ok(resp) => (
+                resp.draft
+                    .as_ref()
+                    .map(DraftSnapshot::from_dto)
+                    .unwrap_or_default(),
+                Some(resp.revision.unwrap_or(0)),
+            ),
+            Err(_) => (DraftSnapshot::default(), None),
+        };
         let mut merged = merge_draft_snapshots(&existing_snap, &incoming, prepend_body);
         for attempt in 0..=MAX_CONFLICT_RETRIES {
             let request = PutServerDraftRequest {
@@ -1940,7 +1981,7 @@ pub fn merge_and_persist_server_draft_bg(
                 quotes: merged.quotes.clone(),
                 expected_revision: expected_rev,
             };
-            match api::put_server_draft(&target.project_id, &request).await {
+            match api::put_server_draft(target.project_id.as_deref(), &request).await {
                 Ok(PutServerDraftOutcome::Conflict(conflict)) if attempt < MAX_CONFLICT_RETRIES => {
                     let current = conflict
                         .draft
@@ -1967,15 +2008,17 @@ pub fn merge_source_into_target_server_draft_bg(
     clear_source: bool,
     prepend_body: bool,
 ) {
-    if target.project_id.is_empty() || target.target_id.is_empty() {
+    if !target.is_valid() {
         return;
     }
     spawn_local(async move {
-        let (source_snap, source_rev) = if !source.project_id.is_empty()
-            && !source.target_id.is_empty()
-        {
-            match api::fetch_server_draft(&source.project_id, source.scope_kind, &source.target_id)
-                .await
+        let (source_snap, source_rev) = if source.is_valid() {
+            match api::fetch_server_draft(
+                source.project_id.as_deref(),
+                source.scope_kind,
+                &source.target_id,
+            )
+            .await
             {
                 Ok(resp) => (
                     resp.draft
@@ -1992,7 +2035,7 @@ pub fn merge_source_into_target_server_draft_bg(
         let combined_incoming = merge_draft_snapshots(&source_snap, &extra, prepend_body);
         if !combined_incoming.is_empty() {
             let (existing_target, mut expected_rev) = match api::fetch_server_draft(
-                &target.project_id,
+                target.project_id.as_deref(),
                 target.scope_kind,
                 &target.target_id,
             )
@@ -2019,7 +2062,7 @@ pub fn merge_source_into_target_server_draft_bg(
                     quotes: merged.quotes.clone(),
                     expected_revision: expected_rev,
                 };
-                match api::put_server_draft(&target.project_id, &request).await {
+                match api::put_server_draft(target.project_id.as_deref(), &request).await {
                     Ok(PutServerDraftOutcome::Conflict(conflict))
                         if attempt < MAX_CONFLICT_RETRIES =>
                     {
@@ -2042,10 +2085,9 @@ pub fn merge_source_into_target_server_draft_bg(
             }
         }
         if clear_source
-            && !source.project_id.is_empty()
-            && !source.target_id.is_empty()
+            && source.is_valid()
             && let Err(err) = api::delete_server_draft(
-                &source.project_id,
+                source.project_id.as_deref(),
                 source.scope_kind,
                 &source.target_id,
                 source_rev,
@@ -2058,12 +2100,12 @@ pub fn merge_source_into_target_server_draft_bg(
 }
 
 pub fn delete_server_draft_bg(target: DraftSyncTarget, expected_revision: Option<i64>) {
-    if target.project_id.is_empty() || target.target_id.is_empty() {
+    if !target.is_valid() {
         return;
     }
     spawn_local(async move {
         if let Err(err) = api::delete_server_draft(
-            &target.project_id,
+            target.project_id.as_deref(),
             target.scope_kind,
             &target.target_id,
             expected_revision,

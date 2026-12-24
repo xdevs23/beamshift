@@ -44,7 +44,10 @@ pub(super) struct LocalCalendarBounds {
 pub(super) fn conversation_title(conv: &ManagerConversationDto) -> Cow<'_, str> {
     match conv.title.as_deref().map(str::trim) {
         Some(title) if !title.is_empty() => Cow::Borrowed(title),
-        _ => Cow::Owned(format!("Chat #{}", conv.id)),
+        _ => match conv.scratch.as_ref().map(|s| s.name.trim()) {
+            Some(name) if !name.is_empty() => Cow::Borrowed(name),
+            _ => Cow::Owned(format!("Chat #{}", conv.id)),
+        },
     }
 }
 

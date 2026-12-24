@@ -41,8 +41,9 @@ fn build_supervision_snapshot() -> HarnessResult<SupervisionResponse> {
         agents: vec![
             SupervisionAgentDto {
                 conversation_id: 201,
-                project_id: String::from(PROJECT_ID),
+                project_id: Some(String::from(PROJECT_ID)),
                 project_name: String::from(PROJECT_NAME),
+                scratch: None,
                 kind: SupervisionAgentKindWire::Manager,
                 title: Some(String::from("Visual harness rollout")),
                 harness: Some(agy.clone()),
@@ -85,8 +86,9 @@ fn build_supervision_snapshot() -> HarnessResult<SupervisionResponse> {
             },
             SupervisionAgentDto {
                 conversation_id: 202,
-                project_id: String::from(PROJECT_ID),
+                project_id: Some(String::from(PROJECT_ID)),
                 project_name: String::from(PROJECT_NAME),
+                scratch: None,
                 kind: SupervisionAgentKindWire::Coding,
                 title: Some(String::from("Popover clipping fix")),
                 harness: Some(codex),
@@ -98,8 +100,9 @@ fn build_supervision_snapshot() -> HarnessResult<SupervisionResponse> {
             },
             SupervisionAgentDto {
                 conversation_id: 203,
-                project_id: String::from(PROJECT_ID),
+                project_id: Some(String::from(PROJECT_ID)),
                 project_name: String::from(PROJECT_NAME),
+                scratch: None,
                 kind: SupervisionAgentKindWire::Coding,
                 title: Some(String::from("Idle archive check")),
                 harness: None,

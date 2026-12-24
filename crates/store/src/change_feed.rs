@@ -33,6 +33,7 @@ impl TableChange {
             "board_entries" | "board_entry_facts" => Some(ChangeTopic::Board),
             "host_command_requests" => Some(ChangeTopic::Hostdo),
             "conversations"
+            | "scratch_conversations"
             | "blocks"
             | "conversation_blocks"
             | "standing_grants"

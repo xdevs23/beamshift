@@ -254,7 +254,10 @@ async fn move_conversation_stops_active_turn_demotes_queue_keeps_attachments_and
 
     assert_eq!(outcome.status, StatusCode::OK);
     assert_eq!(outcome.conversation.id, conv.id);
-    assert_eq!(outcome.conversation.project_id, target_project);
+    assert_eq!(
+        outcome.conversation.project_id,
+        Some(target_project.clone())
+    );
     assert_eq!(outcome.conversation.parent_id, None);
     assert_eq!(
         outcome.demoted_messages,
@@ -463,7 +466,7 @@ async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
             .ok_or(ManagerApiError::ConversationNotFound {
                 id: conv.id.as_i64(),
             })?;
-    assert_eq!(unchanged.project_id, source_project);
+    assert_eq!(unchanged.project_id, Some(source_project));
     assert_eq!(fx.store.list_blocks(conv.id)?.len(), 2);
     assert!(fx.store.get_manager_session(conv.id)?.is_some());
     assert!(fx.store.list_conversations(&target_project)?.is_empty());
@@ -519,7 +522,7 @@ async fn fork_conversation_copies_top_level_regular_attachments_skips_subdirs_an
     assert!(outcome.demoted_messages.is_empty());
     let forked = outcome.conversation;
     assert_ne!(forked.id, conv_id);
-    assert_eq!(forked.project_id, target_project);
+    assert_eq!(forked.project_id, Some(target_project));
     assert_eq!(forked.parent_id, None);
     assert_eq!(forked.inherited_block_count, tail_id);
     assert_eq!(

@@ -901,7 +901,7 @@ async fn isolated_deriver_spec_disables_tools_and_collect_turn_text_aborts_on_to
     let pi = HarnessId::parse("pi")?;
     let request = TitleDeriveRequest {
         conversation_id: ConversationId::new(7),
-        project_id: ProjectId::new("proj-iso"),
+        project_id: Some(ProjectId::new("proj-iso")),
         harness: pi.clone(),
         model: String::from("pi-standard"),
         reasoning_effort: ReasoningEffortLevel::None,

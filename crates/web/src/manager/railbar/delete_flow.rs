@@ -10,6 +10,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{Event, EventTarget};
 
+use crate::chat_role::ChatScope;
 use crate::manager::railbar::tree::{
     FilterMode, LocalCalendarBounds, build_grouped_tree, conversation_title, flatten_tree_ids,
     pick_next_active_after_delete,
@@ -20,7 +21,7 @@ pub(super) const UNDO_WINDOW_MS: i32 = 6_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PendingDelete {
-    pub(super) project_id: String,
+    pub(super) scope: ChatScope,
     pub(super) conversation_id: i64,
     pub(super) title: String,
     pub(super) was_active: bool,
@@ -34,7 +35,7 @@ pub(super) struct ConfirmDeletePlan {
 }
 
 pub(super) struct ConfirmDeleteInput<'a> {
-    pub(super) project_id: &'a str,
+    pub(super) scope: &'a ChatScope,
     pub(super) conversations: &'a [ManagerConversationDto],
     pub(super) hidden_ids: &'a HashSet<i64>,
     pub(super) unread_ids: &'a HashSet<i64>,
@@ -67,7 +68,7 @@ pub(super) enum UndoTimerAction {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct DeleteFlowEffects {
-    pub(super) commit: Option<(String, i64)>,
+    pub(super) commit: Option<(ChatScope, i64)>,
     pub(super) navigation: DeleteNavigation,
     pub(super) timer: UndoTimerAction,
     pub(super) announcement: Option<String>,
@@ -98,13 +99,13 @@ impl DeleteFlowState {
     ) -> DeleteFlowEffects {
         let mut effects = self.commit_pending();
         let mut effective_hidden = input.hidden_ids.clone();
-        if let Some((ref committed_pid, committed_cid)) = effects.commit
-            && committed_pid == input.project_id
+        if let Some((ref committed_scope, committed_cid)) = effects.commit
+            && committed_scope == input.scope
         {
             effective_hidden.extend([committed_cid]);
         }
         let Some(plan) = plan_confirm_delete(
-            input.project_id,
+            input.scope,
             input.conversations,
             &effective_hidden,
             input.unread_ids,
@@ -152,7 +153,7 @@ impl DeleteFlowState {
             ..DeleteFlowEffects::default()
         };
         if let Some(pending) = self.pending_delete.take() {
-            effects.commit = Some((pending.project_id, pending.conversation_id));
+            effects.commit = Some((pending.scope, pending.conversation_id));
         }
         effects
     }
@@ -160,7 +161,7 @@ impl DeleteFlowState {
 
 #[must_use]
 pub(super) fn plan_confirm_delete(
-    project_id: &str,
+    scope: &ChatScope,
     conversations: &[ManagerConversationDto],
     hidden_ids: &HashSet<i64>,
     unread_ids: &HashSet<i64>,
@@ -200,7 +201,7 @@ pub(super) fn plan_confirm_delete(
     };
     Some(ConfirmDeletePlan {
         pending: PendingDelete {
-            project_id: project_id.to_owned(),
+            scope: scope.clone(),
             conversation_id: target_id,
             title,
             was_active,
@@ -217,8 +218,8 @@ struct UndoTimerSlot {
 struct DeleteFlowInner {
     state: DeleteFlowState,
     timer_slot: Rc<RefCell<UndoTimerSlot>>,
-    on_commit_delete: Callback<(String, i64)>,
-    on_keepalive_delete: Callback<(String, i64)>,
+    on_commit_delete: Callback<(ChatScope, i64)>,
+    on_keepalive_delete: Callback<(ChatScope, i64)>,
     on_select: Callback<i64>,
     on_new_chat: Callback<()>,
 }
@@ -251,8 +252,8 @@ pub(super) struct RailbarDeleteController {
 
 impl RailbarDeleteController {
     pub(super) fn new(
-        on_commit_delete: Callback<(String, i64)>,
-        on_keepalive_delete: Callback<(String, i64)>,
+        on_commit_delete: Callback<(ChatScope, i64)>,
+        on_keepalive_delete: Callback<(ChatScope, i64)>,
         on_select: Callback<i64>,
         on_new_chat: Callback<()>,
     ) -> Self {

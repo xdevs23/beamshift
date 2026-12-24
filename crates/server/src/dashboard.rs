@@ -3,7 +3,7 @@
 mod vitals;
 mod vm_obs;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -273,6 +273,7 @@ struct RawDashboardInputs {
     vm_records: Vec<RunningVmRecord>,
     vm_host_data: Vec<RawVmHostData>,
     vm_probes: Vec<TelemetryProbeOutcome>,
+    vm_conversations: HashMap<String, i64>,
     vitals: BaseHostVitals,
 }
 
@@ -346,6 +347,17 @@ async fn collect_raw_dashboard_inputs(
         })?;
 
     let vm_probes = sample_vm_telemetry(&vm_records, context);
+    let vm_conversations: HashMap<String, i64> = context
+        .manager_vms
+        .live_vm_snapshots()
+        .await
+        .into_iter()
+        .filter_map(|(conv_id, snapshot)| {
+            snapshot
+                .vm_id
+                .map(|vm_id| (vm_id.into_inner(), conv_id.as_i64()))
+        })
+        .collect();
     let records_for_host = vm_records.clone();
     let (tabs_result, vm_host_result) = tokio::join!(context.daemon.list_tabs(None), async {
         if records_for_host.is_empty() {
@@ -375,6 +387,7 @@ async fn collect_raw_dashboard_inputs(
         vm_records,
         vm_host_data,
         vm_probes,
+        vm_conversations,
         vitals,
     })
 }
@@ -392,6 +405,7 @@ fn assemble_snapshot(
             projects: &inputs.store_data.projects,
             worktrees: &inputs.store_data.worktrees,
             tabs: &inputs.tabs,
+            vm_conversations: &inputs.vm_conversations,
             mcp_auth: &context.mcp_auth,
         },
         vm_cpu,

@@ -29,6 +29,7 @@ use crate::manager_attachments::{
 };
 use crate::manager_vm::workspace_dir_for;
 use crate::routes::ServerContext;
+use crate::staged_attachment_store::StagedAttachmentOwner;
 
 #[derive(Clone)]
 pub struct ManagerAttachmentServeState {
@@ -146,7 +147,7 @@ pub async fn upload_manager_attachment(
     upload_attachment_inner(
         &context,
         StagedAttachmentSurface::Manager,
-        project_id,
+        Some(project_id),
         request,
     )
     .await
@@ -165,16 +166,27 @@ pub async fn upload_session_attachment(
     upload_attachment_inner(
         &context,
         StagedAttachmentSurface::Sessions,
-        project_id,
+        Some(project_id),
         request,
     )
     .await
 }
 
+pub async fn upload_scratch_attachment(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    request: Request,
+) -> Result<Json<ManagerAttachmentUploadResponse>, ManagerAttachmentApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerAttachmentApiError::Auth)?;
+    upload_attachment_inner(&context, StagedAttachmentSurface::Scratch, None, request).await
+}
+
 async fn upload_attachment_inner(
     context: &ServerContext,
     surface: StagedAttachmentSurface,
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     request: Request,
 ) -> Result<Json<ManagerAttachmentUploadResponse>, ManagerAttachmentApiError> {
     let filename =
@@ -182,11 +194,14 @@ async fn upload_attachment_inner(
             AttachmentNameHeaderError::Missing => ManagerAttachmentApiError::MissingFileName,
             AttachmentNameHeaderError::Unreadable => ManagerAttachmentApiError::UnreadableFileName,
         })?;
-    ensure_project_exists_in_store(&context.store, &project_id).await?;
+    if let Some(pid) = project_id.as_ref() {
+        ensure_project_exists_in_store(&context.store, pid).await?;
+    }
 
+    let owner = StagedAttachmentOwner::from_project_id(project_id.as_ref());
     let staged = context
         .manager_attachments
-        .store(surface, &project_id, &filename, request.into_body())
+        .store_for_owner(surface, owner, &filename, request.into_body())
         .await
         .map_err(|err| match err {
             ManagerAttachmentStoreError::InvalidProjectId => {
@@ -222,7 +237,7 @@ pub async fn serve_manager_staged_attachment(
     serve_staged_attachment_inner(
         &state,
         StagedAttachmentSurface::Manager,
-        project_id,
+        Some(project_id),
         attachment_id,
         query,
     )
@@ -242,7 +257,26 @@ pub async fn serve_session_staged_attachment(
     serve_staged_attachment_inner(
         &state,
         StagedAttachmentSurface::Sessions,
-        project_id,
+        Some(project_id),
+        attachment_id,
+        query,
+    )
+    .await
+}
+
+pub async fn serve_scratch_staged_attachment(
+    session: AuthenticatedSession,
+    State(state): State<ManagerStagedAttachmentServeState>,
+    AxumPath(attachment_id): AxumPath<String>,
+    Query(query): Query<AttachmentDownloadQuery>,
+) -> Result<Response, ManagerAttachmentApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerAttachmentApiError::Auth)?;
+    serve_staged_attachment_inner(
+        &state,
+        StagedAttachmentSurface::Scratch,
+        None,
         attachment_id,
         query,
     )
@@ -252,17 +286,20 @@ pub async fn serve_session_staged_attachment(
 async fn serve_staged_attachment_inner(
     state: &ManagerStagedAttachmentServeState,
     surface: StagedAttachmentSurface,
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     attachment_id: String,
     query: AttachmentDownloadQuery,
 ) -> Result<Response, ManagerAttachmentApiError> {
-    ensure_project_exists_in_store(&state.store, &project_id).await?;
+    if let Some(pid) = project_id.as_ref() {
+        ensure_project_exists_in_store(&state.store, pid).await?;
+    }
 
     let manager_attachments = Arc::clone(&state.manager_attachments);
     let pid_for_open = project_id.clone();
     let aid_for_open = attachment_id.clone();
     let opened = task::spawn_blocking(move || {
-        manager_attachments.open_pending(surface, &pid_for_open, &aid_for_open)
+        let owner = StagedAttachmentOwner::from_project_id(pid_for_open.as_ref());
+        manager_attachments.open_pending_for_owner(surface, owner, &aid_for_open)
     })
     .await
     .map_err(|err| {
@@ -279,7 +316,7 @@ async fn serve_staged_attachment_inner(
         ManagerAttachmentResolveError::UnexpectedDirectoryState { .. } => {
             warn!(
                 %err,
-                project_id = project_id.as_str(),
+                project_id = project_id.as_ref().map(ProjectId::as_str),
                 attachment_id = attachment_id.as_str(),
                 "unexpected staged attachment directory state"
             );
@@ -293,7 +330,7 @@ async fn serve_staged_attachment_inner(
             | ConfinedPathError::Symlink => {
                 warn!(
                     %source,
-                    project_id = project_id.as_str(),
+                    project_id = project_id.as_ref().map(ProjectId::as_str),
                     attachment_id = attachment_id.as_str(),
                     "confined staged attachment directory rejected"
                 );
@@ -302,7 +339,7 @@ async fn serve_staged_attachment_inner(
             ConfinedPathError::PermissionDenied(io_err) | ConfinedPathError::Io(io_err) => {
                 error!(
                     %io_err,
-                    project_id = project_id.as_str(),
+                    project_id = project_id.as_ref().map(ProjectId::as_str),
                     attachment_id = attachment_id.as_str(),
                     "failed to open staged attachment directory"
                 );
@@ -312,7 +349,7 @@ async fn serve_staged_attachment_inner(
         ManagerAttachmentResolveError::Io { source, .. } => {
             error!(
                 %source,
-                project_id = project_id.as_str(),
+                project_id = project_id.as_ref().map(ProjectId::as_str),
                 attachment_id = attachment_id.as_str(),
                 "failed to inspect staged attachment directory"
             );
@@ -331,7 +368,7 @@ async fn serve_staged_attachment_inner(
             ServeConfinedAttachmentError::Io(io_err) => {
                 error!(
                     %io_err,
-                    project_id = project_id.as_str(),
+                    project_id = project_id.as_ref().map(ProjectId::as_str),
                     attachment_id = attachment_id.as_str(),
                     "failed to read staged attachment"
                 );
@@ -352,7 +389,7 @@ pub async fn delete_manager_attachment(
     delete_attachment_inner(
         &context,
         StagedAttachmentSurface::Manager,
-        &project_id,
+        StagedAttachmentOwner::Project(&project_id),
         &attachment_id,
     )
     .await
@@ -370,7 +407,24 @@ pub async fn delete_session_attachment(
     delete_attachment_inner(
         &context,
         StagedAttachmentSurface::Sessions,
-        &project_id,
+        StagedAttachmentOwner::Project(&project_id),
+        &attachment_id,
+    )
+    .await
+}
+
+pub async fn delete_scratch_attachment(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    AxumPath(attachment_id): AxumPath<String>,
+) -> Result<StatusCode, ManagerAttachmentApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerAttachmentApiError::Auth)?;
+    delete_attachment_inner(
+        &context,
+        StagedAttachmentSurface::Scratch,
+        StagedAttachmentOwner::Scratch,
         &attachment_id,
     )
     .await
@@ -379,12 +433,12 @@ pub async fn delete_session_attachment(
 async fn delete_attachment_inner(
     context: &ServerContext,
     surface: StagedAttachmentSurface,
-    project_id: &ProjectId,
+    owner: StagedAttachmentOwner<'_>,
     attachment_id: &str,
 ) -> Result<StatusCode, ManagerAttachmentApiError> {
     context
         .manager_attachments
-        .delete(surface, project_id, attachment_id)
+        .delete_for_owner(surface, owner, attachment_id)
         .await
         .map_err(|err| match err {
             ManagerAttachmentDeleteError::InvalidProjectId => {
@@ -413,7 +467,7 @@ pub async fn serve_conversation_attachment(
         .map_err(ManagerAttachmentApiError::Auth)?;
     serve_conversation_attachment_for_kind(
         state,
-        pid,
+        Some(pid),
         raw_conv_id,
         name,
         query,
@@ -434,7 +488,7 @@ pub async fn serve_session_conversation_attachment(
         .map_err(ManagerAttachmentApiError::Auth)?;
     serve_conversation_attachment_for_kind(
         state,
-        pid,
+        Some(pid),
         raw_conv_id,
         name,
         query,
@@ -443,9 +497,29 @@ pub async fn serve_session_conversation_attachment(
     .await
 }
 
+pub async fn serve_scratch_conversation_attachment(
+    session: AuthenticatedSession,
+    State(state): State<ManagerAttachmentServeState>,
+    AxumPath((raw_conv_id, name)): AxumPath<(i64, String)>,
+    Query(query): Query<AttachmentDownloadQuery>,
+) -> Result<Response, ManagerAttachmentApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerAttachmentApiError::Auth)?;
+    serve_conversation_attachment_for_kind(
+        state,
+        None,
+        raw_conv_id,
+        name,
+        query,
+        ConversationKind::Scratch,
+    )
+    .await
+}
+
 async fn serve_conversation_attachment_for_kind(
     state: ManagerAttachmentServeState,
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     raw_conv_id: i64,
     name: String,
     query: AttachmentDownloadQuery,
@@ -454,7 +528,7 @@ async fn serve_conversation_attachment_for_kind(
     let conv_id = ConversationId::new(raw_conv_id);
     let display_name = resolve_conversation_attachment_display_name(
         &state.store,
-        &project_id,
+        project_id.as_ref(),
         conv_id,
         expected_kind,
         &name,
@@ -511,13 +585,13 @@ async fn serve_conversation_attachment_for_kind(
 
 async fn resolve_conversation_attachment_display_name(
     store: &Arc<SqliteStore>,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     conv_id: ConversationId,
     expected_kind: ConversationKind,
     storage_name: &str,
 ) -> Result<String, ManagerAttachmentApiError> {
     let store = Arc::clone(store);
-    let pid = project_id.clone();
+    let pid = project_id.cloned();
     let target_name = storage_name.to_owned();
     task::spawn_blocking(move || {
         let Some(conversation) = store

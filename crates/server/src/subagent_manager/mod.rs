@@ -2740,8 +2740,10 @@ fn resolve_subagent_prompt_mounts(
     workspace_kind: &ConversationWorkspaceKind,
 ) -> Result<SubagentPromptMounts, SubagentRuntimeError> {
     match (parent_kind, workspace_kind) {
-        (ConversationKind::Coding, ConversationWorkspaceKind::Coding { .. })
-        | (_, ConversationWorkspaceKind::Coding { .. }) => Ok(SubagentPromptMounts::Coding),
+        (
+            _,
+            ConversationWorkspaceKind::Coding { .. } | ConversationWorkspaceKind::Scratch { .. },
+        ) => Ok(SubagentPromptMounts::Coding),
         (ConversationKind::Coding, ConversationWorkspaceKind::Manager { .. }) => {
             Err(SubagentRuntimeError::CodingProjectDirUnavailable {
                 conversation_id: parent_conversation_id,
@@ -2769,7 +2771,10 @@ fn prepare_confined_subagent_dirs(
     subagent_id: SubagentId,
 ) -> Result<PreparedSubagentDirs, SubagentRuntimeError> {
     let (mut cwd_dir, ensure_child_dir): (ConfinedDir, EnsureSubdirFn) = match workspace_kind {
-        ConversationWorkspaceKind::Coding { project_dir } => (
+        ConversationWorkspaceKind::Coding { project_dir }
+        | ConversationWorkspaceKind::Scratch {
+            scratch_dir: project_dir,
+        } => (
             ConfinedDir::open_nofollow(project_dir).map_err(|source| {
                 SubagentRuntimeError::PrepareDirectory {
                     path: project_dir.clone(),

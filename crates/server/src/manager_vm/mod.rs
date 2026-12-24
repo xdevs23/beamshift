@@ -127,6 +127,9 @@ pub(crate) enum VmLaunchMode {
         project_dir: ProjectMountDir,
         git_dir: Option<PathBuf>,
     },
+    Scratch {
+        scratch_dir: PathBuf,
+    },
 }
 
 #[must_use]
@@ -383,6 +386,9 @@ pub enum ConversationWorkspaceKind {
     Coding {
         project_dir: PathBuf,
     },
+    Scratch {
+        scratch_dir: PathBuf,
+    },
 }
 
 impl ConversationWorkspaceKind {
@@ -390,6 +396,7 @@ impl ConversationWorkspaceKind {
     pub fn coding_project_dir(&self) -> Option<PathBuf> {
         match self {
             Self::Coding { project_dir } => Some(project_dir.clone()),
+            Self::Scratch { scratch_dir } => Some(scratch_dir.clone()),
             Self::Manager { .. } => None,
         }
     }
@@ -470,6 +477,10 @@ pub(super) enum VmLauncherMode<'a> {
         git_dir: Option<&'a Path>,
         vm_id_file: &'a Path,
     },
+    Scratch {
+        scratch_dir: &'a Path,
+        vm_id_file: &'a Path,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -494,6 +505,9 @@ enum ValidatedLaunchMode {
         git_dir: Option<PathBuf>,
         imported_mount: Option<ImportedSessionVmMount>,
     },
+    Scratch {
+        scratch_dir: PathBuf,
+    },
 }
 
 impl ValidatedLaunchMode {
@@ -515,6 +529,10 @@ impl ValidatedLaunchMode {
                 git_dir: git_dir.as_deref(),
                 vm_id_file,
             },
+            Self::Scratch { scratch_dir } => VmLauncherMode::Scratch {
+                scratch_dir,
+                vm_id_file,
+            },
         }
     }
 
@@ -530,12 +548,16 @@ impl ValidatedLaunchMode {
             Self::Coding { project_dir, .. } => ConversationWorkspaceKind::Coding {
                 project_dir: project_dir.clone(),
             },
+            Self::Scratch { scratch_dir } => ConversationWorkspaceKind::Scratch {
+                scratch_dir: scratch_dir.clone(),
+            },
         }
     }
 
     fn mounted_git_dir(&self) -> Option<PathBuf> {
         match self {
             Self::Manager { git_dir, .. } | Self::Coding { git_dir, .. } => git_dir.clone(),
+            Self::Scratch { .. } => None,
         }
     }
 
@@ -543,17 +565,18 @@ impl ValidatedLaunchMode {
         match self {
             Self::Manager { project_dir, .. } => project_dir.clone(),
             Self::Coding { project_dir, .. } => Some(project_dir.clone()),
+            Self::Scratch { scratch_dir } => Some(scratch_dir.clone()),
         }
     }
 
-    const fn is_coding(&self) -> bool {
-        matches!(self, Self::Coding { .. })
+    const fn uses_host_vm_id_file(&self) -> bool {
+        matches!(self, Self::Coding { .. } | Self::Scratch { .. })
     }
 
     const fn imported_mount(&self) -> Option<&ImportedSessionVmMount> {
         match self {
             Self::Coding { imported_mount, .. } => imported_mount.as_ref(),
-            Self::Manager { .. } => None,
+            Self::Manager { .. } | Self::Scratch { .. } => None,
         }
     }
 
@@ -567,7 +590,7 @@ impl ValidatedLaunchMode {
 
 struct ColdBootRequest<'a> {
     conv_id: ConversationId,
-    project_id: &'a ProjectId,
+    project_id: Option<&'a ProjectId>,
     launch_mode: ValidatedLaunchMode,
     workspace_dir: PathBuf,
     session_dir: PathBuf,
@@ -613,7 +636,7 @@ enum WarmVmAcquireOutcome {
 }
 
 struct AdoptionMetadata {
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     conversation_kind: ConversationKind,
     launch_mode: VmLaunchMode,
     has_streaming_tails: bool,
@@ -923,7 +946,7 @@ impl ManagerVmPool {
     pub(crate) async fn acquire_vm(
         &self,
         conv_id: ConversationId,
-        project_id: &ProjectId,
+        project_id: Option<&ProjectId>,
         launch_mode: &VmLaunchMode,
         cancel: &CancellationToken,
         status_sink: Option<BootStatusSink>,
@@ -1018,10 +1041,10 @@ impl ManagerVmPool {
     async fn validate_launch_mode(
         &self,
         conv_id: Option<ConversationId>,
-        project_id: &ProjectId,
+        project_id: Option<&ProjectId>,
         launch_mode: &VmLaunchMode,
     ) -> Result<ValidatedLaunchMode, ManagerVmLeaseError> {
-        let project_id = project_id.clone();
+        let project_id = project_id.cloned();
         let launch_mode = launch_mode.clone();
         let data_dir = self.data_dir.clone();
         let store = Arc::clone(&self.store);
@@ -1030,19 +1053,32 @@ impl ManagerVmPool {
             VmLaunchMode::Manager {
                 git_dir,
                 project_dir,
-            } => Ok(ValidatedLaunchMode::Manager {
-                git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
-                project_dir: project_dir
-                    .as_ref()
-                    .and_then(|dir| validate_project_mount(dir, &project_id, &data_dir)),
-            }),
+            } => {
+                let Some(project_id) = project_id.as_ref() else {
+                    return Ok(ValidatedLaunchMode::Manager {
+                        git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
+                        project_dir: None,
+                    });
+                };
+                Ok(ValidatedLaunchMode::Manager {
+                    git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
+                    project_dir: project_dir
+                        .as_ref()
+                        .and_then(|dir| validate_project_mount(dir, project_id, &data_dir)),
+                })
+            }
             VmLaunchMode::Coding {
                 project_dir,
                 git_dir,
             } => {
+                let Some(project_id) = project_id.as_ref() else {
+                    return Err(ManagerVmLeaseError::InvalidCodingProjectDir {
+                        path: project_dir.path().to_path_buf(),
+                    });
+                };
                 let worktree_id = project_dir.worktree_id().cloned();
                 let validated_project_dir =
-                    validate_project_mount(&project_dir, &project_id, &data_dir).ok_or_else(
+                    validate_project_mount(&project_dir, project_id, &data_dir).ok_or_else(
                         || ManagerVmLeaseError::InvalidCodingProjectDir {
                             path: project_dir.path().to_path_buf(),
                         },
@@ -1067,77 +1103,107 @@ impl ManagerVmPool {
                     imported_mount,
                 })
             }
+            VmLaunchMode::Scratch { scratch_dir } => {
+                let project_roots = crate::scratch_cleanup::load_project_roots(&store)
+                    .map_err(|source| ManagerVmLeaseError::Store { source })?;
+                let session =
+                    crate::scratch::ensure_scratch_dir_exists(&scratch_dir, &project_roots)
+                        .map_err(|_| ManagerVmLeaseError::InvalidCodingProjectDir {
+                            path: scratch_dir.clone(),
+                        })?;
+                let validated_scratch_dir = validate_project_mount_dir(&session.dir, &data_dir)
+                    .ok_or_else(|| ManagerVmLeaseError::InvalidCodingProjectDir {
+                        path: session.dir,
+                    })?;
+                Ok(ValidatedLaunchMode::Scratch {
+                    scratch_dir: validated_scratch_dir,
+                })
+            }
         })
         .await
         .map_err(|source| ManagerVmLeaseError::BlockingTask { source })?
+    }
+
+    async fn prepare_and_spawn_cold_boot(
+        &self,
+        request: &ColdBootRequest<'_>,
+        vm_id_file: &Path,
+    ) -> Result<SpawnedVmLauncher, ManagerVmLeaseError> {
+        let uses_host_vm_id_file = request.launch_mode.uses_host_vm_id_file();
+        let (mcp_host_file, agentd_host_file) = match self
+            .prepare_cold_boot(
+                request.conv_id,
+                request.project_id,
+                uses_host_vm_id_file,
+                &request.workspace_dir,
+                &request.session_dir,
+            )
+            .await
+        {
+            Ok(files) => files,
+            Err(err @ ManagerVmLeaseError::LiveVmStillRunning { .. }) => {
+                self.release_booting_reservation(request.conv_id).await;
+                return Err(err);
+            }
+            Err(err) => {
+                self.evict_failed_cold_boot(request.conv_id, "preparation")
+                    .await;
+                return Err(err);
+            }
+        };
+        if self.shutdown.is_cancelled() {
+            self.evict_failed_cold_boot(request.conv_id, "shutdown before launcher spawn")
+                .await;
+            return Err(ManagerVmLeaseError::Cancelled);
+        }
+        let launcher_env = VmLauncherEnv {
+            workspace_dir: &request.workspace_dir,
+            session_dir: Some(&request.session_dir),
+            mode: request.launch_mode.as_launcher_mode(vm_id_file),
+            imported_mount: request.launch_mode.imported_mount(),
+            mcp_host_file: mcp_host_file.as_deref(),
+            agentd_host_file: &agentd_host_file,
+        };
+        match self.spawn_vm_launcher_inner(launcher_env, request.status_sink.is_some()) {
+            Ok(launched) => Ok(launched),
+            Err(err) => {
+                self.evict_failed_cold_boot(request.conv_id, "launcher spawn")
+                    .await;
+                Err(err)
+            }
+        }
     }
 
     async fn cold_boot_vm_locked(
         &self,
         request: ColdBootRequest<'_>,
     ) -> Result<ManagerVmLease, ManagerVmLeaseError> {
+        self.reserve_booting_entry(request.conv_id, request.launch_mode.clone())
+            .await;
+        emit_boot_status(request.status_sink.as_ref(), preparing_status());
+
+        let vm_id_file = self.vm_id_file(request.conv_id);
+        let spawned = self
+            .prepare_and_spawn_cold_boot(&request, &vm_id_file)
+            .await?;
         let ColdBootRequest {
             conv_id,
-            project_id,
             launch_mode,
             workspace_dir,
             session_dir,
             cancel,
             status_sink,
+            ..
         } = request;
-        self.reserve_booting_entry(conv_id, launch_mode.clone())
-            .await;
-        emit_boot_status(status_sink.as_ref(), preparing_status());
-
-        let is_coding = launch_mode.is_coding();
-        let vm_id_file = self.vm_id_file(conv_id);
-        let (mcp_host_file, agentd_host_file) = match self
-            .prepare_cold_boot(conv_id, project_id, is_coding, &workspace_dir, &session_dir)
-            .await
-        {
-            Ok(files) => files,
-            Err(err @ ManagerVmLeaseError::LiveVmStillRunning { .. }) => {
-                self.release_booting_reservation(conv_id).await;
-                return Err(err);
-            }
-            Err(err) => {
-                self.evict_failed_cold_boot(conv_id, "preparation").await;
-                return Err(err);
-            }
-        };
-
-        if self.shutdown.is_cancelled() {
-            self.evict_failed_cold_boot(conv_id, "shutdown before launcher spawn")
-                .await;
-            return Err(ManagerVmLeaseError::Cancelled);
-        }
-
-        let spawned = match self.spawn_vm_launcher_inner(
-            VmLauncherEnv {
-                workspace_dir: &workspace_dir,
-                session_dir: Some(&session_dir),
-                mode: launch_mode.as_launcher_mode(&vm_id_file),
-                imported_mount: launch_mode.imported_mount(),
-                mcp_host_file: Some(&mcp_host_file),
-                agentd_host_file: &agentd_host_file,
-            },
-            status_sink.is_some(),
-        ) {
-            Ok(launched) => launched,
-            Err(err) => {
-                self.evict_failed_cold_boot(conv_id, "launcher spawn").await;
-                return Err(err);
-            }
-        };
+        let uses_host_vm_id_file = launch_mode.uses_host_vm_id_file();
         let mut spawned_child = spawned.child;
         let mut stderr_drain = start_boot_stderr_drain(
             spawned_child.stderr.take(),
             spawned.uses_nix,
             status_sink.as_ref(),
         );
-
-        let boot_probe = BootVmProbe::for_launch(is_coding, &vm_id_file, &workspace_dir);
         let mut child = Some(spawned_child);
+        let boot_probe = BootVmProbe::for_launch(uses_host_vm_id_file, &vm_id_file, &workspace_dir);
         let peer_id = match self
             .wait_for_booted_peer(
                 BootPeerTarget::Conversation(conv_id),
@@ -1153,7 +1219,7 @@ impl ManagerVmPool {
             Err(err) => {
                 self.handle_cold_boot_wait_error(
                     conv_id,
-                    is_coding,
+                    uses_host_vm_id_file,
                     &workspace_dir,
                     child,
                     stderr_drain,
@@ -1165,17 +1231,16 @@ impl ManagerVmPool {
         if let Some(ref drain) = stderr_drain {
             drain.switch_to_discard();
         }
-        Ok(self
-            .finalize_cold_boot(CompletedColdBoot {
-                conv_id,
-                peer_id,
-                workspace_dir,
-                session_dir,
-                launch_mode,
-                child,
-                stderr_drain,
-            })
-            .await)
+        let completed = CompletedColdBoot {
+            conv_id,
+            peer_id,
+            workspace_dir,
+            session_dir,
+            launch_mode,
+            child,
+            stderr_drain,
+        };
+        Ok(self.finalize_cold_boot(completed).await)
     }
 
     async fn finalize_cold_boot(&self, boot: CompletedColdBoot) -> ManagerVmLease {
@@ -1188,9 +1253,9 @@ impl ManagerVmPool {
             child,
             stderr_drain,
         } = boot;
-        let is_coding = launch_mode.is_coding();
+        let uses_host_vm_id_file = launch_mode.uses_host_vm_id_file();
         let vm_id = self
-            .resolve_booted_vm_id(conv_id, is_coding, &workspace_dir)
+            .resolve_booted_vm_id(conv_id, uses_host_vm_id_file, &workspace_dir)
             .await;
         let mounted_git_dir = launch_mode.mounted_git_dir();
         let mounted_project_dir = launch_mode.mounted_project_dir();
@@ -1263,7 +1328,8 @@ impl ManagerVmPool {
                         ValidatedLaunchMode::Manager { .. }
                         | ValidatedLaunchMode::Coding {
                             worktree_id: None, ..
-                        },
+                        }
+                        | ValidatedLaunchMode::Scratch { .. },
                     ) => {}
                 }
             }
@@ -1558,33 +1624,48 @@ impl ManagerVmPool {
         let default_session_dir = self.session_dir(conv_id);
         let store = Arc::clone(&self.store);
         let loaded = task::spawn_blocking(
-            move || -> Result<Option<(ProjectId, VmLaunchMode)>, ManagerVmLeaseError> {
+            move || -> Result<Option<(Option<ProjectId>, VmLaunchMode)>, ManagerVmLeaseError> {
                 let Some(conv) = store
                     .get_conversation(conv_id)
                     .map_err(|source| ManagerVmLeaseError::Store { source })?
                 else {
                     return Ok(None);
                 };
-                if conv.kind != ConversationKind::Coding {
-                    return Ok(None);
+                match conv.kind {
+                    ConversationKind::Coding => {
+                        let Some(project_id) = conv.project_id.as_ref() else {
+                            return Ok(None);
+                        };
+                        let Some(project) = store
+                            .get_project(project_id)
+                            .map_err(|source| ManagerVmLeaseError::Store { source })?
+                        else {
+                            return Ok(None);
+                        };
+                        let launch_mode = resolve_vm_launch_mode(
+                            &store,
+                            Some(&project),
+                            conv.id,
+                            conv.kind,
+                            conv.worktree_id.as_ref(),
+                        )
+                        .map_err(|source| {
+                            ManagerVmLeaseError::ResolveLaunchMode {
+                                source: Box::new(source),
+                            }
+                        })?;
+                        Ok(Some((Some(project.id), launch_mode)))
+                    }
+                    ConversationKind::Scratch => {
+                        let launch_mode =
+                            resolve_vm_launch_mode(&store, None, conv.id, conv.kind, None)
+                                .map_err(|source| ManagerVmLeaseError::ResolveLaunchMode {
+                                    source: Box::new(source),
+                                })?;
+                        Ok(Some((None, launch_mode)))
+                    }
+                    ConversationKind::Manager | ConversationKind::Subagent => Ok(None),
                 }
-                let Some(project) = store
-                    .get_project(&conv.project_id)
-                    .map_err(|source| ManagerVmLeaseError::Store { source })?
-                else {
-                    return Ok(None);
-                };
-                let launch_mode = resolve_vm_launch_mode(
-                    &store,
-                    &project,
-                    conv.id,
-                    conv.kind,
-                    conv.worktree_id.as_ref(),
-                )
-                .map_err(|source| ManagerVmLeaseError::ResolveLaunchMode {
-                    source: Box::new(source),
-                })?;
-                Ok(Some((project.id, launch_mode)))
             },
         )
         .await
@@ -1600,7 +1681,7 @@ impl ManagerVmPool {
             ));
         };
         let validated = self
-            .validate_launch_mode(Some(conv_id), &project_id, &launch_mode)
+            .validate_launch_mode(Some(conv_id), project_id.as_ref(), &launch_mode)
             .await?;
         let session_dir = validated.effective_session_dir(default_session_dir);
         Ok((validated.workspace_kind(), session_dir))
@@ -2085,8 +2166,15 @@ impl ManagerVmPool {
             let Some(conversation) = store.get_conversation(conv_id)? else {
                 return Ok(None);
             };
-            let Some(project) = store.get_project(&conversation.project_id)? else {
-                return Ok(None);
+            let project = match conversation.project_id.as_ref() {
+                Some(project_id) => {
+                    let Some(project) = store.get_project(project_id)? else {
+                        return Ok(None);
+                    };
+                    Some(project)
+                }
+                None if conversation.kind == ConversationKind::Scratch => None,
+                None => return Ok(None),
             };
             let has_streaming_tails = !store.list_streaming_tails(conv_id)?.is_empty();
             let mut running_subagents: Vec<_> = store
@@ -2097,7 +2185,7 @@ impl ManagerVmPool {
             running_subagents.sort_by_key(|run| (run.depth, run.id));
             let launch_mode = match resolve_vm_launch_mode(
                 &store,
-                &project,
+                project.as_ref(),
                 conv_id,
                 conversation.kind,
                 conversation.worktree_id.as_ref(),
@@ -2113,7 +2201,7 @@ impl ManagerVmPool {
                 }
             };
             Ok::<_, StoreError>(Some(AdoptionMetadata {
-                project_id: project.id,
+                project_id: project.map(|p| p.id),
                 conversation_kind: conversation.kind,
                 launch_mode,
                 has_streaming_tails,
@@ -2145,7 +2233,7 @@ impl ManagerVmPool {
     async fn adopt_conversation_credentials(
         &self,
         conv_id: ConversationId,
-        expected_project_id: &ProjectId,
+        expected_project_id: Option<&ProjectId>,
         expected_kind: ConversationKind,
         live_vm_id: &str,
     ) -> bool {
@@ -2157,6 +2245,12 @@ impl ManagerVmPool {
             );
             return false;
         }
+        if expected_kind == ConversationKind::Scratch {
+            return true;
+        }
+        let Some(expected_project_id) = expected_project_id else {
+            return false;
+        };
         match self
             .mcp_auth
             .adopt_conversation(conv_id, expected_project_id, expected_kind)
@@ -2273,7 +2367,11 @@ impl ManagerVmPool {
     ) -> Option<Vec<ConversationId>> {
         let metadata = self.load_adoption_metadata(conv_id).await?;
         let validated_mode = match self
-            .validate_launch_mode(Some(conv_id), &metadata.project_id, &metadata.launch_mode)
+            .validate_launch_mode(
+                Some(conv_id),
+                metadata.project_id.as_ref(),
+                &metadata.launch_mode,
+            )
             .await
         {
             Ok(validated) => validated,
@@ -2290,7 +2388,7 @@ impl ManagerVmPool {
         if !self
             .adopt_conversation_credentials(
                 conv_id,
-                &metadata.project_id,
+                metadata.project_id.as_ref(),
                 metadata.conversation_kind,
                 live_vm_id.as_str(),
             )
@@ -2674,7 +2772,7 @@ impl ManagerVmPool {
                         is_coding_hint: entry
                             .launch_mode
                             .as_ref()
-                            .map(ValidatedLaunchMode::is_coding),
+                            .map(ValidatedLaunchMode::uses_host_vm_id_file),
                     });
                 }
             }
@@ -3434,15 +3532,18 @@ impl ManagerVmPool {
         }
     }
 
-    pub async fn conversation_project_id(&self, conv_id: ConversationId) -> Option<ProjectId> {
+    pub async fn conversation_change_scope(
+        &self,
+        conv_id: ConversationId,
+    ) -> Option<beamshift_core::change::ChangeScope> {
         let store = Arc::clone(&self.store);
-        match task::spawn_blocking(move || store.conversation_project_id(conv_id)).await {
-            Ok(Ok(project_id)) => project_id,
+        match task::spawn_blocking(move || store.conversation_change_scope(conv_id)).await {
+            Ok(Ok(scope)) => scope,
             Ok(Err(err)) => {
                 warn!(
                     conversation_id = conv_id.as_i64(),
                     %err,
-                    "failed to look up conversation project_id"
+                    "failed to look up conversation change scope"
                 );
                 None
             }
@@ -3450,7 +3551,7 @@ impl ManagerVmPool {
                 warn!(
                     conversation_id = conv_id.as_i64(),
                     %err,
-                    "conversation project_id lookup task failed"
+                    "conversation change scope lookup task failed"
                 );
                 None
             }
@@ -3458,9 +3559,9 @@ impl ManagerVmPool {
     }
 
     async fn push_conversation_ledger_change(&self, conv_id: ConversationId) {
-        if let Some(project_id) = self.conversation_project_id(conv_id).await {
+        if let Some(scope) = self.conversation_change_scope(conv_id).await {
             self.bus
-                .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+                .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
         }
     }
 
@@ -3508,11 +3609,11 @@ impl ManagerVmPool {
     async fn prepare_cold_boot(
         &self,
         conv_id: ConversationId,
-        project_id: &ProjectId,
-        is_coding: bool,
+        project_id: Option<&ProjectId>,
+        uses_host_vm_id_file: bool,
         workspace_dir: &Path,
         session_dir: &Path,
-    ) -> Result<(PathBuf, PathBuf), ManagerVmLeaseError> {
+    ) -> Result<(Option<PathBuf>, PathBuf), ManagerVmLeaseError> {
         let workspace_dir = workspace_dir.to_path_buf();
         let session_dir = session_dir.to_path_buf();
         let owned_session_dir = self.session_dir(conv_id);
@@ -3520,7 +3621,7 @@ impl ManagerVmPool {
         let vm_id_file = self.vm_id_file(conv_id);
         task::spawn_blocking(move || {
             prepare_private_directory(&workspace_dir)?;
-            if is_coding {
+            if uses_host_vm_id_file {
                 let attachments_dir = workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR);
                 let attachments = ConfinedDir::ensure_private(&attachments_dir).map_err(|err| {
                     ManagerVmLeaseError::PrepareDirectory {
@@ -3588,21 +3689,39 @@ impl ManagerVmPool {
         .await
         .map_err(|source| ManagerVmLeaseError::BlockingTask { source })??;
 
-        let launch_policy = self.resolve_conversation_launch_policy(conv_id).await;
-        let mcp_host_file = if is_coding {
-            self.mcp_auth
-                .provision_coding_conversation(conv_id, project_id, Some(&launch_policy))
-                .await
-        } else {
-            self.mcp_auth
-                .provision_manager_conversation(conv_id, project_id, Some(&launch_policy))
-                .await
-        }
-        .map_err(|source| ManagerVmLeaseError::ProvisionMcp { source })?;
+        self.provision_cold_boot_credentials(conv_id, project_id, uses_host_vm_id_file)
+            .await
+    }
+
+    async fn provision_cold_boot_credentials(
+        &self,
+        conv_id: ConversationId,
+        project_id: Option<&ProjectId>,
+        uses_host_vm_id_file: bool,
+    ) -> Result<(Option<PathBuf>, PathBuf), ManagerVmLeaseError> {
+        let mcp_host_file = match project_id {
+            Some(project_id) => {
+                let launch_policy = self.resolve_conversation_launch_policy(conv_id).await;
+                let provisioned = if uses_host_vm_id_file {
+                    self.mcp_auth
+                        .provision_coding_conversation(conv_id, project_id, Some(&launch_policy))
+                        .await
+                } else {
+                    self.mcp_auth
+                        .provision_manager_conversation(conv_id, project_id, Some(&launch_policy))
+                        .await
+                }
+                .map_err(|source| ManagerVmLeaseError::ProvisionMcp { source })?;
+                Some(provisioned)
+            }
+            None => None,
+        };
         let agentd_host_file = match self.agentd.provision_conversation(conv_id).await {
             Ok(path) => path,
             Err(source) => {
-                self.mcp_auth.revoke_conversation(conv_id).await;
+                if mcp_host_file.is_some() {
+                    self.mcp_auth.revoke_conversation(conv_id).await;
+                }
                 return Err(ManagerVmLeaseError::ProvisionAgentd { source });
             }
         };
@@ -3967,26 +4086,11 @@ fn set_or_remove_guarded_path_env<'a>(
     }
 }
 
-fn apply_launcher_env<'a>(
+fn apply_imported_mount_env<'a>(
     command: &'a mut Command,
-    data_dir: &Path,
-    deny_socket_path: &Path,
-    env: VmLauncherEnv<'_>,
-) -> Result<&'a mut Command, ManagerVmLeaseError> {
-    let command = command
-        .env("ISOLATED_VM_DETACH", "1")
-        .env("BEAMSHIFT_AGENTD_HOST_FILE", env.agentd_host_file)
-        .env_remove("BEAMSHIFT_CLIPBOARD_HOST_FILE");
-    let command = match env.session_dir {
-        Some(path) => command.env("BEAMSHIFT_MANAGER_SESSION_DIR", path),
-        None => command.env_remove("BEAMSHIFT_MANAGER_SESSION_DIR"),
-    };
-    let command = match env.mcp_host_file {
-        Some(path) => command.env("BEAMSHIFT_MCP_HOST_FILE", path),
-        None => command.env_remove("BEAMSHIFT_MCP_HOST_FILE"),
-    };
-    let command = clear_import_launcher_env(command);
-    let command = match env.imported_mount {
+    imported_mount: Option<&ImportedSessionVmMount>,
+) -> &'a mut Command {
+    match imported_mount {
         Some(ImportedSessionVmMount::RwShare {
             host_src,
             guest_dst,
@@ -4013,7 +4117,37 @@ fn apply_launcher_env<'a>(
             ImportedSessionVmMount::ReplaceSessionDir { .. } | ImportedSessionVmMount::RwRules(_),
         )
         | None => command,
+    }
+}
+
+fn validate_vm_id_file(vm_id_file: &Path) -> Result<(), ManagerVmLeaseError> {
+    if !vm_id_file.is_absolute() || path_has_control_chars(vm_id_file) {
+        return Err(ManagerVmLeaseError::InvalidVmIdFile {
+            path: vm_id_file.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+fn apply_launcher_env<'a>(
+    command: &'a mut Command,
+    data_dir: &Path,
+    deny_socket_path: &Path,
+    env: VmLauncherEnv<'_>,
+) -> Result<&'a mut Command, ManagerVmLeaseError> {
+    let command = command
+        .env("ISOLATED_VM_DETACH", "1")
+        .env("BEAMSHIFT_AGENTD_HOST_FILE", env.agentd_host_file)
+        .env_remove("BEAMSHIFT_CLIPBOARD_HOST_FILE");
+    let command = match env.session_dir {
+        Some(path) => command.env("BEAMSHIFT_MANAGER_SESSION_DIR", path),
+        None => command.env_remove("BEAMSHIFT_MANAGER_SESSION_DIR"),
     };
+    let command = match env.mcp_host_file {
+        Some(path) => command.env("BEAMSHIFT_MCP_HOST_FILE", path),
+        None => command.env_remove("BEAMSHIFT_MCP_HOST_FILE"),
+    };
+    let command = apply_imported_mount_env(clear_import_launcher_env(command), env.imported_mount);
     match env.mode {
         VmLauncherMode::Manager {
             git_dir,
@@ -4039,11 +4173,7 @@ fn apply_launcher_env<'a>(
             git_dir,
             vm_id_file,
         } => {
-            if !vm_id_file.is_absolute() || path_has_control_chars(vm_id_file) {
-                return Err(ManagerVmLeaseError::InvalidVmIdFile {
-                    path: vm_id_file.to_path_buf(),
-                });
-            }
+            validate_vm_id_file(vm_id_file)?;
             let hostdo_socket = RunDirectory::new(data_dir).hostdo_socket_path();
             let attachments_dir = env.workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR);
             let command = command
@@ -4066,6 +4196,32 @@ fn apply_launcher_env<'a>(
                 command,
                 "BEAMSHIFT_GIT_REPO_DIR",
                 git_dir,
+            ))
+        }
+        VmLauncherMode::Scratch {
+            scratch_dir,
+            vm_id_file,
+        } => {
+            validate_vm_id_file(vm_id_file)?;
+            let hostdo_socket = RunDirectory::new(data_dir).hostdo_socket_path();
+            let attachments_dir = env.workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR);
+            let command = command
+                .current_dir(scratch_dir)
+                .env("ULTRA_VM_APPROVAL_SOCKET", hostdo_socket)
+                .env("BEAMSHIFT_VM_ID_FILE", vm_id_file)
+                .env_remove("BEAMSHIFT_MANAGER_GIT_DIR")
+                .env_remove("BEAMSHIFT_MANAGER_PROJECT_DIR")
+                .env_remove("BEAMSHIFT_GIT_REPO_DIR")
+                .env_remove("BEAMSHIFT_MCP_HOST_FILE");
+            let command = set_or_remove_guarded_path_env(
+                command,
+                "BEAMSHIFT_CODING_PROJECT_DIR",
+                Some(scratch_dir),
+            );
+            Ok(set_or_remove_guarded_path_env(
+                command,
+                "BEAMSHIFT_CODING_ATTACHMENTS_DIR",
+                Some(&attachments_dir),
             ))
         }
     }
@@ -6530,9 +6686,15 @@ mod launch_mode_tests {
 
         let (mcp_file, agentd_file) = fixture
             .pool
-            .prepare_cold_boot(conv_id, &project_id, true, &workspace_dir, &session_dir)
+            .prepare_cold_boot(
+                conv_id,
+                Some(&project_id),
+                true,
+                &workspace_dir,
+                &session_dir,
+            )
             .await?;
-        assert!(mcp_file.exists() && agentd_file.exists());
+        assert!(mcp_file.is_some_and(|path| path.exists()) && agentd_file.exists());
         assert!(!vm_id_file.exists());
         assert!(
             workspace_dir
@@ -6543,7 +6705,13 @@ mod launch_mode_tests {
         std::fs::create_dir_all(&vm_id_file)?;
         let err = fixture
             .pool
-            .prepare_cold_boot(conv_id, &project_id, true, &workspace_dir, &session_dir)
+            .prepare_cold_boot(
+                conv_id,
+                Some(&project_id),
+                true,
+                &workspace_dir,
+                &session_dir,
+            )
             .await;
         assert!(matches!(
             err,

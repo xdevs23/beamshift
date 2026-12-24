@@ -600,7 +600,7 @@ async fn list_subagents_and_manager_snapshot_include_latest_activity()
         &server.runtime.manager_runner,
         &server.runtime.manager_vms,
         &server.harnesses,
-        server.project_a.clone(),
+        Some(server.project_a.clone()),
         ConversationKind::Manager,
         Some(server.primary_chat.as_i64()),
     )
@@ -844,7 +844,7 @@ async fn routes_enforce_auth_project_conversation_and_subagent_ledger_isolation(
         &server.runtime.manager_runner,
         &server.runtime.manager_vms,
         &server.harnesses,
-        server.project_a.clone(),
+        Some(server.project_a.clone()),
         ConversationKind::Manager,
         Some(server.primary_chat.as_i64()),
     )

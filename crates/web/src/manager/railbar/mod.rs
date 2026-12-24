@@ -21,7 +21,7 @@ use leptos::prelude::*;
 use web_sys::{HtmlElement, HtmlInputElement};
 
 use crate::access::AccessCtx;
-use crate::chat_role::ChatSurfaceRole;
+use crate::chat_role::{ChatScope, ChatSurfaceRole};
 use crate::icons::IconAlertCircle;
 use crate::manager::composer::ComposerPopover;
 use crate::manager::railbar::chat_list::{ChatListActions, ChatListProps};
@@ -32,7 +32,7 @@ use crate::manager::railbar::slim_rail::{SlimRailProps, SlimRailView};
 pub(super) use crate::manager::railbar::stage_bar::StageUtilityBar;
 pub(super) use crate::manager::railbar::state::RailbarState;
 pub(crate) use crate::manager::railbar::state::focus_composer_input;
-use crate::manager::railbar::state::hidden_ids_for_project;
+use crate::manager::railbar::state::hidden_ids_for_scope;
 use crate::manager::railbar::tree::{FilterMode, build_grouped_tree};
 use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::session_controls::CodingSessionControlsCtx;
@@ -83,8 +83,8 @@ pub(super) struct RailbarActions {
     pub(super) on_retry_load: Callback<()>,
     pub(super) on_toggle_board_notifications: Callback<(i64, bool)>,
     pub(super) on_transfer: Callback<i64>,
-    pub(super) on_commit_delete: Callback<(String, i64)>,
-    pub(super) on_keepalive_delete: Callback<(String, i64)>,
+    pub(super) on_commit_delete: Callback<(ChatScope, i64)>,
+    pub(super) on_keepalive_delete: Callback<(ChatScope, i64)>,
     pub(super) on_dismiss_stage_popovers: Callback<()>,
     pub(super) show_toast: Callback<(String, bool)>,
 }
@@ -99,6 +99,7 @@ pub(super) struct RailbarOverlayCtx {
 #[derive(Clone, Copy)]
 pub(super) struct RailbarCtx {
     pub(super) role: ChatSurfaceRole,
+    pub(super) scope: Memo<Option<ChatScope>>,
     pub(super) project_id: Memo<String>,
     pub(super) conversations: Memo<Vec<ManagerConversationDto>>,
     pub(super) active_conversation: Memo<Option<ManagerConversationDto>>,
@@ -107,7 +108,7 @@ pub(super) struct RailbarCtx {
     pub(super) is_loading_active_chat: Memo<bool>,
     pub(super) chats_load_error: Memo<Option<String>>,
     pub(super) active_chat_load_error: Memo<Option<String>>,
-    pub(super) schedules: Option<SchedulesControlCtx>,
+    pub(super) schedules: StoredValue<Option<SchedulesControlCtx>>,
     pub(super) session_controls: StoredValue<Option<CodingSessionControlsCtx>>,
     pub(super) overlays: StoredValue<RailbarOverlayCtx>,
     pub(super) toggling_board_notifications_id: Memo<Option<i64>>,
@@ -172,6 +173,10 @@ impl RailbarCtx {
         self.actions.get_value()
     }
 
+    pub(super) fn schedules(self) -> Option<SchedulesControlCtx> {
+        self.schedules.get_value()
+    }
+
     pub(super) fn session_controls(self) -> Option<CodingSessionControlsCtx> {
         self.session_controls.get_value()
     }
@@ -232,14 +237,16 @@ fn build_railbar_callbacks(
 
     let on_confirm_delete = Callback::new(move |cid: i64| {
         state.rename_flow.clear();
-        let pid = ctx.project_id.get_untracked();
+        let Some(scope) = ctx.scope.get_untracked() else {
+            return;
+        };
         let hidden = hidden_ids.get_untracked();
         let unread = state.unread_ids.get_untracked();
         let bounds = state.calendar_bounds.get_untracked();
         let active_id = active_conversation_id.get_untracked();
         ctx.conversations.with_untracked(|list| {
             state.delete_flow.start_pending_delete(&ConfirmDeleteInput {
-                project_id: &pid,
+                scope: &scope,
                 conversations: list,
                 hidden_ids: &hidden,
                 unread_ids: &unread,
@@ -261,9 +268,9 @@ fn build_railbar_callbacks(
 
 fn derive_railbar_view(ctx: RailbarCtx, state: RailbarState) -> RailbarDerivedView {
     let hidden_ids = Memo::new(move |_| {
-        let pid = ctx.project_id.get();
-        hidden_ids_for_project(
-            &pid,
+        let scope = ctx.scope.get();
+        hidden_ids_for_scope(
+            scope.as_ref(),
             state.delete_flow.pending_delete.get().as_ref(),
             &ctx.deleting_conversation_ids.get(),
         )

@@ -9,7 +9,8 @@ use beamshift_contracts::{
     AttachmentBlockDto, HarnessId, ImportedSessionOriginDto, ManagerApprovalDecisionKind,
     ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason, ManagerConversationDto,
     ManagerConversationSettingsDto, ManagerQueuedMessageDto, ManagerRole, ManagerStatusKind,
-    ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentStatus, is_safe_inline_image,
+    ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentStatus, ScratchSummary,
+    is_safe_inline_image,
 };
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
@@ -18,6 +19,7 @@ use beamshift_core::ledger::{
     StoredConversationConfig, StreamingKind, StreamingTail,
 };
 use beamshift_core::manager_catalog::CatalogModel;
+use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::ScheduleId;
 use beamshift_core::subagent::{SubagentId, SubagentStatus};
 use beamshift_core::worktree::WorktreeId;
@@ -120,11 +122,40 @@ pub fn conversation_to_dto_full(
     worktree_branch: Option<String>,
     imported_origin: Option<ImportedSessionOriginDto>,
 ) -> ManagerConversationDto {
+    conversation_to_dto_complete(
+        conversation,
+        summary,
+        is_running,
+        worktree_branch,
+        imported_origin,
+        None,
+    )
+}
+
+#[must_use]
+pub fn conversation_to_dto_with_scratch(
+    conversation: Conversation,
+    summary: Option<&ConversationSummary>,
+    is_running: bool,
+    scratch: Option<ScratchSummary>,
+) -> ManagerConversationDto {
+    conversation_to_dto_complete(conversation, summary, is_running, None, None, scratch)
+}
+
+#[must_use]
+pub fn conversation_to_dto_complete(
+    conversation: Conversation,
+    summary: Option<&ConversationSummary>,
+    is_running: bool,
+    worktree_branch: Option<String>,
+    imported_origin: Option<ImportedSessionOriginDto>,
+    scratch: Option<ScratchSummary>,
+) -> ManagerConversationDto {
     let last_activity_at =
         Some(summary.map_or(conversation.created_at, |item| item.last_activity_at));
     ManagerConversationDto {
         id: conversation.id.as_i64(),
-        project_id: conversation.project_id.into_inner(),
+        project_id: conversation.project_id.map(ProjectId::into_inner),
         parent_id: conversation.parent_id.map(ConversationId::as_i64),
         inherited_block_count: conversation.inherited_block_count,
         last_processed_block_id: conversation.last_processed_block_id,
@@ -137,6 +168,7 @@ pub fn conversation_to_dto_full(
         worktree_id: conversation.worktree_id.map(WorktreeId::into_inner),
         worktree_branch,
         imported_origin,
+        scratch,
     }
 }
 

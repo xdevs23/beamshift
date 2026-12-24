@@ -2,13 +2,14 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentSessionStatusWire, HarnessId};
+use crate::{AgentSessionStatusWire, HarnessId, ScratchSummary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SupervisionAgentKindWire {
     Manager,
     Coding,
+    Scratch,
     #[serde(other)]
     Unknown,
 }
@@ -19,6 +20,7 @@ impl SupervisionAgentKindWire {
         match self {
             Self::Manager => "Manager",
             Self::Coding => "Session",
+            Self::Scratch => "Scratch",
             Self::Unknown => "Agent",
         }
     }
@@ -28,6 +30,7 @@ impl SupervisionAgentKindWire {
         match self {
             Self::Manager => "Project manager",
             Self::Coding => "Untitled session",
+            Self::Scratch => "Scratch session",
             Self::Unknown => "Agent",
         }
     }
@@ -51,8 +54,11 @@ pub struct SupervisionSubagentDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupervisionAgentDto {
     pub conversation_id: i64,
-    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub project_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<ScratchSummary>,
     pub kind: SupervisionAgentKindWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -92,6 +98,7 @@ mod tests {
         for (variant, expected) in [
             (SupervisionAgentKindWire::Manager, r#""manager""#),
             (SupervisionAgentKindWire::Coding, r#""coding""#),
+            (SupervisionAgentKindWire::Scratch, r#""scratch""#),
         ] {
             assert_eq!(serde_json::to_string(&variant)?, expected);
             assert_eq!(
@@ -151,8 +158,9 @@ mod tests {
         };
         let idle_with_subagent = SupervisionAgentDto {
             conversation_id: 7,
-            project_id: String::from("proj-1"),
+            project_id: Some(String::from("proj-1")),
             project_name: String::from("Beamshift"),
+            scratch: None,
             kind: SupervisionAgentKindWire::Manager,
             title: Some(String::from("Release check")),
             harness: Some("codex".parse::<HarnessId>()?),
@@ -166,8 +174,9 @@ mod tests {
 
         let idle_without_subagent = SupervisionAgentDto {
             conversation_id: 8,
-            project_id: String::from("proj-1"),
+            project_id: Some(String::from("proj-1")),
             project_name: String::from("Beamshift"),
+            scratch: None,
             kind: SupervisionAgentKindWire::Coding,
             title: None,
             harness: None,
@@ -179,8 +188,27 @@ mod tests {
         };
         assert!(!idle_without_subagent.is_active());
 
+        let scratch_agent = SupervisionAgentDto {
+            conversation_id: 9,
+            project_id: None,
+            project_name: String::from("brisk-otter"),
+            scratch: Some(crate::ScratchSummary {
+                name: String::from("brisk-otter"),
+                path: String::from("/tmp/beamshift-scratch-1000/brisk-otter"),
+            }),
+            kind: SupervisionAgentKindWire::Scratch,
+            title: Some(String::from("Quick script")),
+            harness: None,
+            model: None,
+            worktree_branch: None,
+            status: AgentSessionStatusWire::Running,
+            updated_at: 1_700_000_060_000,
+            running_subagents: Vec::new(),
+        };
+        assert!(scratch_agent.is_active());
+
         let response = SupervisionResponse {
-            agents: vec![idle_with_subagent, idle_without_subagent],
+            agents: vec![idle_with_subagent, idle_without_subagent, scratch_agent],
         };
         let encoded = serde_json::to_string(&response)?;
         let decoded: SupervisionResponse = serde_json::from_str(&encoded)?;

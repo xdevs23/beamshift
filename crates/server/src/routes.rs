@@ -171,6 +171,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .merge(drafts_api::routes())
         .merge(manager_routes())
         .merge(session_routes())
+        .merge(scratch_routes())
         .merge(subagent_api::routes())
         .merge(schedules_api::routes())
         .merge(access_api::routes())
@@ -214,10 +215,12 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
 }
 
 const BROWSER_PAGE_ROOT: &str = "/";
+const BROWSER_PAGE_EXACT: [&str; 1] = ["/scratch"];
 const BROWSER_PAGE_PREFIXES: [&str; 4] = ["/p/", "/projects/", "/scratch/", "/login/"];
 
 pub fn is_browser_page_path(path: &str) -> bool {
     path == BROWSER_PAGE_ROOT
+        || BROWSER_PAGE_EXACT.contains(&path)
         || BROWSER_PAGE_PREFIXES
             .iter()
             .any(|prefix| path.starts_with(prefix))
@@ -235,10 +238,13 @@ fn asset_routes() -> Router<Arc<ServerContext>> {
 }
 
 fn browser_page_routes() -> Router<Arc<ServerContext>> {
-    BROWSER_PAGE_PREFIXES.iter().fold(
+    let router = BROWSER_PAGE_EXACT.iter().fold(
         Router::new().route(BROWSER_PAGE_ROOT, get(assets::index)),
-        |router, prefix| router.route(&format!("{prefix}{{*rest}}"), get(assets::index)),
-    )
+        |router, exact| router.route(exact, get(assets::index)),
+    );
+    BROWSER_PAGE_PREFIXES.iter().fold(router, |router, prefix| {
+        router.route(&format!("{prefix}{{*rest}}"), get(assets::index))
+    })
 }
 
 fn public_routes() -> Router<Arc<ServerContext>> {
@@ -569,6 +575,63 @@ fn session_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/projects/{id}/sessions/terminal-imports/{harness}/{session_id}",
             get(terminal_import_api::preview_terminal_import),
+        )
+}
+
+fn scratch_routes() -> Router<Arc<ServerContext>> {
+    Router::new()
+        .route(
+            "/api/scratch/conversation",
+            get(manager_api::get_scratch_conversation),
+        )
+        .route(
+            "/api/scratch/conversations",
+            post(manager_api::create_scratch_conversation),
+        )
+        .route(
+            "/api/scratch/conversations/{conv_id}",
+            delete(manager_api::delete_scratch_conversation),
+        )
+        .route(
+            "/api/scratch/conversations/{conv_id}/messages",
+            post(manager_api::send_scratch_message),
+        )
+        .route(
+            "/api/scratch/conversations/{conv_id}/commands",
+            post(manager_api::send_scratch_command),
+        )
+        .route(
+            "/api/scratch/conversations/{conv_id}/stop",
+            post(manager_api::stop_scratch_conversation),
+        )
+        .route(
+            "/api/scratch/conversations/{conv_id}/fork",
+            post(manager_api::fork_scratch_conversation),
+        )
+        .route(
+            "/api/scratch/conversations/{conv_id}/settings",
+            patch(manager_api::update_scratch_settings),
+        )
+        .route(
+            "/api/scratch/conversations/{conv_id}/queue/{block_id}",
+            delete(manager_api::withdraw_scratch_queued_message),
+        )
+        .route(
+            "/api/scratch/conversations/{conv_id}/queue/{block_id}/steer",
+            post(manager_api::steer_scratch_queued_message),
+        )
+        .route(
+            "/api/scratch/attachments",
+            post(manager_attachments_api::upload_scratch_attachment),
+        )
+        .route(
+            "/api/scratch/attachments/{attachment_id}",
+            get(manager_attachments_api::serve_scratch_staged_attachment)
+                .delete(manager_attachments_api::delete_scratch_attachment),
+        )
+        .route(
+            "/api/scratch/conversations/{conv_id}/attachments/{name}",
+            get(manager_attachments_api::serve_scratch_conversation_attachment),
         )
 }
 

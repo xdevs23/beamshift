@@ -36,7 +36,7 @@ use beamshift_contracts::{
     ManagerRunStage, ManagerRunStatusDto, ManagerStreamingTailDto, ManagerSubagentDetailResponse,
     ManagerSubagentDto, ManagerTurnRecoveryDto, MessageDeliveryMode, ProjectRecord,
     ProjectWorktreeRecord, ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
-    SendManagerMessageRequest, SendSlashCommandRequest, SlashCommandDescriptor,
+    ScratchSummary, SendManagerMessageRequest, SendSlashCommandRequest, SlashCommandDescriptor,
     UpdateManagerSettingsRequest, UpdateSessionWorktreeRequest,
 };
 use leptos::html::Div;
@@ -49,9 +49,10 @@ use web_sys::{Element, Event, EventTarget, Node};
 
 use crate::api::{self, ClientApiError};
 use crate::attachment_blocks::QueuedAttachmentBadges;
-use crate::chat_role::ChatSurfaceRole;
+use crate::chat_role::{ChatScope, ChatSurfaceRole};
 use crate::client_state::{
-    ChatDraftKey, ManagerModelPrefs, PersistedManagerTarget, ProjectUiState, SessionsMode,
+    ChatDraftKey, ManagerModelPrefs, PersistedManagerTarget, ProjectUiState, ScratchUiState,
+    SessionsMode,
 };
 use crate::draft_sync::{
     DraftSnapshot, DraftSyncController, DraftSyncTarget, chat_draft_target_id,
@@ -63,7 +64,7 @@ use crate::harness_auth::{AuthRetryAction, HarnessAuthCtx};
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconChevronsDown, IconClose, IconMessageSquare, IconPencil, IconQuote,
-    IconRefreshCw, IconTerminal, IconZap,
+    IconRefreshCw, IconSquareDashed, IconTerminal, IconZap,
 };
 pub(crate) use crate::manager::activity::ActivityConcern;
 use crate::manager::activity::{ActivityTrayState, ActivityViewer, ActivityViewerCtx};
@@ -74,11 +75,11 @@ use crate::manager::composer::{
 use crate::manager::dictate::ManagerDictation;
 use crate::manager::loading_state::{
     ConversationLoadContext, ConversationLoadController, ConversationLoadState,
-    derive_loading_signals, snapshot_for_active_target, snapshot_for_project,
+    derive_loading_signals, snapshot_for_active_target, snapshot_for_scope,
 };
 use crate::manager::model_selection::{
     pick_allowed_catalog_fallback, plan_snapshot_selection, reconcile_catalog_selection,
-    resolve_candidate_selection, resolve_new_chat_selection, snapshot_fallback_for_project,
+    resolve_candidate_selection, resolve_new_chat_selection, snapshot_fallback_for_scope,
 };
 pub use crate::manager::new_chat::ManagerMaterializerCtx;
 use crate::manager::new_chat::{
@@ -228,13 +229,13 @@ impl ThreadTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DraftKey {
-    project_id: String,
+    scope: ChatScope,
     conversation_id: Option<i64>,
 }
 
 impl DraftKey {
     fn to_chat_key(&self, role: ChatSurfaceRole) -> ChatDraftKey {
-        ChatDraftKey::new(role, self.project_id.clone(), self.conversation_id)
+        ChatDraftKey::new(role, self.scope.project_id(), self.conversation_id)
     }
 }
 
@@ -268,6 +269,7 @@ struct ManagerModelState {
 
 #[derive(Clone, Copy)]
 struct ThreadSignals {
+    scope: Memo<Option<ChatScope>>,
     project_id: Memo<String>,
     active_conversation: Memo<Option<ManagerConversationDto>>,
     selected_conversation_id: Memo<Option<i64>>,
@@ -302,6 +304,12 @@ pub struct CodingSessionViewProps {
 }
 
 #[derive(Clone, Copy)]
+pub struct ScratchSessionViewProps {
+    pub url_state: ReadSignal<UrlState>,
+    pub on_active_scratch_change: Callback<Option<ScratchSummary>>,
+}
+
+#[derive(Clone, Copy)]
 struct ManagerOnlyProps {
     url_state: ReadSignal<UrlState>,
     projects: Memo<Vec<ProjectRecord>>,
@@ -315,6 +323,7 @@ struct ManagerOnlyProps {
 enum ChatSurfaceProps {
     Manager(ManagerOnlyProps),
     CodingSession(CodingSessionViewProps),
+    ScratchSession(ScratchSessionViewProps),
 }
 
 impl ChatSurfaceProps {
@@ -322,6 +331,7 @@ impl ChatSurfaceProps {
         match self {
             Self::Manager(_) => ChatSurfaceRole::Manager,
             Self::CodingSession(_) => ChatSurfaceRole::CodingSession,
+            Self::ScratchSession(_) => ChatSurfaceRole::ScratchSession,
         }
     }
 
@@ -329,20 +339,28 @@ impl ChatSurfaceProps {
         match self {
             Self::Manager(props) => props.url_state,
             Self::CodingSession(props) => props.url_state,
+            Self::ScratchSession(props) => props.url_state,
         }
     }
 
     const fn manager_props(self) -> Option<ManagerOnlyProps> {
         match self {
             Self::Manager(props) => Some(props),
-            Self::CodingSession(_) => None,
+            Self::CodingSession(_) | Self::ScratchSession(_) => None,
         }
     }
 
     const fn session_props(self) -> Option<CodingSessionViewProps> {
         match self {
-            Self::Manager(_) => None,
             Self::CodingSession(props) => Some(props),
+            Self::Manager(_) | Self::ScratchSession(_) => None,
+        }
+    }
+
+    const fn scratch_props(self) -> Option<ScratchSessionViewProps> {
+        match self {
+            Self::ScratchSession(props) => Some(props),
+            Self::Manager(_) | Self::CodingSession(_) => None,
         }
     }
 }
@@ -353,7 +371,7 @@ struct ResetTargets {
     load_controller: ConversationLoadController,
     older_blocks_reset: OlderBlocksReset,
     set_stopping: WriteSignal<bool>,
-    awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
+    awaiting_run_snapshot: RwSignal<HashSet<(ChatScope, i64)>>,
     attachments: StagedAttachmentController,
     open_popover: RwSignal<ComposerPopover>,
     command_error: RwSignal<Option<String>>,
@@ -409,15 +427,15 @@ struct ActionCtx {
     stopping_vm_ids: RwSignal<HashSet<String>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
-    sending_targets: RwSignal<HashMap<(String, ThreadTarget), MessageDeliveryMode>>,
-    recovering_targets: RwSignal<HashMap<(String, i64), RecoverManagerTurnMode>>,
-    awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
-    deleting_targets: RwSignal<HashSet<(String, i64)>>,
+    sending_targets: RwSignal<HashMap<(ChatScope, ThreadTarget), MessageDeliveryMode>>,
+    recovering_targets: RwSignal<HashMap<(ChatScope, i64), RecoverManagerTurnMode>>,
+    awaiting_run_snapshot: RwSignal<HashSet<(ChatScope, i64)>>,
+    deleting_targets: RwSignal<HashSet<(ChatScope, i64)>>,
     transferring_targets: RwSignal<HashSet<(String, i64)>>,
     toggling_board_notifications: RwSignal<HashSet<i64>>,
-    renaming_targets: RwSignal<HashSet<(String, i64)>>,
-    regenerating_title_targets: RwSignal<HashSet<(String, i64)>>,
-    deleted_conversations: RwSignal<HashSet<(String, i64)>>,
+    renaming_targets: RwSignal<HashSet<(ChatScope, i64)>>,
+    regenerating_title_targets: RwSignal<HashSet<(ChatScope, i64)>>,
+    deleted_conversations: RwSignal<HashSet<(ChatScope, i64)>>,
     materializer: ManagerMaterializerCtx,
     set_stopping: WriteSignal<bool>,
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
@@ -449,7 +467,7 @@ fn derive_project_memos(
 #[derive(Clone, Copy)]
 struct ComposerSignalsInit {
     role: ChatSurfaceRole,
-    project_id: Memo<String>,
+    scope: Memo<Option<ChatScope>>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
     selected_conversation_id: Memo<Option<i64>>,
@@ -463,7 +481,7 @@ struct ComposerSignalsInit {
     sending: Memo<bool>,
     sending_mode: Memo<Option<MessageDeliveryMode>>,
     stopping: ReadSignal<bool>,
-    deleting_targets: RwSignal<HashSet<(String, i64)>>,
+    deleting_targets: RwSignal<HashSet<(ChatScope, i64)>>,
     transferring_targets: RwSignal<HashSet<(String, i64)>>,
     voice_model: VoiceModelStatus,
     show_toast: Callback<(String, bool)>,
@@ -472,9 +490,9 @@ struct ComposerSignalsInit {
 fn build_composer_signals(
     init: &ComposerSignalsInit,
 ) -> (ComposerSignals, Memo<Option<DraftKey>>, ManagerDictation) {
-    let attachments = new_chat_attachments(init.role, init.project_id, init.show_toast);
+    let attachments = new_chat_attachments(init.role, init.scope, init.show_toast);
     let available_commands = derive_available_commands(
-        init.project_id,
+        init.scope,
         init.thread_target,
         init.thread_epoch,
         init.snapshot,
@@ -483,13 +501,13 @@ fn build_composer_signals(
         init.model.harness,
     );
     let deleting_active = derive_conversation_busy(
-        init.project_id,
+        init.scope,
         init.selected_conversation_id,
         init.deleting_targets,
         init.transferring_targets,
     );
     let draft_key = derive_draft_key(
-        init.project_id,
+        init.scope,
         init.thread_target,
         init.thread_epoch,
         init.snapshot,
@@ -499,8 +517,7 @@ fn build_composer_signals(
     let draft_target = Memo::new(move |_| {
         draft_key
             .get()
-            .filter(|key| !key.project_id.is_empty())
-            .map(|key| DraftSyncTarget::for_chat(role, &key.project_id, key.conversation_id))
+            .map(|key| DraftSyncTarget::for_chat(role, key.scope.project_id(), key.conversation_id))
     });
     let draft_sync = DraftSyncController::new(draft_target);
     let dictation = ManagerDictation::new(
@@ -563,9 +580,9 @@ struct ActionCtxParts {
     thread_epoch: RwSignal<u64>,
     initial_worktree: WorktreeChoice,
     materializer: ManagerMaterializerCtx,
-    sending_targets: RwSignal<HashMap<(String, ThreadTarget), MessageDeliveryMode>>,
-    awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
-    deleting_targets: RwSignal<HashSet<(String, i64)>>,
+    sending_targets: RwSignal<HashMap<(ChatScope, ThreadTarget), MessageDeliveryMode>>,
+    awaiting_run_snapshot: RwSignal<HashSet<(ChatScope, i64)>>,
+    deleting_targets: RwSignal<HashSet<(ChatScope, i64)>>,
     transferring_targets: RwSignal<HashSet<(String, i64)>>,
     set_stopping: WriteSignal<bool>,
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
@@ -581,23 +598,29 @@ struct ActionCtxParts {
 fn resolve_initial_session_state(
     role: ChatSurfaceRole,
     url_state: ReadSignal<UrlState>,
-    initial_pid: &str,
-    initial_ui: &ProjectUiState,
+    initial_scope: Option<&ChatScope>,
     materializer: ManagerMaterializerCtx,
 ) -> (ThreadTarget, WorktreeChoice, Option<HeadlessChatLaunchCtx>) {
     let launch_ctx = (role == ChatSurfaceRole::CodingSession)
         .then(use_context::<HeadlessChatLaunchCtx>)
         .flatten();
-    let initial_launch = launch_ctx.and_then(|lc| lc.take_for_project(initial_pid));
+    let initial_launch = launch_ctx.and_then(|lc| {
+        initial_scope
+            .and_then(ChatScope::project_id)
+            .and_then(|pid| lc.take_for_project(pid))
+    });
     let url_initial_target = role
         .syncs_url_conversation_id()
         .then(|| url_state.with_untracked(|state| state.chat_route_target(role)))
         .flatten();
     if let Some(req) = initial_launch {
-        if !initial_pid.is_empty() {
-            ProjectUiState::update(initial_pid, |state| state.set_chat_new_chat(role));
-            if let Some(attempt) = materializer.detach_for_new_chat(role, initial_pid) {
-                delete_server_draft_bg(DraftSyncTarget::for_chat(role, initial_pid, None), None);
+        if let Some(scope) = initial_scope {
+            set_scope_new_chat(role, scope);
+            if let Some(attempt) = materializer.detach_for_new_chat(role, scope) {
+                delete_server_draft_bg(
+                    DraftSyncTarget::for_chat(role, scope.project_id(), None),
+                    None,
+                );
                 materializer.record_detached_attachments(attempt, Vec::new());
             }
         }
@@ -606,9 +629,10 @@ fn resolve_initial_session_state(
     let target = match url_initial_target {
         Some(ChatRouteTarget::Selected(cid)) => ThreadTarget::Selected(cid),
         Some(ChatRouteTarget::NewChat) => ThreadTarget::NewChat,
-        Some(ChatRouteTarget::Latest) | None => {
-            ThreadTarget::from_persisted(initial_ui.chat_target(role))
-        }
+        Some(ChatRouteTarget::Latest) | None => initial_scope
+            .map_or(ThreadTarget::Latest, |scope| {
+                ThreadTarget::from_persisted(load_scope_target(role, scope))
+            }),
     };
     (target, WorktreeChoice::Default, launch_ctx)
 }
@@ -633,69 +657,125 @@ fn derive_effective_project_root(
     })
 }
 
-impl ActionCtx {
-    fn init(init: ActionCtxInit) -> (Self, ManagerDictation) {
-        let (project_id, base_project_root) = derive_project_memos(init.active_project);
+fn derive_chat_scope(role: ChatSurfaceRole, project_id: Memo<String>) -> Memo<Option<ChatScope>> {
+    if role == ChatSurfaceRole::ScratchSession {
+        Memo::new(|_| Some(ChatScope::Scratch))
+    } else {
+        Memo::new(move |_| {
+            let pid = project_id.get();
+            (!pid.is_empty()).then_some(ChatScope::Project(pid))
+        })
+    }
+}
+
+struct CoreSignals {
+    catalog: ReadSignal<Option<ManagerCatalogResponse>>,
+    set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
+    catalog_load_seq: ReadSignal<u64>,
+    set_catalog_load_seq: WriteSignal<u64>,
+    catalog_refreshing: ReadSignal<bool>,
+    set_catalog_refreshing: WriteSignal<bool>,
+    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
+    set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
+    load_controller: ConversationLoadController,
+    retry_load_seq: RwSignal<u64>,
+    local_refresh: ReadSignal<u64>,
+    set_local_refresh: WriteSignal<u64>,
+    sending_targets: RwSignal<HashMap<(ChatScope, ThreadTarget), MessageDeliveryMode>>,
+    awaiting_run_snapshot: RwSignal<HashSet<(ChatScope, i64)>>,
+    deleting_targets: RwSignal<HashSet<(ChatScope, i64)>>,
+    transferring_targets: RwSignal<HashSet<(String, i64)>>,
+    stopping: ReadSignal<bool>,
+    set_stopping: WriteSignal<bool>,
+}
+
+impl CoreSignals {
+    fn new() -> Self {
         let (catalog, set_catalog) = signal(Option::<ManagerCatalogResponse>::None);
         let (catalog_load_seq, set_catalog_load_seq) = signal(0_u64);
         let (catalog_refreshing, set_catalog_refreshing) = signal(false);
         let (snapshot, set_snapshot) = signal(Option::<ManagerConversationResponse>::None);
-        let load_controller = ConversationLoadController::new();
-        let load_state = load_controller.state_signal();
-        let retry_load_seq = RwSignal::new(0_u64);
         let (local_refresh, set_local_refresh) = signal(0_u64);
-        let sending_targets = RwSignal::new(HashMap::new());
-        let awaiting_run_snapshot = RwSignal::new(HashSet::new());
-        let deleting_targets = RwSignal::new(HashSet::new());
-        let transferring_targets = RwSignal::new(HashSet::new());
         let (stopping, set_stopping) = signal(false);
+        Self {
+            catalog,
+            set_catalog,
+            catalog_load_seq,
+            set_catalog_load_seq,
+            catalog_refreshing,
+            set_catalog_refreshing,
+            snapshot,
+            set_snapshot,
+            load_controller: ConversationLoadController::new(),
+            retry_load_seq: RwSignal::new(0_u64),
+            local_refresh,
+            set_local_refresh,
+            sending_targets: RwSignal::new(HashMap::new()),
+            awaiting_run_snapshot: RwSignal::new(HashSet::new()),
+            deleting_targets: RwSignal::new(HashSet::new()),
+            transferring_targets: RwSignal::new(HashSet::new()),
+            stopping,
+            set_stopping,
+        }
+    }
+}
 
+impl ActionCtx {
+    fn init(init: ActionCtxInit) -> (Self, ManagerDictation) {
+        let (project_id, base_project_root) = derive_project_memos(init.active_project);
+        let scope = derive_chat_scope(init.role, project_id);
+        let core = CoreSignals::new();
+        let load_state = core.load_controller.state_signal();
         let consent = use_context::<HarnessConsentCtx>();
         let harness_auth = use_context::<HarnessAuthCtx>();
         let materializer =
             use_context::<ManagerMaterializerCtx>().unwrap_or_else(ManagerMaterializerCtx::new);
-        let initial_pid = project_id.get_untracked();
-        let initial_ui = load_project_ui_state(&initial_pid);
+        let initial_scope = scope.get_untracked();
+        let initial_selection = initial_scope
+            .as_ref()
+            .and_then(|active_scope| load_scope_selection(init.role, active_scope));
         let (initial_target, initial_worktree, launch_ctx) = resolve_initial_session_state(
             init.role,
             init.url_state,
-            &initial_pid,
-            &initial_ui,
+            initial_scope.as_ref(),
             materializer,
         );
         let thread_target = RwSignal::new(initial_target);
         let thread_epoch = RwSignal::new(0_u64);
         let (sending, sending_mode) =
-            derive_sending_signals(project_id, thread_target, sending_targets);
-        let model = ManagerModelState::new(initial_ui.chat_selection(init.role), consent);
+            derive_sending_signals(scope, thread_target, core.sending_targets);
+        let model = ManagerModelState::new(initial_selection.as_ref(), consent);
         let draft_text = RwSignal::new(String::new());
         let thread = derive_thread_signals(
+            ActiveSnapshotInputs {
+                scope,
+                thread_target,
+                thread_epoch,
+                snapshot: core.snapshot,
+                load_state,
+            },
             project_id,
-            thread_target,
-            thread_epoch,
-            snapshot,
-            load_state,
             sending,
-            awaiting_run_snapshot,
+            core.awaiting_run_snapshot,
         );
         let (composer, draft_key, dictation) = build_composer_signals(&ComposerSignalsInit {
             role: init.role,
-            project_id,
+            scope,
             thread_target,
             thread_epoch,
             selected_conversation_id: thread.selected_conversation_id,
-            snapshot,
+            snapshot: core.snapshot,
             load_state,
-            catalog,
-            catalog_refreshing,
+            catalog: core.catalog,
+            catalog_refreshing: core.catalog_refreshing,
             model,
             draft_text,
             activity: thread.activity,
             sending,
             sending_mode,
-            stopping,
-            deleting_targets,
-            transferring_targets,
+            stopping: core.stopping,
+            deleting_targets: core.deleting_targets,
+            transferring_targets: core.transferring_targets,
             voice_model: init.voice_model,
             show_toast: init.show_toast,
         });
@@ -706,25 +786,25 @@ impl ActionCtx {
             model,
             composer,
             draft_key,
-            snapshot,
-            set_snapshot,
-            load_controller,
-            retry_load_seq,
+            snapshot: core.snapshot,
+            set_snapshot: core.set_snapshot,
+            load_controller: core.load_controller,
+            retry_load_seq: core.retry_load_seq,
             thread_target,
             thread_epoch,
             initial_worktree,
             materializer,
-            sending_targets,
-            awaiting_run_snapshot,
-            deleting_targets,
-            transferring_targets,
-            set_stopping,
-            set_catalog,
-            catalog_load_seq,
-            set_catalog_load_seq,
-            set_catalog_refreshing,
-            local_refresh,
-            set_local_refresh,
+            sending_targets: core.sending_targets,
+            awaiting_run_snapshot: core.awaiting_run_snapshot,
+            deleting_targets: core.deleting_targets,
+            transferring_targets: core.transferring_targets,
+            set_stopping: core.set_stopping,
+            set_catalog: core.set_catalog,
+            catalog_load_seq: core.catalog_load_seq,
+            set_catalog_load_seq: core.set_catalog_load_seq,
+            set_catalog_refreshing: core.set_catalog_refreshing,
+            local_refresh: core.local_refresh,
+            set_local_refresh: core.set_local_refresh,
             consent,
             harness_auth,
         });
@@ -869,7 +949,7 @@ impl ActionCtx {
         let older_blocks_reset = self.build_older_blocks_reset();
         let loader = ConversationLoaderCtx {
             role: self.role,
-            project_id: self.thread.project_id,
+            scope: self.thread.scope,
             thread_target: self.thread_target,
             thread_epoch: self.thread_epoch,
             snapshot: self.snapshot,
@@ -924,9 +1004,8 @@ impl ActionCtx {
                 self.thread.active_working,
             );
         }
-        let initial_pid = self.thread.project_id.get_untracked();
-        if !initial_pid.is_empty() {
-            join_in_flight_materialization(self, &initial_pid);
+        if let Some(initial_scope) = self.thread.scope.get_untracked() {
+            join_in_flight_materialization(self, &initial_scope);
         }
     }
 
@@ -1116,7 +1195,15 @@ impl ActionCtx {
                     set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
                 }
                 match result {
-                    Ok(_) => show_toast.run((format!("Stopped VM {vm_id}"), false)),
+                    Ok(resp) => {
+                        let message = match resp.deleted_scratch {
+                            Some(scratch) => {
+                                format!("Stopped {vm_id} and deleted {}", scratch.name)
+                            }
+                            None => format!("Stopped VM {vm_id}"),
+                        };
+                        show_toast.run((message, false));
+                    }
                     Err(err) => show_toast.run((err.to_string(), true)),
                 }
             });
@@ -1126,21 +1213,25 @@ impl ActionCtx {
     fn build_railbar_title_ctx(&self) -> RailbarTitleCtx {
         let ctx = *self;
         let renaming_conversation_ids = Memo::new(move |_| {
-            let current_project = ctx.thread.project_id.get();
+            let Some(current_scope) = ctx.thread.scope.get() else {
+                return HashSet::new();
+            };
             ctx.renaming_targets.with(|pending| {
                 pending
                     .iter()
-                    .filter(|(pid, _)| pid == &current_project)
+                    .filter(|(scope, _)| scope == &current_scope)
                     .map(|(_, cid)| *cid)
                     .collect::<HashSet<i64>>()
             })
         });
         let regenerating_title_ids = Memo::new(move |_| {
-            let current_project = ctx.thread.project_id.get();
+            let Some(current_scope) = ctx.thread.scope.get() else {
+                return HashSet::new();
+            };
             ctx.regenerating_title_targets.with(|pending| {
                 pending
                     .iter()
-                    .filter(|(pid, _)| pid == &current_project)
+                    .filter(|(scope, _)| scope == &current_scope)
                     .map(|(_, cid)| *cid)
                     .collect::<HashSet<i64>>()
             })
@@ -1171,17 +1262,22 @@ impl ActionCtx {
                 .then_some(active_id)
         });
         let deleting_conversation_ids = Memo::new(move |_| {
-            let current_project = ctx.thread.project_id.get();
+            let Some(current_scope) = ctx.thread.scope.get() else {
+                return HashSet::new();
+            };
             ctx.deleting_targets.with(|pending| {
                 pending
                     .iter()
-                    .filter(|(pid, _)| pid == &current_project)
+                    .filter(|(scope, _)| scope == &current_scope)
                     .map(|(_, cid)| *cid)
                     .collect::<HashSet<i64>>()
             })
         });
         let transferring_conversation_id = Memo::new(move |_| {
             let current_project = ctx.thread.project_id.get();
+            if current_project.is_empty() {
+                return None;
+            }
             ctx.transferring_targets.with(|pending| {
                 pending
                     .iter()
@@ -1222,6 +1318,7 @@ impl ActionCtx {
         });
         RailbarCtx {
             role: self.role,
+            scope: self.thread.scope,
             project_id: self.thread.project_id,
             conversations: self.thread.conversations,
             active_conversation: self.thread.active_conversation,
@@ -1230,7 +1327,7 @@ impl ActionCtx {
             is_loading_active_chat: self.thread.is_loading_active_chat,
             chats_load_error: self.thread.chats_load_error,
             active_chat_load_error: self.thread.active_chat_load_error,
-            schedules: schedules_rev.map(|rev| self.build_schedules_ctx(rev)),
+            schedules: StoredValue::new(schedules_rev.map(|rev| self.build_schedules_ctx(rev))),
             session_controls: StoredValue::new(self.build_session_controls_ctx()),
             overlays,
             toggling_board_notifications_id,
@@ -1241,17 +1338,15 @@ impl ActionCtx {
         }
     }
 
-    fn resolve_older_blocks_cursor(&self) -> Option<(String, i64, i64)> {
-        let pid = self.thread.project_id.get_untracked();
-        if pid.is_empty() {
-            return None;
-        }
+    fn resolve_older_blocks_cursor(&self) -> Option<(ChatScope, i64, i64)> {
+        let scope = self.thread.scope.get_untracked()?;
         let target = self.thread_target.get_untracked();
         let epoch = self.thread_epoch.get_untracked();
         let load_state = self.load_controller.state_signal();
         let (conv_id, before_block_id) = self.snapshot.with_untracked(|snap| {
             load_state.with_untracked(|state| {
-                let resp = snapshot_for_active_target(&pid, target, epoch, snap.as_ref(), state)?;
+                let resp =
+                    snapshot_for_active_target(Some(&scope), target, epoch, snap.as_ref(), state)?;
                 if !resp.history.has_more_before {
                     return None;
                 }
@@ -1260,7 +1355,7 @@ impl ActionCtx {
                 Some((conv_id, before_block_id))
             })
         })?;
-        Some((pid, conv_id, before_block_id))
+        Some((scope, conv_id, before_block_id))
     }
 
     fn update_prefetch_estimator(&self, update: impl FnOnce(&mut ScrollPrefetchEstimator)) {
@@ -1321,7 +1416,7 @@ impl ActionCtx {
     }
 
     fn start_older_blocks_fetch(&self, scroll_ref: NodeRef<Div>, limit: usize) {
-        let Some((pid, conv_id, before_block_id)) = self.resolve_older_blocks_cursor() else {
+        let Some((scope, conv_id, before_block_id)) = self.resolve_older_blocks_cursor() else {
             self.update_prefetch_estimator(ScrollPrefetchEstimator::cancel_in_flight);
             return;
         };
@@ -1341,7 +1436,7 @@ impl ActionCtx {
         spawn_local(async move {
             let outcome = api::fetch_conversation_blocks(
                 ctx.role,
-                &pid,
+                scope.project_id(),
                 conv_id,
                 before_block_id,
                 Some(limit),
@@ -1354,7 +1449,7 @@ impl ActionCtx {
                 .older_blocks_generation
                 .try_get_value()
                 .is_some_and(|current| current == generation)
-                && ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+                && ctx.thread.scope.try_get_untracked().flatten().as_ref() == Some(&scope);
             if !still_current {
                 return;
             }
@@ -1394,7 +1489,7 @@ impl ActionCtx {
                     };
                     ctx.finish_older_blocks_prepend(OlderBlocksPrependFinish {
                         scroll_ref,
-                        pid,
+                        scope,
                         generation,
                         prev_scroll_height,
                         added_blocks: effective_added,
@@ -1456,8 +1551,7 @@ impl ActionCtx {
                 .older_blocks_generation
                 .try_get_value()
                 .is_some_and(|current| current == finish.generation)
-                && ctx.thread.project_id.try_get_untracked().as_deref()
-                    == Some(finish.pid.as_str());
+                && ctx.thread.scope.try_get_untracked().flatten().as_ref() == Some(&finish.scope);
             if !still_current {
                 return;
             }
@@ -1616,6 +1710,29 @@ pub fn CodingSessionChatView(
 }
 
 #[component]
+pub fn ScratchSessionChatView(
+    ledger_rev: ReadSignal<u64>,
+    catalog_rev: ReadSignal<u64>,
+    set_url_state: WriteSignal<UrlState>,
+    show_toast: Callback<(String, bool)>,
+    voice_model: VoiceModelStatus,
+    scratch_props: ScratchSessionViewProps,
+) -> impl IntoView {
+    let empty_project = Memo::new(|_| None);
+    view! {
+        <ChatSessionView
+            surface=ChatSurfaceProps::ScratchSession(scratch_props)
+            active_project=empty_project
+            ledger_rev=ledger_rev
+            catalog_rev=catalog_rev
+            set_url_state=set_url_state
+            show_toast=show_toast
+            voice_model=voice_model
+        />
+    }
+}
+
+#[component]
 fn ChatSessionView(
     surface: ChatSurfaceProps,
     active_project: Memo<Option<ProjectRecord>>,
@@ -1628,6 +1745,7 @@ fn ChatSessionView(
     let role = surface.role();
     let url_state = surface.url_state();
     let manager_props = surface.manager_props();
+    let scratch_props = surface.scratch_props();
     let (ctx, dictation) = ActionCtx::init(ActionCtxInit {
         role,
         url_state,
@@ -1639,6 +1757,19 @@ fn ChatSessionView(
         voice_model,
         show_toast,
     });
+    if let Some(scratch_view) = scratch_props {
+        let sync_active_scratch = Effect::new(move |_| {
+            let active = ctx
+                .thread
+                .active_conversation
+                .with(|conv| conv.as_ref().and_then(|c| c.scratch.clone()));
+            scratch_view.on_active_scratch_change.run(active);
+        });
+        on_cleanup(move || {
+            sync_active_scratch.stop();
+            scratch_view.on_active_scratch_change.run(None);
+        });
+    }
     let composer_actions = ctx.build_composer_actions(dictation);
     let spine_callbacks = ctx.build_spine_callbacks();
     let on_stop_subagent = ctx.build_stop_subagent_callback();
@@ -1657,10 +1788,10 @@ fn ChatSessionView(
             .with(|conv| conv.as_ref().map(|item| item.id))
     });
     let recovering_mode = Memo::new(move |_| {
-        let pid = ctx.thread.project_id.get();
+        let scope = ctx.thread.scope.get()?;
         let cid = active_conv_id.get()?;
         ctx.recovering_targets
-            .with(|pending| pending.get(&(pid, cid)).copied())
+            .with(|pending| pending.get(&(scope, cid)).copied())
     });
     let subagent_drawer_ctx = SubagentDrawerCtx {
         role,
@@ -1703,13 +1834,14 @@ fn ChatSessionView(
     );
     let load_state = ctx.load_controller.state_signal();
     let snapshot_loaded = Memo::new(move |_| {
-        let pid = ctx.thread.project_id.get();
+        let scope = ctx.thread.scope.get();
         let target = ctx.thread_target.get();
         let epoch = ctx.thread_epoch.get();
         !ctx.thread.is_loading_active_chat.get()
             && ctx.snapshot.with(|snap| {
                 load_state.with(|state| {
-                    snapshot_for_active_target(&pid, target, epoch, snap.as_ref(), state).is_some()
+                    snapshot_for_active_target(scope.as_ref(), target, epoch, snap.as_ref(), state)
+                        .is_some()
                 })
             })
     });
@@ -1848,7 +1980,9 @@ fn ChatSessionView(
             {transfer_modal_ctx.map(|modal_ctx| {
                 view! { <ConversationTransferModal ctx=modal_ctx /> }
             })}
-            <SubagentInspectDrawer ctx=subagent_drawer_ctx />
+            {role.supports_subagents().then(|| {
+                view! { <SubagentInspectDrawer ctx=subagent_drawer_ctx /> }
+            })}
         </div>
     }
 }
@@ -1899,14 +2033,14 @@ fn derive_worktree_and_root(
 }
 
 fn derive_sending_signals(
-    project_id: Memo<String>,
+    scope: Memo<Option<ChatScope>>,
     thread_target: RwSignal<ThreadTarget>,
-    sending_targets: RwSignal<HashMap<(String, ThreadTarget), MessageDeliveryMode>>,
+    sending_targets: RwSignal<HashMap<(ChatScope, ThreadTarget), MessageDeliveryMode>>,
 ) -> (Memo<bool>, Memo<Option<MessageDeliveryMode>>) {
     let sending_mode = Memo::new(move |_| {
-        let current_project = project_id.get();
+        let current_scope = scope.get()?;
         let current_target = thread_target.get();
-        sending_targets.with(|pending| pending.get(&(current_project, current_target)).copied())
+        sending_targets.with(|pending| pending.get(&(current_scope, current_target)).copied())
     });
     let sending = Memo::new(move |_| sending_mode.get().is_some());
     (sending, sending_mode)
@@ -1986,33 +2120,108 @@ fn load_project_ui_state(pid: &str) -> ProjectUiState {
     }
 }
 
-fn load_project_selection(
-    role: ChatSurfaceRole,
-    pid: &str,
-) -> Option<ManagerConversationSettingsDto> {
-    load_project_ui_state(pid).chat_selection(role).cloned()
+fn load_scope_target(role: ChatSurfaceRole, scope: &ChatScope) -> PersistedManagerTarget {
+    match scope {
+        ChatScope::Project(pid) => load_project_ui_state(pid).chat_target(role),
+        ChatScope::Scratch => ScratchUiState::load().target(),
+    }
 }
 
-fn remember_project_selection(
+fn load_scope_selection(
     role: ChatSurfaceRole,
-    pid: &str,
+    scope: &ChatScope,
+) -> Option<ManagerConversationSettingsDto> {
+    match scope {
+        ChatScope::Project(pid) => load_project_ui_state(pid).chat_selection(role).cloned(),
+        ChatScope::Scratch => ScratchUiState::load().selection().cloned(),
+    }
+}
+
+fn remember_scope_selection(
+    role: ChatSurfaceRole,
+    scope: &ChatScope,
     harness: &HarnessId,
     model: &str,
     reasoning_effort: ReasoningEffortLevel,
 ) {
-    if pid.is_empty() {
-        return;
+    let selection = ManagerConversationSettingsDto {
+        harness: harness.clone(),
+        model: model.to_owned(),
+        reasoning_effort,
+    };
+    match scope {
+        ChatScope::Project(pid) => {
+            if pid.is_empty() {
+                return;
+            }
+            ProjectUiState::update(pid, |state| {
+                state.set_chat_selection(role, selection);
+            });
+        }
+        ChatScope::Scratch => {
+            ScratchUiState::update(|state| state.set_selection(selection));
+        }
     }
-    ProjectUiState::update(pid, |state| {
-        state.set_chat_selection(
-            role,
-            ManagerConversationSettingsDto {
-                harness: harness.clone(),
-                model: model.to_owned(),
-                reasoning_effort,
-            },
-        );
-    });
+}
+
+fn set_scope_conversation_id(
+    role: ChatSurfaceRole,
+    scope: &ChatScope,
+    conversation_id: Option<i64>,
+) {
+    match scope {
+        ChatScope::Project(pid) => {
+            if pid.is_empty() {
+                return;
+            }
+            ProjectUiState::update(pid, |state| {
+                state.set_chat_conversation_id(role, conversation_id);
+            });
+        }
+        ChatScope::Scratch => {
+            ScratchUiState::update(|state| state.set_conversation_id(conversation_id));
+        }
+    }
+}
+
+fn clear_scope_conversation_id_if_matches(
+    role: ChatSurfaceRole,
+    scope: &ChatScope,
+    conversation_id: i64,
+) {
+    match scope {
+        ChatScope::Project(pid) => {
+            if pid.is_empty() {
+                return;
+            }
+            ProjectUiState::update(pid, |state| {
+                if state.chat_conversation_id(role) == Some(conversation_id) {
+                    state.set_chat_conversation_id(role, None);
+                }
+            });
+        }
+        ChatScope::Scratch => {
+            ScratchUiState::update(|state| {
+                if state.target() == PersistedManagerTarget::Selected(conversation_id) {
+                    state.set_conversation_id(None);
+                }
+            });
+        }
+    }
+}
+
+fn set_scope_new_chat(role: ChatSurfaceRole, scope: &ChatScope) {
+    match scope {
+        ChatScope::Project(pid) => {
+            if pid.is_empty() {
+                return;
+            }
+            ProjectUiState::update(pid, |state| state.set_chat_new_chat(role));
+        }
+        ChatScope::Scratch => {
+            ScratchUiState::update(ScratchUiState::set_new_chat);
+        }
+    }
 }
 
 fn apply_model_selection(
@@ -2114,7 +2323,7 @@ fn cancel_animation_frame(slot: StoredValue<Option<AnimationFrameRequestHandle>,
 fn apply_loaded_catalog(
     role: ChatSurfaceRole,
     loaded: ManagerCatalogResponse,
-    project_id: Memo<String>,
+    scope: Memo<Option<ChatScope>>,
     set_catalog: WriteSignal<Option<ManagerCatalogResponse>>,
     set_catalog_load_seq: WriteSignal<u64>,
     model_state: ManagerModelState,
@@ -2127,8 +2336,10 @@ fn apply_loaded_catalog(
     ) else {
         return;
     };
-    let pid = project_id.try_get_untracked().unwrap_or_default();
-    let stored = load_project_selection(role, &pid);
+    let stored = scope
+        .try_get_untracked()
+        .flatten()
+        .and_then(|active_scope| load_scope_selection(role, &active_scope));
     let next = reconcile_catalog_selection(
         current_harness.as_ref(),
         &current_model,
@@ -2288,7 +2499,7 @@ fn spawn_new_chat_worktree_create(
 
 fn setup_catalog_loader(ctx: &ActionCtx, catalog_rev: ReadSignal<u64>) {
     let role = ctx.role;
-    let project_id = ctx.thread.project_id;
+    let scope = ctx.thread.scope;
     let set_catalog = ctx.set_catalog;
     let set_catalog_load_seq = ctx.set_catalog_load_seq;
     let model_state = ctx.model;
@@ -2309,7 +2520,7 @@ fn setup_catalog_loader(ctx: &ActionCtx, catalog_rev: ReadSignal<u64>) {
                     apply_loaded_catalog(
                         role,
                         loaded,
-                        project_id,
+                        scope,
                         set_catalog,
                         set_catalog_load_seq,
                         model_state,
@@ -2371,8 +2582,15 @@ fn setup_pending_harness_selection(ctx: &ActionCtx) {
             model
                 .prefs
                 .update(|prefs| prefs.record_recent(picked.harness.clone(), &picked.id));
-            let pid = ctx.thread.project_id.get_untracked();
-            remember_project_selection(ctx.role, &pid, &picked.harness, &picked.id, next_effort);
+            if let Some(active_scope) = ctx.thread.scope.get_untracked() {
+                remember_scope_selection(
+                    ctx.role,
+                    &active_scope,
+                    &picked.harness,
+                    &picked.id,
+                    next_effort,
+                );
+            }
             persist_conversation_settings(&ctx, picked.harness, picked.id, next_effort);
             return None;
         }
@@ -2415,11 +2633,11 @@ fn try_switch_thread_target(
     true
 }
 
-fn enter_new_chat(ctx: &ActionCtx, pid: &str, worktree: WorktreeChoice) {
-    if !pid.is_empty() {
-        ProjectUiState::update(pid, |state| state.set_chat_new_chat(ctx.role));
-        if let Some(attempt) = ctx.materializer.detach_for_new_chat(ctx.role, pid) {
-            let new_key = ChatDraftKey::new(ctx.role, pid, None);
+fn enter_new_chat(ctx: &ActionCtx, scope: Option<&ChatScope>, worktree: WorktreeChoice) {
+    if let Some(active_scope) = scope {
+        set_scope_new_chat(ctx.role, active_scope);
+        if let Some(attempt) = ctx.materializer.detach_for_new_chat(ctx.role, active_scope) {
+            let new_key = ChatDraftKey::new(ctx.role, active_scope.project_id(), None);
             ctx.composer.draft_sync.clear_now(true);
             ctx.composer.draft_text.set(String::new());
             ctx.composer.quotes.set(Vec::new());
@@ -2435,9 +2653,10 @@ fn enter_new_chat(ctx: &ActionCtx, pid: &str, worktree: WorktreeChoice) {
     ctx.composer.command_error.set(None);
     ctx.spine_ui.reset();
     switch_thread_target(ctx.thread_target, ctx.thread_epoch, ThreadTarget::NewChat);
-    let stored = load_project_selection(ctx.role, pid);
+    let stored = scope.and_then(|active_scope| load_scope_selection(ctx.role, active_scope));
     let next = ctx.snapshot.with_untracked(|snap| {
-        let snapshot_fallback = snapshot_fallback_for_project(snap.as_ref(), pid);
+        let snapshot_fallback =
+            scope.and_then(|active_scope| snapshot_fallback_for_scope(snap.as_ref(), active_scope));
         ctx.composer.catalog.with_untracked(|cat| {
             resolve_new_chat_selection(
                 stored.as_ref(),
@@ -2460,18 +2679,19 @@ fn setup_project_reset_and_launch(
 ) {
     let ctx = *ctx;
     let targets = *targets;
-    let project_id = ctx.thread.project_id;
-    let reset_and_launch = Effect::new(move |previous: Option<String>| {
-        let pid = project_id.get();
+    let scope_sig = ctx.thread.scope;
+    let reset_and_launch = Effect::new(move |previous: Option<Option<ChatScope>>| {
+        let current_scope = scope_sig.get();
         if let Some(lc) = launch_ctx {
             lc.track_pending();
         }
-        let project_changed = previous.as_deref().is_some_and(|prev| prev != pid);
-        let pending_launch = (!pid.is_empty())
-            .then(|| launch_ctx.and_then(|lc| lc.take_for_project(&pid)))
-            .flatten();
+        let scope_changed = previous.as_ref().is_some_and(|prev| *prev != current_scope);
+        let pending_launch = current_scope
+            .as_ref()
+            .and_then(ChatScope::project_id)
+            .and_then(|pid| launch_ctx.and_then(|lc| lc.take_for_project(pid)));
 
-        if project_changed {
+        if scope_changed {
             dictation.cancel();
             targets.set_snapshot.set(None);
             targets.load_controller.reset_for_project_switch();
@@ -2482,7 +2702,9 @@ fn setup_project_reset_and_launch(
                 pending.clear();
                 had_entries
             });
-            targets.attachments.reset_for_project_switch(&pid);
+            targets
+                .attachments
+                .reset_for_project_switch(current_scope.as_ref());
             targets.open_popover.set(ComposerPopover::None);
             targets.command_error.set(None);
             targets.schedules_menu_open.set(false);
@@ -2501,18 +2723,20 @@ fn setup_project_reset_and_launch(
             targets.spine_ui.reset();
             ctx.model.pending_select_harness.set(None);
             if let Some(req) = pending_launch {
-                enter_new_chat(&ctx, &pid, req.worktree);
+                enter_new_chat(&ctx, current_scope.as_ref(), req.worktree);
                 request_animation_frame(focus_composer_input);
-                return pid;
+                return current_scope;
             }
             targets.pending_worktree.set(WorktreeChoice::Default);
-            let next_ui = load_project_ui_state(&pid);
-            let next_model = if pid.is_empty() {
+            let next_selection = current_scope
+                .as_ref()
+                .and_then(|active_scope| load_scope_selection(ctx.role, active_scope));
+            let next_model = if current_scope.is_none() {
                 None
             } else {
                 ctx.composer.catalog.with_untracked(|cat| {
                     resolve_new_chat_selection(
-                        next_ui.chat_selection(ctx.role),
+                        next_selection.as_ref(),
                         None,
                         cat.as_ref(),
                         consent_allows_untracked(ctx.consent),
@@ -2520,7 +2744,7 @@ fn setup_project_reset_and_launch(
                 })
             };
             if !apply_model_selection(ctx.model, next_model) {
-                return pid;
+                return current_scope;
             }
             let url_target = ctx
                 .role
@@ -2534,18 +2758,22 @@ fn setup_project_reset_and_launch(
                 Some(ChatRouteTarget::Selected(cid)) => ThreadTarget::Selected(cid),
                 Some(ChatRouteTarget::NewChat) => ThreadTarget::NewChat,
                 Some(ChatRouteTarget::Latest) | None => {
-                    ThreadTarget::from_persisted(next_ui.chat_target(ctx.role))
+                    current_scope
+                        .as_ref()
+                        .map_or(ThreadTarget::Latest, |active_scope| {
+                            ThreadTarget::from_persisted(load_scope_target(ctx.role, active_scope))
+                        })
                 }
             };
             switch_thread_target(targets.thread_target, targets.thread_epoch, next_target);
-            if !pid.is_empty() {
-                join_in_flight_materialization(&ctx, &pid);
+            if let Some(active_scope) = current_scope.as_ref() {
+                join_in_flight_materialization(&ctx, active_scope);
             }
         } else if let Some(req) = pending_launch {
-            enter_new_chat(&ctx, &pid, req.worktree);
+            enter_new_chat(&ctx, current_scope.as_ref(), req.worktree);
             request_animation_frame(focus_composer_input);
         }
-        pid
+        current_scope
     });
     on_cleanup(move || reset_and_launch.stop());
 }
@@ -2578,6 +2806,15 @@ fn resolve_inbound_url_thread_target(
     }
 }
 
+fn url_chat_scope(state: &UrlState, role: ChatSurfaceRole) -> Option<ChatScope> {
+    match role {
+        ChatSurfaceRole::ScratchSession => state.scratch_chat_target().map(|_| ChatScope::Scratch),
+        ChatSurfaceRole::Manager | ChatSurfaceRole::CodingSession => state
+            .project_id()
+            .map(|id| ChatScope::Project(id.to_owned())),
+    }
+}
+
 fn setup_chat_url_sync(
     ctx: &ActionCtx,
     url_state: ReadSignal<UrlState>,
@@ -2586,17 +2823,13 @@ fn setup_chat_url_sync(
     let ctx = *ctx;
     let role = ctx.role;
     let inbound_sync = Effect::new(
-        move |prev: Option<(Option<String>, Option<ChatRouteTarget>)>| {
-            let current = url_state.with(|state| {
-                (
-                    state.project_id().map(str::to_owned),
-                    state.chat_route_target(role),
-                )
-            });
-            if let Some((prev_pid, Some(prev_chat))) = prev
+        move |prev: Option<(Option<ChatScope>, Option<ChatRouteTarget>)>| {
+            let current = url_state
+                .with(|state| (url_chat_scope(state, role), state.chat_route_target(role)));
+            if let Some((prev_scope, Some(prev_chat))) = prev
                 && let Some(cur_chat) = current.1
-                && prev_pid == current.0
-                && current.0.as_deref() == Some(ctx.thread.project_id.get_untracked().as_str())
+                && prev_scope == current.0
+                && current.0 == ctx.thread.scope.get_untracked()
             {
                 let current_target = ctx.thread_target.get_untracked();
                 let active_cid = ctx
@@ -2623,10 +2856,9 @@ fn setup_chat_url_sync(
         },
     );
     let outbound_sync = Effect::new(move |_| {
-        let pid = ctx.thread.project_id.get();
-        if pid.is_empty() {
+        let Some(active_scope) = ctx.thread.scope.get() else {
             return;
-        }
+        };
         let target = ctx.thread_target.get();
         let active_cid = ctx
             .thread
@@ -2638,7 +2870,7 @@ fn setup_chat_url_sync(
             ThreadTarget::Latest => ChatRouteTarget::from_optional_id(active_cid),
         };
         let needs_update = url_state.with_untracked(|state| {
-            state.project_id() == Some(pid.as_str())
+            url_chat_scope(state, role).as_ref() == Some(&active_scope)
                 && state
                     .chat_route_target(role)
                     .is_some_and(|current| current != desired)
@@ -2684,39 +2916,45 @@ fn setup_conversation_busy_composer_reset(
 }
 
 fn derive_conversation_busy(
-    project_id: Memo<String>,
+    scope: Memo<Option<ChatScope>>,
     selected_conversation_id: Memo<Option<i64>>,
-    deleting_targets: RwSignal<HashSet<(String, i64)>>,
+    deleting_targets: RwSignal<HashSet<(ChatScope, i64)>>,
     transferring_targets: RwSignal<HashSet<(String, i64)>>,
 ) -> Memo<bool> {
     Memo::new(move |_| {
-        let current_project = project_id.get();
+        let Some(current_scope) = scope.get() else {
+            return false;
+        };
         selected_conversation_id.get().is_some_and(|cid| {
-            let key = (current_project, cid);
-            deleting_targets.with(|pending| pending.contains(&key))
-                || transferring_targets.with(|pending| pending.contains(&key))
+            let deleting =
+                deleting_targets.with(|pending| pending.contains(&(current_scope.clone(), cid)));
+            let transferring = current_scope.project_id().is_some_and(|pid| {
+                transferring_targets
+                    .with(|pending| pending.iter().any(|(p, c)| p == pid && *c == cid))
+            });
+            deleting || transferring
         })
     })
 }
 
 fn is_conversation_deleting_or_deleted(
-    deleting_targets: RwSignal<HashSet<(String, i64)>>,
-    deleted_conversations: RwSignal<HashSet<(String, i64)>>,
-    pid: &str,
+    deleting_targets: RwSignal<HashSet<(ChatScope, i64)>>,
+    deleted_conversations: RwSignal<HashSet<(ChatScope, i64)>>,
+    scope: &ChatScope,
     cid: i64,
 ) -> bool {
     let is_deleting = deleting_targets
-        .try_with_untracked(|pending| pending.iter().any(|(p, c)| p == pid && *c == cid))
+        .try_with_untracked(|pending| pending.iter().any(|(s, c)| s == scope && *c == cid))
         .unwrap_or(false);
     let is_deleted = deleted_conversations
-        .try_with_untracked(|deleted| deleted.iter().any(|(p, c)| p == pid && *c == cid))
+        .try_with_untracked(|deleted| deleted.iter().any(|(s, c)| s == scope && *c == cid))
         .unwrap_or(false);
     is_deleting || is_deleted
 }
 
 fn clear_awaiting_snapshot(
-    awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
-    pid: &str,
+    awaiting_run_snapshot: RwSignal<HashSet<(ChatScope, i64)>>,
+    scope: &ChatScope,
     target: ThreadTarget,
     active_id: Option<i64>,
 ) {
@@ -2726,7 +2964,7 @@ fn clear_awaiting_snapshot(
     if target == ThreadTarget::NewChat {
         awaiting_run_snapshot.maybe_update(|pending| {
             let before = pending.len();
-            pending.retain(|(pending_pid, _)| pending_pid != pid);
+            pending.retain(|(pending_scope, _)| pending_scope != scope);
             pending.len() != before
         });
         return;
@@ -2736,7 +2974,7 @@ fn clear_awaiting_snapshot(
         ThreadTarget::Latest | ThreadTarget::NewChat => None,
     });
     if let Some(conv_id) = conv_id {
-        awaiting_run_snapshot.maybe_update(|pending| pending.remove(&(pid.to_owned(), conv_id)));
+        awaiting_run_snapshot.maybe_update(|pending| pending.remove(&(scope.clone(), conv_id)));
     }
 }
 
@@ -2781,14 +3019,14 @@ fn apply_conversation_snapshot(
     mut resp: ManagerConversationResponse,
     ctx: ConversationLoaderCtx,
 ) -> bool {
-    let pid = context.project_id.as_str();
+    let scope = &context.scope;
     let target = context.target;
     let deleted_ids: Vec<i64> = ctx
         .deleted_conversations
         .try_with_untracked(|deleted| {
             deleted
                 .iter()
-                .filter_map(|(deleted_pid, cid)| (deleted_pid == pid).then_some(*cid))
+                .filter_map(|(deleted_scope, cid)| (deleted_scope == scope).then_some(*cid))
                 .collect()
         })
         .unwrap_or_default();
@@ -2804,14 +3042,12 @@ fn apply_conversation_snapshot(
     }
     let active_id = resp.active_conversation.as_ref().map(|conv| conv.id);
     if target != ThreadTarget::NewChat {
-        ProjectUiState::update(pid, |state| {
-            state.set_chat_conversation_id(ctx.role, active_id);
-        });
+        set_scope_conversation_id(ctx.role, scope, active_id);
     }
     let Some(current_effort) = ctx.model_state.effort.try_get_untracked() else {
         return false;
     };
-    let stored = load_project_selection(ctx.role, pid);
+    let stored = load_scope_selection(ctx.role, scope);
     let Some(plan) = ctx.catalog.try_with_untracked(|cat| {
         plan_snapshot_selection(
             target,
@@ -2826,9 +3062,9 @@ fn apply_conversation_snapshot(
     };
     if let Some(next) = plan.selection {
         if plan.persist_to_project {
-            remember_project_selection(
+            remember_scope_selection(
                 ctx.role,
-                pid,
+                scope,
                 &next.harness,
                 &next.model,
                 next.reasoning_effort,
@@ -2845,7 +3081,7 @@ fn apply_conversation_snapshot(
     }
     ctx.set_snapshot.set(Some(resp));
     ctx.controller.record_snapshot_loaded(context.clone());
-    clear_awaiting_snapshot(ctx.awaiting_run_snapshot, pid, target, active_id);
+    clear_awaiting_snapshot(ctx.awaiting_run_snapshot, scope, target, active_id);
     true
 }
 
@@ -2868,7 +3104,7 @@ impl Drop for FetchInFlightGuard {
 
 struct OlderBlocksPrependFinish {
     scroll_ref: NodeRef<Div>,
-    pid: String,
+    scope: ChatScope,
     generation: u64,
     prev_scroll_height: Option<i32>,
     added_blocks: usize,
@@ -2915,14 +3151,14 @@ impl OlderBlocksReset {
 #[derive(Clone, Copy)]
 struct ConversationLoaderCtx {
     role: ChatSurfaceRole,
-    project_id: Memo<String>,
+    scope: Memo<Option<ChatScope>>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
     set_snapshot: WriteSignal<Option<ManagerConversationResponse>>,
     controller: ConversationLoadController,
-    awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
-    deleted_conversations: RwSignal<HashSet<(String, i64)>>,
+    awaiting_run_snapshot: RwSignal<HashSet<(ChatScope, i64)>>,
+    deleted_conversations: RwSignal<HashSet<(ChatScope, i64)>>,
     catalog: ReadSignal<Option<ManagerCatalogResponse>>,
     consent: Option<HarnessConsentCtx>,
     model_state: ManagerModelState,
@@ -2974,12 +3210,12 @@ async fn fetch_conversation_or_tail_step(
         .flatten();
     let Some(target) = incremental_target else {
         return full_fetch_step(
-            api::fetch_conversation(ctx.role, &context.project_id, requested_id).await,
+            api::fetch_conversation(ctx.role, context.scope.project_id(), requested_id).await,
         );
     };
     match api::fetch_conversation_tail(
         ctx.role,
-        &context.project_id,
+        context.scope.project_id(),
         target.conversation_id,
         target.after_block_id,
     )
@@ -2987,26 +3223,29 @@ async fn fetch_conversation_or_tail_step(
     {
         Ok(tail) => {
             if !ctx.controller.is_current_generation(generation)
-                || ctx.project_id.try_get_untracked().as_deref()
-                    != Some(context.project_id.as_str())
+                || ctx.scope.try_get_untracked().flatten().as_ref() != Some(&context.scope)
             {
                 return ConversationFetchStep::Aborted;
             }
             if tail_requires_full_reload(context, target.conversation_id, &tail) {
                 return full_fetch_step(
-                    api::fetch_conversation(ctx.role, &context.project_id, requested_id).await,
+                    api::fetch_conversation(ctx.role, context.scope.project_id(), requested_id)
+                        .await,
                 );
             }
             match apply_incremental_tail_update(context, tail, ctx) {
                 Some(true) => ConversationFetchStep::AppliedTail,
                 Some(false) => ConversationFetchStep::Aborted,
                 None => full_fetch_step(
-                    api::fetch_conversation(ctx.role, &context.project_id, requested_id).await,
+                    api::fetch_conversation(ctx.role, context.scope.project_id(), requested_id)
+                        .await,
                 ),
             }
         }
         Err(ClientApiError::Server { status: 404, .. }) if requested_id.is_none() => {
-            full_fetch_step(api::fetch_conversation(ctx.role, &context.project_id, None).await)
+            full_fetch_step(
+                api::fetch_conversation(ctx.role, context.scope.project_id(), None).await,
+            )
         }
         Err(err) => ConversationFetchStep::Error(err),
     }
@@ -3021,7 +3260,7 @@ fn handle_conversation_fetch_error(
 ) {
     clear_awaiting_snapshot(
         ctx.awaiting_run_snapshot,
-        &context.project_id,
+        &context.scope,
         context.target,
         requested_id,
     );
@@ -3032,10 +3271,10 @@ fn handle_conversation_fetch_error(
         .snapshot
         .try_with_untracked(|snap| {
             ctx.controller.state_signal().with_untracked(|state| {
-                snapshot_for_project(&context.project_id, snap.as_ref(), state).is_some()
+                snapshot_for_scope(Some(&context.scope), snap.as_ref(), state).is_some()
                     && (context.target == ThreadTarget::NewChat
                         || snapshot_for_active_target(
-                            &context.project_id,
+                            Some(&context.scope),
                             context.target,
                             context.epoch,
                             snap.as_ref(),
@@ -3089,8 +3328,7 @@ fn spawn_conversation_fetch_loop(
                 ConversationFetchStep::Aborted => break,
                 ConversationFetchStep::FullSnapshot(resp) => {
                     if !ctx.controller.is_current_generation(generation)
-                        || ctx.project_id.try_get_untracked().as_deref()
-                            != Some(context.project_id.as_str())
+                        || ctx.scope.try_get_untracked().flatten().as_ref() != Some(&context.scope)
                     {
                         break;
                     }
@@ -3103,20 +3341,17 @@ fn spawn_conversation_fetch_loop(
                     if requested_id.is_some() =>
                 {
                     if !ctx.controller.is_current_generation(generation)
-                        || ctx.project_id.try_get_untracked().as_deref()
-                            != Some(context.project_id.as_str())
+                        || ctx.scope.try_get_untracked().flatten().as_ref() != Some(&context.scope)
                     {
                         break;
                     }
                     clear_awaiting_snapshot(
                         ctx.awaiting_run_snapshot,
-                        &context.project_id,
+                        &context.scope,
                         context.target,
                         requested_id,
                     );
-                    ProjectUiState::update(&context.project_id, |state| {
-                        state.set_chat_conversation_id(ctx.role, None);
-                    });
+                    set_scope_conversation_id(ctx.role, &context.scope, None);
                     if ctx.controller.finish_if_generation(generation, &context) {
                         switch_thread_target(
                             ctx.thread_target,
@@ -3128,8 +3363,7 @@ fn spawn_conversation_fetch_loop(
                 }
                 ConversationFetchStep::Error(err) => {
                     if !ctx.controller.is_current_generation(generation)
-                        || ctx.project_id.try_get_untracked().as_deref()
-                            != Some(context.project_id.as_str())
+                        || ctx.scope.try_get_untracked().flatten().as_ref() != Some(&context.scope)
                     {
                         break;
                     }
@@ -3153,9 +3387,9 @@ fn setup_conversation_loader(
 ) {
     let load_conversation = Effect::new(
         move |prev: Option<Option<(ConversationLoadContext, u64)>>| {
-            let pid = loader.project_id.get();
+            let scope = loader.scope.get();
             let retry_seq = retry_load_seq.get();
-            if pid.is_empty() {
+            let Some(active_scope) = scope else {
                 loader.controller.reset_for_empty_project();
                 older_blocks_reset.reset();
                 loader.set_snapshot.set(None);
@@ -3165,13 +3399,13 @@ fn setup_conversation_loader(
                     had_entries
                 });
                 return None;
-            }
+            };
             let target = loader.thread_target.get();
             let epoch = loader.thread_epoch.get();
             ledger_rev.track();
             local_refresh.track();
 
-            let current_context = ConversationLoadContext::new(pid, target, epoch);
+            let current_context = ConversationLoadContext::new(active_scope, target, epoch);
             let prev_state = prev.flatten();
             let context_changed = prev_state
                 .as_ref()
@@ -3204,34 +3438,36 @@ fn setup_conversation_loader(
 }
 
 fn derive_draft_key(
-    project_id: Memo<String>,
+    scope: Memo<Option<ChatScope>>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
     load_state: RwSignal<ConversationLoadState>,
 ) -> Memo<Option<DraftKey>> {
     Memo::new(move |_| {
-        let pid = project_id.get();
-        if pid.is_empty() {
-            return None;
-        }
+        let active_scope = scope.get()?;
         let target = thread_target.get();
         let epoch = thread_epoch.get();
         match target {
             ThreadTarget::NewChat => Some(DraftKey {
-                project_id: pid,
+                scope: active_scope,
                 conversation_id: None,
             }),
             ThreadTarget::Selected(id) => Some(DraftKey {
-                project_id: pid,
+                scope: active_scope,
                 conversation_id: Some(id),
             }),
             ThreadTarget::Latest => snapshot.with(|snap| {
                 load_state.with(|state| {
-                    let resp =
-                        snapshot_for_active_target(&pid, target, epoch, snap.as_ref(), state)?;
+                    let resp = snapshot_for_active_target(
+                        Some(&active_scope),
+                        target,
+                        epoch,
+                        snap.as_ref(),
+                        state,
+                    )?;
                     Some(DraftKey {
-                        project_id: pid.clone(),
+                        scope: active_scope.clone(),
                         conversation_id: resp.active_conversation.as_ref().map(|conv| conv.id),
                     })
                 })
@@ -3268,7 +3504,7 @@ fn setup_draft_sync(ctx: &ActionCtx) {
             let remote_attachments = update.map_or_else(Vec::new, |item| item.attachments);
             attachments.hydrate_chat_server_attachments(
                 &chat_key,
-                &key.project_id,
+                key.scope.project_id(),
                 remote_attachments,
             );
         }
@@ -3287,7 +3523,7 @@ fn setup_draft_sync(ctx: &ActionCtx) {
             let materialized_carry = prev_key.as_ref().is_some_and(|prev| {
                 prev.conversation_id.is_none()
                     && current_key.as_ref().is_some_and(|curr| {
-                        curr.conversation_id.is_some() && curr.project_id == prev.project_id
+                        curr.conversation_id.is_some() && curr.scope == prev.scope
                     })
             });
             if !materialized_carry {
@@ -3325,7 +3561,7 @@ fn setup_draft_sync(ctx: &ActionCtx) {
                 is_conversation_deleting_or_deleted(
                     deleting_targets,
                     deleted_conversations,
-                    &key.project_id,
+                    &key.scope,
                     cid,
                 )
             });
@@ -3424,7 +3660,7 @@ fn resolve_snapshot_recovery(
 
 #[derive(Clone, Copy)]
 struct ActiveSnapshotInputs {
-    project_id: Memo<String>,
+    scope: Memo<Option<ChatScope>>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
@@ -3443,13 +3679,18 @@ impl ActiveSnapshotInputs {
         T: PartialEq + Send + Sync + 'static,
     {
         Memo::new(move |_| {
-            let pid = self.project_id.get();
+            let scope = self.scope.get();
             let target = self.thread_target.get();
             let epoch = self.thread_epoch.get();
             self.snapshot.with(|snap| {
                 self.load_state.with(|state| {
-                    let matching =
-                        snapshot_for_active_target(&pid, target, epoch, snap.as_ref(), state);
+                    let matching = snapshot_for_active_target(
+                        scope.as_ref(),
+                        target,
+                        epoch,
+                        snap.as_ref(),
+                        state,
+                    );
                     extract(target, matching)
                 })
             })
@@ -3458,21 +3699,18 @@ impl ActiveSnapshotInputs {
 }
 
 fn derive_thread_signals(
+    inputs: ActiveSnapshotInputs,
     project_id: Memo<String>,
-    thread_target: RwSignal<ThreadTarget>,
-    thread_epoch: RwSignal<u64>,
-    snapshot: ReadSignal<Option<ManagerConversationResponse>>,
-    load_state: RwSignal<ConversationLoadState>,
     sending: Memo<bool>,
-    awaiting_run_snapshot: RwSignal<HashSet<(String, i64)>>,
+    awaiting_run_snapshot: RwSignal<HashSet<(ChatScope, i64)>>,
 ) -> ThreadSignals {
-    let inputs = ActiveSnapshotInputs {
-        project_id,
+    let ActiveSnapshotInputs {
+        scope,
         thread_target,
         thread_epoch,
         snapshot,
         load_state,
-    };
+    } = inputs;
     let active_conversation =
         inputs.memo(|_, resp| resp.and_then(|item| item.active_conversation.clone()));
     let selected_conversation_id = Memo::new(move |_| match thread_target.get() {
@@ -3481,10 +3719,10 @@ fn derive_thread_signals(
         ThreadTarget::Latest => active_conversation.with(|conv| conv.as_ref().map(|item| item.id)),
     });
     let conversations = Memo::new(move |_| {
-        let pid = project_id.get();
+        let active_scope = scope.get();
         snapshot.with(|snap| {
             load_state.with(|state| {
-                snapshot_for_project(&pid, snap.as_ref(), state)
+                snapshot_for_scope(active_scope.as_ref(), snap.as_ref(), state)
                     .map_or_else(Vec::new, |resp| resp.conversations.clone())
             })
         })
@@ -3512,24 +3750,22 @@ fn derive_thread_signals(
     let recovery = inputs.memo(resolve_snapshot_recovery);
     let owning_vm = inputs.memo(resolve_owning_vm);
     let awaiting_snapshot = Memo::new(move |_| {
-        selected_conversation_id.get().is_some_and(|conv_id| {
-            let current_project = project_id.get();
-            awaiting_run_snapshot.with(|pending| pending.contains(&(current_project, conv_id)))
-        })
+        let current_scope = scope.get()?;
+        let conv_id = selected_conversation_id.get()?;
+        Some(awaiting_run_snapshot.with(|pending| pending.contains(&(current_scope, conv_id))))
     });
     let active_working = Memo::new(move |_| {
-        is_foreground_turn_working(activity.get(), sending.get(), awaiting_snapshot.get())
+        is_foreground_turn_working(
+            activity.get(),
+            sending.get(),
+            awaiting_snapshot.get().unwrap_or(false),
+        )
     });
     let has_messages =
         Memo::new(move |_| !blocks.with(Vec::is_empty) || !streaming_tails.with(Vec::is_empty));
-    let loading = derive_loading_signals(
-        project_id,
-        thread_target,
-        thread_epoch,
-        snapshot,
-        load_state,
-    );
+    let loading = derive_loading_signals(scope, thread_target, thread_epoch, snapshot, load_state);
     ThreadSignals {
+        scope,
         project_id,
         active_conversation,
         selected_conversation_id,
@@ -3571,15 +3807,18 @@ fn persist_conversation_settings(
     let Some(conv) = ctx.thread.active_conversation.get_untracked() else {
         return;
     };
-    let pid = ctx.thread.project_id.get_untracked();
+    let Some(scope) = ctx.thread.scope.get_untracked() else {
+        return;
+    };
     let req = UpdateManagerSettingsRequest {
         harness: harness.clone(),
         model,
         reasoning_effort: effort,
     };
     spawn_local(async move {
-        let outcome = api::update_conversation_settings(ctx.role, &pid, conv.id, &req).await;
-        if ctx.thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
+        let outcome =
+            api::update_conversation_settings(ctx.role, scope.project_id(), conv.id, &req).await;
+        if ctx.thread.scope.try_get_untracked().flatten().as_ref() != Some(&scope) {
             return;
         }
         match outcome {
@@ -3621,8 +3860,15 @@ impl ActionCtx {
             model
                 .prefs
                 .update(|prefs| prefs.record_recent(picked.harness.clone(), &picked.id));
-            let pid = ctx.thread.project_id.get_untracked();
-            remember_project_selection(ctx.role, &pid, &picked.harness, &picked.id, next_effort);
+            if let Some(active_scope) = ctx.thread.scope.get_untracked() {
+                remember_scope_selection(
+                    ctx.role,
+                    &active_scope,
+                    &picked.harness,
+                    &picked.id,
+                    next_effort,
+                );
+            }
             ctx.composer.command_error.set(None);
             open_popover.set(ComposerPopover::None);
             persist_conversation_settings(&ctx, picked.harness, picked.id, next_effort);
@@ -3636,8 +3882,9 @@ impl ActionCtx {
             if let Some(harness) = h
                 && !m.is_empty()
             {
-                let pid = ctx.thread.project_id.get_untracked();
-                remember_project_selection(ctx.role, &pid, &harness, &m, next_effort);
+                if let Some(active_scope) = ctx.thread.scope.get_untracked() {
+                    remember_scope_selection(ctx.role, &active_scope, &harness, &m, next_effort);
+                }
                 persist_conversation_settings(&ctx, harness, m, next_effort);
             }
         });
@@ -3664,7 +3911,7 @@ impl ActionCtx {
 
     fn build_refresh_catalog_callback(&self) -> Callback<()> {
         let role = self.role;
-        let project_id = self.thread.project_id;
+        let scope = self.thread.scope;
         let model = self.model;
         let consent = self.consent;
         let show_toast = self.show_toast;
@@ -3687,7 +3934,7 @@ impl ActionCtx {
                         apply_loaded_catalog(
                             role,
                             loaded,
-                            project_id,
+                            scope,
                             set_catalog,
                             set_catalog_load_seq,
                             model,
@@ -3728,7 +3975,9 @@ impl ActionCtx {
             {
                 return;
             }
-            let pid = ctx.thread.project_id.get_untracked();
+            let Some(scope) = ctx.thread.scope.get_untracked() else {
+                return;
+            };
             let origin_thread = ctx.thread_target.get_untracked();
             let origin_epoch = ctx.thread_epoch.get_untracked();
             let target_conv_id = match origin_thread {
@@ -3742,7 +3991,7 @@ impl ActionCtx {
                 is_conversation_deleting_or_deleted(
                     ctx.deleting_targets,
                     ctx.deleted_conversations,
-                    &pid,
+                    &scope,
                     cid,
                 )
             }) {
@@ -3769,7 +4018,7 @@ impl ActionCtx {
                 dictation.cancel();
                 dispatch_slash_command_from_composer(
                     &ctx,
-                    pid,
+                    scope,
                     origin_thread,
                     origin_epoch,
                     target_conv_id,
@@ -3781,7 +4030,7 @@ impl ActionCtx {
             dictation.cancel();
             dispatch_message_from_composer(
                 &ctx,
-                pid,
+                scope,
                 origin_thread,
                 origin_epoch,
                 target_conv_id,
@@ -3812,27 +4061,29 @@ impl ActionCtx {
             let Some(conv) = thread.active_conversation.get_untracked() else {
                 return;
             };
-            let pid = thread.project_id.get_untracked();
+            let Some(scope) = thread.scope.get_untracked() else {
+                return;
+            };
             if is_conversation_deleting_or_deleted(
                 deleting_targets,
                 deleted_conversations,
-                &pid,
+                &scope,
                 conv.id,
             ) {
                 return;
             }
             let stop_key = DraftKey {
-                project_id: pid.clone(),
+                scope: scope.clone(),
                 conversation_id: Some(conv.id),
             };
             set_stopping.set(true);
             spawn_local(async move {
-                let outcome = api::stop_conversation(role, &pid, conv.id).await;
-                let same_project =
-                    thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+                let outcome = api::stop_conversation(role, scope.project_id(), conv.id).await;
+                let same_scope =
+                    thread.scope.try_get_untracked().flatten().as_ref() == Some(&scope);
                 let same_conversation =
                     draft_key.try_get_untracked().flatten().as_ref() == Some(&stop_key);
-                if same_project && !set_stopping.is_disposed() {
+                if same_scope && !set_stopping.is_disposed() {
                     set_stopping.set(false);
                 }
                 match outcome {
@@ -3840,12 +4091,12 @@ impl ActionCtx {
                         let conv_deleted = is_conversation_deleting_or_deleted(
                             deleting_targets,
                             deleted_conversations,
-                            &pid,
+                            &scope,
                             conv.id,
                         );
                         if !conv_deleted && !resp.demoted_messages.is_empty() {
                             apply_demoted_stop_draft(
-                                DraftSyncTarget::for_chat(role, &pid, Some(conv.id)),
+                                DraftSyncTarget::for_chat(role, scope.project_id(), Some(conv.id)),
                                 same_conversation,
                                 composer.draft_text,
                                 dictation,
@@ -3855,24 +4106,25 @@ impl ActionCtx {
                         }
                         if !resp.demoted_attachments.is_empty() {
                             if conv_deleted {
-                                composer
-                                    .attachments
-                                    .discard_server_attachments(&pid, resp.demoted_attachments);
+                                composer.attachments.discard_server_attachments(
+                                    scope.project_id(),
+                                    resp.demoted_attachments,
+                                );
                             } else {
                                 let stop_chat_key = stop_key.to_chat_key(role);
                                 composer.attachments.prepend_server_attachments_for(
                                     &stop_chat_key,
-                                    &pid,
+                                    scope.project_id(),
                                     resp.demoted_attachments,
                                 );
                             }
                         }
-                        if same_project && !set_local_refresh.is_disposed() {
+                        if same_scope && !set_local_refresh.is_disposed() {
                             set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
                         }
                     }
                     Err(err) => {
-                        if same_project && !set_stopping.is_disposed() {
+                        if same_scope && !set_stopping.is_disposed() {
                             show_toast.run((err.to_string(), true));
                         }
                     }
@@ -3912,7 +4164,9 @@ impl ActionCtx {
         let sidepane = expect_context::<SidepaneCtx>();
         let open_task = Callback::new(move |task_id: i64| {
             let pid = thread.project_id.get_untracked();
-            sidepane.open_item(&pid, BoardItem::Task(task_id));
+            if !pid.is_empty() {
+                sidepane.open_item(&pid, BoardItem::Task(task_id));
+            }
         });
 
         SpineCallbacks {
@@ -3946,7 +4200,9 @@ impl ActionCtx {
         let Some(conv) = thread.active_conversation.get_untracked() else {
             return;
         };
-        let pid = thread.project_id.get_untracked();
+        let Some(scope) = thread.scope.get_untracked() else {
+            return;
+        };
         let origin_epoch = thread_epoch.get_untracked();
         let h = model.harness.get_untracked();
         let m = model.model_id.get_untracked();
@@ -3959,15 +4215,19 @@ impl ActionCtx {
             reasoning_effort: (e != ReasoningEffortLevel::Unknown).then_some(e),
         };
         spawn_local(async move {
-            let outcome = api::fork_conversation(role, &pid, conv.id, &req).await;
-            if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
+            let outcome = api::fork_conversation(role, scope.project_id(), conv.id, &req).await;
+            if thread.scope.try_get_untracked().flatten().as_ref() != Some(&scope) {
                 return;
             }
             match outcome {
                 Ok(resp) => {
                     if let Some(draft) = draft_branch.as_ref() {
                         persist_server_draft_bg(
-                            DraftSyncTarget::for_chat(role, &pid, Some(resp.conversation.id)),
+                            DraftSyncTarget::for_chat(
+                                role,
+                                scope.project_id(),
+                                Some(resp.conversation.id),
+                            ),
                             DraftSnapshot {
                                 body: draft.content.clone(),
                                 ..DraftSnapshot::default()
@@ -3975,9 +4235,7 @@ impl ActionCtx {
                         );
                     }
                     if thread_epoch.try_get_untracked() == Some(origin_epoch) {
-                        ProjectUiState::update(&pid, |state| {
-                            state.set_chat_conversation_id(role, Some(resp.conversation.id));
-                        });
+                        set_scope_conversation_id(role, &scope, Some(resp.conversation.id));
                         if spine_ui.expanded.try_get_untracked().is_some() {
                             spine_ui.reset();
                         }
@@ -3986,7 +4244,7 @@ impl ActionCtx {
                         }
                         if starts_turn && !awaiting_run_snapshot.is_disposed() {
                             awaiting_run_snapshot.maybe_update(|pending| {
-                                pending.insert((pid.clone(), resp.conversation.id))
+                                pending.insert((scope.clone(), resp.conversation.id))
                             });
                         }
                         if !try_switch_thread_target(
@@ -4042,19 +4300,20 @@ impl ActionCtx {
                 let Some(conv) = thread.active_conversation.get_untracked() else {
                     return;
                 };
-                let pid = thread.project_id.get_untracked();
-                if pid.is_empty()
-                    || thread.activity.get_untracked().turn_running
+                let Some(scope) = thread.scope.get_untracked() else {
+                    return;
+                };
+                if thread.activity.get_untracked().turn_running
                     || is_conversation_deleting_or_deleted(
                         deleting_targets,
                         deleted_conversations,
-                        &pid,
+                        &scope,
                         conv.id,
                     )
                 {
                     return;
                 }
-                let key = (pid.clone(), conv.id);
+                let key = (scope.clone(), conv.id);
                 if recovering_targets.with_untracked(|pending| pending.contains_key(&key)) {
                     return;
                 }
@@ -4066,24 +4325,26 @@ impl ActionCtx {
                     target_block_id,
                 };
                 spawn_local(async move {
-                    let outcome = api::recover_conversation(role, &pid, conv.id, &req).await;
+                    let outcome =
+                        api::recover_conversation(role, scope.project_id(), conv.id, &req).await;
                     if !recovering_targets.is_disposed() {
                         recovering_targets.maybe_update(|pending| pending.remove(&key).is_some());
                     }
-                    let same_project =
-                        thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+                    let same_scope =
+                        thread.scope.try_get_untracked().flatten().as_ref() == Some(&scope);
                     match outcome {
                         Ok(_) => {
-                            if same_project && !awaiting_run_snapshot.is_disposed() {
-                                awaiting_run_snapshot
-                                    .maybe_update(|pending| pending.insert((pid.clone(), conv.id)));
+                            if same_scope && !awaiting_run_snapshot.is_disposed() {
+                                awaiting_run_snapshot.maybe_update(|pending| {
+                                    pending.insert((scope.clone(), conv.id))
+                                });
                             }
-                            if same_project && !set_local_refresh.is_disposed() {
+                            if same_scope && !set_local_refresh.is_disposed() {
                                 set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
                             }
                         }
                         Err(err) => {
-                            if same_project
+                            if same_scope
                                 && !recovering_targets.is_disposed()
                                 && !consent.is_some_and(|consent_ctx| {
                                     consent_ctx.handle_consent_required_error(
@@ -4120,7 +4381,7 @@ impl ActionCtx {
             }
             stopping_ids.maybe_update(|set| set.insert(subagent_id));
             spawn_local(async move {
-                let outcome = api::stop_subagent(role, &pid, conv.id, subagent_id).await;
+                let outcome = api::stop_subagent(role, Some(&pid), conv.id, subagent_id).await;
                 let same_project =
                     thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
                 let same_conversation = same_project
@@ -4163,10 +4424,9 @@ impl ActionCtx {
     fn build_select_conversation_callback(&self) -> Callback<i64> {
         let ctx = *self;
         Callback::new(move |cid: i64| {
-            let pid = ctx.thread.project_id.get_untracked();
-            ProjectUiState::update(&pid, |state| {
-                state.set_chat_conversation_id(ctx.role, Some(cid));
-            });
+            if let Some(active_scope) = ctx.thread.scope.get_untracked() {
+                set_scope_conversation_id(ctx.role, &active_scope, Some(cid));
+            }
             ctx.composer.command_error.set(None);
             ctx.spine_ui.reset();
             switch_thread_target(
@@ -4180,39 +4440,39 @@ impl ActionCtx {
     fn build_new_chat_callback(&self) -> Callback<()> {
         let ctx = *self;
         Callback::new(move |()| {
-            let pid = ctx.thread.project_id.get_untracked();
-            enter_new_chat(&ctx, &pid, WorktreeChoice::Default);
+            let scope = ctx.thread.scope.get_untracked();
+            enter_new_chat(&ctx, scope.as_ref(), WorktreeChoice::Default);
         })
     }
 
-    fn build_commit_delete_callback(&self, dictation: ManagerDictation) -> Callback<(String, i64)> {
+    fn build_commit_delete_callback(
+        &self,
+        dictation: ManagerDictation,
+    ) -> Callback<(ChatScope, i64)> {
         let ctx = *self;
-        Callback::new(move |(pid, cid): (String, i64)| {
-            if pid.is_empty() {
-                return;
-            }
+        Callback::new(move |(scope, cid): (ChatScope, i64)| {
             let already_deleting = ctx
                 .deleting_targets
-                .with_untracked(|pending| pending.contains(&(pid.clone(), cid)));
+                .with_untracked(|pending| pending.contains(&(scope.clone(), cid)));
             if already_deleting {
                 return;
             }
             ctx.deleting_targets
-                .maybe_update(|pending| pending.insert((pid.clone(), cid)));
+                .maybe_update(|pending| pending.insert((scope.clone(), cid)));
             spawn_local(async move {
-                let outcome = api::delete_conversation(ctx.role, &pid, cid).await;
+                let outcome = api::delete_conversation(ctx.role, scope.project_id(), cid).await;
                 if !ctx.deleting_targets.is_disposed() {
                     ctx.deleting_targets
-                        .maybe_update(|pending| pending.remove(&(pid.clone(), cid)));
+                        .maybe_update(|pending| pending.remove(&(scope.clone(), cid)));
                 }
-                let same_project =
-                    ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+                let same_scope =
+                    ctx.thread.scope.try_get_untracked().flatten().as_ref() == Some(&scope);
                 match outcome {
                     Ok(()) => {
-                        apply_deleted_conversation(&ctx, dictation, &pid, cid, same_project, true);
+                        apply_deleted_conversation(&ctx, dictation, &scope, cid, same_scope, true);
                     }
                     Err(err) => {
-                        let recovery = plan_delete_failure_recovery(same_project);
+                        let recovery = plan_delete_failure_recovery(same_scope);
                         if recovery.refresh_snapshot && !ctx.set_local_refresh.is_disposed() {
                             ctx.set_local_refresh
                                 .update(|rev| *rev = rev.wrapping_add(1));
@@ -4229,16 +4489,13 @@ impl ActionCtx {
     fn build_keepalive_delete_callback(
         &self,
         dictation: ManagerDictation,
-    ) -> Callback<(String, i64)> {
+    ) -> Callback<(ChatScope, i64)> {
         let ctx = *self;
-        Callback::new(move |(pid, cid): (String, i64)| {
-            if pid.is_empty() {
-                return;
-            }
-            api::delete_conversation_keepalive(ctx.role, &pid, cid);
-            let same_project =
-                ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
-            apply_deleted_conversation(&ctx, dictation, &pid, cid, same_project, false);
+        Callback::new(move |(scope, cid): (ChatScope, i64)| {
+            api::delete_conversation_keepalive(ctx.role, scope.project_id(), cid);
+            let same_scope =
+                ctx.thread.scope.try_get_untracked().flatten().as_ref() == Some(&scope);
+            apply_deleted_conversation(&ctx, dictation, &scope, cid, same_scope, false);
         })
     }
 
@@ -4253,12 +4510,15 @@ impl ActionCtx {
 
         Callback::new(move |(cid, enabled): (i64, bool)| {
             let pid = thread.project_id.get_untracked();
-            if pid.is_empty()
-                || toggling.with_untracked(|pending| pending.contains(&cid))
+            if pid.is_empty() {
+                return;
+            }
+            let scope = ChatScope::Project(pid.clone());
+            if toggling.with_untracked(|pending| pending.contains(&cid))
                 || is_conversation_deleting_or_deleted(
                     deleting_targets,
                     deleted_conversations,
-                    &pid,
+                    &scope,
                     cid,
                 )
                 || transferring_targets
@@ -4292,9 +4552,9 @@ impl ActionCtx {
 
     fn run_title_mutation<F>(
         &self,
-        pending_targets: RwSignal<HashSet<(String, i64)>>,
+        pending_targets: RwSignal<HashSet<(ChatScope, i64)>>,
         cid: i64,
-        request: impl FnOnce(String, i64) -> F + 'static,
+        request: impl FnOnce(ChatScope, i64) -> F + 'static,
     ) where
         F: std::future::Future<Output = Result<String, ClientApiError>> + 'static,
     {
@@ -4306,31 +4566,34 @@ impl ActionCtx {
         let set_local_refresh = self.set_local_refresh;
         let show_toast = self.show_toast;
 
-        let pid = thread.project_id.get_untracked();
-        let key = (pid.clone(), cid);
-        if pid.is_empty()
-            || pending_targets.with_untracked(|pending| pending.contains(&key))
+        let Some(scope) = thread.scope.get_untracked() else {
+            return;
+        };
+        let key = (scope.clone(), cid);
+        if pending_targets.with_untracked(|pending| pending.contains(&key))
             || is_conversation_deleting_or_deleted(
                 deleting_targets,
                 deleted_conversations,
-                &pid,
+                &scope,
                 cid,
             )
-            || transferring_targets.with_untracked(|pending| pending.contains(&key))
+            || scope.project_id().is_some_and(|pid| {
+                transferring_targets
+                    .with_untracked(|pending| pending.iter().any(|(p, c)| p == pid && *c == cid))
+            })
         {
             return;
         }
         pending_targets.maybe_update(|pending| pending.insert(key.clone()));
         spawn_local(async move {
-            let outcome = request(pid.clone(), cid).await;
+            let outcome = request(scope.clone(), cid).await;
             if !pending_targets.is_disposed() {
                 pending_targets.maybe_update(|pending| pending.remove(&key));
             }
-            let same_project =
-                thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+            let same_scope = thread.scope.try_get_untracked().flatten().as_ref() == Some(&scope);
             match outcome {
                 Ok(next_title) => {
-                    if same_project {
+                    if same_scope {
                         apply_conversation_title_locally(set_snapshot, cid, &next_title);
                         if !set_local_refresh.is_disposed() {
                             set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
@@ -4338,7 +4601,7 @@ impl ActionCtx {
                     }
                 }
                 Err(err) => {
-                    if same_project && !pending_targets.is_disposed() {
+                    if same_scope && !pending_targets.is_disposed() {
                         show_toast.run((err.to_string(), true));
                     }
                 }
@@ -4349,11 +4612,15 @@ impl ActionCtx {
     fn build_rename_conversation_callback(&self) -> Callback<(i64, String)> {
         let ctx = *self;
         Callback::new(move |(cid, title): (i64, String)| {
-            ctx.run_title_mutation(ctx.renaming_targets, cid, move |pid, conv_id| async move {
-                api::rename_conversation(ctx.role, &pid, conv_id, &title)
-                    .await
-                    .map(|response| response.title)
-            });
+            ctx.run_title_mutation(
+                ctx.renaming_targets,
+                cid,
+                move |scope, conv_id| async move {
+                    api::rename_conversation(ctx.role, scope.project_id(), conv_id, &title)
+                        .await
+                        .map(|response| response.title)
+                },
+            );
         })
     }
 
@@ -4363,8 +4630,8 @@ impl ActionCtx {
             ctx.run_title_mutation(
                 ctx.regenerating_title_targets,
                 cid,
-                move |pid, conv_id| async move {
-                    api::regenerate_conversation_title(ctx.role, &pid, conv_id)
+                move |scope, conv_id| async move {
+                    api::regenerate_conversation_title(ctx.role, scope.project_id(), conv_id)
                         .await
                         .map(|response| response.title)
                 },
@@ -4394,11 +4661,11 @@ fn migrate_moved_conversation_draft(
     demoted_attachments: Vec<beamshift_contracts::ManagerAttachmentUploadResponse>,
 ) -> bool {
     let source_key = DraftKey {
-        project_id: source_pid.to_owned(),
+        scope: ChatScope::Project(source_pid.to_owned()),
         conversation_id: Some(source_conv_id),
     };
     let source_chat_key = source_key.to_chat_key(ctx.role);
-    let target_chat_key = ChatDraftKey::new(ctx.role, target_pid, Some(target_conv_id));
+    let target_chat_key = ChatDraftKey::new(ctx.role, Some(target_pid), Some(target_conv_id));
     let on_source = ctx.draft_key.try_get_untracked().flatten().as_ref() == Some(&source_key);
     let existing_draft = if on_source {
         ctx.composer
@@ -4444,8 +4711,8 @@ fn migrate_moved_conversation_draft(
         attachment_ids: moved_attachment_ids,
         quotes: quotes_to_dtos(&existing_quotes),
     };
-    let source_target = DraftSyncTarget::for_chat(ctx.role, source_pid, Some(source_conv_id));
-    let target = DraftSyncTarget::for_chat(ctx.role, target_pid, Some(target_conv_id));
+    let source_target = DraftSyncTarget::for_chat(ctx.role, Some(source_pid), Some(source_conv_id));
+    let target = DraftSyncTarget::for_chat(ctx.role, Some(target_pid), Some(target_conv_id));
     if on_source {
         if !snapshot.is_empty() {
             merge_and_persist_server_draft_bg(target, snapshot, true);
@@ -4457,7 +4724,7 @@ fn migrate_moved_conversation_draft(
     if !demoted_attachments.is_empty() {
         ctx.composer.attachments.prepend_server_attachments_for(
             &target_chat_key,
-            target_pid,
+            Some(target_pid),
             demoted_attachments,
         );
     }
@@ -4481,8 +4748,9 @@ fn apply_transferred_conversation(
     let target_name = completed.target_project_name;
 
     if !ctx.deleted_conversations.is_disposed() {
-        ctx.deleted_conversations
-            .maybe_update(|deleted| deleted.remove(&(target_pid.clone(), target_conv_id)));
+        ctx.deleted_conversations.maybe_update(|deleted| {
+            deleted.remove(&(ChatScope::Project(target_pid.clone()), target_conv_id))
+        });
     }
 
     let discarded_draft_attachments = if completed.mode == TransferMode::Move {
@@ -4495,10 +4763,11 @@ fn apply_transferred_conversation(
             &completed.demoted_messages,
             completed.demoted_attachments,
         );
+        let source_scope = ChatScope::Project(source_pid.clone());
         apply_deleted_conversation(
             ctx,
             dictation,
-            &source_pid,
+            &source_scope,
             completed.source_conv_id,
             current_pid == source_pid,
             true,
@@ -4603,47 +4872,46 @@ fn reset_deleted_active_conversation_ui(ctx: &ActionCtx, dictation: ManagerDicta
 fn apply_deleted_conversation(
     ctx: &ActionCtx,
     dictation: ManagerDictation,
-    pid: &str,
+    scope: &ChatScope,
     cid: i64,
-    same_project: bool,
+    same_scope: bool,
     refresh_snapshot: bool,
 ) {
     if !ctx.deleted_conversations.is_disposed() {
         ctx.deleted_conversations
-            .maybe_update(|deleted| deleted.insert((pid.to_owned(), cid)));
+            .maybe_update(|deleted| deleted.insert((scope.clone(), cid)));
     }
-    let deleted_chat_key = ChatDraftKey::new(ctx.role, pid, Some(cid));
+    let deleted_chat_key = ChatDraftKey::new(ctx.role, scope.project_id(), Some(cid));
     ctx.composer
         .attachments
         .delete_chat_bucket(&deleted_chat_key);
-    delete_server_draft_bg(DraftSyncTarget::for_chat(ctx.role, pid, Some(cid)), None);
+    delete_server_draft_bg(
+        DraftSyncTarget::for_chat(ctx.role, scope.project_id(), Some(cid)),
+        None,
+    );
     if !ctx.awaiting_run_snapshot.is_disposed() {
         ctx.awaiting_run_snapshot
-            .maybe_update(|pending| pending.remove(&(pid.to_owned(), cid)));
+            .maybe_update(|pending| pending.remove(&(scope.clone(), cid)));
     }
     if !ctx.sending_targets.is_disposed() {
         ctx.sending_targets.maybe_update(|pending| {
             pending
-                .remove(&(pid.to_owned(), ThreadTarget::Selected(cid)))
+                .remove(&(scope.clone(), ThreadTarget::Selected(cid)))
                 .is_some()
         });
     }
     if !ctx.recovering_targets.is_disposed() {
         ctx.recovering_targets
-            .maybe_update(|pending| pending.remove(&(pid.to_owned(), cid)).is_some());
+            .maybe_update(|pending| pending.remove(&(scope.clone(), cid)).is_some());
     }
-    if !same_project || ctx.set_snapshot.is_disposed() {
-        ProjectUiState::update(pid, |state| {
-            if state.chat_conversation_id(ctx.role) == Some(cid) {
-                state.set_chat_conversation_id(ctx.role, None);
-            }
-        });
+    if !same_scope || ctx.set_snapshot.is_disposed() {
+        clear_scope_conversation_id_if_matches(ctx.role, scope, cid);
         return;
     }
 
     let current_context = ctx.thread_target.try_get_untracked().map(|target| {
         ConversationLoadContext::new(
-            pid.to_owned(),
+            scope.clone(),
             target,
             ctx.thread_epoch.try_get_untracked().unwrap_or(0),
         )
@@ -4676,9 +4944,7 @@ fn apply_deleted_conversation(
             })
             .flatten();
 
-        ProjectUiState::update(pid, |state| {
-            state.set_chat_conversation_id(ctx.role, next_conv_id);
-        });
+        set_scope_conversation_id(ctx.role, scope, next_conv_id);
 
         ctx.set_snapshot.update(|snap| {
             if let Some(resp) = snap.as_mut() {
@@ -4690,11 +4956,7 @@ fn apply_deleted_conversation(
         let next_target = next_conv_id.map_or(ThreadTarget::NewChat, ThreadTarget::Selected);
         switch_thread_target(ctx.thread_target, ctx.thread_epoch, next_target);
     } else {
-        ProjectUiState::update(pid, |state| {
-            if state.chat_conversation_id(ctx.role) == Some(cid) {
-                state.set_chat_conversation_id(ctx.role, None);
-            }
-        });
+        clear_scope_conversation_id_if_matches(ctx.role, scope, cid);
         ctx.set_snapshot.update(|snap| {
             if let Some(resp) = snap.as_mut() {
                 prune_conversation_from_list(&mut resp.conversations, cid);
@@ -4734,7 +4996,7 @@ struct SavedComposerInput {
     attachments: Option<StagedSendAttachments>,
 }
 
-fn join_in_flight_materialization(ctx: &ActionCtx, pid: &str) {
+fn join_in_flight_materialization(ctx: &ActionCtx, scope: &ChatScope) {
     let (Some(current_target), Some(origin_epoch)) = (
         ctx.thread_target.try_get_untracked(),
         ctx.thread_epoch.try_get_untracked(),
@@ -4744,12 +5006,12 @@ fn join_in_flight_materialization(ctx: &ActionCtx, pid: &str) {
     let origin_persisted = current_target.to_persisted();
     let Some(joined) = ctx
         .materializer
-        .join_in_flight(ctx.role, pid, origin_persisted)
+        .join_in_flight(ctx.role, scope, origin_persisted)
     else {
         return;
     };
     let ctx = *ctx;
-    let pid = pid.to_owned();
+    let scope = scope.clone();
     spawn_local(async move {
         if let MaterializationOutcome::Created {
             conversation,
@@ -4759,14 +5021,14 @@ fn join_in_flight_materialization(ctx: &ActionCtx, pid: &str) {
         {
             apply_materialized_conversation(
                 &ctx,
-                &pid,
+                &scope,
                 &MaterializationOrigin {
                     attempt: joined.attempt,
                     epoch: origin_epoch,
                     persisted: origin_persisted,
                     draft: &joined.origin_draft,
                 },
-                conversation,
+                *conversation,
                 joined.settings,
             );
         }
@@ -4776,7 +5038,7 @@ fn join_in_flight_materialization(ctx: &ActionCtx, pid: &str) {
 fn current_new_chat_block(
     ctx: &ActionCtx,
     dictation: ManagerDictation,
-    pid: &str,
+    scope: &ChatScope,
 ) -> Option<NewChatActivityBlock> {
     let sending = ctx.composer.sending.try_get_untracked()?;
     let deleting = ctx.composer.deleting_active.try_get_untracked()?;
@@ -4787,7 +5049,7 @@ fn current_new_chat_block(
         NewChatActivityBlock::Deleting
     } else if dictating {
         NewChatActivityBlock::Dictating
-    } else if ctx.materializer.is_in_flight(ctx.role, pid) {
+    } else if ctx.materializer.is_in_flight(ctx.role, scope) {
         NewChatActivityBlock::AlreadyMaterializing
     } else {
         NewChatActivityBlock::None
@@ -4866,7 +5128,7 @@ fn materialize_new_chat(
     let Some(draft_key) = ctx.draft_key.try_get_untracked() else {
         return;
     };
-    let Some(pid) = ctx.thread.project_id.try_get_untracked() else {
+    let Some(scope) = ctx.thread.scope.try_get_untracked().flatten() else {
         return;
     };
     let Some(draft) = ctx.composer.draft_text.try_get_untracked() else {
@@ -4876,7 +5138,7 @@ fn materialize_new_chat(
         return;
     };
     let has_attachments = ctx.composer.attachments.has_ready_untracked();
-    let Some(block) = current_new_chat_block(ctx, dictation, &pid) else {
+    let Some(block) = current_new_chat_block(ctx, dictation, &scope) else {
         return;
     };
     let content = ComposerDraftContent {
@@ -4901,7 +5163,7 @@ fn materialize_new_chat(
     };
     let Some((attempt, handle)) = ctx.materializer.begin(
         ctx.role,
-        &pid,
+        &scope,
         origin_persisted,
         origin_snapshot.clone(),
         settings.clone(),
@@ -4911,8 +5173,8 @@ fn materialize_new_chat(
     ctx.composer.draft_sync.flush_now();
     let ctx = *ctx;
     spawn_local(async move {
-        let outcome = api::create_conversation(ctx.role, &pid, &req).await;
-        ctx.materializer.finish(ctx.role, &pid, attempt);
+        let outcome = api::create_conversation(ctx.role, scope.project_id(), &req).await;
+        ctx.materializer.finish(ctx.role, &scope, attempt);
         match outcome {
             Ok(resp) => {
                 let created = resp.conversation;
@@ -4920,7 +5182,7 @@ fn materialize_new_chat(
                 if owner == MaterializationOwner::Creator {
                     apply_materialized_conversation(
                         &ctx,
-                        &pid,
+                        &scope,
                         &MaterializationOrigin {
                             attempt,
                             epoch: origin_epoch,
@@ -4938,7 +5200,7 @@ fn materialize_new_chat(
                 ctx.composer
                     .attachments
                     .discard_detached_materialization_bucket(
-                        &pid,
+                        scope.project_id(),
                         attempt,
                         detached.as_deref().unwrap_or(&[]),
                     );
@@ -4952,21 +5214,21 @@ fn materialize_new_chat(
 
 fn activate_materialized_in_view(
     ctx: &ActionCtx,
-    pid: &str,
+    scope: &ChatScope,
     origin_draft: &OriginDraftSnapshot,
     created: ManagerConversationDto,
     settings: Option<ManagerConversationSettingsDto>,
 ) {
     let created_id = created.id;
     let created_worktree_id = created.worktree_id.clone();
-    let from_chat_key = ChatDraftKey::new(ctx.role, pid, None);
-    let to_chat_key = ChatDraftKey::new(ctx.role, pid, Some(created_id));
+    let from_chat_key = ChatDraftKey::new(ctx.role, scope.project_id(), None);
+    let to_chat_key = ChatDraftKey::new(ctx.role, scope.project_id(), Some(created_id));
     let live_draft = ctx.composer.draft_text.try_get_untracked();
     let live_quotes = ctx.composer.quotes.try_get_untracked();
     let attachment_ids = ctx.composer.attachments.ready_attachment_ids_untracked();
     migrate_new_chat_draft_storage(MigrateNewChatDraftArgs {
         role: ctx.role,
-        project_id: pid,
+        scope,
         conversation_id: created_id,
         live_draft: live_draft.as_deref(),
         live_quotes: live_quotes.as_deref(),
@@ -4977,16 +5239,16 @@ fn activate_materialized_in_view(
     ctx.composer
         .attachments
         .migrate_chat_bucket(&from_chat_key, &to_chat_key, true, true);
-    ProjectUiState::update(pid, |state| {
-        state.set_chat_conversation_id(ctx.role, Some(created_id));
-    });
+    set_scope_conversation_id(ctx.role, scope, Some(created_id));
     if !ctx.set_snapshot.is_disposed() {
         ctx.set_snapshot.update(|snap| {
             apply_materialized_conversation_to_snapshot(snap, created, settings);
         });
     }
     let prev_epoch = ctx.thread_epoch.try_get_untracked().unwrap_or(0);
-    if !ctx.materialized_from_epoch.is_disposed() {
+    if let Some(pid) = scope.project_id()
+        && !ctx.materialized_from_epoch.is_disposed()
+    {
         ctx.materialized_from_epoch
             .set_value(Some((pid.to_owned(), prev_epoch, created_id)));
     }
@@ -4995,7 +5257,9 @@ fn activate_materialized_in_view(
         ctx.thread_epoch,
         ThreadTarget::Selected(created_id),
     );
-    reconcile_materialized_worktree(ctx, pid, created_id, created_worktree_id.as_deref());
+    if let Some(pid) = scope.project_id() {
+        reconcile_materialized_worktree(ctx, pid, created_id, created_worktree_id.as_deref());
+    }
 }
 
 struct MaterializationOrigin<'a> {
@@ -5007,36 +5271,36 @@ struct MaterializationOrigin<'a> {
 
 fn apply_materialized_conversation(
     ctx: &ActionCtx,
-    pid: &str,
+    scope: &ChatScope,
     origin: &MaterializationOrigin<'_>,
     created: ManagerConversationDto,
     settings: Option<ManagerConversationSettingsDto>,
 ) {
     let created_id = created.id;
     let detached = ctx.materializer.take_detached_attachments(origin.attempt);
-    let live_project = ctx.thread.project_id.try_get_untracked();
+    let live_scope = ctx.thread.scope.try_get_untracked().flatten();
     let live_target = ctx.thread_target.try_get_untracked();
     let live_epoch = ctx.thread_epoch.try_get_untracked();
-    let saved_persisted = ProjectUiState::load(pid).chat_target(ctx.role);
+    let saved_persisted = load_scope_target(ctx.role, scope);
 
     match plan_materialization_completion(
-        pid,
+        scope,
         origin.epoch,
         origin.persisted,
-        live_project.as_deref(),
+        live_scope.as_ref(),
         live_target,
         live_epoch,
         saved_persisted,
     ) {
         MaterializationCompletion::ActivateInView => {
-            activate_materialized_in_view(ctx, pid, origin.draft, created, settings);
+            activate_materialized_in_view(ctx, scope, origin.draft, created, settings);
         }
         MaterializationCompletion::KeepCurrentView {
             clear_new_chat_slot,
         } => {
             migrate_detached_materialization(
                 ctx,
-                pid,
+                scope,
                 origin,
                 created_id,
                 clear_new_chat_slot,
@@ -5058,16 +5322,14 @@ fn apply_materialized_conversation(
             let clear_new_chat_slot = detached.is_none();
             migrate_detached_materialization(
                 ctx,
-                pid,
+                scope,
                 origin,
                 created_id,
                 clear_new_chat_slot,
                 detached,
             );
             if update_persisted_target {
-                ProjectUiState::update(pid, |state| {
-                    state.set_chat_conversation_id(ctx.role, Some(created_id));
-                });
+                set_scope_conversation_id(ctx.role, scope, Some(created_id));
             }
         }
     }
@@ -5075,21 +5337,21 @@ fn apply_materialized_conversation(
 
 fn migrate_detached_materialization(
     ctx: &ActionCtx,
-    pid: &str,
+    scope: &ChatScope,
     origin: &MaterializationOrigin<'_>,
     created_id: i64,
     clear_new_chat_slot: bool,
     detached: Option<Vec<crate::client_state::PersistedStagedAttachment>>,
 ) {
-    let from_chat_key = ChatDraftKey::new(ctx.role, pid, None);
-    let to_chat_key = ChatDraftKey::new(ctx.role, pid, Some(created_id));
+    let from_chat_key = ChatDraftKey::new(ctx.role, scope.project_id(), None);
+    let to_chat_key = ChatDraftKey::new(ctx.role, scope.project_id(), Some(created_id));
     let detached_ids = detached
         .as_ref()
         .map(|items| items.iter().map(|i| i.server_id.clone()).collect())
         .unwrap_or_default();
     migrate_new_chat_draft_storage(MigrateNewChatDraftArgs {
         role: ctx.role,
-        project_id: pid,
+        scope,
         conversation_id: created_id,
         live_draft: None,
         live_quotes: None,
@@ -5101,7 +5363,7 @@ fn migrate_detached_materialization(
         ctx.composer
             .attachments
             .migrate_detached_materialization_bucket(
-                pid,
+                scope.project_id(),
                 origin.attempt,
                 &to_chat_key,
                 &detached_items,
@@ -5176,7 +5438,7 @@ fn reconcile_materialized_worktree(
 }
 
 struct SendOrigin<'a> {
-    project_id: &'a str,
+    scope: &'a ChatScope,
     thread: ThreadTarget,
     epoch: u64,
     draft_key: Option<&'a DraftKey>,
@@ -5193,7 +5455,7 @@ struct SessionWorktreeCreateArgs {
 }
 
 fn derive_available_commands(
-    project_id: Memo<String>,
+    scope: Memo<Option<ChatScope>>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
     snapshot: ReadSignal<Option<ManagerConversationResponse>>,
@@ -5202,7 +5464,7 @@ fn derive_available_commands(
     selected_harness: ReadSignal<Option<HarnessId>>,
 ) -> Memo<Vec<SlashCommandDescriptor>> {
     Memo::new(move |_| {
-        let pid = project_id.get();
+        let active_scope = scope.get();
         let target = thread_target.get();
         let epoch = thread_epoch.get();
         let harness = selected_harness.get();
@@ -5212,8 +5474,13 @@ fn derive_available_commands(
             } else {
                 snapshot.with(|snap| {
                     load_state.with(|state| {
-                        let matching_snap =
-                            snapshot_for_active_target(&pid, target, epoch, snap.as_ref(), state);
+                        let matching_snap = snapshot_for_active_target(
+                            active_scope.as_ref(),
+                            target,
+                            epoch,
+                            snap.as_ref(),
+                            state,
+                        );
                         resolve_available_commands(matching_snap, cat.as_ref(), harness.as_ref())
                     })
                 })
@@ -5273,7 +5540,7 @@ struct ComposerMessageInput {
 
 fn dispatch_message_from_composer(
     ctx: &ActionCtx,
-    pid: String,
+    scope: ChatScope,
     origin_thread: ThreadTarget,
     origin_epoch: u64,
     target_conv_id: Option<i64>,
@@ -5303,7 +5570,7 @@ fn dispatch_message_from_composer(
     let origin_draft_revision = Some(ctx.composer.draft_sync.synced_revision().unwrap_or(0));
     let pending_materialization = target_conv_id
         .is_none()
-        .then(|| ctx.materializer.claim_for_send(ctx.role, &pid))
+        .then(|| ctx.materializer.claim_for_send(ctx.role, &scope))
         .flatten();
     let req = build_send_request(
         &ctx,
@@ -5319,14 +5586,14 @@ fn dispatch_message_from_composer(
     ctx.composer.quotes.set(Vec::new());
     ctx.composer.draft_sync.clear_now(false);
     ctx.sending_targets.maybe_update(|pending| {
-        pending.insert((pid.clone(), origin_thread), delivery_mode) != Some(delivery_mode)
+        pending.insert((scope.clone(), origin_thread), delivery_mode) != Some(delivery_mode)
     });
     ctx.composer.open_popover.set(ComposerPopover::None);
     ctx.worktree_menu_open.set(false);
     spawn_local(async move {
         let (mut req, materialized_conv, outcome) = dispatch_conversation_send(
             &ctx,
-            &pid,
+            &scope,
             origin_epoch,
             req,
             pending_materialization,
@@ -5334,7 +5601,7 @@ fn dispatch_message_from_composer(
         )
         .await;
         let origin = SendOrigin {
-            project_id: &pid,
+            scope: &scope,
             thread: origin_thread,
             epoch: origin_epoch,
             draft_key: origin_draft_key.as_ref(),
@@ -5353,14 +5620,14 @@ fn dispatch_message_from_composer(
 
 fn dispatch_slash_command_from_composer(
     ctx: &ActionCtx,
-    pid: String,
+    scope: ChatScope,
     origin_thread: ThreadTarget,
     origin_epoch: u64,
     target_conv_id: Option<i64>,
     draft: String,
     parsed: ParsedSlashCommand,
 ) {
-    if ctx.role == ChatSurfaceRole::CodingSession
+    if ctx.role.requires_conversation_before_send()
         && target_conv_id.is_none()
         && ctx.composer.catalog.with_untracked(Option::is_some)
     {
@@ -5386,14 +5653,14 @@ fn dispatch_slash_command_from_composer(
     let origin_draft_key = ctx.draft_key.get_untracked();
     let pending_materialization = target_conv_id
         .is_none()
-        .then(|| ctx.materializer.claim_for_send(ctx.role, &pid))
+        .then(|| ctx.materializer.claim_for_send(ctx.role, &scope))
         .flatten();
     let req = build_slash_command_request(&ctx, target_conv_id, parsed);
     let session_worktree_fields = capture_session_worktree_fields(&ctx, target_conv_id);
     ctx.composer.draft_text.set(String::new());
     ctx.composer.draft_sync.clear_now(true);
     ctx.sending_targets.maybe_update(|pending| {
-        pending.insert((pid.clone(), origin_thread), MessageDeliveryMode::Queue)
+        pending.insert((scope.clone(), origin_thread), MessageDeliveryMode::Queue)
             != Some(MessageDeliveryMode::Queue)
     });
     ctx.composer.open_popover.set(ComposerPopover::None);
@@ -5401,7 +5668,7 @@ fn dispatch_slash_command_from_composer(
     spawn_local(async move {
         let (mut req, materialized_conv, outcome) = dispatch_slash_command_send(
             &ctx,
-            &pid,
+            &scope,
             origin_epoch,
             req,
             pending_materialization,
@@ -5409,7 +5676,7 @@ fn dispatch_slash_command_from_composer(
         )
         .await;
         let origin = SendOrigin {
-            project_id: &pid,
+            scope: &scope,
             thread: origin_thread,
             epoch: origin_epoch,
             draft_key: origin_draft_key.as_ref(),
@@ -5448,7 +5715,7 @@ enum EnsureSendConversation {
 
 async fn ensure_send_conversation(
     ctx: &ActionCtx,
-    pid: &str,
+    scope: &ChatScope,
     origin_epoch: u64,
     conversation_id: &mut Option<i64>,
     selection: SendConversationSelection<'_>,
@@ -5457,12 +5724,12 @@ async fn ensure_send_conversation(
 ) -> EnsureSendConversation {
     let mut materialized_conv = None;
     if let Some(waiter) = pending_materialization
-        && let MaterializationOutcome::Created {
-            mut conversation, ..
-        } = waiter.await
+        && let MaterializationOutcome::Created { conversation, .. } = waiter.await
     {
+        let mut conversation = *conversation;
         *conversation_id = Some(conversation.id);
         if ctx.role == ChatSurfaceRole::CodingSession
+            && let Some(pid) = scope.project_id()
             && let Some(fields) = &session_worktree_fields
             && let Some(patch_req) =
                 worktree_reconciliation_request(&fields.choice, conversation.worktree_id.as_deref())
@@ -5485,7 +5752,7 @@ async fn ensure_send_conversation(
         }
         materialized_conv = Some(conversation);
     }
-    if ctx.role == ChatSurfaceRole::CodingSession && conversation_id.is_none() {
+    if ctx.role.requires_conversation_before_send() && conversation_id.is_none() {
         let (worktree_id, branch, create_worktree, on_worktrees_changed) =
             match session_worktree_fields {
                 Some(fields) => (
@@ -5504,12 +5771,14 @@ async fn ensure_send_conversation(
             branch,
             create_worktree,
         };
-        match api::create_conversation(ctx.role, pid, &create_req).await {
+        match api::create_conversation(ctx.role, scope.project_id(), &create_req).await {
             Ok(created) => {
                 if create_worktree && let Some(on_changed) = on_worktrees_changed {
                     on_changed.run(());
                 }
-                reset_pending_worktree_if_same_origin(ctx, pid, origin_epoch);
+                if let Some(pid) = scope.project_id() {
+                    reset_pending_worktree_if_same_origin(ctx, pid, origin_epoch);
+                }
                 *conversation_id = Some(created.conversation.id);
                 materialized_conv = Some(created.conversation);
             }
@@ -5557,7 +5826,7 @@ fn reset_pending_worktree_if_same_origin(ctx: &ActionCtx, pid: &str, origin_epoc
 
 async fn dispatch_conversation_send(
     ctx: &ActionCtx,
-    pid: &str,
+    scope: &ChatScope,
     origin_epoch: u64,
     mut req: SendManagerMessageRequest,
     pending_materialization: Option<MaterializationWaiter>,
@@ -5569,7 +5838,7 @@ async fn dispatch_conversation_send(
 ) {
     let materialized_conv = match ensure_send_conversation(
         ctx,
-        pid,
+        scope,
         origin_epoch,
         &mut req.conversation_id,
         SendConversationSelection {
@@ -5588,13 +5857,13 @@ async fn dispatch_conversation_send(
             error,
         } => return (req, materialized, Err(error)),
     };
-    let outcome = api::send_conversation_message(ctx.role, pid, &req).await;
+    let outcome = api::send_conversation_message(ctx.role, scope.project_id(), &req).await;
     (req, materialized_conv, outcome)
 }
 
 async fn dispatch_slash_command_send(
     ctx: &ActionCtx,
-    pid: &str,
+    scope: &ChatScope,
     origin_epoch: u64,
     mut req: SendSlashCommandRequest,
     pending_materialization: Option<MaterializationWaiter>,
@@ -5606,7 +5875,7 @@ async fn dispatch_slash_command_send(
 ) {
     let materialized_conv = match ensure_send_conversation(
         ctx,
-        pid,
+        scope,
         origin_epoch,
         &mut req.conversation_id,
         SendConversationSelection {
@@ -5625,7 +5894,7 @@ async fn dispatch_slash_command_send(
             error,
         } => return (req, materialized, Err(error)),
     };
-    let outcome = api::send_slash_command(ctx.role, pid, &req).await;
+    let outcome = api::send_slash_command(ctx.role, scope.project_id(), &req).await;
     (req, materialized_conv, outcome)
 }
 
@@ -5636,11 +5905,11 @@ fn handle_send_outcome(
     outcome: Result<(i64, Option<ManagerConversationDto>), ClientApiError>,
     error_display: SendErrorDisplay,
 ) {
-    let pid = origin.project_id;
+    let scope = origin.scope;
     let origin_thread = origin.thread;
-    let live_project = ctx.thread.project_id.try_get_untracked();
-    let same_project = live_project.as_deref() == Some(pid);
-    let send_key = (pid.to_owned(), origin_thread);
+    let live_scope = ctx.thread.scope.try_get_untracked().flatten();
+    let same_scope = live_scope.as_ref() == Some(scope);
+    let send_key = (scope.clone(), origin_thread);
     if !ctx.sending_targets.is_disposed() {
         ctx.sending_targets
             .maybe_update(|pending| pending.remove(&send_key).is_some());
@@ -5651,41 +5920,37 @@ fn handle_send_outcome(
             let resp_deleted = is_conversation_deleting_or_deleted(
                 ctx.deleting_targets,
                 ctx.deleted_conversations,
-                pid,
+                scope,
                 conversation_id,
             );
             if resp_deleted {
                 return;
             }
             if let Some(persist_id) = plan_unmounted_send_persistence(
-                pid,
+                scope,
                 origin_thread.to_persisted(),
-                live_project.as_deref(),
-                ProjectUiState::load(pid).chat_target(ctx.role),
+                live_scope.as_ref(),
+                load_scope_target(ctx.role, scope),
                 conversation_id,
             ) {
-                ProjectUiState::update(pid, |state| {
-                    state.set_chat_conversation_id(ctx.role, Some(persist_id));
-                });
+                set_scope_conversation_id(ctx.role, scope, Some(persist_id));
                 return;
             }
-            if !same_project {
+            if !same_scope {
                 return;
             }
             if !ctx.awaiting_run_snapshot.is_disposed() {
                 ctx.awaiting_run_snapshot
-                    .maybe_update(|pending| pending.insert((pid.to_owned(), conversation_id)));
+                    .maybe_update(|pending| pending.insert((scope.clone(), conversation_id)));
             }
             if ctx.thread_epoch.try_get_untracked() == Some(origin.epoch) {
-                ProjectUiState::update(pid, |state| {
-                    state.set_chat_conversation_id(ctx.role, Some(conversation_id));
-                });
+                set_scope_conversation_id(ctx.role, scope, Some(conversation_id));
                 let created_dto = outcome_dto.or_else(|| origin.materialized.take());
                 if !ctx.set_snapshot.is_disposed() {
                     ctx.set_snapshot.update(|snap| {
                         seed_optimistic_sent_conversation(
                             snap,
-                            pid,
+                            scope,
                             origin_thread,
                             conversation_id,
                             created_dto,
@@ -5708,7 +5973,7 @@ fn handle_send_outcome(
                 .update(|rev| *rev = rev.wrapping_add(1));
         }
         Err(err) => {
-            handle_send_error(ctx, origin, same_project, saved, &err, error_display);
+            handle_send_error(ctx, origin, same_scope, saved, &err, error_display);
         }
     }
 }
@@ -5742,7 +6007,7 @@ fn build_retry_plan_after_restore(
     });
     let (draft, quotes, attachment_ids) = saved_retry;
     SendAuthRetryPlan {
-        project_id: origin.project_id.to_owned(),
+        scope: origin.scope.clone(),
         thread: post_restore_thread,
         epoch: post_restore_epoch,
         conversation_id: post_restore_conv_id,
@@ -5769,12 +6034,12 @@ fn build_retry_plan_after_restore(
 fn handle_send_error(
     ctx: &ActionCtx,
     mut origin: SendOrigin<'_>,
-    same_project: bool,
+    same_scope: bool,
     saved: SavedComposerInput,
     err: &ClientApiError,
     error_display: SendErrorDisplay,
 ) {
-    let still_on_origin = same_project
+    let still_on_origin = same_scope
         && if origin.materialized.is_some() {
             ctx.thread_epoch.try_get_untracked() == Some(origin.epoch)
         } else {
@@ -5782,12 +6047,12 @@ fn handle_send_error(
         };
     let origin_deleted = origin
         .draft_key
-        .and_then(|key| key.conversation_id.map(|cid| (&key.project_id, cid)))
-        .is_some_and(|(key_pid, cid)| {
+        .and_then(|key| key.conversation_id.map(|cid| (&key.scope, cid)))
+        .is_some_and(|(key_scope, cid)| {
             is_conversation_deleting_or_deleted(
                 ctx.deleting_targets,
                 ctx.deleted_conversations,
-                key_pid,
+                key_scope,
                 cid,
             )
         });
@@ -5810,7 +6075,7 @@ fn handle_send_error(
         Some(restore_failed_send_into_materialized(
             ctx,
             &origin,
-            same_project,
+            same_scope,
             still_on_origin,
             created,
             saved,
@@ -5838,7 +6103,7 @@ fn handle_send_error(
     {
         ctx.composer.dismissed_slash_draft.set(Some(restored));
     }
-    if same_project
+    if same_scope
         && !origin_deleted
         && !ctx.sending_targets.is_disposed()
         && !ctx.consent.is_some_and(|consent_ctx| {
@@ -5871,7 +6136,7 @@ fn handle_send_error(
 }
 
 struct SendAuthRetryPlan {
-    project_id: String,
+    scope: ChatScope,
     thread: ThreadTarget,
     epoch: u64,
     conversation_id: Option<i64>,
@@ -5892,7 +6157,7 @@ fn dispatch_detached_auth_retry(
     let set_url_state = auth_ctx.set_url_state();
     spawn_local(async move {
         let mut target_conv_id = plan.conversation_id;
-        if role == ChatSurfaceRole::CodingSession && target_conv_id.is_none() {
+        if role.requires_conversation_before_send() && target_conv_id.is_none() {
             let create_req = CreateManagerConversationRequest {
                 harness: plan.harness.clone(),
                 model: plan.model.clone(),
@@ -5901,7 +6166,7 @@ fn dispatch_detached_auth_retry(
                 branch: None,
                 create_worktree: false,
             };
-            match api::create_conversation(role, &plan.project_id, &create_req).await {
+            match api::create_conversation(role, plan.scope.project_id(), &create_req).await {
                 Ok(created) => target_conv_id = Some(created.conversation.id),
                 Err(err) => {
                     show_toast.run((err.to_string(), true));
@@ -5918,7 +6183,7 @@ fn dispatch_detached_auth_retry(
                 model: plan.model.clone(),
                 reasoning_effort: plan.reasoning_effort,
             };
-            api::send_slash_command(role, &plan.project_id, &req)
+            api::send_slash_command(role, plan.scope.project_id(), &req)
                 .await
                 .map(|resp| resp.conversation.id)
         } else {
@@ -5939,31 +6204,34 @@ fn dispatch_detached_auth_retry(
                 draft_target_id,
                 draft_revision: Some(0),
             };
-            api::send_conversation_message(role, &plan.project_id, &req)
+            api::send_conversation_message(role, plan.scope.project_id(), &req)
                 .await
                 .map(|resp| resp.conversation_id)
         };
         match outcome {
             Ok(sent_conv_id) => {
                 delete_server_draft_bg(
-                    DraftSyncTarget::for_chat(role, &plan.project_id, target_conv_id),
+                    DraftSyncTarget::for_chat(role, plan.scope.project_id(), target_conv_id),
                     None,
                 );
-                ProjectUiState::update(&plan.project_id, |state| {
-                    state.set_chat_conversation_id(role, Some(sent_conv_id));
-                });
+                set_scope_conversation_id(role, &plan.scope, Some(sent_conv_id));
                 if !set_url_state.is_disposed() {
-                    let pid = plan.project_id.clone();
-                    set_url_state.update(|current| match role {
-                        ChatSurfaceRole::Manager => {
+                    let scope = plan.scope.clone();
+                    set_url_state.update(|current| match (role, scope) {
+                        (ChatSurfaceRole::Manager, ChatScope::Project(pid)) => {
                             current.open_project_manager_chat(
                                 pid,
                                 ChatRouteTarget::Selected(sent_conv_id),
                             );
                         }
-                        ChatSurfaceRole::CodingSession => {
+                        (ChatSurfaceRole::CodingSession, ChatScope::Project(pid)) => {
                             current.open_project_headless_chat(pid, Some(sent_conv_id));
                         }
+                        (ChatSurfaceRole::ScratchSession, ChatScope::Scratch) => {
+                            current
+                                .open_scratch_chat_target(ChatRouteTarget::Selected(sent_conv_id));
+                        }
+                        _ => {}
                     });
                 }
                 auth_ctx.bump_ledger_rev();
@@ -5987,7 +6255,7 @@ fn build_send_auth_retry_callback(
     let show_toast = ctx.show_toast;
     std::rc::Rc::new(move || {
         let plan = SendAuthRetryPlan {
-            project_id: plan.project_id.clone(),
+            scope: plan.scope.clone(),
             thread: plan.thread,
             epoch: plan.epoch,
             conversation_id: plan.conversation_id,
@@ -5998,12 +6266,12 @@ fn build_send_auth_retry_callback(
             model: plan.model.clone(),
             reasoning_effort: plan.reasoning_effort,
         };
-        let Some(live_pid) = retry_ctx.thread.project_id.try_get_untracked() else {
+        let Some(live_scope) = retry_ctx.thread.scope.try_get_untracked().flatten() else {
             dispatch_detached_auth_retry(role, auth_ctx, show_toast, plan);
             return;
         };
         let live_epoch = retry_ctx.thread_epoch.try_get_untracked();
-        if live_pid != plan.project_id || live_epoch != Some(plan.epoch) {
+        if live_scope != plan.scope || live_epoch != Some(plan.epoch) {
             show_toast.run((String::from("Signed in."), false));
             return;
         }
@@ -6027,7 +6295,7 @@ fn build_send_auth_retry_callback(
         if let Some(parsed) = parse_slash_command_input(&draft) {
             dispatch_slash_command_from_composer(
                 &retry_ctx,
-                plan.project_id,
+                plan.scope,
                 plan.thread,
                 plan.epoch,
                 target_conv_id,
@@ -6040,7 +6308,7 @@ fn build_send_auth_retry_callback(
         {
             dispatch_message_from_composer(
                 &retry_ctx,
-                plan.project_id,
+                plan.scope,
                 plan.thread,
                 plan.epoch,
                 target_conv_id,
@@ -6057,27 +6325,27 @@ fn build_send_auth_retry_callback(
 fn restore_failed_send_into_materialized(
     ctx: &ActionCtx,
     origin: &SendOrigin<'_>,
-    same_project: bool,
+    same_scope: bool,
     still_on_origin: bool,
     created: ManagerConversationDto,
     saved: SavedComposerInput,
 ) -> ChatDraftKey {
     if still_on_origin {
-        restore_failed_send_into_materialized_in_view(ctx, origin.project_id, created, saved)
+        restore_failed_send_into_materialized_in_view(ctx, origin.scope, created, saved)
     } else {
-        restore_failed_send_into_materialized_detached(ctx, origin, same_project, created, saved)
+        restore_failed_send_into_materialized_detached(ctx, origin, same_scope, created, saved)
     }
 }
 
 fn restore_failed_send_into_materialized_in_view(
     ctx: &ActionCtx,
-    pid: &str,
+    scope: &ChatScope,
     created: ManagerConversationDto,
     saved: SavedComposerInput,
 ) -> ChatDraftKey {
     let created_id = created.id;
-    let from_chat_key = ChatDraftKey::new(ctx.role, pid, None);
-    let target_chat_key = ChatDraftKey::new(ctx.role, pid, Some(created_id));
+    let from_chat_key = ChatDraftKey::new(ctx.role, scope.project_id(), None);
+    let target_chat_key = ChatDraftKey::new(ctx.role, scope.project_id(), Some(created_id));
 
     let live_draft = ctx
         .composer
@@ -6097,7 +6365,10 @@ fn restore_failed_send_into_materialized_in_view(
             restored_attachment_ids.push(id);
         }
     }
-    delete_server_draft_bg(DraftSyncTarget::for_chat(ctx.role, pid, None), None);
+    delete_server_draft_bg(
+        DraftSyncTarget::for_chat(ctx.role, scope.project_id(), None),
+        None,
+    );
     let restored_snapshot = DraftSnapshot {
         body: target_draft.clone(),
         title: None,
@@ -6106,7 +6377,7 @@ fn restore_failed_send_into_materialized_in_view(
     };
     if !restored_snapshot.is_empty() {
         merge_and_persist_server_draft_bg(
-            DraftSyncTarget::for_chat(ctx.role, pid, Some(created_id)),
+            DraftSyncTarget::for_chat(ctx.role, scope.project_id(), Some(created_id)),
             restored_snapshot,
             true,
         );
@@ -6121,9 +6392,7 @@ fn restore_failed_send_into_materialized_in_view(
             .restore_after_failed_send_for(&target_chat_key, staged);
     }
 
-    ProjectUiState::update(pid, |state| {
-        state.set_chat_conversation_id(ctx.role, Some(created_id));
-    });
+    set_scope_conversation_id(ctx.role, scope, Some(created_id));
     if !ctx.set_snapshot.is_disposed() {
         ctx.set_snapshot.update(|snap| {
             apply_materialized_conversation_to_snapshot(snap, created, None);
@@ -6146,17 +6415,17 @@ fn restore_failed_send_into_materialized_in_view(
 fn restore_failed_send_into_materialized_detached(
     ctx: &ActionCtx,
     origin: &SendOrigin<'_>,
-    same_project: bool,
+    same_scope: bool,
     created: ManagerConversationDto,
     saved: SavedComposerInput,
 ) -> ChatDraftKey {
-    let pid = origin.project_id;
+    let scope = origin.scope;
     let created_id = created.id;
-    let from_chat_key = ChatDraftKey::new(ctx.role, pid, None);
-    let target_chat_key = ChatDraftKey::new(ctx.role, pid, Some(created_id));
+    let from_chat_key = ChatDraftKey::new(ctx.role, scope.project_id(), None);
+    let target_chat_key = ChatDraftKey::new(ctx.role, scope.project_id(), Some(created_id));
 
     let clear_new_chat_slot =
-        !same_project || ctx.thread_target.try_get_untracked() != Some(ThreadTarget::NewChat);
+        !same_scope || ctx.thread_target.try_get_untracked() != Some(ThreadTarget::NewChat);
     let restored_attachment_ids = saved
         .attachments
         .as_ref()
@@ -6170,13 +6439,16 @@ fn restore_failed_send_into_materialized_detached(
     };
     if !restored_snapshot.is_empty() {
         merge_and_persist_server_draft_bg(
-            DraftSyncTarget::for_chat(ctx.role, pid, Some(created_id)),
+            DraftSyncTarget::for_chat(ctx.role, scope.project_id(), Some(created_id)),
             restored_snapshot,
             true,
         );
     }
     if clear_new_chat_slot {
-        delete_server_draft_bg(DraftSyncTarget::for_chat(ctx.role, pid, None), None);
+        delete_server_draft_bg(
+            DraftSyncTarget::for_chat(ctx.role, scope.project_id(), None),
+            None,
+        );
         ctx.composer
             .attachments
             .migrate_chat_bucket(&from_chat_key, &target_chat_key, true, false);
@@ -6186,7 +6458,7 @@ fn restore_failed_send_into_materialized_detached(
             .attachments
             .restore_after_failed_send_for(&target_chat_key, staged);
     }
-    if same_project {
+    if same_scope {
         if !ctx.set_snapshot.is_disposed() {
             ctx.set_snapshot.update(|snap| {
                 append_conversation_to_snapshot(snap, created);
@@ -6196,12 +6468,8 @@ fn restore_failed_send_into_materialized_detached(
             ctx.set_local_refresh
                 .update(|rev| *rev = rev.wrapping_add(1));
         }
-    } else {
-        ProjectUiState::update(pid, |state| {
-            if state.chat_target(ctx.role) == origin.thread.to_persisted() {
-                state.set_chat_conversation_id(ctx.role, Some(created_id));
-            }
-        });
+    } else if load_scope_target(ctx.role, scope) == origin.thread.to_persisted() {
+        set_scope_conversation_id(ctx.role, scope, Some(created_id));
     }
     target_chat_key
 }
@@ -6254,7 +6522,7 @@ fn restore_failed_send_draft(
         };
         if !restored.is_empty() {
             merge_and_persist_server_draft_bg(
-                DraftSyncTarget::for_chat(role, &key.project_id, key.conversation_id),
+                DraftSyncTarget::for_chat(role, key.scope.project_id(), key.conversation_id),
                 restored,
                 true,
             );
@@ -6293,21 +6561,35 @@ fn build_queued_action_callback(
         let Some(conv) = thread.active_conversation.get_untracked() else {
             return;
         };
-        let pid = thread.project_id.get_untracked();
+        let Some(scope) = thread.scope.get_untracked() else {
+            return;
+        };
         busy_blocks.maybe_update(|set| set.insert(block_id));
         spawn_local(async move {
             let outcome = match action {
                 QueuedAction::Withdraw => {
-                    api::withdraw_conversation_queued_message(role, &pid, conv.id, block_id).await
+                    api::withdraw_conversation_queued_message(
+                        role,
+                        scope.project_id(),
+                        conv.id,
+                        block_id,
+                    )
+                    .await
                 }
                 QueuedAction::Steer => {
-                    api::steer_conversation_queued_message(role, &pid, conv.id, block_id).await
+                    api::steer_conversation_queued_message(
+                        role,
+                        scope.project_id(),
+                        conv.id,
+                        block_id,
+                    )
+                    .await
                 }
             };
             if !busy_blocks.is_disposed() {
                 busy_blocks.maybe_update(|set| set.remove(&block_id));
             }
-            if thread.project_id.try_get_untracked().as_deref() != Some(pid.as_str()) {
+            if thread.scope.try_get_untracked().flatten().as_ref() != Some(&scope) {
                 return;
             }
             match outcome {
@@ -6392,14 +6674,12 @@ fn ScrollableThreadPane(
     let thread_ref = NodeRef::<Div>::new();
 
     let scroll_key = Memo::new(move |_| {
-        let pid = thread.project_id.get();
-        if pid.is_empty() {
-            return None;
-        }
+        let scope = thread.scope.get()?;
         let cid = thread
             .active_conversation
             .with(|conv| conv.as_ref().map(|item| item.id))?;
-        Some(format!("chat:{}:{pid}:{cid}", role.route_segment()))
+        let scope_key = scope.project_id().unwrap_or("scratch");
+        Some(format!("chat:{}:{scope_key}:{cid}", role.route_segment()))
     });
     let scroll_ready = Memo::new(move |_| {
         !thread.is_loading_active_chat.get()
@@ -6916,24 +7196,36 @@ fn ChatEmptyState(
                 {match role {
                     ChatSurfaceRole::Manager => view! { <IconMessageSquare class="!w-5 !h-5" /> }.into_any(),
                     ChatSurfaceRole::CodingSession => view! { <IconTerminal class="!w-5 !h-5" /> }.into_any(),
+                    ChatSurfaceRole::ScratchSession => view! { <IconSquareDashed class="!w-5 !h-5" /> }.into_any(),
                 }}
             </div>
             <div class="flex flex-col items-center gap-1.5 max-w-full">
                 <h1 class="font-display text-[20px] font-semibold tracking-[-0.018em] text-text-strong">
                     {role.empty_state_heading()}
                 </h1>
-                <div class="inline-flex items-center gap-2 max-w-full flex-wrap justify-center">
-                    <span class="text-[13.5px] font-medium text-text truncate max-w-[260px]">
-                        {move || active_project.with(|item| item.as_ref().map_or_else(String::new, |p| p.name.clone()))}
-                    </span>
-                    <span class="text-text-faint" aria-hidden="true">"·"</span>
-                    <span
-                        class="max-w-full px-2 py-0.5 rounded-md bg-well shadow-[inset_0_0_0_1px_var(--border)] font-mono text-xs text-text-muted truncate"
-                        title=move || active_project.with(|item| item.as_ref().map_or_else(String::new, crate::project_display::project_hover_title))
-                    >
-                        {move || active_project.with(|item| item.as_ref().map_or_else(String::new, |project| crate::project_display::project_subtitle(project).as_str().to_owned()))}
-                    </span>
-                </div>
+                {match role {
+                    ChatSurfaceRole::ScratchSession => view! {
+                        <span class="px-2 py-0.5 rounded-md bg-well shadow-[inset_0_0_0_1px_var(--border)] font-mono text-xs text-text-muted">
+                            "Temporary folder · Cleaned up on stop"
+                        </span>
+                    }
+                    .into_any(),
+                    ChatSurfaceRole::Manager | ChatSurfaceRole::CodingSession => view! {
+                        <div class="inline-flex items-center gap-2 max-w-full flex-wrap justify-center">
+                            <span class="text-[13.5px] font-medium text-text truncate max-w-[260px]">
+                                {move || active_project.with(|item| item.as_ref().map_or_else(String::new, |p| p.name.clone()))}
+                            </span>
+                            <span class="text-text-faint" aria-hidden="true">"·"</span>
+                            <span
+                                class="max-w-full px-2 py-0.5 rounded-md bg-well shadow-[inset_0_0_0_1px_var(--border)] font-mono text-xs text-text-muted truncate"
+                                title=move || active_project.with(|item| item.as_ref().map_or_else(String::new, crate::project_display::project_hover_title))
+                            >
+                                {move || active_project.with(|item| item.as_ref().map_or_else(String::new, |project| crate::project_display::project_subtitle(project).as_str().to_owned()))}
+                            </span>
+                        </div>
+                    }
+                    .into_any(),
+                }}
             </div>
             <p class="text-[13.5px] text-text-muted max-w-[44ch] leading-relaxed">
                 {role.empty_state_description()}
@@ -7178,7 +7470,8 @@ mod tests {
     fn sample_conv(id: i64, parent_id: Option<i64>) -> ManagerConversationDto {
         ManagerConversationDto {
             id,
-            project_id: String::from("proj-1"),
+            project_id: Some(String::from("proj-1")),
+            scratch: None,
             parent_id,
             inherited_block_count: 0,
             last_processed_block_id: 0,
@@ -7564,20 +7857,22 @@ mod tests {
 
     #[test]
     fn derive_draft_key_scopes_composer_state_per_project_and_conversation() {
+        use crate::chat_role::ChatScope;
+
         use super::{
             ConversationLoadContext, ConversationLoadController, DraftKey, derive_draft_key,
         };
 
         let root_owner = Owner::new();
         root_owner.with(|| {
-            let pid = RwSignal::new(String::from("proj-1"));
-            let project_id = Memo::new(move |_| pid.get());
+            let scope_raw = RwSignal::new(Some(ChatScope::Project(String::from("proj-1"))));
+            let scope = Memo::new(move |_| scope_raw.get());
             let thread_target = RwSignal::new(ThreadTarget::Selected(10));
             let thread_epoch = RwSignal::new(0_u64);
             let (snapshot, set_snapshot) = signal(Option::<ManagerConversationResponse>::None);
             let controller = ConversationLoadController::new();
             let draft_key = derive_draft_key(
-                project_id,
+                scope,
                 thread_target,
                 thread_epoch,
                 snapshot,
@@ -7587,7 +7882,7 @@ mod tests {
             assert_eq!(
                 draft_key.get_untracked(),
                 Some(DraftKey {
-                    project_id: String::from("proj-1"),
+                    scope: ChatScope::Project(String::from("proj-1")),
                     conversation_id: Some(10),
                 })
             );
@@ -7596,7 +7891,7 @@ mod tests {
             assert_eq!(
                 draft_key.get_untracked(),
                 Some(DraftKey {
-                    project_id: String::from("proj-1"),
+                    scope: ChatScope::Project(String::from("proj-1")),
                     conversation_id: Some(20),
                 })
             );
@@ -7605,7 +7900,7 @@ mod tests {
             assert_eq!(
                 draft_key.get_untracked(),
                 Some(DraftKey {
-                    project_id: String::from("proj-1"),
+                    scope: ChatScope::Project(String::from("proj-1")),
                     conversation_id: None,
                 })
             );
@@ -7615,20 +7910,30 @@ mod tests {
 
             set_snapshot.set(Some(sample_snapshot(42, None)));
             controller.record_snapshot_loaded(ConversationLoadContext::new(
-                String::from("proj-1"),
+                ChatScope::Project(String::from("proj-1")),
                 ThreadTarget::Latest,
                 0,
             ));
             assert_eq!(
                 draft_key.get_untracked(),
                 Some(DraftKey {
-                    project_id: String::from("proj-1"),
+                    scope: ChatScope::Project(String::from("proj-1")),
                     conversation_id: Some(42),
                 })
             );
 
-            pid.set(String::from("proj-2"));
+            scope_raw.set(Some(ChatScope::Project(String::from("proj-2"))));
             assert_eq!(draft_key.get_untracked(), None);
+
+            scope_raw.set(Some(ChatScope::Scratch));
+            thread_target.set(ThreadTarget::NewChat);
+            assert_eq!(
+                draft_key.get_untracked(),
+                Some(DraftKey {
+                    scope: ChatScope::Scratch,
+                    conversation_id: None,
+                })
+            );
         });
     }
 
@@ -7696,6 +8001,7 @@ mod tests {
         root_owner.with(|| {
             let pid = RwSignal::new(String::from("proj-1"));
             let project_id = Memo::new(move |_| pid.get());
+            let scope = Memo::new(move |_| Some(crate::chat_role::ChatScope::Project(pid.get())));
             let thread_target = RwSignal::new(ThreadTarget::Selected(10));
             let thread_epoch = RwSignal::new(0_u64);
             let mut snap = sample_snapshot(10, None);
@@ -7705,14 +8011,18 @@ mod tests {
             let load_state = RwSignal::new(super::ConversationLoadState::new());
             let sending_raw = RwSignal::new(false);
             let sending = Memo::new(move |_| sending_raw.get());
-            let awaiting_run_snapshot = RwSignal::new(HashSet::<(String, i64)>::new());
+            let awaiting_run_snapshot =
+                RwSignal::new(HashSet::<(crate::chat_role::ChatScope, i64)>::new());
 
             let signals = derive_thread_signals(
+                super::ActiveSnapshotInputs {
+                    scope,
+                    thread_target,
+                    thread_epoch,
+                    snapshot,
+                    load_state,
+                },
                 project_id,
-                thread_target,
-                thread_epoch,
-                snapshot,
-                load_state,
                 sending,
                 awaiting_run_snapshot,
             );

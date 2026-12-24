@@ -28,7 +28,7 @@ use beamshift_contracts::{
 };
 use beamshift_core::access::{AccessLinkId, Permission};
 use beamshift_core::attachment::StoredAttachment;
-use beamshift_core::change::{ChangeSignal, ChangeTopic};
+use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::imported_terminal_session::{
     ImportedTerminalSessionStore, TerminalSessionImportMode,
 };
@@ -79,18 +79,22 @@ use crate::manager_catalog::{
 };
 use crate::manager_conversation::{
     self, AllowedCatalog, ConversationServiceError, LoadedAllowedCatalog, MAX_CAS_ATTEMPTS,
-    SelectionOverride, commit_create_conversation_for_kind, observed_state,
+    SelectionOverride, commit_create_conversation_for_kind, commit_create_scratch_conversation,
+    observed_state,
 };
 use crate::manager_records::{
     active_conversation_config, config_to_dto, conversation_to_dto, conversation_to_dto_full,
-    conversation_to_dto_with_details, conversation_to_dto_with_worktree, queued_record_to_dto,
-    stored_config_to_conversation_config, streaming_tail_to_dto,
+    conversation_to_dto_with_details, conversation_to_dto_with_scratch,
+    conversation_to_dto_with_worktree, queued_record_to_dto, stored_config_to_conversation_config,
+    streaming_tail_to_dto,
 };
 use crate::manager_runner::{
     ActiveSteerState, ManagerRunner, PreverifiedTurnAuth, SteerActiveTurnError, SteerAttemptMode,
 };
 use crate::manager_vm::{CatalogRefreshError, ConversationDirScope, ManagerVmPool};
 use crate::routes::ServerContext;
+use crate::scratch;
+use crate::staged_attachment_store::StagedAttachmentOwner;
 use crate::subagent_api::load_conversation_subagent_dtos;
 use crate::worktrees_api;
 
@@ -645,7 +649,7 @@ pub async fn get_conversation(
         &context.manager_runner,
         &context.manager_vms,
         &context.harnesses,
-        pid,
+        Some(pid),
         ConversationKind::Manager,
         query.conversation_id,
     )
@@ -668,8 +672,29 @@ pub async fn get_session_conversation(
         &context.manager_runner,
         &context.manager_vms,
         &context.harnesses,
-        pid,
+        Some(pid),
         ConversationKind::Coding,
+        query.conversation_id,
+    )
+    .await?;
+    Ok(Json(response))
+}
+
+pub async fn get_scratch_conversation(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Query(query): Query<ManagerConversationQuery>,
+) -> Result<Json<ManagerConversationResponse>, ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    let response = load_conversation_response_for_kind(
+        &context.store,
+        &context.manager_runner,
+        &context.manager_vms,
+        &context.harnesses,
+        None,
+        ConversationKind::Scratch,
         query.conversation_id,
     )
     .await?;
@@ -697,7 +722,7 @@ struct ActiveConversationPayload {
 }
 
 pub(super) struct LiveStateInputs<'a> {
-    pub(super) project_id: &'a ProjectId,
+    pub(super) project_id: Option<&'a ProjectId>,
     pub(super) conv: &'a Conversation,
     pub(super) raw_tails: Vec<StreamingTail>,
     pub(super) latest_config: Option<StoredConversationConfig>,
@@ -737,12 +762,12 @@ pub(super) fn assemble_conversation_live_state(
         .into_iter()
         .map(|tail| streaming_tail_to_dto(tail, inputs.mcp_schema_prefixes))
         .collect();
-    let subagents = load_conversation_subagent_dtos(
-        store,
-        inputs.project_id,
-        conv_id,
-        inputs.mcp_schema_prefixes,
-    )?;
+    let subagents = match inputs.project_id {
+        Some(project_id) => {
+            load_conversation_subagent_dtos(store, project_id, conv_id, inputs.mcp_schema_prefixes)?
+        }
+        None => Vec::new(),
+    };
     Ok(ActiveConversationState {
         streaming_tails,
         queued_messages,
@@ -757,13 +782,13 @@ pub(super) fn assemble_conversation_live_state(
 }
 
 pub(super) struct ProjectMetadataQuery<'a> {
-    pub(super) project_id: &'a ProjectId,
+    pub(super) project_id: Option<&'a ProjectId>,
     pub(super) kind: ConversationKind,
     pub(super) active_id: Option<ConversationId>,
     pub(super) active_settings: Option<&'a ManagerConversationSettingsDto>,
 }
 
-pub(super) fn resolve_project_settings_and_commands(
+pub(super) fn resolve_scoped_settings_and_commands(
     store: &SqliteStore,
     manager_runner: &ManagerRunner,
     harnesses: &HarnessPolicy,
@@ -775,9 +800,15 @@ pub(super) fn resolve_project_settings_and_commands(
     ),
     ManagerApiError,
 > {
-    let latest_project_settings = store
-        .latest_project_conversation_config_by_kind(query.project_id, query.kind)
-        .map_err(|err| ManagerApiError::from_store(&err))?
+    let latest_stored = match query.project_id {
+        Some(project_id) => store
+            .latest_project_conversation_config_by_kind(project_id, query.kind)
+            .map_err(|err| ManagerApiError::from_store(&err))?,
+        None => store
+            .latest_scratch_conversation_config()
+            .map_err(|err| ManagerApiError::from_store(&err))?,
+    };
+    let latest_project_settings = latest_stored
         .and_then(stored_config_to_conversation_config)
         .map(config_to_dto);
     let available_commands = match query
@@ -801,7 +832,7 @@ fn load_active_conversation_payload(
     store: &SqliteStore,
     manager_runner: &ManagerRunner,
     harnesses: &HarnessPolicy,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     conv_id: ConversationId,
 ) -> Result<ActiveConversationPayload, ManagerApiError> {
     let catalog_models =
@@ -845,7 +876,7 @@ pub(crate) async fn load_conversation_response_for_kind(
     manager_runner: &Arc<ManagerRunner>,
     manager_vms: &Arc<ManagerVmPool>,
     harnesses: &Arc<HarnessPolicy>,
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     kind: ConversationKind,
     requested_conversation_id: Option<i64>,
 ) -> Result<ManagerConversationResponse, ManagerApiError> {
@@ -856,7 +887,7 @@ pub(crate) async fn load_conversation_response_for_kind(
             store,
             &manager_runner,
             &harnesses,
-            &project_id,
+            project_id.as_ref(),
             kind,
             requested_conversation_id,
         )
@@ -869,39 +900,80 @@ pub(crate) async fn load_conversation_response_for_kind(
 }
 
 pub(super) struct ProjectConversationsQuery<'a> {
-    pub(super) project_id: &'a ProjectId,
+    pub(super) project_id: Option<&'a ProjectId>,
     pub(super) kind: ConversationKind,
     pub(super) active_id: Option<ConversationId>,
     pub(super) active_is_busy: bool,
 }
 
-pub(super) fn build_project_conversation_dtos(
+pub(super) fn build_scoped_conversation_dtos(
     store: &SqliteStore,
     manager_runner: &ManagerRunner,
     harnesses: &HarnessPolicy,
     query: &ProjectConversationsQuery<'_>,
 ) -> Result<(Vec<ManagerConversationDto>, Option<ManagerConversationDto>), ManagerApiError> {
-    let conversations = store
-        .list_conversations_by_kind(query.project_id, query.kind)
-        .map_err(|err| ManagerApiError::from_store(&err))?;
-    build_project_conversation_dtos_from_list(
-        store,
-        manager_runner,
-        harnesses,
-        query,
-        conversations,
-    )
+    if let Some(project_id) = query.project_id {
+        let conversations = store
+            .list_conversations_by_kind(project_id, query.kind)
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        build_project_conversation_dtos_from_list(
+            store,
+            manager_runner,
+            harnesses,
+            project_id,
+            query,
+            conversations,
+        )
+    } else {
+        let conversations = store
+            .list_scratch_conversations()
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        build_scratch_conversation_dtos_from_list(store, manager_runner, query, conversations)
+    }
+}
+
+fn build_scratch_conversation_dtos_from_list(
+    store: &SqliteStore,
+    manager_runner: &ManagerRunner,
+    query: &ProjectConversationsQuery<'_>,
+    conversations: Vec<(Conversation, beamshift_core::terminal::ScratchSession)>,
+) -> Result<(Vec<ManagerConversationDto>, Option<ManagerConversationDto>), ManagerApiError> {
+    let summaries: HashMap<_, _> = store
+        .list_scratch_conversation_summaries()
+        .map_err(|err| ManagerApiError::from_store(&err))?
+        .into_iter()
+        .map(|(summary, _)| (summary.conversation_id, summary))
+        .collect();
+    let mut active_dto = None;
+    let mut dtos = Vec::with_capacity(conversations.len());
+    for (conv, scratch_session) in conversations {
+        let is_active = query.active_id == Some(conv.id);
+        let summary = summaries.get(&conv.id);
+        let has_streaming_tails = summary.is_some_and(|item| item.has_streaming_tails);
+        let conv_running = (is_active && query.active_is_busy)
+            || has_streaming_tails
+            || manager_runner.is_turn_running(conv.id)
+            || manager_runner.has_background_work(conv.id);
+        let scratch_summary = scratch::summarize_scratch_session(&scratch_session);
+        let dto = conversation_to_dto_with_scratch(conv, summary, conv_running, scratch_summary);
+        if is_active {
+            active_dto = Some(dto.clone());
+        }
+        dtos.push(dto);
+    }
+    Ok((dtos, active_dto))
 }
 
 fn build_project_conversation_dtos_from_list(
     store: &SqliteStore,
     manager_runner: &ManagerRunner,
     harnesses: &HarnessPolicy,
+    project_id: &ProjectId,
     query: &ProjectConversationsQuery<'_>,
     conversations: Vec<Conversation>,
 ) -> Result<(Vec<ManagerConversationDto>, Option<ManagerConversationDto>), ManagerApiError> {
     let summaries: HashMap<_, _> = store
-        .list_conversation_summaries_by_kind(query.project_id, query.kind)
+        .list_conversation_summaries_by_kind(project_id, query.kind)
         .map_err(|err| ManagerApiError::from_store(&err))?
         .into_iter()
         .map(|summary| (summary.conversation_id, summary))
@@ -909,7 +981,7 @@ fn build_project_conversation_dtos_from_list(
     let worktree_branches: HashMap<WorktreeId, Option<String>> =
         if query.kind == ConversationKind::Coding {
             store
-                .list_worktrees(query.project_id)
+                .list_worktrees(project_id)
                 .map_err(|err| ManagerApiError::from_store(&err))?
                 .into_iter()
                 .map(|worktree| (worktree.id, worktree.branch))
@@ -917,8 +989,7 @@ fn build_project_conversation_dtos_from_list(
         } else {
             HashMap::new()
         };
-    let imported_origins =
-        load_imported_origins_map(store, harnesses, query.project_id, query.kind)?;
+    let imported_origins = load_imported_origins_map(store, harnesses, project_id, query.kind)?;
     let mut active_dto = None;
     let mut dtos = Vec::with_capacity(conversations.len());
     for conv in conversations {
@@ -951,17 +1022,24 @@ fn build_project_conversation_dtos_from_list(
     Ok((dtos, active_dto))
 }
 
-fn load_conversation_response_sync(
+struct LoadedScopedConversationState {
+    conversation_dtos: Vec<ManagerConversationDto>,
+    active_conversation: Option<ManagerConversationDto>,
+    payload: ActiveConversationPayload,
+    latest_project_settings: Option<ManagerConversationSettingsDto>,
+    available_commands: Vec<SlashCommandDescriptor>,
+}
+
+fn load_project_conversation_state(
     store: &SqliteStore,
     manager_runner: &ManagerRunner,
     harnesses: &HarnessPolicy,
-    project_id: &ProjectId,
+    pid: &ProjectId,
     kind: ConversationKind,
     requested_conversation_id: Option<i64>,
-) -> Result<ManagerConversationResponse, ManagerApiError> {
-    ensure_project_exists(store, project_id)?;
+) -> Result<LoadedScopedConversationState, ManagerApiError> {
     let mut conversations = store
-        .list_conversations_by_kind(project_id, kind)
+        .list_conversations_by_kind(pid, kind)
         .map_err(|err| ManagerApiError::from_store(&err))?;
     let active_id = match requested_conversation_id {
         Some(requested_id) => conversations
@@ -974,21 +1052,21 @@ fn load_conversation_response_sync(
     };
     let payload = match active_id {
         Some(conv_id) => {
-            load_active_conversation_payload(store, manager_runner, harnesses, project_id, conv_id)?
+            load_active_conversation_payload(store, manager_runner, harnesses, Some(pid), conv_id)?
         }
         None => ActiveConversationPayload::default(),
     };
-    if let Some(fresh_conv) = payload.conv
+    if let Some(fresh_conv) = payload.conv.clone()
         && let Some(slot) = conversations.iter_mut().find(|c| c.id == fresh_conv.id)
     {
         *slot = fresh_conv;
     }
-    let (latest_project_settings, available_commands) = resolve_project_settings_and_commands(
+    let (latest_project_settings, available_commands) = resolve_scoped_settings_and_commands(
         store,
         manager_runner,
         harnesses,
         &ProjectMetadataQuery {
-            project_id,
+            project_id: Some(pid),
             kind,
             active_id,
             active_settings: payload.live.settings.as_ref(),
@@ -998,34 +1076,134 @@ fn load_conversation_response_sync(
         store,
         manager_runner,
         harnesses,
+        pid,
         &ProjectConversationsQuery {
-            project_id,
+            project_id: Some(pid),
             kind,
             active_id,
             active_is_busy: payload.live.is_running || payload.live.has_background_work,
         },
         conversations,
     )?;
-    Ok(ManagerConversationResponse {
-        conversations: conversation_dtos,
+    Ok(LoadedScopedConversationState {
+        conversation_dtos,
         active_conversation,
-        blocks: payload.paged.blocks,
-        history: ManagerHistoryWindowDto {
-            has_more_before: payload.paged.has_more_before,
-            oldest_loaded_block_id: payload.paged.oldest_loaded_block_id,
-            newest_loaded_block_id: payload.paged.newest_loaded_block_id,
-        },
-        streaming_tails: payload.live.streaming_tails,
-        queued_messages: payload.live.queued_messages,
-        queued_parked_by_stop: payload.live.queued_parked_by_stop,
-        settings: payload.live.settings,
+        payload,
         latest_project_settings,
         available_commands,
-        is_running: payload.live.is_running,
-        has_background_work: payload.live.has_background_work,
-        run_status: payload.live.run_status,
-        subagents: payload.live.subagents,
-        recovery: payload.live.recovery,
+    })
+}
+
+fn load_scratch_conversation_state(
+    store: &SqliteStore,
+    manager_runner: &ManagerRunner,
+    harnesses: &HarnessPolicy,
+    kind: ConversationKind,
+    requested_conversation_id: Option<i64>,
+) -> Result<LoadedScopedConversationState, ManagerApiError> {
+    let mut conversations = store
+        .list_scratch_conversations()
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let active_id = match requested_conversation_id {
+        Some(requested_id) => conversations
+            .iter()
+            .find(|(conv, _)| conv.id.as_i64() == requested_id)
+            .map(|(conv, _)| conv.id)
+            .ok_or(ManagerApiError::ConversationNotFound { id: requested_id })
+            .map(Some)?,
+        None => conversations.last().map(|(conv, _)| conv.id),
+    };
+    let payload = match active_id {
+        Some(conv_id) => {
+            load_active_conversation_payload(store, manager_runner, harnesses, None, conv_id)?
+        }
+        None => ActiveConversationPayload::default(),
+    };
+    if let Some(fresh_conv) = payload.conv.clone()
+        && let Some((slot, _)) = conversations
+            .iter_mut()
+            .find(|(c, _)| c.id == fresh_conv.id)
+    {
+        *slot = fresh_conv;
+    }
+    let (latest_project_settings, available_commands) = resolve_scoped_settings_and_commands(
+        store,
+        manager_runner,
+        harnesses,
+        &ProjectMetadataQuery {
+            project_id: None,
+            kind,
+            active_id,
+            active_settings: payload.live.settings.as_ref(),
+        },
+    )?;
+    let (conversation_dtos, active_conversation) = build_scratch_conversation_dtos_from_list(
+        store,
+        manager_runner,
+        &ProjectConversationsQuery {
+            project_id: None,
+            kind,
+            active_id,
+            active_is_busy: payload.live.is_running || payload.live.has_background_work,
+        },
+        conversations,
+    )?;
+    Ok(LoadedScopedConversationState {
+        conversation_dtos,
+        active_conversation,
+        payload,
+        latest_project_settings,
+        available_commands,
+    })
+}
+
+fn load_conversation_response_sync(
+    store: &SqliteStore,
+    manager_runner: &ManagerRunner,
+    harnesses: &HarnessPolicy,
+    project_id: Option<&ProjectId>,
+    kind: ConversationKind,
+    requested_conversation_id: Option<i64>,
+) -> Result<ManagerConversationResponse, ManagerApiError> {
+    ensure_scope_exists(store, project_id)?;
+    let loaded = if let Some(pid) = project_id {
+        load_project_conversation_state(
+            store,
+            manager_runner,
+            harnesses,
+            pid,
+            kind,
+            requested_conversation_id,
+        )?
+    } else {
+        load_scratch_conversation_state(
+            store,
+            manager_runner,
+            harnesses,
+            kind,
+            requested_conversation_id,
+        )?
+    };
+    Ok(ManagerConversationResponse {
+        conversations: loaded.conversation_dtos,
+        active_conversation: loaded.active_conversation,
+        blocks: loaded.payload.paged.blocks,
+        history: ManagerHistoryWindowDto {
+            has_more_before: loaded.payload.paged.has_more_before,
+            oldest_loaded_block_id: loaded.payload.paged.oldest_loaded_block_id,
+            newest_loaded_block_id: loaded.payload.paged.newest_loaded_block_id,
+        },
+        streaming_tails: loaded.payload.live.streaming_tails,
+        queued_messages: loaded.payload.live.queued_messages,
+        queued_parked_by_stop: loaded.payload.live.queued_parked_by_stop,
+        settings: loaded.payload.live.settings,
+        latest_project_settings: loaded.latest_project_settings,
+        available_commands: loaded.available_commands,
+        is_running: loaded.payload.live.is_running,
+        has_background_work: loaded.payload.live.has_background_work,
+        run_status: loaded.payload.live.run_status,
+        subagents: loaded.payload.live.subagents,
+        recovery: loaded.payload.live.recovery,
         owning_vm: None,
     })
 }
@@ -1276,6 +1454,82 @@ async fn create_project_conversation(
     Ok(conversation_to_dto(conversation))
 }
 
+pub async fn create_scratch_conversation(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Json(payload): Json<CreateManagerConversationRequest>,
+) -> Result<(StatusCode, Json<CreateManagerConversationResponse>), ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    let selection = SelectionOverride {
+        harness: payload.harness,
+        model: payload.model,
+        reasoning_effort: payload.reasoning_effort,
+    };
+    let scratch_session = task::spawn_blocking(scratch::create_scratch_session)
+        .await
+        .map_err(|_| ManagerApiError::Storage)?
+        .map_err(|err| {
+            error!(
+                error = &err as &dyn Error,
+                "failed to create scratch session folder"
+            );
+            ManagerApiError::Storage
+        })?;
+    let Some(dir_str) = scratch_session.dir.to_str().map(str::to_owned) else {
+        let dir_to_clean = scratch_session.dir.clone();
+        let cleanup = Arc::clone(&context.scratch_cleanup);
+        drop(task::spawn_blocking(move || cleanup.discard_stopped_vm_dir(&dir_to_clean)).await);
+        return Err(ManagerApiError::Storage);
+    };
+    let scratch_name = scratch_session.name.clone();
+    let harnesses = Arc::clone(&context.harnesses);
+    let create_outcome = run_storage(&context.store, move |store| {
+        commit_create_scratch_conversation(store, &harnesses, &scratch_name, &dir_str, &selection)
+            .map_err(ManagerApiError::from_service)
+    })
+    .await;
+    let conversation = match create_outcome {
+        Ok(conversation) => conversation,
+        Err(err) => {
+            let dir_to_clean = scratch_session.dir.clone();
+            let cleanup = Arc::clone(&context.scratch_cleanup);
+            if let Err(join_err) =
+                task::spawn_blocking(move || cleanup.discard_stopped_vm_dir(&dir_to_clean)).await
+            {
+                warn!(%join_err, "scratch folder rollback task failed after DB create error");
+            }
+            return Err(err);
+        }
+    };
+
+    context
+        .manager_vms
+        .record_conversation_access_binding(
+            conversation.id,
+            session.session.role_id,
+            Some(session.session.link_id),
+        )
+        .await;
+    context.bus.push(ChangeSignal::scoped(
+        ChangeTopic::Ledger,
+        ChangeScope::Scratch,
+    ));
+    let scratch_summary = scratch::summarize_scratch_session(&scratch_session);
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateManagerConversationResponse {
+            conversation: conversation_to_dto_with_scratch(
+                conversation,
+                None,
+                false,
+                scratch_summary,
+            ),
+        }),
+    ))
+}
+
 pub async fn send_message(
     session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
@@ -1290,7 +1544,7 @@ pub async fn send_message(
     send_message_for_kind(
         session,
         context,
-        pid,
+        Some(pid),
         ConversationKind::Manager,
         conversation_id,
         payload,
@@ -1311,8 +1565,28 @@ pub async fn send_session_message(
     send_message_for_kind(
         session,
         context,
-        pid,
+        Some(pid),
         ConversationKind::Coding,
+        Some(raw_conv_id),
+        payload,
+    )
+    .await
+}
+
+pub async fn send_scratch_message(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path(raw_conv_id): Path<i64>,
+    Json(payload): Json<SendManagerMessageRequest>,
+) -> Result<(StatusCode, Json<SendManagerMessageResponse>), ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    send_message_for_kind(
+        session,
+        context,
+        None,
+        ConversationKind::Scratch,
         Some(raw_conv_id),
         payload,
     )
@@ -1335,7 +1609,7 @@ fn validate_send_draft_fields(
 }
 
 struct DirectSteerAttempt<'a> {
-    project_id: &'a ProjectId,
+    project_id: Option<&'a ProjectId>,
     kind: ConversationKind,
     conversation_id: i64,
     delivery_mode: MessageDeliveryMode,
@@ -1399,7 +1673,7 @@ async fn maybe_direct_steer_message(
 async fn send_message_for_kind(
     session: AuthenticatedSession,
     context: Arc<ServerContext>,
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     kind: ConversationKind,
     conversation_id: Option<i64>,
     payload: SendManagerMessageRequest,
@@ -1422,7 +1696,7 @@ async fn send_message_for_kind(
             &session,
             &context,
             DirectSteerAttempt {
-                project_id: &project_id,
+                project_id: project_id.as_ref(),
                 kind,
                 conversation_id: raw_conv_id,
                 delivery_mode,
@@ -1445,7 +1719,7 @@ async fn send_message_for_kind(
     let verified_auth = ensure_conversation_harness_authenticated(
         &session,
         &context,
-        &project_id,
+        project_id.as_ref(),
         kind,
         conversation_id,
         &selection,
@@ -1469,7 +1743,7 @@ async fn send_message_for_kind(
             &manager_attachments,
             |conv_id| manager_vms.workspace_dir(conv_id),
             &SendMessageInput {
-                project_id: &project_id,
+                project_id: project_id.as_ref(),
                 kind,
                 conversation_id,
                 content: &message_text,
@@ -1485,7 +1759,7 @@ async fn send_message_for_kind(
         &context.store,
         &context.bus,
         ClearSentDraftTarget {
-            project_id: &project_id_for_draft,
+            project_id: project_id_for_draft.as_ref(),
             kind,
             conversation_id: response.conversation_id,
             clear_new_slot: conversation_id.is_none(),
@@ -1532,7 +1806,7 @@ async fn record_auth_binding_and_wake(
 }
 
 struct DirectSteerInput<'a> {
-    project_id: &'a ProjectId,
+    project_id: Option<&'a ProjectId>,
     kind: ConversationKind,
     conv_id: ConversationId,
     delivery_mode: MessageDeliveryMode,
@@ -1565,7 +1839,7 @@ fn should_fallback_steer_error_to_queue(
 }
 
 struct SteeredMessageCommit<'a> {
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     conv_id: ConversationId,
     role_id: beamshift_core::access::RoleId,
     link_id: beamshift_core::access::AccessLinkId,
@@ -1602,9 +1876,9 @@ async fn commit_direct_steered_message(
         .manager_vms
         .record_conversation_access_binding(conv_id, commit.role_id, Some(commit.link_id))
         .await;
-    context.bus.push(ChangeSignal::for_project(
+    context.bus.push(ChangeSignal::scoped(
         ChangeTopic::Ledger,
-        commit.project_id,
+        scope_for_project_id(commit.project_id),
     ));
     if !context.manager_runner.has_in_flight_turn(conv_id) {
         context.manager_runner.wake(conv_id);
@@ -1620,7 +1894,7 @@ async fn try_send_direct_steer(
     let harnesses = Arc::clone(&context.harnesses);
     let manager_attachments = Arc::clone(&context.manager_attachments);
     let manager_vms = Arc::clone(&context.manager_vms);
-    let project_id_for_prep = input.project_id.clone();
+    let project_id_for_prep = input.project_id.cloned();
     let trimmed = input.message_text.trim().to_owned();
     let trimmed_for_prep = trimmed.clone();
     let attachment_ids_for_prep = input.attachment_ids.to_vec();
@@ -1642,7 +1916,7 @@ async fn try_send_direct_steer(
             &manager_attachments,
             |cid| manager_vms.workspace_dir(cid),
             &DirectSteerInput {
-                project_id: &project_id_for_prep,
+                project_id: project_id_for_prep.as_ref(),
                 kind,
                 conv_id,
                 delivery_mode,
@@ -1668,7 +1942,7 @@ async fn try_send_direct_steer(
         MessageDeliveryMode::Steer => SteerAttemptMode::AnyRunningTurn,
     };
     let task_context = Arc::clone(context);
-    let task_project_id = input.project_id.clone();
+    let task_project_id = input.project_id.cloned();
     let role_id = session.session.role_id;
     let link_id = session.session.link_id;
 
@@ -1736,7 +2010,7 @@ pub async fn send_command(
     send_command_for_kind(
         session,
         context,
-        pid,
+        Some(pid),
         ConversationKind::Manager,
         conversation_id,
         payload,
@@ -1757,8 +2031,28 @@ pub async fn send_session_command(
     send_command_for_kind(
         session,
         context,
-        pid,
+        Some(pid),
         ConversationKind::Coding,
+        Some(raw_conv_id),
+        payload,
+    )
+    .await
+}
+
+pub async fn send_scratch_command(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path(raw_conv_id): Path<i64>,
+    Json(payload): Json<SendSlashCommandRequest>,
+) -> Result<(StatusCode, Json<SendSlashCommandResponse>), ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    send_command_for_kind(
+        session,
+        context,
+        None,
+        ConversationKind::Scratch,
         Some(raw_conv_id),
         payload,
     )
@@ -1785,7 +2079,7 @@ fn resolve_available_commands_for_harness(
 }
 
 struct SendCommandInput<'a> {
-    project_id: &'a ProjectId,
+    project_id: Option<&'a ProjectId>,
     kind: ConversationKind,
     conversation_id: Option<i64>,
     name: &'a str,
@@ -1796,7 +2090,7 @@ struct SendCommandInput<'a> {
 async fn send_command_for_kind(
     session: AuthenticatedSession,
     context: Arc<ServerContext>,
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     kind: ConversationKind,
     conversation_id: Option<i64>,
     payload: SendSlashCommandRequest,
@@ -1813,7 +2107,7 @@ async fn send_command_for_kind(
     let verified_auth = ensure_conversation_harness_authenticated(
         &session,
         &context,
-        &project_id,
+        project_id.as_ref(),
         kind,
         conversation_id,
         &selection,
@@ -1824,7 +2118,7 @@ async fn send_command_for_kind(
     let manager_runner = Arc::clone(&context.manager_runner);
     let agentd = Arc::clone(&context.agentd);
     let created_conversation = conversation_id.is_none();
-    let bus_project_id = project_id.clone();
+    let bus_scope = scope_for_project_id(project_id.clone());
 
     let response = run_storage(&context.store, move |store| {
         commit_send_command(
@@ -1833,7 +2127,7 @@ async fn send_command_for_kind(
             &manager_runner,
             &agentd,
             &SendCommandInput {
-                project_id: &project_id,
+                project_id: project_id.as_ref(),
                 kind,
                 conversation_id,
                 name: &normalized_name,
@@ -1859,10 +2153,9 @@ async fn send_command_for_kind(
             Some(session.session.link_id),
         )
         .await;
-    context.bus.push(ChangeSignal::for_project(
-        ChangeTopic::Ledger,
-        bus_project_id,
-    ));
+    context
+        .bus
+        .push(ChangeSignal::scoped(ChangeTopic::Ledger, bus_scope));
     context.manager_runner.wake(conv_id);
 
     let status = if created_conversation {
@@ -1929,7 +2222,7 @@ fn commit_send_command(
     let loaded = load_allowed_catalog_models(store, harnesses)?;
     let catalog = loaded.as_ref(harnesses);
     validate_selection_override(&catalog, input.selection)?;
-    ensure_project_exists(store, input.project_id)?;
+    ensure_scope_exists(store, input.project_id)?;
 
     let validation_ctx = CommandValidationContext {
         store,
@@ -1940,10 +2233,13 @@ fn commit_send_command(
 
     match input.conversation_id {
         None => {
+            let Some(project_id) = input.project_id else {
+                return Err(ManagerApiError::ConversationNotFound { id: 0 });
+            };
             let initial_config = manager_conversation::resolve_initial_config(
                 store,
                 &catalog,
-                input.project_id,
+                project_id,
                 input.kind,
                 input.selection,
             )
@@ -1964,12 +2260,7 @@ fn commit_send_command(
                 }),
             ];
             let (conversation, ids) = store
-                .create_conversation_with_blocks_for_kind(
-                    input.project_id,
-                    input.kind,
-                    None,
-                    &batch,
-                )
+                .create_conversation_with_blocks_for_kind(project_id, input.kind, None, &batch)
                 .map_err(|err| ManagerApiError::from_store(&err))?;
             let command_block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
             Ok(SendSlashCommandResponse {
@@ -2019,14 +2310,13 @@ fn resolve_existing_command_harness(
             .map_err(ManagerApiError::from_service)?;
         return Ok(session.harness);
     }
-    let resolved = manager_conversation::resolve_initial_config(
+    let resolved = resolve_scoped_initial_config(
         store,
         catalog,
         input.project_id,
         input.kind,
         input.selection,
-    )
-    .map_err(ManagerApiError::from_service)?;
+    )?;
     let harness = resolved.harness.clone();
     batch.push(config_block(resolved));
     Ok(harness)
@@ -2040,7 +2330,7 @@ fn commit_existing_conversation_command(
 ) -> Result<SendSlashCommandResponse, ManagerApiError> {
     for _ in 0..MAX_CAS_ATTEMPTS {
         let conversation =
-            load_project_conversation_by_kind(ctx.store, input.project_id, input.kind, conv_id)?;
+            load_scoped_conversation_by_kind(ctx.store, input.project_id, input.kind, conv_id)?;
         let blocks = ctx
             .store
             .list_blocks(conv_id)
@@ -2089,16 +2379,27 @@ fn commit_existing_conversation_command(
                     return Err(ManagerApiError::Storage);
                 }
                 let command_block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
-                let worktree_branch = match conversation.worktree_id.as_ref() {
-                    Some(wt_id) => ctx
+                let conversation_dto = if conversation.kind == ConversationKind::Scratch {
+                    let scratch_summary = ctx
                         .store
-                        .get_worktree(wt_id)
+                        .get_scratch_session(conv_id)
                         .map_err(|err| ManagerApiError::from_store(&err))?
-                        .and_then(|wt| wt.branch),
-                    None => None,
+                        .as_ref()
+                        .and_then(scratch::summarize_scratch_session);
+                    conversation_to_dto_with_scratch(conversation, None, false, scratch_summary)
+                } else {
+                    let worktree_branch = match conversation.worktree_id.as_ref() {
+                        Some(wt_id) => ctx
+                            .store
+                            .get_worktree(wt_id)
+                            .map_err(|err| ManagerApiError::from_store(&err))?
+                            .and_then(|wt| wt.branch),
+                        None => None,
+                    };
+                    conversation_to_dto_with_worktree(conversation, worktree_branch)
                 };
                 return Ok(SendSlashCommandResponse {
-                    conversation: conversation_to_dto_with_worktree(conversation, worktree_branch),
+                    conversation: conversation_dto,
                     command_block_id: command_block_id.as_i64(),
                 });
             }
@@ -2130,7 +2431,7 @@ impl ResolvedSendAuthTarget {
 fn resolve_send_auth_target(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     kind: ConversationKind,
     conversation_id: Option<i64>,
     selection: &SelectionOverride,
@@ -2138,19 +2439,16 @@ fn resolve_send_auth_target(
     let loaded = load_allowed_catalog_models(store, harnesses)?;
     let catalog = loaded.as_ref(harnesses);
     validate_selection_override(&catalog, selection)?;
-    ensure_project_exists(store, project_id)?;
+    ensure_scope_exists(store, project_id)?;
 
     let (harness, model, previous) = match conversation_id {
         None => {
-            let cfg = manager_conversation::resolve_initial_config(
-                store, &catalog, project_id, kind, selection,
-            )
-            .map_err(ManagerApiError::from_service)?;
+            let cfg = resolve_scoped_initial_config(store, &catalog, project_id, kind, selection)?;
             (cfg.harness, Some(cfg.model), None)
         }
         Some(raw_cid) => {
             let conv_id = ConversationId::new(raw_cid);
-            drop(load_project_conversation_by_kind(
+            drop(load_scoped_conversation_by_kind(
                 store, project_id, kind, conv_id,
             )?);
             let existing_config = store
@@ -2198,10 +2496,8 @@ fn resolve_send_auth_target(
                 .map_err(ManagerApiError::from_service)?;
                 (session_record.harness, None)
             } else {
-                let cfg = manager_conversation::resolve_initial_config(
-                    store, &catalog, project_id, kind, selection,
-                )
-                .map_err(ManagerApiError::from_service)?;
+                let cfg =
+                    resolve_scoped_initial_config(store, &catalog, project_id, kind, selection)?;
                 (cfg.harness, Some(cfg.model))
             };
             (harness, model, previous)
@@ -2227,7 +2523,7 @@ fn resolve_send_auth_target(
 async fn ensure_conversation_harness_authenticated(
     session: &AuthenticatedSession,
     context: &ServerContext,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     kind: ConversationKind,
     conversation_id: Option<i64>,
     selection: &SelectionOverride,
@@ -2245,14 +2541,14 @@ async fn ensure_conversation_harness_authenticated(
         return Ok(None);
     }
     let harnesses = Arc::clone(&context.harnesses);
-    let pid = project_id.clone();
+    let pid = project_id.cloned();
     let sel = SelectionOverride {
         harness: selection.harness.clone(),
         model: selection.model.clone(),
         reasoning_effort: selection.reasoning_effort,
     };
     let target = run_storage(&context.store, move |store| {
-        resolve_send_auth_target(store, &harnesses, &pid, kind, conversation_id, &sel)
+        resolve_send_auth_target(store, &harnesses, pid.as_ref(), kind, conversation_id, &sel)
     })
     .await?;
     if has_warm_vm && !target.switched_harness_or_provider {
@@ -2289,7 +2585,7 @@ async fn ensure_conversation_harness_authenticated(
 }
 
 struct SendMessageInput<'a> {
-    project_id: &'a ProjectId,
+    project_id: Option<&'a ProjectId>,
     kind: ConversationKind,
     conversation_id: Option<i64>,
     content: &'a str,
@@ -2313,12 +2609,13 @@ fn commit_send_message(
     let loaded = load_allowed_catalog_models(store, harnesses)?;
     let catalog = loaded.as_ref(harnesses);
     validate_selection_override(&catalog, input.selection)?;
-    ensure_project_exists(store, input.project_id)?;
+    ensure_scope_exists(store, input.project_id)?;
 
+    let owner = StagedAttachmentOwner::from_project_id(input.project_id);
     let claimed = attachments
-        .claim_batch(
+        .claim_batch_for_owner(
             StagedAttachmentSurface::for_conversation_kind(input.kind),
-            input.project_id,
+            owner,
             input.attachment_ids,
         )
         .map_err(ManagerApiError::from_attachment_resolve)?;
@@ -2352,13 +2649,11 @@ fn commit_new_conversation_send(
     trimmed: &str,
     claimed: ClaimedBatch,
 ) -> Result<SendManagerMessageResponse, ManagerApiError> {
-    let cfg_block = resolve_initial_config_block(
-        store,
-        catalog,
-        input.project_id,
-        input.kind,
-        input.selection,
-    )?;
+    let Some(project_id) = input.project_id else {
+        return Err(ManagerApiError::ConversationNotFound { id: 0 });
+    };
+    let cfg_block =
+        resolve_initial_config_block(store, catalog, project_id, input.kind, input.selection)?;
     if claimed.is_empty() {
         let batch = [
             cfg_block,
@@ -2369,7 +2664,7 @@ fn commit_new_conversation_send(
             }),
         ];
         let (conversation, ids) = store
-            .create_conversation_with_blocks_for_kind(input.project_id, input.kind, None, &batch)
+            .create_conversation_with_blocks_for_kind(project_id, input.kind, None, &batch)
             .map_err(|err| ManagerApiError::from_store(&err))?;
         let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
         return Ok(SendManagerMessageResponse {
@@ -2380,7 +2675,7 @@ fn commit_new_conversation_send(
     }
 
     let conversation = store
-        .create_conversation_for_kind(input.project_id, input.kind, None)
+        .create_conversation_for_kind(project_id, input.kind, None)
         .map_err(|err| ManagerApiError::from_store(&err))?;
     let workspace_dir = workspace_dir_for(conversation.id);
     let materialized = match claimed.materialize_into_workspace(&workspace_dir) {
@@ -2424,7 +2719,7 @@ fn commit_existing_conversation_send(
     trimmed: &str,
     claimed: ClaimedBatch,
 ) -> Result<SendManagerMessageResponse, ManagerApiError> {
-    drop(load_project_conversation_by_kind(
+    drop(load_scoped_conversation_by_kind(
         store,
         input.project_id,
         input.kind,
@@ -2476,7 +2771,7 @@ pub async fn withdraw_queued_message(
         .map_err(ManagerApiError::Auth)?;
     withdraw_queued_message_for_kind(
         context,
-        pid,
+        Some(pid),
         ConversationKind::Manager,
         ConversationId::new(raw_conv_id),
         BlockId::new(raw_block_id),
@@ -2495,8 +2790,26 @@ pub async fn withdraw_session_queued_message(
         .map_err(ManagerApiError::Auth)?;
     withdraw_queued_message_for_kind(
         context,
-        pid,
+        Some(pid),
         ConversationKind::Coding,
+        ConversationId::new(raw_conv_id),
+        BlockId::new(raw_block_id),
+    )
+    .await
+}
+
+pub async fn withdraw_scratch_queued_message(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path((raw_conv_id, raw_block_id)): Path<(i64, i64)>,
+) -> Result<StatusCode, ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    withdraw_queued_message_for_kind(
+        context,
+        None,
+        ConversationKind::Scratch,
         ConversationId::new(raw_conv_id),
         BlockId::new(raw_block_id),
     )
@@ -2505,7 +2818,7 @@ pub async fn withdraw_session_queued_message(
 
 async fn withdraw_queued_message_for_kind(
     context: Arc<ServerContext>,
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     kind: ConversationKind,
     conv_id: ConversationId,
     target_block_id: BlockId,
@@ -2517,8 +2830,8 @@ async fn withdraw_queued_message_for_kind(
         return Err(ManagerApiError::Conflict);
     };
     let outcome = run_storage(&context.store, move |store| {
-        ensure_project_exists(store, &project_id)?;
-        withdraw_queued_cas(store, &project_id, kind, conv_id, target_block_id)
+        ensure_scope_exists(store, project_id.as_ref())?;
+        withdraw_queued_cas(store, project_id.as_ref(), kind, conv_id, target_block_id)
     })
     .await;
     drop(queued_guard);
@@ -2538,7 +2851,7 @@ pub async fn steer_queued_message(
         .map_err(ManagerApiError::Auth)?;
     steer_queued_message_for_kind(
         context,
-        pid,
+        Some(pid),
         ConversationKind::Manager,
         ConversationId::new(raw_conv_id),
         BlockId::new(raw_block_id),
@@ -2557,8 +2870,26 @@ pub async fn steer_session_queued_message(
         .map_err(ManagerApiError::Auth)?;
     steer_queued_message_for_kind(
         context,
-        pid,
+        Some(pid),
         ConversationKind::Coding,
+        ConversationId::new(raw_conv_id),
+        BlockId::new(raw_block_id),
+    )
+    .await
+}
+
+pub async fn steer_scratch_queued_message(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path((raw_conv_id, raw_block_id)): Path<(i64, i64)>,
+) -> Result<StatusCode, ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    steer_queued_message_for_kind(
+        context,
+        None,
+        ConversationKind::Scratch,
         ConversationId::new(raw_conv_id),
         BlockId::new(raw_block_id),
     )
@@ -2567,7 +2898,7 @@ pub async fn steer_session_queued_message(
 
 async fn steer_queued_message_for_kind(
     context: Arc<ServerContext>,
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     kind: ConversationKind,
     conv_id: ConversationId,
     target_block_id: BlockId,
@@ -2587,7 +2918,7 @@ async fn steer_queued_message_for_kind(
         load_waiting_queued_record(
             store,
             &harnesses,
-            &project_id_for_load,
+            project_id_for_load.as_ref(),
             kind,
             conv_id,
             target_block_id,
@@ -2612,7 +2943,7 @@ async fn steer_queued_message_for_kind(
                 let materialized = run_storage(&context.store, move |store| {
                     materialize_steered_queued_cas(
                         store,
-                        &project_id_for_cas,
+                        project_id_for_cas.as_ref(),
                         kind,
                         conv_id,
                         target_block_id,
@@ -2620,9 +2951,10 @@ async fn steer_queued_message_for_kind(
                 })
                 .await;
                 drop(commit_lease);
-                context
-                    .bus
-                    .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+                context.bus.push(ChangeSignal::scoped(
+                    ChangeTopic::Ledger,
+                    scope_for_project_id(project_id),
+                ));
                 drop(steer_guard);
                 if !context.manager_runner.has_in_flight_turn(conv_id) {
                     context.manager_runner.wake(conv_id);
@@ -2712,7 +3044,7 @@ pub async fn update_settings(
         .map_err(ManagerApiError::Auth)?;
     update_settings_for_kind(
         context,
-        pid,
+        Some(pid),
         ConversationKind::Manager,
         ConversationId::new(raw_conv_id),
         payload,
@@ -2732,8 +3064,27 @@ pub async fn update_session_settings(
         .map_err(ManagerApiError::Auth)?;
     update_settings_for_kind(
         context,
-        pid,
+        Some(pid),
         ConversationKind::Coding,
+        ConversationId::new(raw_conv_id),
+        payload,
+    )
+    .await
+}
+
+pub async fn update_scratch_settings(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path(raw_conv_id): Path<i64>,
+    Json(payload): Json<UpdateManagerSettingsRequest>,
+) -> Result<Json<ManagerConversationSettingsDto>, ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    update_settings_for_kind(
+        context,
+        None,
+        ConversationKind::Scratch,
         ConversationId::new(raw_conv_id),
         payload,
     )
@@ -2742,7 +3093,7 @@ pub async fn update_session_settings(
 
 async fn update_settings_for_kind(
     context: Arc<ServerContext>,
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     kind: ConversationKind,
     conv_id: ConversationId,
     payload: UpdateManagerSettingsRequest,
@@ -2763,8 +3114,9 @@ async fn update_settings_for_kind(
         .map_err(ManagerApiError::InvalidSelection)?;
         ensure_manager_harness_allowed(&harnesses, &loaded.allowed, &validated.harness)?;
         let block = config_block(validated.clone());
-        ensure_project_exists(store, &project_id)?;
-        let conversation = load_project_conversation_by_kind(store, &project_id, kind, conv_id)?;
+        ensure_scope_exists(store, project_id.as_ref())?;
+        let conversation =
+            load_scoped_conversation_by_kind(store, project_id.as_ref(), kind, conv_id)?;
         let ids = store
             .append_blocks(conversation.id, &[block])
             .map_err(|err| ManagerApiError::from_store(&err))?;
@@ -2978,6 +3330,185 @@ pub async fn fork_session_conversation(
     Ok((StatusCode::CREATED, Json(response)))
 }
 
+async fn discard_scratch_dir_on_rollback(
+    scratch_cleanup: &Arc<crate::scratch_cleanup::ScratchCleanup>,
+    dir: std::path::PathBuf,
+    context_label: &'static str,
+) {
+    let cleanup = Arc::clone(scratch_cleanup);
+    if let Err(join_err) = task::spawn_blocking(move || cleanup.discard_stopped_vm_dir(&dir)).await
+    {
+        warn!(%join_err, context = context_label, "scratch folder rollback task failed");
+    }
+}
+
+async fn execute_scratch_fork_tx(
+    context: &ServerContext,
+    conv_id: ConversationId,
+    fork_plan: ParsedForkPlan,
+    selection: SelectionOverride,
+    new_name: String,
+    new_dir_str: String,
+) -> Result<(Conversation, Vec<BlockId>), ManagerApiError> {
+    let harnesses = Arc::clone(&context.harnesses);
+    let store_for_fork = Arc::clone(&context.store);
+    let runner_for_check = Arc::clone(&context.manager_runner);
+    context
+        .manager_runner
+        .with_conversation_stop_lock(conv_id, || async move {
+            if runner_for_check.has_background_work(conv_id) {
+                return Err(ManagerApiError::ConversationBusy {
+                    id: conv_id.as_i64(),
+                });
+            }
+            run_storage(&store_for_fork, move |store| {
+                let loaded = load_allowed_catalog_models(store, &harnesses)?;
+                let catalog = loaded.as_ref(&harnesses);
+                validate_selection_override(&catalog, &selection)?;
+                let parent = load_scoped_conversation_by_kind(
+                    store,
+                    None,
+                    ConversationKind::Scratch,
+                    conv_id,
+                )?;
+                let parent_blocks = store
+                    .list_blocks(parent.id)
+                    .map_err(|err| ManagerApiError::from_store(&err))?;
+                let parent_session = store
+                    .get_manager_session(parent.id)
+                    .map_err(|err| ManagerApiError::from_store(&err))?;
+                let continuation = build_fork_continuation(
+                    &catalog,
+                    parent.id,
+                    &parent_blocks,
+                    parent_session.as_ref().map(|item| &item.harness),
+                    fork_plan,
+                    &selection,
+                )?;
+                store
+                    .fork_scratch_continuation(parent.id, &new_name, &new_dir_str, continuation)
+                    .map_err(|err| ManagerApiError::from_store(&err))
+            })
+            .await
+        })
+        .await
+}
+
+async fn create_fork_scratch_session(
+    scratch_cleanup: &Arc<crate::scratch_cleanup::ScratchCleanup>,
+) -> Result<(beamshift_core::terminal::ScratchSession, String), ManagerApiError> {
+    let new_scratch = task::spawn_blocking(scratch::create_scratch_session)
+        .await
+        .map_err(|_| ManagerApiError::Storage)?
+        .map_err(|err| {
+            error!(
+                error = &err as &dyn Error,
+                "failed to create scratch folder for fork"
+            );
+            ManagerApiError::Storage
+        })?;
+    let Some(new_dir_str) = new_scratch.dir.to_str().map(str::to_owned) else {
+        discard_scratch_dir_on_rollback(scratch_cleanup, new_scratch.dir.clone(), "non_utf8_dir")
+            .await;
+        return Err(ManagerApiError::Storage);
+    };
+    Ok((new_scratch, new_dir_str))
+}
+
+pub async fn fork_scratch_conversation(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path(raw_conv_id): Path<i64>,
+    Json(payload): Json<ForkManagerContinuationRequest>,
+) -> Result<(StatusCode, Json<ForkManagerConversationResponse>), ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    let conv_id = ConversationId::new(raw_conv_id);
+    let fork_plan = parse_fork_request(payload.kind)?;
+    let should_wake = match &fork_plan {
+        ParsedForkPlan::Rerun { .. } | ParsedForkPlan::Edit { .. } => true,
+        ParsedForkPlan::NewThread { content, .. } => content.is_some(),
+    };
+    let selection = SelectionOverride {
+        harness: payload.harness,
+        model: payload.model,
+        reasoning_effort: payload.reasoning_effort,
+    };
+    let (new_scratch, new_dir_str) = create_fork_scratch_session(&context.scratch_cleanup).await?;
+    let (forked, appended_ids) = match execute_scratch_fork_tx(
+        &context,
+        conv_id,
+        fork_plan,
+        selection,
+        new_scratch.name.clone(),
+        new_dir_str,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            discard_scratch_dir_on_rollback(
+                &context.scratch_cleanup,
+                new_scratch.dir.clone(),
+                "fork_db_error",
+            )
+            .await;
+            return Err(err);
+        }
+    };
+    if let Err(err) = context
+        .manager_vms
+        .copy_conversation_attachments(conv_id, forked.id)
+        .await
+    {
+        warn!(
+            source_conversation_id = conv_id.as_i64(),
+            target_conversation_id = forked.id.as_i64(),
+            %err,
+            "failed to copy scratch conversation attachments after fork; rolling back fork"
+        );
+        rollback_failed_fork(
+            &context.store,
+            &context.manager_vms,
+            None,
+            forked.kind,
+            forked.id,
+        )
+        .await;
+        discard_scratch_dir_on_rollback(
+            &context.scratch_cleanup,
+            new_scratch.dir.clone(),
+            "attachment_copy_error",
+        )
+        .await;
+        return Err(ManagerApiError::AttachmentCopyFailed);
+    }
+    context
+        .manager_vms
+        .record_conversation_access_binding(
+            forked.id,
+            session.session.role_id,
+            Some(session.session.link_id),
+        )
+        .await;
+    context.bus.push(ChangeSignal::scoped(
+        ChangeTopic::Ledger,
+        ChangeScope::Scratch,
+    ));
+    if should_wake {
+        context.manager_runner.wake(forked.id);
+    }
+    let scratch_summary = scratch::summarize_scratch_session(&new_scratch);
+    Ok((
+        StatusCode::CREATED,
+        Json(ForkManagerConversationResponse {
+            conversation: conversation_to_dto_with_scratch(forked, None, false, scratch_summary),
+            appended_block_ids: appended_ids.into_iter().map(BlockId::as_i64).collect(),
+        }),
+    ))
+}
+
 struct ForkProjectInput {
     project_id: ProjectId,
     kind: ConversationKind,
@@ -3072,7 +3603,14 @@ async fn fork_project_conversation_with_input(
             %err,
             "failed to copy manager conversation attachments after fork; rolling back fork"
         );
-        rollback_failed_fork(store, manager_vms, &project_id, forked.kind, forked.id).await;
+        rollback_failed_fork(
+            store,
+            manager_vms,
+            Some(&project_id),
+            forked.kind,
+            forked.id,
+        )
+        .await;
         return Err(ManagerApiError::AttachmentCopyFailed);
     }
 
@@ -3102,7 +3640,7 @@ pub async fn stop_conversation(
         .map_err(ManagerApiError::Auth)?;
     stop_conversation_for_kind(
         context,
-        pid,
+        Some(pid),
         ConversationKind::Manager,
         ConversationId::new(raw_conv_id),
     )
@@ -3120,8 +3658,25 @@ pub async fn stop_session_conversation(
         .map_err(ManagerApiError::Auth)?;
     stop_conversation_for_kind(
         context,
-        pid,
+        Some(pid),
         ConversationKind::Coding,
+        ConversationId::new(raw_conv_id),
+    )
+    .await
+}
+
+pub async fn stop_scratch_conversation(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path(raw_conv_id): Path<i64>,
+) -> Result<(StatusCode, Json<StopManagerConversationResponse>), ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    stop_conversation_for_kind(
+        context,
+        None,
+        ConversationKind::Scratch,
         ConversationId::new(raw_conv_id),
     )
     .await
@@ -3129,15 +3684,15 @@ pub async fn stop_session_conversation(
 
 async fn stop_conversation_for_kind(
     context: Arc<ServerContext>,
-    project_id: ProjectId,
+    project_id: Option<ProjectId>,
     kind: ConversationKind,
     conv_id: ConversationId,
 ) -> Result<(StatusCode, Json<StopManagerConversationResponse>), ManagerApiError> {
     let validation_project_id = project_id.clone();
     let validated_conv_id = run_storage(&context.store, move |store| {
-        ensure_project_exists(store, &validation_project_id)?;
+        ensure_scope_exists(store, validation_project_id.as_ref())?;
         let conversation =
-            load_project_conversation_by_kind(store, &validation_project_id, kind, conv_id)?;
+            load_scoped_conversation_by_kind(store, validation_project_id.as_ref(), kind, conv_id)?;
         Ok(conversation.id)
     })
     .await?;
@@ -3148,16 +3703,16 @@ async fn stop_conversation_for_kind(
         .manager_runner
         .stop_turn_and_commit(validated_conv_id, || async move {
             run_storage(&store, move |store| {
-                ensure_project_exists(store, &stop_project_id)?;
-                stop_conversation_cas(store, &stop_project_id, kind, validated_conv_id)
+                ensure_scope_exists(store, stop_project_id.as_ref())?;
+                stop_conversation_cas(store, stop_project_id.as_ref(), kind, validated_conv_id)
             })
             .await
         })
         .await?;
 
-    context.bus.push(ChangeSignal::for_project(
+    context.bus.push(ChangeSignal::scoped(
         ChangeTopic::Ledger,
-        project_id.clone(),
+        scope_for_project_id(project_id.clone()),
     ));
     context.schedule_notify.notify_one();
 
@@ -3165,7 +3720,7 @@ async fn stop_conversation_for_kind(
     let (demoted_messages, demoted_attachments) = restage_demoted_messages(
         &context.manager_attachments,
         StagedAttachmentSurface::for_conversation_kind(kind),
-        &project_id,
+        project_id.as_ref(),
         workspace_dir,
         demoted,
     )
@@ -3248,6 +3803,98 @@ pub async fn delete_session_conversation(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub async fn delete_scratch_conversation(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path(raw_conv_id): Path<i64>,
+) -> Result<StatusCode, ManagerApiError> {
+    session
+        .require_untargeted(Permission::HostScratchUse)
+        .map_err(ManagerApiError::Auth)?;
+    let conv_id = ConversationId::new(raw_conv_id);
+    let scratch_dir = run_storage(&context.store, move |store| {
+        let conversation =
+            load_scoped_conversation_by_kind(store, None, ConversationKind::Scratch, conv_id)?;
+        let scratch = store
+            .get_scratch_session(conversation.id)
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        Ok(scratch.map(|item| item.dir))
+    })
+    .await?;
+
+    let store_for_draft = Arc::clone(&context.store);
+    let store = Arc::clone(&context.store);
+    let manager_vms = Arc::clone(&context.manager_vms);
+    let runner_for_cleanup = Arc::clone(&context.manager_runner);
+    let scratch_cleanup = Arc::clone(&context.scratch_cleanup);
+    let deleted = context
+        .manager_runner
+        .stop_and_commit(conv_id, || async move {
+            if !manager_vms.evict_conversation(conv_id).await {
+                return Err(ManagerApiError::VmEvictionFailed {
+                    id: conv_id.as_i64(),
+                });
+            }
+            let deleted = run_storage(&store, move |store| {
+                store
+                    .delete_scratch_conversation(conv_id)
+                    .map_err(|err| ManagerApiError::from_store(&err))
+            })
+            .await?;
+            if deleted.is_some() {
+                runner_for_cleanup.forget_conversation(conv_id);
+                manager_vms.clear_conversation_access_binding(conv_id).await;
+                if let Err(err) = manager_vms
+                    .remove_conversation_dirs(conv_id, ConversationDirScope::All)
+                    .await
+                {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        %err,
+                        "failed to remove scratch conversation directories after deletion"
+                    );
+                }
+                if let Some(dir) = scratch_dir
+                    && let Err(join_err) =
+                        task::spawn_blocking(move || scratch_cleanup.discard_stopped_vm_dir(&dir))
+                            .await
+                {
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        %join_err,
+                        "scratch folder cleanup task failed after scratch conversation deletion"
+                    );
+                }
+            }
+            Ok::<bool, ManagerApiError>(deleted.is_some())
+        })
+        .await?;
+
+    if !deleted {
+        return Err(ManagerApiError::ConversationNotFound {
+            id: conv_id.as_i64(),
+        });
+    }
+
+    context.bus.push(ChangeSignal::scoped(
+        ChangeTopic::Ledger,
+        ChangeScope::Scratch,
+    ));
+    context.bus.push(ChangeSignal::scoped(
+        ChangeTopic::Tabs,
+        ChangeScope::Scratch,
+    ));
+    delete_conversation_draft_best_effort(
+        &store_for_draft,
+        &context.bus,
+        None,
+        ConversationKind::Scratch,
+        conv_id.as_i64(),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn delete_project_conversation_for_kind(
     store: &Arc<SqliteStore>,
     manager_runner: &Arc<ManagerRunner>,
@@ -3323,7 +3970,7 @@ async fn delete_project_conversation_for_kind(
     delete_conversation_draft_best_effort(
         &store_for_draft,
         bus,
-        &bus_project_id,
+        Some(&bus_project_id),
         kind,
         validated_conv_id.as_i64(),
     )
@@ -3333,7 +3980,7 @@ async fn delete_project_conversation_for_kind(
 
 #[derive(Clone, Copy)]
 struct ClearSentDraftTarget<'a> {
-    project_id: &'a ProjectId,
+    project_id: Option<&'a ProjectId>,
     kind: ConversationKind,
     conversation_id: i64,
     clear_new_slot: bool,
@@ -3350,23 +3997,20 @@ async fn clear_sent_conversation_draft_best_effort(
     let scope_kind = match params.kind {
         ConversationKind::Manager => DraftScopeKind::ManagerChat,
         ConversationKind::Coding => DraftScopeKind::CodingChat,
+        ConversationKind::Scratch => DraftScopeKind::ScratchChat,
         ConversationKind::Subagent => return,
+    };
+    let make_key = |target_id: String| match params.project_id {
+        Some(project_id) => DraftKey::new(project_id.clone(), scope_kind, target_id),
+        None => DraftKey::scratch(target_id),
     };
     let mut keys = Vec::new();
     if let Some(explicit_target) = params.draft_target_id {
-        keys.push(DraftKey::new(
-            params.project_id.clone(),
-            scope_kind,
-            explicit_target,
-        ));
+        keys.push(make_key(explicit_target.to_owned()));
     } else {
-        keys.push(DraftKey::new(
-            params.project_id.clone(),
-            scope_kind,
-            params.conversation_id.to_string(),
-        ));
+        keys.push(make_key(params.conversation_id.to_string()));
         if params.clear_new_slot {
-            keys.push(DraftKey::new(params.project_id.clone(), scope_kind, "new"));
+            keys.push(make_key(String::from("new")));
         }
     }
     let store = Arc::clone(store);
@@ -3387,17 +4031,25 @@ async fn clear_sent_conversation_draft_best_effort(
     .await;
     match outcome {
         Ok(Ok(true)) => {
-            bus.push(ChangeSignal::for_project(
+            bus.push(ChangeSignal::scoped(
                 scope_kind.change_topic(),
-                params.project_id.clone(),
+                scope_for_project_id(params.project_id.cloned()),
             ));
         }
         Ok(Ok(false)) => {}
         Ok(Err(err)) => {
-            warn!(%err, project_id = params.project_id.as_str(), "failed to clear conversation draft");
+            warn!(
+                %err,
+                project_id = params.project_id.map(ProjectId::as_str),
+                "failed to clear conversation draft"
+            );
         }
         Err(err) => {
-            warn!(%err, project_id = params.project_id.as_str(), "conversation draft clear task failed");
+            warn!(
+                %err,
+                project_id = params.project_id.map(ProjectId::as_str),
+                "conversation draft clear task failed"
+            );
         }
     }
 }
@@ -3405,31 +4057,43 @@ async fn clear_sent_conversation_draft_best_effort(
 async fn delete_conversation_draft_best_effort(
     store: &Arc<SqliteStore>,
     bus: &ChangeHub,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     kind: ConversationKind,
     conversation_id: i64,
 ) {
     let scope_kind = match kind {
         ConversationKind::Manager => DraftScopeKind::ManagerChat,
         ConversationKind::Coding => DraftScopeKind::CodingChat,
+        ConversationKind::Scratch => DraftScopeKind::ScratchChat,
         ConversationKind::Subagent => return,
     };
-    let key = DraftKey::new(project_id.clone(), scope_kind, conversation_id.to_string());
+    let key = match project_id {
+        Some(pid) => DraftKey::new(pid.clone(), scope_kind, conversation_id.to_string()),
+        None => DraftKey::scratch(conversation_id.to_string()),
+    };
     let store = Arc::clone(store);
     let outcome = task::spawn_blocking(move || store.delete_draft(&key)).await;
     match outcome {
         Ok(Ok(true)) => {
-            bus.push(ChangeSignal::for_project(
+            bus.push(ChangeSignal::scoped(
                 scope_kind.change_topic(),
-                project_id.clone(),
+                scope_for_project_id(project_id.cloned()),
             ));
         }
         Ok(Ok(false)) => {}
         Ok(Err(err)) => {
-            warn!(%err, project_id = project_id.as_str(), "failed to delete conversation draft");
+            warn!(
+                %err,
+                project_id = project_id.map(ProjectId::as_str),
+                "failed to delete conversation draft"
+            );
         }
         Err(err) => {
-            warn!(%err, project_id = project_id.as_str(), "conversation draft delete task failed");
+            warn!(
+                %err,
+                project_id = project_id.map(ProjectId::as_str),
+                "conversation draft delete task failed"
+            );
         }
     }
 }
@@ -3694,9 +4358,9 @@ fn prepare_direct_steer(
     let loaded = load_allowed_catalog_models(store, harnesses)?;
     let catalog = loaded.as_ref(harnesses);
     validate_selection_override(&catalog, input.selection)?;
-    ensure_project_exists(store, input.project_id)?;
+    ensure_scope_exists(store, input.project_id)?;
     let conversation =
-        load_project_conversation_by_kind(store, input.project_id, input.kind, input.conv_id)?;
+        load_scoped_conversation_by_kind(store, input.project_id, input.kind, input.conv_id)?;
     let blocks = store
         .list_blocks(input.conv_id)
         .map_err(|err| ManagerApiError::from_store(&err))?;
@@ -3758,10 +4422,11 @@ fn prepare_direct_steer(
         }
         return Err(ManagerApiError::TurnStarting);
     }
+    let owner = StagedAttachmentOwner::from_project_id(input.project_id);
     let claimed = attachments
-        .claim_batch(
+        .claim_batch_for_owner(
             StagedAttachmentSurface::for_conversation_kind(input.kind),
-            input.project_id,
+            owner,
             input.attachment_ids,
         )
         .map_err(ManagerApiError::from_attachment_resolve)?;
@@ -3778,15 +4443,15 @@ fn prepare_direct_steer(
 fn load_waiting_queued_record(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     kind: ConversationKind,
     conv_id: ConversationId,
     target_block_id: BlockId,
 ) -> Result<QueuedRecord, ManagerApiError> {
     let loaded = load_allowed_catalog_models(store, harnesses)?;
     let catalog = loaded.as_ref(harnesses);
-    ensure_project_exists(store, project_id)?;
-    let conversation = load_project_conversation_by_kind(store, project_id, kind, conv_id)?;
+    ensure_scope_exists(store, project_id)?;
+    let conversation = load_scoped_conversation_by_kind(store, project_id, kind, conv_id)?;
     let blocks = store
         .list_blocks(conv_id)
         .map_err(|err| ManagerApiError::from_store(&err))?;
@@ -3827,7 +4492,7 @@ fn load_waiting_queued_record(
 
 fn materialize_steered_queued_cas(
     store: &SqliteStore,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     kind: ConversationKind,
     conv_id: ConversationId,
     target_block_id: BlockId,
@@ -3867,7 +4532,7 @@ fn append_or_queue_user_message(
     let kind = input.kind;
     let selection = input.selection;
     for _ in 0..MAX_CAS_ATTEMPTS {
-        let conversation = load_project_conversation_by_kind(store, project_id, kind, conv_id)?;
+        let conversation = load_scoped_conversation_by_kind(store, project_id, kind, conv_id)?;
         let blocks = store
             .list_blocks(conv_id)
             .map_err(|err| ManagerApiError::from_store(&err))?;
@@ -3941,7 +4606,7 @@ fn append_or_queue_user_message(
 
 fn run_conversation_cas<T, F>(
     store: &SqliteStore,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     kind: ConversationKind,
     conv_id: ConversationId,
     mut build: F,
@@ -3950,7 +4615,7 @@ where
     F: FnMut(&Conversation, &[Block]) -> Result<(ObservedState, Vec<NewBlock>, T), ManagerApiError>,
 {
     for _ in 0..MAX_CAS_ATTEMPTS {
-        let conversation = load_project_conversation_by_kind(store, project_id, kind, conv_id)?;
+        let conversation = load_scoped_conversation_by_kind(store, project_id, kind, conv_id)?;
         let blocks = store
             .list_blocks(conv_id)
             .map_err(|err| ManagerApiError::from_store(&err))?;
@@ -3973,7 +4638,7 @@ where
 
 fn withdraw_queued_cas(
     store: &SqliteStore,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     kind: ConversationKind,
     conv_id: ConversationId,
     target_block_id: BlockId,
@@ -3998,7 +4663,7 @@ fn withdraw_queued_cas(
 
 fn stop_conversation_cas(
     store: &SqliteStore,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     kind: ConversationKind,
     conv_id: ConversationId,
 ) -> Result<Vec<DemotedQueuedMessage>, ManagerApiError> {
@@ -4006,6 +4671,37 @@ fn stop_conversation_cas(
         let (batch, demoted) = queued_state(conversation, blocks).stop_batch();
         Ok((observed_state(conversation, blocks), batch, demoted))
     })
+}
+
+fn scope_for_project_id(project_id: Option<ProjectId>) -> ChangeScope {
+    project_id.map_or(ChangeScope::Scratch, ChangeScope::Project)
+}
+
+fn resolve_scoped_initial_config(
+    store: &SqliteStore,
+    catalog: &AllowedCatalog<'_>,
+    project_id: Option<&ProjectId>,
+    kind: ConversationKind,
+    selection: &SelectionOverride,
+) -> Result<ConversationConfig, ManagerApiError> {
+    match project_id {
+        Some(pid) => {
+            manager_conversation::resolve_initial_config(store, catalog, pid, kind, selection)
+                .map_err(ManagerApiError::from_service)
+        }
+        None => manager_conversation::resolve_initial_scratch_config(store, catalog, selection)
+            .map_err(ManagerApiError::from_service),
+    }
+}
+
+pub(crate) fn ensure_scope_exists(
+    store: &SqliteStore,
+    project_id: Option<&ProjectId>,
+) -> Result<(), ManagerApiError> {
+    match project_id {
+        Some(pid) => ensure_project_exists(store, pid),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn ensure_project_exists(
@@ -4030,10 +4726,19 @@ pub(crate) fn load_project_conversation_by_kind(
     kind: ConversationKind,
     conv_id: ConversationId,
 ) -> Result<Conversation, ManagerApiError> {
+    load_scoped_conversation_by_kind(store, Some(project_id), kind, conv_id)
+}
+
+pub(crate) fn load_scoped_conversation_by_kind(
+    store: &SqliteStore,
+    project_id: Option<&ProjectId>,
+    kind: ConversationKind,
+    conv_id: ConversationId,
+) -> Result<Conversation, ManagerApiError> {
     let conversation = store
         .get_conversation(conv_id)
         .map_err(|err| ManagerApiError::from_store(&err))?
-        .filter(|conv| conv.project_id == *project_id && conv.kind == kind)
+        .filter(|conv| conv.project_id.as_ref() == project_id && conv.kind == kind)
         .ok_or(ManagerApiError::ConversationNotFound {
             id: conv_id.as_i64(),
         })?;
@@ -4461,7 +5166,7 @@ mod send_message_attachment_tests {
                 &self.attachments,
                 |cid| self.workspace_dir(cid),
                 &SendMessageInput {
-                    project_id: &self.project_id,
+                    project_id: Some(&self.project_id),
                     kind: ConversationKind::Manager,
                     conversation_id,
                     content,
@@ -4693,7 +5398,7 @@ mod send_message_attachment_tests {
             &env.attachments,
             |cid| env.workspace_dir(cid),
             &SendMessageInput {
-                project_id: &env.project_id,
+                project_id: Some(&env.project_id),
                 kind: ConversationKind::Manager,
                 conversation_id: None,
                 content: "Check this spec",
@@ -4745,7 +5450,7 @@ mod send_message_attachment_tests {
             &env.attachments,
             |cid| env.workspace_dir(cid),
             &SendMessageInput {
-                project_id: &env.project_id,
+                project_id: Some(&env.project_id),
                 kind: ConversationKind::Manager,
                 conversation_id: None,
                 content: "first turn",
@@ -4763,7 +5468,7 @@ mod send_message_attachment_tests {
                 &env.attachments,
                 |cid| env.workspace_dir(cid),
                 &SendMessageInput {
-                    project_id: &env.project_id,
+                    project_id: Some(&env.project_id),
                     kind: ConversationKind::Manager,
                     conversation_id: Some(created.conversation_id),
                     content: &format!("queued {idx}"),
@@ -4794,7 +5499,7 @@ mod send_message_attachment_tests {
             &env.attachments,
             |cid| env.workspace_dir(cid),
             &SendMessageInput {
-                project_id: &env.project_id,
+                project_id: Some(&env.project_id),
                 kind: ConversationKind::Manager,
                 conversation_id: Some(created.conversation_id),
                 content: "one too many",
@@ -4818,7 +5523,7 @@ mod send_message_attachment_tests {
             &env.attachments,
             |cid| env.workspace_dir(cid),
             &SendMessageInput {
-                project_id: &env.project_id,
+                project_id: Some(&env.project_id),
                 kind: ConversationKind::Manager,
                 conversation_id: None,
                 content: "retry on fresh conversation",
@@ -4905,7 +5610,7 @@ mod send_message_attachment_tests {
                             .join(format!("conv-{}", cid.as_i64()))
                     },
                     &SendMessageInput {
-                        project_id: &project_id,
+                        project_id: Some(&project_id),
                         kind: ConversationKind::Manager,
                         conversation_id: None,
                         content: label,
@@ -5025,7 +5730,7 @@ mod send_message_attachment_tests {
             &env.attachments,
             |cid| env.workspace_dir(cid),
             &DirectSteerInput {
-                project_id: &env.project_id,
+                project_id: Some(&env.project_id),
                 kind: ConversationKind::Manager,
                 conv_id,
                 delivery_mode: beamshift_contracts::MessageDeliveryMode::Steer,
@@ -5048,7 +5753,7 @@ mod send_message_attachment_tests {
             &env.attachments,
             |cid| env.workspace_dir(cid),
             &DirectSteerInput {
-                project_id: &env.project_id,
+                project_id: Some(&env.project_id),
                 kind: ConversationKind::Manager,
                 conv_id,
                 delivery_mode: beamshift_contracts::MessageDeliveryMode::Steer,
@@ -5072,7 +5777,7 @@ mod send_message_attachment_tests {
             &env.attachments,
             |cid| env.workspace_dir(cid),
             &DirectSteerInput {
-                project_id: &env.project_id,
+                project_id: Some(&env.project_id),
                 kind: ConversationKind::Manager,
                 conv_id,
                 delivery_mode: beamshift_contracts::MessageDeliveryMode::Steer,
@@ -5117,7 +5822,7 @@ mod send_message_attachment_tests {
             &env.attachments,
             |cid| env.workspace_dir(cid),
             &DirectSteerInput {
-                project_id: &env.project_id,
+                project_id: Some(&env.project_id),
                 kind: ConversationKind::Manager,
                 conv_id,
                 delivery_mode: beamshift_contracts::MessageDeliveryMode::Steer,
@@ -5154,7 +5859,7 @@ mod send_message_attachment_tests {
         let waiting = load_waiting_queued_record(
             &env.store,
             &env.harnesses,
-            &env.project_id,
+            Some(&env.project_id),
             ConversationKind::Manager,
             conv_id,
             first_queued_id,
@@ -5164,7 +5869,7 @@ mod send_message_attachment_tests {
 
         materialize_steered_queued_cas(
             &env.store,
-            &env.project_id,
+            Some(&env.project_id),
             ConversationKind::Manager,
             conv_id,
             first_queued_id,
@@ -5173,7 +5878,7 @@ mod send_message_attachment_tests {
 
         let duplicate_err = materialize_steered_queued_cas(
             &env.store,
-            &env.project_id,
+            Some(&env.project_id),
             ConversationKind::Manager,
             conv_id,
             first_queued_id,
@@ -5254,7 +5959,7 @@ pub(super) mod delete_conversation_tests {
             manager_runner,
             manager_vms,
             harnesses,
-            project_id,
+            Some(project_id),
             ConversationKind::Manager,
             requested_conversation_id,
         )
@@ -6058,7 +6763,7 @@ mod create_conversation_tests {
 
         let conv_id = ConversationId::new(created.id);
         let initial_blocks = fixture.store.list_blocks(conv_id)?;
-        assert_eq!(created.project_id, project_id.as_str());
+        assert_eq!(created.project_id.as_deref(), Some(project_id.as_str()));
         assert_eq!(initial_blocks.len(), 1);
         assert_eq!(
             created.last_processed_block_id,
@@ -6084,7 +6789,7 @@ mod create_conversation_tests {
             &attachments,
             |cid| fixture.pool.workspace_dir(cid),
             &SendMessageInput {
-                project_id: &project_id,
+                project_id: Some(&project_id),
                 kind: ConversationKind::Manager,
                 conversation_id: Some(created.id),
                 content: "first user message",
@@ -6170,7 +6875,7 @@ mod create_conversation_tests {
             &attachments,
             |cid| fixture.pool.workspace_dir(cid),
             &SendMessageInput {
-                project_id: &project_id,
+                project_id: Some(&project_id),
                 kind: ConversationKind::Manager,
                 conversation_id: Some(created.id),
                 content: "hello empty chat",
@@ -11045,7 +11750,7 @@ mod session_routes_tests {
             &attachments,
             |cid| fx.manager_runner.manager_vms().workspace_dir(cid),
             &super::DirectSteerInput {
-                project_id,
+                project_id: Some(project_id),
                 kind: beamshift_core::ledger::ConversationKind::Manager,
                 conv_id,
                 delivery_mode,

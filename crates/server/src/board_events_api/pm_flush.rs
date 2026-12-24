@@ -26,14 +26,15 @@ pub(crate) enum FlushOutcome {
 }
 
 #[must_use]
-pub(crate) fn build_pm_principal(conv: &Conversation) -> McpPrincipal {
-    McpPrincipal::for_role(
+pub(crate) fn build_pm_principal(conv: &Conversation) -> Option<McpPrincipal> {
+    let project_id = conv.project_id.as_ref()?;
+    Some(McpPrincipal::for_role(
         format!("pm-notify-{}", conv.id.as_i64()),
         McpSubject::ManagerConversation(conv.id),
-        conv.project_id.clone(),
+        project_id.clone(),
         McpRole::ProjectManager,
         String::from("Project Manager"),
-    )
+    ))
 }
 
 #[must_use]
@@ -264,7 +265,9 @@ pub(crate) fn flush_board_notifications_for_conversation(
         );
     }
 
-    let principal = build_pm_principal(conv);
+    let Some(principal) = build_pm_principal(conv) else {
+        return Ok(FlushOutcome::None);
+    };
     let page = query_board_changes_page(
         store,
         &ChangesQuery {

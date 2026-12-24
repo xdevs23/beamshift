@@ -324,7 +324,7 @@ pub async fn delete_milestone(
         let deleted_drafts = if deleted {
             let targets = vec![format!("milestone:{id}")];
             match store.delete_drafts_matching(
-                &pid_for_delete,
+                Some(&pid_for_delete),
                 DraftScopeKind::BoardTask,
                 &targets,
                 &[],
@@ -589,7 +589,7 @@ fn cleanup_deleted_task_drafts(
         comment_prefixes.push(format!("task:{tid}:reply:"));
     }
     let deleted_task_drafts = match store.delete_drafts_matching(
-        project_id,
+        Some(project_id),
         DraftScopeKind::BoardTask,
         &task_targets,
         &[],
@@ -605,7 +605,7 @@ fn cleanup_deleted_task_drafts(
         }
     };
     let deleted_comment_drafts = match store.delete_drafts_matching(
-        project_id,
+        Some(project_id),
         DraftScopeKind::BoardComment,
         &comment_targets,
         &comment_prefixes,

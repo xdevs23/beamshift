@@ -80,10 +80,18 @@ impl AgentdTitleDeriver {
             return Err(TitleDeriveError::VmNotWarm);
         }
         self.ensure_cold_boot_harness_auth(request, cancel).await?;
-        let launch_mode = self.load_launch_mode(conv_id, &request.project_id).await?;
+        let launch_mode = self
+            .load_launch_mode(conv_id, request.project_id.as_ref())
+            .await?;
         let lease = self
             .manager_vms
-            .acquire_vm(conv_id, &request.project_id, &launch_mode, cancel, None)
+            .acquire_vm(
+                conv_id,
+                request.project_id.as_ref(),
+                &launch_mode,
+                cancel,
+                None,
+            )
             .await
             .map_err(TitleDeriveError::VmLease)?;
         let guard = VmBusyGuard::new(
@@ -149,22 +157,27 @@ impl AgentdTitleDeriver {
     async fn load_launch_mode(
         &self,
         conv_id: ConversationId,
-        project_id: &ProjectId,
+        project_id: Option<&ProjectId>,
     ) -> Result<VmLaunchMode, TitleDeriveError> {
         let store = Arc::clone(&self.store);
-        let project_id = project_id.clone();
+        let project_id = project_id.cloned();
         task::spawn_blocking(move || {
-            let project = store
-                .get_project(&project_id)
-                .map_err(TitleDeriveError::Store)?
-                .ok_or(TitleDeriveError::ProjectNotFound)?;
+            let project = match project_id.as_ref() {
+                Some(project_id) => Some(
+                    store
+                        .get_project(project_id)
+                        .map_err(TitleDeriveError::Store)?
+                        .ok_or(TitleDeriveError::ProjectNotFound)?,
+                ),
+                None => None,
+            };
             let conversation = store
                 .get_conversation(conv_id)
                 .map_err(TitleDeriveError::Store)?
                 .ok_or(TitleDeriveError::ConversationNotFound)?;
             resolve_vm_launch_mode(
                 &store,
-                &project,
+                project.as_ref(),
                 conv_id,
                 conversation.kind,
                 conversation.worktree_id.as_ref(),

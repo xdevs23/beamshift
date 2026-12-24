@@ -66,7 +66,8 @@ impl DictatePhase {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DictationResumeIntent {
-    pub project_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub scope_kind: DraftScopeKindWire,
     pub target_id: String,
     pub created_at_ms: u64,
@@ -331,11 +332,19 @@ pub fn build_dictate_ws_path(
     base_revision: Option<i64>,
 ) -> Option<String> {
     let scope = target.scope_kind.as_str()?;
-    let encoded_project = utf8_percent_encode(&target.project_id, NON_ALPHANUMERIC);
     let encoded_target = utf8_percent_encode(&target.target_id, NON_ALPHANUMERIC);
-    let mut path = format!(
-        "/ws/manager/dictate?project_id={encoded_project}&scope_kind={scope}&target_id={encoded_target}"
-    );
+    let mut path = match target.project_id.as_deref() {
+        Some(project_id) => {
+            let encoded_project = utf8_percent_encode(project_id, NON_ALPHANUMERIC);
+            format!(
+                "/ws/manager/dictate?project_id={encoded_project}&scope_kind={scope}&target_id={encoded_target}"
+            )
+        }
+        None if target.scope_kind == DraftScopeKindWire::ScratchChat => {
+            format!("/ws/manager/dictate?scope_kind={scope}&target_id={encoded_target}")
+        }
+        None => return None,
+    };
     if let Some(offset) = insert_offset {
         path.push_str("&insert_offset=");
         path.push_str(&offset.to_string());
@@ -1590,6 +1599,11 @@ mod tests {
             Some(
                 "/ws/manager/dictate?project_id=proj%201&scope_kind=coding_chat&target_id=task%3Anew&insert_offset=7&base_revision=3"
             )
+        );
+        let scratch_target = DraftSyncTarget::for_scratch_chat(Some(9));
+        assert_eq!(
+            build_dictate_ws_path(&scratch_target, None, Some(1)).as_deref(),
+            Some("/ws/manager/dictate?scope_kind=scratch_chat&target_id=9&base_revision=1")
         );
 
         let mut sync = DraftSyncMachine::new();

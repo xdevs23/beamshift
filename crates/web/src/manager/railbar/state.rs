@@ -10,6 +10,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{Element, EventTarget, HtmlElement, KeyboardEvent};
 
+use crate::chat_role::ChatScope;
 use crate::client_state::ManagerRailMode;
 use crate::dom_events::has_open_modal_dialog;
 use crate::manager::composer::ComposerPopover;
@@ -97,14 +98,14 @@ fn is_editable_target(target: Option<EventTarget>) -> bool {
         .is_some_and(HtmlElement::is_content_editable)
 }
 
-pub(super) fn hidden_ids_for_project(
-    project_id: &str,
+pub(super) fn hidden_ids_for_scope(
+    scope: Option<&ChatScope>,
     pending: Option<&PendingDelete>,
     deleting_ids: &HashSet<i64>,
 ) -> HashSet<i64> {
     let mut hidden = deleting_ids.clone();
-    if let Some(item) = pending
-        && item.project_id == project_id
+    if let (Some(active_scope), Some(item)) = (scope, pending)
+        && item.scope == *active_scope
     {
         hidden.extend([item.conversation_id]);
     }
@@ -207,10 +208,10 @@ impl RailbarState {
     }
 
     fn wire_effects(self, ctx: RailbarCtx) {
-        let project_reset = Effect::new(move |prev_pid: Option<String>| {
-            let pid = ctx.project_id.get();
-            if let Some(prev) = prev_pid
-                && prev != pid
+        let project_reset = Effect::new(move |prev_scope: Option<Option<ChatScope>>| {
+            let scope = ctx.scope.get();
+            if let Some(prev) = prev_scope
+                && prev != scope
             {
                 self.delete_flow.commit_pending();
                 self.delete_flow.clear_confirm_without_focus();
@@ -221,25 +222,25 @@ impl RailbarState {
                 self.search_query.set(String::new());
                 self.filter_mode.set(FilterMode::All);
                 self.unread_tracker
-                    .update_value(|tracker| tracker.reset_for_project(&pid));
+                    .update_value(|tracker| tracker.reset_for_scope(scope.as_ref()));
                 self.unread_ids.set(HashSet::new());
             }
-            pid
+            scope
         });
 
         let sync_unread = Effect::new(move |_| {
-            let pid = ctx.project_id.get();
+            let scope = ctx.scope.get();
             let active_id = ctx
                 .active_conversation
                 .with(|conv| conv.as_ref().map(|item| item.id));
-            let hidden = hidden_ids_for_project(
-                &pid,
+            let hidden = hidden_ids_for_scope(
+                scope.as_ref(),
                 self.delete_flow.pending_delete.get().as_ref(),
                 &ctx.deleting_conversation_ids.get(),
             );
             ctx.conversations.with(|convs| {
                 update_unread_and_republish(self.unread_tracker, self.unread_ids, |tracker| {
-                    tracker.observe_snapshot(&pid, convs, active_id, &hidden)
+                    tracker.observe_snapshot(scope.as_ref(), convs, active_id, &hidden)
                 });
             });
             self.calendar_bounds.set(current_local_calendar_bounds());
@@ -332,7 +333,7 @@ fn attach_railbar_shortcuts(state: RailbarState, ctx: RailbarCtx) -> Option<Shor
         }
         let overlays = ctx.overlays();
         let has_higher_surface = ctx
-            .schedules
+            .schedules()
             .is_some_and(|schedules| schedules.open.get_untracked())
             || ctx
                 .session_controls()

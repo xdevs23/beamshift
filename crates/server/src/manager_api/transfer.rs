@@ -32,6 +32,7 @@ use crate::manager_records::conversation_to_dto;
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::{ConversationDirScope, ManagerVmPool};
 use crate::routes::ServerContext;
+use crate::staged_attachment_store::StagedAttachmentOwner;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConversationTransferMode {
@@ -211,7 +212,7 @@ async fn move_project_conversation_runtime(
     let (demoted_messages, demoted_attachments) = restage_demoted_messages(
         runtime.manager_attachments,
         StagedAttachmentSurface::for_conversation_kind(moved.conversation.kind),
-        &target_project_id,
+        Some(&target_project_id),
         workspace_dir,
         moved.demoted_messages,
     )
@@ -293,7 +294,7 @@ async fn fork_project_conversation_runtime(
         rollback_failed_fork(
             runtime.store,
             runtime.manager_vms,
-            &target_project_id,
+            Some(&target_project_id),
             forked.kind,
             forked.id,
         )
@@ -316,7 +317,7 @@ async fn fork_project_conversation_runtime(
 pub(crate) async fn rollback_failed_fork(
     store: &Arc<SqliteStore>,
     manager_vms: &Arc<ManagerVmPool>,
-    target_project_id: &ProjectId,
+    target_project_id: Option<&ProjectId>,
     kind: ConversationKind,
     forked_id: ConversationId,
 ) {
@@ -330,10 +331,15 @@ pub(crate) async fn rollback_failed_fork(
             "failed to remove partial workspace directory while rolling back failed fork"
         );
     }
-    let project_id = target_project_id.clone();
+    let project_id = target_project_id.cloned();
     if let Err(err) = run_storage(store, move |store| {
-        store
-            .delete_conversation_by_kind(&project_id, kind, forked_id)
+        let deleted = match project_id.as_ref() {
+            Some(pid) => store.delete_conversation_by_kind(pid, kind, forked_id),
+            None => store
+                .delete_scratch_conversation(forked_id)
+                .map(|removed| removed.is_some()),
+        };
+        deleted
             .map(|_| ())
             .map_err(|store_err| ManagerApiError::from_store(&store_err))
     })
@@ -350,7 +356,7 @@ pub(crate) async fn rollback_failed_fork(
 pub(super) async fn restage_demoted_messages(
     manager_attachments: &Arc<ManagerAttachmentStore>,
     surface: StagedAttachmentSurface,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     workspace_dir: PathBuf,
     demoted: Vec<DemotedQueuedMessage>,
 ) -> (Vec<String>, Vec<ManagerAttachmentUploadResponse>) {
@@ -366,11 +372,13 @@ pub(super) async fn restage_demoted_messages(
         return (texts, Vec::new());
     }
     let attachments = Arc::clone(manager_attachments);
-    let pid = project_id.clone();
+    let pid = project_id.cloned();
     let restaged = match task::spawn_blocking(move || {
+        let owner = StagedAttachmentOwner::from_project_id(pid.as_ref());
         let mut out = Vec::with_capacity(to_restage.len());
         for att in &to_restage {
-            match attachments.restage_from_workspace(surface, &pid, &workspace_dir, att) {
+            match attachments.restage_from_workspace_for_owner(surface, owner, &workspace_dir, att)
+            {
                 Ok(staged) => out.push(ManagerAttachmentUploadResponse {
                     id: staged.id,
                     name: staged.name,
@@ -378,7 +386,7 @@ pub(super) async fn restage_demoted_messages(
                 }),
                 Err(err) => {
                     warn!(
-                        project_id = pid.as_str(),
+                        project_id = pid.as_ref().map(ProjectId::as_str),
                         storage_name = %att.storage_name,
                         %err,
                         "failed to restage demoted queued attachment back to composer"

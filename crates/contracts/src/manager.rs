@@ -5,10 +5,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::DraftKindWire;
 use crate::attachments::AttachmentBlockDto;
 use crate::harness::HarnessId;
 use crate::terminal_import::ImportedSessionOriginDto;
+use crate::{DraftKindWire, ScratchSummary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -620,7 +620,10 @@ pub struct RegenerateManagerTitleResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerConversationDto {
     pub id: i64,
-    pub project_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<ScratchSummary>,
     pub parent_id: Option<i64>,
     pub inherited_block_count: i64,
     pub last_processed_block_id: i64,
@@ -1488,7 +1491,8 @@ mod tests {
         let resp = SendSlashCommandResponse {
             conversation: ManagerConversationDto {
                 id: 9,
-                project_id: String::from("proj-1"),
+                project_id: Some(String::from("proj-1")),
+                scratch: None,
                 parent_id: None,
                 inherited_block_count: 0,
                 last_processed_block_id: 0,

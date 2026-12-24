@@ -28,7 +28,7 @@ pub(super) fn resolve_incremental_tail_target(
         return None;
     }
     let resp = snapshot_for_active_target(
-        &context.project_id,
+        Some(&context.scope),
         context.target,
         context.epoch,
         snapshot,
@@ -188,7 +188,8 @@ mod tests {
     fn conv(id: i64) -> ManagerConversationDto {
         ManagerConversationDto {
             id,
-            project_id: String::from("proj-1"),
+            project_id: Some(String::from("proj-1")),
+            scratch: None,
             parent_id: None,
             inherited_block_count: 0,
             last_processed_block_id: 0,
@@ -393,8 +394,11 @@ mod tests {
             &mut snapshot,
             reset_tail.clone()
         ));
-        let ctx =
-            ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Selected(10), 0);
+        let ctx = ConversationLoadContext::new(
+            crate::chat_role::ChatScope::Project(String::from("proj-1")),
+            ThreadTarget::Selected(10),
+            0,
+        );
         assert!(tail_requires_full_reload(&ctx, 10, &reset_tail));
 
         let wrong_conv_tail = empty_tail(20);
@@ -403,8 +407,11 @@ mod tests {
             wrong_conv_tail
         ));
 
-        let latest_ctx =
-            ConversationLoadContext::new(String::from("proj-1"), ThreadTarget::Latest, 0);
+        let latest_ctx = ConversationLoadContext::new(
+            crate::chat_role::ChatScope::Project(String::from("proj-1")),
+            ThreadTarget::Latest,
+            0,
+        );
         let mut newer_conv_tail = empty_tail(10);
         newer_conv_tail.conversations = vec![conv(10), conv(11)];
         assert!(tail_requires_full_reload(&latest_ctx, 10, &newer_conv_tail));

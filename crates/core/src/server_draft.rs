@@ -25,6 +25,7 @@ pub const MAX_DRAFT_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub enum DraftScopeKind {
     ManagerChat,
     CodingChat,
+    ScratchChat,
     BoardTask,
     BoardComment,
 }
@@ -35,6 +36,7 @@ impl DraftScopeKind {
         match self {
             Self::ManagerChat => "manager_chat",
             Self::CodingChat => "coding_chat",
+            Self::ScratchChat => "scratch_chat",
             Self::BoardTask => "board_task",
             Self::BoardComment => "board_comment",
         }
@@ -44,7 +46,7 @@ impl DraftScopeKind {
     pub const fn change_topic(self) -> ChangeTopic {
         match self {
             Self::ManagerChat => ChangeTopic::ManagerDrafts,
-            Self::CodingChat => ChangeTopic::CodingDrafts,
+            Self::CodingChat | Self::ScratchChat => ChangeTopic::CodingDrafts,
             Self::BoardTask | Self::BoardComment => ChangeTopic::BoardDrafts,
         }
     }
@@ -76,6 +78,7 @@ impl FromStr for DraftScopeKind {
         match raw {
             "manager_chat" => Ok(Self::ManagerChat),
             "coding_chat" => Ok(Self::CodingChat),
+            "scratch_chat" => Ok(Self::ScratchChat),
             "board_task" => Ok(Self::BoardTask),
             "board_comment" => Ok(Self::BoardComment),
             _ => Err(UnknownDraftScopeKind {
@@ -96,7 +99,7 @@ pub fn is_valid_draft_target_id(target_id: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DraftKey {
-    pub project_id: ProjectId,
+    pub project_id: Option<ProjectId>,
     pub scope_kind: DraftScopeKind,
     pub target_id: String,
 }
@@ -109,8 +112,17 @@ impl DraftKey {
         target_id: impl Into<String>,
     ) -> Self {
         Self {
-            project_id,
+            project_id: Some(project_id),
             scope_kind,
+            target_id: target_id.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn scratch(target_id: impl Into<String>) -> Self {
+        Self {
+            project_id: None,
+            scope_kind: DraftScopeKind::ScratchChat,
             target_id: target_id.into(),
         }
     }
@@ -217,7 +229,7 @@ pub trait ServerDraftStore: Send + Sync {
 
     fn delete_drafts_matching(
         &self,
-        project_id: &ProjectId,
+        project_id: Option<&ProjectId>,
         scope_kind: DraftScopeKind,
         target_ids: &[String],
         target_prefixes: &[String],
@@ -235,6 +247,7 @@ mod tests {
         for kind in [
             DraftScopeKind::ManagerChat,
             DraftScopeKind::CodingChat,
+            DraftScopeKind::ScratchChat,
             DraftScopeKind::BoardTask,
             DraftScopeKind::BoardComment,
         ] {

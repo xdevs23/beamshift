@@ -70,6 +70,7 @@ impl Error for VmStopError {
 pub(super) enum VmJumpAction {
     OpenProjectTab { project_id: String, tab_id: String },
     OpenScratchTab { tab_id: String },
+    OpenScratchChat { conversation_id: i64 },
     AttachProjectVm { project_id: String, vm_id: String },
 }
 
@@ -145,6 +146,11 @@ pub(super) fn resolve_jump_action(
                 },
             ));
         }
+    }
+    if record.scratch_name.is_some()
+        && let Some(conversation_id) = record.conversation_id
+    {
+        return Some(("Open", VmJumpAction::OpenScratchChat { conversation_id }));
     }
     record.project_id.as_ref().map(|project_id| {
         (
@@ -978,6 +984,7 @@ mod tests {
             branch: None,
             scratch_name: scratch_name.map(str::to_owned),
             tab_id: None,
+            conversation_id: None,
             entrypoint: None,
             launcher_version: None,
             pid: Some(42),
@@ -1052,5 +1059,20 @@ mod tests {
             &host_vms_only,
             &unassigned_vm
         ));
+    }
+
+    #[test]
+    fn resolve_jump_action_opens_scratch_headless_chat_when_conversation_present() {
+        let mut scratch_vm = sample_vm(None, Some("scratch-2026"));
+        scratch_vm.conversation_id = Some(77);
+        assert_eq!(
+            super::resolve_jump_action(&scratch_vm),
+            Some((
+                "Open",
+                super::VmJumpAction::OpenScratchChat {
+                    conversation_id: 77
+                }
+            ))
+        );
     }
 }

@@ -452,10 +452,16 @@ fn headless_session_entry(
     session: &HeadlessSessionSummary,
     projects: &[ProjectRecord],
 ) -> Option<SessionEntry> {
-    let project = projects
-        .iter()
-        .find(|project| project.id == session.project_id)?
-        .clone();
+    let place = match (&session.project_id, &session.scratch) {
+        (Some(project_id), _) => SessionPlace::Project(
+            projects
+                .iter()
+                .find(|project| project.id == *project_id)?
+                .clone(),
+        ),
+        (None, Some(scratch)) => SessionPlace::Scratch(scratch.clone()),
+        (None, None) => return None,
+    };
     let status = match session.status {
         AgentSessionStatusWire::Booting => SessionStatus::Booting,
         AgentSessionStatusWire::Running | AgentSessionStatusWire::Idle => SessionStatus::Live,
@@ -463,7 +469,7 @@ fn headless_session_entry(
     };
     Some(SessionEntry {
         target: SessionTarget::Headless(session.conversation_id),
-        place: SessionPlace::Project(project),
+        place,
         harness: session.harness.as_ref().map(|h| h.as_str().to_owned()),
         runtime: SessionRuntime::Headless,
         status,
@@ -568,7 +574,8 @@ mod tests {
         let headless = vec![
             HeadlessSessionSummary {
                 conversation_id: 42,
-                project_id: String::from("proj-a"),
+                project_id: Some(String::from("proj-a")),
+                scratch: None,
                 title: Some(String::from("Refactor switcher")),
                 harness: Some(HarnessId::parse("codex")?),
                 worktree_branch: Some(String::from("feat/switcher")),
@@ -578,7 +585,8 @@ mod tests {
             },
             HeadlessSessionSummary {
                 conversation_id: 43,
-                project_id: String::from("proj-b"),
+                project_id: Some(String::from("proj-b")),
+                scratch: None,
                 title: None,
                 harness: None,
                 worktree_branch: None,
@@ -588,7 +596,8 @@ mod tests {
             },
             HeadlessSessionSummary {
                 conversation_id: 44,
-                project_id: String::from("proj-b"),
+                project_id: Some(String::from("proj-b")),
+                scratch: None,
                 title: Some(String::from("Warm idle")),
                 harness: Some(HarnessId::parse("pi")?),
                 worktree_branch: None,
@@ -598,7 +607,8 @@ mod tests {
             },
             HeadlessSessionSummary {
                 conversation_id: 45,
-                project_id: String::from("proj-b"),
+                project_id: Some(String::from("proj-b")),
+                scratch: None,
                 title: None,
                 harness: Some(HarnessId::parse("pi")?),
                 worktree_branch: None,
@@ -607,8 +617,23 @@ mod tests {
                 updated_at: 9_700_000,
             },
             HeadlessSessionSummary {
+                conversation_id: 46,
+                project_id: None,
+                scratch: Some(beamshift_contracts::ScratchSummary {
+                    name: String::from("scratch-2026-01"),
+                    path: String::from("/tmp/beamshift-scratch/scratch-2026-01"),
+                }),
+                title: Some(String::from("Scratch probe")),
+                harness: Some(HarnessId::parse("pi")?),
+                worktree_branch: None,
+                status: AgentSessionStatusWire::Running,
+                uptime_secs: Some(15),
+                updated_at: 9_985_000,
+            },
+            HeadlessSessionSummary {
                 conversation_id: 99,
-                project_id: String::from("proj-missing"),
+                project_id: Some(String::from("proj-missing")),
+                scratch: None,
                 title: Some(String::from("Orphaned")),
                 harness: Some(HarnessId::parse("codex")?),
                 worktree_branch: None,
@@ -619,35 +644,39 @@ mod tests {
         ];
 
         let entries = collect_sessions(&tabs, &vms, &headless, &projects, &HashMap::new(), 10_000);
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 7);
 
-        assert_eq!(entries[0].target, SessionTarget::Headless(42));
-        assert_eq!(entries[0].status, SessionStatus::Live);
-        assert_eq!(entries[0].label(), "codex · headless");
-        assert_eq!(entries[0].title.as_deref(), Some("Refactor switcher"));
-        assert_eq!(entries[0].branch.as_deref(), Some("feat/switcher"));
-        assert!(entries[0].matches_query("refactor switcher"));
-        assert!(entries[0].matches_query("headless"));
-        assert!(entries[0].matches_query("codex"));
-        assert!(entries[0].matches_query("feat/switcher"));
-        assert!(entries[0].matches_query("alpha"));
-        assert!(!entries[0].matches_query("beta"));
+        assert_eq!(entries[0].target, SessionTarget::Headless(46));
+        assert!(entries[0].is_scratch());
+        assert_eq!(entries[0].title.as_deref(), Some("Scratch probe"));
+
+        assert_eq!(entries[1].target, SessionTarget::Headless(42));
+        assert_eq!(entries[1].status, SessionStatus::Live);
+        assert_eq!(entries[1].label(), "codex · headless");
+        assert_eq!(entries[1].title.as_deref(), Some("Refactor switcher"));
+        assert_eq!(entries[1].branch.as_deref(), Some("feat/switcher"));
+        assert!(entries[1].matches_query("refactor switcher"));
+        assert!(entries[1].matches_query("headless"));
+        assert!(entries[1].matches_query("codex"));
+        assert!(entries[1].matches_query("feat/switcher"));
+        assert!(entries[1].matches_query("alpha"));
+        assert!(!entries[1].matches_query("beta"));
 
         assert_eq!(
-            entries[1].target,
+            entries[2].target,
             SessionTarget::DetachedVm(String::from("vm-detached"))
         );
-        assert_eq!(entries[2].target, SessionTarget::Tab(String::from("tab-1")));
-        assert_eq!(entries[3].target, SessionTarget::Headless(44));
-        assert_eq!(entries[3].status, SessionStatus::Live);
-        assert_eq!(entries[4].target, SessionTarget::Headless(45));
-        assert_eq!(entries[4].status, SessionStatus::Ended);
+        assert_eq!(entries[3].target, SessionTarget::Tab(String::from("tab-1")));
+        assert_eq!(entries[4].target, SessionTarget::Headless(44));
+        assert_eq!(entries[4].status, SessionStatus::Live);
+        assert_eq!(entries[5].target, SessionTarget::Headless(45));
+        assert_eq!(entries[5].status, SessionStatus::Ended);
 
-        assert_eq!(entries[5].target, SessionTarget::Headless(43));
-        assert_eq!(entries[5].status, SessionStatus::Booting);
-        assert_eq!(entries[5].uptime_secs, None);
-        assert_eq!(entries[5].runtime, SessionRuntime::Headless);
-        assert_eq!(entries[5].label(), "headless");
+        assert_eq!(entries[6].target, SessionTarget::Headless(43));
+        assert_eq!(entries[6].status, SessionStatus::Booting);
+        assert_eq!(entries[6].uptime_secs, None);
+        assert_eq!(entries[6].runtime, SessionRuntime::Headless);
+        assert_eq!(entries[6].label(), "headless");
         Ok(())
     }
 }

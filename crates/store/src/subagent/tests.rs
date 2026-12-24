@@ -169,7 +169,7 @@ fn assert_trigger_abort(result: &rusqlite::Result<usize>, expected_message: &str
 
 fn assert_migration_28_constraints(conn: &Connection, run: &beamshift_core::subagent::SubagentRun) {
     let expected_trigger_msg =
-        "invalid conversation_kind, owner_conversation_id, and worktree_id combination";
+        "invalid conversation_kind, project_id, owner_conversation_id, and worktree_id combination";
     for sql in [
         "INSERT INTO conversations
             (project_id, parent_id, inherited_block_count, last_processed_block_id,
@@ -244,7 +244,7 @@ fn migration_28_upgrades_v27_db_and_enforces_subagent_constraints() -> Result<()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(49));
+    assert_eq!(status.schema_version, SchemaVersion::new(50));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v27");
@@ -316,7 +316,7 @@ fn subagent_ledger_isolation_and_nudging() -> Result<(), SubagentTestError> {
     let ledger_conv = store.get_conversation(run.ledger_conversation_id)?.ok_or(
         SubagentTestError::MissingConversation(run.ledger_conversation_id),
     )?;
-    assert_eq!(ledger_conv.project_id, project_id);
+    assert_eq!(ledger_conv.project_id, Some(project_id.clone()));
     assert_eq!(ledger_conv.kind, ConversationKind::Subagent);
 
     let block_ids = store.append_blocks(
@@ -718,7 +718,7 @@ fn moving_parent_conversation_updates_subagents_and_ledger_project_ids()
     assert_eq!(sub_tail.content, "partial output");
 
     let moved = store.move_conversation(&source, parent.id, &target)?;
-    assert_eq!(moved.conversation.project_id, target);
+    assert_eq!(moved.conversation.project_id, Some(target.clone()));
     assert!(
         store
             .list_streaming_tails(sub1.ledger_conversation_id)?
@@ -740,8 +740,8 @@ fn moving_parent_conversation_updates_subagents_and_ledger_project_ids()
     let ledger2 = store.get_conversation(sub2.ledger_conversation_id)?.ok_or(
         SubagentTestError::MissingConversation(sub2.ledger_conversation_id),
     )?;
-    assert_eq!(ledger1.project_id, target);
-    assert_eq!(ledger2.project_id, target);
+    assert_eq!(ledger1.project_id, Some(target.clone()));
+    assert_eq!(ledger2.project_id, Some(target.clone()));
 
     assert!(store.list_conversations(&source)?.is_empty());
     let target_convs = store.list_conversations(&target)?;
@@ -1246,7 +1246,7 @@ fn migration_42_defaults_existing_subagents_to_not_pending_and_adds_partial_inde
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(49));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(50));
     let existing = store
         .get_subagent(SubagentId::new(7))?
         .ok_or(SubagentTestError::MissingSubagent(SubagentId::new(7)))?;

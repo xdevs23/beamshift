@@ -15,6 +15,7 @@ use crate::ledger::conversation::{
 };
 use crate::ledger::streaming::{StreamId, StreamingDelta, StreamingTail};
 use crate::project::ProjectId;
+use crate::terminal::ScratchSession;
 use crate::worktree::WorktreeId;
 
 pub trait LedgerStore: Send + Sync {
@@ -75,6 +76,43 @@ pub trait LedgerStore: Send + Sync {
             blocks,
         )
     }
+
+    fn create_scratch_conversation(
+        &self,
+        name: &str,
+        dir_path: &str,
+        blocks: &[NewBlock],
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error>;
+
+    fn get_scratch_session(
+        &self,
+        conv_id: ConversationId,
+    ) -> Result<Option<ScratchSession>, Self::Error>;
+
+    fn list_scratch_conversations(
+        &self,
+    ) -> Result<Vec<(Conversation, ScratchSession)>, Self::Error>;
+
+    fn list_scratch_conversation_summaries(
+        &self,
+    ) -> Result<Vec<(ConversationSummary, ScratchSession)>, Self::Error>;
+
+    fn delete_scratch_conversation(
+        &self,
+        id: ConversationId,
+    ) -> Result<Option<ScratchSession>, Self::Error>;
+
+    fn latest_scratch_conversation_config(
+        &self,
+    ) -> Result<Option<StoredConversationConfig>, Self::Error>;
+
+    fn fork_scratch_continuation(
+        &self,
+        parent_id: ConversationId,
+        name: &str,
+        dir_path: &str,
+        continuation: ForkContinuation,
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error>;
 
     fn delete_empty_conversation_by_kind(
         &self,

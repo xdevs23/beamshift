@@ -1282,7 +1282,9 @@ impl McpTokenBroker {
                 McpSubject::CodingConversation(conv_id),
                 McpRole::ManualSession,
             ),
-            ConversationKind::Subagent => return Err(McpAuthError::InvalidClaims),
+            ConversationKind::Subagent | ConversationKind::Scratch => {
+                return Err(McpAuthError::InvalidClaims);
+            }
         };
         let Some(loaded) = self
             .credentials

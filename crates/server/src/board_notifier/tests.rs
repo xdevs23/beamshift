@@ -312,7 +312,8 @@ impl NotifierFixture {
     ) -> Result<BoardDraft, BoardNotifierTestError> {
         let input = NewBoardDraft::new(DraftKind::Design, title, file_path, "Project Manager")?
             .with_touched_conversation(conv.id);
-        let principal = build_pm_principal(conv);
+        let principal =
+            build_pm_principal(conv).ok_or(BoardNotifierTestError::MissingConversation(conv.id))?;
         match target {
             DraftTarget::Task(task_id) => {
                 let guard = principal.draft_write_guard();
@@ -336,7 +337,8 @@ impl NotifierFixture {
         task_id: TaskId,
         body: &str,
     ) -> Result<(), BoardNotifierTestError> {
-        let principal = build_pm_principal(conv);
+        let principal =
+            build_pm_principal(conv).ok_or(BoardNotifierTestError::MissingConversation(conv.id))?;
         let guard = principal.task_write_guard(false);
         let input = NewTaskComment::new(
             None,

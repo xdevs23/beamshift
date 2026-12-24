@@ -194,7 +194,7 @@ pub async fn delete_task_comment(
             .map_err(|err| BoardApiError::from_store(&err))?;
         let deleted_drafts = if deleted && !reply_targets.is_empty() {
             match store.delete_drafts_matching(
-                &pid_for_delete,
+                Some(&pid_for_delete),
                 DraftScopeKind::BoardComment,
                 &reply_targets,
                 &[],

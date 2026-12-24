@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::InvalidSessionKey;
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
-use beamshift_core::change::{ChangeSignal, ChangeTopic};
+use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, ConversationId, ConversationKind, LedgerStore, Role,
     TitleRejection, TitleSource, TitleWriteGuard, TitleWriteOutcome,
@@ -68,7 +68,7 @@ pub(crate) struct TitleProseTurn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TitleDeriveRequest {
     pub(crate) conversation_id: ConversationId,
-    pub(crate) project_id: ProjectId,
+    pub(crate) project_id: Option<ProjectId>,
     pub(crate) harness: HarnessId,
     pub(crate) model: String,
     pub(crate) reasoning_effort: ReasoningEffortLevel,
@@ -819,8 +819,9 @@ impl TitleGenerator {
         match commit_outcome {
             Ok(Ok(TitleWriteOutcome::Written(_))) => {
                 self.throttle.record_success(conv_id);
+                let scope = project_id.map_or(ChangeScope::Scratch, ChangeScope::Project);
                 self.bus
-                    .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+                    .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
                 info!(
                     conversation_id = conv_id.as_i64(),
                     %title,
@@ -865,11 +866,29 @@ impl TitleGenerator {
         conv_id: ConversationId,
         expected_kind: ConversationKind,
     ) -> Result<String, TitleRegenerateError> {
+        self.regenerate_title_scoped(Some(project_id), conv_id, expected_kind)
+            .await
+    }
+
+    pub(crate) async fn regenerate_scratch_title(
+        &self,
+        conv_id: ConversationId,
+    ) -> Result<String, TitleRegenerateError> {
+        self.regenerate_title_scoped(None, conv_id, ConversationKind::Scratch)
+            .await
+    }
+
+    async fn regenerate_title_scoped(
+        &self,
+        project_id: Option<&ProjectId>,
+        conv_id: ConversationId,
+        expected_kind: ConversationKind,
+    ) -> Result<String, TitleRegenerateError> {
         if self.shutdown.is_cancelled() {
             return Err(TitleRegenerateError::ShuttingDown);
         }
         let prepared = self
-            .prepare_regeneration(project_id.clone(), conv_id, expected_kind)
+            .prepare_regeneration(project_id.cloned(), conv_id, expected_kind)
             .await?;
         let guard = self
             .try_acquire_in_flight(conv_id)
@@ -884,16 +903,30 @@ impl TitleGenerator {
             .map_err(TitleRegenerateError::RejectedOutput)?;
 
         let store = Arc::clone(&self.store);
-        let store_project_id = project_id.clone();
+        let store_project_id = project_id.cloned();
         let title_for_store = title.clone();
         let source_block_id = prepared.source_block_id;
         let expected_latest_title = prepared.latest_title_block_id;
         let committed = task::spawn_blocking(move || -> Result<(), TitleRegenerateError> {
-            ensure_project_exists(&store, &store_project_id).map_err(map_service_error)?;
+            if let Some(pid) = store_project_id.as_ref() {
+                ensure_project_exists(&store, pid).map_err(map_service_error)?;
+            } else {
+                let is_scratch = store
+                    .get_conversation(conv_id)
+                    .map_err(TitleRegenerateError::Store)?
+                    .is_some_and(|conv| {
+                        conv.kind == ConversationKind::Scratch && conv.project_id.is_none()
+                    });
+                if !is_scratch {
+                    return Err(TitleRegenerateError::ConversationNotFound {
+                        id: conv_id.as_i64(),
+                    });
+                }
+            }
             match store
                 .append_title_block(
                     conv_id,
-                    Some(&store_project_id),
+                    store_project_id.as_ref(),
                     &title_for_store,
                     TitleSource::Auto,
                     source_block_id,
@@ -915,23 +948,26 @@ impl TitleGenerator {
         committed?;
 
         self.throttle.record_success(conv_id);
-        self.bus.push(ChangeSignal::for_project(
-            ChangeTopic::Ledger,
-            project_id.clone(),
-        ));
+        let scope = project_id
+            .cloned()
+            .map_or(ChangeScope::Scratch, ChangeScope::Project);
+        self.bus
+            .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
         Ok(title)
     }
 
     async fn prepare_regeneration(
         &self,
-        project_id: ProjectId,
+        project_id: Option<ProjectId>,
         conv_id: ConversationId,
         expected_kind: ConversationKind,
     ) -> Result<PreparedTitleDerivation, TitleRegenerateError> {
         let store = Arc::clone(&self.store);
         let harnesses = Arc::clone(&self.harnesses);
         task::spawn_blocking(move || {
-            ensure_project_exists(&store, &project_id).map_err(map_service_error)?;
+            if let Some(pid) = project_id.as_ref() {
+                ensure_project_exists(&store, pid).map_err(map_service_error)?;
+            }
             let Some(conv) = store
                 .get_conversation(conv_id)
                 .map_err(TitleRegenerateError::Store)?

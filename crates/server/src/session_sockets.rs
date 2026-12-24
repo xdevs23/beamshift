@@ -32,7 +32,7 @@ pub enum SocketPermissionCheck {
         is_local_shell: bool,
     },
     Dictate {
-        project_id: ProjectId,
+        project_id: Option<ProjectId>,
         scope_kind: DraftScopeKind,
     },
 }
@@ -62,16 +62,20 @@ impl SocketPermissionCheck {
             Self::Dictate {
                 project_id,
                 scope_kind,
-            } => match scope_kind {
-                DraftScopeKind::ManagerChat => {
-                    effective.allows_project(Permission::ProjectManagerWrite, project_id)
+            } => match (scope_kind, project_id.as_ref()) {
+                (DraftScopeKind::ManagerChat, Some(pid)) => {
+                    effective.allows_project(Permission::ProjectManagerWrite, pid)
                 }
-                DraftScopeKind::CodingChat => {
-                    effective.allows_project(Permission::ProjectVmUse, project_id)
+                (DraftScopeKind::CodingChat, Some(pid)) => {
+                    effective.allows_project(Permission::ProjectVmUse, pid)
                 }
-                DraftScopeKind::BoardTask | DraftScopeKind::BoardComment => {
-                    effective.allows_project(Permission::ProjectBoardWrite, project_id)
+                (DraftScopeKind::ScratchChat, None) => {
+                    effective.allows_untargeted(Permission::HostScratchUse)
                 }
+                (DraftScopeKind::BoardTask | DraftScopeKind::BoardComment, Some(pid)) => {
+                    effective.allows_project(Permission::ProjectBoardWrite, pid)
+                }
+                _ => false,
             },
         }
     }

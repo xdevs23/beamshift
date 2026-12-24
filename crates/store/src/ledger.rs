@@ -10,6 +10,8 @@ mod streaming;
 #[cfg(test)]
 mod tests;
 
+use std::path::PathBuf;
+
 use beamshift_core::board_draft::PendingDraftRejectionRef;
 use beamshift_core::ledger::{
     Block, BlockId, BlockKind, BlockPage, BlockPayload, BlockRef, BoardNotificationAppendOutcome,
@@ -21,6 +23,7 @@ use beamshift_core::ledger::{
     TitleWriteOutcome,
 };
 use beamshift_core::project::ProjectId;
+use beamshift_core::terminal::ScratchSession;
 use beamshift_core::worktree::WorktreeId;
 use beamshift_ledger::agency::{
     active_queued_count, is_prefix_settled, queued_state, send_admissible, unresumed_interrupt,
@@ -207,6 +210,121 @@ impl LedgerStore for SqliteStore {
         })
     }
 
+    fn create_scratch_conversation(
+        &self,
+        name: &str,
+        dir_path: &str,
+        blocks: &[NewBlock],
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error> {
+        let name = name.to_owned();
+        let dir_path = dir_path.to_owned();
+        let blocks = blocks.to_vec();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let conversation = insert_scratch_conversation(tx, &name, &dir_path, now)?;
+            let ids = if blocks.is_empty() {
+                Vec::new()
+            } else {
+                block_insert::insert_blocks(tx, conversation.id, &blocks, now)?
+            };
+            Ok((conversation, ids))
+        })
+    }
+
+    fn get_scratch_session(
+        &self,
+        conv_id: ConversationId,
+    ) -> Result<Option<ScratchSession>, Self::Error> {
+        self.with_connection(move |connection| query_scratch_session(connection, conv_id))
+    }
+
+    fn list_scratch_conversations(
+        &self,
+    ) -> Result<Vec<(Conversation, ScratchSession)>, Self::Error> {
+        self.with_connection(|connection| {
+            let raw_rows = query_rows(
+                connection,
+                "list scratch conversations",
+                "SELECT c.id, c.project_id, c.parent_id, c.inherited_block_count,
+                        c.last_processed_block_id, c.created_at, c.board_notifications_enabled,
+                        c.board_notifications_cursor, c.conversation_kind, c.worktree_id,
+                        sc.name, sc.dir_path
+                 FROM conversations AS c
+                 JOIN scratch_conversations AS sc ON sc.conversation_id = c.id
+                 WHERE c.conversation_kind = ?1
+                 ORDER BY c.id ASC;",
+                params![ConversationKind::Scratch.spelling()],
+                |row| {
+                    Ok((
+                        read_raw_conversation_row(row)?,
+                        row.get::<_, String>(10)?,
+                        row.get::<_, String>(11)?,
+                    ))
+                },
+            )?;
+            raw_rows
+                .into_iter()
+                .map(|(raw_conv, name, dir_path)| {
+                    let conv = parse_raw_conversation(raw_conv)?;
+                    Ok((
+                        conv,
+                        ScratchSession {
+                            name,
+                            dir: PathBuf::from(dir_path),
+                        },
+                    ))
+                })
+                .collect()
+        })
+    }
+
+    fn list_scratch_conversation_summaries(
+        &self,
+    ) -> Result<Vec<(ConversationSummary, ScratchSession)>, Self::Error> {
+        self.with_connection(|connection| {
+            block_read::read_scratch_conversation_summaries(connection)
+        })
+    }
+
+    fn delete_scratch_conversation(
+        &self,
+        id: ConversationId,
+    ) -> Result<Option<ScratchSession>, Self::Error> {
+        self.transact(move |tx| delete_scratch_conversation_in_tx(tx, id))
+    }
+
+    fn latest_scratch_conversation_config(
+        &self,
+    ) -> Result<Option<StoredConversationConfig>, Self::Error> {
+        self.with_connection(|connection| {
+            block_read::read_latest_scratch_conversation_config(connection)
+        })
+    }
+
+    fn fork_scratch_continuation(
+        &self,
+        parent_id: ConversationId,
+        name: &str,
+        dir_path: &str,
+        continuation: ForkContinuation,
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error> {
+        let name = name.to_owned();
+        let dir_path = dir_path.to_owned();
+        let now = unix_millis_now()?;
+        let (prefix, detach, blocks) = split_fork_continuation(continuation);
+        self.transact(move |tx| {
+            insert_fork(
+                tx,
+                parent_id,
+                prefix,
+                detach,
+                Some((&name, &dir_path)),
+                &blocks,
+                now,
+            )
+        })
+    }
+
     fn delete_empty_conversation_by_kind(
         &self,
         kind: ConversationKind,
@@ -274,11 +392,12 @@ impl LedgerStore for SqliteStore {
                         created_at, board_notifications_enabled, board_notifications_cursor,
                         conversation_kind, worktree_id
                  FROM conversations
-                 WHERE conversation_kind IN (?1, ?2)
+                 WHERE conversation_kind IN (?1, ?2, ?3)
                  ORDER BY id ASC;",
                 params![
                     ConversationKind::Manager.spelling(),
-                    ConversationKind::Coding.spelling()
+                    ConversationKind::Coding.spelling(),
+                    ConversationKind::Scratch.spelling()
                 ],
             )
         })
@@ -296,7 +415,7 @@ impl LedgerStore for SqliteStore {
                         conv.board_notifications_enabled, conv.board_notifications_cursor,
                         conv.conversation_kind, conv.worktree_id
                  FROM conversations AS conv
-                 WHERE conv.conversation_kind IN (?1, ?2)
+                 WHERE conv.conversation_kind IN (?1, ?2, ?3)
                    AND NOT EXISTS (
                        SELECT 1
                        FROM conversation_blocks AS cb
@@ -310,7 +429,7 @@ impl LedgerStore for SqliteStore {
                        JOIN block_text AS bt ON bt.block_id = cb.block_id
                        WHERE cb.conversation_id = conv.id
                          AND b.frontend_visible = 1
-                         AND bt.role = ?3
+                         AND bt.role = ?4
                          AND length(trim(bt.content, char(9, 10, 13, 32))) > 0
                    )
                    AND EXISTS (
@@ -320,13 +439,14 @@ impl LedgerStore for SqliteStore {
                        JOIN block_text AS bt ON bt.block_id = cb.block_id
                        WHERE cb.conversation_id = conv.id
                          AND b.frontend_visible = 1
-                         AND bt.role = ?4
+                         AND bt.role = ?5
                          AND length(trim(bt.content, char(9, 10, 13, 32))) > 0
                    )
                  ORDER BY conv.id ASC;",
                 params![
                     ConversationKind::Manager.spelling(),
                     ConversationKind::Coding.spelling(),
+                    ConversationKind::Scratch.spelling(),
                     Role::User.spelling(),
                     Role::Assistant.spelling()
                 ],
@@ -351,7 +471,7 @@ impl LedgerStore for SqliteStore {
                 conv.kind.is_user_facing()
                     && expected_project_id
                         .as_ref()
-                        .is_none_or(|pid| conv.project_id == *pid)
+                        .is_none_or(|pid| conv.project_id.as_ref() == Some(pid))
             }) else {
                 return Ok(TitleWriteOutcome::Missing);
             };
@@ -470,7 +590,8 @@ impl LedgerStore for SqliteStore {
         let worktree_id = worktree_id.clone();
         self.transact(move |tx| {
             let Some(mut conversation) = query_conversation(tx, id)?.filter(|conv| {
-                conv.project_id == project_id && conv.kind == ConversationKind::Coding
+                conv.project_id.as_ref() == Some(&project_id)
+                    && conv.kind == ConversationKind::Coding
             }) else {
                 return Ok(None);
             };
@@ -559,7 +680,7 @@ impl LedgerStore for SqliteStore {
         let now = unix_millis_now()?;
         self.transact(move |tx| {
             let (conversation, appended) =
-                insert_fork(tx, parent_id, ForkPrefix::FullParent, false, &[], now)?;
+                insert_fork(tx, parent_id, ForkPrefix::FullParent, false, None, &[], now)?;
             if !appended.is_empty() {
                 return Err(StoreError::UnexpectedRowCount {
                     operation: "fork conversation appended blocks",
@@ -577,29 +698,8 @@ impl LedgerStore for SqliteStore {
         continuation: ForkContinuation,
     ) -> Result<(Conversation, Vec<BlockId>), Self::Error> {
         let now = unix_millis_now()?;
-        let (prefix, detach, blocks) = match continuation {
-            ForkContinuation::Rerun {
-                up_to_block_id,
-                blocks,
-            } => (ForkPrefix::UpTo(up_to_block_id), false, blocks),
-            ForkContinuation::Edit {
-                up_to_block_id,
-                blocks,
-            } => (
-                up_to_block_id.map_or(ForkPrefix::Empty, ForkPrefix::UpTo),
-                false,
-                blocks,
-            ),
-            ForkContinuation::NewThread {
-                up_to_block_id,
-                blocks,
-            } => (
-                up_to_block_id.map_or(ForkPrefix::Empty, ForkPrefix::UpTo),
-                true,
-                blocks,
-            ),
-        };
-        self.transact(move |tx| insert_fork(tx, parent_id, prefix, detach, &blocks, now))
+        let (prefix, detach, blocks) = split_fork_continuation(continuation);
+        self.transact(move |tx| insert_fork(tx, parent_id, prefix, detach, None, &blocks, now))
     }
 
     fn list_blocks(&self, id: ConversationId) -> Result<Vec<Block>, Self::Error> {
@@ -973,7 +1073,8 @@ impl LedgerStore for SqliteStore {
         let project_id = project_id.clone();
         self.transact(move |tx| {
             let Some(mut conversation) = query_conversation(tx, id)?.filter(|conv| {
-                conv.project_id == project_id && conv.kind == ConversationKind::Manager
+                conv.project_id.as_ref() == Some(&project_id)
+                    && conv.kind == ConversationKind::Manager
             }) else {
                 return Ok(None);
             };
@@ -1090,6 +1191,9 @@ impl LedgerStore for SqliteStore {
                         return Ok((BoardNotificationAppendOutcome::SkippedStopped, None));
                     }
                 }
+                let Some(project_id) = conversation.project_id.clone() else {
+                    return Ok((BoardNotificationAppendOutcome::Missing, None));
+                };
                 let (cleared_rejections, board_snapshot) = if delivered_rejections.is_empty() {
                     (0, None)
                 } else {
@@ -1097,7 +1201,7 @@ impl LedgerStore for SqliteStore {
                         tx,
                         &cache,
                         conv_id,
-                        &conversation.project_id,
+                        &project_id,
                         &delivered_rejections,
                         now,
                     )?
@@ -1121,7 +1225,7 @@ impl LedgerStore for SqliteStore {
                 }
                 Ok((
                     BoardNotificationAppendOutcome::Appended(block_id),
-                    board_snapshot.map(|snap| (conversation.project_id, snap)),
+                    board_snapshot.map(|snap| (project_id, snap)),
                 ))
             },
             move |(outcome, committed)| {
@@ -1164,16 +1268,64 @@ enum ForkPrefix {
     UpTo(BlockId),
 }
 
+fn split_fork_continuation(continuation: ForkContinuation) -> (ForkPrefix, bool, Vec<NewBlock>) {
+    match continuation {
+        ForkContinuation::Rerun {
+            up_to_block_id,
+            blocks,
+        } => (ForkPrefix::UpTo(up_to_block_id), false, blocks),
+        ForkContinuation::Edit {
+            up_to_block_id,
+            blocks,
+        } => (
+            up_to_block_id.map_or(ForkPrefix::Empty, ForkPrefix::UpTo),
+            false,
+            blocks,
+        ),
+        ForkContinuation::NewThread {
+            up_to_block_id,
+            blocks,
+        } => (
+            up_to_block_id.map_or(ForkPrefix::Empty, ForkPrefix::UpTo),
+            true,
+            blocks,
+        ),
+    }
+}
+
+fn insert_scratch_metadata(
+    tx: &Transaction<'_>,
+    conversation_id: ConversationId,
+    name: &str,
+    dir_path: &str,
+) -> Result<(), StoreError> {
+    let scratch_inserted = execute(
+        tx,
+        "insert forked scratch conversation metadata",
+        "INSERT INTO scratch_conversations (conversation_id, name, dir_path)
+         VALUES (?1, ?2, ?3);",
+        params![conversation_id.as_i64(), name, dir_path],
+    )?;
+    verify_single_row(
+        "insert forked scratch conversation metadata",
+        scratch_inserted,
+    )
+}
+
 fn insert_fork(
     tx: &Transaction<'_>,
     parent_id: ConversationId,
     prefix: ForkPrefix,
     detach: bool,
+    scratch_meta: Option<(&str, &str)>,
     blocks: &[NewBlock],
     now: i64,
 ) -> Result<(Conversation, Vec<BlockId>), StoreError> {
     let parent = query_conversation(tx, parent_id)?
-        .filter(|conv| conv.kind.is_user_facing())
+        .filter(|conv| {
+            conv.kind.is_user_facing()
+                && ((conv.kind == ConversationKind::Scratch) == scratch_meta.is_some())
+        })
         .ok_or(LedgerError::ConversationNotFound {
             id: parent_id.as_i64(),
         })?;
@@ -1199,10 +1351,9 @@ fn insert_fork(
         }
     };
     let child_parent_id = (!detach).then_some(parent_id);
-    let latest_cursor = if parent.kind == ConversationKind::Manager {
-        query_latest_board_event_cursor_i64(tx, &parent.project_id)?
-    } else {
-        0
+    let latest_cursor = match (&parent.project_id, parent.kind) {
+        (Some(pid), ConversationKind::Manager) => query_latest_board_event_cursor_i64(tx, pid)?,
+        _ => 0,
     };
     let inserted = execute(
         tx,
@@ -1212,7 +1363,7 @@ fn insert_fork(
              board_notifications_enabled, board_notifications_cursor, conversation_kind, worktree_id)
          VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8);",
         params![
-            parent.project_id.as_str(),
+            parent.project_id.as_ref().map(ProjectId::as_str),
             child_parent_id.map(ConversationId::as_i64),
             inherited_block_count,
             last_processed_block_id,
@@ -1224,6 +1375,9 @@ fn insert_fork(
     )?;
     verify_single_row("insert forked conversation", inserted)?;
     let child_id = ConversationId::new(tx.last_insert_rowid());
+    if let Some((name, dir_path)) = scratch_meta {
+        insert_scratch_metadata(tx, child_id, name, dir_path)?;
+    }
     if let Some(cutoff_id) = copy_cutoff {
         let shared = execute(
             tx,
@@ -1358,7 +1512,7 @@ pub(crate) fn insert_conversation(
     verify_single_row("insert conversation", inserted)?;
     Ok(Conversation {
         id: ConversationId::new(tx.last_insert_rowid()),
-        project_id,
+        project_id: Some(project_id),
         kind,
         worktree_id,
         parent_id: None,
@@ -1368,6 +1522,111 @@ pub(crate) fn insert_conversation(
         board_notifications_enabled,
         board_notifications_cursor: latest_cursor,
     })
+}
+
+fn insert_scratch_conversation(
+    tx: &Transaction<'_>,
+    name: &str,
+    dir_path: &str,
+    now: i64,
+) -> Result<Conversation, StoreError> {
+    let inserted = execute(
+        tx,
+        "insert scratch conversation",
+        "INSERT INTO conversations
+            (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at,
+             board_notifications_enabled, board_notifications_cursor, conversation_kind, worktree_id)
+         VALUES (NULL, NULL, 0, 0, ?1, 0, 0, ?2, NULL);",
+        params![now, ConversationKind::Scratch.spelling()],
+    )?;
+    verify_single_row("insert scratch conversation", inserted)?;
+    let conv_id = ConversationId::new(tx.last_insert_rowid());
+    let meta_inserted = execute(
+        tx,
+        "insert scratch conversation metadata",
+        "INSERT INTO scratch_conversations (conversation_id, name, dir_path)
+         VALUES (?1, ?2, ?3);",
+        params![conv_id.as_i64(), name, dir_path],
+    )?;
+    verify_single_row("insert scratch conversation metadata", meta_inserted)?;
+    Ok(Conversation {
+        id: conv_id,
+        project_id: None,
+        kind: ConversationKind::Scratch,
+        worktree_id: None,
+        parent_id: None,
+        inherited_block_count: 0,
+        last_processed_block_id: 0,
+        created_at: now,
+        board_notifications_enabled: false,
+        board_notifications_cursor: 0,
+    })
+}
+
+fn query_scratch_session(
+    connection: &Connection,
+    conv_id: ConversationId,
+) -> Result<Option<ScratchSession>, StoreError> {
+    let raw: Option<(String, String)> = connection
+        .query_row(
+            "SELECT sc.name, sc.dir_path
+             FROM scratch_conversations AS sc
+             JOIN conversations AS c ON c.id = sc.conversation_id
+             WHERE sc.conversation_id = ?1
+               AND c.conversation_kind = ?2;",
+            params![conv_id.as_i64(), ConversationKind::Scratch.spelling()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "get scratch session",
+            source,
+        })?;
+    Ok(raw.map(|(name, dir_path)| ScratchSession {
+        name,
+        dir: PathBuf::from(dir_path),
+    }))
+}
+
+fn delete_scratch_conversation_in_tx(
+    tx: &Transaction<'_>,
+    id: ConversationId,
+) -> Result<Option<ScratchSession>, StoreError> {
+    let Some(scratch) = query_scratch_session(tx, id)? else {
+        return Ok(None);
+    };
+    let kind_spelling = ConversationKind::Scratch.spelling();
+    let promoted_children = execute(
+        tx,
+        "promote forked scratch children on delete",
+        "UPDATE conversations
+         SET parent_id = (SELECT parent_id FROM conversations WHERE id = ?1)
+         WHERE parent_id = ?1 AND conversation_kind = ?2;",
+        params![id.as_i64(), kind_spelling],
+    )?;
+    let detached_blocks = execute(
+        tx,
+        "delete scratch conversation blocks",
+        "DELETE FROM conversation_blocks
+         WHERE conversation_id = ?1
+            OR conversation_id IN (
+                SELECT id FROM conversations WHERE owner_conversation_id = ?1
+            );",
+        params![id.as_i64()],
+    )?;
+    let deleted = execute(
+        tx,
+        "delete scratch conversation",
+        "DELETE FROM conversations
+         WHERE id = ?1 AND conversation_kind = ?2;",
+        params![id.as_i64(), kind_spelling],
+    )?;
+    verify_single_row("delete scratch conversation", deleted)?;
+    debug!(
+        conversation_id = id.as_i64(),
+        detached_blocks, promoted_children, "deleted scratch conversation"
+    );
+    Ok(Some(scratch))
 }
 
 fn delete_project_conversation(
@@ -1484,7 +1743,8 @@ fn move_project_conversation(
     ensure_project_exists(tx, target_project_id)?;
     let conversation = query_conversation(tx, id)?
         .filter(|conv| {
-            conv.project_id == *source_project_id && conv.kind == ConversationKind::Manager
+            conv.project_id.as_ref() == Some(source_project_id)
+                && conv.kind == ConversationKind::Manager
         })
         .ok_or(LedgerError::ConversationNotFound { id: id.as_i64() })?;
 
@@ -1561,7 +1821,7 @@ fn move_project_conversation(
         MovedConversation {
             conversation: Conversation {
                 id: conversation.id,
-                project_id: target_project_id.clone(),
+                project_id: Some(target_project_id.clone()),
                 kind: ConversationKind::Manager,
                 worktree_id: None,
                 parent_id: None,
@@ -1594,7 +1854,8 @@ fn fork_project_conversation(
     ensure_project_exists(tx, target_project_id)?;
     let source = query_conversation(tx, id)?
         .filter(|conv| {
-            conv.project_id == *source_project_id && conv.kind == ConversationKind::Manager
+            conv.project_id.as_ref() == Some(source_project_id)
+                && conv.kind == ConversationKind::Manager
         })
         .ok_or(LedgerError::ConversationNotFound { id: id.as_i64() })?;
     let blocks = block_read::read_blocks(tx, id)?;
@@ -1652,7 +1913,7 @@ fn fork_project_conversation(
     }
     Ok(Conversation {
         id: new_id,
-        project_id: target_project_id.clone(),
+        project_id: Some(target_project_id.clone()),
         kind: ConversationKind::Manager,
         worktree_id: None,
         parent_id: None,
@@ -1779,7 +2040,7 @@ fn conversation_tail(connection: &Connection, id: ConversationId) -> Result<i64,
 
 struct RawConversationRow {
     id: i64,
-    project_id: String,
+    project_id: Option<String>,
     parent_id: Option<i64>,
     inherited_block_count: i64,
     last_processed_block_id: i64,
@@ -1807,9 +2068,23 @@ fn read_raw_conversation_row(row: &Row<'_>) -> rusqlite::Result<RawConversationR
 
 fn parse_raw_conversation(raw: RawConversationRow) -> Result<Conversation, StoreError> {
     let kind = ConversationKind::parse_stored(&raw.conversation_kind)?;
+    let project_id = match (kind, raw.project_id) {
+        (ConversationKind::Scratch, None) => None,
+        (
+            ConversationKind::Manager | ConversationKind::Coding | ConversationKind::Subagent,
+            Some(pid),
+        ) => Some(ProjectId::new(pid)),
+        (_, unexpected) => {
+            return Err(LedgerError::InvalidStoredValue {
+                column: "conversations.project_id",
+                raw: unexpected.unwrap_or_else(|| String::from("NULL")),
+            }
+            .into());
+        }
+    };
     Ok(Conversation {
         id: ConversationId::new(raw.id),
-        project_id: ProjectId::new(raw.project_id),
+        project_id,
         kind,
         worktree_id: raw.worktree_id.map(WorktreeId::new),
         parent_id: raw.parent_id.map(ConversationId::new),

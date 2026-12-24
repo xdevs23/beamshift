@@ -415,7 +415,7 @@ fn ensure_conversation_in_project(
             id: conversation_id.as_i64(),
         });
     };
-    if conv.project_id != *project_id {
+    if conv.project_id.as_ref() != Some(project_id) {
         return Err(SchedulesApiError::ConversationNotFound {
             id: conversation_id.as_i64(),
         });

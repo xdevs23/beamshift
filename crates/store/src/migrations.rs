@@ -2107,4 +2107,189 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(50),
+        name: "add_scratch_headless_conversations_and_drafts",
+        sql: "CREATE TEMP TABLE _conversations_seq_backup (
+            seq INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO _conversations_seq_backup (seq)
+        SELECT MAX(seq) FROM (
+            SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'conversations'), 0) AS seq
+            UNION ALL
+            SELECT COALESCE((SELECT MAX(id) FROM conversations), 0) AS seq
+        );
+        CREATE TABLE conversations_next (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+            parent_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
+            inherited_block_count INTEGER NOT NULL DEFAULT 0,
+            last_processed_block_id INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            board_notifications_enabled INTEGER NOT NULL DEFAULT 0 CHECK (board_notifications_enabled IN (0, 1)),
+            board_notifications_cursor INTEGER NOT NULL DEFAULT 0 CHECK (board_notifications_cursor >= 0),
+            conversation_kind TEXT NOT NULL DEFAULT 'manager' CHECK (conversation_kind IN ('manager', 'coding', 'subagent', 'scratch')),
+            owner_conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+            worktree_id TEXT REFERENCES project_worktrees(id) ON DELETE SET NULL
+        ) STRICT;
+        INSERT INTO conversations_next (
+            id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+            created_at, board_notifications_enabled, board_notifications_cursor,
+            conversation_kind, owner_conversation_id, worktree_id
+        )
+        SELECT
+            id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+            created_at, board_notifications_enabled, board_notifications_cursor,
+            conversation_kind, owner_conversation_id, worktree_id
+        FROM conversations;
+        DROP TABLE conversations;
+        ALTER TABLE conversations_next RENAME TO conversations;
+        DELETE FROM sqlite_sequence WHERE name = 'conversations';
+        INSERT INTO sqlite_sequence (name, seq)
+        SELECT 'conversations', seq FROM _conversations_seq_backup WHERE seq > 0;
+        DROP TABLE _conversations_seq_backup;
+        CREATE INDEX idx_conversations_project ON conversations(project_id);
+        CREATE INDEX idx_conversations_parent ON conversations(parent_id);
+        CREATE UNIQUE INDEX idx_conversations_board_notifications_project
+            ON conversations(project_id)
+            WHERE board_notifications_enabled = 1;
+        CREATE INDEX idx_conversations_owner
+            ON conversations(owner_conversation_id)
+            WHERE owner_conversation_id IS NOT NULL;
+        CREATE INDEX idx_conversations_project_kind
+            ON conversations(project_id, conversation_kind, id);
+        CREATE INDEX idx_conversations_worktree
+            ON conversations(worktree_id)
+            WHERE worktree_id IS NOT NULL;
+        CREATE TRIGGER trg_conversations_kind_insert
+        BEFORE INSERT ON conversations
+        WHEN NOT (
+            (NEW.conversation_kind = 'manager' AND NEW.project_id IS NOT NULL AND NEW.owner_conversation_id IS NULL AND NEW.worktree_id IS NULL)
+            OR (NEW.conversation_kind = 'coding' AND NEW.project_id IS NOT NULL AND NEW.owner_conversation_id IS NULL)
+            OR (NEW.conversation_kind = 'subagent' AND NEW.project_id IS NOT NULL AND NEW.owner_conversation_id IS NOT NULL AND NEW.worktree_id IS NULL)
+            OR (NEW.conversation_kind = 'scratch' AND NEW.project_id IS NULL AND NEW.owner_conversation_id IS NULL AND NEW.worktree_id IS NULL AND NEW.board_notifications_enabled = 0)
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'invalid conversation_kind, project_id, owner_conversation_id, and worktree_id combination');
+        END;
+        CREATE TRIGGER trg_conversations_kind_update
+        BEFORE UPDATE ON conversations
+        WHEN NOT (
+            (NEW.conversation_kind = 'manager' AND NEW.project_id IS NOT NULL AND NEW.owner_conversation_id IS NULL AND NEW.worktree_id IS NULL)
+            OR (NEW.conversation_kind = 'coding' AND NEW.project_id IS NOT NULL AND NEW.owner_conversation_id IS NULL)
+            OR (NEW.conversation_kind = 'subagent' AND NEW.project_id IS NOT NULL AND NEW.owner_conversation_id IS NOT NULL AND NEW.worktree_id IS NULL)
+            OR (NEW.conversation_kind = 'scratch' AND NEW.project_id IS NULL AND NEW.owner_conversation_id IS NULL AND NEW.worktree_id IS NULL AND NEW.board_notifications_enabled = 0)
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'invalid conversation_kind, project_id, owner_conversation_id, and worktree_id combination');
+        END;
+        CREATE TABLE scratch_conversations (
+            conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+            name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+            dir_path TEXT NOT NULL CHECK (length(trim(dir_path)) > 0)
+        ) STRICT;
+        CREATE UNIQUE INDEX idx_scratch_conversations_dir_path
+            ON scratch_conversations(dir_path);
+        CREATE TEMP TABLE _server_drafts_backup (
+            project_id TEXT NOT NULL,
+            scope_kind TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            body TEXT NOT NULL,
+            title TEXT,
+            cleared INTEGER NOT NULL,
+            revision INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            updated_by_link_id INTEGER
+        ) STRICT;
+        INSERT INTO _server_drafts_backup (
+            project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
+        )
+        SELECT project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
+        FROM server_drafts;
+        CREATE TEMP TABLE _server_draft_attachments_backup (
+            project_id TEXT NOT NULL,
+            scope_kind TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            attachment_id TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO _server_draft_attachments_backup (
+            project_id, scope_kind, target_id, position, attachment_id
+        )
+        SELECT project_id, scope_kind, target_id, position, attachment_id
+        FROM server_draft_attachments;
+        CREATE TEMP TABLE _server_draft_quotes_backup (
+            project_id TEXT NOT NULL,
+            scope_kind TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            quote_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            text TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO _server_draft_quotes_backup (
+            project_id, scope_kind, target_id, position, quote_id, label, text
+        )
+        SELECT project_id, scope_kind, target_id, position, quote_id, label, text
+        FROM server_draft_quotes;
+        DROP TABLE server_draft_quotes;
+        DROP TABLE server_draft_attachments;
+        DROP TABLE server_drafts;
+        CREATE TABLE server_drafts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+            scope_kind TEXT NOT NULL CHECK (scope_kind IN ('manager_chat', 'coding_chat', 'scratch_chat', 'board_task', 'board_comment')),
+            target_id TEXT NOT NULL CHECK (length(trim(target_id)) > 0 AND length(CAST(target_id AS BLOB)) <= 128),
+            body TEXT NOT NULL DEFAULT '' CHECK (length(CAST(body AS BLOB)) <= 524288),
+            title TEXT CHECK (title IS NULL OR (length(title) > 0 AND length(CAST(title AS BLOB)) <= 4096)),
+            cleared INTEGER NOT NULL DEFAULT 0 CHECK (cleared IN (0, 1) AND (cleared = 0 OR (body = '' AND title IS NULL))),
+            revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+            updated_at INTEGER NOT NULL,
+            updated_by_link_id INTEGER REFERENCES access_links(id) ON DELETE SET NULL,
+            CHECK ((scope_kind = 'scratch_chat' AND project_id IS NULL) OR (scope_kind <> 'scratch_chat' AND project_id IS NOT NULL))
+        ) STRICT;
+        CREATE TABLE server_draft_attachments (
+            draft_id INTEGER NOT NULL REFERENCES server_drafts(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK (position >= 0),
+            attachment_id TEXT NOT NULL CHECK (length(trim(attachment_id)) > 0 AND length(CAST(attachment_id AS BLOB)) <= 128),
+            PRIMARY KEY (draft_id, position)
+        ) STRICT;
+        CREATE TABLE server_draft_quotes (
+            draft_id INTEGER NOT NULL REFERENCES server_drafts(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK (position >= 0),
+            quote_id TEXT NOT NULL CHECK (length(trim(quote_id)) > 0 AND length(CAST(quote_id AS BLOB)) <= 128),
+            label TEXT NOT NULL CHECK (length(CAST(label AS BLOB)) <= 512),
+            text TEXT NOT NULL CHECK (length(text) > 0 AND length(CAST(text AS BLOB)) <= 16384),
+            PRIMARY KEY (draft_id, position)
+        ) STRICT;
+        INSERT INTO server_drafts (
+            project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
+        )
+        SELECT project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
+        FROM _server_drafts_backup;
+        INSERT INTO server_draft_attachments (draft_id, position, attachment_id)
+        SELECT d.id, a.position, a.attachment_id
+        FROM _server_draft_attachments_backup AS a
+        JOIN server_drafts AS d
+            ON d.project_id = a.project_id
+           AND d.scope_kind = a.scope_kind
+           AND d.target_id = a.target_id;
+        INSERT INTO server_draft_quotes (draft_id, position, quote_id, label, text)
+        SELECT d.id, q.position, q.quote_id, q.label, q.text
+        FROM _server_draft_quotes_backup AS q
+        JOIN server_drafts AS d
+            ON d.project_id = q.project_id
+           AND d.scope_kind = q.scope_kind
+           AND d.target_id = q.target_id;
+        DROP TABLE _server_draft_quotes_backup;
+        DROP TABLE _server_draft_attachments_backup;
+        DROP TABLE _server_drafts_backup;
+        CREATE UNIQUE INDEX idx_server_drafts_project_key
+            ON server_drafts(project_id, scope_kind, target_id)
+            WHERE project_id IS NOT NULL;
+        CREATE UNIQUE INDEX idx_server_drafts_scratch_key
+            ON server_drafts(scope_kind, target_id)
+            WHERE project_id IS NULL;",
+        disables_foreign_keys: true,
+    },
 ];

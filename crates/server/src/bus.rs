@@ -63,28 +63,27 @@ pub(crate) async fn push_conversation_ledger(
     conv_id: ConversationId,
 ) {
     let store = Arc::clone(store);
-    let project_id =
-        match task::spawn_blocking(move || store.conversation_project_id(conv_id)).await {
-            Ok(Ok(project_id)) => project_id,
-            Ok(Err(err)) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    %err,
-                    "failed to resolve conversation project_id for ledger change signal"
-                );
-                None
-            }
-            Err(err) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    %err,
-                    "conversation project_id lookup task failed for ledger change signal"
-                );
-                None
-            }
-        };
-    if let Some(project_id) = project_id {
-        bus.push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
+    let scope = match task::spawn_blocking(move || store.conversation_change_scope(conv_id)).await {
+        Ok(Ok(scope)) => scope,
+        Ok(Err(err)) => {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                %err,
+                "failed to resolve conversation change scope for ledger change signal"
+            );
+            None
+        }
+        Err(err) => {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                %err,
+                "conversation change scope lookup task failed for ledger change signal"
+            );
+            None
+        }
+    };
+    if let Some(scope) = scope {
+        bus.push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
     }
 }
 

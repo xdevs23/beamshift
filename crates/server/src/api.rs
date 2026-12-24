@@ -1279,6 +1279,23 @@ fn find_vm_owner_project_id(
     None
 }
 
+async fn discard_scratch_dir_if_present(
+    context: &ServerContext,
+    scratch_dir: Option<PathBuf>,
+) -> Result<Option<ScratchSummary>, ApiError> {
+    match scratch_dir {
+        Some(dir) => {
+            let scratch_cleanup = Arc::clone(&context.scratch_cleanup);
+            task::spawn_blocking(move || -> Option<ScratchSummary> {
+                scratch_cleanup.discard_stopped_vm_dir(&dir)
+            })
+            .await
+            .map_err(|_| ApiError::internal("VM stop task failed"))
+        }
+        None => Ok(None),
+    }
+}
+
 pub async fn stop_vm(
     session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
@@ -1292,18 +1309,32 @@ pub async fn stop_vm(
             .map_err(|_| ApiError::internal("VM stop task failed"))?
             .map_err(ApiError::from_store)?
             .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
-        let allowed = match conversation.kind {
-            ConversationKind::Manager => {
-                session.allows_project(Permission::ProjectManagerWrite, &conversation.project_id)
-                    || session.allows_project(Permission::ProjectVmStop, &conversation.project_id)
+        let allowed = match (conversation.kind, conversation.project_id.as_ref()) {
+            (ConversationKind::Manager, Some(project_id)) => {
+                session.allows_project(Permission::ProjectManagerWrite, project_id)
+                    || session.allows_project(Permission::ProjectVmStop, project_id)
             }
-            ConversationKind::Coding | ConversationKind::Subagent => {
-                session.allows_project(Permission::ProjectVmStop, &conversation.project_id)
+            (ConversationKind::Coding | ConversationKind::Subagent, Some(project_id)) => {
+                session.allows_project(Permission::ProjectVmStop, project_id)
             }
+            (ConversationKind::Scratch, None) => {
+                session.allows_untargeted(Permission::HostScratchUse)
+            }
+            _ => false,
         };
         if !allowed {
             return Err(ApiError::not_found("vm_not_found", "VM is not running."));
         }
+        let scratch_dir = if conversation.kind == ConversationKind::Scratch {
+            let store = Arc::clone(&context.store);
+            task::spawn_blocking(move || store.get_scratch_session(conv_id))
+                .await
+                .map_err(|_| ApiError::internal("VM stop task failed"))?
+                .map_err(ApiError::from_store)?
+                .map(|scratch| scratch.dir)
+        } else {
+            None
+        };
         if stop_manager_vm_if_owned(
             &context.manager_vms,
             &context.manager_runner,
@@ -1314,12 +1345,8 @@ pub async fn stop_vm(
         )
         .await?
         {
-            return Ok((
-                StatusCode::OK,
-                Json(StopVmResponse {
-                    deleted_scratch: None,
-                }),
-            ));
+            let deleted_scratch = discard_scratch_dir_if_present(&context, scratch_dir).await?;
+            return Ok((StatusCode::OK, Json(StopVmResponse { deleted_scratch })));
         }
     }
     let owner_resolution = resolve_daemon_vm_owner(&context, &valid_id).await?;
@@ -1356,17 +1383,7 @@ pub async fn stop_vm(
     context
         .bus
         .push(ChangeSignal::scoped(ChangeTopic::Tabs, tab_scope));
-    let deleted_scratch = match scratch_dir {
-        Some(dir) => {
-            let scratch_cleanup = Arc::clone(&context.scratch_cleanup);
-            task::spawn_blocking(move || -> Option<ScratchSummary> {
-                scratch_cleanup.discard_stopped_vm_dir(&dir)
-            })
-            .await
-            .map_err(|_| ApiError::internal("VM stop task failed"))?
-        }
-        None => None,
-    };
+    let deleted_scratch = discard_scratch_dir_if_present(&context, scratch_dir).await?;
     Ok((StatusCode::OK, Json(StopVmResponse { deleted_scratch })))
 }
 
@@ -1428,13 +1445,13 @@ pub(crate) async fn stop_manager_vm_if_owned(
     let Some(conv_id) = manager_vms.conversation_for_vm(vm_id).await else {
         return Ok(false);
     };
-    let project_id = manager_vms.conversation_project_id(conv_id).await;
+    let scope = manager_vms.conversation_change_scope(conv_id).await;
     match manager_runner.stop_owning_vm(conv_id, vm_id).await {
         StopOwningVmOutcome::Stopped => {
             mcp_auth.revoke_vm(vm_id).await;
             agentd.revoke_vm(vm_id).await;
-            if let Some(project_id) = project_id {
-                bus.push(ChangeSignal::for_project(ChangeTopic::Tabs, project_id));
+            if let Some(scope) = scope {
+                bus.push(ChangeSignal::scoped(ChangeTopic::Tabs, scope));
             }
             Ok(true)
         }

@@ -295,13 +295,14 @@ pub(crate) fn resolve_project_dir(
 
 pub(crate) fn resolve_vm_launch_mode(
     store: &SqliteStore,
-    project: &Project,
+    project: Option<&Project>,
     conv_id: ConversationId,
     kind: ConversationKind,
     worktree_id: Option<&WorktreeId>,
 ) -> Result<VmLaunchMode, ManagerRunnerError> {
     match kind {
         ConversationKind::Manager | ConversationKind::Subagent => {
+            let project = project.ok_or(ManagerRunnerError::ProjectNotFound)?;
             let primary_worktree = match project.source_kind {
                 ProjectSourceKind::ManagedGit => store
                     .get_primary_worktree(&project.id)
@@ -316,7 +317,17 @@ pub(crate) fn resolve_vm_launch_mode(
             })
         }
         ConversationKind::Coding => {
+            let project = project.ok_or(ManagerRunnerError::ProjectNotFound)?;
             resolve_coding_vm_launch_mode(store, project, conv_id, worktree_id)
+        }
+        ConversationKind::Scratch => {
+            let session = store
+                .get_scratch_session(conv_id)
+                .map_err(|source| ManagerRunnerError::LoadScratchSession { source })?
+                .ok_or(ManagerRunnerError::ScratchSessionMissing)?;
+            Ok(VmLaunchMode::Scratch {
+                scratch_dir: session.dir,
+            })
         }
     }
 }
@@ -388,6 +399,12 @@ fn resolve_coding_vm_launch_mode(
 pub(super) fn coding_system_prompt(project_dir: &str, attachments_dir: &str) -> String {
     format!(
         "Your read-write project working directory is `{project_dir}`. User-uploaded attachments for this session are stored in `{attachments_dir}`. To delegate work to subagents, use the Beamshift subagent MCP tools (`subagent_list_models`, `subagent_spawn`, `subagent_send_message`, `subagent_stop`, `subagent_list`, and `subagent_get_result`) rather than native harness subagents or workflows; after spawning subagents, end your turn instead of polling and Beamshift will wake this conversation automatically when subagent results arrive."
+    )
+}
+
+pub(super) fn scratch_system_prompt(scratch_dir: &str, attachments_dir: &str) -> String {
+    format!(
+        "You are running inside an ephemeral scratch session without an attached project or board. Your temporary read-write working directory is `{scratch_dir}`; its contents are discarded when this VM stops. User-uploaded attachments for this session are stored in `{attachments_dir}`."
     )
 }
 
@@ -1713,7 +1730,7 @@ mod tests {
         let ctx = TurnContext {
             conversation: Conversation {
                 id: ConversationId::new(1),
-                project_id: ProjectId::new("proj-test"),
+                project_id: Some(ProjectId::new("proj-test")),
                 kind: ConversationKind::Manager,
                 worktree_id: None,
                 parent_id: None,
@@ -2408,7 +2425,7 @@ mod tests {
         let ctx = TurnContext {
             conversation: Conversation {
                 id: ConversationId::new(1),
-                project_id: ProjectId::new("proj-test"),
+                project_id: Some(ProjectId::new("proj-test")),
                 kind: ConversationKind::Manager,
                 worktree_id: None,
                 parent_id: None,
@@ -3029,7 +3046,7 @@ mod tests {
         })?;
         let local_mode = resolve_vm_launch_mode(
             &store,
-            &local_project,
+            Some(&local_project),
             ConversationId::new(1),
             ConversationKind::Coding,
             None,
@@ -3049,7 +3066,7 @@ mod tests {
         assert!(matches!(
             resolve_vm_launch_mode(
                 &store,
-                &missing_local,
+                Some(&missing_local),
                 ConversationId::new(1),
                 ConversationKind::Coding,
                 None,
@@ -3133,7 +3150,13 @@ mod tests {
             Some(&feat.id),
         )?;
         let resolve = |wt_id| {
-            resolve_vm_launch_mode(&store, &managed, conv.id, ConversationKind::Coding, wt_id)
+            resolve_vm_launch_mode(
+                &store,
+                Some(&managed),
+                conv.id,
+                ConversationKind::Coding,
+                wt_id,
+            )
         };
 
         assert_eq!(

@@ -140,15 +140,23 @@ pub fn build_select_session_callback(
             owner: entry.place.owner(),
             vm_id,
         }),
-        SessionTarget::Headless(conversation_id) => {
-            if let SessionOwner::Project(project_id) = entry.place.owner() {
+        SessionTarget::Headless(conversation_id) => match entry.place.owner() {
+            SessionOwner::Project(project_id) => {
                 deps.set_open_popover.set(PopoverKind::None);
                 deps.set_url_state.update(|current| {
                     current.open_project_headless_chat(project_id, Some(conversation_id));
                 });
                 close_overlays(deps);
             }
-        }
+            SessionOwner::Scratch => {
+                deps.set_open_popover.set(PopoverKind::None);
+                deps.set_url_state.update(|current| {
+                    current.open_scratch_chat_target(ChatRouteTarget::Selected(conversation_id));
+                });
+                close_overlays(deps);
+            }
+            SessionOwner::HostLogin => {}
+        },
     })
 }
 

@@ -44,6 +44,9 @@ pub(super) enum SupervisionNavTarget {
         project_id: String,
         conversation_id: i64,
     },
+    ScratchSession {
+        conversation_id: i64,
+    },
 }
 
 #[must_use]
@@ -126,12 +129,25 @@ pub(super) fn navigation_target_for_agent(
     agent: &SupervisionAgentDto,
 ) -> Option<SupervisionNavTarget> {
     match agent.kind {
-        SupervisionAgentKindWire::Manager => Some(SupervisionNavTarget::Manager {
-            project_id: agent.project_id.clone(),
-            conversation_id: agent.conversation_id,
-        }),
-        SupervisionAgentKindWire::Coding => Some(SupervisionNavTarget::CodingSession {
-            project_id: agent.project_id.clone(),
+        SupervisionAgentKindWire::Manager => {
+            agent
+                .project_id
+                .clone()
+                .map(|project_id| SupervisionNavTarget::Manager {
+                    project_id,
+                    conversation_id: agent.conversation_id,
+                })
+        }
+        SupervisionAgentKindWire::Coding => {
+            agent
+                .project_id
+                .clone()
+                .map(|project_id| SupervisionNavTarget::CodingSession {
+                    project_id,
+                    conversation_id: agent.conversation_id,
+                })
+        }
+        SupervisionAgentKindWire::Scratch => Some(SupervisionNavTarget::ScratchSession {
             conversation_id: agent.conversation_id,
         }),
         SupervisionAgentKindWire::Unknown => None,
@@ -155,6 +171,9 @@ pub(super) fn apply_navigation_target(url_state: &mut UrlState, target: &Supervi
             conversation_id,
         } => {
             url_state.open_project_headless_chat(project_id.clone(), Some(*conversation_id));
+        }
+        SupervisionNavTarget::ScratchSession { conversation_id } => {
+            url_state.open_scratch_chat_target(ChatRouteTarget::Selected(*conversation_id));
         }
     }
 }

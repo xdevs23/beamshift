@@ -136,16 +136,16 @@ use sidepane::{
     GlobalDraftReviewModal, GlobalSidepane, SidepaneCtx, SidepaneDockPill, setup_sidepane_url_sync,
 };
 use socket::{ConnectionState, RevSignals, ServerSocketLifecycle, SocketHandle};
-use stages::{ManagerStage, SessionsChatStage, SupervisionStage, TerminalEmptyStage};
-use styles::{POP_SHEET, RimTone};
-use switcher::{
-    LaunchTarget, PaneView, RowBudget, SwitcherCtx, SwitcherDialog, SwitcherDialogs, SwitcherPane,
+use stages::{
+    ManagerStage, ScratchChatStage, SessionsChatStage, SupervisionStage, TerminalEmptyStage,
 };
+use styles::{POP_SHEET, RimTone};
+use switcher::{PaneView, RowBudget, SwitcherCtx, SwitcherDialog, SwitcherDialogs, SwitcherPane};
 use terminal::TerminalStage;
 use theme::ThemeMode;
 use url_state::{
-    SheetView, Stage, UrlState, WorkspaceTarget, order_projects_by_recent, promote_recent_project,
-    recall_recent_projects, remember_recent_projects, sync_signal_with_url,
+    ChatRouteTarget, SheetView, Stage, UrlState, WorkspaceTarget, order_projects_by_recent,
+    promote_recent_project, recall_recent_projects, remember_recent_projects, sync_signal_with_url,
 };
 use voice::VoiceController;
 use voice_hotkey::install_voice_hotkey;
@@ -298,7 +298,7 @@ fn App() -> impl IntoView {
         let (wanted, in_special) = url_state.with(|state| {
             (
                 state.project_id().map(str::to_owned),
-                state.scratch_tab().is_some() || state.host_login_tab().is_some(),
+                state.is_scratch_workspace() || state.host_login_tab().is_some(),
             )
         });
         if in_special {
@@ -309,7 +309,7 @@ fn App() -> impl IntoView {
     });
 
     let workspace = Memo::new(move |_| {
-        if url_state.with(|state| state.scratch_tab().is_some()) {
+        if url_state.with(UrlState::is_scratch_workspace) {
             return Workspace::Scratch;
         }
         if url_state.with(|state| state.host_login_tab().is_some()) {
@@ -546,10 +546,20 @@ fn App() -> impl IntoView {
         })
     });
     let active_vm_id = Memo::new(move |_| active_tab.get().and_then(|tab| tab.vm_id));
+    let active_scratch_chat = RwSignal::new(Option::<ScratchSummary>::None);
+    let on_active_scratch_change = Callback::new(move |next: Option<ScratchSummary>| {
+        if !active_scratch_chat.is_disposed() {
+            active_scratch_chat.set(next);
+        }
+    });
     let active_scratch = Memo::new(move |_| {
-        active_tab
-            .get()
-            .and_then(|tab| tab.owner.scratch().cloned())
+        if url_state.with(|state| state.scratch_chat_target().is_some()) {
+            active_scratch_chat.get()
+        } else {
+            active_tab
+                .get()
+                .and_then(|tab| tab.owner.scratch().cloned())
+        }
     });
     let has_project = Memo::new(move |_| active_project.get().is_some());
     let can_open_session = Memo::new(move |_| {
@@ -678,6 +688,14 @@ fn App() -> impl IntoView {
     });
     provide_context(hotbar);
 
+    let open_scratch_chat = Callback::new(move |()| {
+        on_close_overlays.run(());
+        set_url_state.update(|current| {
+            current.close_sheet();
+            current.open_scratch_chat_target(ChatRouteTarget::NewChat);
+        });
+    });
+
     let switcher = SwitcherCtx {
         projects: recent_projects,
         worktrees_by_project,
@@ -695,6 +713,7 @@ fn App() -> impl IntoView {
         select_project,
         select_session,
         open_session,
+        open_scratch_chat,
         add_project: open_add_project,
         edit_project: open_edit_project,
     };
@@ -708,7 +727,8 @@ fn App() -> impl IntoView {
             switcher_dialog.set(Some(SwitcherDialog::AllSessions));
         }
     });
-    let toggle_new_tab = build_toggle_new_tab(open_popover, set_open_popover, workspace, switcher);
+    let toggle_new_tab =
+        build_toggle_new_tab(open_popover, set_open_popover, workspace, open_scratch_chat);
     let on_open_tab = build_open_tab_callback(open_session);
     let on_attach_vm = Callback::new(move |vm_id: String| {
         if let Some(owner) = workspace.with_untracked(Workspace::session_owner) {
@@ -897,6 +917,7 @@ fn App() -> impl IntoView {
         open_edit_project,
         open_session,
         on_switch_to_headless_chat,
+        on_active_scratch_change,
         toggle_new_tab,
         show_toast,
     };
@@ -1001,6 +1022,7 @@ struct WorkspaceStageDeps {
     open_edit_project: Callback<ProjectRecord>,
     open_session: Callback<SessionRequest>,
     on_switch_to_headless_chat: Callback<()>,
+    on_active_scratch_change: Callback<Option<ScratchSummary>>,
     toggle_new_tab: Callback<()>,
     show_toast: Callback<(String, bool)>,
 }
@@ -1052,7 +1074,8 @@ fn WorkspaceStagePlaceholder(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StageTargetKey {
     Dashboard,
-    Scratch,
+    ScratchTerminal,
+    ScratchChat,
     HostLogin,
     Project { id: String, stage: Stage },
 }
@@ -1061,7 +1084,8 @@ impl StageTargetKey {
     fn from_target(target: &WorkspaceTarget) -> Self {
         match target {
             WorkspaceTarget::None => Self::Dashboard,
-            WorkspaceTarget::Scratch { .. } => Self::Scratch,
+            WorkspaceTarget::Scratch { .. } => Self::ScratchTerminal,
+            WorkspaceTarget::ScratchChat { .. } => Self::ScratchChat,
             WorkspaceTarget::HostLogin { .. } => Self::HostLogin,
             WorkspaceTarget::Project { id, stage, .. } => Self::Project {
                 id: id.clone(),
@@ -1077,6 +1101,7 @@ enum StageRouteDecision {
     Loading,
     Forbidden { has_fallback: bool },
     Dashboard,
+    ScratchChat,
     Stage(Stage),
 }
 
@@ -1088,7 +1113,9 @@ fn derive_permitted_route_decision(
 ) -> StageRouteDecision {
     let target_permitted = match target {
         StageTargetKey::Dashboard => resolved.can_host_dashboard_read(),
-        StageTargetKey::Scratch => resolved.can_host_scratch_use(),
+        StageTargetKey::ScratchTerminal | StageTargetKey::ScratchChat => {
+            resolved.can_host_scratch_use()
+        }
         StageTargetKey::HostLogin => resolved.can_host_harnesses_manage(),
         StageTargetKey::Project { id, stage } => resolved.can_project_stage(id, *stage),
     };
@@ -1100,7 +1127,8 @@ fn derive_permitted_route_decision(
     }
     match target {
         StageTargetKey::Dashboard => StageRouteDecision::Dashboard,
-        StageTargetKey::Scratch | StageTargetKey::HostLogin => {
+        StageTargetKey::ScratchChat => StageRouteDecision::ScratchChat,
+        StageTargetKey::ScratchTerminal | StageTargetKey::HostLogin => {
             StageRouteDecision::Stage(Stage::Sessions)
         }
         StageTargetKey::Project { stage, .. } => StageRouteDecision::Stage(*stage),
@@ -1182,6 +1210,19 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
             StageRouteDecision::Dashboard => {
                 view! { <DashboardStage deps=dashboard_deps /> }.into_any()
             }
+            StageRouteDecision::ScratchChat => view! {
+                <ScratchChatStage
+                    url_state=deps.url_state
+                    ledger_rev=deps.ledger_rev
+                    catalog_rev=deps.catalog_rev
+                    set_url_state=deps.set_url_state
+                    show_toast=deps.show_toast
+                    voice_model=deps.voice.model
+                    on_backdrop_click=deps.close_popovers
+                    on_active_scratch_change=deps.on_active_scratch_change
+                />
+            }
+            .into_any(),
             StageRouteDecision::Stage(Stage::Manager) => view! {
                 <ManagerStage
                     url_state=deps.url_state
@@ -1798,10 +1839,12 @@ fn setup_title_sync(
                         String::from("Beamshift")
                     }
                 },
-                WorkspaceTarget::Scratch { .. } => active_scratch.get().map_or_else(
-                    || String::from("Beamshift"),
-                    |scratch| format!("{} · Beamshift", scratch.name),
-                ),
+                WorkspaceTarget::Scratch { .. } | WorkspaceTarget::ScratchChat { .. } => {
+                    active_scratch.get().map_or_else(
+                        || String::from("Scratch · Beamshift"),
+                        |scratch| format!("{} · Beamshift", scratch.name),
+                    )
+                }
                 WorkspaceTarget::HostLogin { .. } => String::from("Host login · Beamshift"),
             };
             document.set_title(&title);
@@ -1813,11 +1856,11 @@ fn build_toggle_new_tab(
     open_popover: ReadSignal<PopoverKind>,
     set_open_popover: WriteSignal<PopoverKind>,
     workspace: Memo<Workspace>,
-    switcher: SwitcherCtx,
+    open_scratch_chat: Callback<()>,
 ) -> Callback<()> {
     Callback::new(move |()| {
         if workspace.with_untracked(|current| *current == Workspace::Scratch) {
-            switcher.open_at(SwitcherPane::ChooseHarness(LaunchTarget::Scratch));
+            open_scratch_chat.run(());
             return;
         }
         let next = if open_popover.get_untracked() == PopoverKind::NewTab {
@@ -2004,5 +2047,39 @@ mod tests {
         assert_eq!(d1, d2);
         assert_eq!(d1, d3);
         assert_eq!(d4, StageRouteDecision::Forbidden { has_fallback: true });
+    }
+
+    #[test]
+    fn scratch_chat_route_decision_gates_on_host_scratch_use_and_keeps_same_stage_key() {
+        let with_scratch = resolved_access(vec![23, 24], BTreeMap::new());
+        let without_scratch = resolved_access(vec![23], BTreeMap::new());
+        let projects = Vec::new();
+
+        let scratch_root = UrlState::parse_path("/scratch");
+        let scratch_new = UrlState::parse_path("/scratch/chat/new");
+        let scratch_conv = UrlState::parse_path("/scratch/chat/17");
+        let scratch_terminal = UrlState::parse_path("/scratch/tab-1");
+
+        let key_root = StageTargetKey::from_target(&scratch_root.target);
+        let key_new = StageTargetKey::from_target(&scratch_new.target);
+        let key_conv = StageTargetKey::from_target(&scratch_conv.target);
+        let key_term = StageTargetKey::from_target(&scratch_terminal.target);
+        assert_eq!(key_root, StageTargetKey::ScratchChat);
+        assert_eq!(key_root, key_new);
+        assert_eq!(key_new, key_conv);
+        assert_eq!(key_term, StageTargetKey::ScratchTerminal);
+
+        assert_eq!(
+            derive_permitted_route_decision(&with_scratch, &key_conv, || true, |f| f(&projects)),
+            StageRouteDecision::ScratchChat
+        );
+        assert_eq!(
+            derive_permitted_route_decision(&with_scratch, &key_term, || true, |f| f(&projects)),
+            StageRouteDecision::Stage(Stage::Sessions)
+        );
+        assert_eq!(
+            derive_permitted_route_decision(&without_scratch, &key_conv, || true, |f| f(&projects)),
+            StageRouteDecision::Forbidden { has_fallback: true }
+        );
     }
 }

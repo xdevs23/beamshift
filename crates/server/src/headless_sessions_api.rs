@@ -24,6 +24,7 @@ use crate::manager_records::stored_config_to_conversation_config;
 use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::ManagedVmSnapshot;
 use crate::routes::ServerContext;
+use crate::scratch;
 use crate::scratch_cleanup::load_project_roots;
 use crate::vms;
 
@@ -41,11 +42,10 @@ pub async fn list_headless_sessions(
         Ok::<_, ApiError>(
             sessions
                 .into_iter()
-                .filter(|item| {
-                    permissions.allows_project(
-                        Permission::ProjectVmRead,
-                        &ProjectId::new(item.project_id.clone()),
-                    )
+                .filter(|item| match item.project_id.as_ref() {
+                    Some(project_id) => permissions
+                        .allows_project(Permission::ProjectVmRead, &ProjectId::new(project_id)),
+                    None => permissions.allows_untargeted(Permission::HostScratchUse),
                 })
                 .collect(),
         )
@@ -75,6 +75,7 @@ pub(crate) struct ConversationMetadataLoader<'a> {
     store: &'a SqliteStore,
     manager_runner: &'a ManagerRunner,
     summaries: HashMap<(ProjectId, ConversationKind), HashMap<ConversationId, ConversationSummary>>,
+    scratch_summaries: Option<HashMap<ConversationId, ConversationSummary>>,
 }
 
 impl<'a> ConversationMetadataLoader<'a> {
@@ -83,15 +84,35 @@ impl<'a> ConversationMetadataLoader<'a> {
             store,
             manager_runner,
             summaries: HashMap::new(),
+            scratch_summaries: None,
         }
     }
 
     fn summary_for(
         &mut self,
-        project_id: &ProjectId,
+        project_id: Option<&ProjectId>,
         kind: ConversationKind,
         conv_id: ConversationId,
     ) -> Result<Option<ConversationSummary>, ApiError> {
+        let Some(project_id) = project_id else {
+            if kind != ConversationKind::Scratch {
+                return Ok(None);
+            }
+            let summaries = match &mut self.scratch_summaries {
+                Some(loaded) => loaded,
+                slot @ None => {
+                    let loaded: HashMap<ConversationId, ConversationSummary> = self
+                        .store
+                        .list_scratch_conversation_summaries()
+                        .map_err(ApiError::from_store)?
+                        .into_iter()
+                        .map(|(summary, _)| (summary.conversation_id, summary))
+                        .collect();
+                    slot.insert(loaded)
+                }
+            };
+            return Ok(summaries.get(&conv_id).cloned());
+        };
         let project_summaries = match self.summaries.entry((project_id.clone(), kind)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(slot) => {
@@ -113,7 +134,7 @@ impl<'a> ConversationMetadataLoader<'a> {
         conv: &Conversation,
         vm_snapshot: Option<&ManagedVmSnapshot>,
     ) -> Result<ConversationRuntimeMetadata, ApiError> {
-        let summary = self.summary_for(&conv.project_id, conv.kind, conv.id)?;
+        let summary = self.summary_for(conv.project_id.as_ref(), conv.kind, conv.id)?;
         let latest_config = self
             .store
             .latest_conversation_config(conv.id)
@@ -198,9 +219,21 @@ impl<'a> HeadlessSessionCollector<'a> {
             .and_then(|vm_id| self.vm_uptimes.get(vm_id.as_str()).copied())
             .or_else(|| vm_snapshot.map(|vm| vm.started_at.elapsed().as_secs()));
 
+        let scratch_summary = if conv.kind == ConversationKind::Scratch {
+            self.metadata
+                .store
+                .get_scratch_session(conv.id)
+                .map_err(ApiError::from_store)?
+                .as_ref()
+                .and_then(scratch::summarize_scratch_session)
+        } else {
+            None
+        };
+
         Ok(HeadlessSessionSummary {
             conversation_id: conv.id.as_i64(),
-            project_id: conv.project_id.into_inner(),
+            project_id: conv.project_id.map(ProjectId::into_inner),
+            scratch: scratch_summary,
             title: meta.title,
             harness: meta.harness,
             worktree_branch: meta.worktree_branch,
@@ -221,8 +254,10 @@ fn collect_headless_sessions(
         .map_err(ApiError::from_store)?
         .into_iter()
         .filter(|conv| {
-            conv.kind == ConversationKind::Coding
-                && (vm_snapshots.contains_key(&conv.id) || manager_runner.is_busy(conv.id))
+            matches!(
+                conv.kind,
+                ConversationKind::Coding | ConversationKind::Scratch
+            ) && (vm_snapshots.contains_key(&conv.id) || manager_runner.is_busy(conv.id))
         })
         .collect();
 
@@ -428,7 +463,7 @@ mod tests {
                 .find(|item| item.conversation_id == conv_id.as_i64())
         };
         assert!(find(idle_conv.id).is_some_and(|item| {
-            item.project_id == "proj-git"
+            item.project_id.as_deref() == Some("proj-git")
                 && item.title.as_deref() == Some("Refactor parser")
                 && item.harness.as_ref().map(HarnessId::as_str) == Some("codex")
                 && item.worktree_branch.as_deref() == Some("feat/parser")
@@ -436,7 +471,7 @@ mod tests {
                 && item.uptime_secs.is_some()
         }));
         assert!(find(booting_conv.id).is_some_and(|item| {
-            item.project_id == "proj-local"
+            item.project_id.as_deref() == Some("proj-local")
                 && item.title.is_none()
                 && item.harness.as_ref().map(HarnessId::as_str) == Some("claude")
                 && item.worktree_branch.is_none()
@@ -444,7 +479,7 @@ mod tests {
                 && item.uptime_secs.is_some()
         }));
         assert!(find(running_no_vm_no_harness.id).is_some_and(|item| {
-            item.project_id == "proj-local"
+            item.project_id.as_deref() == Some("proj-local")
                 && item.harness.is_none()
                 && item.status == AgentSessionStatusWire::Running
                 && item.uptime_secs.is_none()
@@ -551,6 +586,126 @@ mod tests {
         assert_eq!(response.len(), 1);
         assert_eq!(response[0].conversation_id, active_coding.id.as_i64());
         assert_eq!(response[0].status, AgentSessionStatusWire::Idle);
+
+        fixture.shutdown_context().await;
+        Ok(())
+    }
+
+    fn session_with_single_permission(
+        store: &beamshift_store::SqliteStore,
+        role_name: &str,
+        scope: beamshift_core::access::PermissionScope,
+        permission: beamshift_core::access::Permission,
+    ) -> Result<super::AuthenticatedSession, ApiTestError> {
+        use beamshift_core::access::{AccessStore, AppendPermissionEventSpec, LedgerEventType};
+
+        let role = store.create_role(role_name)?;
+        let granted = store.append_permission_event(&AppendPermissionEventSpec {
+            role_id: role.id,
+            scope,
+            permission,
+            event_type: LedgerEventType::Granted,
+            actor_link_id: None,
+        })?;
+        assert_eq!(granted.role_id, role.id);
+        Ok(crate::auth_test_support::session_for_role(store, role.id)?)
+    }
+
+    #[tokio::test]
+    async fn list_headless_sessions_gates_scratch_sessions_on_host_scratch_use()
+    -> Result<(), ApiTestError> {
+        use beamshift_core::access::{Permission, PermissionScope};
+
+        let (fixture, defer_signal) =
+            StopVmRouteFixture::new("beamshift-headless-scratch-rbac").await?;
+        drop(defer_signal);
+        let project_id = create_test_project(
+            &fixture,
+            "proj-coding",
+            "Coding App",
+            "coding-app",
+            ProjectSourceKind::Local,
+        )?;
+        let coding_conv = create_conversation_with_harness(
+            &fixture,
+            &project_id,
+            ConversationKind::Coding,
+            None,
+            "codex",
+        )?;
+        insert_tracked_vm_with_id(
+            &fixture.context.manager_vms,
+            coding_conv.id,
+            VmId::parse("vm-coding-only")?,
+            false,
+        )
+        .await;
+
+        let scratch_dir = fixture.dir.path.join("scratch-1");
+        fs::create_dir_all(&scratch_dir)?;
+        let (scratch_conv, _) = fixture.context.store.create_scratch_conversation(
+            "scratch-ephemeral-1",
+            &scratch_dir.to_string_lossy(),
+            &[config_block("pi")],
+        )?;
+        insert_tracked_vm_with_id(
+            &fixture.context.manager_vms,
+            scratch_conv.id,
+            VmId::parse("vm-scratch-headless")?,
+            false,
+        )
+        .await;
+
+        let project_only_session = session_with_single_permission(
+            &fixture.context.store,
+            "project-vm-only",
+            PermissionScope::Project(project_id.clone()),
+            Permission::ProjectVmRead,
+        )?;
+        let project_only_list =
+            list_headless_sessions(project_only_session, State(Arc::clone(&fixture.context)))
+                .await?
+                .0;
+        assert_eq!(project_only_list.len(), 1);
+        assert_eq!(
+            project_only_list[0].conversation_id,
+            coding_conv.id.as_i64()
+        );
+        assert_eq!(
+            project_only_list[0].project_id.as_deref(),
+            Some(project_id.as_str())
+        );
+        assert!(project_only_list[0].scratch.is_none());
+
+        let scratch_only_session = session_with_single_permission(
+            &fixture.context.store,
+            "scratch-only",
+            PermissionScope::Global,
+            Permission::HostScratchUse,
+        )?;
+        let scratch_only_list =
+            list_headless_sessions(scratch_only_session, State(Arc::clone(&fixture.context)))
+                .await?
+                .0;
+        assert_eq!(scratch_only_list.len(), 1);
+        assert_eq!(
+            scratch_only_list[0].conversation_id,
+            scratch_conv.id.as_i64()
+        );
+        assert_eq!(scratch_only_list[0].project_id, None);
+        assert_eq!(
+            scratch_only_list[0]
+                .scratch
+                .as_ref()
+                .map(|summary| summary.name.as_str()),
+            Some("scratch-ephemeral-1")
+        );
+
+        let owner = crate::auth_test_support::owner_session(&fixture.context.store)?;
+        let owner_list = list_headless_sessions(owner, State(Arc::clone(&fixture.context)))
+            .await?
+            .0;
+        assert_eq!(owner_list.len(), 2);
 
         fixture.shutdown_context().await;
         Ok(())

@@ -37,8 +37,18 @@ fn sample_agent(
 ) -> SupervisionAgentDto {
     SupervisionAgentDto {
         conversation_id,
-        project_id: String::from("proj-alpha"),
-        project_name: String::from("Alpha"),
+        project_id: (kind != SupervisionAgentKindWire::Scratch).then(|| String::from("proj-alpha")),
+        scratch: (kind == SupervisionAgentKindWire::Scratch).then(|| {
+            beamshift_contracts::ScratchSummary {
+                name: String::from("scratch-2026"),
+                path: String::from("/tmp/beamshift-scratch/scratch-2026"),
+            }
+        }),
+        project_name: if kind == SupervisionAgentKindWire::Scratch {
+            String::from("scratch-2026")
+        } else {
+            String::from("Alpha")
+        },
         kind,
         title: Some(format!("Conv {conversation_id}")),
         harness: None,
@@ -254,6 +264,12 @@ fn navigation_targets_map_manager_coding_and_unknown_agents() {
         AgentSessionStatusWire::Booting,
         Vec::new(),
     );
+    let scratch = sample_agent(
+        29,
+        SupervisionAgentKindWire::Scratch,
+        AgentSessionStatusWire::Running,
+        Vec::new(),
+    );
     let unknown = sample_agent(
         33,
         SupervisionAgentKindWire::Unknown,
@@ -269,6 +285,9 @@ fn navigation_targets_map_manager_coding_and_unknown_agents() {
         project_id: String::from("proj-alpha"),
         conversation_id: 22,
     };
+    let expected_scratch = SupervisionNavTarget::ScratchSession {
+        conversation_id: 29,
+    };
     assert_eq!(
         navigation_target_for_agent(&manager),
         Some(expected_manager.clone())
@@ -276,6 +295,10 @@ fn navigation_targets_map_manager_coding_and_unknown_agents() {
     assert_eq!(
         navigation_target_for_agent(&coding),
         Some(expected_coding.clone())
+    );
+    assert_eq!(
+        navigation_target_for_agent(&scratch),
+        Some(expected_scratch.clone())
     );
     assert_eq!(navigation_target_for_agent(&unknown), None);
 
@@ -293,4 +316,12 @@ fn navigation_targets_map_manager_coding_and_unknown_agents() {
     assert_eq!(coding_url.project_id(), Some("proj-alpha"));
     assert_eq!(coding_url.sessions_chat_conversation_id(), Some(22));
     assert_eq!(coding_url.to_path(), "/p/proj-alpha/sessions/chat/22");
+
+    let mut scratch_url = UrlState::parse_path("/p/proj-other/supervision");
+    apply_navigation_target(&mut scratch_url, &expected_scratch);
+    assert_eq!(scratch_url.stage(), Stage::Sessions);
+    assert!(scratch_url.is_headless_chat_mode());
+    assert_eq!(scratch_url.project_id(), None);
+    assert_eq!(scratch_url.scratch_chat_conversation_id(), Some(29));
+    assert_eq!(scratch_url.to_path(), "/scratch/chat/29");
 }

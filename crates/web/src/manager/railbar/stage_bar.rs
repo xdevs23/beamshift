@@ -8,6 +8,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{HtmlInputElement, KeyboardEvent, MouseEvent};
 
 use crate::access::AccessCtx;
+use crate::chat_role::ChatScope;
 use crate::git_panel::GitStatusTrigger;
 use crate::icons::{
     IconAlertCircle, IconBell, IconBellOff, IconCheck, IconChevronDown, IconClose, IconGitFork,
@@ -19,11 +20,22 @@ use crate::manager::railbar::chat_list::title_for_display;
 use crate::manager::railbar::rename_flow::{RenameCommit, RenameSurface, format_title_rejection};
 use crate::manager::railbar::tree::visible_effective_parent;
 use crate::manager::railbar::{
-    RailbarCtx, RailbarState, focus_and_select_input, focus_html_element, hidden_ids_for_project,
+    RailbarCtx, RailbarState, focus_and_select_input, focus_html_element, hidden_ids_for_scope,
 };
 use crate::manager::schedules::SchedulesControl;
 use crate::manager::session_controls::{SessionWorktreeSelector, SessionsModeSwitcher};
 use crate::spinner::Spinner;
+
+fn derive_can_stop_vm(scope: Memo<Option<ChatScope>>) -> Memo<bool> {
+    let access = use_context::<AccessCtx>();
+    Memo::new(move |_| {
+        access.is_some_and(|a| match scope.get() {
+            Some(ChatScope::Project(pid)) => a.can_project_vm_stop(&pid),
+            Some(ChatScope::Scratch) => a.can_host_scratch_use(),
+            None => false,
+        })
+    })
+}
 
 #[component]
 pub(in crate::manager) fn StageUtilityBar(
@@ -43,9 +55,9 @@ pub(in crate::manager) fn StageUtilityBar(
 
     let active_fork_parent = Memo::new(move |_| {
         let active_id = active_conv_id.get()?;
-        let pid = ctx.project_id.get();
-        let hidden = hidden_ids_for_project(
-            &pid,
+        let scope = ctx.scope.get();
+        let hidden = hidden_ids_for_scope(
+            scope.as_ref(),
             state.delete_flow.pending_delete.get().as_ref(),
             &ctx.deleting_conversation_ids.get(),
         );
@@ -54,10 +66,7 @@ pub(in crate::manager) fn StageUtilityBar(
     });
 
     let has_unread = Memo::new(move |_| !state.unread_ids.with(HashSet::is_empty));
-
-    let access = use_context::<AccessCtx>();
-    let can_stop_vm =
-        Memo::new(move |_| access.is_some_and(|a| a.can_project_vm_stop(&ctx.project_id.get())));
+    let can_stop_vm = derive_can_stop_vm(ctx.scope);
 
     let close_siblings_for_vm_control = Callback::new(move |()| {
         state.close_mobile_drawer(false);
@@ -65,7 +74,7 @@ pub(in crate::manager) fn StageUtilityBar(
             session_controls.worktree_menu_open.set(false);
         }
         close_siblings_for_stop_vm(
-            ctx.schedules.map(|s| s.open),
+            ctx.schedules().map(|s| s.open),
             ctx.overlays().composer_popover,
         );
     });
@@ -113,7 +122,7 @@ pub(in crate::manager) fn StageUtilityBar(
                         />
                     }
                 })}
-                {ctx.schedules.map(|schedules| {
+                {ctx.schedules().map(|schedules| {
                     view! { <SchedulesControl ctx=schedules /> }
                 })}
                 {ctx.session_controls().map(|session_controls| {
@@ -331,7 +340,7 @@ fn StageTitleHeader(
                                 aria-busy=move || if ctx.is_loading_active_chat.get() { "true" } else { "false" }
                                 aria-label="Open chats"
                                 on:click=move |_| {
-                                    if let Some(schedules) = ctx.schedules {
+                                    if let Some(schedules) = ctx.schedules() {
                                         schedules.open.set(false);
                                     }
                                     if let Some(session_controls) = ctx.session_controls() {
@@ -585,7 +594,7 @@ fn BoardNotificationsToggle(
                         return;
                     }
                     state.close_mobile_drawer(false);
-                    if let Some(schedules) = ctx.schedules {
+                    if let Some(schedules) = ctx.schedules() {
                         schedules.open.set(false);
                     }
                     confirm_vm_open.set(false);

@@ -16,7 +16,7 @@ use beamshift_contracts::{
     ServerDraftQuoteDto,
 };
 use beamshift_core::access::{AccessLinkId, Permission};
-use beamshift_core::change::ChangeSignal;
+use beamshift_core::change::{ChangeScope, ChangeSignal};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::server_draft::{
     ClearServerDraftOutcome, DraftKey, DraftScopeKind, MAX_DRAFT_ATTACHMENT_ID_BYTES,
@@ -36,6 +36,7 @@ use crate::board_attachments::BoardAttachmentStore;
 use crate::http_ranges::set_header;
 use crate::manager_attachments::{ManagerAttachmentStore, StagedAttachmentSurface};
 use crate::routes::ServerContext;
+use crate::staged_attachment_store::StagedAttachmentOwner;
 
 #[derive(Debug, Deserialize)]
 pub struct DraftQuery {
@@ -51,6 +52,12 @@ pub fn routes() -> Router<Arc<ServerContext>> {
             "/api/projects/{id}/drafts",
             get(get_draft).put(put_draft).delete(delete_draft),
         )
+        .route(
+            "/api/scratch/drafts",
+            get(get_scratch_draft)
+                .put(put_scratch_draft)
+                .delete(delete_scratch_draft),
+        )
         .layer(DefaultBodyLimit::max(MAX_DRAFT_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(attach_no_store_header))
 }
@@ -63,6 +70,140 @@ async fn attach_no_store_header(request: Request, next: Next) -> Response {
         HeaderValue::from_static("no-store"),
     );
     response
+}
+
+pub async fn get_scratch_draft(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Query(query): Query<DraftQuery>,
+) -> Result<Json<GetServerDraftResponse>, ApiError> {
+    if query.scope_kind != DraftScopeKindWire::ScratchChat {
+        return Err(ApiError::bad_request(
+            "invalid_scope_kind",
+            "Invalid draft scope kind.",
+        ));
+    }
+    session.require_untargeted(Permission::HostScratchUse)?;
+    validate_target_id(&query.target_id)?;
+
+    let key = DraftKey::scratch(query.target_id);
+    let manager_attachments = Arc::clone(&context.manager_attachments);
+    let board_attachments = Arc::clone(&context.board_attachments);
+    let state = run_storage(&context.store, move |store| {
+        let stored = store.get_draft_state(&key).map_err(ApiError::from_store)?;
+        Ok(GetServerDraftResponse {
+            draft: stored
+                .draft
+                .map(|entry| draft_to_dto(entry, &manager_attachments, &board_attachments)),
+            revision: stored.revision,
+        })
+    })
+    .await?;
+
+    Ok(Json(state))
+}
+
+pub async fn put_scratch_draft(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Json(payload): Json<PutServerDraftRequest>,
+) -> Result<Response, ApiError> {
+    if payload.scope_kind != DraftScopeKindWire::ScratchChat {
+        return Err(ApiError::bad_request(
+            "invalid_scope_kind",
+            "Invalid draft scope kind.",
+        ));
+    }
+    session.require_untargeted(Permission::HostScratchUse)?;
+    validate_target_id(&payload.target_id)?;
+    validate_expected_revision(payload.expected_revision)?;
+    let upsert = validate_and_convert_payload(
+        payload.body,
+        payload.title,
+        payload.attachment_ids,
+        payload.quotes,
+    )?;
+
+    let key = DraftKey::scratch(payload.target_id);
+    let expected_revision = payload.expected_revision;
+    let actor_link_id = Some(session.session.link_id);
+    let manager_attachments = Arc::clone(&context.manager_attachments);
+    let board_attachments = Arc::clone(&context.board_attachments);
+    let outcome = run_storage(&context.store, move |store| {
+        let outcome = store
+            .upsert_draft(&key, &upsert, expected_revision, actor_link_id)
+            .map_err(ApiError::from_store)?;
+        Ok(match outcome {
+            UpsertServerDraftOutcome::Saved(state) => {
+                PutRouteOutcome::Saved(PutServerDraftResponse {
+                    draft: state
+                        .draft
+                        .map(|entry| draft_to_dto(entry, &manager_attachments, &board_attachments)),
+                    revision: state.revision,
+                })
+            }
+            UpsertServerDraftOutcome::Conflict(current) => PutRouteOutcome::Conflict(
+                conflict_response(current, &manager_attachments, &board_attachments),
+            ),
+        })
+    })
+    .await?;
+
+    match outcome {
+        PutRouteOutcome::Saved(response) => Ok(Json(response).into_response()),
+        PutRouteOutcome::Conflict(conflict) => {
+            Ok((StatusCode::CONFLICT, Json(conflict)).into_response())
+        }
+    }
+}
+
+pub async fn delete_scratch_draft(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Query(query): Query<DraftQuery>,
+) -> Result<Response, ApiError> {
+    if query.scope_kind != DraftScopeKindWire::ScratchChat {
+        return Err(ApiError::bad_request(
+            "invalid_scope_kind",
+            "Invalid draft scope kind.",
+        ));
+    }
+    session.require_untargeted(Permission::HostScratchUse)?;
+    validate_target_id(&query.target_id)?;
+    validate_expected_revision(query.expected_revision)?;
+
+    let key = DraftKey::scratch(query.target_id);
+    let expected_revision = query.expected_revision;
+    let actor_link_id = Some(session.session.link_id);
+    let manager_attachments = Arc::clone(&context.manager_attachments);
+    let board_attachments = Arc::clone(&context.board_attachments);
+    let outcome = run_storage(&context.store, move |store| {
+        let cleared = store
+            .clear_draft(&key, expected_revision, actor_link_id)
+            .map_err(ApiError::from_store)?;
+        Ok(match cleared {
+            ClearServerDraftOutcome::Cleared(_) => DeleteRouteOutcome::Cleared,
+            ClearServerDraftOutcome::AlreadyEmpty(_) => DeleteRouteOutcome::AlreadyEmpty,
+            ClearServerDraftOutcome::Conflict(current) => DeleteRouteOutcome::Conflict(Box::new(
+                conflict_response(current, &manager_attachments, &board_attachments),
+            )),
+        })
+    })
+    .await?;
+
+    match outcome {
+        DeleteRouteOutcome::Cleared => {
+            context.bus.push(ChangeSignal::scoped(
+                DraftScopeKind::ScratchChat.change_topic(),
+                ChangeScope::Scratch,
+            ));
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        DeleteRouteOutcome::AlreadyEmpty => Ok(StatusCode::NO_CONTENT.into_response()),
+        DeleteRouteOutcome::Conflict(conflict) => {
+            Ok((StatusCode::CONFLICT, Json(*conflict)).into_response())
+        }
+    }
 }
 
 pub async fn get_draft(
@@ -240,6 +381,7 @@ const fn read_permission_for_scope(scope_kind: DraftScopeKind) -> Permission {
     match scope_kind {
         DraftScopeKind::ManagerChat => Permission::ProjectManagerRead,
         DraftScopeKind::CodingChat => Permission::ProjectVmRead,
+        DraftScopeKind::ScratchChat => Permission::HostScratchUse,
         DraftScopeKind::BoardTask | DraftScopeKind::BoardComment => Permission::ProjectBoardRead,
     }
 }
@@ -248,6 +390,7 @@ const fn write_permission_for_scope(scope_kind: DraftScopeKind) -> Permission {
     match scope_kind {
         DraftScopeKind::ManagerChat => Permission::ProjectManagerWrite,
         DraftScopeKind::CodingChat => Permission::ProjectVmUse,
+        DraftScopeKind::ScratchChat => Permission::HostScratchUse,
         DraftScopeKind::BoardTask | DraftScopeKind::BoardComment => Permission::ProjectBoardWrite,
     }
 }
@@ -258,10 +401,9 @@ fn parse_scope_kind(wire: DraftScopeKindWire) -> Result<DraftScopeKind, ApiError
         DraftScopeKindWire::CodingChat => Ok(DraftScopeKind::CodingChat),
         DraftScopeKindWire::BoardTask => Ok(DraftScopeKind::BoardTask),
         DraftScopeKindWire::BoardComment => Ok(DraftScopeKind::BoardComment),
-        DraftScopeKindWire::Unknown => Err(ApiError::bad_request(
-            "invalid_scope_kind",
-            "Invalid draft scope kind.",
-        )),
+        DraftScopeKindWire::ScratchChat | DraftScopeKindWire::Unknown => Err(
+            ApiError::bad_request("invalid_scope_kind", "Invalid draft scope kind."),
+        ),
     }
 }
 
@@ -269,6 +411,7 @@ const fn scope_kind_to_wire(scope_kind: DraftScopeKind) -> DraftScopeKindWire {
     match scope_kind {
         DraftScopeKind::ManagerChat => DraftScopeKindWire::ManagerChat,
         DraftScopeKind::CodingChat => DraftScopeKindWire::CodingChat,
+        DraftScopeKind::ScratchChat => DraftScopeKindWire::ScratchChat,
         DraftScopeKind::BoardTask => DraftScopeKindWire::BoardTask,
         DraftScopeKind::BoardComment => DraftScopeKindWire::BoardComment,
     }
@@ -383,13 +526,13 @@ fn draft_to_dto(
 ) -> ServerDraftDto {
     let attachments = resolve_draft_attachments(
         draft.key.scope_kind,
-        &draft.key.project_id,
+        draft.key.project_id.as_ref(),
         &draft.attachment_ids,
         manager_attachments,
         board_attachments,
     );
     ServerDraftDto {
-        project_id: draft.key.project_id.into_inner(),
+        project_id: draft.key.project_id.map(ProjectId::into_inner),
         scope_kind: scope_kind_to_wire(draft.key.scope_kind),
         target_id: draft.key.target_id,
         body: draft.body,
@@ -413,28 +556,33 @@ fn draft_to_dto(
 
 fn resolve_draft_attachments(
     scope_kind: DraftScopeKind,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     attachment_ids: &[String],
     manager_attachments: &ManagerAttachmentStore,
     board_attachments: &BoardAttachmentStore,
 ) -> Vec<ManagerAttachmentUploadResponse> {
     let mut resolved = Vec::new();
     for attachment_id in attachment_ids {
-        let inspected = match scope_kind {
-            DraftScopeKind::ManagerChat => manager_attachments.inspect_pending(
+        let inspected = match (scope_kind, project_id) {
+            (DraftScopeKind::ManagerChat, Some(pid)) => manager_attachments.inspect_pending(
                 StagedAttachmentSurface::Manager,
-                project_id,
+                pid,
                 attachment_id,
             ),
-            DraftScopeKind::CodingChat => manager_attachments.inspect_pending(
+            (DraftScopeKind::CodingChat, Some(pid)) => manager_attachments.inspect_pending(
                 StagedAttachmentSurface::Sessions,
-                project_id,
+                pid,
                 attachment_id,
             ),
-            DraftScopeKind::BoardComment => {
-                board_attachments.inspect_pending(project_id, attachment_id)
+            (DraftScopeKind::ScratchChat, None) => manager_attachments.inspect_pending_for_owner(
+                StagedAttachmentSurface::Scratch,
+                StagedAttachmentOwner::Scratch,
+                attachment_id,
+            ),
+            (DraftScopeKind::BoardComment, Some(pid)) => {
+                board_attachments.inspect_pending(pid, attachment_id)
             }
-            DraftScopeKind::BoardTask => None,
+            _ => None,
         };
         if let Some(staged) = inspected {
             resolved.push(ManagerAttachmentUploadResponse {

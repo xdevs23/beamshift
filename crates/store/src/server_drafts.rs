@@ -20,6 +20,7 @@ impl ServerDraftStore for SqliteStore {
     type Error = StoreError;
 
     fn get_draft_state(&self, key: &DraftKey) -> Result<ServerDraftState, Self::Error> {
+        validate_draft_key(key)?;
         let key = key.clone();
         self.with_connection(move |connection| query_server_draft_state(connection, &key))
     }
@@ -31,6 +32,7 @@ impl ServerDraftStore for SqliteStore {
         expected_revision: Option<i64>,
         actor_link_id: Option<AccessLinkId>,
     ) -> Result<UpsertServerDraftOutcome, Self::Error> {
+        validate_draft_key(key)?;
         if !is_valid_draft_target_id(&key.target_id) {
             return Err(StoreError::InvalidDraftTargetId);
         }
@@ -51,6 +53,7 @@ impl ServerDraftStore for SqliteStore {
         expected_revision: Option<i64>,
         actor_link_id: Option<AccessLinkId>,
     ) -> Result<ClearServerDraftOutcome, Self::Error> {
+        validate_draft_key(key)?;
         if !is_valid_draft_target_id(&key.target_id) {
             return Err(StoreError::InvalidDraftTargetId);
         }
@@ -72,6 +75,7 @@ impl ServerDraftStore for SqliteStore {
         delta: &str,
         actor_link_id: Option<AccessLinkId>,
     ) -> Result<Option<DraftDictationOutcome>, Self::Error> {
+        validate_draft_key(key)?;
         if !is_valid_draft_target_id(&key.target_id) {
             return Err(StoreError::InvalidDraftTargetId);
         }
@@ -90,27 +94,50 @@ impl ServerDraftStore for SqliteStore {
     }
 
     fn delete_draft(&self, key: &DraftKey) -> Result<bool, Self::Error> {
+        validate_draft_key(key)?;
         let key = key.clone();
         self.transact(move |tx| delete_server_draft_tx(tx, &key))
     }
 
     fn delete_drafts_matching(
         &self,
-        project_id: &ProjectId,
+        project_id: Option<&ProjectId>,
         scope_kind: DraftScopeKind,
         target_ids: &[String],
         target_prefixes: &[String],
     ) -> Result<usize, Self::Error> {
+        validate_scope_and_project(project_id, scope_kind)?;
         if target_ids.is_empty() && target_prefixes.is_empty() {
             return Ok(0);
         }
-        let project_id = project_id.clone();
+        let project_id = project_id.cloned();
         let target_ids = target_ids.to_vec();
         let target_prefixes = target_prefixes.to_vec();
         self.transact(move |tx| {
-            delete_drafts_matching_tx(tx, &project_id, scope_kind, &target_ids, &target_prefixes)
+            delete_drafts_matching_tx(
+                tx,
+                project_id.as_ref(),
+                scope_kind,
+                &target_ids,
+                &target_prefixes,
+            )
         })
     }
+}
+
+fn validate_scope_and_project(
+    project_id: Option<&ProjectId>,
+    scope_kind: DraftScopeKind,
+) -> Result<(), StoreError> {
+    if (scope_kind == DraftScopeKind::ScratchChat) == project_id.is_none() {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidDraftScope)
+    }
+}
+
+fn validate_draft_key(key: &DraftKey) -> Result<(), StoreError> {
+    validate_scope_and_project(key.project_id.as_ref(), key.scope_kind)
 }
 
 fn validate_and_normalize_payload(
@@ -178,7 +205,8 @@ fn validate_and_normalize_payload(
 }
 
 struct RawServerDraftRow {
-    project_id: String,
+    id: i64,
+    project_id: Option<String>,
     scope_kind: String,
     target_id: String,
     body: String,
@@ -189,40 +217,60 @@ struct RawServerDraftRow {
     updated_by_link_id: Option<i64>,
 }
 
+fn read_raw_draft_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawServerDraftRow> {
+    Ok(RawServerDraftRow {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        scope_kind: row.get(2)?,
+        target_id: row.get(3)?,
+        body: row.get(4)?,
+        title: row.get(5)?,
+        cleared: row.get(6)?,
+        revision: row.get(7)?,
+        updated_at: row.get(8)?,
+        updated_by_link_id: row.get(9)?,
+    })
+}
+
+fn query_raw_server_draft(
+    connection: &Connection,
+    key: &DraftKey,
+) -> Result<Option<RawServerDraftRow>, StoreError> {
+    let raw = match &key.project_id {
+        Some(project_id) => connection
+            .query_row(
+                "SELECT id, project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
+                 FROM server_drafts
+                 WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
+                params![
+                    project_id.as_str(),
+                    key.scope_kind.as_str(),
+                    key.target_id.as_str(),
+                ],
+                read_raw_draft_row,
+            )
+            .optional(),
+        None => connection
+            .query_row(
+                "SELECT id, project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
+                 FROM server_drafts
+                 WHERE project_id IS NULL AND scope_kind = ?1 AND target_id = ?2;",
+                params![key.scope_kind.as_str(), key.target_id.as_str()],
+                read_raw_draft_row,
+            )
+            .optional(),
+    };
+    raw.map_err(|source| StoreError::Query {
+        operation: "get_server_draft",
+        source,
+    })
+}
+
 fn query_server_draft_state(
     connection: &Connection,
     key: &DraftKey,
 ) -> Result<ServerDraftState, StoreError> {
-    let raw: Option<RawServerDraftRow> = connection
-        .query_row(
-            "SELECT project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
-             FROM server_drafts
-             WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
-            params![
-                key.project_id.as_str(),
-                key.scope_kind.as_str(),
-                key.target_id.as_str(),
-            ],
-            |row| {
-                Ok(RawServerDraftRow {
-                    project_id: row.get(0)?,
-                    scope_kind: row.get(1)?,
-                    target_id: row.get(2)?,
-                    body: row.get(3)?,
-                    title: row.get(4)?,
-                    cleared: row.get(5)?,
-                    revision: row.get(6)?,
-                    updated_at: row.get(7)?,
-                    updated_by_link_id: row.get(8)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(|source| StoreError::Query {
-            operation: "get_server_draft",
-            source,
-        })?;
-    let Some(raw) = raw else {
+    let Some(raw) = query_raw_server_draft(connection, key)? else {
         return Ok(ServerDraftState::default());
     };
     let scope_kind =
@@ -254,13 +302,13 @@ fn query_server_draft_state(
                 .map_err(|_| StoreError::from(StoredValueError::DraftLinkId { raw: id }))
         })
         .transpose()?;
-    let attachment_ids = query_draft_attachments(connection, key)?;
-    let quotes = query_draft_quotes(connection, key)?;
+    let attachment_ids = query_draft_attachments(connection, raw.id)?;
+    let quotes = query_draft_quotes(connection, raw.id)?;
     let revision = raw.revision;
     Ok(ServerDraftState {
         draft: Some(ServerDraft {
             key: DraftKey {
-                project_id: ProjectId::new(raw.project_id),
+                project_id: raw.project_id.map(ProjectId::new),
                 scope_kind,
                 target_id: raw.target_id,
             },
@@ -278,13 +326,13 @@ fn query_server_draft_state(
 
 fn query_draft_attachments(
     connection: &Connection,
-    key: &DraftKey,
+    draft_id: i64,
 ) -> Result<Vec<String>, StoreError> {
     let mut stmt = connection
         .prepare(
             "SELECT attachment_id
              FROM server_draft_attachments
-             WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3
+             WHERE draft_id = ?1
              ORDER BY position ASC;",
         )
         .map_err(|source| StoreError::Query {
@@ -292,14 +340,7 @@ fn query_draft_attachments(
             source,
         })?;
     let rows = stmt
-        .query_map(
-            params![
-                key.project_id.as_str(),
-                key.scope_kind.as_str(),
-                key.target_id.as_str(),
-            ],
-            |row| row.get::<_, String>(0),
-        )
+        .query_map(params![draft_id], |row| row.get::<_, String>(0))
         .map_err(|source| StoreError::Query {
             operation: "query_draft_attachments",
             source,
@@ -316,13 +357,13 @@ fn query_draft_attachments(
 
 fn query_draft_quotes(
     connection: &Connection,
-    key: &DraftKey,
+    draft_id: i64,
 ) -> Result<Vec<ServerDraftQuote>, StoreError> {
     let mut stmt = connection
         .prepare(
             "SELECT quote_id, label, text
              FROM server_draft_quotes
-             WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3
+             WHERE draft_id = ?1
              ORDER BY position ASC;",
         )
         .map_err(|source| StoreError::Query {
@@ -330,20 +371,13 @@ fn query_draft_quotes(
             source,
         })?;
     let rows = stmt
-        .query_map(
-            params![
-                key.project_id.as_str(),
-                key.scope_kind.as_str(),
-                key.target_id.as_str(),
-            ],
-            |row| {
-                Ok(ServerDraftQuote {
-                    quote_id: row.get(0)?,
-                    label: row.get(1)?,
-                    text: row.get(2)?,
-                })
-            },
-        )
+        .query_map(params![draft_id], |row| {
+            Ok(ServerDraftQuote {
+                quote_id: row.get(0)?,
+                label: row.get(1)?,
+                text: row.get(2)?,
+            })
+        })
         .map_err(|source| StoreError::Query {
             operation: "query_draft_quotes",
             source,
@@ -370,7 +404,9 @@ fn upsert_server_draft_tx(
     actor_link_id: Option<AccessLinkId>,
     now: i64,
 ) -> Result<UpsertServerDraftOutcome, StoreError> {
-    ensure_project_exists(tx, &key.project_id)?;
+    if let Some(project_id) = &key.project_id {
+        ensure_project_exists(tx, project_id)?;
+    }
     let current = query_server_draft_state(tx, key)?;
     if !revision_matches(current.revision, expected_revision) {
         return Ok(UpsertServerDraftOutcome::Conflict(current));
@@ -397,37 +433,66 @@ fn upsert_server_draft_tx(
     }
 
     let raw_link_id = actor_link_id.map(AccessLinkId::as_i64);
-    let revision: i64 = tx
-        .query_row(
-            "INSERT INTO server_drafts (
-                 project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, ?6, ?7)
-             ON CONFLICT(project_id, scope_kind, target_id) DO UPDATE SET
-                 body = excluded.body,
-                 title = excluded.title,
-                 cleared = 0,
-                 revision = server_drafts.revision + 1,
-                 updated_at = excluded.updated_at,
-                 updated_by_link_id = excluded.updated_by_link_id
-             RETURNING revision;",
-            params![
-                key.project_id.as_str(),
-                key.scope_kind.as_str(),
-                key.target_id.as_str(),
-                payload.body.as_str(),
-                payload.title.as_deref(),
-                now,
-                raw_link_id,
-            ],
-            |row| row.get(0),
-        )
-        .map_err(|source| StoreError::Query {
-            operation: "upsert_server_draft",
-            source,
-        })?;
+    let (draft_id, revision): (i64, i64) = match &key.project_id {
+        Some(project_id) => tx
+            .query_row(
+                "INSERT INTO server_drafts (
+                     project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, ?6, ?7)
+                 ON CONFLICT(project_id, scope_kind, target_id) WHERE project_id IS NOT NULL DO UPDATE SET
+                     body = excluded.body,
+                     title = excluded.title,
+                     cleared = 0,
+                     revision = server_drafts.revision + 1,
+                     updated_at = excluded.updated_at,
+                     updated_by_link_id = excluded.updated_by_link_id
+                 RETURNING id, revision;",
+                params![
+                    project_id.as_str(),
+                    key.scope_kind.as_str(),
+                    key.target_id.as_str(),
+                    payload.body.as_str(),
+                    payload.title.as_deref(),
+                    now,
+                    raw_link_id,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "upsert_server_draft",
+                source,
+            })?,
+        None => tx
+            .query_row(
+                "INSERT INTO server_drafts (
+                     project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
+                 ) VALUES (NULL, ?1, ?2, ?3, ?4, 0, 1, ?5, ?6)
+                 ON CONFLICT(scope_kind, target_id) WHERE project_id IS NULL DO UPDATE SET
+                     body = excluded.body,
+                     title = excluded.title,
+                     cleared = 0,
+                     revision = server_drafts.revision + 1,
+                     updated_at = excluded.updated_at,
+                     updated_by_link_id = excluded.updated_by_link_id
+                 RETURNING id, revision;",
+                params![
+                    key.scope_kind.as_str(),
+                    key.target_id.as_str(),
+                    payload.body.as_str(),
+                    payload.title.as_deref(),
+                    now,
+                    raw_link_id,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "upsert_scratch_server_draft",
+                source,
+            })?,
+    };
 
-    replace_draft_attachments_tx(tx, key, &payload.attachment_ids)?;
-    replace_draft_quotes_tx(tx, key, &payload.quotes)?;
+    replace_draft_attachments_tx(tx, draft_id, &payload.attachment_ids)?;
+    replace_draft_quotes_tx(tx, draft_id, &payload.quotes)?;
 
     Ok(UpsertServerDraftOutcome::Saved(ServerDraftState {
         draft: Some(ServerDraft {
@@ -451,7 +516,9 @@ fn clear_server_draft_tx(
     actor_link_id: Option<AccessLinkId>,
     now: i64,
 ) -> Result<ClearServerDraftOutcome, StoreError> {
-    ensure_project_exists(tx, &key.project_id)?;
+    if let Some(project_id) = &key.project_id {
+        ensure_project_exists(tx, project_id)?;
+    }
     let current = query_server_draft_state(tx, key)?;
     if !revision_matches(current.revision, expected_revision) {
         return Ok(ClearServerDraftOutcome::Conflict(current));
@@ -470,58 +537,77 @@ fn clear_server_draft_checked_tx(
         return Ok(ClearServerDraftOutcome::AlreadyEmpty(current.revision));
     }
     let raw_link_id = actor_link_id.map(AccessLinkId::as_i64);
-    let revision: i64 = tx
-        .query_row(
-            "UPDATE server_drafts
-             SET body = '',
-                 title = NULL,
-                 cleared = 1,
-                 revision = revision + 1,
-                 updated_at = ?4,
-                 updated_by_link_id = ?5
-             WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3
-             RETURNING revision;",
-            params![
-                key.project_id.as_str(),
-                key.scope_kind.as_str(),
-                key.target_id.as_str(),
-                now,
-                raw_link_id,
-            ],
-            |row| row.get(0),
-        )
-        .map_err(|source| StoreError::Query {
-            operation: "clear_server_draft",
-            source,
-        })?;
-    replace_draft_attachments_tx(tx, key, &[])?;
-    replace_draft_quotes_tx(tx, key, &[])?;
+    let (draft_id, revision): (i64, i64) = match &key.project_id {
+        Some(project_id) => tx
+            .query_row(
+                "UPDATE server_drafts
+                 SET body = '',
+                     title = NULL,
+                     cleared = 1,
+                     revision = revision + 1,
+                     updated_at = ?4,
+                     updated_by_link_id = ?5
+                 WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3
+                 RETURNING id, revision;",
+                params![
+                    project_id.as_str(),
+                    key.scope_kind.as_str(),
+                    key.target_id.as_str(),
+                    now,
+                    raw_link_id,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "clear_server_draft",
+                source,
+            })?,
+        None => tx
+            .query_row(
+                "UPDATE server_drafts
+                 SET body = '',
+                     title = NULL,
+                     cleared = 1,
+                     revision = revision + 1,
+                     updated_at = ?3,
+                     updated_by_link_id = ?4
+                 WHERE project_id IS NULL AND scope_kind = ?1 AND target_id = ?2
+                 RETURNING id, revision;",
+                params![
+                    key.scope_kind.as_str(),
+                    key.target_id.as_str(),
+                    now,
+                    raw_link_id,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "clear_scratch_server_draft",
+                source,
+            })?,
+    };
+    replace_draft_attachments_tx(tx, draft_id, &[])?;
+    replace_draft_quotes_tx(tx, draft_id, &[])?;
     Ok(ClearServerDraftOutcome::Cleared(revision))
 }
 
 fn replace_draft_attachments_tx(
     tx: &Transaction<'_>,
-    key: &DraftKey,
+    draft_id: i64,
     attachment_ids: &[String],
 ) -> Result<(), StoreError> {
     let cleared_attachments = tx
         .execute(
             "DELETE FROM server_draft_attachments
-             WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
-            params![
-                key.project_id.as_str(),
-                key.scope_kind.as_str(),
-                key.target_id.as_str(),
-            ],
+             WHERE draft_id = ?1;",
+            params![draft_id],
         )
         .map_err(|source| StoreError::Query {
             operation: "clear server_draft_attachments",
             source,
         })?;
     tracing::trace!(
-        project_id = key.project_id.as_str(),
-        scope_kind = key.scope_kind.as_str(),
-        target_id = key.target_id.as_str(),
+        draft_id,
         cleared_attachments,
         "cleared previous server draft attachments"
     );
@@ -530,15 +616,9 @@ fn replace_draft_attachments_tx(
             i64::try_from(idx).map_err(|_| StoreError::DraftPositionOverflow { raw: idx })?;
         let inserted = tx
             .execute(
-                "INSERT INTO server_draft_attachments (project_id, scope_kind, target_id, position, attachment_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5);",
-                params![
-                    key.project_id.as_str(),
-                    key.scope_kind.as_str(),
-                    key.target_id.as_str(),
-                    position,
-                    attachment_id.as_str(),
-                ],
+                "INSERT INTO server_draft_attachments (draft_id, position, attachment_id)
+                 VALUES (?1, ?2, ?3);",
+                params![draft_id, position, attachment_id.as_str()],
             )
             .map_err(|source| StoreError::Query {
                 operation: "insert server_draft_attachments",
@@ -557,27 +637,21 @@ fn replace_draft_attachments_tx(
 
 fn replace_draft_quotes_tx(
     tx: &Transaction<'_>,
-    key: &DraftKey,
+    draft_id: i64,
     quotes: &[ServerDraftQuote],
 ) -> Result<(), StoreError> {
     let cleared_quotes = tx
         .execute(
             "DELETE FROM server_draft_quotes
-             WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
-            params![
-                key.project_id.as_str(),
-                key.scope_kind.as_str(),
-                key.target_id.as_str(),
-            ],
+             WHERE draft_id = ?1;",
+            params![draft_id],
         )
         .map_err(|source| StoreError::Query {
             operation: "clear server_draft_quotes",
             source,
         })?;
     tracing::trace!(
-        project_id = key.project_id.as_str(),
-        scope_kind = key.scope_kind.as_str(),
-        target_id = key.target_id.as_str(),
+        draft_id,
         cleared_quotes,
         "cleared previous server draft quotes"
     );
@@ -586,12 +660,10 @@ fn replace_draft_quotes_tx(
             i64::try_from(idx).map_err(|_| StoreError::DraftPositionOverflow { raw: idx })?;
         let inserted = tx
             .execute(
-                "INSERT INTO server_draft_quotes (project_id, scope_kind, target_id, position, quote_id, label, text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+                "INSERT INTO server_draft_quotes (draft_id, position, quote_id, label, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5);",
                 params![
-                    key.project_id.as_str(),
-                    key.scope_kind.as_str(),
-                    key.target_id.as_str(),
+                    draft_id,
                     position,
                     quote.quote_id.as_str(),
                     quote.label.as_str(),
@@ -613,6 +685,102 @@ fn replace_draft_quotes_tx(
     Ok(())
 }
 
+fn select_draft_for_dictation_tx(
+    tx: &Transaction<'_>,
+    key: &DraftKey,
+) -> Result<Option<(String, i64, i64)>, StoreError> {
+    match &key.project_id {
+        Some(project_id) => tx
+            .query_row(
+                "SELECT body, cleared, revision
+                 FROM server_drafts
+                 WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
+                params![
+                    project_id.as_str(),
+                    key.scope_kind.as_str(),
+                    key.target_id.as_str(),
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional(),
+        None => tx
+            .query_row(
+                "SELECT body, cleared, revision
+                 FROM server_drafts
+                 WHERE project_id IS NULL AND scope_kind = ?1 AND target_id = ?2;",
+                params![key.scope_kind.as_str(), key.target_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional(),
+    }
+    .map_err(|source| StoreError::Query {
+        operation: "select_server_draft_for_dictation",
+        source,
+    })
+}
+
+fn upsert_dictated_draft_tx(
+    tx: &Transaction<'_>,
+    key: &DraftKey,
+    body: &str,
+    now: i64,
+    raw_link_id: Option<i64>,
+) -> Result<i64, StoreError> {
+    match &key.project_id {
+        Some(project_id) => tx
+            .query_row(
+                "INSERT INTO server_drafts (
+                     project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
+                 ) VALUES (?1, ?2, ?3, ?4, NULL, 0, 1, ?5, ?6)
+                 ON CONFLICT(project_id, scope_kind, target_id) WHERE project_id IS NOT NULL DO UPDATE SET
+                     body = excluded.body,
+                     cleared = 0,
+                     revision = server_drafts.revision + 1,
+                     updated_at = excluded.updated_at,
+                     updated_by_link_id = excluded.updated_by_link_id
+                 RETURNING revision;",
+                params![
+                    project_id.as_str(),
+                    key.scope_kind.as_str(),
+                    key.target_id.as_str(),
+                    body,
+                    now,
+                    raw_link_id,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "splice_server_draft_dictation",
+                source,
+            }),
+        None => tx
+            .query_row(
+                "INSERT INTO server_drafts (
+                     project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
+                 ) VALUES (NULL, ?1, ?2, ?3, NULL, 0, 1, ?4, ?5)
+                 ON CONFLICT(scope_kind, target_id) WHERE project_id IS NULL DO UPDATE SET
+                     body = excluded.body,
+                     cleared = 0,
+                     revision = server_drafts.revision + 1,
+                     updated_at = excluded.updated_at,
+                     updated_by_link_id = excluded.updated_by_link_id
+                 RETURNING revision;",
+                params![
+                    key.scope_kind.as_str(),
+                    key.target_id.as_str(),
+                    body,
+                    now,
+                    raw_link_id,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "splice_scratch_server_draft_dictation",
+                source,
+            }),
+    }
+}
+
 fn splice_draft_dictation_tx(
     tx: &Transaction<'_>,
     key: &DraftKey,
@@ -622,24 +790,10 @@ fn splice_draft_dictation_tx(
     actor_link_id: Option<AccessLinkId>,
     now: i64,
 ) -> Result<Option<DraftDictationOutcome>, StoreError> {
-    ensure_project_exists(tx, &key.project_id)?;
-    let existing: Option<(String, i64, i64)> = tx
-        .query_row(
-            "SELECT body, cleared, revision
-             FROM server_drafts
-             WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
-            params![
-                key.project_id.as_str(),
-                key.scope_kind.as_str(),
-                key.target_id.as_str(),
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-        .map_err(|source| StoreError::Query {
-            operation: "select_server_draft_for_dictation",
-            source,
-        })?;
+    if let Some(project_id) = &key.project_id {
+        ensure_project_exists(tx, project_id)?;
+    }
+    let existing = select_draft_for_dictation_tx(tx, key)?;
     let (mut body, existing_revision) = match existing {
         Some((stored_body, cleared, rev)) => {
             if cleared == 1 {
@@ -663,32 +817,7 @@ fn splice_draft_dictation_tx(
         return Err(StoreError::DraftBodyTooLarge);
     }
     let raw_link_id = actor_link_id.map(AccessLinkId::as_i64);
-    let revision: i64 = tx
-        .query_row(
-            "INSERT INTO server_drafts (
-                 project_id, scope_kind, target_id, body, title, cleared, revision, updated_at, updated_by_link_id
-             ) VALUES (?1, ?2, ?3, ?4, NULL, 0, 1, ?5, ?6)
-             ON CONFLICT(project_id, scope_kind, target_id) DO UPDATE SET
-                 body = excluded.body,
-                 cleared = 0,
-                 revision = server_drafts.revision + 1,
-                 updated_at = excluded.updated_at,
-                 updated_by_link_id = excluded.updated_by_link_id
-             RETURNING revision;",
-            params![
-                key.project_id.as_str(),
-                key.scope_kind.as_str(),
-                key.target_id.as_str(),
-                body.as_str(),
-                now,
-                raw_link_id,
-            ],
-            |row| row.get(0),
-        )
-        .map_err(|source| StoreError::Query {
-            operation: "splice_server_draft_dictation",
-            source,
-        })?;
+    let revision = upsert_dictated_draft_tx(tx, key, &body, now, raw_link_id)?;
     Ok(Some(DraftDictationOutcome {
         body,
         revision,
@@ -698,20 +827,26 @@ fn splice_draft_dictation_tx(
 }
 
 fn delete_server_draft_tx(tx: &Transaction<'_>, key: &DraftKey) -> Result<bool, StoreError> {
-    let deleted = tx
-        .execute(
+    let deleted = match &key.project_id {
+        Some(project_id) => tx.execute(
             "DELETE FROM server_drafts
              WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
             params![
-                key.project_id.as_str(),
+                project_id.as_str(),
                 key.scope_kind.as_str(),
                 key.target_id.as_str(),
             ],
-        )
-        .map_err(|source| StoreError::Query {
-            operation: "delete_server_draft",
-            source,
-        })?;
+        ),
+        None => tx.execute(
+            "DELETE FROM server_drafts
+             WHERE project_id IS NULL AND scope_kind = ?1 AND target_id = ?2;",
+            params![key.scope_kind.as_str(), key.target_id.as_str()],
+        ),
+    }
+    .map_err(|source| StoreError::Query {
+        operation: "delete_server_draft",
+        source,
+    })?;
     Ok(deleted > 0)
 }
 
@@ -729,37 +864,49 @@ fn escape_like_prefix(prefix: &str) -> String {
 
 fn delete_drafts_matching_tx(
     tx: &Transaction<'_>,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     scope_kind: DraftScopeKind,
     target_ids: &[String],
     target_prefixes: &[String],
 ) -> Result<usize, StoreError> {
     let mut total_deleted = 0_usize;
     for target_id in target_ids {
-        let deleted = tx
-            .execute(
+        let deleted = match project_id {
+            Some(pid) => tx.execute(
                 "DELETE FROM server_drafts
                  WHERE project_id = ?1 AND scope_kind = ?2 AND target_id = ?3;",
-                params![project_id.as_str(), scope_kind.as_str(), target_id.as_str()],
-            )
-            .map_err(|source| StoreError::Query {
-                operation: "delete_server_draft_exact",
-                source,
-            })?;
+                params![pid.as_str(), scope_kind.as_str(), target_id.as_str()],
+            ),
+            None => tx.execute(
+                "DELETE FROM server_drafts
+                 WHERE project_id IS NULL AND scope_kind = ?1 AND target_id = ?2;",
+                params![scope_kind.as_str(), target_id.as_str()],
+            ),
+        }
+        .map_err(|source| StoreError::Query {
+            operation: "delete_server_draft_exact",
+            source,
+        })?;
         total_deleted = total_deleted.saturating_add(deleted);
     }
     for prefix in target_prefixes {
         let pattern = escape_like_prefix(prefix);
-        let deleted = tx
-            .execute(
+        let deleted = match project_id {
+            Some(pid) => tx.execute(
                 "DELETE FROM server_drafts
                  WHERE project_id = ?1 AND scope_kind = ?2 AND target_id LIKE ?3 ESCAPE '\\';",
-                params![project_id.as_str(), scope_kind.as_str(), pattern.as_str()],
-            )
-            .map_err(|source| StoreError::Query {
-                operation: "delete_server_draft_prefix",
-                source,
-            })?;
+                params![pid.as_str(), scope_kind.as_str(), pattern.as_str()],
+            ),
+            None => tx.execute(
+                "DELETE FROM server_drafts
+                 WHERE project_id IS NULL AND scope_kind = ?1 AND target_id LIKE ?2 ESCAPE '\\';",
+                params![scope_kind.as_str(), pattern.as_str()],
+            ),
+        }
+        .map_err(|source| StoreError::Query {
+            operation: "delete_server_draft_prefix",
+            source,
+        })?;
         total_deleted = total_deleted.saturating_add(deleted);
     }
     Ok(total_deleted)
@@ -823,7 +970,7 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let dir = TempDirGuard::new("beamshift-server-drafts-v48")?;
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(49));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(50));
 
         let project_id = create_project(&store, "proj-drafts")?;
         let owner = store

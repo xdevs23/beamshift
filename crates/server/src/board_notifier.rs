@@ -320,7 +320,12 @@ impl BoardNotifier {
                             outcome: FlushOutcome::None,
                         });
                     };
-                    let project_id = fresh.project_id.clone();
+                    let Some(project_id) = fresh.project_id.clone() else {
+                        return Ok(DeliveryOutcome::Flush {
+                            project_id: None,
+                            outcome: FlushOutcome::None,
+                        });
+                    };
                     let outcome =
                         flush_board_notifications_for_conversation(store, &fresh, true, now_ms)?;
                     if outcome == FlushOutcome::SkippedStopped {

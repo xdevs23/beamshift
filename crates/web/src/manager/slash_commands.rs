@@ -425,7 +425,8 @@ mod tests {
     ) -> ManagerConversationResponse {
         let conv = ManagerConversationDto {
             id: 1,
-            project_id: String::from("proj-1"),
+            project_id: Some(String::from("proj-1")),
+            scratch: None,
             parent_id: None,
             inherited_block_count: 0,
             last_processed_block_id: 0,

@@ -309,7 +309,8 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
     let agy = harness_id("agy")?;
     let headless = vec![HeadlessSessionSummary {
         conversation_id: 101,
-        project_id: String::from(PROJECT_ID),
+        project_id: Some(String::from(PROJECT_ID)),
+        scratch: None,
         title: Some(String::from("Attachment layout review")),
         harness: Some(agy.clone()),
         worktree_branch: None,
@@ -335,7 +336,8 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
         .id;
     let conv = ManagerConversationDto {
         id: 101,
-        project_id: String::from(PROJECT_ID),
+        project_id: Some(String::from(PROJECT_ID)),
+        scratch: None,
         parent_id: None,
         inherited_block_count: 0,
         last_processed_block_id: last_block_id,

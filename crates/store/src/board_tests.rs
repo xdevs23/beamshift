@@ -296,7 +296,7 @@ fn migration_20_upgrades_pre_v20_subtasks_and_enforces_constraints() -> Result<(
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(50));
+    assert_eq!(status.schema_version, SchemaVersion::new(51));
     assert!(status.foreign_keys_enabled);
 
     let board = store.load_board(&ProjectId::new("proj-m20"))?;
@@ -315,7 +315,8 @@ fn migration_20_upgrades_pre_v20_subtasks_and_enforces_constraints() -> Result<(
         ),
         (14, Some(TaskStatus::InReview), TaskStatus::InReview, false),
         (15, Some(TaskStatus::Done), TaskStatus::Done, false),
-        (21, Some(TaskStatus::Done), TaskStatus::Ready, true),
+        (20, Some(TaskStatus::Ready), TaskStatus::InProgress, false),
+        (21, Some(TaskStatus::Done), TaskStatus::Done, false),
         (31, None, TaskStatus::Ready, false),
     ] {
         let task = find(id).ok_or("missing migrated subtask")?;
@@ -476,15 +477,22 @@ fn subtask_transition_guards_block_invalid_initial_and_parent_states() -> Result
         set_status(&store, parent.id, TaskStatus::Ready)?.status,
         TaskStatus::Ready
     );
-    assert!(matches!(
-        set_status(&store, sub.id, TaskStatus::InProgress),
-        Err(StoreError::BoardTransition(
-            BoardTransitionError::SubtaskMoveRequiresParentInProgress {
-                parent_status: TaskStatus::Ready,
-                ..
-            }
-        ))
-    ));
+    let started_under_ready = set_status(&store, sub.id, TaskStatus::InProgress)?;
+    assert_eq!(started_under_ready.status, TaskStatus::InProgress);
+    assert_eq!(
+        started_under_ready.stored_status,
+        Some(TaskStatus::InProgress)
+    );
+    let computed_parent = store.get_task(parent.id)?.ok_or("missing parent")?;
+    assert_eq!(computed_parent.status, TaskStatus::InProgress);
+    assert_eq!(computed_parent.stored_status, Some(TaskStatus::Ready));
+
+    let reset_sub = set_status(&store, sub.id, TaskStatus::Ready)?;
+    assert_eq!(reset_sub.status, TaskStatus::Ready);
+    assert_eq!(reset_sub.stored_status, None);
+    let restored_parent = store.get_task(parent.id)?.ok_or("missing parent")?;
+    assert_eq!(restored_parent.status, TaskStatus::Ready);
+    assert_eq!(restored_parent.stored_status, Some(TaskStatus::Ready));
 
     assert_eq!(
         set_status(&store, parent.id, TaskStatus::InProgress)?.status,
@@ -1434,7 +1442,7 @@ fn migration_23_migrates_comment_bodies_and_enforces_attachment_constraints()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(50));
+    assert_eq!(status.schema_version, SchemaVersion::new(51));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v22");
@@ -1915,7 +1923,7 @@ fn migration_31_defaults_existing_tasks_to_todo_and_enforces_check() -> Result<(
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(50));
+    assert_eq!(status.schema_version, SchemaVersion::new(51));
     assert!(status.foreign_keys_enabled);
 
     let loaded = store

@@ -73,6 +73,8 @@ impl SchedulesApiError {
             | StoreError::MilestoneNotFound { .. }
             | StoreError::TaskNotFound { .. }
             | StoreError::TaskWriteRefused(_)
+            | StoreError::TaskClaimConflict(_)
+            | StoreError::TaskClaimNotOwned { .. }
             | StoreError::DraftNotFound { .. }
             | StoreError::ParentCommentNotFound { .. }
             | StoreError::TaskRequestNotFound { .. }

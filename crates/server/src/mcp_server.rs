@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::mcp_tools::{self, McpToolContext, ToolDefinition, ToolInvocation};
 use crate::routes::ServerContext;
+use crate::task_claims::ClaimLivenessRuntime;
 
 const JSONRPC_VERSION: &str = "2.0";
 const PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -227,6 +228,7 @@ pub async fn handle_post(
                 bus: &context.bus,
                 schedule_notify: &context.schedule_notify,
                 subagents: &context.subagents,
+                claim_runtime: ClaimLivenessRuntime::from_context(&context),
             };
             match mcp_tools::call_tool(&tool_ctx, &principal, &params.name, params.arguments).await
             {

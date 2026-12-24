@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::BoardDraftRecord;
+use beamshift_contracts::{BoardDraftRecord, TaskClaimDto};
 use leptos::prelude::*;
 
 use crate::board_draft_badge::{DraftStatusButton, PILL_COMPACT};
 use crate::board_draft_index::describe_draft;
 use crate::board_links::CardLinks;
 use crate::icons::{
-    IconCircleQuestionMark, IconFileCheck, IconLink, IconLock, IconMessageSquare, IconQuote,
+    IconCircleQuestionMark, IconFileCheck, IconGitBranch, IconLink, IconLock, IconMessageSquare,
+    IconQuote,
 };
+use crate::styles::{DOT_LIVE, DOT_OFF};
 
 fn card_link_status(waits_on: &[String], duplicate_of: Option<String>) -> Option<AnyView> {
     match (waits_on.split_first(), duplicate_of) {
@@ -80,6 +82,65 @@ fn OpenRequestsPill(count: usize) -> impl IntoView {
             <span aria-hidden="true">{count}</span>
         </span>
     }
+}
+
+#[component]
+pub fn CardClaimStrip(claim: Option<TaskClaimDto>, claimed_subtasks: usize) -> impl IntoView {
+    if let Some(claim) = claim {
+        let dot_class = if claim.owner_alive { DOT_LIVE } else { DOT_OFF };
+        let mode_label = claim.isolation_mode.display_label();
+        let status_word = if claim.owner_alive { "live" } else { "stopped" };
+        let tooltip = match &claim.canonical_path {
+            Some(path) => format!(
+                "Claimed by {} ({status_word}, {mode_label}) · {path}",
+                claim.owner_label
+            ),
+            None => format!(
+                "Claimed by {} ({status_word}, {mode_label})",
+                claim.owner_label
+            ),
+        };
+        let tone = if claim.owner_alive {
+            "text-text"
+        } else {
+            "text-warn"
+        };
+        return view! {
+            <div
+                class=format!("flex items-center gap-1.5 min-w-0 text-[11.5px] leading-4 {tone}")
+                title=tooltip.clone()
+                aria-label=tooltip
+            >
+                <span class=dot_class aria-hidden="true"></span>
+                <span class="font-[550] text-text-strong truncate">{claim.owner_label}</span>
+                <span class="text-text-faint flex-none" aria-hidden="true">"·"</span>
+                <span class="font-mono text-[11px] text-text-muted truncate">{mode_label}</span>
+            </div>
+        }
+        .into_any();
+    }
+    if claimed_subtasks > 0 {
+        let noun = if claimed_subtasks == 1 {
+            "sub-task"
+        } else {
+            "sub-tasks"
+        };
+        let label = format!("{claimed_subtasks} {noun} claimed");
+        let title_attr = label.clone();
+        let aria_attr = label.clone();
+        return view! {
+            <div
+                class="flex items-center gap-1.5 min-w-0 text-[11.5px] leading-4 text-text-muted"
+                title=title_attr
+                aria-label=aria_attr
+            >
+                <IconGitBranch class="!w-3 !h-3 text-info" />
+                <span class="truncate">{label}</span>
+            </div>
+        }
+        .into_any();
+    }
+    ().into_any()
 }
 
 #[component]

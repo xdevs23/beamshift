@@ -31,6 +31,7 @@ mod permission_cache;
 mod schedule;
 mod server_drafts;
 mod subagent;
+mod task_claims;
 mod title_settings;
 mod turn_cursor;
 mod worktrees;
@@ -68,6 +69,7 @@ pub use ledger::{LedgerError, LedgerReadView};
 pub use permission_cache::{PermissionCache, PermissionCacheMode};
 pub use schedule::{ScheduleColumnParseError, ScheduleStoreError};
 pub use subagent::{SubagentStoreError, format_terminal_notification_summary};
+pub use task_claims::{AcquireTaskClaimInput, AcquireTaskClaimOutcome, ReleaseTaskClaimOutcome};
 pub use writer::WriterError;
 
 use writer::SqliteWriter;

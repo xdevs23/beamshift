@@ -920,6 +920,7 @@ pub fn attenuate_mcp_permissions_for_role(
             | McpPermission::BoardTasksEditFields
             | McpPermission::BoardTasksMoveStatus
             | McpPermission::BoardTasksSetTrack
+            | McpPermission::BoardTasksClaim
             | McpPermission::BoardMilestonesWrite
             | McpPermission::BoardCommentsCreate
             | McpPermission::BoardCommentsReply

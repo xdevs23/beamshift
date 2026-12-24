@@ -2292,4 +2292,43 @@ pub const MIGRATIONS: &[Migration] = &[
             WHERE project_id IS NULL;",
         disables_foreign_keys: true,
     },
+    Migration {
+        version: SchemaVersion::new(51),
+        name: "create_task_claims_and_revocations",
+        sql: "CREATE TABLE task_claims (
+            task_id INTEGER PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            isolation_mode TEXT NOT NULL CHECK (isolation_mode IN ('worktree', 'in_tree', 'read_only')),
+            canonical_path TEXT,
+            owner_subject TEXT NOT NULL CHECK (length(trim(owner_subject)) > 0),
+            owner_label TEXT NOT NULL CHECK (length(trim(owner_label)) > 0),
+            claimed_at INTEGER NOT NULL,
+            CHECK (
+                (isolation_mode = 'read_only' AND canonical_path IS NULL)
+                OR (
+                    isolation_mode IN ('worktree', 'in_tree')
+                    AND canonical_path IS NOT NULL
+                    AND length(trim(canonical_path)) > 0
+                )
+            )
+        ) STRICT;
+        CREATE UNIQUE INDEX idx_task_claims_project_path
+            ON task_claims(project_id, canonical_path)
+            WHERE canonical_path IS NOT NULL;
+        CREATE INDEX idx_task_claims_project
+            ON task_claims(project_id);
+        CREATE TABLE task_claim_revocations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            task_id INTEGER NOT NULL,
+            revoked_subject TEXT NOT NULL CHECK (length(trim(revoked_subject)) > 0),
+            reason TEXT NOT NULL CHECK (reason IN ('taken_over', 'force_released', 'task_shelved', 'task_deleted', 'status_changed')),
+            new_owner_label TEXT,
+            revoked_at INTEGER NOT NULL,
+            acknowledged_at INTEGER
+        ) STRICT;
+        CREATE INDEX idx_task_claim_revocations_lookup
+            ON task_claim_revocations(project_id, revoked_subject, task_id);",
+        disables_foreign_keys: false,
+    },
 ];

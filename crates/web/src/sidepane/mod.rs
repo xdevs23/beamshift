@@ -617,7 +617,8 @@ impl SidepaneCtx {
         let pid_open_draft = project_id.clone();
         let pid_selected = project_id.clone();
         let pid_is_open = project_id.clone();
-        let pid_live = project_id;
+        let pid_live = project_id.clone();
+        let pid_claim = project_id;
         let promote_target = close_target.clone();
         let callbacks = BoardCtxCallbacks {
             open_item: Callback::new(move |item: BoardItem| self.open_item(&pid_open, item)),
@@ -649,6 +650,19 @@ impl SidepaneCtx {
             live_title: Callback::new(move |item: BoardItem| {
                 self.live_title_for_item(&pid_live, item)
             }),
+            open_claim_session: Callback::new(
+                move |(conversation_id, tab_id): (Option<i64>, Option<String>)| {
+                    if let Some(conv_id) = conversation_id {
+                        self.set_url_state.update(|current| {
+                            current.open_project_headless_chat(pid_claim.clone(), Some(conv_id));
+                        });
+                    } else if let Some(tid) = tab_id {
+                        self.set_url_state.update(|current| {
+                            current.open_project_terminal(pid_claim.clone(), Some(tid));
+                        });
+                    }
+                },
+            ),
         };
 
         BoardCtx::new(BoardCtxInit {

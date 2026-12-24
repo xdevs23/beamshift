@@ -360,6 +360,10 @@ fn board_routes() -> Router<Arc<ServerContext>> {
             patch(board_api::update_task).delete(board_api::delete_task),
         )
         .route(
+            "/api/tasks/{id}/claim",
+            delete(board_api::force_release_task_claim),
+        )
+        .route(
             "/api/projects/{id}/task-relations",
             post(board_relations_api::create_task_relation),
         )

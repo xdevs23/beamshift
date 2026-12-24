@@ -1868,3 +1868,127 @@ fn cross_store_migration_reproduces_identical_folded_state_and_ids() -> Result<(
     );
     Ok(())
 }
+
+fn apply_status_update(
+    fold: &mut BoardFold,
+    row_id: i64,
+    proj: &ProjectId,
+    task_id: TaskId,
+    status: TaskStatus,
+) -> Result<(), Box<dyn Error>> {
+    let facts = plan_update_task(
+        fold,
+        task_id,
+        &TaskPatch {
+            status: Some(status),
+            ..TaskPatch::default()
+        },
+        None,
+    )?;
+    fold.apply_entry(&entry(row_id, proj, 100 + row_id, facts)?)?;
+    Ok(())
+}
+
+#[test]
+fn acyclic_two_layer_parent_effective_status_tracks_subtasks_without_mutating_parent()
+-> Result<(), Box<dyn Error>> {
+    let proj = project("proj-acyclic");
+    let (parent_id, sub1_id, sub2_id) = (TaskId::new(1), TaskId::new(2), TaskId::new(3));
+    let mut fold = BoardFold::new(proj.clone());
+    fold.apply_entry(&entry(
+        1,
+        &proj,
+        100,
+        vec![
+            BoardFact::TaskTitle {
+                task_id: parent_id,
+                title: String::from("Parent"),
+            },
+            BoardFact::TaskStoredStatus {
+                task_id: parent_id,
+                status: Some(TaskStatus::Ready),
+            },
+            BoardFact::TaskTrack {
+                task_id: parent_id,
+                track: TaskTrack::Manual,
+            },
+            BoardFact::TaskTitle {
+                task_id: sub1_id,
+                title: String::from("Sub 1"),
+            },
+            BoardFact::TaskParent {
+                task_id: sub1_id,
+                parent_task_id: Some(parent_id),
+            },
+            BoardFact::TaskTitle {
+                task_id: sub2_id,
+                title: String::from("Sub 2"),
+            },
+            BoardFact::TaskParent {
+                task_id: sub2_id,
+                parent_task_id: Some(parent_id),
+            },
+        ],
+    )?)?;
+
+    assert_eq!(
+        fold.visible_task(parent_id)
+            .map(|t| (t.status, t.stored_status)),
+        Some((TaskStatus::Ready, Some(TaskStatus::Ready)))
+    );
+
+    apply_status_update(&mut fold, 2, &proj, sub1_id, TaskStatus::InProgress)?;
+    assert_eq!(
+        fold.visible_task(parent_id)
+            .map(|t| (t.status, t.stored_status)),
+        Some((TaskStatus::InProgress, Some(TaskStatus::Ready)))
+    );
+    let sub1 = fold.visible_task(sub1_id).ok_or("sub1 missing")?;
+    assert_eq!(
+        (sub1.status, sub1.stored_status, sub1.paused_by_parent),
+        (TaskStatus::InProgress, Some(TaskStatus::InProgress), false)
+    );
+    let sub2 = fold.visible_task(sub2_id).ok_or("sub2 missing")?;
+    assert_eq!(
+        (sub2.status, sub2.stored_status, sub2.paused_by_parent),
+        (TaskStatus::Ready, None, false)
+    );
+
+    apply_status_update(&mut fold, 3, &proj, parent_id, TaskStatus::Recorded)?;
+    let paused_sub1 = fold.visible_task(sub1_id).ok_or("sub1 missing")?;
+    assert_eq!(
+        (
+            paused_sub1.status,
+            paused_sub1.stored_status,
+            paused_sub1.paused_by_parent
+        ),
+        (TaskStatus::Recorded, Some(TaskStatus::InProgress), true)
+    );
+    let paused_sub2 = fold.visible_task(sub2_id).ok_or("sub2 missing")?;
+    assert_eq!(
+        (
+            paused_sub2.status,
+            paused_sub2.stored_status,
+            paused_sub2.paused_by_parent
+        ),
+        (TaskStatus::Recorded, None, false)
+    );
+
+    apply_status_update(&mut fold, 4, &proj, parent_id, TaskStatus::InProgress)?;
+    apply_status_update(&mut fold, 5, &proj, sub1_id, TaskStatus::Ready)?;
+    apply_status_update(&mut fold, 6, &proj, parent_id, TaskStatus::Ready)?;
+    apply_status_update(&mut fold, 7, &proj, sub2_id, TaskStatus::InProgress)?;
+    assert_eq!(
+        fold.visible_task(parent_id)
+            .map(|t| (t.status, t.stored_status)),
+        Some((TaskStatus::InProgress, Some(TaskStatus::Ready)))
+    );
+
+    apply_status_update(&mut fold, 8, &proj, sub2_id, TaskStatus::Ready)?;
+    assert_eq!(
+        fold.visible_task(parent_id)
+            .map(|t| (t.status, t.stored_status)),
+        Some((TaskStatus::Ready, Some(TaskStatus::Ready)))
+    );
+    Ok(())
+}

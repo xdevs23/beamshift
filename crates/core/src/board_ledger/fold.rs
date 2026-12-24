@@ -6,7 +6,8 @@ use crate::access::AccessLinkId;
 use crate::board::{
     AuthorKind, BoardAuthor, Milestone, MilestoneDependency, MilestoneDependencyId, MilestoneId,
     ProjectBoard, Task, TaskId, TaskRelation, TaskRelationId, TaskRelationKind, TaskStatus,
-    TaskTrack, TaskType, derive_effective_status, is_paused_by_parent,
+    TaskTrack, TaskType, derive_effective_status, derive_parent_effective_status,
+    is_paused_by_parent,
 };
 use crate::board_comment::{
     CommentAttachmentId, CommentAttachmentRecord, CommentBlock, TaskComment, TaskCommentId,
@@ -1267,10 +1268,23 @@ impl BoardFold {
         let parent = raw
             .parent_task_id
             .and_then(|parent_id| self.tasks.get(&parent_id));
-        let parent_effective =
-            parent.map(|parent_task| derive_effective_status(parent_task.stored_status, None));
-        let status = derive_effective_status(raw.stored_status, parent_effective);
-        let paused_by_parent = is_paused_by_parent(raw.stored_status, parent_effective);
+        let (status, paused_by_parent) = if let Some(parent_task) = parent {
+            let parent_stored = parent_task.stored_status.unwrap_or(TaskStatus::Recorded);
+            (
+                derive_effective_status(raw.stored_status, Some(parent_stored)),
+                is_paused_by_parent(raw.stored_status, Some(parent_stored)),
+            )
+        } else {
+            let has_active_subtask_status = self.tasks.values().any(|child| {
+                child.parent_task_id == Some(raw.id)
+                    && !child.deleted
+                    && child.stored_status.is_some()
+            });
+            (
+                derive_parent_effective_status(raw.stored_status, has_active_subtask_status),
+                false,
+            )
+        };
         let track = parent.map_or(raw.track, |parent_task| parent_task.track);
         let milestone_id = raw
             .milestone_id

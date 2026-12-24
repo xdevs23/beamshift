@@ -9,9 +9,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
     ApiErrorResponse, AuthorKindWire, BoardSnapshot, CreateMilestoneRequest, CreateTaskRequest,
-    MilestoneLane, MilestoneRecord, PatchField, StatusBuckets, SubTaskRecord, TaskEvidenceKindWire,
-    TaskEvidenceRecord, TaskRecord, TaskStatusWire, TaskTrackWire, TaskTypeWire,
-    UpdateMilestoneRequest, UpdateTaskRequest,
+    MilestoneLane, MilestoneRecord, PatchField, StatusBuckets, SubTaskRecord, TaskClaimDto,
+    TaskEvidenceKindWire, TaskEvidenceRecord, TaskRecord, TaskStatusWire, TaskTrackWire,
+    TaskTypeWire, UpdateMilestoneRequest, UpdateTaskRequest,
 };
 use beamshift_core::access::Permission;
 use beamshift_core::board::{
@@ -25,6 +25,7 @@ use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::project::ProjectId;
 use beamshift_core::server_draft::{DraftScopeKind, ServerDraftStore};
+use beamshift_core::task_claim::ClaimRevocationReason;
 use beamshift_store::{BoardTransitionError, SqliteStore, StoreError};
 use tokio::task;
 use tracing::{error, warn};
@@ -37,6 +38,7 @@ use crate::board_relations_api::{milestone_dependency_to_record, task_relation_t
 use crate::board_requests_api::task_request_to_record;
 use crate::board_snippets_api::task_snippet_to_record;
 use crate::routes::ServerContext;
+use crate::task_claims::{ClaimLivenessRuntime, build_claim_dto, build_project_claim_dtos};
 
 pub struct BoardApiError {
     status: StatusCode,
@@ -228,12 +230,22 @@ pub async fn get_board(
         .require_project(Permission::ProjectBoardRead, &pid)
         .map_err(BoardApiError::from)?;
     let store = Arc::clone(&context.store);
-    let board = task::spawn_blocking(move || store.load_board(&pid))
-        .await
-        .map_err(|_| BoardApiError::internal("Storage task failed."))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
+    let (board, claims) = task::spawn_blocking(move || {
+        let board = store.load_board(&pid)?;
+        let claims = store.list_project_claims(&pid)?;
+        Ok::<_, StoreError>((board, claims))
+    })
+    .await
+    .map_err(|_| BoardApiError::internal("Storage task failed."))?
+    .map_err(|err| BoardApiError::from_store(&err))?;
 
-    Ok(Json(build_board_snapshot(project_id, board)))
+    let claims_by_task =
+        build_project_claim_dtos(ClaimLivenessRuntime::from_context(&context), &claims).await;
+    Ok(Json(build_board_snapshot_with_claims(
+        project_id,
+        board,
+        claims_by_task,
+    )))
 }
 
 pub async fn create_milestone(
@@ -417,7 +429,7 @@ pub async fn update_task(
     let actor = BoardEventActor::user_with_link(session.session.link_id);
     let permissions = Arc::clone(&session.permissions);
     let store = Arc::clone(&context.store);
-    let updated = task::spawn_blocking(move || {
+    let (updated, claim) = task::spawn_blocking(move || {
         let existing = store
             .get_task(task_id)
             .map_err(|err| BoardApiError::from_store(&err))?
@@ -432,14 +444,65 @@ pub async fn update_task(
                 "This task status transition requires project.board.decide.",
             ));
         }
-        store
+        let updated = store
             .update_task_as(task_id, &patch, &actor)
-            .map_err(|err| BoardApiError::from_store(&err))
+            .map_err(|err| BoardApiError::from_store(&err))?;
+        let claim = store
+            .get_task_claim(task_id)
+            .map_err(|err| BoardApiError::from_store(&err))?;
+        Ok::<_, BoardApiError>((updated, claim))
     })
     .await
     .map_err(|_| BoardApiError::internal("Storage task failed."))??;
 
-    Ok(Json(task_to_record(updated)))
+    let claim_dto = match claim {
+        Some(active) => {
+            Some(build_claim_dto(ClaimLivenessRuntime::from_context(&context), &active).await)
+        }
+        None => None,
+    };
+    let mut record = task_to_record(updated);
+    record.claim = claim_dto;
+    Ok(Json(record))
+}
+
+pub async fn force_release_task_claim(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, BoardApiError> {
+    let task_id = TaskId::new(id);
+    let project_id = require_board_entity_project(
+        &context.store,
+        &session,
+        Permission::ProjectBoardWrite,
+        move |store| store.task_project_id(task_id),
+        || BoardApiError::not_found("task_not_found", format!("Task #{id} not found.")),
+    )
+    .await?;
+    let actor = BoardEventActor::user_with_link(session.session.link_id);
+    let store = Arc::clone(&context.store);
+    let pid_for_release = project_id.clone();
+    let released = task::spawn_blocking(move || {
+        store.force_release_task_claim(
+            &pid_for_release,
+            task_id,
+            ClaimRevocationReason::ForceReleased,
+            None,
+            false,
+            &actor,
+        )
+    })
+    .await
+    .map_err(|_| BoardApiError::internal("Storage task failed."))?
+    .map_err(|err| BoardApiError::from_store(&err))?;
+
+    if released.is_some() {
+        context
+            .bus
+            .push(ChangeSignal::for_project(ChangeTopic::Board, project_id));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn requires_board_decide(existing: &Task, patch: &TaskPatch) -> bool {
@@ -762,13 +825,14 @@ fn task_to_record(task: Task) -> TaskRecord {
         paused_by_parent: task.paused_by_parent,
         track: track_to_wire(task.track),
         task_type: task_type_to_wire(task.task_type),
+        claim: None,
         created_at: task.created_at,
         updated_at: task.updated_at,
         subtasks: Vec::new(),
     }
 }
 
-fn subtask_to_record(parent_id: TaskId, child: Task) -> SubTaskRecord {
+fn subtask_to_record(parent_id: TaskId, child: Task, claim: Option<TaskClaimDto>) -> SubTaskRecord {
     let key = child.display_key();
     SubTaskRecord {
         id: child.id.as_i64(),
@@ -783,12 +847,22 @@ fn subtask_to_record(parent_id: TaskId, child: Task) -> SubTaskRecord {
         paused_by_parent: child.paused_by_parent,
         track: track_to_wire(child.track),
         task_type: task_type_to_wire(child.task_type),
+        claim,
         created_at: child.created_at,
         updated_at: child.updated_at,
     }
 }
 
+#[cfg(test)]
 fn build_board_snapshot(project_id: String, board: ProjectBoard) -> BoardSnapshot {
+    build_board_snapshot_with_claims(project_id, board, HashMap::new())
+}
+
+fn build_board_snapshot_with_claims(
+    project_id: String,
+    board: ProjectBoard,
+    mut claims_by_task: HashMap<TaskId, TaskClaimDto>,
+) -> BoardSnapshot {
     let task_relations = board
         .task_relations
         .into_iter()
@@ -853,12 +927,17 @@ fn build_board_snapshot(project_id: String, board: ProjectBoard) -> BoardSnapsho
         children.sort_by_key(|child| (child.subtask_number, child.id));
         let subtasks = children
             .into_iter()
-            .map(|child| subtask_to_record(task.id, child))
+            .map(|child| {
+                let child_claim = claims_by_task.remove(&child.id);
+                subtask_to_record(task.id, child, child_claim)
+            })
             .collect();
 
         let status = task.status;
         let milestone_id = task.milestone_id;
+        let task_claim = claims_by_task.remove(&task.id);
         let mut record = task_to_record(task);
+        record.claim = task_claim;
         record.subtasks = subtasks;
 
         let buckets = milestone_id

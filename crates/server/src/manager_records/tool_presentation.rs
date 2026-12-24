@@ -611,6 +611,9 @@ fn classify_tool(
             BoardTool::CreateTask
             | BoardTool::UpdateTask
             | BoardTool::MoveTaskStatus
+            | BoardTool::ClaimTask
+            | BoardTool::ReleaseClaim
+            | BoardTool::ForceUnclaimTask
             | BoardTool::AddComment
             | BoardTool::AddEvidence
             | BoardTool::CreateRequest
@@ -1073,6 +1076,12 @@ fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
         (Some(BoardTool::UpdateTask), None) => String::from("Updated task"),
         (Some(BoardTool::MoveTaskStatus), Some(key)) => format!("Moved {key}"),
         (Some(BoardTool::MoveTaskStatus), None) => String::from("Moved task"),
+        (Some(BoardTool::ClaimTask), Some(key)) => format!("Claimed {key}"),
+        (Some(BoardTool::ClaimTask), None) => String::from("Claimed task"),
+        (Some(BoardTool::ReleaseClaim), Some(key)) => format!("Released claim on {key}"),
+        (Some(BoardTool::ReleaseClaim), None) => String::from("Released task claim"),
+        (Some(BoardTool::ForceUnclaimTask), Some(key)) => format!("Force-unclaimed {key}"),
+        (Some(BoardTool::ForceUnclaimTask), None) => String::from("Force-unclaimed task"),
         (Some(BoardTool::AddComment), Some(key)) => format!("Commented on {key}"),
         (Some(BoardTool::AddComment), None) => String::from("Added comment"),
         (Some(BoardTool::AddEvidence), _) => String::from("Added evidence"),

@@ -260,6 +260,7 @@ mod tests {
             paused_by_parent: false,
             track: TaskTrackWire::Manual,
             task_type,
+            claim: None,
             created_at: id,
             updated_at: id,
             subtasks: Vec::new(),

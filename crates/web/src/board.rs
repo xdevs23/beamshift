@@ -122,6 +122,21 @@ fn build_board_context(
                 .get()
                 .and_then(|pid| sidepane.live_title_for_item(&pid, item))
         }),
+        open_claim_session: Callback::new(
+            move |(conversation_id, tab_id): (Option<i64>, Option<String>)| {
+                if let Some(pid) = project_id.get_untracked() {
+                    if let Some(conv_id) = conversation_id {
+                        sidepane.set_url_state.update(|current| {
+                            current.open_project_headless_chat(pid, Some(conv_id));
+                        });
+                    } else if let Some(tid) = tab_id {
+                        sidepane.set_url_state.update(|current| {
+                            current.open_project_terminal(pid, Some(tid));
+                        });
+                    }
+                }
+            },
+        ),
     };
     let ctx = BoardCtx::new(BoardCtxInit {
         snapshot,

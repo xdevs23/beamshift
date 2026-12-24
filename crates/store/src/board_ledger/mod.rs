@@ -20,9 +20,10 @@ pub(crate) use cache::{BoardFoldCache, MutableBoardSnapshot};
 pub use error::BoardLedgerStoreError;
 pub(crate) use migrate_v47::migrate_v47_in_tx;
 pub(crate) use service::{
-    clear_conversation_draft_references_in_tx, clear_pending_draft_rejections_in_tx,
-    find_visible_entity_project_in_tx, load_project_fold_in_tx,
-    query_latest_board_event_cursor_i64, query_legacy_cursor_ceiling,
+    append_facts_in_tx, clear_conversation_draft_references_in_tx,
+    clear_pending_draft_rejections_in_tx, find_visible_entity_project_in_tx,
+    load_project_fold_in_tx, map_board_rule_error, query_latest_board_event_cursor_i64,
+    query_legacy_cursor_ceiling,
 };
 
 use crate::{SqliteStore, StoreError};

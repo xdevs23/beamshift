@@ -351,6 +351,11 @@ async fn invoke_via_dispatcher(
         bus: &bus,
         schedule_notify: &schedule_notify,
         subagents: &runtime.subagents,
+        claim_runtime: crate::task_claims::ClaimLivenessRuntime::Live {
+            store: &fx.store,
+            manager_vms: None,
+            daemon: None,
+        },
     };
     let invocation = call_tool(&ctx, actor, tool.as_str(), Some(args)).await;
     runtime.shutdown().await;

@@ -354,6 +354,11 @@ pub async fn delete_task(id: i64) -> Result<(), ClientApiError> {
     send_json::<()>("DELETE", &url, None).await
 }
 
+pub async fn force_release_task_claim(id: i64) -> Result<(), ClientApiError> {
+    let url = format!("/api/tasks/{id}/claim");
+    send_json::<()>("DELETE", &url, None).await
+}
+
 pub async fn create_task_relation(
     project_id: &str,
     payload: &CreateTaskRelationRequest,

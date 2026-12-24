@@ -12,6 +12,7 @@ use beamshift_core::board_event::BoardChangesPage;
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::board_request::TaskRequest;
 use beamshift_core::mcp_auth::McpPrincipal;
+use beamshift_core::task_claim::{ClaimIsolationMode, TaskClaim, TaskClaimRevocation};
 use beamshift_core::task_snippet::TaskSnippet;
 use beamshift_guest_wire::{BoardChangesStatusWire, BoardNotificationEvent};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -56,6 +57,14 @@ impl CallToolResult {
         Ok(Self {
             content: vec![ToolContent::Text { text }],
             is_error: None,
+        })
+    }
+
+    pub(crate) fn json_error<T: Serialize>(value: &T) -> Result<Self, serde_json::Error> {
+        let text = serde_json::to_string(value)?;
+        Ok(Self {
+            content: vec![ToolContent::Text { text }],
+            is_error: Some(true),
         })
     }
 
@@ -261,6 +270,105 @@ pub(crate) struct DeleteSnippetArgs {
     pub snippet_id: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClaimTaskArgs {
+    pub task_id: i64,
+    pub isolation_mode: String,
+    pub path: Option<String>,
+    pub force_takeover: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReleaseClaimArgs {
+    pub task_id: i64,
+    pub return_to_ready: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ForceUnclaimTaskArgs {
+    pub task_id: i64,
+    pub return_to_ready: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ClaimOutput {
+    pub task_id: i64,
+    pub isolation_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canonical_path: Option<String>,
+    pub owner_subject: String,
+    pub owner_label: String,
+    pub owner_alive: bool,
+    pub claimed_at: i64,
+}
+
+impl ClaimOutput {
+    pub(crate) fn from_claim(claim: &TaskClaim, owner_alive: bool) -> Self {
+        Self {
+            task_id: claim.task_id.as_i64(),
+            isolation_mode: claim.isolation_mode.as_str(),
+            canonical_path: claim.canonical_path.clone(),
+            owner_subject: claim.owner_subject.to_string(),
+            owner_label: claim.owner_label.clone(),
+            owner_alive,
+            claimed_at: claim.claimed_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ClaimRevocationOutput {
+    pub id: i64,
+    pub task_id: i64,
+    pub reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_owner_label: Option<String>,
+    pub revoked_at: i64,
+}
+
+impl From<&TaskClaimRevocation> for ClaimRevocationOutput {
+    fn from(rev: &TaskClaimRevocation) -> Self {
+        Self {
+            id: rev.id,
+            task_id: rev.task_id.as_i64(),
+            reason: rev.reason.as_str(),
+            new_owner_label: rev.new_owner_label.clone(),
+            revoked_at: rev.revoked_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ClaimTaskOutput {
+    pub claim: ClaimOutput,
+    pub task: TaskMutationOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced_owner_label: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ClaimConflictOutput {
+    pub code: &'static str,
+    pub error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflicting_claim: Option<ClaimOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ReleaseClaimOutput {
+    pub released: bool,
+    pub task_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_owner_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskMutationOutput>,
+}
+
 #[derive(Serialize)]
 pub(crate) struct MilestoneOutput {
     pub id: i64,
@@ -301,6 +409,8 @@ pub(crate) struct OverviewTaskOutput {
     pub evidence_count: usize,
     pub open_request_count: usize,
     pub relation_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim: Option<ClaimOutput>,
 }
 
 #[derive(Serialize)]
@@ -322,10 +432,15 @@ pub(crate) struct BoardChangesOutput {
     pub filtered_out_count: usize,
     pub summary: String,
     pub events: Vec<BoardNotificationEvent>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub revocations: Vec<ClaimRevocationOutput>,
 }
 
-impl From<&BoardChangesPage> for BoardChangesOutput {
-    fn from(page: &BoardChangesPage) -> Self {
+impl BoardChangesOutput {
+    pub(crate) fn from_page(
+        page: &BoardChangesPage,
+        revocations: Vec<ClaimRevocationOutput>,
+    ) -> Self {
         Self {
             status: changes_status_to_wire(page.status),
             from_cursor: page.from_cursor,
@@ -337,6 +452,7 @@ impl From<&BoardChangesPage> for BoardChangesOutput {
             filtered_out_count: page.filtered_out_count,
             summary: page.summary.clone(),
             events: page.events.iter().map(board_event_to_wire).collect(),
+            revocations,
         }
     }
 }
@@ -352,6 +468,8 @@ pub(crate) struct SubtaskOutput {
     pub track: &'static str,
     pub task_type: &'static str,
     pub milestone_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim: Option<ClaimOutput>,
 }
 
 #[derive(Serialize)]
@@ -570,6 +688,10 @@ pub(crate) struct TaskDetailOutput {
     pub task_type: &'static str,
     pub milestone_id: Option<i64>,
     pub parent_task_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim: Option<ClaimOutput>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub revocations: Vec<ClaimRevocationOutput>,
     pub created_at: i64,
     pub updated_at: i64,
     pub subtasks: Vec<SubtaskOutput>,
@@ -977,6 +1099,54 @@ pub(crate) fn schema_delete_snippet() -> Value {
             "snippet_id": { "type": "integer" }
         },
         "required": ["snippet_id"],
+        "additionalProperties": false
+    })
+}
+
+fn claim_isolation_mode_names() -> Vec<&'static str> {
+    ClaimIsolationMode::ALL
+        .iter()
+        .map(|mode| mode.as_str())
+        .collect()
+}
+
+pub(crate) fn schema_claim_task() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_id": { "type": "integer" },
+            "isolation_mode": {
+                "type": "string",
+                "enum": claim_isolation_mode_names()
+            },
+            "path": { "type": "string" },
+            "force_takeover": { "type": "boolean" }
+        },
+        "required": ["task_id", "isolation_mode"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_release_claim() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_id": { "type": "integer" },
+            "return_to_ready": { "type": "boolean" }
+        },
+        "required": ["task_id"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn schema_force_unclaim_task() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_id": { "type": "integer" },
+            "return_to_ready": { "type": "boolean" }
+        },
+        "required": ["task_id"],
         "additionalProperties": false
     })
 }

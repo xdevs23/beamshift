@@ -982,6 +982,54 @@ pub struct MilestoneRecord {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimIsolationModeWire {
+    Worktree,
+    InTree,
+    ReadOnly,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ClaimIsolationModeWire {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worktree => "worktree",
+            Self::InTree => "in_tree",
+            Self::ReadOnly => "read_only",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Worktree => "worktree",
+            Self::InTree => "in-tree",
+            Self::ReadOnly => "read-only",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskClaimDto {
+    pub task_id: i64,
+    pub isolation_mode: ClaimIsolationModeWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_path: Option<String>,
+    pub owner_subject: String,
+    pub owner_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_conversation_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_tab_id: Option<String>,
+    pub owner_alive: bool,
+    pub claimed_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubTaskRecord {
     pub id: i64,
@@ -1000,6 +1048,8 @@ pub struct SubTaskRecord {
     pub track: TaskTrackWire,
     #[serde(default)]
     pub task_type: TaskTypeWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<TaskClaimDto>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1022,6 +1072,8 @@ pub struct TaskRecord {
     pub track: TaskTrackWire,
     #[serde(default)]
     pub task_type: TaskTypeWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<TaskClaimDto>,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]

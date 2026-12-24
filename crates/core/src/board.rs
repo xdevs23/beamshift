@@ -527,16 +527,17 @@ pub struct MilestonePatch {
 #[must_use]
 pub const fn derive_effective_status(
     stored: Option<TaskStatus>,
-    parent_effective: Option<TaskStatus>,
+    parent_stored: Option<TaskStatus>,
 ) -> TaskStatus {
-    match parent_effective {
+    match parent_stored {
         None => match stored {
             Some(status) => status,
             None => TaskStatus::Recorded,
         },
         Some(TaskStatus::Recorded) => TaskStatus::Recorded,
-        Some(TaskStatus::Ready) => TaskStatus::Ready,
-        Some(TaskStatus::InProgress | TaskStatus::InReview | TaskStatus::Done) => match stored {
+        Some(
+            TaskStatus::Ready | TaskStatus::InProgress | TaskStatus::InReview | TaskStatus::Done,
+        ) => match stored {
             Some(status) => status,
             None => TaskStatus::Ready,
         },
@@ -544,14 +545,23 @@ pub const fn derive_effective_status(
 }
 
 #[must_use]
+pub const fn derive_parent_effective_status(
+    stored: Option<TaskStatus>,
+    has_active_subtask_status: bool,
+) -> TaskStatus {
+    match stored {
+        Some(TaskStatus::Ready) if has_active_subtask_status => TaskStatus::InProgress,
+        Some(status) => status,
+        None => TaskStatus::Recorded,
+    }
+}
+
+#[must_use]
 pub const fn is_paused_by_parent(
     stored: Option<TaskStatus>,
-    parent_effective: Option<TaskStatus>,
+    parent_stored: Option<TaskStatus>,
 ) -> bool {
-    matches!(
-        parent_effective,
-        Some(TaskStatus::Recorded | TaskStatus::Ready)
-    ) && stored.is_some()
+    matches!(parent_stored, Some(TaskStatus::Recorded)) && stored.is_some()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1140,8 +1150,8 @@ mod tests {
 
     use super::{
         BoardTextRejection, MAX_TITLE_CHARS, TaskStatus, TaskType, TaskTypeParseError, TitlePolicy,
-        derive_effective_status, is_paused_by_parent, validate_board_title,
-        validate_board_title_with_policy,
+        derive_effective_status, derive_parent_effective_status, is_paused_by_parent,
+        validate_board_title, validate_board_title_with_policy,
     };
 
     #[test]
@@ -1161,13 +1171,10 @@ mod tests {
                 derive_effective_status(stored, Some(TaskStatus::Recorded)),
                 TaskStatus::Recorded
             );
-            assert_eq!(
-                derive_effective_status(stored, Some(TaskStatus::Ready)),
-                TaskStatus::Ready
-            );
         }
 
         for parent in [
+            TaskStatus::Ready,
             TaskStatus::InProgress,
             TaskStatus::InReview,
             TaskStatus::Done,
@@ -1189,6 +1196,31 @@ mod tests {
                 TaskStatus::Done
             );
         }
+
+        assert_eq!(
+            derive_parent_effective_status(Some(TaskStatus::Ready), false),
+            TaskStatus::Ready
+        );
+        assert_eq!(
+            derive_parent_effective_status(Some(TaskStatus::Ready), true),
+            TaskStatus::InProgress
+        );
+        assert_eq!(
+            derive_parent_effective_status(Some(TaskStatus::Recorded), true),
+            TaskStatus::Recorded
+        );
+        assert_eq!(
+            derive_parent_effective_status(None, true),
+            TaskStatus::Recorded
+        );
+        for status in [
+            TaskStatus::InProgress,
+            TaskStatus::InReview,
+            TaskStatus::Done,
+        ] {
+            assert_eq!(derive_parent_effective_status(Some(status), false), status);
+            assert_eq!(derive_parent_effective_status(Some(status), true), status);
+        }
     }
 
     #[test]
@@ -1198,18 +1230,20 @@ mod tests {
         }
         assert!(!is_paused_by_parent(None, None));
 
-        for parent in [TaskStatus::Recorded, TaskStatus::Ready] {
-            assert!(!is_paused_by_parent(None, Some(parent)));
-            for stored in [
-                TaskStatus::InProgress,
-                TaskStatus::InReview,
-                TaskStatus::Done,
-            ] {
-                assert!(is_paused_by_parent(Some(stored), Some(parent)));
-            }
+        assert!(!is_paused_by_parent(None, Some(TaskStatus::Recorded)));
+        for stored in [
+            TaskStatus::InProgress,
+            TaskStatus::InReview,
+            TaskStatus::Done,
+        ] {
+            assert!(is_paused_by_parent(
+                Some(stored),
+                Some(TaskStatus::Recorded)
+            ));
         }
 
         for parent in [
+            TaskStatus::Ready,
             TaskStatus::InProgress,
             TaskStatus::InReview,
             TaskStatus::Done,

@@ -68,6 +68,14 @@ impl BoardCache {
         });
     }
 
+    pub fn clear_task_claim(self, project_id: &str, task_id: i64) {
+        self.boards.update(|map| {
+            if let Some(snapshot) = map.get_mut(project_id) {
+                clear_task_claim_in_snapshot(snapshot, task_id);
+            }
+        });
+    }
+
     pub fn remove_milestone(self, project_id: &str, milestone_id: i64) {
         self.boards.update(|map| {
             if let Some(snapshot) = map.get_mut(project_id) {
@@ -271,6 +279,34 @@ pub fn remove_task_from_snapshot(snapshot: &mut BoardSnapshot, task_id: i64) {
     retain_without_task(&mut snapshot.unassigned, task_id);
 }
 
+fn clear_task_claim_in_snapshot(snapshot: &mut BoardSnapshot, task_id: i64) {
+    for lane in &mut snapshot.milestones {
+        clear_claim_in_buckets(&mut lane.buckets, task_id);
+    }
+    clear_claim_in_buckets(&mut snapshot.unassigned, task_id);
+}
+
+fn clear_claim_in_buckets(buckets: &mut StatusBuckets, task_id: i64) {
+    for list in [
+        &mut buckets.recorded,
+        &mut buckets.ready,
+        &mut buckets.in_progress,
+        &mut buckets.in_review,
+        &mut buckets.done,
+    ] {
+        for task in list {
+            if task.id == task_id {
+                task.claim = None;
+            }
+            for subtask in &mut task.subtasks {
+                if subtask.id == task_id {
+                    subtask.claim = None;
+                }
+            }
+        }
+    }
+}
+
 fn retain_without_task(buckets: &mut StatusBuckets, task_id: i64) {
     for list in [
         &mut buckets.recorded,
@@ -349,6 +385,7 @@ mod tests {
             paused_by_parent: false,
             track: TaskTrackWire::Manual,
             task_type: TaskTypeWire::Todo,
+            claim: None,
             created_at: id,
             updated_at: id,
             subtasks: Vec::new(),
@@ -398,6 +435,7 @@ mod tests {
             paused_by_parent: false,
             track: TaskTrackWire::Manual,
             task_type: TaskTypeWire::Todo,
+            claim: None,
             created_at: 10,
             updated_at: 10,
         });

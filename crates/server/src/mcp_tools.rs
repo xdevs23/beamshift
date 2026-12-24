@@ -2,6 +2,9 @@
 
 mod attach_draft;
 #[cfg(test)]
+mod claim_tests;
+mod claims;
+#[cfg(test)]
 mod draft_read_tests;
 mod drafts;
 mod get_attachment;
@@ -43,6 +46,7 @@ use beamshift_core::board_evidence::{
 use beamshift_core::board_request::{NewTaskRequest, TaskRequestRejection, TaskRequestStatus};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpSubject};
 use beamshift_core::subagent::MAX_SUBAGENT_DEPTH;
+use beamshift_core::task_claim::{ClaimIsolationModeParseError, TaskClaimRevocation};
 use beamshift_core::task_snippet::TaskSnippetRejection;
 use beamshift_store::{LedgerError, ScheduleStoreError, SqliteStore, StoreError, TaskWriteRefusal};
 use serde::de::DeserializeOwned;
@@ -58,21 +62,22 @@ use crate::board_events_api::{
 use crate::bus::ChangeHub;
 use crate::draft_storage::OpenManagedDraftError;
 use crate::subagent_manager::SubagentManager;
+use crate::task_claims::{ClaimLivenessRuntime, ClaimPathError};
 
 use media::MAX_MCP_TEXT_BYTES;
 use scope::{index_task_scopes, is_draft_authorized_in_snapshot};
 use types::{
-    AddCommentArgs, AddEvidenceArgs, BoardChangesOutput, CommentOutput, CreateMilestoneArgs,
-    CreateRequestArgs, CreateTaskArgs, CreateTaskRelationArgs, DeleteTaskRelationArgs,
-    EvidenceOutput, GetChangesArgs, GetOverviewArgs, GetTaskArgs, MilestoneOutput,
-    MoveTaskStatusArgs, OverviewOutput, OverviewTaskOutput, RelationOutput, RequestOutput,
-    SnippetOutput, SubtaskOutput, TaskDetailOutput, TaskMutationOutput, UpdateMilestoneArgs,
-    UpdateTaskArgs, schema_add_comment, schema_add_evidence, schema_add_snippet,
-    schema_attach_draft, schema_create_milestone, schema_create_request, schema_create_task,
-    schema_create_task_relation, schema_delete_snippet, schema_delete_task_relation,
-    schema_get_attachment, schema_get_changes, schema_get_draft, schema_get_overview,
-    schema_get_task, schema_list_drafts, schema_move_task_status, schema_update_milestone,
-    schema_update_task,
+    AddCommentArgs, AddEvidenceArgs, BoardChangesOutput, ClaimOutput, CommentOutput,
+    CreateMilestoneArgs, CreateRequestArgs, CreateTaskArgs, CreateTaskRelationArgs,
+    DeleteTaskRelationArgs, EvidenceOutput, GetChangesArgs, GetOverviewArgs, GetTaskArgs,
+    MilestoneOutput, MoveTaskStatusArgs, OverviewOutput, OverviewTaskOutput, RelationOutput,
+    RequestOutput, SnippetOutput, SubtaskOutput, TaskDetailOutput, TaskMutationOutput,
+    UpdateMilestoneArgs, UpdateTaskArgs, schema_add_comment, schema_add_evidence,
+    schema_add_snippet, schema_attach_draft, schema_claim_task, schema_create_milestone,
+    schema_create_request, schema_create_task, schema_create_task_relation, schema_delete_snippet,
+    schema_delete_task_relation, schema_force_unclaim_task, schema_get_attachment,
+    schema_get_changes, schema_get_draft, schema_get_overview, schema_get_task, schema_list_drafts,
+    schema_move_task_status, schema_release_claim, schema_update_milestone, schema_update_task,
 };
 pub use types::{CallToolResult, ToolDefinition};
 
@@ -82,6 +87,7 @@ pub struct McpToolContext<'a> {
     pub bus: &'a ChangeHub,
     pub schedule_notify: &'a Notify,
     pub subagents: &'a Arc<SubagentManager>,
+    pub claim_runtime: ClaimLivenessRuntime<'a>,
 }
 
 pub enum ToolInvocation {
@@ -121,6 +127,9 @@ pub(crate) enum BoardTool {
     SubagentSubmitResult,
     AddSnippet,
     DeleteSnippet,
+    ClaimTask,
+    ReleaseClaim,
+    ForceUnclaimTask,
 }
 
 struct BoardToolSpec {
@@ -314,6 +323,24 @@ impl BoardTool {
             description: "Remove a quote or snippet from an authorized task on this project board.",
             reply_only_description: None,
         },
+        BoardToolSpec {
+            tool: Self::ClaimTask,
+            name: "board_claim_task",
+            description: "Atomically claim a manual-track task with an explicit isolation mode (worktree, in_tree, or read_only).",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::ReleaseClaim,
+            name: "board_release_claim",
+            description: "Release your active claim on a manual-track task, optionally returning it to ready.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::ForceUnclaimTask,
+            name: "board_force_unclaim_task",
+            description: "Force-release a manual-track task claim if and only if the holding session is no longer running.",
+            reply_only_description: None,
+        },
     ];
 
     fn spec(self) -> &'static BoardToolSpec {
@@ -348,6 +375,9 @@ impl BoardTool {
             Self::SubagentSubmitResult => &Self::SPECS[27],
             Self::AddSnippet => &Self::SPECS[28],
             Self::DeleteSnippet => &Self::SPECS[29],
+            Self::ClaimTask => &Self::SPECS[30],
+            Self::ReleaseClaim => &Self::SPECS[31],
+            Self::ForceUnclaimTask => &Self::SPECS[32],
         }
     }
 
@@ -420,6 +450,10 @@ impl BoardTool {
             Self::AddSnippet | Self::DeleteSnippet => {
                 principal.has_permission(McpPermission::BoardSnippetsWrite)
             }
+            Self::ClaimTask | Self::ReleaseClaim | Self::ForceUnclaimTask => {
+                principal.has_permission(McpPermission::BoardTasksClaim)
+                    && principal.allows_track(TaskTrack::Manual)
+            }
         }
     }
 
@@ -473,6 +507,9 @@ impl BoardTool {
             Self::SubagentSubmitResult => subagent::schema_subagent_submit_result(),
             Self::AddSnippet => schema_add_snippet(),
             Self::DeleteSnippet => schema_delete_snippet(),
+            Self::ClaimTask => schema_claim_task(),
+            Self::ReleaseClaim => schema_release_claim(),
+            Self::ForceUnclaimTask => schema_force_unclaim_task(),
         };
         ToolDefinition {
             name: spec.name,
@@ -506,6 +543,10 @@ enum ToolCallError {
     InvalidDraftKind(DraftKindParseError),
     InvalidDraftStatus(DraftStatusParseError),
     InvalidRelationKind(TaskRelationKindParseError),
+    InvalidClaimIsolationMode(ClaimIsolationModeParseError),
+    ClaimPath(Box<ClaimPathError>),
+    ClaimRevoked(Box<TaskClaimRevocation>),
+    TaskNotClaimed(i64),
     ConflictingDraftTargetFilters,
     InvalidDraftMaxBytes,
     DraftOffsetOutOfRange { offset_bytes: u64, size_bytes: u64 },
@@ -593,6 +634,8 @@ fn is_unexpected_store_error(err: &StoreError) -> bool {
             | StoreError::MilestoneNotFound { .. }
             | StoreError::TaskNotFound { .. }
             | StoreError::TaskWriteRefused(_)
+            | StoreError::TaskClaimConflict(_)
+            | StoreError::TaskClaimNotOwned { .. }
             | StoreError::BoardLink(_)
             | StoreError::BoardTransition(_)
             | StoreError::ParentTaskNotFound { .. }
@@ -655,6 +698,10 @@ impl fmt::Display for ToolCallError {
                 "Relation kind",
                 TaskRelationKind::ALL.iter().map(|kind| kind.as_str()),
             ),
+            Self::InvalidClaimIsolationMode(_)
+            | Self::ClaimPath(_)
+            | Self::ClaimRevoked(_)
+            | Self::TaskNotClaimed(_) => self.format_claim_error(formatter),
             Self::ConflictingDraftTargetFilters
             | Self::InvalidDraftMaxBytes
             | Self::DraftOffsetOutOfRange { .. }
@@ -709,6 +756,27 @@ impl fmt::Display for ToolCallError {
 }
 
 impl ToolCallError {
+    fn format_claim_error(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidClaimIsolationMode(err) => format_allowed_values(
+                formatter,
+                err,
+                "Isolation mode",
+                beamshift_core::task_claim::ClaimIsolationMode::ALL
+                    .iter()
+                    .map(|mode| mode.as_str()),
+            ),
+            Self::ClaimPath(err) => fmt::Display::fmt(err, formatter),
+            Self::ClaimRevoked(rev) => {
+                formatter.write_str(&claims::format_revocation_stop_message(rev))
+            }
+            Self::TaskNotClaimed(id) => {
+                write!(formatter, "Task #{id} does not have an active claim.")
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn format_draft_arg_error(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ConflictingDraftTargetFilters => {
@@ -775,6 +843,8 @@ impl Error for ToolCallError {
             Self::InvalidDraftKind(err) => Some(err),
             Self::InvalidDraftStatus(err) => Some(err),
             Self::InvalidRelationKind(err) => Some(err),
+            Self::InvalidClaimIsolationMode(err) => Some(err),
+            Self::ClaimPath(err) => Some(err.as_ref()),
             Self::Author(err) => Some(err),
             Self::Comment(err) => Some(err),
             Self::Evidence(err) => Some(err),
@@ -808,7 +878,9 @@ impl Error for ToolCallError {
             | Self::DraftNotFound
             | Self::AttachmentNotFound
             | Self::RelationNotFound
-            | Self::SnippetNotFound => None,
+            | Self::SnippetNotFound
+            | Self::ClaimRevoked(_)
+            | Self::TaskNotClaimed(_) => None,
         }
     }
 }
@@ -843,6 +915,14 @@ fn format_store_error(err: &StoreError, formatter: &mut fmt::Formatter<'_>) -> f
         }) => write!(
             formatter,
             "Your session is not allowed to move task #{id} from '{from}' to '{to}'."
+        ),
+        StoreError::TaskClaimConflict(conflict) => fmt::Display::fmt(conflict, formatter),
+        StoreError::TaskClaimNotOwned {
+            task_id,
+            owner_label,
+        } => write!(
+            formatter,
+            "Task #{task_id} is currently claimed by {owner_label}, not by your session."
         ),
         StoreError::ParentTaskNotFound { .. } => formatter.write_str("Parent task not found."),
         StoreError::ParentCommentNotFound { .. } => {
@@ -892,10 +972,27 @@ pub async fn call_tool(
     if !tool.is_visible_to(principal) {
         return ToolInvocation::Result(ToolCallError::ToolNotAllowed(tool).into_tool_result());
     }
-    let outcome = match tool {
-        BoardTool::GetOverview => handle_get_overview(ctx.store, principal, arguments).await,
+    let outcome = dispatch_board_tool(ctx, principal, tool, arguments).await;
+    ToolInvocation::Result(match outcome {
+        Ok(result) => result,
+        Err(err) => err.into_tool_result(),
+    })
+}
+
+async fn dispatch_board_tool(
+    ctx: &McpToolContext<'_>,
+    principal: &McpPrincipal,
+    tool: BoardTool,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    match tool {
+        BoardTool::GetOverview => {
+            handle_get_overview_with_liveness(ctx.claim_runtime, principal, arguments).await
+        }
         BoardTool::GetChanges => handle_get_changes(ctx.store, principal, arguments).await,
-        BoardTool::GetTask => handle_get_task(ctx.store, principal, arguments).await,
+        BoardTool::GetTask => {
+            handle_get_task_with_liveness(ctx.claim_runtime, principal, arguments).await
+        }
         BoardTool::GetAttachment => {
             get_attachment::handle_get_attachment(ctx.store, ctx.data_dir, principal, arguments)
                 .await
@@ -974,15 +1071,34 @@ pub async fn call_tool(
             }
             result
         }
-    };
-    ToolInvocation::Result(match outcome {
-        Ok(result) => result,
-        Err(err) => err.into_tool_result(),
-    })
+        BoardTool::ClaimTask => claims::handle_claim_task(ctx, principal, arguments).await,
+        BoardTool::ReleaseClaim => claims::handle_release_claim(ctx, principal, arguments).await,
+        BoardTool::ForceUnclaimTask => {
+            claims::handle_force_unclaim_task(ctx, principal, arguments).await
+        }
+    }
 }
 
+#[cfg(test)]
 async fn handle_get_overview(
     store: &Arc<SqliteStore>,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    handle_get_overview_with_liveness(
+        ClaimLivenessRuntime::Live {
+            store,
+            manager_vms: None,
+            daemon: None,
+        },
+        principal,
+        arguments,
+    )
+    .await
+}
+
+async fn handle_get_overview_with_liveness(
+    claim_runtime: ClaimLivenessRuntime<'_>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -998,9 +1114,11 @@ async fn handle_get_overview(
     let task_type_filter = args.task_type.as_deref().map(parse_task_type).transpose()?;
     let milestone_filter = args.milestone_id.map(MilestoneId::new);
 
-    let store = Arc::clone(store);
+    let store = Arc::clone(claim_runtime.store());
     let project_id = principal.project_id.clone();
     let board = run_store(move || store.load_board(&project_id)).await?;
+    let mut claims_by_task =
+        claims::load_project_claim_outputs(claim_runtime, &principal.project_id).await?;
     let latest_cursor = board.latest_cursor;
     let keys = compute_task_keys(&board.tasks);
     let (counts, milestone_draft_counts) = compute_board_counts(&board, principal);
@@ -1049,6 +1167,7 @@ async fn handle_get_overview(
                 evidence_count: count.evidence,
                 open_request_count: count.open_requests,
                 relation_count: count.relations,
+                claim: claims_by_task.remove(&task.id),
             }
         })
         .collect();
@@ -1074,13 +1193,13 @@ async fn handle_get_changes(
     let filter_task_id = args.task_id.map(TaskId::new);
     let exclude_self = args.exclude_self.unwrap_or(false);
 
-    let store = Arc::clone(store);
-    let principal = principal.clone();
+    let store_for_page = Arc::clone(store);
+    let principal_for_page = principal.clone();
     let page = run_store(move || {
         query_board_changes_page(
-            &store,
+            &store_for_page,
             &ChangesQuery {
-                principal: &principal,
+                principal: &principal_for_page,
                 after_cursor: args.after_cursor,
                 limit,
                 filter_task_id,
@@ -1089,11 +1208,17 @@ async fn handle_get_changes(
         )
     })
     .await?;
+    let revocations =
+        claims::load_pending_revocation_outputs(store, principal, filter_task_id).await?;
 
-    encode_json_result(&BoardChangesOutput::from(&page))
+    encode_json_result(&BoardChangesOutput::from_page(&page, revocations))
 }
 
-fn build_subtask_output(child: &Task, keys: &HashMap<TaskId, String>) -> SubtaskOutput {
+fn build_subtask_output(
+    child: &Task,
+    keys: &HashMap<TaskId, String>,
+    claim: Option<ClaimOutput>,
+) -> SubtaskOutput {
     SubtaskOutput {
         id: child.id.as_i64(),
         key: keys
@@ -1107,6 +1232,7 @@ fn build_subtask_output(child: &Task, keys: &HashMap<TaskId, String>) -> Subtask
         track: child.track.as_str(),
         task_type: child.task_type.as_str(),
         milestone_id: child.milestone_id.map(MilestoneId::as_i64),
+        claim,
     }
 }
 
@@ -1125,8 +1251,26 @@ fn build_relation_output_from_keys(
     )
 }
 
+#[cfg(test)]
 async fn handle_get_task(
     store: &Arc<SqliteStore>,
+    principal: &McpPrincipal,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    handle_get_task_with_liveness(
+        ClaimLivenessRuntime::Live {
+            store,
+            manager_vms: None,
+            daemon: None,
+        },
+        principal,
+        arguments,
+    )
+    .await
+}
+
+async fn handle_get_task_with_liveness(
+    claim_runtime: ClaimLivenessRuntime<'_>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
@@ -1134,9 +1278,14 @@ async fn handle_get_task(
     let args: GetTaskArgs = parse_args(arguments)?;
     let task_id = TaskId::new(args.task_id);
 
-    let store = Arc::clone(store);
+    let store = Arc::clone(claim_runtime.store());
     let project_id = principal.project_id.clone();
     let board = run_store(move || store.load_board(&project_id)).await?;
+    let mut claims_by_task =
+        claims::load_project_claim_outputs(claim_runtime, &principal.project_id).await?;
+    let revocations =
+        claims::load_pending_revocation_outputs(claim_runtime.store(), principal, Some(task_id))
+            .await?;
     let keys = compute_task_keys(&board.tasks);
     let task = board
         .tasks
@@ -1148,7 +1297,7 @@ async fn handle_get_task(
         .tasks
         .iter()
         .filter(|candidate| candidate.parent_task_id == Some(task_id))
-        .map(|child| build_subtask_output(child, &keys))
+        .map(|child| build_subtask_output(child, &keys, claims_by_task.remove(&child.id)))
         .collect();
     let relations = board
         .task_relations
@@ -1209,6 +1358,8 @@ async fn handle_get_task(
         task_type: task.task_type.as_str(),
         milestone_id: task.milestone_id.map(MilestoneId::as_i64),
         parent_task_id: task.parent_task_id.map(TaskId::as_i64),
+        claim: claims_by_task.remove(&task.id),
+        revocations,
         created_at: task.created_at,
         updated_at: task.updated_at,
         subtasks,
@@ -1326,6 +1477,7 @@ async fn handle_update_task(
     let task_type = args.task_type.as_deref().map(parse_task_type).transpose()?;
 
     let task_id = TaskId::new(args.task_id);
+    claims::ensure_not_revoked(store, principal, task_id).await?;
     let guard = principal.task_write_guard(status.is_some() || args.parent_task_id.is_changed());
     let patch = TaskPatch {
         title,
@@ -1355,6 +1507,7 @@ async fn handle_move_task_status(
     }
 
     let task_id = TaskId::new(args.task_id);
+    claims::ensure_not_revoked(store, principal, task_id).await?;
     let guard = principal.task_write_guard(true);
     let patch = TaskPatch {
         status: Some(status),
@@ -1387,6 +1540,7 @@ async fn handle_add_comment(
     )
     .map_err(ToolCallError::Comment)?;
     let task_id = TaskId::new(args.task_id);
+    claims::ensure_not_revoked(store, principal, task_id).await?;
     let guard = principal.task_write_guard(false);
     let store = Arc::clone(store);
     let created =
@@ -1417,6 +1571,7 @@ async fn handle_add_evidence(
     )
     .map_err(ToolCallError::Evidence)?;
     let task_id = TaskId::new(args.task_id);
+    claims::ensure_not_revoked(store, principal, task_id).await?;
     let guard = principal.task_write_guard(false);
     let store = Arc::clone(store);
     let created =

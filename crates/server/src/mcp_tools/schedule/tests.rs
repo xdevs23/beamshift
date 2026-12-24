@@ -200,6 +200,11 @@ impl ScheduleFixture {
             bus: &self.bus,
             schedule_notify: &self.schedule_notify,
             subagents: &self.subagent_runtime.subagents,
+            claim_runtime: crate::task_claims::ClaimLivenessRuntime::Live {
+                store: &self.store,
+                manager_vms: None,
+                daemon: None,
+            },
         }
     }
 

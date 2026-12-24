@@ -30,7 +30,7 @@ impl TableChange {
     pub fn topic(&self) -> Option<ChangeTopic> {
         match self.table.as_str() {
             "projects" | "project_worktrees" => Some(ChangeTopic::Projects),
-            "board_entries" | "board_entry_facts" => Some(ChangeTopic::Board),
+            "board_entries" | "board_entry_facts" | "task_claims" => Some(ChangeTopic::Board),
             "host_command_requests" => Some(ChangeTopic::Hostdo),
             "conversations"
             | "scratch_conversations"

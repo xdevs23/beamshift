@@ -34,7 +34,7 @@ enum InheritedMilestone {
 
 struct ParentResolution {
     next_parent: Option<TaskId>,
-    parent_status: Option<TaskStatus>,
+    parent_stored_status: Option<TaskStatus>,
     parent_track: Option<TaskTrack>,
     milestone_hint: InheritedMilestone,
 }
@@ -119,10 +119,11 @@ pub fn validate_new_task(
                 }
                 .into());
             }
-            if matches!(parent.status, TaskStatus::InReview | TaskStatus::Done) {
+            let parent_stored = parent.stored_status.unwrap_or(TaskStatus::Recorded);
+            if matches!(parent_stored, TaskStatus::InReview | TaskStatus::Done) {
                 return Err(BoardTransitionError::CannotCreateSubtaskUnderParentStatus {
                     parent_task_id: parent_id,
-                    parent_status: parent.status,
+                    parent_status: parent_stored,
                 }
                 .into());
             }
@@ -137,8 +138,8 @@ pub fn validate_new_task(
             (
                 parent.milestone_id,
                 None,
-                derive_effective_status(None, Some(parent.status)),
-                is_paused_by_parent(None, Some(parent.status)),
+                derive_effective_status(None, Some(parent_stored)),
+                is_paused_by_parent(None, Some(parent_stored)),
                 parent.track,
             )
         } else {
@@ -270,7 +271,7 @@ pub fn plan_update_task(
         &existing,
         patch,
         parent_resolution.next_parent,
-        parent_resolution.parent_status,
+        parent_resolution.parent_stored_status,
     )?;
     if let Some(active_guard) = guard
         && changes_status_or_parent
@@ -732,14 +733,16 @@ fn resolve_parent_patch(
                 .transpose()?;
             Ok(ParentResolution {
                 next_parent: existing.parent_task_id,
-                parent_status: parent.as_ref().map(|item| item.status),
+                parent_stored_status: parent
+                    .as_ref()
+                    .map(|item| item.stored_status.unwrap_or(TaskStatus::Recorded)),
                 parent_track: parent.as_ref().map(|item| item.track),
                 milestone_hint: InheritedMilestone::Unchanged,
             })
         }
         FieldPatch::Clear => Ok(ParentResolution {
             next_parent: None,
-            parent_status: None,
+            parent_stored_status: None,
             parent_track: None,
             milestone_hint: InheritedMilestone::Unchanged,
         }),
@@ -753,7 +756,7 @@ fn resolve_parent_patch(
             }
             Ok(ParentResolution {
                 next_parent: Some(new_parent),
-                parent_status: Some(parent.status),
+                parent_stored_status: Some(parent.stored_status.unwrap_or(TaskStatus::Recorded)),
                 parent_track: Some(parent.track),
                 milestone_hint: InheritedMilestone::FromParent(parent.milestone_id),
             })
@@ -906,7 +909,7 @@ fn resolve_top_level_status_transition(
 fn resolve_subtask_status_transition(
     existing: &Task,
     parent_id: TaskId,
-    parent_status: Option<TaskStatus>,
+    parent_stored_status: Option<TaskStatus>,
     requested: Option<TaskStatus>,
 ) -> Result<StatusResolution, BoardRuleError> {
     let Some(target) = requested else {
@@ -923,20 +926,21 @@ fn resolve_subtask_status_transition(
         }
         .into());
     };
-    let p_status = parent_status.ok_or(BoardRuleError::ParentTaskNotFound { id: parent_id })?;
-    if p_status != TaskStatus::InProgress {
+    let p_stored =
+        parent_stored_status.ok_or(BoardRuleError::ParentTaskNotFound { id: parent_id })?;
+    if !matches!(p_stored, TaskStatus::Ready | TaskStatus::InProgress) {
         return Err(BoardTransitionError::SubtaskMoveRequiresParentInProgress {
             task_id: existing.id,
             parent_task_id: parent_id,
-            parent_status: p_status,
+            parent_status: p_stored,
         }
         .into());
     }
     let next_stored = target_stored.into_option();
     Ok(StatusResolution {
-        effective: derive_effective_status(next_stored, Some(p_status)),
+        effective: derive_effective_status(next_stored, Some(p_stored)),
         stored: next_stored,
-        paused_by_parent: is_paused_by_parent(next_stored, Some(p_status)),
+        paused_by_parent: is_paused_by_parent(next_stored, Some(p_stored)),
         write_fact: true,
     })
 }
@@ -944,15 +948,16 @@ fn resolve_subtask_status_transition(
 fn resolve_reparent_status_transition(
     existing: &Task,
     target_parent: TaskId,
-    parent_status: Option<TaskStatus>,
+    parent_stored_status: Option<TaskStatus>,
     requested: Option<TaskStatus>,
 ) -> Result<StatusResolution, BoardRuleError> {
-    let p_status = parent_status.ok_or(BoardRuleError::ParentTaskNotFound { id: target_parent })?;
-    if matches!(p_status, TaskStatus::InReview | TaskStatus::Done) {
+    let p_stored =
+        parent_stored_status.ok_or(BoardRuleError::ParentTaskNotFound { id: target_parent })?;
+    if matches!(p_stored, TaskStatus::InReview | TaskStatus::Done) {
         return Err(BoardTransitionError::CannotNestIntoParentStatus {
             task_id: existing.id,
             parent_task_id: target_parent,
-            parent_status: p_status,
+            parent_status: p_stored,
         }
         .into());
     }
@@ -963,11 +968,11 @@ fn resolve_reparent_status_transition(
             }
             .into());
         }
-        if p_status != TaskStatus::InProgress {
+        if !matches!(p_stored, TaskStatus::Ready | TaskStatus::InProgress) {
             return Err(BoardTransitionError::SubtaskMoveRequiresParentInProgress {
                 task_id: existing.id,
                 parent_task_id: target_parent,
-                parent_status: p_status,
+                parent_status: p_stored,
             }
             .into());
         }
@@ -979,7 +984,7 @@ fn resolve_reparent_status_transition(
         TaskStatus::Recorded | TaskStatus::Ready => None,
         TaskStatus::InProgress | TaskStatus::InReview | TaskStatus::Done => Some(candidate),
     };
-    if p_status == TaskStatus::Ready && next_stored.is_some() {
+    if p_stored == TaskStatus::Ready && next_stored.is_some() {
         return Err(BoardTransitionError::CannotNestActiveTaskUnderReadyParent {
             task_id: existing.id,
             parent_task_id: target_parent,
@@ -988,9 +993,9 @@ fn resolve_reparent_status_transition(
         .into());
     }
     Ok(StatusResolution {
-        effective: derive_effective_status(next_stored, Some(p_status)),
+        effective: derive_effective_status(next_stored, Some(p_stored)),
         stored: next_stored,
-        paused_by_parent: is_paused_by_parent(next_stored, Some(p_status)),
+        paused_by_parent: is_paused_by_parent(next_stored, Some(p_stored)),
         write_fact: true,
     })
 }

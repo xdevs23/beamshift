@@ -10,7 +10,7 @@ use web_sys::{DragEvent, KeyboardEvent, Node, PointerEvent};
 
 use crate::access::{AccessCtx, can_project_memo};
 use crate::api;
-use crate::board_card_meta::CardMeta;
+use crate::board_card_meta::{CardClaimStrip, CardMeta};
 use crate::board_draft_badge::{DraftStatusButton, PILL_ROOMY};
 use crate::board_links::LaneDependency;
 use crate::board_state::{
@@ -809,6 +809,9 @@ fn TaskCard(
                         </div>
                     </div>
                     <h3 class=format!("relative z-[1] text-[13.4px] leading-[18.8px] line-clamp-2 min-h-[37.6px] break-words {title_tone}")>{title_text}</h3>
+                    <div class="relative z-[1]">
+                        <CardClaimStrip claim=card.claim claimed_subtasks=card.claimed_subtasks />
+                    </div>
                     <div class="relative z-[1]">
                         <CardMeta
                             subtasks_done=card.subtasks_done

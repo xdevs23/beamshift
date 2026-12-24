@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    CreateTaskRequest, PatchField, SubTaskRecord, TaskRecord, TaskStatusWire, TaskTypeWire,
-    UpdateTaskRequest,
+    CreateTaskRequest, PatchField, SubTaskRecord, TaskClaimDto, TaskRecord, TaskStatusWire,
+    TaskTypeWire, UpdateTaskRequest,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -17,8 +17,8 @@ use crate::board_state::{
     BoardCtx, BoardMenu, StatusIcon, has_paused_subtasks, status_label, subtask_counts_as_done,
 };
 use crate::board_task_type::{TaskTypeIcon, task_type_icon_color_class};
-use crate::icons::{IconCheck, IconClose, IconCornerUpLeft, IconPlus};
-use crate::styles::{MENU_OPTION, POP_SHEET, ROW_ACTION};
+use crate::icons::{IconArrowUpRight, IconCheck, IconClose, IconCornerUpLeft, IconPlus};
+use crate::styles::{DOT_LIVE, DOT_OFF, MENU_OPTION, POP_SHEET, ROW_ACTION};
 
 const INLINE_INPUT: &str = "flex-1 min-w-0 h-[30px] max-md:h-10 px-1.5 rounded-md bg-transparent text-[13.5px] max-md:text-[16px] text-text-strong placeholder:text-text-muted focus:outline-none focus:bg-field focus:shadow-[inset_0_0_0_1px_var(--focus)]";
 
@@ -40,11 +40,11 @@ fn subtask_status_tooltip(subtask: &SubTaskRecord, parent_status: TaskStatusWire
         );
     }
     match parent_status {
-        TaskStatusWire::InProgress => {
+        TaskStatusWire::Ready | TaskStatusWire::InProgress => {
             format!("{} — click to change status", status_label(subtask.status))
         }
-        TaskStatusWire::Recorded | TaskStatusWire::Ready => format!(
-            "{} (inherited from parent — move parent to In progress to update)",
+        TaskStatusWire::Recorded => format!(
+            "{} (inherited from parent — move parent to Ready or In progress to update)",
             status_label(subtask.status)
         ),
         TaskStatusWire::InReview | TaskStatusWire::Done => format!(
@@ -208,6 +208,53 @@ where
 }
 
 #[component]
+fn SubtaskClaimPill(ctx: BoardCtx, active: TaskClaimDto) -> impl IntoView {
+    let dot = if active.owner_alive {
+        DOT_LIVE
+    } else {
+        DOT_OFF
+    };
+    let mode_label = active.isolation_mode.display_label();
+    let tooltip = match &active.canonical_path {
+        Some(path) => format!("Open {} ({mode_label}) · {path}", active.owner_label),
+        None => format!("Open {} ({mode_label})", active.owner_label),
+    };
+    let conv_id = active.owner_conversation_id;
+    let tab_id = active.owner_tab_id;
+    let can_jump = conv_id.is_some() || tab_id.is_some();
+    if can_jump {
+        view! {
+            <button
+                type="button"
+                class="inline-flex items-center gap-1 h-6 px-2 rounded-md bg-surface-hi hover:bg-active shadow-[inset_0_0_0_1px_var(--border)] text-[11.2px] font-medium text-text-strong whitespace-nowrap flex-none cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                title=tooltip.clone()
+                aria-label=tooltip
+                on:click=move |event| {
+                    event.stop_propagation();
+                    ctx.open_claim_session(conv_id, tab_id.clone());
+                }
+            >
+                <span class=dot aria-hidden="true"></span>
+                <span>{active.owner_label}</span>
+                <IconArrowUpRight class="!w-3 !h-3 text-text-muted" />
+            </button>
+        }
+        .into_any()
+    } else {
+        view! {
+            <span
+                class="inline-flex items-center gap-1 h-6 px-2 rounded-md bg-surface text-[11.2px] font-medium text-text-muted whitespace-nowrap flex-none"
+                title=tooltip
+            >
+                <span class=dot aria-hidden="true"></span>
+                <span>{active.owner_label}</span>
+            </span>
+        }
+        .into_any()
+    }
+}
+
+#[component]
 fn SubtaskRow(
     ctx: BoardCtx,
     id: i64,
@@ -253,8 +300,15 @@ fn SubtaskRow(
         })
     });
     let is_done = Memo::new(move |_| status.get() == Some(TaskStatusWire::Done));
+    let claim = Memo::new(move |_| {
+        subtask.with(|current| current.as_ref().and_then(|row| row.claim.clone()))
+    });
     let can_change_status = Memo::new(move |_| {
-        can_write.get() && parent_status.get() == Some(TaskStatusWire::InProgress)
+        can_write.get()
+            && matches!(
+                parent_status.get(),
+                Some(TaskStatusWire::Ready | TaskStatusWire::InProgress)
+            )
     });
     let is_menu_open = Memo::new(move |_| {
         can_change_status.get() && ctx.menu.get() == BoardMenu::InspectorSubtaskStatus(id)
@@ -434,6 +488,9 @@ fn SubtaskRow(
                     }
                 }
             />
+            {move || claim.get().map(|active| view! {
+                <SubtaskClaimPill ctx=ctx active=active />
+            })}
             <Show when=move || can_write.get()>
                 <button
                     type="button"

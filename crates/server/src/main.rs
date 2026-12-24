@@ -78,6 +78,7 @@ mod subagent_api;
 mod subagent_manager;
 mod supervision_api;
 mod tab_launch;
+mod task_claims;
 mod tcp_listener;
 mod term_ws;
 mod terminal_import_api;

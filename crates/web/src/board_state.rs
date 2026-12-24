@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
     BoardDraftRecord, BoardSnapshot, CommentBlockRecord, MilestoneRecord, PatchField,
-    StatusBuckets, SubTaskRecord, TaskCommentRecord, TaskEvidenceRecord, TaskRecord,
+    StatusBuckets, SubTaskRecord, TaskClaimDto, TaskCommentRecord, TaskEvidenceRecord, TaskRecord,
     TaskRequestRecord, TaskRequestStatusWire, TaskSnippetRecord, TaskStatusWire, TaskTrackWire,
     TaskTypeWire, UpdateTaskRequest,
 };
@@ -287,6 +287,8 @@ pub struct CardView {
     pub status: TaskStatusWire,
     pub track: TaskTrackWire,
     pub task_type: TaskTypeWire,
+    pub claim: Option<TaskClaimDto>,
+    pub claimed_subtasks: usize,
     pub subtasks_done: Vec<bool>,
     pub subtasks_paused: bool,
     pub links: CardLinks,
@@ -304,6 +306,11 @@ pub fn build_cards(snapshot: Option<&BoardSnapshot>) -> HashMap<i64, CardView> {
         lane_buckets(snapshot)
             .flat_map(|(_, _, buckets)| bucket_tasks(buckets))
             .map(|(status, task)| {
+                let claimed_subtasks = task
+                    .subtasks
+                    .iter()
+                    .filter(|subtask| subtask.claim.is_some())
+                    .count();
                 let card = CardView {
                     links: links.remove(&task.id).unwrap_or_default(),
                     key: task.key.clone(),
@@ -311,6 +318,8 @@ pub fn build_cards(snapshot: Option<&BoardSnapshot>) -> HashMap<i64, CardView> {
                     status,
                     track: task.track,
                     task_type: task.task_type,
+                    claim: task.claim.clone(),
+                    claimed_subtasks,
                     subtasks_done: task.subtasks.iter().map(subtask_counts_as_done).collect(),
                     subtasks_paused: has_paused_subtasks(status, &task.subtasks),
                     quote_count: indices.snippets.for_card(task).count(),
@@ -607,6 +616,7 @@ pub struct BoardCtxCallbacks {
     pub is_item_selected: Callback<BoardItem, bool>,
     pub is_item_open: Callback<BoardItem, bool>,
     pub live_title: Callback<BoardItem, Option<String>>,
+    pub open_claim_session: Callback<(Option<i64>, Option<String>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -689,6 +699,13 @@ impl BoardCtx {
         self.callbacks.close_draft.run(());
     }
 
+    pub fn open_claim_session(self, conversation_id: Option<i64>, tab_id: Option<String>) {
+        self.menu.set(BoardMenu::None);
+        self.callbacks
+            .open_claim_session
+            .run((conversation_id, tab_id));
+    }
+
     pub fn toggle_menu(self, menu: BoardMenu) {
         self.menu.update(|open| {
             *open = if *open == menu { BoardMenu::None } else { menu };
@@ -745,6 +762,7 @@ mod tests {
             paused_by_parent: false,
             track: TaskTrackWire::Manual,
             task_type: TaskTypeWire::Todo,
+            claim: None,
             milestone_id,
             parent_task_id: None,
             created_at: 1,

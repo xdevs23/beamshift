@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    MilestoneRecord, PatchField, TaskRecord, UpdateMilestoneRequest, UpdateTaskRequest,
+    MilestoneRecord, PatchField, TaskClaimDto, TaskRecord, UpdateMilestoneRequest,
+    UpdateTaskRequest,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -27,10 +28,10 @@ use crate::board_state::{
 use crate::board_subtasks::SubtaskSection;
 use crate::board_task_type::{TaskTypeBadge, TaskTypePicker};
 use crate::draft_sync::{BoardTaskDraftField, DraftSyncController, DraftSyncTarget};
-use crate::icons::{IconCheck, IconFlag, IconTrash};
+use crate::icons::{IconArrowUpRight, IconCheck, IconClose, IconFlag, IconLock, IconTrash};
 use crate::sessions::use_minute_clock;
 use crate::sidepane::{SidepaneCtx, SidepaneTab, TabSyncHooks};
-use crate::styles::{BTN, BTN_DANGER};
+use crate::styles::{BTN, BTN_DANGER, DOT_LIVE, DOT_OFF, RimTone};
 use crate::url_state::BoardItem;
 
 #[component]
@@ -291,6 +292,190 @@ where
     T: Default + Clone + Send + Sync + 'static,
 {
     Signal::derive(move || task.with(|current| current.as_ref().map(&field).unwrap_or_default()))
+}
+
+#[component]
+fn ActiveTaskClaimCard(
+    ctx: BoardCtx,
+    active: TaskClaimDto,
+    can_write: Memo<bool>,
+    releasing: RwSignal<bool>,
+    release_error: RwSignal<Option<String>>,
+    on_release: Callback<()>,
+) -> impl IntoView {
+    let TaskClaimDto {
+        isolation_mode,
+        canonical_path,
+        owner_label,
+        owner_conversation_id,
+        owner_tab_id,
+        owner_alive,
+        ..
+    } = active;
+    let tone = if owner_alive {
+        RimTone::Running
+    } else {
+        RimTone::Warn
+    };
+    let dot_class = if owner_alive { DOT_LIVE } else { DOT_OFF };
+    let status_pill_class = if owner_alive {
+        "bg-live-bg text-done"
+    } else {
+        "bg-warn-bg text-warn"
+    };
+    let status_label = if owner_alive { "Live" } else { "Stopped" };
+    let can_jump = owner_conversation_id.is_some() || owner_tab_id.is_some();
+    let mode_label = isolation_mode.display_label();
+    let owner_jump_label = owner_label.clone();
+
+    view! {
+        <section
+            class="bs-rim-card px-3 py-2.5 flex flex-col gap-2"
+            data-tone=tone.as_data_tone()
+            on:pointermove=move |event| crate::dom_events::update_rim_pointer(&event)
+            aria-label="Task claim"
+        >
+            <div class="flex items-center justify-between gap-2 min-w-0">
+                <span class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-text-muted">
+                    <IconLock class="!w-3.5 !h-3.5" />
+                    <span>"Task claim"</span>
+                </span>
+                <span class=format!("inline-flex items-center gap-1.5 h-5 px-2 rounded-full text-[11px] font-semibold {status_pill_class}")>
+                    <span class=dot_class aria-hidden="true"></span>
+                    <span>{status_label}</span>
+                </span>
+            </div>
+            <div class="flex items-center justify-between gap-2 min-w-0 flex-wrap">
+                {if can_jump {
+                    let jump_tab = owner_tab_id.clone();
+                    view! {
+                        <button
+                            type="button"
+                            class=format!("{BTN} !min-h-7 !px-2.5 !text-[12.2px] !gap-1.5 max-w-full")
+                            title=format!("Open {owner_jump_label}")
+                            on:click=move |_| {
+                                ctx.open_claim_session(owner_conversation_id, jump_tab.clone());
+                            }
+                        >
+                            <span class="truncate">{owner_label}</span>
+                            <IconArrowUpRight class="!w-3.5 !h-3.5 flex-none" />
+                        </button>
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <span class="text-[13px] font-semibold text-text-strong truncate">{owner_label}</span>
+                    }
+                    .into_any()
+                }}
+                <Show when=move || can_write.get()>
+                    <button
+                        type="button"
+                        class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                        disabled=move || releasing.get()
+                        on:click=move |_| on_release.run(())
+                    >
+                        <IconClose class="!w-3 h-3" />
+                        <span>{move || if releasing.get() { "Releasing…" } else { "Force release" }}</span>
+                    </button>
+                </Show>
+            </div>
+            <div class="flex items-center gap-1.5 min-w-0 text-[11.8px] text-text-muted">
+                <span class="font-mono flex-none">{mode_label}</span>
+                {canonical_path.map(|path| {
+                    let path_title = path.clone();
+                    view! {
+                        <span class="text-text-faint flex-none" aria-hidden="true">"·"</span>
+                        <span class="font-mono text-text-faint truncate min-w-0" title=path_title>
+                            {path}
+                        </span>
+                    }
+                })}
+            </div>
+            {move || release_error.get().map(|msg| view! {
+                <p class="text-[12px] text-danger-text">{msg}</p>
+            })}
+        </section>
+    }
+}
+
+#[component]
+fn TaskClaimCard(
+    sidepane: SidepaneCtx,
+    ctx: BoardCtx,
+    project_id: String,
+    task_id: i64,
+    task: Memo<Option<TaskRecord>>,
+    can_write: Memo<bool>,
+) -> impl IntoView {
+    let claim =
+        Memo::new(move |_| task.with(|current| current.as_ref().and_then(|t| t.claim.clone())));
+    let claimed_subtasks = Memo::new(move |_| {
+        task.with(|current| {
+            current.as_ref().map_or(0, |t| {
+                t.subtasks.iter().filter(|sub| sub.claim.is_some()).count()
+            })
+        })
+    });
+    let releasing = RwSignal::new(false);
+    let release_error = RwSignal::new(None::<String>);
+    let on_release = Callback::new(move |()| {
+        if releasing.get_untracked() {
+            return;
+        }
+        let pid = project_id.clone();
+        releasing.set(true);
+        release_error.set(None);
+        spawn_local(async move {
+            match api::force_release_task_claim(task_id).await {
+                Ok(()) => {
+                    sidepane.board_cache.clear_task_claim(&pid, task_id);
+                    if !releasing.is_disposed() {
+                        releasing.set(false);
+                    }
+                    sidepane
+                        .show_toast
+                        .run((String::from("Released task claim"), false));
+                }
+                Err(err) if !releasing.is_disposed() => {
+                    releasing.set(false);
+                    release_error.set(Some(err.to_string()));
+                }
+                Err(err) => sidepane.show_toast.run((err.to_string(), true)),
+            }
+        });
+    });
+
+    view! {
+        {move || {
+            if let Some(active) = claim.get() {
+                view! {
+                    <ActiveTaskClaimCard
+                        ctx=ctx
+                        active=active
+                        can_write=can_write
+                        releasing=releasing
+                        release_error=release_error
+                        on_release=on_release
+                    />
+                }
+                .into_any()
+            } else {
+                let sub_count = claimed_subtasks.get();
+                if sub_count > 0 {
+                    let noun = if sub_count == 1 { "sub-task" } else { "sub-tasks" };
+                    view! {
+                        <p class="text-[12px] text-text-muted">
+                            {format!("Claimed at sub-task level ({sub_count} active {noun}).")}
+                        </p>
+                    }
+                    .into_any()
+                } else {
+                    ().into_any()
+                }
+            }
+        }}
+    }
 }
 
 #[component]
@@ -614,6 +799,14 @@ fn EditTaskFields(
                     read_only=read_only
                 />
             </div>
+            <TaskClaimCard
+                sidepane=sidepane
+                ctx=ctx
+                project_id=project_id.clone()
+                task_id=id
+                task=task
+                can_write=can_write
+            />
             <div class="flex flex-col gap-[20px]">
                 <TaskRequestSection ctx=ctx task_id=id now_secs=now_secs />
                 <div class="order-2">

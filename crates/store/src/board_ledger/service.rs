@@ -453,12 +453,20 @@ impl BoardStore for SqliteStore {
                 if !fold.is_task_visible(id) {
                     return Ok(None);
                 }
+                let mut deleted_ids = vec![id];
+                deleted_ids.extend(fold.visible_subtasks(id).into_iter().map(|child| child.id));
                 let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
                 let facts = vec![BoardFact::TaskDeleted {
                     task_id: id,
                     deleted: true,
                 }];
                 append_facts_in_tx(tx, &mut working, actor, now, facts)?;
+                crate::task_claims::auto_release_after_task_delete_in_tx(
+                    tx,
+                    &project_id,
+                    &deleted_ids,
+                    now,
+                )?;
                 Ok(Some((project_id, working)))
             },
             move |outcome| {
@@ -1333,20 +1341,36 @@ impl SqliteStore {
             move |tx| {
                 let project_id = resolve_guarded_task_project(tx, id, guard.as_ref())?;
                 let fold = cache.sync_fold_in_tx(tx, &project_id)?;
+                let existing = fold
+                    .visible_task(id)
+                    .ok_or(StoreError::TaskNotFound { id: id.as_i64() })?;
                 let facts = plan_update_task(&fold, id, &patch, guard.as_ref())
                     .map_err(map_board_rule_error)?;
                 if facts.is_empty() {
-                    let existing = fold
-                        .visible_task(id)
-                        .ok_or(StoreError::TaskNotFound { id: id.as_i64() })?;
                     return Ok((existing, project_id, None));
                 }
+                let actor_subject = actor.subject.clone();
                 let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
                 append_facts_in_tx(tx, &mut working, actor, now, facts)?;
                 let updated = working
                     .fold()
                     .visible_task(id)
                     .ok_or(StoreError::TaskNotFound { id: id.as_i64() })?;
+                let subtask_ids: Vec<TaskId> = working
+                    .fold()
+                    .visible_subtasks(id)
+                    .into_iter()
+                    .map(|child| child.id)
+                    .collect();
+                crate::task_claims::auto_release_after_task_update_in_tx(
+                    tx,
+                    &project_id,
+                    &existing,
+                    &updated,
+                    &subtask_ids,
+                    actor_subject.as_deref(),
+                    now,
+                )?;
                 Ok((updated, project_id, Some(working)))
             },
             move |(task, project_id, committed)| {
@@ -1616,7 +1640,7 @@ impl SqliteStore {
     }
 }
 
-fn append_facts_in_tx(
+pub(crate) fn append_facts_in_tx(
     tx: &Transaction<'_>,
     working: &mut MutableBoardSnapshot,
     actor: BoardEventActor,
@@ -1812,7 +1836,7 @@ fn enrich_comment_actor_link_labels(
     Ok(())
 }
 
-fn map_board_rule_error(err: BoardRuleError) -> StoreError {
+pub(crate) fn map_board_rule_error(err: BoardRuleError) -> StoreError {
     match err {
         BoardRuleError::ProjectMismatch { actual, .. } => StoreError::ProjectNotFound {
             id: actual.as_str().to_owned(),

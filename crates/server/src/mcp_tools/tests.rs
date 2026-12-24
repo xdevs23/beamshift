@@ -65,6 +65,11 @@ async fn call_tool_with_test_ctx(
         bus: &bus,
         schedule_notify: &schedule_notify,
         subagents: &runtime.subagents,
+        claim_runtime: crate::task_claims::ClaimLivenessRuntime::Live {
+            store,
+            manager_vms: None,
+            daemon: None,
+        },
     };
     let result = call_tool(&ctx, actor, name, arguments).await;
     runtime.shutdown().await;

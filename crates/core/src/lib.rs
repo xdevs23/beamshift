@@ -28,6 +28,7 @@ pub mod schedule;
 pub mod server_draft;
 pub mod store;
 pub mod subagent;
+pub mod task_claim;
 pub mod task_snippet;
 pub mod terminal;
 pub mod title_settings;

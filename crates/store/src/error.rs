@@ -10,12 +10,16 @@ use std::time::SystemTimeError;
 use beamshift_core::board::{TaskStatus, TaskTrack};
 use beamshift_core::imported_terminal_session::UnknownTerminalSessionImportMode;
 use beamshift_core::manager_session::VmIdError;
+use beamshift_core::mcp_auth::McpSubjectParseError;
 use beamshift_core::model_curation::UnknownModelCurationSource;
 use beamshift_core::namespace::{
     NamespaceId, NamespaceParseError, NamespaceSegment, NamespaceTreeError,
 };
 use beamshift_core::project::UnknownProjectSourceKind;
 use beamshift_core::server_draft::UnknownDraftScopeKind;
+use beamshift_core::task_claim::{
+    ClaimConflict, ClaimIsolationModeParseError, ClaimRevocationReasonParseError,
+};
 use beamshift_core::{HarnessId, InvalidHarnessId};
 
 use crate::access_error::AccessStoreError;
@@ -142,6 +146,9 @@ pub enum StoredValueError {
     TitleGenerationSettings,
     ModelCurationSource(UnknownModelCurationSource),
     ModelCurationFlag { raw: i64 },
+    ClaimIsolationMode(ClaimIsolationModeParseError),
+    ClaimRevocationReason(ClaimRevocationReasonParseError),
+    ClaimOwnerSubject(McpSubjectParseError),
 }
 
 impl fmt::Display for StoredValueError {
@@ -238,6 +245,9 @@ impl fmt::Display for StoredValueError {
                     "stored model curation boolean flag is invalid: {raw}"
                 )
             }
+            Self::ClaimIsolationMode(err) => write!(formatter, "stored {err}"),
+            Self::ClaimRevocationReason(err) => write!(formatter, "stored {err}"),
+            Self::ClaimOwnerSubject(err) => write!(formatter, "stored {err}"),
         }
     }
 }
@@ -260,6 +270,9 @@ impl Error for StoredValueError {
             Self::TerminalSessionImportMode(source) => Some(source),
             Self::Namespace(source) => Some(source),
             Self::ModelCurationSource(source) => Some(source),
+            Self::ClaimIsolationMode(source) => Some(source),
+            Self::ClaimRevocationReason(source) => Some(source),
+            Self::ClaimOwnerSubject(source) => Some(source),
             Self::TaskStatus { .. }
             | Self::SubtaskStatus { .. }
             | Self::TaskTrack { .. }
@@ -515,6 +528,11 @@ pub enum StoreError {
         id: i64,
     },
     TaskWriteRefused(TaskWriteRefusal),
+    TaskClaimConflict(ClaimConflict),
+    TaskClaimNotOwned {
+        task_id: i64,
+        owner_label: String,
+    },
     DraftNotFound {
         id: i64,
     },
@@ -608,6 +626,14 @@ impl fmt::Display for StoreError {
             Self::MilestoneNotFound { id } => write!(f, "milestone M{id} not found"),
             Self::TaskNotFound { id } => write!(f, "task #{id} not found"),
             Self::TaskWriteRefused(err) => err.fmt(f),
+            Self::TaskClaimConflict(err) => err.fmt(f),
+            Self::TaskClaimNotOwned {
+                task_id,
+                owner_label,
+            } => write!(
+                f,
+                "task #{task_id} is currently claimed by {owner_label}, not by this session"
+            ),
             Self::DraftNotFound { id } => write!(f, "draft {id} not found"),
             Self::ParentCommentNotFound { id } => {
                 write!(f, "parent comment {id} not found on this task")
@@ -820,6 +846,7 @@ impl Error for StoreError {
             Self::Access(source) => Some(source),
             Self::ForeignKeyViolation(source) => Some(source),
             Self::TaskWriteRefused(source) => Some(source),
+            Self::TaskClaimConflict(source) => Some(source),
             Self::InvalidStoredValue(source) => Some(source),
             Self::BoardLink(refusal) => refusal.source(),
             Self::BoardTransition(source) => Some(source),
@@ -834,6 +861,7 @@ impl Error for StoreError {
             | Self::ProjectNotFound { .. }
             | Self::MilestoneNotFound { .. }
             | Self::TaskNotFound { .. }
+            | Self::TaskClaimNotOwned { .. }
             | Self::DraftNotFound { .. }
             | Self::ParentCommentNotFound { .. }
             | Self::TaskRequestNotFound { .. }

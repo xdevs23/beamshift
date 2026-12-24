@@ -3456,3 +3456,149 @@ async fn scratch_headless_routes_enforce_rbac_crud_and_folder_cleanup() -> Resul
     .await?;
     server.finish().await
 }
+
+fn seed_claimed_subtask_for_rbac(
+    server: &LiveTestServer,
+    p1: &ProjectId,
+) -> Result<
+    (
+        beamshift_core::board::TaskId,
+        beamshift_core::board::TaskId,
+        beamshift_core::mcp_auth::McpSubject,
+    ),
+    Box<dyn Error>,
+> {
+    use beamshift_core::board::TaskTrack;
+    use beamshift_core::board_event::BoardEventActor;
+    use beamshift_core::ledger::ConversationId;
+    use beamshift_core::mcp_auth::McpSubject;
+    use beamshift_core::task_claim::ClaimIsolationMode;
+    use beamshift_store::AcquireTaskClaimInput;
+
+    let parent = server.store().create_task(
+        &NewTask {
+            project_id: p1.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Parent Claimed"),
+            description: String::new(),
+            status: Some(TaskStatus::Ready),
+            track: Some(TaskTrack::Manual),
+            task_type: None,
+        },
+        None,
+    )?;
+    let sub = server.store().create_task(
+        &NewTask {
+            project_id: p1.clone(),
+            parent_task_id: Some(parent.id),
+            milestone_id: None,
+            title: String::from("Sub Claimed"),
+            description: String::new(),
+            status: None,
+            track: None,
+            task_type: None,
+        },
+        None,
+    )?;
+    let owner_subject = McpSubject::CodingConversation(ConversationId::new(38));
+    let _claimed = server.store().acquire_task_claim(&AcquireTaskClaimInput {
+        project_id: p1.clone(),
+        task_id: sub.id,
+        isolation_mode: ClaimIsolationMode::Worktree,
+        canonical_path: Some(String::from("/tmp/wt-rbac")),
+        owner_subject: owner_subject.clone(),
+        owner_label: String::from("Session #38"),
+        force_takeover: false,
+        existing_same_task_owner_alive: None,
+        actor: BoardEventActor::agent("Session #38"),
+    })?;
+    Ok((parent.id, sub.id, owner_subject))
+}
+
+#[tokio::test]
+async fn board_task_claim_http_endpoint_enforces_rbac_and_populates_live_claim_dtos()
+-> Result<(), Box<dyn Error>> {
+    use beamshift_contracts::{BoardSnapshot, ClaimIsolationModeWire};
+    use beamshift_core::task_claim::ClaimRevocationReason;
+
+    let server = LiveTestServer::start("bs-board-claim-rbac").await?;
+    let p1 = server.create_project("proj-claim-rbac", "Claim RBAC")?;
+    let (parent_id, sub_id, owner_subject) = seed_claimed_subtask_for_rbac(&server, &p1)?;
+
+    let reader_role = server.store().create_role("claim-reader")?;
+    server.grant(
+        reader_role.id,
+        Permission::ProjectBoardRead,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, reader_cookie) = server.redeem_role_cookie(reader_role.id).await?;
+
+    let writer_role = server.store().create_role("claim-writer")?;
+    server.grant(
+        writer_role.id,
+        Permission::ProjectBoardRead,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    server.grant(
+        writer_role.id,
+        Permission::ProjectBoardWrite,
+        PermissionScope::Project(p1.clone()),
+    )?;
+    let (_, writer_cookie) = server.redeem_role_cookie(writer_role.id).await?;
+
+    let board_resp = http_request(
+        server.addr,
+        "GET",
+        &format!("/api/projects/{}/board", p1.as_str()),
+        Some(&reader_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(board_resp.status, StatusCode::OK);
+    let snapshot: BoardSnapshot = serde_json::from_str(&board_resp.body)?;
+    assert_eq!(snapshot.unassigned.in_progress.len(), 1);
+    let parent_dto = &snapshot.unassigned.in_progress[0];
+    assert_eq!(parent_dto.id, parent_id.as_i64());
+    assert_eq!(parent_dto.subtasks.len(), 1);
+    let sub_claim = parent_dto.subtasks[0]
+        .claim
+        .as_ref()
+        .ok_or("expected subtask claim DTO")?;
+    assert_eq!(sub_claim.owner_label, "Session #38");
+    assert_eq!(sub_claim.owner_conversation_id, Some(38));
+    assert_eq!(sub_claim.owner_tab_id, None);
+    assert_eq!(sub_claim.isolation_mode, ClaimIsolationModeWire::Worktree);
+    assert_eq!(sub_claim.canonical_path.as_deref(), Some("/tmp/wt-rbac"));
+    assert!(!sub_claim.owner_alive);
+
+    let reader_delete = http_request(
+        server.addr,
+        "DELETE",
+        &format!("/api/tasks/{}/claim", sub_id.as_i64()),
+        Some(&reader_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(reader_delete.status, StatusCode::NOT_FOUND);
+    assert!(server.store().get_task_claim(sub_id)?.is_some());
+
+    let writer_delete = http_request(
+        server.addr,
+        "DELETE",
+        &format!("/api/tasks/{}/claim", sub_id.as_i64()),
+        Some(&writer_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(writer_delete.status, StatusCode::NO_CONTENT);
+    assert!(server.store().get_task_claim(sub_id)?.is_none());
+
+    let rev = server
+        .store()
+        .active_claim_revocation_for_task(&p1, &owner_subject, sub_id)?
+        .ok_or("expected ForceReleased revocation")?;
+    assert_eq!(rev.reason, ClaimRevocationReason::ForceReleased);
+
+    server.finish().await
+}

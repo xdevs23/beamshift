@@ -224,6 +224,8 @@ pub struct ProjectRecord {
     pub source_kind: ProjectSourceKindWire,
     #[serde(default)]
     pub remote_url: Option<String>,
+    #[serde(default)]
+    pub git_backed: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -415,6 +417,10 @@ pub struct HeadlessSessionSummary {
     pub harness: Option<HarnessId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_key: Option<String>,
     pub status: AgentSessionStatusWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uptime_secs: Option<u64>,
@@ -1045,6 +1051,85 @@ pub struct TaskClaimDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCheckoutDto {
+    pub task_id: i64,
+    pub worktree_id: String,
+    pub branch: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<i64>,
+    pub exists: bool,
+    pub dirty: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSessionMutexModeWire {
+    #[default]
+    Idle,
+    ManagedActive,
+    ManualActive,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSessionMutexDto {
+    #[serde(default)]
+    pub mode: ProjectSessionMutexModeWire,
+    #[serde(default)]
+    pub blocking_labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartTaskSessionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffortLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartTaskSessionResponse {
+    pub conversation: ManagerConversationDto,
+    pub checkout: TaskCheckoutDto,
+    pub claim: TaskClaimDto,
+    pub resumed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectBranchesResponse {
+    #[serde(default)]
+    pub git_backed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    #[serde(default)]
+    pub branches: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartBranchSessionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffortLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartBranchSessionResponse {
+    pub conversation: ManagerConversationDto,
+    pub worktree: ProjectWorktreeRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubTaskRecord {
     pub id: i64,
     pub key: String,
@@ -1064,6 +1149,8 @@ pub struct SubTaskRecord {
     pub task_type: TaskTypeWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<TaskClaimDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<TaskCheckoutDto>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1088,6 +1175,8 @@ pub struct TaskRecord {
     pub task_type: TaskTypeWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<TaskClaimDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<TaskCheckoutDto>,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]
@@ -1366,6 +1455,8 @@ pub struct BoardSnapshot {
     pub evidence: Vec<TaskEvidenceRecord>,
     #[serde(default)]
     pub requests: Vec<TaskRequestRecord>,
+    #[serde(default)]
+    pub session_mutex: ProjectSessionMutexDto,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

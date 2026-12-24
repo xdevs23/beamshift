@@ -225,11 +225,39 @@ pub(crate) fn resolve_target_repo_dir(
             })
         }
         ProjectSourceKind::Local => {
-            if requested_wt.is_some() {
-                return Err(ApiError::bad_request(
-                    "worktrees_not_supported",
-                    "Worktrees are only supported on managed Git projects.",
-                ));
+            if let Some(wt_id_raw) = requested_wt {
+                if git_repos::resolve_project_git_repo(&project).is_none() {
+                    return Err(ApiError::bad_request(
+                        "worktrees_not_supported",
+                        "Worktrees require a Git-backed project.",
+                    ));
+                }
+                let wt_id = WorktreeId::new(wt_id_raw);
+                let worktree = store
+                    .get_worktree(&wt_id)
+                    .map_err(ApiError::from_store)?
+                    .filter(|item| item.project_id == project.id)
+                    .ok_or_else(|| {
+                        ApiError::not_found("worktree_not_found", "Worktree not found.")
+                    })?;
+                let wt_path = Path::new(&worktree.path);
+                if !wt_path.is_dir() {
+                    return Err(ApiError::not_found(
+                        "worktree_missing_on_disk",
+                        "Worktree directory is missing on disk.",
+                    ));
+                }
+                let trusted = git_repos::resolve_trusted_worktree_path(
+                    data_dir,
+                    &project.id,
+                    &worktree.id,
+                    wt_path,
+                )
+                .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+                return Ok(ResolvedGitTarget {
+                    repo_dir: trusted,
+                    is_primary_worktree: false,
+                });
             }
             let root = PathBuf::from(&project.root_path);
             if !root.is_dir() {

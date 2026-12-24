@@ -167,6 +167,8 @@ pub fn conversation_to_dto_complete(
         is_running,
         worktree_id: conversation.worktree_id.map(WorktreeId::into_inner),
         worktree_branch,
+        task_id: None,
+        task_key: None,
         imported_origin,
         scratch,
     }

@@ -11,8 +11,8 @@ use crate::access::AccessCtx;
 use crate::chat_role::ChatScope;
 use crate::git_panel::GitStatusTrigger;
 use crate::icons::{
-    IconAlertCircle, IconBell, IconBellOff, IconCheck, IconChevronDown, IconClose, IconGitFork,
-    IconMessageSquare, IconPencil, IconSparkles,
+    IconAlertCircle, IconBell, IconBellOff, IconCheck, IconChevronDown, IconClose, IconColumns,
+    IconGitFork, IconMessageSquare, IconPencil, IconSparkles,
 };
 use crate::manager::composer::ComposerPopover;
 use crate::manager::owning_vm::{OwningVmControl, OwningVmControlCtx, close_siblings_for_stop_vm};
@@ -184,6 +184,13 @@ fn StageTitleHeader(
         })
     });
 
+    let active_task_link = Memo::new(move |_| {
+        ctx.active_conversation.with(|conv| {
+            conv.as_ref()
+                .and_then(|c| c.task_id.zip(c.task_key.clone()))
+        })
+    });
+
     let focus_input = Effect::new(move |_| {
         if is_editing.get() && input_ref.get().is_some() {
             request_animation_frame(move || {
@@ -292,6 +299,30 @@ fn StageTitleHeader(
                                         }
                                     }
                                 >
+                                    {move || {
+                                        active_task_link.get().map(|(tid, tkey)| {
+                                            let on_open = ctx
+                                                .session_controls()
+                                                .map(|sc| sc.adhoc.get_value().on_open_board_task);
+                                            let label = format!("Open task {tkey} on Board");
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    title=label.clone()
+                                                    aria-label=label
+                                                    class="h-[21px] px-1.5 rounded-[6px] bg-active hover:bg-surface-hi shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[11px] font-semibold text-text-strong inline-flex items-center gap-1 flex-none cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                                                    on:click=move |_| {
+                                                        if let Some(cb) = on_open {
+                                                            cb.run(tid);
+                                                        }
+                                                    }
+                                                >
+                                                    <IconColumns class="!w-3 !h-3 text-text-muted flex-none" />
+                                                    <span>{tkey}</span>
+                                                </button>
+                                            }
+                                        })
+                                    }}
                                     <span
                                         class="font-semibold text-text-strong truncate cursor-text"
                                         title=move || {
@@ -381,6 +412,30 @@ fn StageTitleHeader(
                                 <IconChevronDown class="!w-[13px] !h-[13px] text-text-muted ml-auto flex-none" />
                             </button>
                             <Show when=move || !ctx.is_loading_active_chat.get() && active_conv_id.with(Option::is_some)>
+                                {move || {
+                                    active_task_link.get().map(|(tid, tkey)| {
+                                        let on_open = ctx
+                                            .session_controls()
+                                            .map(|sc| sc.adhoc.get_value().on_open_board_task);
+                                        let label = format!("Open task {tkey} on Board");
+                                        view! {
+                                            <button
+                                                type="button"
+                                                title=label.clone()
+                                                aria-label=label
+                                                class="h-[38px] px-2 rounded-[8px] inline-flex items-center gap-1 bg-active hover:bg-surface-hi font-mono text-[11.5px] font-semibold text-text-strong shadow-[inset_0_0_0_1px_var(--border)] flex-none transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                                                on:click=move |_| {
+                                                    if let Some(cb) = on_open {
+                                                        cb.run(tid);
+                                                    }
+                                                }
+                                            >
+                                                <IconColumns class="!w-3 !h-3 text-text-muted flex-none" />
+                                                <span>{tkey}</span>
+                                            </button>
+                                        }
+                                    })
+                                }}
                                 <button
                                     node_ref=mobile_rename_trigger_ref
                                     type="button"

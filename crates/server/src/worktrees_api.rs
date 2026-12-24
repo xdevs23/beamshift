@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
@@ -13,7 +13,8 @@ use beamshift_confined_fs::resolve_existing_path;
 use beamshift_contracts::{CreateWorktreeRequest, ProjectWorktreeRecord};
 use beamshift_core::access::Permission;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
-use beamshift_core::project::{Project, ProjectId, ProjectStore};
+use beamshift_core::project::{Project, ProjectId, ProjectSourceKind, ProjectStore};
+use beamshift_core::task_checkout::TaskCheckoutStore;
 use beamshift_core::terminal::{TabMeta, TabState};
 use beamshift_core::worktree::{NewProjectWorktree, ProjectWorktree, WorktreeId, WorktreeStore};
 use beamshift_store::SqliteStore;
@@ -28,6 +29,7 @@ use crate::fs_browse;
 use crate::git_repos::{self, GitOperation, GitRepoError, WorktreeGitState};
 use crate::routes::ServerContext;
 use crate::scratch_cleanup::load_project_roots;
+use crate::task_claims::{ClaimRuntime, probe_subject};
 use crate::vms;
 
 const MAX_WORKTREE_NAME_CHARS: usize = 120;
@@ -67,7 +69,7 @@ pub async fn list_worktrees(
             .get_project(&pid)
             .map_err(ApiError::from_store)?
             .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
-        let Some(bare_repo) = project.managed_git_dir() else {
+        let Some(git_repo) = git_repos::resolve_project_git_repo(&project) else {
             return Ok(Vec::new());
         };
         let worktrees = store.list_worktrees(&pid).map_err(ApiError::from_store)?;
@@ -75,7 +77,7 @@ pub async fn list_worktrees(
             .into_iter()
             .map(|worktree| {
                 let state =
-                    git_repos::inspect_worktree(bare_repo, &worktree.id, Path::new(&worktree.path));
+                    git_repos::inspect_worktree(&git_repo, &worktree.id, Path::new(&worktree.path));
                 worktree_to_record(worktree, state)
             })
             .collect())
@@ -103,18 +105,18 @@ pub async fn create_worktree(
             .get_project(&pid)
             .map_err(ApiError::from_store)?
             .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
-        let bare_repo = managed_git_dir(&project)?.to_path_buf();
+        let git_repo = project_git_repo(&project)?;
         let created = create_worktree_blocking(
             &data_dir,
             store.as_ref(),
             &project,
-            &bare_repo,
+            &git_repo,
             payload.name.as_deref(),
             payload.branch.as_deref(),
             false,
         )?;
         let state = git_repos::inspect_worktree(
-            &bare_repo,
+            &git_repo,
             &created.worktree.id,
             Path::new(&created.worktree.path),
         );
@@ -146,6 +148,43 @@ pub async fn delete_worktree(
         .map_err(|err| ApiError::from_daemon(&err))?;
     let active_coding_worktrees = context.manager_vms.active_coding_worktree_ids().await;
 
+    let store_for_checkout = Arc::clone(&context.store);
+    let pid_for_checkout = pid.clone();
+    let wt_for_checkout = wt_id.clone();
+    let bound_checkout_claim = task::spawn_blocking(move || -> Result<_, ApiError> {
+        let checkouts = store_for_checkout
+            .list_project_task_checkouts(&pid_for_checkout)
+            .map_err(ApiError::from_store)?;
+        let Some(bound) = checkouts
+            .into_iter()
+            .find(|tc| tc.worktree_id == wt_for_checkout)
+        else {
+            return Ok((false, None));
+        };
+        let claim = store_for_checkout
+            .get_task_claim(bound.task_id)
+            .map_err(ApiError::from_store)?;
+        Ok((true, claim))
+    })
+    .await
+    .map_err(|_| ApiError::internal("task checkout lookup failed"))??;
+
+    let had_task_checkout = bound_checkout_claim.0;
+    if let Some(active_claim) = bound_checkout_claim.1 {
+        let runtime = ClaimRuntime::from_context(&context);
+        let liveness = probe_subject(runtime.liveness.as_ref(), &active_claim.owner_subject).await;
+        if liveness.is_alive_or_unknown() {
+            drop(lifecycle_guard);
+            return Err(ApiError::conflict(
+                "task_checkout_in_use",
+                format!(
+                    "Worktree is bound to an active task checkout claimed by {}. Stop or release it first.",
+                    active_claim.owner_label
+                ),
+            ));
+        }
+    }
+
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
     let pid_for_delete = pid.clone();
@@ -165,6 +204,11 @@ pub async fn delete_worktree(
     drop(lifecycle_guard);
 
     result?;
+    if had_task_checkout {
+        context
+            .bus
+            .push(ChangeSignal::for_project(ChangeTopic::Board, pid.clone()));
+    }
     context
         .bus
         .push(ChangeSignal::for_project(ChangeTopic::Projects, pid));
@@ -184,7 +228,7 @@ fn delete_worktree_blocking(
         .get_project(pid)
         .map_err(ApiError::from_store)?
         .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
-    let bare_repo = managed_git_dir(&project)?;
+    let git_repo = project_git_repo(&project)?;
 
     let worktree = store
         .get_worktree(wt_id)
@@ -210,7 +254,7 @@ fn delete_worktree_blocking(
 
     git_repos::remove_worktree(
         data_dir,
-        bare_repo,
+        &git_repo,
         &project.id,
         &worktree.id,
         Path::new(&worktree.path),
@@ -274,7 +318,7 @@ fn resolve_or_create_for_session_blocking(
         ));
     }
 
-    let bare_repo = managed_git_dir(project)?;
+    let git_repo = project_git_repo(project)?;
 
     if let Some(wt_id_raw) = requested_wt {
         let wt_id = WorktreeId::new(wt_id_raw);
@@ -285,7 +329,7 @@ fn resolve_or_create_for_session_blocking(
             .ok_or_else(|| ApiError::not_found("worktree_not_found", "Worktree not found."))?;
         if !Path::new(&existing.path).is_dir() {
             if existing.is_primary {
-                heal_missing_primary_worktree(data_dir, bare_repo, project, &existing)?;
+                heal_missing_primary_worktree(data_dir, &git_repo, project, &existing)?;
             } else {
                 return Err(ApiError::not_found(
                     "worktree_missing_on_disk",
@@ -308,7 +352,7 @@ fn resolve_or_create_for_session_blocking(
             data_dir,
             store,
             project,
-            bare_repo,
+            &git_repo,
             None,
             requested_branch,
             false,
@@ -321,7 +365,7 @@ fn resolve_or_create_for_session_blocking(
         .map_err(ApiError::from_store)?;
     if let Some(selected) = select_default_session_worktree(&existing) {
         if selected.is_primary && !Path::new(&selected.path).is_dir() {
-            heal_missing_primary_worktree(data_dir, bare_repo, project, selected)?;
+            heal_missing_primary_worktree(data_dir, &git_repo, project, selected)?;
         }
         let touched = store
             .touch_worktree(&selected.id)
@@ -333,16 +377,20 @@ fn resolve_or_create_for_session_blocking(
         });
     }
 
-    let default_branch =
-        git_repos::read_default_branch(bare_repo).map_err(|err| map_git_repo_error(&err))?;
+    let is_primary = project.source_kind == ProjectSourceKind::ManagedGit;
+    let default_branch = if is_primary {
+        git_repos::read_default_branch(&git_repo).map_err(|err| map_git_repo_error(&err))?
+    } else {
+        git_repos::generate_session_branch()
+    };
     let created = create_worktree_blocking(
         data_dir,
         store,
         project,
-        bare_repo,
+        &git_repo,
         Some(&default_branch),
         Some(&default_branch),
-        true,
+        is_primary,
     )?;
     Ok(session_worktree_from_created(created))
 }
@@ -412,17 +460,17 @@ pub async fn rollback_created_session_worktree(
     project: &Project,
     rollback: SessionWorktreeRollback,
 ) {
-    let Some(bare_repo) = project.managed_git_dir().map(Path::to_path_buf) else {
-        return;
-    };
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
-    let project_id = project.id.clone();
+    let project_owned = project.clone();
     let outcome = task::spawn_blocking(move || {
+        let Some(git_repo) = git_repos::resolve_project_git_repo(&project_owned) else {
+            return;
+        };
         rollback_created_session_worktree_blocking(
             &data_dir,
-            &bare_repo,
-            &project_id,
+            &git_repo,
+            &project_owned.id,
             store.as_ref(),
             &rollback,
         );
@@ -521,6 +569,9 @@ pub fn map_git_repo_error(err: &GitRepoError) -> ApiError {
         GitRepoError::InvalidBranchName { .. } => {
             ApiError::bad_request("invalid_branch_name", err.to_string())
         }
+        GitRepoError::BaseBranchNotFound { .. } => {
+            ApiError::bad_request("base_branch_not_found", err.to_string())
+        }
         GitRepoError::BranchAlreadyCheckedOut { .. } => {
             ApiError::conflict("branch_already_checked_out", err.to_string())
         }
@@ -584,11 +635,11 @@ pub fn map_git_repo_error(err: &GitRepoError) -> ApiError {
     }
 }
 
-fn managed_git_dir(project: &Project) -> Result<&Path, ApiError> {
-    project.managed_git_dir().ok_or_else(|| {
+fn project_git_repo(project: &Project) -> Result<PathBuf, ApiError> {
+    git_repos::resolve_project_git_repo(project).ok_or_else(|| {
         ApiError::bad_request(
             "worktrees_not_supported",
-            "Worktrees are only supported on managed Git projects.",
+            "Worktrees require a Git-backed project.",
         )
     })
 }

@@ -2331,4 +2331,23 @@ pub const MIGRATIONS: &[Migration] = &[
             ON task_claim_revocations(project_id, revoked_subject, task_id);",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(52),
+        name: "create_task_checkouts",
+        sql: "CREATE TABLE task_checkouts (
+            task_id INTEGER PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            worktree_id TEXT NOT NULL UNIQUE REFERENCES project_worktrees(id) ON DELETE CASCADE,
+            conversation_id INTEGER UNIQUE REFERENCES conversations(id) ON DELETE SET NULL,
+            branch TEXT NOT NULL CHECK (length(trim(branch)) > 0),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_task_checkouts_project
+            ON task_checkouts(project_id);
+        CREATE INDEX idx_task_checkouts_conversation
+            ON task_checkouts(conversation_id)
+            WHERE conversation_id IS NOT NULL;",
+        disables_foreign_keys: false,
+    },
 ];

@@ -19,7 +19,7 @@ use crate::icons::{
 use crate::manager::{HeadlessChatLaunchCtx, WorktreeChoice};
 use crate::project_display::{
     default_project_worktree, host_shell_label, is_managed_git, project_hover_title,
-    project_subtitle, worktree_branch_label,
+    project_subtitle, supports_managed_worktrees, worktree_branch_label,
 };
 use crate::sessions::{SessionOwner, SessionRequest};
 use crate::tiles::{ScratchPill, ScratchTile, TileSize, project_tile};
@@ -234,14 +234,14 @@ fn launch_target_chip(project: &ProjectRecord) -> AnyView {
 #[component]
 pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: ProjectRecord) -> impl IntoView {
     let create_worktree = RwSignal::new(false);
-    let is_managed = is_managed_git(&target);
+    let can_worktree = supports_managed_worktrees(&target);
     let gates = derive_harness_access_gates(&target);
     let chip = launch_target_chip(&target);
 
     let target_for_note = target.clone();
     let folder = move || {
+        let isolated = create_worktree.get();
         if is_managed_git(&target_for_note) {
-            let isolated = create_worktree.get();
             ctx.worktrees_by_project.with(|map| {
                 managed_project_launch_note(
                     &target_for_note,
@@ -249,6 +249,8 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: ProjectRecord) -> impl IntoVi
                     isolated,
                 )
             })
+        } else if isolated && supports_managed_worktrees(&target_for_note) {
+            format!("New isolated worktree · {}", target_for_note.root_path)
         } else {
             target_for_note.root_path.clone()
         }
@@ -272,7 +274,7 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: ProjectRecord) -> impl IntoVi
         <div class="flex-none px-2.5 pt-1 pb-1.5 flex flex-col gap-0.5 min-w-0">
             <div class="flex items-center justify-between gap-2 min-w-0">
                 <h3 class="font-display text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong">"Choose harness"</h3>
-                <Show when=move || is_managed && gates.create_worktree.get()>
+                <Show when=move || can_worktree && gates.create_worktree.get()>
                     <NewWorktreeSwitch create_worktree=create_worktree />
                 </Show>
             </div>
@@ -282,7 +284,7 @@ pub fn ChooseHarnessPane(ctx: SwitcherCtx, target: ProjectRecord) -> impl IntoVi
             <Show when=move || gates.vm_use.get()>
                 <HeadlessChatLaunchRow
                     project_id=pid.clone()
-                    is_managed=is_managed
+                    can_worktree=can_worktree
                     create_worktree=create_worktree
                 />
             </Show>
@@ -347,7 +349,7 @@ fn NewWorktreeSwitch(create_worktree: RwSignal<bool>) -> impl IntoView {
 #[component]
 fn HeadlessChatLaunchRow(
     project_id: String,
-    is_managed: bool,
+    can_worktree: bool,
     create_worktree: RwSignal<bool>,
 ) -> impl IntoView {
     use_context::<HeadlessChatLaunchCtx>().map(|lc| {
@@ -357,7 +359,7 @@ fn HeadlessChatLaunchRow(
                 data-nav=""
                 class="flex-none w-full min-h-[38px] max-md:min-h-11 pl-2 pr-2.5 rounded-[9px] flex items-center gap-2.5 text-left hover:bg-hover focus-visible:bg-hover focus-visible:outline-none transition-colors cursor-pointer"
                 on:click=move |_| {
-                    let worktree = if is_managed && create_worktree.get_untracked() {
+                    let worktree = if can_worktree && create_worktree.get_untracked() {
                         WorktreeChoice::CreateNew { branch: None }
                     } else {
                         WorktreeChoice::Default
@@ -421,7 +423,7 @@ fn harness_options(
     allow_vm: bool,
     allow_local_shell: bool,
 ) -> Vec<HarnessOption> {
-    let isolated = is_managed_git(project) && create_worktree;
+    let isolated = supports_managed_worktrees(project) && create_worktree;
     let vm_options = allow_vm.then(|| {
         catalog.entrypoints.iter().map(|entrypoint| HarnessOption {
             label: entrypoint.label.clone(),
@@ -560,13 +562,14 @@ mod tests {
     use crate::project_display::default_project_worktree;
     use crate::sessions::SessionRequest;
 
-    fn sample_project(source_kind: ProjectSourceKindWire) -> ProjectRecord {
+    fn sample_project(source_kind: ProjectSourceKindWire, git_backed: bool) -> ProjectRecord {
         ProjectRecord {
             id: String::from("proj-1"),
             name: String::from("Ledger"),
             root_path: String::from("/srv/repos/proj-1.git"),
             source_kind,
             remote_url: Some(String::from("https://example.invalid/org/ledger.git")),
+            git_backed,
             created_at: 1,
             updated_at: 1,
         }
@@ -609,7 +612,7 @@ mod tests {
 
     #[test]
     fn managed_project_launch_note_reflects_loading_missing_target_and_isolated_toggle() {
-        let project = sample_project(ProjectSourceKindWire::ManagedGit);
+        let project = sample_project(ProjectSourceKindWire::ManagedGit, true);
         assert_eq!(
             managed_project_launch_note(&project, None, false),
             "org/ledger"
@@ -656,10 +659,11 @@ mod tests {
     }
 
     #[test]
-    fn harness_options_pass_create_worktree_only_for_managed_projects() {
+    fn harness_options_pass_create_worktree_for_git_backed_projects() {
         let catalog = sample_catalog();
-        let managed = sample_project(ProjectSourceKindWire::ManagedGit);
-        let local = sample_project(ProjectSourceKindWire::Local);
+        let managed = sample_project(ProjectSourceKindWire::ManagedGit, true);
+        let local_plain = sample_project(ProjectSourceKindWire::Local, false);
+        let local_git = sample_project(ProjectSourceKindWire::Local, true);
 
         let managed_default = harness_options(&catalog, &managed, false, true, true);
         assert_eq!(managed_default.len(), 2);
@@ -694,23 +698,39 @@ mod tests {
             }
         ));
 
-        let local_options = harness_options(&catalog, &local, true, true, true);
+        let local_plain_options = harness_options(&catalog, &local_plain, true, true, true);
         assert!(matches!(
-            local_options[0].request,
+            local_plain_options[0].request,
             SessionRequest::LaunchVm {
                 create_worktree: false,
                 ..
             }
         ));
         assert!(matches!(
-            local_options[1].request,
+            local_plain_options[1].request,
             SessionRequest::HostShell {
                 create_worktree: false,
                 ..
             }
         ));
 
-        let no_host_shell = harness_options(&catalog, &local, false, true, false);
+        let local_git_options = harness_options(&catalog, &local_git, true, true, true);
+        assert!(matches!(
+            local_git_options[0].request,
+            SessionRequest::LaunchVm {
+                create_worktree: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            local_git_options[1].request,
+            SessionRequest::HostShell {
+                create_worktree: true,
+                ..
+            }
+        ));
+
+        let no_host_shell = harness_options(&catalog, &local_plain, false, true, false);
         assert_eq!(no_host_shell.len(), 1);
         assert!(matches!(
             no_host_shell[0].request,

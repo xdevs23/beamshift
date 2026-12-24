@@ -72,6 +72,7 @@ use crate::session_sockets::ActiveSessionSockets;
 use crate::subagent_api;
 use crate::subagent_manager::SubagentManager;
 use crate::supervision_api;
+use crate::task_sessions_api;
 use crate::term_ws;
 use crate::terminal_import_api;
 use crate::title_generator::TitleGenerator;
@@ -157,6 +158,10 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route(
             "/api/projects/{id}/worktrees/{worktree_id}/files/{*rel_path}",
             get(files_api::serve_worktree_file),
+        )
+        .route(
+            "/api/projects/{id}/branches",
+            get(task_sessions_api::list_project_branches),
         )
         .merge(session_git_api::routes())
         .route("/api/projects/{id}/tabs", post(api::open_tab))
@@ -364,6 +369,14 @@ fn board_routes() -> Router<Arc<ServerContext>> {
             delete(board_api::force_release_task_claim),
         )
         .route(
+            "/api/projects/{id}/tasks/{task_id}/session",
+            post(task_sessions_api::start_or_resume_task_session),
+        )
+        .route(
+            "/api/projects/{id}/tasks/{task_id}/checkout",
+            delete(task_sessions_api::prune_task_checkout),
+        )
+        .route(
             "/api/projects/{id}/task-relations",
             post(board_relations_api::create_task_relation),
         )
@@ -517,6 +530,14 @@ fn session_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/projects/{id}/sessions/conversation",
             get(manager_api::get_session_conversation),
+        )
+        .route(
+            "/api/projects/{id}/sessions/mutex",
+            get(task_sessions_api::get_project_session_mutex),
+        )
+        .route(
+            "/api/projects/{id}/sessions/branch",
+            post(task_sessions_api::start_branch_session),
         )
         .route(
             "/api/projects/{id}/sessions/conversations",

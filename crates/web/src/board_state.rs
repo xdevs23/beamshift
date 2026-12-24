@@ -4,9 +4,10 @@ use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
     BoardDraftRecord, BoardSnapshot, ClaimJumpTargetWire, CommentBlockRecord, MilestoneRecord,
-    PatchField, StatusBuckets, SubTaskRecord, TaskClaimDto, TaskCommentRecord, TaskEvidenceRecord,
-    TaskRecord, TaskRequestRecord, TaskRequestStatusWire, TaskSnippetRecord, TaskStatusWire,
-    TaskTrackWire, TaskTypeWire, UpdateTaskRequest,
+    PatchField, ProjectSessionMutexDto, StatusBuckets, SubTaskRecord, TaskCheckoutDto,
+    TaskClaimDto, TaskCommentRecord, TaskEvidenceRecord, TaskRecord, TaskRequestRecord,
+    TaskRequestStatusWire, TaskSnippetRecord, TaskStatusWire, TaskTrackWire, TaskTypeWire,
+    UpdateTaskRequest,
 };
 use leptos::prelude::*;
 
@@ -618,6 +619,7 @@ pub struct BoardCtxCallbacks {
     pub live_title: Callback<BoardItem, Option<String>>,
     pub open_claim_session: Callback<ClaimJumpTargetWire>,
     pub clear_task_claim: Callback<i64>,
+    pub apply_task_session_started: Callback<(i64, TaskClaimDto, TaskCheckoutDto)>,
 }
 
 #[derive(Clone, Copy)]
@@ -625,12 +627,13 @@ pub struct BoardCtx {
     pub snapshot: Memo<Option<BoardSnapshot>>,
     pub project_id: Memo<Option<String>>,
     pub project_root: Memo<Option<String>>,
+    pub project_git_backed: Memo<bool>,
     pub show_toast: Callback<(String, bool)>,
     pub menu: RwSignal<BoardMenu>,
     pub active_draft: Memo<Option<i64>>,
     pub review_only: RwSignal<bool>,
     pub type_filter: RwSignal<TypeFilter>,
-    callbacks: BoardCtxCallbacks,
+    callbacks: StoredValue<BoardCtxCallbacks>,
 }
 
 #[derive(Clone, Copy)]
@@ -638,6 +641,7 @@ pub struct BoardCtxInit {
     pub snapshot: Memo<Option<BoardSnapshot>>,
     pub project_id: Memo<Option<String>>,
     pub project_root: Memo<Option<String>>,
+    pub project_git_backed: Memo<bool>,
     pub active_draft: Memo<Option<i64>>,
     pub menu: RwSignal<BoardMenu>,
     pub type_filter: RwSignal<TypeFilter>,
@@ -651,62 +655,84 @@ impl BoardCtx {
             snapshot: init.snapshot,
             project_id: init.project_id,
             project_root: init.project_root,
+            project_git_backed: init.project_git_backed,
             show_toast: init.show_toast,
             menu: init.menu,
             active_draft: init.active_draft,
             review_only: RwSignal::new(false),
             type_filter: init.type_filter,
-            callbacks: init.callbacks,
+            callbacks: StoredValue::new(init.callbacks),
         }
     }
 
     pub fn open_item(self, item: BoardItem) {
         self.menu.set(BoardMenu::None);
-        self.callbacks.open_item.run(item);
+        self.callbacks.get_value().open_item.run(item);
     }
 
     pub fn open_item_explicit(self, item: BoardItem) {
         self.menu.set(BoardMenu::None);
-        self.callbacks.open_item_explicit.run(item);
+        self.callbacks.get_value().open_item_explicit.run(item);
     }
 
     pub fn close_inspector(self) {
         self.menu.set(BoardMenu::None);
-        self.callbacks.close_inspector.run(());
+        self.callbacks.get_value().close_inspector.run(());
     }
 
     pub fn mark_edited(self) {
-        self.callbacks.mark_edited.run(());
+        self.callbacks.get_value().mark_edited.run(());
     }
 
     pub fn is_item_selected(self, item: BoardItem) -> bool {
-        self.callbacks.is_item_selected.run(item)
+        self.callbacks.get_value().is_item_selected.run(item)
     }
 
     pub fn is_item_open(self, item: BoardItem) -> bool {
-        self.callbacks.is_item_open.run(item)
+        self.callbacks.get_value().is_item_open.run(item)
     }
 
     pub fn live_title(self, item: BoardItem) -> Option<String> {
-        self.callbacks.live_title.run(item)
+        self.callbacks.get_value().live_title.run(item)
     }
 
     pub fn open_draft(self, draft_id: i64) {
         self.menu.set(BoardMenu::None);
-        self.callbacks.open_draft.run(draft_id);
+        self.callbacks.get_value().open_draft.run(draft_id);
     }
 
     pub fn close_draft(self) {
-        self.callbacks.close_draft.run(());
+        self.callbacks.get_value().close_draft.run(());
     }
 
     pub fn open_claim_session(self, target: ClaimJumpTargetWire) {
         self.menu.set(BoardMenu::None);
-        self.callbacks.open_claim_session.run(target);
+        self.callbacks.get_value().open_claim_session.run(target);
     }
 
     pub fn clear_task_claim(self, task_id: i64) {
-        self.callbacks.clear_task_claim.run(task_id);
+        self.callbacks.get_value().clear_task_claim.run(task_id);
+    }
+
+    pub fn apply_task_session_started(
+        self,
+        task_id: i64,
+        claim: TaskClaimDto,
+        checkout: TaskCheckoutDto,
+    ) {
+        self.callbacks
+            .get_value()
+            .apply_task_session_started
+            .run((task_id, claim, checkout));
+    }
+
+    pub fn session_mutex(self) -> ProjectSessionMutexDto {
+        self.snapshot.with(|current| {
+            current
+                .as_ref()
+                .map(|snap| snap.session_mutex.clone())
+                .unwrap_or_default()
+        })
     }
 
     pub fn toggle_menu(self, menu: BoardMenu) {
@@ -766,6 +792,7 @@ mod tests {
             track: TaskTrackWire::Manual,
             task_type: TaskTypeWire::Todo,
             claim: None,
+            checkout: None,
             milestone_id,
             parent_task_id: None,
             created_at: 1,
@@ -803,6 +830,7 @@ mod tests {
             comments: Vec::new(),
             evidence: Vec::new(),
             requests: Vec::new(),
+            session_mutex: beamshift_contracts::ProjectSessionMutexDto::default(),
         }
     }
 

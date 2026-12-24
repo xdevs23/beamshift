@@ -660,36 +660,11 @@ fn append_shot_fixtures(fixtures: &mut Vec<ResponseFixture>) -> HarnessResult<()
     Ok(())
 }
 
-fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
-    let agy = harness_id("agy")?;
-    let headless = vec![HeadlessSessionSummary {
-        conversation_id: 102,
-        project_id: Some(String::from(PROJECT_ID)),
-        scratch: None,
-        title: Some(String::from("Imported Antigravity refactor")),
-        harness: Some(agy.clone()),
-        worktree_branch: None,
-        status: AgentSessionStatusWire::Idle,
-        uptime_secs: None,
-        updated_at: FIXED_CLOCK_START_MS - 30_000,
-    }];
-
-    let mut fixtures = base_shell_fixtures(&HostCommandSnapshotRecord::default(), &headless)?;
-    fixtures.extend(project_stage_fixtures(PROJECT_ID)?);
-    fixtures.push(ResponseFixture::get_json(
-        "imported.catalog",
-        "/api/manager/catalog",
-        FixturePolicy::Repeat,
-        &default_catalog()?,
-    )?);
-    append_shot_fixtures(&mut fixtures)?;
-
-    let blocks = imported_spine_blocks();
-    let last_block_id = blocks
-        .last()
-        .ok_or_else(|| HarnessError::fixture("imported spine blocks must not be empty"))?
-        .id;
-
+fn imported_conversation_response(
+    agy: beamshift_contracts::HarnessId,
+    blocks: Vec<ManagerBlockDto>,
+    last_block_id: i64,
+) -> ManagerConversationResponse {
     let conv = ManagerConversationDto {
         id: 102,
         project_id: Some(String::from(PROJECT_ID)),
@@ -707,6 +682,8 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
         is_running: false,
         worktree_id: None,
         worktree_branch: None,
+        task_id: None,
+        task_key: None,
         imported_origin: Some(ImportedSessionOriginDto {
             harness: agy.clone(),
             harness_label: String::from("Antigravity"),
@@ -717,7 +694,7 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
         }),
     };
 
-    let response = ManagerConversationResponse {
+    ManagerConversationResponse {
         conversations: vec![conv.clone()],
         active_conversation: Some(conv),
         blocks,
@@ -738,7 +715,41 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
         recovery: None,
         owning_vm: None,
         available_commands: Vec::new(),
-    };
+    }
+}
+
+fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
+    let agy = harness_id("agy")?;
+    let headless = vec![HeadlessSessionSummary {
+        conversation_id: 102,
+        project_id: Some(String::from(PROJECT_ID)),
+        scratch: None,
+        title: Some(String::from("Imported Antigravity refactor")),
+        harness: Some(agy.clone()),
+        worktree_branch: None,
+        task_id: None,
+        task_key: None,
+        status: AgentSessionStatusWire::Idle,
+        uptime_secs: None,
+        updated_at: FIXED_CLOCK_START_MS - 30_000,
+    }];
+
+    let mut fixtures = base_shell_fixtures(&HostCommandSnapshotRecord::default(), &headless)?;
+    fixtures.extend(project_stage_fixtures(PROJECT_ID)?);
+    fixtures.push(ResponseFixture::get_json(
+        "imported.catalog",
+        "/api/manager/catalog",
+        FixturePolicy::Repeat,
+        &default_catalog()?,
+    )?);
+    append_shot_fixtures(&mut fixtures)?;
+
+    let blocks = imported_spine_blocks();
+    let last_block_id = blocks
+        .last()
+        .ok_or_else(|| HarnessError::fixture("imported spine blocks must not be empty"))?
+        .id;
+    let response = imported_conversation_response(agy, blocks, last_block_id);
 
     fixtures.push(
         ResponseFixture::get_json(

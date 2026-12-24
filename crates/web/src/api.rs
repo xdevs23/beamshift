@@ -23,16 +23,18 @@ use beamshift_contracts::{
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerSubagentDetailResponse,
     MeResponse, MilestoneDependencyRecord, MilestoneRecord, ModelsSettingsResponse,
     MutateRolePermissionRequest, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse,
-    ProjectRecord, ProjectWorktreeRecord, PutServerDraftRequest, PutServerDraftResponse,
-    RecoverManagerTurnRequest, RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
-    RenameManagerConversationRequest, RenameManagerConversationResponse, ResolveTaskRequestRequest,
-    RevokeAccessLinkResponse, RoleSummaryDto, ScheduleDto, ScheduleListResponse,
-    SendManagerMessageRequest, SendManagerMessageResponse, SendSlashCommandRequest,
-    SendSlashCommandResponse, ServerDraftConflictResponse, SetHarnessConsentRequest,
-    SetManagerBoardNotificationsRequest, SetTitleGenerationSettingsRequest,
-    StartHarnessLoginRequest, StopManagerConversationResponse, StopManagerSubagentResponse,
-    StopVmResponse, SupervisionResponse, TabSummary, TaskCommentRecord, TaskRecord,
-    TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, TerminalSessionListResponse,
+    ProjectBranchesResponse, ProjectRecord, ProjectSessionMutexDto, ProjectWorktreeRecord,
+    PutServerDraftRequest, PutServerDraftResponse, RecoverManagerTurnRequest,
+    RecoverManagerTurnResponse, RegenerateManagerTitleResponse, RenameManagerConversationRequest,
+    RenameManagerConversationResponse, ResolveTaskRequestRequest, RevokeAccessLinkResponse,
+    RoleSummaryDto, ScheduleDto, ScheduleListResponse, SendManagerMessageRequest,
+    SendManagerMessageResponse, SendSlashCommandRequest, SendSlashCommandResponse,
+    ServerDraftConflictResponse, SetHarnessConsentRequest, SetManagerBoardNotificationsRequest,
+    SetTitleGenerationSettingsRequest, StartBranchSessionRequest, StartBranchSessionResponse,
+    StartHarnessLoginRequest, StartTaskSessionRequest, StartTaskSessionResponse,
+    StopManagerConversationResponse, StopManagerSubagentResponse, StopVmResponse,
+    SupervisionResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
+    TaskRequestRecord, TaskSnippetRecord, TerminalSessionListResponse,
     TerminalSessionPreviewResponse, TitleGenerationSettingsResponse,
     TransferManagerConversationRequest, TransferManagerConversationResponse,
     UpdateAccessLinkRequest, UpdateCustomModelRequest, UpdateDiscoveredModelRequest,
@@ -357,6 +359,55 @@ pub async fn delete_task(id: i64) -> Result<(), ClientApiError> {
 pub async fn force_release_task_claim(id: i64) -> Result<(), ClientApiError> {
     let url = format!("/api/tasks/{id}/claim");
     send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn start_or_resume_task_session(
+    project_id: &str,
+    task_id: i64,
+    payload: &StartTaskSessionRequest,
+) -> Result<StartTaskSessionResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/tasks/{task_id}/session");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn prune_task_checkout(
+    project_id: &str,
+    task_id: i64,
+    force: bool,
+) -> Result<(), ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = if force {
+        format!("/api/projects/{encoded_id}/tasks/{task_id}/checkout?force=1")
+    } else {
+        format!("/api/projects/{encoded_id}/tasks/{task_id}/checkout")
+    };
+    send_json::<()>("DELETE", &url, None).await
+}
+
+pub async fn fetch_project_branches(
+    project_id: &str,
+) -> Result<ProjectBranchesResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/branches");
+    get_json(&url).await
+}
+
+pub async fn start_branch_session(
+    project_id: &str,
+    payload: &StartBranchSessionRequest,
+) -> Result<StartBranchSessionResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/sessions/branch");
+    receive_json("POST", &url, payload).await
+}
+
+pub async fn fetch_project_session_mutex(
+    project_id: &str,
+) -> Result<ProjectSessionMutexDto, ClientApiError> {
+    let encoded_id = encode_path_segment(project_id);
+    let url = format!("/api/projects/{encoded_id}/sessions/mutex");
+    get_json(&url).await
 }
 
 pub async fn create_task_relation(

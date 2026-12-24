@@ -12,6 +12,7 @@ use crate::manager::railbar::chat_list::{ChatListProps, ChatListView};
 use crate::manager::railbar::delete_flow::RailbarDeleteController;
 use crate::manager::railbar::tree::FilterMode;
 use crate::manager::railbar::{ChatsHeaderCount, focus_html_element};
+use crate::manager::session_controls::{SessionAdhocLaunchControls, SessionAdhocLaunchCtx};
 
 #[derive(Clone, Copy)]
 pub(super) struct DockExpandedProps {
@@ -26,6 +27,7 @@ pub(super) struct DockExpandedProps {
     pub(super) on_new_chat: Callback<()>,
     pub(super) can_import_session: Memo<bool>,
     pub(super) on_import_session: Option<Callback<()>>,
+    pub(super) adhoc_launch: Option<StoredValue<SessionAdhocLaunchCtx>>,
     pub(super) on_collapse: Callback<()>,
 }
 
@@ -162,6 +164,10 @@ fn DockControls(props: DockExpandedProps) -> impl IntoView {
                     })}
                 </Show>
             </div>
+
+            {props
+                .adhoc_launch
+                .map(|adhoc| view! { <SessionAdhocLaunchControls ctx=adhoc /> })}
 
             <Show when=move || props.active_count.get() != 0>
                 <div

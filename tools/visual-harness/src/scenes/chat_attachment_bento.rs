@@ -314,6 +314,8 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
         title: Some(String::from("Attachment layout review")),
         harness: Some(agy.clone()),
         worktree_branch: None,
+        task_id: None,
+        task_key: None,
         status: AgentSessionStatusWire::Idle,
         uptime_secs: None,
         updated_at: FIXED_CLOCK_START_MS - 60_000,
@@ -349,6 +351,8 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
         is_running: false,
         worktree_id: None,
         worktree_branch: None,
+        task_id: None,
+        task_key: None,
         imported_origin: None,
     };
 

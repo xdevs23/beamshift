@@ -515,6 +515,7 @@ fn access_reconciliation_preserves_compatible_overlays_and_prunes_forbidden_ones
         root_path: String::from("/srv/beamshift"),
         source_kind: ProjectSourceKindWire::Local,
         remote_url: None,
+        git_backed: false,
         created_at: 1,
         updated_at: 1,
     }];

@@ -644,6 +644,10 @@ pub struct ManagerConversationDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_origin: Option<ImportedSessionOriginDto>,
 }
 
@@ -1505,6 +1509,8 @@ mod tests {
                 is_running: false,
                 worktree_id: None,
                 worktree_branch: None,
+                task_id: None,
+                task_key: None,
                 imported_origin: None,
             },
             command_block_id: 12,

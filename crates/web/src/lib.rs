@@ -413,7 +413,7 @@ fn App() -> impl IntoView {
         let Some(project) = active_project.get() else {
             return Vec::new();
         };
-        if !project_display::is_managed_git(&project) {
+        if !project_display::supports_managed_worktrees(&project) {
             return Vec::new();
         }
         worktrees_by_project.with(|map| map.get(&project.id).cloned().unwrap_or_default())
@@ -422,14 +422,14 @@ fn App() -> impl IntoView {
         let Some(project) = active_project.get() else {
             return false;
         };
-        if !project_display::is_managed_git(&project) {
+        if !project_display::supports_managed_worktrees(&project) {
             return false;
         }
         worktrees_loading_projects.with(|set| set.contains(&project.id))
     });
     let active_worktrees_error = Memo::new(move |_| {
         let project = active_project.get()?;
-        if !project_display::is_managed_git(&project) {
+        if !project_display::supports_managed_worktrees(&project) {
             return None;
         }
         worktrees_error_by_project.with(|map| map.get(&project.id).cloned())
@@ -439,6 +439,20 @@ fn App() -> impl IntoView {
             project
                 .as_ref()
                 .is_some_and(project_display::is_managed_git)
+        })
+    });
+    let is_git_backed_project = Memo::new(move |_| {
+        active_project.with(|project| {
+            project
+                .as_ref()
+                .is_some_and(project_display::supports_managed_worktrees)
+        })
+    });
+    let is_local_project = Memo::new(move |_| {
+        active_project.with(|project| {
+            project
+                .as_ref()
+                .is_some_and(|record| !project_display::is_managed_git(record))
         })
     });
     let active_project_id = Memo::new(move |_| {
@@ -791,7 +805,7 @@ fn App() -> impl IntoView {
         set_url_state,
         current_stage,
         active_project_id,
-        is_managed_git: is_managed_git_project,
+        is_managed_git: is_git_backed_project,
         active_worktrees,
         active_tab,
         all_vms,
@@ -832,14 +846,57 @@ fn App() -> impl IntoView {
         on_select_sessions_mode.run(SessionsMode::Chat);
     });
 
+    let on_open_board_task = Callback::new(move |(pid, task_id): (String, i64)| {
+        set_open_popover.set(PopoverKind::None);
+        set_url_state.update(|current| {
+            current.close_sheet();
+            current.open_project_board_item(pid.clone(), url_state::BoardItem::Task(task_id));
+        });
+        sidepane.open_item(&pid, url_state::BoardItem::Task(task_id));
+    });
+
+    let on_start_manual_checkout = Callback::new(move |pid: String| {
+        let can_vm = access.can_project_vm_use(&pid);
+        let can_shell = access.can_project_shell_local(&pid);
+        let request = if can_vm {
+            SessionRequest::LaunchVm {
+                owner: sessions::SessionOwner::Project(pid),
+                entrypoint: None,
+                harness: None,
+                label: String::from("shell"),
+                worktree_id: None,
+                branch: None,
+                create_worktree: false,
+            }
+        } else if can_shell {
+            let label =
+                all_vms.with_untracked(|cat| project_display::host_shell_label(cat.as_ref()));
+            SessionRequest::HostShell {
+                project_id: pid,
+                label,
+                worktree_id: None,
+                branch: None,
+                create_worktree: false,
+            }
+        } else {
+            return;
+        };
+        open_session.run(request);
+    });
+
     let coding_session_props = CodingSessionViewProps {
         url_state,
-        is_managed_git: is_managed_git_project,
+        is_managed_git: is_git_backed_project,
+        is_local_project,
         worktrees: active_worktrees,
         sessions_mode,
         terminal_count,
+        tabs_rev,
+        board_rev,
         on_worktrees_changed,
         on_select_sessions_mode,
+        on_open_board_task,
+        on_start_manual_checkout,
     };
 
     let worktree_launcher = WorktreeLauncherCtx {
@@ -1688,7 +1745,7 @@ fn setup_worktrees_loader(deps: WorktreesLoaderDeps) {
         deps.projects.with(|list| {
             list.iter()
                 .filter(|project| {
-                    project_display::is_managed_git(project)
+                    project_display::supports_managed_worktrees(project)
                         && deps.access.can_project_worktrees_read(&project.id)
                 })
                 .map(|project| project.id.clone())
@@ -1703,7 +1760,7 @@ fn setup_worktrees_loader(deps: WorktreesLoaderDeps) {
             current
                 .as_ref()
                 .filter(|project| {
-                    project_display::is_managed_git(project)
+                    project_display::supports_managed_worktrees(project)
                         && deps.access.can_project_worktrees_read(&project.id)
                 })
                 .map(|project| project.id.clone())

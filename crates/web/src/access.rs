@@ -1268,6 +1268,7 @@ pub(crate) mod tests {
             root_path: format!("/srv/{id}"),
             source_kind: ProjectSourceKindWire::Local,
             remote_url: None,
+            git_backed: false,
             created_at: 1,
             updated_at: 1,
         }

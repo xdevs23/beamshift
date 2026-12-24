@@ -322,6 +322,8 @@ pub(super) fn seed_optimistic_sent_conversation(
             is_running: true,
             worktree_id: None,
             worktree_branch: None,
+            task_id: None,
+            task_key: None,
             imported_origin: None,
         });
     apply_materialized_conversation_to_snapshot(snapshot, dto, None);
@@ -721,6 +723,8 @@ mod tests {
             is_running: false,
             worktree_id: None,
             worktree_branch: None,
+            task_id: None,
+            task_key: None,
             imported_origin: None,
         }
     }

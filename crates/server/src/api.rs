@@ -23,6 +23,7 @@ use beamshift_core::manager_session::{VmId, VmIdError};
 use beamshift_core::project::{
     NewProject, Project, ProjectId, ProjectSourceKind, ProjectStore, ProjectUpdate,
 };
+use beamshift_core::session_mutex::SessionLaunchKind;
 use beamshift_core::terminal::{
     LaunchSpec, ScratchSession, TabId, TabKind, TabMeta, TabOwner, TabState, TerminalSize,
 };
@@ -49,6 +50,7 @@ use crate::mcp_auth::{McpAccessPolicy, McpTokenBroker};
 use crate::routes::ServerContext;
 use crate::scratch::{self, ProjectRoots, ScratchError};
 use crate::scratch_cleanup::load_project_roots;
+use crate::session_mutex;
 use crate::tab_launch::{
     complete_detached, ensure_entrypoint_authenticated_for_api, launch_scratch_tab,
     open_reserved_project_tab, open_terminal_tab,
@@ -139,7 +141,7 @@ impl ApiError {
         }
     }
 
-    fn unavailable(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn unavailable(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code,
@@ -312,19 +314,21 @@ pub async fn list_projects(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<Vec<ProjectRecord>>, ApiError> {
     let store = Arc::clone(&context.store);
-    let projects = task::spawn_blocking(move || store.list_projects())
-        .await
-        .map_err(|_| ApiError::internal("storage task failed"))?
-        .map_err(ApiError::from_store)?;
+    let permissions = Arc::clone(&session.permissions);
+    let can_list_all = permissions.allows_untargeted(Permission::ProjectsRead);
+    let records = task::spawn_blocking(move || -> Result<Vec<ProjectRecord>, ApiError> {
+        let projects = store.list_projects().map_err(ApiError::from_store)?;
+        Ok(projects
+            .into_iter()
+            .filter(|project| {
+                can_list_all || permissions.allows_project(Permission::ProjectRead, &project.id)
+            })
+            .map(project_to_record)
+            .collect())
+    })
+    .await
+    .map_err(|_| ApiError::internal("storage task failed"))??;
 
-    let can_list_all = session.allows_untargeted(Permission::ProjectsRead);
-    let records = projects
-        .into_iter()
-        .filter(|project| {
-            can_list_all || session.allows_project(Permission::ProjectRead, &project.id)
-        })
-        .map(project_to_record)
-        .collect();
     Ok(Json(records))
 }
 
@@ -340,8 +344,8 @@ pub async fn create_project(
     let created = match payload {
         CreateProjectRequest::Local { name, root_path } => {
             let valid_name = validate_project_name(&name)?;
-            task::spawn_blocking(move || -> Result<Project, ApiError> {
-                scratch_cleanup.update_project_roots(|store| {
+            task::spawn_blocking(move || -> Result<ProjectRecord, ApiError> {
+                let project = scratch_cleanup.update_project_roots(|store| {
                     let canonical = fs_browse::validate_project_directory(&root_path, &data_dir)
                         .map_err(|err| ApiError::from_fs(&err))?;
                     let input = NewProject {
@@ -352,7 +356,8 @@ pub async fn create_project(
                         remote_url: None,
                     };
                     store.create_project(&input).map_err(ApiError::from_store)
-                })
+                })?;
+                Ok(project_to_record(project))
             })
             .await
             .map_err(|_| ApiError::internal("storage task failed"))??
@@ -362,13 +367,14 @@ pub async fn create_project(
             default_branch,
         } => {
             let valid_name = validate_project_name(&name)?;
-            task::spawn_blocking(move || -> Result<Project, ApiError> {
-                create_init_git_project_blocking(
+            task::spawn_blocking(move || -> Result<ProjectRecord, ApiError> {
+                let project = create_init_git_project_blocking(
                     &scratch_cleanup,
                     &data_dir,
                     valid_name,
                     default_branch.as_deref(),
-                )
+                )?;
+                Ok(project_to_record(project))
             })
             .await
             .map_err(|_| ApiError::internal("git project initialization task failed"))??
@@ -377,20 +383,21 @@ pub async fn create_project(
             let valid_name = validate_project_name(&name)?;
             let valid_remote = git_repos::validate_remote_url(&remote_url)
                 .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
-            task::spawn_blocking(move || -> Result<Project, ApiError> {
-                create_clone_git_project_blocking(
+            task::spawn_blocking(move || -> Result<ProjectRecord, ApiError> {
+                let project = create_clone_git_project_blocking(
                     &scratch_cleanup,
                     &data_dir,
                     valid_name,
                     valid_remote,
-                )
+                )?;
+                Ok(project_to_record(project))
             })
             .await
             .map_err(|_| ApiError::internal("git project clone task failed"))??
         }
     };
 
-    Ok((StatusCode::CREATED, Json(project_to_record(created))))
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 fn create_init_git_project_blocking(
@@ -584,7 +591,8 @@ pub async fn delete_project(
     let lifecycle_guard = context.project_lifecycle_lock.lock().await;
     let project = load_project(&context, &project_id).await?;
 
-    let live_tabs = if project.source_kind == ProjectSourceKind::ManagedGit {
+    let has_worktrees = project_has_worktrees(&context, &project).await?;
+    let live_tabs = if has_worktrees {
         context
             .daemon
             .list_tabs(Some(&project_id))
@@ -675,16 +683,36 @@ pub async fn delete_project(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn project_has_worktrees(
+    context: &ServerContext,
+    project: &Project,
+) -> Result<bool, ApiError> {
+    if project.source_kind == ProjectSourceKind::ManagedGit {
+        return Ok(true);
+    }
+    let store = Arc::clone(&context.store);
+    let project_id = project.id.clone();
+    Ok(
+        task::spawn_blocking(move || store.list_worktrees(&project_id))
+            .await
+            .map_err(|_| ApiError::internal("storage task failed"))?
+            .map_err(ApiError::from_store)?
+            .into_iter()
+            .next()
+            .is_some(),
+    )
+}
+
 fn verify_project_deletable_and_list_conversations(
     store: &beamshift_store::SqliteStore,
     project: &Project,
     live_tabs: &[beamshift_core::terminal::TabMeta],
     force: bool,
 ) -> Result<Vec<ConversationId>, ApiError> {
-    if let Some(bare_repo) = project.managed_git_dir() {
-        let worktrees = store
-            .list_worktrees(&project.id)
-            .map_err(ApiError::from_store)?;
+    let worktrees = store
+        .list_worktrees(&project.id)
+        .map_err(ApiError::from_store)?;
+    if project.source_kind == ProjectSourceKind::ManagedGit || !worktrees.is_empty() {
         if worktrees_api::project_has_active_sessions(store, &worktrees, live_tabs)? {
             return Err(ApiError::conflict(
                 "project_has_active_sessions",
@@ -692,8 +720,9 @@ fn verify_project_deletable_and_list_conversations(
             ));
         }
         if !force
+            && let Some(git_repo) = git_repos::resolve_project_git_repo(project)
             && worktrees.iter().any(|worktree| {
-                git_repos::inspect_worktree(bare_repo, &worktree.id, FsPath::new(&worktree.path))
+                git_repos::inspect_worktree(&git_repo, &worktree.id, FsPath::new(&worktree.path))
                     .dirty
             })
         {
@@ -722,12 +751,22 @@ fn verify_project_deletable_and_list_conversations(
 async fn remove_deleted_project_dirs(data_dir: PathBuf, project: Project) {
     if let Err(err) = task::spawn_blocking(move || {
         draft_storage::remove_project_drafts_dir(&data_dir, &project.id);
-        if project.source_kind == ProjectSourceKind::ManagedGit {
-            git_repos::remove_managed_project_dirs(
-                &data_dir,
-                &project.id,
-                FsPath::new(&project.root_path),
-            );
+        match project.source_kind {
+            ProjectSourceKind::ManagedGit => {
+                git_repos::remove_managed_project_dirs(
+                    &data_dir,
+                    &project.id,
+                    FsPath::new(&project.root_path),
+                );
+            }
+            ProjectSourceKind::Local => {
+                let git_repo = git_repos::resolve_project_git_repo(&project);
+                git_repos::remove_local_project_worktrees(
+                    &data_dir,
+                    &project.id,
+                    git_repo.as_deref(),
+                );
+            }
         }
     })
     .await
@@ -803,7 +842,16 @@ pub async fn list_vms(
                         .map(|wt| wt.path.clone())
                         .collect(),
                 ),
-                Some(project) => Some(vec![project.root_path.clone()]),
+                Some(project) => {
+                    let mut paths = vec![project.root_path.clone()];
+                    paths.extend(
+                        worktrees
+                            .iter()
+                            .filter(|wt| wt.project_id == project.id)
+                            .map(|wt| wt.path.clone()),
+                    );
+                    Some(paths)
+                }
                 None => Some(Vec::new()),
             },
             None => None,
@@ -1079,30 +1127,68 @@ async fn resolve_session_workdir(
     options: SessionWorktreeOptions,
     lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<ResolvedSessionWorkdir, ApiError> {
-    match project.managed_git_dir() {
-        None => {
-            let has_wt_opt = options
-                .worktree_id
-                .as_deref()
-                .is_some_and(|value| !value.trim().is_empty())
-                || options
-                    .branch
-                    .as_deref()
-                    .is_some_and(|value| !value.trim().is_empty())
-                || options.create_worktree;
-            if has_wt_opt {
-                return Err(ApiError::bad_request(
-                    "worktrees_not_supported",
-                    "Worktrees are only supported on managed Git projects.",
-                ));
+    let has_wt_opt = options
+        .worktree_id
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || options
+            .branch
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        || options.create_worktree;
+
+    match project.source_kind {
+        ProjectSourceKind::Local => {
+            if !has_wt_opt {
+                session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Manual)
+                    .await?;
+                return Ok(ResolvedSessionWorkdir {
+                    workdir: project.root_path.clone(),
+                    git_repo_dir: None,
+                    worktree_rollback: None,
+                });
             }
+            let project_for_git = project.clone();
+            let git_repo =
+                task::spawn_blocking(move || git_repos::resolve_project_git_repo(&project_for_git))
+                    .await
+                    .map_err(|_| ApiError::internal("git repository lookup task failed"))?
+                    .ok_or_else(|| {
+                        ApiError::bad_request(
+                            "worktrees_not_supported",
+                            "Worktrees require a Git-backed project.",
+                        )
+                    })?;
+            session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
+                .await?;
+            let session_wt = worktrees_api::resolve_or_create_for_session(
+                context,
+                project,
+                options.worktree_id,
+                options.branch,
+                options.create_worktree,
+                lifecycle_guard,
+            )
+            .await?;
+            let workdir = session_wt.worktree.path.clone();
             Ok(ResolvedSessionWorkdir {
-                workdir: project.root_path.clone(),
-                git_repo_dir: None,
-                worktree_rollback: None,
+                workdir,
+                git_repo_dir: Some(git_repo),
+                worktree_rollback: session_wt.rollback,
             })
         }
-        Some(bare_repo) => {
+        ProjectSourceKind::ManagedGit => {
+            let bare_repo = project.managed_git_dir().ok_or_else(|| {
+                ApiError::bad_request(
+                    "worktrees_not_supported",
+                    "Worktrees require a Git-backed project.",
+                )
+            })?;
+            let targets_isolated = managed_git_targets_isolated(context, &options).await?;
+            if targets_isolated {
+                session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
+                    .await?;
+            }
             let session_wt = worktrees_api::resolve_or_create_for_session(
                 context,
                 project,
@@ -1120,6 +1206,35 @@ async fn resolve_session_workdir(
             })
         }
     }
+}
+
+async fn managed_git_targets_isolated(
+    context: &ServerContext,
+    options: &SessionWorktreeOptions,
+) -> Result<bool, ApiError> {
+    if options.create_worktree
+        || options
+            .branch
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Ok(true);
+    }
+    let Some(raw_wt_id) = options
+        .worktree_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(false);
+    };
+    let store = Arc::clone(&context.store);
+    let wt_id = WorktreeId::new(raw_wt_id);
+    Ok(task::spawn_blocking(move || store.get_worktree(&wt_id))
+        .await
+        .map_err(|_| ApiError::internal("worktree lookup task failed"))?
+        .map_err(ApiError::from_store)?
+        .is_some_and(|wt| !wt.is_primary))
 }
 
 pub async fn open_scratch_tab(
@@ -1480,10 +1595,25 @@ async fn verify_project_vm(
             .map_err(|_| ApiError::not_found("vm_not_found", "VM is not running."))?;
         match project_owned.source_kind {
             ProjectSourceKind::Local => {
-                let resolved_project = resolve_existing_path(FsPath::new(&project_owned.root_path))
-                    .map_err(|_| ApiError::not_found("vm_not_found", "VM is not running."))?;
-                if resolved_vm != resolved_project {
-                    return Err(ApiError::not_found("vm_not_found", "VM is not running."));
+                let matches_primary = resolve_existing_path(FsPath::new(&project_owned.root_path))
+                    .is_ok_and(|resolved_project| resolved_vm == resolved_project);
+                if !matches_primary {
+                    let worktrees = store
+                        .list_worktrees(&project_owned.id)
+                        .map_err(ApiError::from_store)?;
+                    let matched = worktrees.into_iter().find(|worktree| {
+                        paths_equivalent_with_resolved(
+                            FsPath::new(&vm_path),
+                            Some(&resolved_vm),
+                            FsPath::new(&worktree.path),
+                        )
+                    });
+                    let Some(worktree) = matched else {
+                        return Err(ApiError::not_found("vm_not_found", "VM is not running."));
+                    };
+                    if let Err(err) = store.touch_worktree(&worktree.id) {
+                        warn!(worktree_id = %worktree.id, %err, "failed to touch attached worktree");
+                    }
                 }
             }
             ProjectSourceKind::ManagedGit => {
@@ -1627,6 +1757,7 @@ fn validate_project_name(raw: &str) -> Result<String, ApiError> {
 }
 
 fn project_to_record(project: Project) -> ProjectRecord {
+    let git_backed = git_repos::resolve_project_git_repo(&project).is_some();
     let source_kind = match project.source_kind {
         ProjectSourceKind::Local => ProjectSourceKindWire::Local,
         ProjectSourceKind::ManagedGit => ProjectSourceKindWire::ManagedGit,
@@ -1637,6 +1768,7 @@ fn project_to_record(project: Project) -> ProjectRecord {
         root_path: project.root_path,
         source_kind,
         remote_url: project.remote_url,
+        git_backed,
         created_at: project.created_at,
         updated_at: project.updated_at,
     }

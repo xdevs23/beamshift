@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use beamshift_confined_fs::{ConfinedPathError, ConfinedRoot, resolve_or_keep};
-use beamshift_core::project::ProjectId;
+use beamshift_core::project::{Project, ProjectId, ProjectSourceKind};
 use beamshift_core::worktree::WorktreeId;
 use tracing::warn;
 use uuid::Uuid;
@@ -109,6 +109,9 @@ pub enum GitRepoError {
     InvalidBranchName {
         branch: String,
     },
+    BaseBranchNotFound {
+        branch: String,
+    },
     BranchAlreadyCheckedOut {
         branch: String,
     },
@@ -152,6 +155,9 @@ impl fmt::Display for GitRepoError {
             Self::EmptyBranchName => formatter.write_str("Branch name cannot be empty."),
             Self::InvalidBranchName { branch } => {
                 write!(formatter, "Invalid Git branch name: {branch}.")
+            }
+            Self::BaseBranchNotFound { branch } => {
+                write!(formatter, "Base branch '{branch}' does not exist.")
             }
             Self::BranchAlreadyCheckedOut { branch } => {
                 write!(
@@ -212,6 +218,7 @@ impl Error for GitRepoError {
             | Self::InvalidRemoteUrl
             | Self::EmptyBranchName
             | Self::InvalidBranchName { .. }
+            | Self::BaseBranchNotFound { .. }
             | Self::BranchAlreadyCheckedOut { .. }
             | Self::WorktreeDirty { .. }
             | Self::WorktreeMissing { .. }
@@ -417,6 +424,62 @@ pub fn read_default_branch(bare_repo: &Path) -> Result<String, GitRepoError> {
     }
 }
 
+pub fn resolve_project_git_repo(project: &Project) -> Option<PathBuf> {
+    match project.source_kind {
+        ProjectSourceKind::ManagedGit => Some(PathBuf::from(&project.root_path)),
+        ProjectSourceKind::Local => resolve_local_git_common_dir(Path::new(&project.root_path)),
+    }
+}
+
+pub fn resolve_local_git_common_dir(root_path: &Path) -> Option<PathBuf> {
+    if root_path.as_os_str().is_empty() || !root_path.is_dir() {
+        return None;
+    }
+    let inside = run_git_raw(GitOperation::RevParse, GitNetwork::Offline, |cmd| {
+        cmd.arg("-C")
+            .arg(root_path)
+            .args(["rev-parse", "--is-inside-work-tree"])
+    })
+    .ok()?;
+    if !inside.status.success()
+        || non_empty_trimmed_stdout(&inside.stdout).as_deref() != Some("true")
+    {
+        return None;
+    }
+    let common = run_git_raw(GitOperation::RevParse, GitNetwork::Offline, |cmd| {
+        cmd.arg("-C")
+            .arg(root_path)
+            .args(["rev-parse", "--git-common-dir"])
+    })
+    .ok()?;
+    if !common.status.success() {
+        return None;
+    }
+    let raw = non_empty_trimmed_stdout(&common.stdout)?;
+    let candidate = PathBuf::from(&raw);
+    let joined = if candidate.is_absolute() {
+        candidate
+    } else {
+        root_path.join(candidate)
+    };
+    let resolved = fs::canonicalize(&joined).unwrap_or_else(|_| resolve_or_keep(joined));
+    resolved.is_dir().then_some(resolved)
+}
+
+pub fn list_branches(git_repo: &Path) -> Result<Vec<String>, GitRepoError> {
+    list_local_branch_names(git_repo)
+}
+
+pub fn branch_is_checked_out(git_repo: &Path, branch: &str) -> Result<bool, GitRepoError> {
+    let valid = validate_branch_name(branch)?;
+    is_branch_checked_out(git_repo, &valid)
+}
+
+pub fn branch_ref_exists(git_repo: &Path, branch: &str) -> Result<bool, GitRepoError> {
+    let valid = validate_branch_name(branch)?;
+    branch_exists(git_repo, &valid)
+}
+
 pub fn create_worktree(
     data_dir: &Path,
     bare_repo: &Path,
@@ -424,15 +487,36 @@ pub fn create_worktree(
     worktree_id: &WorktreeId,
     branch: &str,
 ) -> Result<CreatedWorktree, GitRepoError> {
+    create_worktree_from_base(data_dir, bare_repo, project_id, worktree_id, branch, None)
+}
+
+pub fn create_worktree_from_base(
+    data_dir: &Path,
+    bare_repo: &Path,
+    project_id: &ProjectId,
+    worktree_id: &WorktreeId,
+    branch: &str,
+    base_branch: Option<&str>,
+) -> Result<CreatedWorktree, GitRepoError> {
     validate_single_segment(project_id.as_str(), "project identifier")?;
     validate_single_segment(worktree_id.as_str(), "worktree identifier")?;
     let valid_branch = validate_branch_name(branch)?;
+    let valid_base = match base_branch.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(base) => {
+            let valid = validate_branch_name(base)?;
+            if !branch_exists(bare_repo, &valid)? {
+                return Err(GitRepoError::BaseBranchNotFound { branch: valid });
+            }
+            Some(valid)
+        }
+        None => None,
+    };
 
     let worktrees_root = prepare_private_subdir(data_dir, WORKTREES_DIR_NAME)?;
     let project_worktrees_dir = prepare_private_subdir(&worktrees_root, project_id.as_str())?;
     let wt_path = project_worktrees_dir.join(worktree_id.as_str());
 
-    add_worktree_at_path(bare_repo, &wt_path, &valid_branch)
+    add_worktree_at_path(bare_repo, &wt_path, &valid_branch, valid_base.as_deref())
 }
 
 pub fn recreate_worktree(
@@ -462,13 +546,14 @@ pub fn recreate_worktree(
         }
     }
 
-    add_worktree_at_path(bare_repo, &managed_path, &valid_branch)
+    add_worktree_at_path(bare_repo, &managed_path, &valid_branch, None)
 }
 
 fn add_worktree_at_path(
     bare_repo: &Path,
     wt_path: &Path,
     valid_branch: &str,
+    base_branch: Option<&str>,
 ) -> Result<CreatedWorktree, GitRepoError> {
     prune_worktrees_best_effort(bare_repo);
     let branch_existed = branch_exists(bare_repo, valid_branch)?;
@@ -484,6 +569,15 @@ fn add_worktree_at_path(
                 .args(["worktree", "add", "--"])
                 .arg(wt_path)
                 .arg(valid_branch)
+        })
+    } else if let Some(base) = base_branch {
+        let base_ref = format!("refs/heads/{base}");
+        run_git_checked(GitOperation::WorktreeAdd, GitNetwork::Offline, |cmd| {
+            cmd.arg("--git-dir")
+                .arg(bare_repo)
+                .args(["worktree", "add", "-b", valid_branch, "--"])
+                .arg(wt_path)
+                .arg(&base_ref)
         })
     } else if has_head_commit(bare_repo)? {
         run_git_checked(GitOperation::WorktreeAdd, GitNetwork::Offline, |cmd| {
@@ -662,6 +756,39 @@ pub fn delete_branch(bare_repo: &Path, branch: &str) -> Result<(), GitRepoError>
             .arg(bare_repo)
             .args(["branch", "-D", "--", &valid_branch])
     })
+}
+
+pub fn remove_local_project_worktrees(
+    data_dir: &Path,
+    project_id: &ProjectId,
+    git_repo: Option<&Path>,
+) {
+    if validate_single_segment(project_id.as_str(), "project identifier").is_err() {
+        warn!(
+            %project_id,
+            "refused to remove local project worktrees directory with invalid project identifier"
+        );
+        return;
+    }
+
+    let worktrees_root = data_dir.join(WORKTREES_DIR_NAME);
+    if let Ok(wt_root) = ConfinedRoot::open(&worktrees_root) {
+        let expected_wt_dir = wt_root.as_path().join(project_id.as_str());
+        if wt_root
+            .resolve_dir_nofollow(Path::new(project_id.as_str()))
+            .is_ok_and(|resolved| resolved == expected_wt_dir)
+            && let Err(err) = fs::remove_dir_all(&expected_wt_dir)
+        {
+            warn!(
+                path = %expected_wt_dir.display(),
+                %err,
+                "failed to remove local project worktrees directory"
+            );
+        }
+    }
+    if let Some(repo) = git_repo {
+        prune_worktrees_best_effort(repo);
+    }
 }
 
 pub fn remove_managed_project_dirs(data_dir: &Path, project_id: &ProjectId, stored_root: &Path) {
@@ -1041,6 +1168,7 @@ fn run_git_raw(
 ) -> Result<Output, GitRepoError> {
     let mut cmd = Command::new("git");
     let hardened = cmd
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1052,6 +1180,8 @@ fn run_git_raw(
             "core.fsmonitor=false",
             "-c",
             "core.untrackedCache=false",
+            "-c",
+            "protocol.ext.allow=never",
         ]);
     let hardened = match network {
         GitNetwork::Offline => hardened.args(["-c", "core.sshCommand=/bin/false"]),

@@ -16,7 +16,7 @@ use wasm_bindgen::JsValue;
 use crate::float_convert::float_to_u32;
 use crate::project_display::{
     find_tab_worktree_branch, find_worktree_for_path, is_managed_git, project_subtitle,
-    worktree_branch_label,
+    supports_managed_worktrees, worktree_branch_label,
 };
 use crate::timer::BrowserTimer;
 
@@ -61,6 +61,8 @@ impl Workspace {
                     return find_worktree_for_path(worktrees, path).is_some();
                 }
                 path == project.root_path
+                    || (supports_managed_worktrees(project)
+                        && find_worktree_for_path(worktrees, path).is_some())
             }
             Self::Scratch => vm.scratch.is_some(),
         }
@@ -377,9 +379,11 @@ fn tab_entry(
         TabStateWire::Exited { .. } | TabStateWire::Unknown => SessionStatus::Ended,
     };
     let branch = match &place {
-        SessionPlace::Project(project) if is_managed_git(project) => worktrees_by_project
-            .get(&project.id)
-            .and_then(|list| find_tab_worktree_branch(tab, vms, list)),
+        SessionPlace::Project(project) if supports_managed_worktrees(project) => {
+            worktrees_by_project
+                .get(&project.id)
+                .and_then(|list| find_tab_worktree_branch(tab, vms, list))
+        }
         SessionPlace::Project(_) | SessionPlace::Scratch(_) | SessionPlace::HostLogin { .. } => {
             None
         }
@@ -420,7 +424,7 @@ fn detached_vm_entry(
         } else {
             let (project, worktree) = projects
                 .iter()
-                .filter(|project| is_managed_git(project))
+                .filter(|project| supports_managed_worktrees(project))
                 .find_map(|project| {
                     let list = worktrees_by_project.get(&project.id)?;
                     let wt = find_worktree_for_path(list, path)?;
@@ -529,6 +533,7 @@ mod tests {
             root_path: root_path.to_owned(),
             source_kind: ProjectSourceKindWire::Local,
             remote_url: None,
+            git_backed: false,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -579,6 +584,8 @@ mod tests {
                 title: Some(String::from("Refactor switcher")),
                 harness: Some(HarnessId::parse("codex")?),
                 worktree_branch: Some(String::from("feat/switcher")),
+                task_id: None,
+                task_key: None,
                 status: AgentSessionStatusWire::Running,
                 uptime_secs: Some(30),
                 updated_at: 9_970_000,
@@ -590,6 +597,8 @@ mod tests {
                 title: None,
                 harness: None,
                 worktree_branch: None,
+                task_id: None,
+                task_key: None,
                 status: AgentSessionStatusWire::Booting,
                 uptime_secs: None,
                 updated_at: 9_990_000,
@@ -601,6 +610,8 @@ mod tests {
                 title: Some(String::from("Warm idle")),
                 harness: Some(HarnessId::parse("pi")?),
                 worktree_branch: None,
+                task_id: None,
+                task_key: None,
                 status: AgentSessionStatusWire::Idle,
                 uptime_secs: Some(200),
                 updated_at: 9_800_000,
@@ -612,6 +623,8 @@ mod tests {
                 title: None,
                 harness: Some(HarnessId::parse("pi")?),
                 worktree_branch: None,
+                task_id: None,
+                task_key: None,
                 status: AgentSessionStatusWire::Unknown,
                 uptime_secs: Some(300),
                 updated_at: 9_700_000,
@@ -626,6 +639,8 @@ mod tests {
                 title: Some(String::from("Scratch probe")),
                 harness: Some(HarnessId::parse("pi")?),
                 worktree_branch: None,
+                task_id: None,
+                task_key: None,
                 status: AgentSessionStatusWire::Running,
                 uptime_secs: Some(15),
                 updated_at: 9_985_000,
@@ -637,6 +652,8 @@ mod tests {
                 title: Some(String::from("Orphaned")),
                 harness: Some(HarnessId::parse("codex")?),
                 worktree_branch: None,
+                task_id: None,
+                task_key: None,
                 status: AgentSessionStatusWire::Running,
                 uptime_secs: Some(5),
                 updated_at: 9_995_000,

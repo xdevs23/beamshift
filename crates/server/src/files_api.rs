@@ -967,11 +967,6 @@ pub(crate) fn resolve_registered_file(
         )
     })?;
 
-    let managed_project_ids: HashSet<ProjectId> = projects
-        .iter()
-        .filter(|project| project.source_kind == ProjectSourceKind::ManagedGit)
-        .map(|project| project.id.clone())
-        .collect();
     let mut roots = Vec::new();
     let mut targets = Vec::new();
     for project in projects {
@@ -983,9 +978,6 @@ pub(crate) fn resolve_registered_file(
         }
     }
     for worktree in worktrees {
-        if !managed_project_ids.contains(&worktree.project_id) {
-            continue;
-        }
         if let Ok(root) = ConfinedRoot::open(Path::new(&worktree.path)) {
             roots.push(root);
             targets.push(RedirectTarget::Worktree {
@@ -1121,12 +1113,12 @@ pub(crate) fn resolve_worktree_file_path(
     rel_path: &str,
 ) -> Result<PathBuf, (StatusCode, &'static str)> {
     let pid = ProjectId::new(project_id.to_owned());
-    let project = store
+    if store
         .get_project(&pid)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load project."))?
-        .ok_or((StatusCode::NOT_FOUND, "Project not found."))?;
-    if project.source_kind != ProjectSourceKind::ManagedGit {
-        return Err((StatusCode::NOT_FOUND, "Worktree not found."));
+        .is_none()
+    {
+        return Err((StatusCode::NOT_FOUND, "Project not found."));
     }
     let worktree = store
         .get_worktree(&WorktreeId::new(worktree_id.to_owned()))

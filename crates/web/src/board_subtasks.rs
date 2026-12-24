@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    ClaimJumpTargetWire, CreateTaskRequest, PatchField, SubTaskRecord, TaskClaimDto, TaskRecord,
-    TaskStatusWire, TaskTypeWire, UpdateTaskRequest,
+    ClaimJumpTargetWire, CreateTaskRequest, PatchField, ProjectSessionMutexModeWire,
+    StartTaskSessionRequest, SubTaskRecord, TaskClaimDto, TaskRecord, TaskStatusWire,
+    TaskTrackWire, TaskTypeWire, UpdateTaskRequest,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -17,7 +18,10 @@ use crate::board_state::{
     BoardCtx, BoardMenu, StatusIcon, has_paused_subtasks, status_label, subtask_counts_as_done,
 };
 use crate::board_task_type::{TaskTypeIcon, task_type_icon_color_class};
-use crate::icons::{IconArrowUpRight, IconCheck, IconClose, IconCornerUpLeft, IconPlus};
+use crate::icons::{
+    IconArrowUpRight, IconCheck, IconClose, IconCornerUpLeft, IconPlay, IconPlus, IconRotateCcw,
+};
+use crate::spinner::Spinner;
 use crate::styles::{DOT_LIVE, DOT_OFF, MENU_OPTION, POP_SHEET, ROW_ACTION};
 
 const INLINE_INPUT: &str = "flex-1 min-w-0 h-[30px] max-md:h-10 px-1.5 rounded-md bg-transparent text-[13.5px] max-md:text-[16px] text-text-strong placeholder:text-text-muted focus:outline-none focus:bg-field focus:shadow-[inset_0_0_0_1px_var(--focus)]";
@@ -62,6 +66,10 @@ pub fn SubtaskSection(
     task: Memo<Option<TaskRecord>>,
 ) -> impl IntoView {
     let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
+    let can_vm_use = can_project_memo(ctx.project_id, AccessCtx::can_project_vm_use);
+    let can_wt_write = can_project_memo(ctx.project_id, AccessCtx::can_project_worktrees_write);
+    let can_start_session =
+        Memo::new(move |_| can_write.get() && can_vm_use.get() && can_wt_write.get());
     let save = RwSignal::new(SaveState::Idle);
     let parent_status = Memo::new(move |_| task.with(|current| current.as_ref().map(|t| t.status)));
     let subtask_ids = Memo::new(move |_| {
@@ -108,7 +116,15 @@ pub fn SubtaskSection(
                     each=move || subtask_ids.get()
                     key=|id| *id
                     children=move |id| view! {
-                        <SubtaskRow ctx=ctx id=id task=task parent_status=parent_status save=save can_write=can_write />
+                        <SubtaskRow
+                            ctx=ctx
+                            id=id
+                            task=task
+                            parent_status=parent_status
+                            save=save
+                            can_write=can_write
+                            can_start_session=can_start_session
+                        />
                     }
                 />
             </ul>
@@ -228,6 +244,12 @@ fn SubtaskClaimPill(
     let known_jump = active
         .jump_target
         .filter(|target| !matches!(target, ClaimJumpTargetWire::Unknown));
+    let button_label = match &known_jump {
+        Some(ClaimJumpTargetWire::SessionChat { conversation_id }) => {
+            format!("Open Session #{conversation_id}")
+        }
+        _ => active.owner_label.clone(),
+    };
     let tooltip = match (&known_jump, &active.canonical_path) {
         (Some(_), Some(path)) => {
             format!(
@@ -290,7 +312,7 @@ fn SubtaskClaimPill(
                         }
                     >
                         <span class=dot aria-hidden="true"></span>
-                        <span>{active.owner_label}</span>
+                        <span>{button_label}</span>
                         <IconArrowUpRight class="!w-3 !h-3 text-text-muted" />
                     </button>
                 }
@@ -331,6 +353,7 @@ fn SubtaskRow(
     parent_status: Memo<Option<TaskStatusWire>>,
     save: RwSignal<SaveState>,
     can_write: Memo<bool>,
+    can_start_session: Memo<bool>,
 ) -> impl IntoView {
     let subtask = Memo::new(move |_| {
         task.with(|current| {
@@ -372,6 +395,61 @@ fn SubtaskRow(
     let claim = Memo::new(move |_| {
         subtask.with(|current| current.as_ref().and_then(|row| row.claim.clone()))
     });
+    let checkout = Memo::new(move |_| {
+        subtask.with(|current| current.as_ref().and_then(|row| row.checkout.clone()))
+    });
+    let track = Memo::new(move |_| subtask.with(|current| current.as_ref().map(|row| row.track)));
+    let starting_subtask = RwSignal::new(false);
+    let can_launch_subtask = Memo::new(move |_| {
+        can_start_session.get()
+            && ctx.project_git_backed.get()
+            && track.get() == Some(TaskTrackWire::Manual)
+            && !paused_by_parent.get()
+            && matches!(
+                status.get(),
+                Some(TaskStatusWire::Ready | TaskStatusWire::InProgress)
+            )
+            && !claim.with(|c| c.as_ref().is_some_and(|active| active.owner_alive))
+    });
+    let on_start_subtask = move |event: web_sys::MouseEvent| {
+        event.stop_propagation();
+        if starting_subtask.get_untracked() {
+            return;
+        }
+        let Some(pid) = ctx.project_id.get_untracked() else {
+            return;
+        };
+        starting_subtask.set(true);
+        spawn_local(async move {
+            match api::start_or_resume_task_session(&pid, id, &StartTaskSessionRequest::default())
+                .await
+            {
+                Ok(resp) => {
+                    let conv_id = resp.conversation.id;
+                    let resumed = resp.resumed;
+                    ctx.apply_task_session_started(id, resp.claim, resp.checkout);
+                    if !starting_subtask.is_disposed() {
+                        starting_subtask.set(false);
+                    }
+                    let msg = if resumed {
+                        format!("Resumed sub-task checkout in Session #{conv_id}")
+                    } else {
+                        format!("Started Session #{conv_id}")
+                    };
+                    ctx.show_toast.run((msg, false));
+                    ctx.open_claim_session(ClaimJumpTargetWire::SessionChat {
+                        conversation_id: conv_id,
+                    });
+                }
+                Err(err) => {
+                    if !starting_subtask.is_disposed() {
+                        starting_subtask.set(false);
+                    }
+                    ctx.show_toast.run((err.to_string(), true));
+                }
+            }
+        });
+    };
     let can_change_status = Memo::new(move |_| {
         can_write.get()
             && matches!(
@@ -560,6 +638,46 @@ fn SubtaskRow(
             {move || claim.get().map(|active| view! {
                 <SubtaskClaimPill ctx=ctx subtask_id=id active=active can_write=can_write />
             })}
+            <Show when=move || can_launch_subtask.get()>
+                {move || {
+                    let mutex = ctx.session_mutex();
+                    let blocked = mutex.mode == ProjectSessionMutexModeWire::ManualActive;
+                    let has_checkout = checkout.with(Option::is_some);
+                    let label = if has_checkout { "Resume" } else { "Start" };
+                    let title = if blocked {
+                        if mutex.blocking_labels.is_empty() {
+                            String::from("Blocked while a manual checkout session is active")
+                        } else {
+                            format!(
+                                "Blocked while manual checkout is active ({})",
+                                mutex.blocking_labels.join(", ")
+                            )
+                        }
+                    } else if has_checkout {
+                        format!("Take over & resume checkout for {}", key())
+                    } else {
+                        format!("Start agent session for {}", key())
+                    };
+                    view! {
+                        <button
+                            type="button"
+                            class="inline-flex items-center gap-1 h-6 px-2 rounded-md bg-surface-hi hover:enabled:bg-active shadow-[inset_0_0_0_1px_var(--border)] text-[11.2px] font-medium text-text-strong whitespace-nowrap flex-none cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-focus"
+                            title=title
+                            disabled=move || blocked || starting_subtask.get()
+                            on:click=on_start_subtask
+                        >
+                            {if starting_subtask.get() {
+                                view! { <Spinner class="!w-3 !h-3 flex-none" /> }.into_any()
+                            } else if has_checkout {
+                                view! { <IconRotateCcw class="!w-3 !h-3 flex-none" /> }.into_any()
+                            } else {
+                                view! { <IconPlay class="!w-3 !h-3 flex-none" /> }.into_any()
+                            }}
+                            <span>{label}</span>
+                        </button>
+                    }
+                }}
+            </Show>
             <Show when=move || can_write.get()>
                 <button
                     type="button"

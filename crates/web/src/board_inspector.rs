@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    ClaimJumpTargetWire, MilestoneRecord, PatchField, TaskClaimDto, TaskRecord,
-    UpdateMilestoneRequest, UpdateTaskRequest,
+    ClaimJumpTargetWire, MilestoneRecord, PatchField, ProjectSessionMutexDto,
+    ProjectSessionMutexModeWire, StartTaskSessionRequest, TaskCheckoutDto, TaskClaimDto,
+    TaskRecord, TaskStatusWire, TaskTrackWire, UpdateMilestoneRequest, UpdateTaskRequest,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -28,10 +29,14 @@ use crate::board_state::{
 use crate::board_subtasks::SubtaskSection;
 use crate::board_task_type::{TaskTypeBadge, TaskTypePicker};
 use crate::draft_sync::{BoardTaskDraftField, DraftSyncController, DraftSyncTarget};
-use crate::icons::{IconArrowUpRight, IconCheck, IconClose, IconFlag, IconLock, IconTrash};
+use crate::icons::{
+    IconAlertCircle, IconArrowUpRight, IconBot, IconCheck, IconClose, IconFlag, IconGitBranch,
+    IconLock, IconPlay, IconRotateCcw, IconTrash,
+};
 use crate::sessions::use_minute_clock;
 use crate::sidepane::{SidepaneCtx, SidepaneTab, TabSyncHooks};
-use crate::styles::{BTN, BTN_DANGER, DOT_LIVE, DOT_OFF, RimTone};
+use crate::spinner::Spinner;
+use crate::styles::{BTN, BTN_DANGER, BTN_PRIMARY, DOT_LIVE, DOT_OFF, RimTone};
 use crate::url_state::BoardItem;
 
 #[component]
@@ -294,136 +299,234 @@ where
     Signal::derive(move || task.with(|current| current.as_ref().map(&field).unwrap_or_default()))
 }
 
-#[component]
-fn ActiveTaskClaimCard(
-    ctx: BoardCtx,
-    active: TaskClaimDto,
-    can_write: Memo<bool>,
-    releasing: RwSignal<bool>,
-    release_error: RwSignal<Option<String>>,
-    on_release: Callback<()>,
-) -> impl IntoView {
-    let TaskClaimDto {
-        isolation_mode,
-        canonical_path,
-        owner_label,
-        jump_target,
-        owner_alive,
-        ..
-    } = active;
-    let tone = if owner_alive {
-        RimTone::Running
-    } else {
-        RimTone::Warn
-    };
-    let dot_class = if owner_alive { DOT_LIVE } else { DOT_OFF };
-    let status_pill_class = if owner_alive {
-        "bg-live-bg text-done"
-    } else {
-        "bg-warn-bg text-warn"
-    };
-    let status_label = if owner_alive { "Live" } else { "Stopped" };
-    let known_jump = jump_target.filter(|target| !matches!(target, ClaimJumpTargetWire::Unknown));
-    let mode_label = isolation_mode.display_label();
-    let owner_jump_label = owner_label.clone();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaskAgentSessionState {
+    RunningClaim {
+        claim: TaskClaimDto,
+        checkout: Option<TaskCheckoutDto>,
+    },
+    PreservedCheckout {
+        checkout: TaskCheckoutDto,
+        dead_claim: Option<TaskClaimDto>,
+        can_resume: bool,
+        mutex_blockers: Vec<String>,
+    },
+    ReadyToStart {
+        dead_claim: Option<TaskClaimDto>,
+        mutex_blockers: Vec<String>,
+        claimed_subtasks: usize,
+    },
+    GitRequired {
+        dead_claim: Option<TaskClaimDto>,
+        claimed_subtasks: usize,
+    },
+    NotLaunchable {
+        dead_claim: Option<TaskClaimDto>,
+        status: TaskStatusWire,
+        track: TaskTrackWire,
+        claimed_subtasks: usize,
+    },
+}
 
-    view! {
-        <section
-            class="bs-rim-card px-3 py-2.5 flex flex-col gap-2"
-            data-tone=tone.as_data_tone()
-            on:pointermove=move |event| crate::dom_events::update_rim_pointer(&event)
-            aria-label="Task claim"
-        >
-            <div class="flex items-center justify-between gap-2 min-w-0">
-                <span class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-text-muted">
-                    <IconLock class="!w-3.5 !h-3.5" />
-                    <span>"Task claim"</span>
-                </span>
-                <span class=format!("inline-flex items-center gap-1.5 h-5 px-2 rounded-full text-[11px] font-semibold {status_pill_class}")>
-                    <span class=dot_class aria-hidden="true"></span>
-                    <span>{status_label}</span>
-                </span>
-            </div>
-            <div class="flex items-center justify-between gap-2 min-w-0 flex-wrap">
-                {if let Some(target) = known_jump {
-                    view! {
-                        <button
-                            type="button"
-                            class=format!("{BTN} !min-h-7 !px-2.5 !text-[12.2px] !gap-1.5 max-w-full")
-                            title=format!("Open {owner_jump_label}")
-                            on:click=move |_| {
-                                ctx.open_claim_session(target.clone());
-                            }
-                        >
-                            <span class="truncate">{owner_label}</span>
-                            <IconArrowUpRight class="!w-3.5 !h-3.5 flex-none" />
-                        </button>
-                    }
-                    .into_any()
-                } else {
-                    view! {
-                        <span class="text-[13px] font-semibold text-text-strong truncate">{owner_label}</span>
-                    }
-                    .into_any()
-                }}
-                <Show when=move || can_write.get()>
-                    <button
-                        type="button"
-                        class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
-                        disabled=move || releasing.get()
-                        on:click=move |_| on_release.run(())
-                    >
-                        <IconClose class="!w-3 !h-3" />
-                        <span>{move || if releasing.get() { "Releasing…" } else { "Force release" }}</span>
-                    </button>
-                </Show>
-            </div>
-            <div class="flex items-center gap-1.5 min-w-0 text-[11.8px] text-text-muted">
-                <span class="font-mono flex-none">{mode_label}</span>
-                {canonical_path.map(|path| {
-                    let path_title = path.clone();
-                    view! {
-                        <span class="text-text-faint flex-none" aria-hidden="true">"·"</span>
-                        <span class="font-mono text-text-faint truncate min-w-0" title=path_title>
-                            {path}
-                        </span>
-                    }
-                })}
-            </div>
-            {move || release_error.get().map(|msg| view! {
-                <p class="text-[12px] text-danger-text">{msg}</p>
-            })}
-        </section>
+pub(crate) fn derive_task_agent_session_state(
+    task: &TaskRecord,
+    project_git_backed: bool,
+    session_mutex: &ProjectSessionMutexDto,
+) -> TaskAgentSessionState {
+    let claimed_subtasks = task
+        .subtasks
+        .iter()
+        .filter(|sub| sub.claim.is_some())
+        .count();
+    let mutex_blockers = if session_mutex.mode == ProjectSessionMutexModeWire::ManualActive {
+        session_mutex.blocking_labels.clone()
+    } else {
+        Vec::new()
+    };
+
+    if let Some(claim) = task.claim.clone()
+        && claim.owner_alive
+    {
+        return TaskAgentSessionState::RunningClaim {
+            claim,
+            checkout: task.checkout.clone(),
+        };
+    }
+
+    let dead_claim = task.claim.clone();
+    let is_manual_launchable = task.track == TaskTrackWire::Manual
+        && !task.paused_by_parent
+        && matches!(
+            task.status,
+            TaskStatusWire::Ready | TaskStatusWire::InProgress
+        );
+
+    if let Some(checkout) = task.checkout.clone() {
+        return TaskAgentSessionState::PreservedCheckout {
+            checkout,
+            dead_claim,
+            can_resume: project_git_backed && is_manual_launchable,
+            mutex_blockers,
+        };
+    }
+
+    if !is_manual_launchable {
+        return TaskAgentSessionState::NotLaunchable {
+            dead_claim,
+            status: task.status,
+            track: task.track,
+            claimed_subtasks,
+        };
+    }
+
+    if !project_git_backed {
+        return TaskAgentSessionState::GitRequired {
+            dead_claim,
+            claimed_subtasks,
+        };
+    }
+
+    TaskAgentSessionState::ReadyToStart {
+        dead_claim,
+        mutex_blockers,
+        claimed_subtasks,
+    }
+}
+
+fn format_open_claim_label(claim: &TaskClaimDto) -> String {
+    match &claim.jump_target {
+        Some(ClaimJumpTargetWire::SessionChat { conversation_id }) => {
+            format!("Open Session #{conversation_id}")
+        }
+        _ => format!("Open {}", claim.owner_label),
+    }
+}
+
+fn format_mutex_blocked_notice(blockers: &[String]) -> String {
+    if blockers.is_empty() {
+        String::from("Blocked while a manual checkout session is active. Close it first.")
+    } else {
+        format!(
+            "Blocked while manual checkout is active ({}). Close it first.",
+            blockers.join(", ")
+        )
     }
 }
 
 #[component]
-fn TaskClaimCard(
+fn AgentSessionForTaskCard(
     sidepane: SidepaneCtx,
     ctx: BoardCtx,
     project_id: String,
     task_id: i64,
     task: Memo<Option<TaskRecord>>,
     can_write: Memo<bool>,
+    can_start_session: Memo<bool>,
+    can_prune_checkout: Memo<bool>,
 ) -> impl IntoView {
-    let claim =
-        Memo::new(move |_| task.with(|current| current.as_ref().and_then(|t| t.claim.clone())));
-    let claimed_subtasks = Memo::new(move |_| {
+    let view_state = Memo::new(move |_| {
+        let git_backed = ctx.project_git_backed.get();
+        let mutex = ctx.session_mutex();
         task.with(|current| {
-            current.as_ref().map_or(0, |t| {
-                t.subtasks.iter().filter(|sub| sub.claim.is_some()).count()
-            })
+            current
+                .as_ref()
+                .map(|record| derive_task_agent_session_state(record, git_backed, &mutex))
         })
     });
+
+    let starting = RwSignal::new(false);
+    let pruning = RwSignal::new(false);
+    let prune_confirm_force = RwSignal::new(false);
     let releasing = RwSignal::new(false);
-    let release_error = RwSignal::new(None::<String>);
+    let action_error = RwSignal::new(None::<String>);
+
+    let pid_start = project_id.clone();
+    let on_start_or_resume = Callback::new(move |()| {
+        if starting.get_untracked() || pruning.get_untracked() {
+            return;
+        }
+        let pid = pid_start.clone();
+        starting.set(true);
+        action_error.set(None);
+        spawn_local(async move {
+            match api::start_or_resume_task_session(
+                &pid,
+                task_id,
+                &StartTaskSessionRequest::default(),
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let conv_id = resp.conversation.id;
+                    let resumed = resp.resumed;
+                    sidepane.board_cache.apply_task_session_started(
+                        &pid,
+                        task_id,
+                        &resp.claim,
+                        &resp.checkout,
+                    );
+                    if !starting.is_disposed() {
+                        starting.set(false);
+                    }
+                    let toast = if resumed {
+                        format!("Resumed checkout in Session #{conv_id}")
+                    } else {
+                        format!("Started Session #{conv_id}")
+                    };
+                    sidepane.show_toast.run((toast, false));
+                    ctx.open_claim_session(ClaimJumpTargetWire::SessionChat {
+                        conversation_id: conv_id,
+                    });
+                }
+                Err(err) if !starting.is_disposed() => {
+                    starting.set(false);
+                    action_error.set(Some(err.to_string()));
+                }
+                Err(err) => sidepane.show_toast.run((err.to_string(), true)),
+            }
+        });
+    });
+
+    let pid_prune = project_id.clone();
+    let on_prune = Callback::new(move |force: bool| {
+        if pruning.get_untracked() || starting.get_untracked() {
+            return;
+        }
+        let pid = pid_prune.clone();
+        pruning.set(true);
+        action_error.set(None);
+        spawn_local(async move {
+            match api::prune_task_checkout(&pid, task_id, force).await {
+                Ok(()) => {
+                    sidepane.board_cache.clear_task_checkout(&pid, task_id);
+                    if !pruning.is_disposed() {
+                        pruning.set(false);
+                        prune_confirm_force.set(false);
+                    }
+                    sidepane
+                        .show_toast
+                        .run((String::from("Pruned task checkout"), false));
+                }
+                Err(err) if !pruning.is_disposed() => {
+                    pruning.set(false);
+                    if !force && err.is_server_code(409, "worktree_dirty") {
+                        prune_confirm_force.set(true);
+                    }
+                    action_error.set(Some(err.to_string()));
+                }
+                Err(err) => sidepane.show_toast.run((err.to_string(), true)),
+            }
+        });
+    });
+
+    let pid_release = project_id;
     let on_release = Callback::new(move |()| {
         if releasing.get_untracked() {
             return;
         }
-        let pid = project_id.clone();
+        let pid = pid_release.clone();
         releasing.set(true);
-        release_error.set(None);
+        action_error.set(None);
         spawn_local(async move {
             match api::force_release_task_claim(task_id).await {
                 Ok(()) => {
@@ -437,7 +540,7 @@ fn TaskClaimCard(
                 }
                 Err(err) if !releasing.is_disposed() => {
                     releasing.set(false);
-                    release_error.set(Some(err.to_string()));
+                    action_error.set(Some(err.to_string()));
                 }
                 Err(err) => sidepane.show_toast.run((err.to_string(), true)),
             }
@@ -446,30 +549,430 @@ fn TaskClaimCard(
 
     view! {
         {move || {
-            if let Some(active) = claim.get() {
-                view! {
-                    <ActiveTaskClaimCard
-                        ctx=ctx
-                        active=active
-                        can_write=can_write
-                        releasing=releasing
-                        release_error=release_error
-                        on_release=on_release
-                    />
+            let state = view_state.get()?;
+            match state {
+                TaskAgentSessionState::RunningClaim { claim, checkout } => {
+                    let known_jump = claim
+                        .jump_target
+                        .clone()
+                        .filter(|target| !matches!(target, ClaimJumpTargetWire::Unknown));
+                    let open_label = format_open_claim_label(&claim);
+                    let owner_label = claim.owner_label.clone();
+                    let mode_label = claim.isolation_mode.display_label();
+                    let branch_label = checkout.as_ref().map(|co| co.branch.clone());
+                    let path_label = checkout
+                        .as_ref()
+                        .map(|co| co.path.clone())
+                        .or(claim.canonical_path);
+                    Some(
+                        view! {
+                            <section
+                                class="bs-rim-card px-3 py-2.5 flex flex-col gap-2"
+                                data-tone=RimTone::Running.as_data_tone()
+                                on:pointermove=move |event| crate::dom_events::update_rim_pointer(&event)
+                                aria-label="Agent session for task"
+                            >
+                                <div class="flex items-center justify-between gap-2 min-w-0">
+                                    <span class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-text-muted">
+                                        <IconBot class="!w-3.5 !h-3.5" />
+                                        <span>"Agent session for task"</span>
+                                    </span>
+                                    <span class="inline-flex items-center gap-1.5 h-5 px-2 rounded-full text-[11px] font-semibold bg-live-bg text-done">
+                                        <span class=DOT_LIVE aria-hidden="true"></span>
+                                        <span>"Live"</span>
+                                    </span>
+                                </div>
+                                <div class="flex items-center justify-between gap-2 min-w-0 flex-wrap">
+                                    {if let Some(target) = known_jump {
+                                        let open_title = open_label.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=format!("{BTN_PRIMARY} !min-h-7 !px-2.5 !text-[12.2px] !gap-1.5 max-w-full")
+                                                title=open_title
+                                                on:click=move |_| ctx.open_claim_session(target.clone())
+                                            >
+                                                <span class="truncate">{open_label}</span>
+                                                <IconArrowUpRight class="!w-3.5 !h-3.5 flex-none" />
+                                            </button>
+                                        }
+                                        .into_any()
+                                    } else {
+                                        view! {
+                                            <span class="text-[13px] font-semibold text-text-strong truncate">{owner_label}</span>
+                                        }
+                                        .into_any()
+                                    }}
+                                    <Show when=move || can_write.get()>
+                                        <button
+                                            type="button"
+                                            class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                            disabled=move || releasing.get()
+                                            on:click=move |_| on_release.run(())
+                                        >
+                                            <IconClose class="!w-3 !h-3" />
+                                            <span>{move || if releasing.get() { "Releasing…" } else { "Force release" }}</span>
+                                        </button>
+                                    </Show>
+                                </div>
+                                <div class="flex items-center gap-1.5 min-w-0 text-[11.8px] text-text-muted flex-wrap">
+                                    {if let Some(branch) = branch_label {
+                                        view! {
+                                            <span class="inline-flex items-center gap-1 font-mono text-text flex-none">
+                                                <IconGitBranch class="!w-3 !h-3 flex-none" />
+                                                <span>{branch}</span>
+                                            </span>
+                                        }
+                                        .into_any()
+                                    } else {
+                                        view! {
+                                            <span class="font-mono flex-none">{mode_label}</span>
+                                        }
+                                        .into_any()
+                                    }}
+                                    {path_label.map(|path| {
+                                        let path_title = path.clone();
+                                        view! {
+                                            <span class="text-text-faint flex-none" aria-hidden="true">"·"</span>
+                                            <span class="font-mono text-text-faint truncate min-w-0" title=path_title>
+                                                {path}
+                                            </span>
+                                        }
+                                    })}
+                                </div>
+                                {move || action_error.get().map(|msg| view! {
+                                    <p class="text-[12px] text-danger-text">{msg}</p>
+                                })}
+                            </section>
+                        }
+                        .into_any(),
+                    )
                 }
-                .into_any()
-            } else {
-                let sub_count = claimed_subtasks.get();
-                if sub_count > 0 {
-                    let noun = if sub_count == 1 { "sub-task" } else { "sub-tasks" };
-                    view! {
-                        <p class="text-[12px] text-text-muted">
-                            {format!("Claimed at sub-task level ({sub_count} active {noun}).")}
-                        </p>
+                TaskAgentSessionState::PreservedCheckout {
+                    checkout,
+                    dead_claim,
+                    can_resume,
+                    mutex_blockers,
+                } => {
+                    let blocked = !mutex_blockers.is_empty();
+                    let mutex_notice = blocked.then(|| format_mutex_blocked_notice(&mutex_blockers));
+                    let branch = checkout.branch.clone();
+                    let path = checkout.path.clone();
+                    let path_title = path.clone();
+                    let is_dirty = checkout.dirty;
+                    let has_dead_claim = dead_claim.is_some();
+                    let prior_label = dead_claim.as_ref().map(|c| c.owner_label.clone());
+                    let busy = move || starting.get() || pruning.get() || releasing.get();
+                    Some(
+                        view! {
+                            <section
+                                class="bs-rim-card px-3 py-2.5 flex flex-col gap-2"
+                                data-tone=RimTone::Warn.as_data_tone()
+                                on:pointermove=move |event| crate::dom_events::update_rim_pointer(&event)
+                                aria-label="Agent session for task"
+                            >
+                                <div class="flex items-center justify-between gap-2 min-w-0">
+                                    <span class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-text-muted">
+                                        <IconBot class="!w-3.5 !h-3.5" />
+                                        <span>"Agent session for task"</span>
+                                    </span>
+                                    <span class="inline-flex items-center gap-1.5 h-5 px-2 rounded-full text-[11px] font-semibold bg-warn-bg text-warn">
+                                        <span class=DOT_OFF aria-hidden="true"></span>
+                                        <span>"Stopped"</span>
+                                    </span>
+                                </div>
+                                {prior_label.map(|owner| view! {
+                                    <p class="text-[12px] text-text-muted">
+                                        {format!("Previous session ({owner}) stopped with checkout preserved.")}
+                                    </p>
+                                })}
+                                <div class="flex items-center gap-1.5 min-w-0 text-[11.8px] text-text-muted flex-wrap">
+                                    <span class="inline-flex items-center gap-1 font-mono text-text flex-none">
+                                        <IconGitBranch class="!w-3 !h-3 flex-none" />
+                                        <span>{branch}</span>
+                                    </span>
+                                    {is_dirty.then(|| view! {
+                                        <span class="text-warn font-medium flex-none">"· uncommitted changes"</span>
+                                    })}
+                                    <span class="text-text-faint flex-none" aria-hidden="true">"·"</span>
+                                    <span class="font-mono text-text-faint truncate min-w-0" title=path_title>
+                                        {path}
+                                    </span>
+                                </div>
+                                <div class="flex items-center gap-1.5 flex-wrap">
+                                    <Show when=move || can_resume && can_start_session.get()>
+                                        <button
+                                            type="button"
+                                            class=format!("{BTN_PRIMARY} !min-h-7 !px-2.5 !text-[12.2px] !gap-1.5")
+                                            disabled=move || blocked || busy()
+                                            on:click=move |_| on_start_or_resume.run(())
+                                        >
+                                            <Show
+                                                when=move || starting.get()
+                                                fallback=|| view! { <IconRotateCcw class="!w-3.5 !h-3.5 flex-none" /> }
+                                            >
+                                                <Spinner class="!w-3.5 !h-3.5 flex-none" />
+                                            </Show>
+                                            <span>{move || if starting.get() { "Resuming…" } else { "Take over & resume checkout" }}</span>
+                                        </button>
+                                    </Show>
+                                    <Show when=move || can_prune_checkout.get()>
+                                        <Show
+                                            when=move || prune_confirm_force.get()
+                                            fallback=move || view! {
+                                                <button
+                                                    type="button"
+                                                    class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                                    disabled=busy
+                                                    on:click=move |_| on_prune.run(false)
+                                                >
+                                                    <IconTrash class="!w-3 !h-3 flex-none" />
+                                                    <span>{move || if pruning.get() { "Pruning…" } else { "Prune checkout" }}</span>
+                                                </button>
+                                            }
+                                        >
+                                            <button
+                                                type="button"
+                                                class=format!("{BTN_DANGER} !min-h-7 !px-2.5 !text-[12px] !gap-1")
+                                                disabled=busy
+                                                on:click=move |_| on_prune.run(true)
+                                            >
+                                                <IconTrash class="!w-3 !h-3 flex-none" />
+                                                <span>{move || if pruning.get() { "Pruning…" } else { "Force prune checkout" }}</span>
+                                            </button>
+                                        </Show>
+                                    </Show>
+                                    <Show when=move || has_dead_claim && can_write.get()>
+                                        <button
+                                            type="button"
+                                            class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                            disabled=busy
+                                            on:click=move |_| on_release.run(())
+                                        >
+                                            <IconClose class="!w-3 !h-3" />
+                                            <span>{move || if releasing.get() { "Releasing…" } else { "Force release" }}</span>
+                                        </button>
+                                    </Show>
+                                </div>
+                                {mutex_notice.map(|notice| view! {
+                                    <p class="inline-flex items-start gap-1.5 text-[11.8px] text-warn">
+                                        <IconAlertCircle class="!w-3.5 !h-3.5 flex-none mt-0.5" />
+                                        <span>{notice}</span>
+                                    </p>
+                                })}
+                                {move || action_error.get().map(|msg| view! {
+                                    <p class="text-[12px] text-danger-text">{msg}</p>
+                                })}
+                            </section>
+                        }
+                        .into_any(),
+                    )
+                }
+                TaskAgentSessionState::ReadyToStart {
+                    dead_claim,
+                    mutex_blockers,
+                    claimed_subtasks,
+                } => {
+                    let blocked = !mutex_blockers.is_empty();
+                    let mutex_notice = blocked.then(|| format_mutex_blocked_notice(&mutex_blockers));
+                    let has_dead_claim = dead_claim.is_some();
+                    let dead_owner = dead_claim.as_ref().map(|c| c.owner_label.clone());
+                    let busy = move || starting.get() || releasing.get();
+                    Some(
+                        view! {
+                            <section
+                                class="bs-rim-card px-3 py-2.5 flex flex-col gap-2"
+                                data-tone=if has_dead_claim {
+                                    RimTone::Warn.as_data_tone()
+                                } else {
+                                    RimTone::Neutral.as_data_tone()
+                                }
+                                on:pointermove=move |event| crate::dom_events::update_rim_pointer(&event)
+                                aria-label="Agent session for task"
+                            >
+                                <div class="flex items-center justify-between gap-2 min-w-0">
+                                    <span class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-text-muted">
+                                        <IconBot class="!w-3.5 !h-3.5" />
+                                        <span>"Agent session for task"</span>
+                                    </span>
+                                    {dead_owner.map(|owner| view! {
+                                        <span class="inline-flex items-center gap-1.5 h-5 px-2 rounded-full text-[11px] font-semibold bg-warn-bg text-warn">
+                                            <span class=DOT_OFF aria-hidden="true"></span>
+                                            <span>{format!("{owner} stopped")}</span>
+                                        </span>
+                                    })}
+                                </div>
+                                <div class="flex items-center gap-2 flex-wrap">
+                                    <Show when=move || can_start_session.get()>
+                                        <button
+                                            type="button"
+                                            class=format!("{BTN_PRIMARY} !min-h-7 !px-2.5 !text-[12.2px] !gap-1.5")
+                                            disabled=move || blocked || busy()
+                                            on:click=move |_| on_start_or_resume.run(())
+                                        >
+                                            <Show
+                                                when=move || starting.get()
+                                                fallback=|| view! { <IconPlay class="!w-3.5 !h-3.5 flex-none" /> }
+                                            >
+                                                <Spinner class="!w-3.5 !h-3.5 flex-none" />
+                                            </Show>
+                                            <span>{move || if starting.get() { "Starting…" } else { "Start task" }}</span>
+                                        </button>
+                                    </Show>
+                                    <Show when=move || has_dead_claim && can_write.get()>
+                                        <button
+                                            type="button"
+                                            class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                            disabled=busy
+                                            on:click=move |_| on_release.run(())
+                                        >
+                                            <IconClose class="!w-3 !h-3" />
+                                            <span>{move || if releasing.get() { "Releasing…" } else { "Force release" }}</span>
+                                        </button>
+                                    </Show>
+                                </div>
+                                <p class="text-[11.8px] text-text-muted">
+                                    "Provisions an isolated task checkout and claims this task automatically."
+                                </p>
+                                {(claimed_subtasks > 0).then(|| {
+                                    let noun = if claimed_subtasks == 1 { "sub-task" } else { "sub-tasks" };
+                                    view! {
+                                        <p class="text-[11.8px] text-text-muted">
+                                            {format!("Claimed at sub-task level ({claimed_subtasks} active {noun}).")}
+                                        </p>
+                                    }
+                                })}
+                                {mutex_notice.map(|notice| view! {
+                                    <p class="inline-flex items-start gap-1.5 text-[11.8px] text-warn">
+                                        <IconAlertCircle class="!w-3.5 !h-3.5 flex-none mt-0.5" />
+                                        <span>{notice}</span>
+                                    </p>
+                                })}
+                                {move || action_error.get().map(|msg| view! {
+                                    <p class="text-[12px] text-danger-text">{msg}</p>
+                                })}
+                            </section>
+                        }
+                        .into_any(),
+                    )
+                }
+                TaskAgentSessionState::GitRequired {
+                    dead_claim,
+                    claimed_subtasks,
+                } => {
+                    let has_dead_claim = dead_claim.is_some();
+                    let dead_owner = dead_claim.map(|c| c.owner_label);
+                    Some(
+                        view! {
+                            <section
+                                class="bs-rim-card px-3 py-2.5 flex flex-col gap-1.5"
+                                data-tone=if has_dead_claim {
+                                    RimTone::Warn.as_data_tone()
+                                } else {
+                                    RimTone::Neutral.as_data_tone()
+                                }
+                                on:pointermove=move |event| crate::dom_events::update_rim_pointer(&event)
+                                aria-label="Agent session for task"
+                            >
+                                <div class="flex items-center justify-between gap-2 min-w-0">
+                                    <span class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-text-muted">
+                                        <IconBot class="!w-3.5 !h-3.5" />
+                                        <span>"Agent session for task"</span>
+                                    </span>
+                                    {dead_owner.map(|owner| view! {
+                                        <span class="inline-flex items-center gap-1.5 h-5 px-2 rounded-full text-[11px] font-semibold bg-warn-bg text-warn">
+                                            <span class=DOT_OFF aria-hidden="true"></span>
+                                            <span>{format!("{owner} stopped")}</span>
+                                        </span>
+                                    })}
+                                </div>
+                                <p class="text-[11.8px] text-text-muted">
+                                    "Initialize Git in this local folder to launch isolated task checkouts."
+                                </p>
+                                {has_dead_claim.then(|| view! {
+                                    <Show when=move || can_write.get()>
+                                        <div>
+                                            <button
+                                                type="button"
+                                                class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                                disabled=move || releasing.get()
+                                                on:click=move |_| on_release.run(())
+                                            >
+                                                <IconClose class="!w-3 !h-3" />
+                                                <span>{move || if releasing.get() { "Releasing…" } else { "Force release" }}</span>
+                                            </button>
+                                        </div>
+                                    </Show>
+                                })}
+                                {(claimed_subtasks > 0).then(|| {
+                                    let noun = if claimed_subtasks == 1 { "sub-task" } else { "sub-tasks" };
+                                    view! {
+                                        <p class="text-[11.8px] text-text-muted">
+                                            {format!("Claimed at sub-task level ({claimed_subtasks} active {noun}).")}
+                                        </p>
+                                    }
+                                })}
+                            </section>
+                        }
+                        .into_any(),
+                    )
+                }
+                TaskAgentSessionState::NotLaunchable {
+                    dead_claim,
+                    claimed_subtasks,
+                    ..
+                } => {
+                    if let Some(claim) = dead_claim {
+                        let owner_label = claim.owner_label;
+                        Some(
+                            view! {
+                                <section
+                                    class="bs-rim-card px-3 py-2.5 flex flex-col gap-2"
+                                    data-tone=RimTone::Warn.as_data_tone()
+                                    on:pointermove=move |event| crate::dom_events::update_rim_pointer(&event)
+                                    aria-label="Agent session for task"
+                                >
+                                    <div class="flex items-center justify-between gap-2 min-w-0">
+                                        <span class="inline-flex items-center gap-1.5 text-[12px] font-semibold text-text-muted">
+                                            <IconLock class="!w-3.5 !h-3.5" />
+                                            <span>"Agent session for task"</span>
+                                        </span>
+                                        <span class="inline-flex items-center gap-1.5 h-5 px-2 rounded-full text-[11px] font-semibold bg-warn-bg text-warn">
+                                            <span class=DOT_OFF aria-hidden="true"></span>
+                                            <span>"Stopped"</span>
+                                        </span>
+                                    </div>
+                                    <div class="flex items-center justify-between gap-2 min-w-0">
+                                        <span class="text-[12.5px] font-medium text-text-strong truncate">{owner_label}</span>
+                                        <Show when=move || can_write.get()>
+                                            <button
+                                                type="button"
+                                                class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                                disabled=move || releasing.get()
+                                                on:click=move |_| on_release.run(())
+                                            >
+                                                <IconClose class="!w-3 !h-3" />
+                                                <span>{move || if releasing.get() { "Releasing…" } else { "Force release" }}</span>
+                                            </button>
+                                        </Show>
+                                    </div>
+                                </section>
+                            }
+                            .into_any(),
+                        )
+                    } else if claimed_subtasks > 0 {
+                        let noun = if claimed_subtasks == 1 { "sub-task" } else { "sub-tasks" };
+                        Some(
+                            view! {
+                                <p class="text-[12px] text-text-muted">
+                                    {format!("Claimed at sub-task level ({claimed_subtasks} active {noun}).")}
+                                </p>
+                            }
+                            .into_any(),
+                        )
+                    } else {
+                        None
                     }
-                    .into_any()
-                } else {
-                    ().into_any()
                 }
             }
         }}
@@ -491,6 +994,12 @@ fn EditTaskFields(
     let can_write = can_static_project_memo(project_id.clone(), AccessCtx::can_project_board_write);
     let can_decide =
         can_static_project_memo(project_id.clone(), AccessCtx::can_project_board_decide);
+    let can_vm_use = can_static_project_memo(project_id.clone(), AccessCtx::can_project_vm_use);
+    let can_worktrees_write =
+        can_static_project_memo(project_id.clone(), AccessCtx::can_project_worktrees_write);
+    let can_start_session =
+        Memo::new(move |_| can_write.get() && can_vm_use.get() && can_worktrees_write.get());
+    let can_prune_checkout = Memo::new(move |_| can_write.get() && can_worktrees_write.get());
     let read_only = Signal::derive(move || !can_write.get());
 
     let patch = {
@@ -797,13 +1306,15 @@ fn EditTaskFields(
                     read_only=read_only
                 />
             </div>
-            <TaskClaimCard
+            <AgentSessionForTaskCard
                 sidepane=sidepane
                 ctx=ctx
                 project_id=project_id.clone()
                 task_id=id
                 task=task
                 can_write=can_write
+                can_start_session=can_start_session
+                can_prune_checkout=can_prune_checkout
             />
             <div class="flex flex-col gap-[20px]">
                 <TaskRequestSection ctx=ctx task_id=id now_secs=now_secs />
@@ -1026,8 +1537,138 @@ pub fn should_hydrate_board_field_draft(
 
 #[cfg(test)]
 mod tests {
-    use super::should_hydrate_board_field_draft;
+    use beamshift_contracts::{
+        ClaimIsolationModeWire, ClaimJumpTargetWire, ProjectSessionMutexDto,
+        ProjectSessionMutexModeWire, TaskCheckoutDto, TaskClaimDto, TaskRecord, TaskStatusWire,
+        TaskTrackWire, TaskTypeWire,
+    };
+
+    use super::{
+        TaskAgentSessionState, derive_task_agent_session_state, format_open_claim_label,
+        should_hydrate_board_field_draft,
+    };
     use crate::draft_sync::{BoardTaskDraftField, DraftSyncTarget};
+
+    fn sample_task(status: TaskStatusWire, track: TaskTrackWire) -> TaskRecord {
+        TaskRecord {
+            id: 42,
+            key: String::from("#42"),
+            project_id: String::from("p1"),
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Task"),
+            description: String::new(),
+            status,
+            stored_status: Some(status),
+            paused_by_parent: false,
+            track,
+            task_type: TaskTypeWire::Feature,
+            claim: None,
+            checkout: None,
+            created_at: 1,
+            updated_at: 1,
+            subtasks: Vec::new(),
+        }
+    }
+
+    fn sample_claim(owner_alive: bool, conv_id: i64) -> TaskClaimDto {
+        TaskClaimDto {
+            task_id: 42,
+            isolation_mode: ClaimIsolationModeWire::Worktree,
+            canonical_path: Some(String::from("/srv/wt/42")),
+            owner_subject: format!("coding_conversation:{conv_id}"),
+            owner_label: format!("Session #{conv_id}"),
+            jump_target: Some(ClaimJumpTargetWire::SessionChat {
+                conversation_id: conv_id,
+            }),
+            owner_alive,
+            claimed_at: 100,
+        }
+    }
+
+    fn sample_checkout(conv_id: Option<i64>, dirty: bool) -> TaskCheckoutDto {
+        TaskCheckoutDto {
+            task_id: 42,
+            worktree_id: String::from("wt-42"),
+            branch: String::from("task/42-demo"),
+            path: String::from("/srv/wt/42"),
+            conversation_id: conv_id,
+            exists: true,
+            dirty,
+        }
+    }
+
+    #[test]
+    fn agent_session_state_derives_start_open_resume_mutex_and_nongit() {
+        let idle = ProjectSessionMutexDto::default();
+        let manual_active = ProjectSessionMutexDto {
+            mode: ProjectSessionMutexModeWire::ManualActive,
+            blocking_labels: vec![String::from("Terminal #abcd")],
+        };
+
+        let ready_task = sample_task(TaskStatusWire::Ready, TaskTrackWire::Manual);
+        assert_eq!(
+            derive_task_agent_session_state(&ready_task, true, &idle),
+            TaskAgentSessionState::ReadyToStart {
+                dead_claim: None,
+                mutex_blockers: Vec::new(),
+                claimed_subtasks: 0,
+            }
+        );
+        assert_eq!(
+            derive_task_agent_session_state(&ready_task, true, &manual_active),
+            TaskAgentSessionState::ReadyToStart {
+                dead_claim: None,
+                mutex_blockers: vec![String::from("Terminal #abcd")],
+                claimed_subtasks: 0,
+            }
+        );
+        assert_eq!(
+            derive_task_agent_session_state(&ready_task, false, &idle),
+            TaskAgentSessionState::GitRequired {
+                dead_claim: None,
+                claimed_subtasks: 0,
+            }
+        );
+
+        let mut live_task = sample_task(TaskStatusWire::InProgress, TaskTrackWire::Manual);
+        let live_claim = sample_claim(true, 38);
+        live_task.claim = Some(live_claim.clone());
+        live_task.checkout = Some(sample_checkout(Some(38), false));
+        assert_eq!(format_open_claim_label(&live_claim), "Open Session #38");
+        assert!(matches!(
+            derive_task_agent_session_state(&live_task, true, &idle),
+            TaskAgentSessionState::RunningClaim { .. }
+        ));
+
+        let mut stopped_task = sample_task(TaskStatusWire::InProgress, TaskTrackWire::Manual);
+        stopped_task.claim = Some(sample_claim(false, 38));
+        stopped_task.checkout = Some(sample_checkout(Some(38), true));
+        assert!(matches!(
+            derive_task_agent_session_state(&stopped_task, true, &manual_active),
+            TaskAgentSessionState::PreservedCheckout {
+                can_resume: true,
+                ref mutex_blockers,
+                ..
+            } if mutex_blockers == &vec![String::from("Terminal #abcd")]
+        ));
+
+        let mut done_with_checkout = sample_task(TaskStatusWire::Done, TaskTrackWire::Manual);
+        done_with_checkout.checkout = Some(sample_checkout(Some(38), false));
+        assert!(matches!(
+            derive_task_agent_session_state(&done_with_checkout, true, &idle),
+            TaskAgentSessionState::PreservedCheckout {
+                can_resume: false,
+                ..
+            }
+        ));
+
+        let orchestrated = sample_task(TaskStatusWire::Ready, TaskTrackWire::Orchestrated);
+        assert!(matches!(
+            derive_task_agent_session_state(&orchestrated, true, &idle),
+            TaskAgentSessionState::NotLaunchable { .. }
+        ));
+    }
 
     #[test]
     fn board_task_inspector_hydration_never_overwrites_newer_server_description() {

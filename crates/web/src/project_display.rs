@@ -35,6 +35,10 @@ pub const fn is_managed_git(project: &ProjectRecord) -> bool {
     matches!(project.source_kind, ProjectSourceKindWire::ManagedGit)
 }
 
+pub const fn supports_managed_worktrees(project: &ProjectRecord) -> bool {
+    project.git_backed || is_managed_git(project)
+}
+
 pub fn is_non_shell_entrypoint(id: &str) -> bool {
     id != "shell"
 }

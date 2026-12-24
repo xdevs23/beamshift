@@ -755,6 +755,28 @@ mod tests {
                 }
                 Some(RpcResponse::OpenedTab(meta))
             }
+            Some(ClientHello::Rpc(RpcRequest::ListTabs { project_id })) => {
+                let tabs = live_tabs
+                    .lock()
+                    .ok()
+                    .map(|guard| {
+                        guard
+                            .values()
+                            .filter(|meta| {
+                                project_id.as_deref().is_none_or(|pid| {
+                                    matches!(
+                                        &meta.owner,
+                                        TabOwnerWire::Project { project_id: owner_pid }
+                                            if owner_pid == pid
+                                    )
+                                })
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(RpcResponse::Tabs(tabs))
+            }
             Some(ClientHello::Rpc(RpcRequest::GetTab { tab_id })) => {
                 let found = live_tabs
                     .lock()

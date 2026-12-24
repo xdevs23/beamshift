@@ -26,6 +26,7 @@ use crate::manager_vm::ManagedVmSnapshot;
 use crate::routes::ServerContext;
 use crate::scratch;
 use crate::scratch_cleanup::load_project_roots;
+use crate::task_sessions::resolve_project_conversation_task_links;
 use crate::vms;
 
 pub async fn list_headless_sessions(
@@ -194,6 +195,7 @@ impl<'a> ConversationMetadataLoader<'a> {
 struct HeadlessSessionCollector<'a> {
     metadata: ConversationMetadataLoader<'a>,
     vm_uptimes: HashMap<String, u64>,
+    task_links: HashMap<ProjectId, HashMap<ConversationId, (i64, String)>>,
 }
 
 impl<'a> HeadlessSessionCollector<'a> {
@@ -205,7 +207,26 @@ impl<'a> HeadlessSessionCollector<'a> {
         Self {
             metadata: ConversationMetadataLoader::new(store, manager_runner),
             vm_uptimes,
+            task_links: HashMap::new(),
         }
+    }
+
+    fn task_link_for(
+        &mut self,
+        project_id: Option<&ProjectId>,
+        conv_id: ConversationId,
+    ) -> Result<Option<(i64, String)>, ApiError> {
+        let Some(pid) = project_id else {
+            return Ok(None);
+        };
+        let project_links = match self.task_links.entry(pid.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(slot) => {
+                let loaded = resolve_project_conversation_task_links(self.metadata.store, pid)?;
+                slot.insert(loaded)
+            }
+        };
+        Ok(project_links.get(&conv_id).cloned())
     }
 
     fn build_summary(
@@ -229,6 +250,14 @@ impl<'a> HeadlessSessionCollector<'a> {
         } else {
             None
         };
+        let (task_id, task_key) = if conv.kind == ConversationKind::Coding {
+            match self.task_link_for(conv.project_id.as_ref(), conv.id)? {
+                Some((id, key)) => (Some(id), Some(key)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
 
         Ok(HeadlessSessionSummary {
             conversation_id: conv.id.as_i64(),
@@ -237,6 +266,8 @@ impl<'a> HeadlessSessionCollector<'a> {
             title: meta.title,
             harness: meta.harness,
             worktree_branch: meta.worktree_branch,
+            task_id,
+            task_key,
             status: meta.status,
             uptime_secs,
             updated_at: meta.updated_at,

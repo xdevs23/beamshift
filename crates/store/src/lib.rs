@@ -31,6 +31,7 @@ mod permission_cache;
 mod schedule;
 mod server_drafts;
 mod subagent;
+mod task_checkouts;
 mod task_claims;
 mod title_settings;
 mod turn_cursor;

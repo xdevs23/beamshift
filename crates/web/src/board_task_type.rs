@@ -261,6 +261,7 @@ mod tests {
             track: TaskTrackWire::Manual,
             task_type,
             claim: None,
+            checkout: None,
             created_at: id,
             updated_at: id,
             subtasks: Vec::new(),
@@ -362,6 +363,7 @@ mod tests {
             comments: Vec::new(),
             evidence: Vec::new(),
             requests: Vec::new(),
+            session_mutex: beamshift_contracts::ProjectSessionMutexDto::default(),
         };
 
         let layout = build_layout(

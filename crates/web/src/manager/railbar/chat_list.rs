@@ -10,7 +10,8 @@ use web_sys::{HtmlInputElement, KeyboardEvent, MouseEvent};
 
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{
-    IconAlertCircle, IconArrowUpRight, IconCheck, IconClose, IconPencil, IconRefreshCw, IconTrash,
+    IconAlertCircle, IconArrowUpRight, IconCheck, IconClose, IconColumns, IconPencil,
+    IconRefreshCw, IconTrash,
 };
 use crate::manager::railbar::delete_flow::RailbarDeleteController;
 use crate::manager::railbar::rename_flow::{
@@ -32,6 +33,7 @@ pub(super) struct ChatListActions {
     pub(super) on_rename: Callback<(i64, String)>,
     pub(super) on_transfer: Callback<i64>,
     pub(super) on_confirm_delete: Callback<i64>,
+    pub(super) on_open_board_task: Option<Callback<i64>>,
     pub(super) show_toast: Callback<(String, bool)>,
 }
 
@@ -254,6 +256,14 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                 .map(str::to_owned)
         })
     });
+    let task_link = Memo::new(move |_| {
+        current_entry.with(|entry| {
+            entry
+                .conversation
+                .task_id
+                .zip(entry.conversation.task_key.clone())
+        })
+    });
 
     let focus_confirm = Effect::new(move |_| {
         if is_confirming.get() && confirm_delete_ref.get().is_some() {
@@ -430,6 +440,45 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                 on:click=on_select_click
                             >
                                 <span class="flex items-center gap-1.5 min-w-0 w-full">
+                                    {move || {
+                                        task_link.get().map(|(tid, tkey)| {
+                                            let open_task = actions.on_open_board_task;
+                                            let badge_title = format!("Open task {tkey} on Board");
+                                            if let Some(cb) = open_task {
+                                                view! {
+                                                    <span
+                                                        role="link"
+                                                        tabindex="0"
+                                                        title=badge_title.clone()
+                                                        aria-label=badge_title
+                                                        class="inline-flex items-center gap-0.5 h-[18px] px-1.5 rounded-[5px] bg-active hover:bg-dock-key-hover shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[10.8px] font-semibold text-text-strong flex-none cursor-pointer"
+                                                        on:click=move |event: MouseEvent| {
+                                                            event.stop_propagation();
+                                                            cb.run(tid);
+                                                        }
+                                                        on:keydown=move |event: KeyboardEvent| {
+                                                            if event.key() == "Enter" || event.key() == " " {
+                                                                event.prevent_default();
+                                                                event.stop_propagation();
+                                                                cb.run(tid);
+                                                            }
+                                                        }
+                                                    >
+                                                        <IconColumns class="!w-2.5 !h-2.5 text-text-muted flex-none" />
+                                                        <span>{tkey}</span>
+                                                    </span>
+                                                }
+                                                .into_any()
+                                            } else {
+                                                view! {
+                                                    <span class="inline-flex items-center gap-0.5 h-[18px] px-1.5 rounded-[5px] bg-hover font-mono text-[10.8px] font-semibold text-text-muted flex-none">
+                                                        <span>{tkey}</span>
+                                                    </span>
+                                                }
+                                                .into_any()
+                                            }
+                                        })
+                                    }}
                                     <span class=name_cls>
                                         {move || {
                                             current_entry.with(|entry| {

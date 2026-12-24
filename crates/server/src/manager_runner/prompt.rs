@@ -261,8 +261,7 @@ pub(crate) fn resolve_project_git_dir(project: &Project) -> Option<PathBuf> {
     {
         return Some(managed.to_path_buf());
     }
-    let dot_git = Path::new(&project.root_path).join(".git");
-    dot_git.is_dir().then_some(dot_git)
+    crate::git_repos::resolve_project_git_repo(project)
 }
 
 pub(crate) fn resolve_project_dir(
@@ -340,6 +339,27 @@ fn resolve_coding_vm_launch_mode(
 ) -> Result<VmLaunchMode, ManagerRunnerError> {
     match project.source_kind {
         ProjectSourceKind::Local => {
+            if let Some(wt_id) = worktree_id {
+                let git_repo = crate::git_repos::resolve_project_git_repo(project)
+                    .filter(|path| path.is_dir())
+                    .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
+                let target = store
+                    .get_worktree(wt_id)
+                    .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
+                    .filter(|wt| {
+                        wt.project_id == project.id
+                            && !wt.path.trim().is_empty()
+                            && Path::new(&wt.path).is_dir()
+                    })
+                    .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
+                return Ok(VmLaunchMode::Coding {
+                    project_dir: ProjectMountDir::ManagedWorktree {
+                        worktree_id: target.id,
+                        path: PathBuf::from(target.path),
+                    },
+                    git_dir: Some(git_repo),
+                });
+            }
             let path = PathBuf::from(project.root_path.trim());
             if path.as_os_str().is_empty() || !path.is_dir() {
                 return Err(ManagerRunnerError::CodingProjectDirMissing { path });

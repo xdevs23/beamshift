@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{ManagerConversationDto, ProjectWorktreeRecord};
+use beamshift_contracts::{
+    ManagerConversationDto, ProjectSessionMutexDto, ProjectSessionMutexModeWire,
+    ProjectWorktreeRecord,
+};
 use leptos::prelude::*;
 
 use crate::client_state::SessionsMode;
 use crate::icons::{
-    IconCheck, IconChevronDown, IconGitBranch, IconMessageSquare, IconPlus, IconTerminal,
+    IconAlertCircle, IconCheck, IconChevronDown, IconGitBranch, IconMessageSquare, IconPlus,
+    IconTerminal,
 };
 use crate::manager::pickers::attach_window_escape;
 use crate::project_display::{default_project_worktree, worktree_branch_label};
@@ -30,17 +34,19 @@ impl WorktreeChoice {
     }
 
     #[must_use]
-    pub fn to_create_worktree_fields(
+    pub fn to_create_worktree_fields_for_project(
         &self,
-        managed_git: bool,
+        git_backed: bool,
+        is_local: bool,
         worktrees: &[ProjectWorktreeRecord],
     ) -> (Option<String>, Option<String>, bool) {
-        if !managed_git {
+        if !git_backed {
             return (None, None, false);
         }
         match self {
             Self::Existing(id) => (Some(id.clone()), None, false),
             Self::CreateNew { branch } => (None, branch.clone(), true),
+            Self::Default if is_local => (None, None, false),
             Self::Default => (
                 default_project_worktree(worktrees).map(|wt| wt.id.clone()),
                 None,
@@ -114,6 +120,126 @@ impl HeadlessChatLaunchCtx {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdhocProjectKind {
+    PlainLocal,
+    LocalGit,
+    ManagedGit,
+}
+
+impl AdhocProjectKind {
+    pub(crate) const fn from_flags(is_git_backed: bool, is_local_project: bool) -> Self {
+        match (is_git_backed, is_local_project) {
+            (true, true) => Self::LocalGit,
+            (true, false) => Self::ManagedGit,
+            (false, _) => Self::PlainLocal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdhocLaunchControlState {
+    Hidden,
+    Enabled,
+    Blocked,
+}
+
+impl AdhocLaunchControlState {
+    pub(crate) const fn is_visible(self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+
+    pub(crate) const fn is_blocked(self) -> bool {
+        matches!(self, Self::Blocked)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionsAdhocGating {
+    pub(crate) branch_checkout: AdhocLaunchControlState,
+    pub(crate) manual_checkout: AdhocLaunchControlState,
+    pub(crate) mutex_notice: Option<String>,
+}
+
+pub(crate) fn derive_sessions_adhoc_gating(
+    project_kind: AdhocProjectKind,
+    can_start_branch: bool,
+    can_start_manual: bool,
+    mutex: &ProjectSessionMutexDto,
+) -> SessionsAdhocGating {
+    let show_branch_checkout = matches!(
+        project_kind,
+        AdhocProjectKind::LocalGit | AdhocProjectKind::ManagedGit
+    ) && can_start_branch;
+    let show_manual_checkout = matches!(
+        project_kind,
+        AdhocProjectKind::PlainLocal | AdhocProjectKind::LocalGit
+    ) && can_start_manual;
+    let branch_blocked = mutex.mode == ProjectSessionMutexModeWire::ManualActive;
+    let manual_blocked = mutex.mode == ProjectSessionMutexModeWire::ManagedActive;
+
+    let branch_checkout = if !show_branch_checkout {
+        AdhocLaunchControlState::Hidden
+    } else if branch_blocked {
+        AdhocLaunchControlState::Blocked
+    } else {
+        AdhocLaunchControlState::Enabled
+    };
+    let manual_checkout = if !show_manual_checkout {
+        AdhocLaunchControlState::Hidden
+    } else if manual_blocked {
+        AdhocLaunchControlState::Blocked
+    } else {
+        AdhocLaunchControlState::Enabled
+    };
+
+    let mutex_notice = if branch_checkout.is_blocked() {
+        Some(if mutex.blocking_labels.is_empty() {
+            String::from("Branch checkouts locked while manual checkout is active.")
+        } else {
+            format!(
+                "Branch checkouts locked while manual checkout is active ({}).",
+                mutex.blocking_labels.join(", ")
+            )
+        })
+    } else if manual_checkout.is_blocked() {
+        Some(if mutex.blocking_labels.is_empty() {
+            String::from("Manual checkout locked while managed sessions are active.")
+        } else {
+            format!(
+                "Manual checkout locked while managed sessions are active ({}).",
+                mutex.blocking_labels.join(", ")
+            )
+        })
+    } else {
+        None
+    };
+
+    SessionsAdhocGating {
+        branch_checkout,
+        manual_checkout,
+        mutex_notice,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::manager) struct SessionAdhocLaunchCtx {
+    pub(in crate::manager) is_git_backed: Memo<bool>,
+    pub(in crate::manager) is_local_project: Memo<bool>,
+    pub(in crate::manager) can_start_branch: Memo<bool>,
+    pub(in crate::manager) can_start_manual: Memo<bool>,
+    pub(in crate::manager) session_mutex: RwSignal<ProjectSessionMutexDto>,
+    pub(in crate::manager) branch_picker_open: RwSignal<bool>,
+    pub(in crate::manager) branches: RwSignal<Vec<String>>,
+    pub(in crate::manager) branches_loading: RwSignal<bool>,
+    pub(in crate::manager) branches_error: RwSignal<Option<String>>,
+    pub(in crate::manager) launching_branch: RwSignal<Option<String>>,
+    pub(in crate::manager) on_toggle_branch_picker: Callback<()>,
+    pub(in crate::manager) on_start_branch: Callback<String>,
+    pub(in crate::manager) on_start_manual_checkout: Callback<()>,
+    pub(in crate::manager) on_open_board_task: Callback<i64>,
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::manager) struct CodingSessionControlsCtx {
     pub(in crate::manager) is_managed_git: Memo<bool>,
@@ -130,6 +256,171 @@ pub(in crate::manager) struct CodingSessionControlsCtx {
     pub(in crate::manager) on_create_worktree: Callback<Option<String>>,
     pub(in crate::manager) on_select_sessions_mode: Callback<SessionsMode>,
     pub(in crate::manager) on_before_open_worktree_menu: Callback<()>,
+    pub(in crate::manager) adhoc: StoredValue<SessionAdhocLaunchCtx>,
+}
+
+#[component]
+pub(in crate::manager) fn SessionAdhocLaunchControls(
+    ctx: StoredValue<SessionAdhocLaunchCtx>,
+) -> impl IntoView {
+    let adhoc = ctx.get_value();
+    let gating = Memo::new(move |_| {
+        let mutex = adhoc.session_mutex.get();
+        let kind =
+            AdhocProjectKind::from_flags(adhoc.is_git_backed.get(), adhoc.is_local_project.get());
+        derive_sessions_adhoc_gating(
+            kind,
+            adhoc.can_start_branch.get(),
+            adhoc.can_start_manual.get(),
+            &mutex,
+        )
+    });
+
+    let close_when_blocked = Effect::new(move |_| {
+        if gating.with(|g| g.branch_checkout.is_blocked())
+            && adhoc.branch_picker_open.get_untracked()
+        {
+            adhoc.branch_picker_open.set(false);
+        }
+    });
+    on_cleanup(move || close_when_blocked.stop());
+
+    let any_visible = Memo::new(move |_| {
+        gating.with(|g| g.branch_checkout.is_visible() || g.manual_checkout.is_visible())
+    });
+
+    view! {
+        <Show when=move || any_visible.get()>
+            <div class="flex flex-col gap-1.5" on:click=move |event| event.stop_propagation()>
+                <div class="flex items-center gap-1.5 relative">
+                    <Show when=move || gating.with(|g| g.branch_checkout.is_visible())>
+                        <button
+                            type="button"
+                            aria-haspopup="listbox"
+                            aria-expanded=move || if adhoc.branch_picker_open.get() { "true" } else { "false" }
+                            disabled=move || {
+                                gating.with(|g| g.branch_checkout.is_blocked())
+                                    || adhoc.launching_branch.with(Option::is_some)
+                            }
+                            title=move || {
+                                if gating.with(|g| g.branch_checkout.is_blocked()) {
+                                    gating
+                                        .with(|g| g.mutex_notice.clone())
+                                        .unwrap_or_else(|| String::from("Branch checkout locked"))
+                                } else {
+                                    String::from("Start an isolated session from a Git branch")
+                                }
+                            }
+                            class="flex-1 min-w-0 h-[30px] px-2 rounded-[8px] bg-transparent hover:enabled:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] inline-flex items-center justify-center gap-1.5 text-[11.8px] font-[540] text-text hover:enabled:text-text-strong transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-focus"
+                            on:click=move |_| adhoc.on_toggle_branch_picker.run(())
+                        >
+                            {move || if adhoc.launching_branch.with(Option::is_some) {
+                                view! { <Spinner class="!w-3 !h-3 flex-none" /> }.into_any()
+                            } else {
+                                view! { <IconGitBranch class="!w-3 h-3 flex-none" /> }.into_any()
+                            }}
+                            <span class="truncate">"Branch checkout"</span>
+                        </button>
+                    </Show>
+
+                    <Show when=move || gating.with(|g| g.manual_checkout.is_visible())>
+                        <button
+                            type="button"
+                            disabled=move || gating.with(|g| g.manual_checkout.is_blocked())
+                            title=move || {
+                                if gating.with(|g| g.manual_checkout.is_blocked()) {
+                                    gating
+                                        .with(|g| g.mutex_notice.clone())
+                                        .unwrap_or_else(|| String::from("Manual checkout locked"))
+                                } else {
+                                    String::from("Open a hand-operated terminal in the primary local checkout")
+                                }
+                            }
+                            class="flex-1 min-w-0 h-[30px] px-2 rounded-[8px] bg-transparent hover:enabled:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] inline-flex items-center justify-center gap-1.5 text-[11.8px] font-[540] text-text hover:enabled:text-text-strong transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-focus"
+                            on:click=move |_| adhoc.on_start_manual_checkout.run(())
+                        >
+                            <IconTerminal class="!w-3 !h-3 flex-none" />
+                            <span class="truncate">"Manual checkout"</span>
+                        </button>
+                    </Show>
+
+                    <Show when=move || adhoc.branch_picker_open.get()>
+                        <BranchCheckoutPickerSheet adhoc=adhoc />
+                    </Show>
+                </div>
+
+                {move || gating.with(|g| g.mutex_notice.clone()).map(|notice| view! {
+                    <p class="inline-flex items-start gap-1.5 px-1 text-[11.2px] leading-[1.35] text-warn">
+                        <IconAlertCircle class="!w-3 !h-3 flex-none mt-0.5" />
+                        <span>{notice}</span>
+                    </p>
+                })}
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn BranchCheckoutPickerSheet(adhoc: SessionAdhocLaunchCtx) -> impl IntoView {
+    view! {
+        <div
+            class=format!("{POP_SHEET} absolute left-0 right-0 top-[calc(100%+6px)] z-40 p-1.5 flex flex-col gap-1 max-h-[240px] overflow-y-auto")
+            role="listbox"
+            aria-label="Choose branch for checkout session"
+        >
+            <div class="px-2 py-1 text-[11px] font-semibold text-text-faint">
+                "Start isolated branch session"
+            </div>
+            <Show
+                when=move || !adhoc.branches_loading.get()
+                fallback=|| view! {
+                    <div class="px-2 py-2 text-[12px] text-text-muted">
+                        <span class="bs-shimmer-live">"Loading branches…"</span>
+                    </div>
+                }
+            >
+                {move || {
+                    if let Some(err) = adhoc.branches_error.get() {
+                        return view! {
+                            <p class="px-2 py-1.5 text-[11.8px] text-danger-text">{err}</p>
+                        }
+                        .into_any();
+                    }
+                    let list = adhoc.branches.get();
+                    if list.is_empty() {
+                        return view! {
+                            <p class="px-2 py-1.5 text-[11.8px] text-text-muted">
+                                "No local branches found."
+                            </p>
+                        }
+                        .into_any();
+                    }
+                    list.into_iter()
+                        .map(|branch| {
+                            let b_click = branch.clone();
+                            let b_match = branch.clone();
+                            view! {
+                                <button
+                                    type="button"
+                                    role="option"
+                                    disabled=move || adhoc.launching_branch.with(Option::is_some)
+                                    class="w-full min-h-[30px] px-2 rounded-[7px] flex items-center gap-2 text-left text-[12.2px] font-mono text-text-strong hover:bg-hover disabled:opacity-50 transition-colors cursor-pointer"
+                                    on:click=move |_| adhoc.on_start_branch.run(b_click.clone())
+                                >
+                                    <IconGitBranch class="!w-3 h-3 text-text-muted flex-none" />
+                                    <span class="truncate flex-1 min-w-0">{branch}</span>
+                                    {move || (adhoc.launching_branch.get().as_deref() == Some(b_match.as_str())).then(|| view! {
+                                        <Spinner class="!w-3 !h-3 flex-none" />
+                                    })}
+                                </button>
+                            }
+                        })
+                        .collect_view()
+                        .into_any()
+                }}
+            </Show>
+        </div>
+    }
 }
 
 #[component]
@@ -491,9 +782,91 @@ fn SessionWorktreePopover(
 
 #[cfg(test)]
 mod tests {
-    use beamshift_contracts::{ManagerConversationDto, ProjectWorktreeRecord};
+    use beamshift_contracts::{
+        ManagerConversationDto, ProjectSessionMutexDto, ProjectSessionMutexModeWire,
+        ProjectWorktreeRecord,
+    };
 
-    use super::{WorktreeChoice, resolve_worktree_badge};
+    use super::{
+        AdhocLaunchControlState, AdhocProjectKind, WorktreeChoice, derive_sessions_adhoc_gating,
+        resolve_worktree_badge,
+    };
+
+    #[test]
+    fn adhoc_sessions_gating_respects_mutex_and_project_kind() {
+        let idle = ProjectSessionMutexDto::default();
+        let managed_active = ProjectSessionMutexDto {
+            mode: ProjectSessionMutexModeWire::ManagedActive,
+            blocking_labels: vec![String::from("Session #38")],
+        };
+        let manual_active = ProjectSessionMutexDto {
+            mode: ProjectSessionMutexModeWire::ManualActive,
+            blocking_labels: vec![String::from("Terminal #abcd")],
+        };
+
+        let local_git_idle =
+            derive_sessions_adhoc_gating(AdhocProjectKind::LocalGit, true, true, &idle);
+        assert_eq!(
+            local_git_idle.branch_checkout,
+            AdhocLaunchControlState::Enabled
+        );
+        assert_eq!(
+            local_git_idle.manual_checkout,
+            AdhocLaunchControlState::Enabled
+        );
+        assert_eq!(local_git_idle.mutex_notice, None);
+
+        let local_git_managed =
+            derive_sessions_adhoc_gating(AdhocProjectKind::LocalGit, true, true, &managed_active);
+        assert_eq!(
+            local_git_managed.branch_checkout,
+            AdhocLaunchControlState::Enabled
+        );
+        assert_eq!(
+            local_git_managed.manual_checkout,
+            AdhocLaunchControlState::Blocked
+        );
+        assert!(
+            local_git_managed
+                .mutex_notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Session #38"))
+        );
+
+        let local_git_manual =
+            derive_sessions_adhoc_gating(AdhocProjectKind::LocalGit, true, true, &manual_active);
+        assert_eq!(
+            local_git_manual.branch_checkout,
+            AdhocLaunchControlState::Blocked
+        );
+        assert_eq!(
+            local_git_manual.manual_checkout,
+            AdhocLaunchControlState::Enabled
+        );
+        assert!(
+            local_git_manual
+                .mutex_notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Terminal #abcd"))
+        );
+
+        let managed_git =
+            derive_sessions_adhoc_gating(AdhocProjectKind::ManagedGit, true, true, &managed_active);
+        assert_eq!(
+            managed_git.branch_checkout,
+            AdhocLaunchControlState::Enabled
+        );
+        assert_eq!(managed_git.manual_checkout, AdhocLaunchControlState::Hidden);
+        assert_eq!(managed_git.mutex_notice, None);
+
+        let plain_local =
+            derive_sessions_adhoc_gating(AdhocProjectKind::PlainLocal, true, true, &idle);
+        assert_eq!(plain_local.branch_checkout, AdhocLaunchControlState::Hidden);
+        assert_eq!(
+            plain_local.manual_checkout,
+            AdhocLaunchControlState::Enabled
+        );
+    }
 
     fn sample_worktree(
         id: &str,
@@ -523,22 +896,23 @@ mod tests {
         let list = [primary, feature];
 
         assert_eq!(
-            WorktreeChoice::Default.to_create_worktree_fields(false, &list),
+            WorktreeChoice::Default.to_create_worktree_fields_for_project(false, true, &list),
             (None, None, false)
         );
         assert_eq!(
-            WorktreeChoice::Default.to_create_worktree_fields(true, &list),
+            WorktreeChoice::Default.to_create_worktree_fields_for_project(true, false, &list),
             (Some(String::from("wt-2")), None, false)
         );
         assert_eq!(
-            WorktreeChoice::Existing(String::from("wt-1")).to_create_worktree_fields(true, &list),
+            WorktreeChoice::Existing(String::from("wt-1"))
+                .to_create_worktree_fields_for_project(true, false, &list),
             (Some(String::from("wt-1")), None, false)
         );
         assert_eq!(
             WorktreeChoice::CreateNew {
                 branch: Some(String::from("feat/new"))
             }
-            .to_create_worktree_fields(true, &list),
+            .to_create_worktree_fields_for_project(true, false, &list),
             (None, Some(String::from("feat/new")), true)
         );
     }
@@ -574,6 +948,8 @@ mod tests {
             is_running: false,
             worktree_id: Some(String::from("wt-1")),
             worktree_branch: Some(String::from("main")),
+            task_id: None,
+            task_key: None,
             imported_origin: None,
         };
         let active_badge = resolve_worktree_badge(

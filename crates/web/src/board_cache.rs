@@ -3,7 +3,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use beamshift_contracts::{
-    BoardSnapshot, MilestoneLane, MilestoneRecord, StatusBuckets, TaskRecord, TaskStatusWire,
+    BoardSnapshot, MilestoneLane, MilestoneRecord, StatusBuckets, TaskCheckoutDto, TaskClaimDto,
+    TaskRecord, TaskStatusWire,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -72,6 +73,28 @@ impl BoardCache {
         self.boards.update(|map| {
             if let Some(snapshot) = map.get_mut(project_id) {
                 clear_task_claim_in_snapshot(snapshot, task_id);
+            }
+        });
+    }
+
+    pub fn clear_task_checkout(self, project_id: &str, task_id: i64) {
+        self.boards.update(|map| {
+            if let Some(snapshot) = map.get_mut(project_id) {
+                clear_task_checkout_in_snapshot(snapshot, task_id);
+            }
+        });
+    }
+
+    pub fn apply_task_session_started(
+        self,
+        project_id: &str,
+        task_id: i64,
+        claim: &TaskClaimDto,
+        checkout: &TaskCheckoutDto,
+    ) {
+        self.boards.update(|map| {
+            if let Some(snapshot) = map.get_mut(project_id) {
+                apply_task_session_in_snapshot(snapshot, task_id, claim, checkout);
             }
         });
     }
@@ -307,6 +330,79 @@ fn clear_claim_in_buckets(buckets: &mut StatusBuckets, task_id: i64) {
     }
 }
 
+fn clear_task_checkout_in_snapshot(snapshot: &mut BoardSnapshot, task_id: i64) {
+    for lane in &mut snapshot.milestones {
+        clear_checkout_in_buckets(&mut lane.buckets, task_id);
+    }
+    clear_checkout_in_buckets(&mut snapshot.unassigned, task_id);
+}
+
+fn clear_checkout_in_buckets(buckets: &mut StatusBuckets, task_id: i64) {
+    for list in [
+        &mut buckets.recorded,
+        &mut buckets.ready,
+        &mut buckets.in_progress,
+        &mut buckets.in_review,
+        &mut buckets.done,
+    ] {
+        for task in list {
+            if task.id == task_id {
+                task.checkout = None;
+            }
+            for subtask in &mut task.subtasks {
+                if subtask.id == task_id {
+                    subtask.checkout = None;
+                }
+            }
+        }
+    }
+}
+
+fn apply_task_session_in_snapshot(
+    snapshot: &mut BoardSnapshot,
+    task_id: i64,
+    claim: &TaskClaimDto,
+    checkout: &TaskCheckoutDto,
+) {
+    for lane in &mut snapshot.milestones {
+        if apply_task_session_in_buckets(&mut lane.buckets, task_id, claim, checkout) {
+            return;
+        }
+    }
+    let _found = apply_task_session_in_buckets(&mut snapshot.unassigned, task_id, claim, checkout);
+}
+
+fn apply_task_session_in_buckets(
+    buckets: &mut StatusBuckets,
+    task_id: i64,
+    claim: &TaskClaimDto,
+    checkout: &TaskCheckoutDto,
+) -> bool {
+    for list in [
+        &mut buckets.recorded,
+        &mut buckets.ready,
+        &mut buckets.in_progress,
+        &mut buckets.in_review,
+        &mut buckets.done,
+    ] {
+        for task in list {
+            if task.id == task_id {
+                task.claim = Some(claim.clone());
+                task.checkout = Some(checkout.clone());
+                return true;
+            }
+            for subtask in &mut task.subtasks {
+                if subtask.id == task_id {
+                    subtask.claim = Some(claim.clone());
+                    subtask.checkout = Some(checkout.clone());
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn retain_without_task(buckets: &mut StatusBuckets, task_id: i64) {
     for list in [
         &mut buckets.recorded,
@@ -386,6 +482,7 @@ mod tests {
             track: TaskTrackWire::Manual,
             task_type: TaskTypeWire::Todo,
             claim: None,
+            checkout: None,
             created_at: id,
             updated_at: id,
             subtasks: Vec::new(),
@@ -415,6 +512,7 @@ mod tests {
             comments: Vec::new(),
             evidence: Vec::new(),
             requests: Vec::new(),
+            session_mutex: beamshift_contracts::ProjectSessionMutexDto::default(),
         }
     }
 
@@ -436,6 +534,7 @@ mod tests {
             track: TaskTrackWire::Manual,
             task_type: TaskTypeWire::Todo,
             claim: None,
+            checkout: None,
             created_at: 10,
             updated_at: 10,
         });

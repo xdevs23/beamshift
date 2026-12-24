@@ -467,6 +467,7 @@ impl BoardStore for SqliteStore {
                     &deleted_ids,
                     now,
                 )?;
+                crate::task_checkouts::delete_task_checkouts_in_tx(tx, &deleted_ids)?;
                 Ok(Some((project_id, working)))
             },
             move |outcome| {

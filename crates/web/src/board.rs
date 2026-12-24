@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use beamshift_contracts::{BoardSnapshot, ClaimJumpTargetWire, ProjectRecord, TaskStatusWire};
+use beamshift_contracts::{
+    BoardSnapshot, ClaimJumpTargetWire, ProjectRecord, TaskCheckoutDto, TaskClaimDto,
+    TaskStatusWire,
+};
 use leptos::html;
 use leptos::prelude::*;
 use web_sys::{Element, KeyboardEvent};
@@ -77,6 +80,13 @@ fn build_board_context(
     let project_root = Memo::new(move |_| {
         active_project.with(|project| project.as_ref().map(|record| record.root_path.clone()))
     });
+    let project_git_backed = Memo::new(move |_| {
+        active_project.with(|project| {
+            project
+                .as_ref()
+                .is_some_and(crate::project_display::supports_managed_worktrees)
+        })
+    });
     let snapshot = Memo::new(move |_| {
         let wanted = project_id.get()?;
         board.get().filter(|snapshot| snapshot.project_id == wanted)
@@ -89,7 +99,26 @@ fn build_board_context(
             .filter(|(pid, _)| pid == &wanted)
             .map(|(_, id)| id)
     });
-    let callbacks = BoardCtxCallbacks {
+    let callbacks = build_board_callbacks(project_id, sidepane);
+    let ctx = BoardCtx::new(BoardCtxInit {
+        snapshot,
+        project_id,
+        project_root,
+        project_git_backed,
+        active_draft,
+        menu: RwSignal::new(BoardMenu::None),
+        type_filter: sidepane.active_type_filter,
+        show_toast,
+        callbacks,
+    });
+    (snapshot, ctx)
+}
+
+fn build_board_callbacks(
+    project_id: Memo<Option<String>>,
+    sidepane: SidepaneCtx,
+) -> BoardCtxCallbacks {
+    BoardCtxCallbacks {
         open_item: Callback::new(move |item: BoardItem| {
             if let Some(pid) = project_id.get_untracked() {
                 sidepane.open_item(&pid, item);
@@ -147,18 +176,16 @@ fn build_board_context(
                 sidepane.board_cache.clear_task_claim(&pid, task_id);
             }
         }),
-    };
-    let ctx = BoardCtx::new(BoardCtxInit {
-        snapshot,
-        project_id,
-        project_root,
-        active_draft,
-        menu: RwSignal::new(BoardMenu::None),
-        type_filter: sidepane.active_type_filter,
-        show_toast,
-        callbacks,
-    });
-    (snapshot, ctx)
+        apply_task_session_started: Callback::new(
+            move |(task_id, claim, checkout): (i64, TaskClaimDto, TaskCheckoutDto)| {
+                if let Some(pid) = project_id.get_untracked() {
+                    sidepane
+                        .board_cache
+                        .apply_task_session_started(&pid, task_id, &claim, &checkout);
+                }
+            },
+        ),
+    }
 }
 
 #[derive(Clone, Copy)]

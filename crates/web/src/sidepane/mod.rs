@@ -605,6 +605,14 @@ impl SidepaneCtx {
                     .map(|project| project.root_path.clone())
             })
         });
+        let pid_git = project_id.clone();
+        let project_git_backed = Memo::new(move |_| {
+            self.projects.with(|list| {
+                list.iter()
+                    .find(|project| project.id == pid_git)
+                    .is_some_and(crate::project_display::supports_managed_worktrees)
+            })
+        });
         let pid_draft = project_id.clone();
         let active_draft = Memo::new(move |_| {
             self.active_draft
@@ -612,7 +620,26 @@ impl SidepaneCtx {
                 .filter(|(pid, _)| pid == &pid_draft)
                 .map(|(_, id)| id)
         });
+        let callbacks = self.build_project_board_callbacks(project_id, close_target);
 
+        BoardCtx::new(BoardCtxInit {
+            snapshot,
+            project_id: project_id_memo,
+            project_root,
+            project_git_backed,
+            active_draft,
+            menu: self.menu,
+            type_filter: self.active_type_filter,
+            show_toast: self.show_toast,
+            callbacks,
+        })
+    }
+
+    fn build_project_board_callbacks(
+        self,
+        project_id: String,
+        close_target: Option<SidepaneTab>,
+    ) -> BoardCtxCallbacks {
         let pid_open = project_id.clone();
         let pid_open_explicit = project_id.clone();
         let pid_open_draft = project_id.clone();
@@ -620,9 +647,10 @@ impl SidepaneCtx {
         let pid_is_open = project_id.clone();
         let pid_live = project_id.clone();
         let pid_claim = project_id.clone();
-        let pid_clear_claim = project_id;
+        let pid_clear_claim = project_id.clone();
+        let pid_apply_session = project_id;
         let promote_target = close_target.clone();
-        let callbacks = BoardCtxCallbacks {
+        BoardCtxCallbacks {
             open_item: Callback::new(move |item: BoardItem| self.open_item(&pid_open, item)),
             open_item_explicit: Callback::new(move |item: BoardItem| {
                 self.open_item_explicit(&pid_open_explicit, item);
@@ -673,18 +701,15 @@ impl SidepaneCtx {
             clear_task_claim: Callback::new(move |task_id: i64| {
                 self.board_cache.clear_task_claim(&pid_clear_claim, task_id);
             }),
-        };
-
-        BoardCtx::new(BoardCtxInit {
-            snapshot,
-            project_id: project_id_memo,
-            project_root,
-            active_draft,
-            menu: self.menu,
-            type_filter: self.active_type_filter,
-            show_toast: self.show_toast,
-            callbacks,
-        })
+            apply_task_session_started: Callback::new(move |(task_id, claim, checkout)| {
+                self.board_cache.apply_task_session_started(
+                    &pid_apply_session,
+                    task_id,
+                    &claim,
+                    &checkout,
+                );
+            }),
+        }
     }
 
     fn sync_url_board_item_if_on_board(self) {

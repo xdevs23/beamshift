@@ -524,6 +524,7 @@ mod tests {
             root_path: format!("/srv/{id}"),
             source_kind: ProjectSourceKindWire::Local,
             remote_url: None,
+            git_backed: false,
             created_at: 0,
             updated_at: 0,
         }

@@ -102,7 +102,7 @@ use crate::manager::railbar::{
     RailbarTitleCtx, StageUtilityBar,
 };
 use crate::manager::schedules::SchedulesControlCtx;
-use crate::manager::session_controls::CodingSessionControlsCtx;
+use crate::manager::session_controls::{CodingSessionControlsCtx, SessionAdhocLaunchCtx};
 pub use crate::manager::session_controls::{
     HeadlessChatLaunchCtx, SessionsModeSwitcher, WorktreeChoice,
 };
@@ -296,11 +296,16 @@ struct ThreadSignals {
 pub struct CodingSessionViewProps {
     pub url_state: ReadSignal<UrlState>,
     pub is_managed_git: Memo<bool>,
+    pub is_local_project: Memo<bool>,
     pub worktrees: Memo<Vec<ProjectWorktreeRecord>>,
     pub sessions_mode: Memo<SessionsMode>,
     pub terminal_count: Memo<usize>,
+    pub tabs_rev: ReadSignal<u64>,
+    pub board_rev: ReadSignal<u64>,
     pub on_worktrees_changed: Callback<()>,
     pub on_select_sessions_mode: Callback<SessionsMode>,
+    pub on_open_board_task: Callback<(String, i64)>,
+    pub on_start_manual_checkout: Callback<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -990,10 +995,16 @@ impl ActionCtx {
             let resolved_worktree = Memo::new(move |_| {
                 active_wt.get().or_else(|| {
                     session_props.and_then(|sp| {
-                        let managed = sp.is_managed_git.get();
+                        let git_backed = sp.is_managed_git.get();
+                        let is_local = sp.is_local_project.get();
                         sp.worktrees.with(|list| {
-                            pending_wt
-                                .with(|choice| choice.to_create_worktree_fields(managed, list).0)
+                            pending_wt.with(|choice| {
+                                choice
+                                    .to_create_worktree_fields_for_project(
+                                        git_backed, is_local, list,
+                                    )
+                                    .0
+                            })
                         })
                     })
                 })
@@ -1066,6 +1077,41 @@ impl ActionCtx {
                 || ctx.composer.deleting_active.get()
                 || worktree_disabled_running.get()
         });
+        let (on_select_existing_worktree, on_create_worktree) =
+            self.build_worktree_switch_callbacks(sp);
+        let adhoc = self.build_adhoc_launch_ctx(sp);
+        let branch_picker_open = adhoc.branch_picker_open;
+
+        Some(CodingSessionControlsCtx {
+            is_managed_git: sp.is_managed_git,
+            worktrees: sp.worktrees,
+            active_conversation: self.thread.active_conversation,
+            pending_worktree: self.pending_worktree,
+            worktree_menu_open: self.worktree_menu_open,
+            updating_worktree: self.updating_worktree,
+            worktree_switch_disabled,
+            worktree_disabled_running,
+            sessions_mode: sp.sessions_mode,
+            terminal_count: sp.terminal_count,
+            on_select_existing_worktree,
+            on_create_worktree,
+            on_select_sessions_mode: sp.on_select_sessions_mode,
+            on_before_open_worktree_menu: Callback::new(move |()| {
+                branch_picker_open.set(false);
+                ctx.schedules_menu_open.set(false);
+                ctx.stop_vm_confirm_open.set(false);
+                ctx.composer.open_popover.set(ComposerPopover::None);
+                sp.on_worktrees_changed.run(());
+            }),
+            adhoc: StoredValue::new(adhoc),
+        })
+    }
+
+    fn build_worktree_switch_callbacks(
+        &self,
+        sp: CodingSessionViewProps,
+    ) -> (Callback<String>, Callback<Option<String>>) {
+        let ctx = *self;
         let on_select_existing_worktree = Callback::new(move |wt_id: String| {
             let pid = ctx.thread.project_id.get_untracked();
             if pid.is_empty()
@@ -1125,26 +1171,204 @@ impl ActionCtx {
             }
         });
 
-        Some(CodingSessionControlsCtx {
-            is_managed_git: sp.is_managed_git,
-            worktrees: sp.worktrees,
-            active_conversation: self.thread.active_conversation,
-            pending_worktree: self.pending_worktree,
-            worktree_menu_open: self.worktree_menu_open,
-            updating_worktree: self.updating_worktree,
-            worktree_switch_disabled,
-            worktree_disabled_running,
-            sessions_mode: sp.sessions_mode,
-            terminal_count: sp.terminal_count,
-            on_select_existing_worktree,
-            on_create_worktree,
-            on_select_sessions_mode: sp.on_select_sessions_mode,
-            on_before_open_worktree_menu: Callback::new(move |()| {
-                ctx.schedules_menu_open.set(false);
-                ctx.stop_vm_confirm_open.set(false);
-                ctx.composer.open_popover.set(ComposerPopover::None);
-                sp.on_worktrees_changed.run(());
-            }),
+        (on_select_existing_worktree, on_create_worktree)
+    }
+
+    fn build_adhoc_launch_ctx(&self, sp: CodingSessionViewProps) -> SessionAdhocLaunchCtx {
+        let ctx = *self;
+        let access = use_context::<crate::access::AccessCtx>();
+        let can_start_branch = Memo::new(move |_| {
+            let pid = ctx.thread.project_id.get();
+            !pid.is_empty()
+                && access.is_some_and(|a| {
+                    a.can_project_vm_use(&pid) && a.can_project_worktrees_write(&pid)
+                })
+        });
+        let can_start_manual = Memo::new(move |_| {
+            let pid = ctx.thread.project_id.get();
+            !pid.is_empty()
+                && access
+                    .is_some_and(|a| a.can_project_vm_use(&pid) || a.can_project_shell_local(&pid))
+        });
+        let session_mutex = RwSignal::new(beamshift_contracts::ProjectSessionMutexDto::default());
+        let branch_picker_open = RwSignal::new(false);
+        let branches = RwSignal::new(Vec::<String>::new());
+        let branches_loading = RwSignal::new(false);
+        let branches_error = RwSignal::new(None::<String>);
+        let launching_branch = RwSignal::new(None::<String>);
+
+        self.attach_adhoc_mutex_effects(sp, session_mutex, branch_picker_open);
+        let on_toggle_branch_picker = self.build_toggle_branch_picker_cb(
+            session_mutex,
+            branch_picker_open,
+            branches,
+            branches_loading,
+            branches_error,
+        );
+        let on_start_branch = self.build_start_branch_cb(sp, branch_picker_open, launching_branch);
+        let on_start_manual_checkout = Callback::new(move |()| {
+            let pid = ctx.thread.project_id.get_untracked();
+            if !pid.is_empty() {
+                branch_picker_open.set(false);
+                sp.on_start_manual_checkout.run(pid);
+            }
+        });
+        let on_open_board_task = Callback::new(move |task_id: i64| {
+            let pid = ctx.thread.project_id.get_untracked();
+            if !pid.is_empty() {
+                sp.on_open_board_task.run((pid, task_id));
+            }
+        });
+
+        SessionAdhocLaunchCtx {
+            is_git_backed: sp.is_managed_git,
+            is_local_project: sp.is_local_project,
+            can_start_branch,
+            can_start_manual,
+            session_mutex,
+            branch_picker_open,
+            branches,
+            branches_loading,
+            branches_error,
+            launching_branch,
+            on_toggle_branch_picker,
+            on_start_branch,
+            on_start_manual_checkout,
+            on_open_board_task,
+        }
+    }
+
+    fn attach_adhoc_mutex_effects(
+        &self,
+        sp: CodingSessionViewProps,
+        session_mutex: RwSignal<beamshift_contracts::ProjectSessionMutexDto>,
+        branch_picker_open: RwSignal<bool>,
+    ) {
+        let ctx = *self;
+        let mutex_seq = StoredValue::new(0_u64);
+        let refresh_mutex_effect = Effect::new(move |_| {
+            let pid = ctx.thread.project_id.get();
+            sp.tabs_rev.track();
+            sp.board_rev.track();
+            ctx.thread.conversations.track();
+            ctx.thread.active_working.track();
+            if pid.is_empty() {
+                session_mutex.set(beamshift_contracts::ProjectSessionMutexDto::default());
+                return;
+            }
+            let next_seq = mutex_seq.get_value().wrapping_add(1);
+            mutex_seq.set_value(next_seq);
+            spawn_local(async move {
+                if let Ok(dto) = api::fetch_project_session_mutex(&pid).await
+                    && !session_mutex.is_disposed()
+                    && mutex_seq.try_get_value() == Some(next_seq)
+                {
+                    session_mutex.set(dto);
+                }
+            });
+        });
+        on_cleanup(move || refresh_mutex_effect.stop());
+
+        let close_branch_on_project = Effect::new(move |_| {
+            ctx.thread.project_id.track();
+            branch_picker_open.set(false);
+        });
+        on_cleanup(move || close_branch_on_project.stop());
+    }
+
+    fn build_toggle_branch_picker_cb(
+        &self,
+        session_mutex: RwSignal<beamshift_contracts::ProjectSessionMutexDto>,
+        branch_picker_open: RwSignal<bool>,
+        branches: RwSignal<Vec<String>>,
+        branches_loading: RwSignal<bool>,
+        branches_error: RwSignal<Option<String>>,
+    ) -> Callback<()> {
+        let ctx = *self;
+        Callback::new(move |()| {
+            let will_open = !branch_picker_open.get_untracked();
+            branch_picker_open.set(will_open);
+            if !will_open {
+                return;
+            }
+            ctx.worktree_menu_open.set(false);
+            ctx.schedules_menu_open.set(false);
+            ctx.stop_vm_confirm_open.set(false);
+            let pid = ctx.thread.project_id.get_untracked();
+            if pid.is_empty() {
+                return;
+            }
+            branches_loading.set(true);
+            branches_error.set(None);
+            spawn_local(async move {
+                let branches_res = api::fetch_project_branches(&pid).await;
+                let mutex_res = api::fetch_project_session_mutex(&pid).await;
+                if let Ok(dto) = mutex_res
+                    && !session_mutex.is_disposed()
+                {
+                    session_mutex.set(dto);
+                }
+                if branches_loading.is_disposed() {
+                    return;
+                }
+                branches_loading.set(false);
+                match branches_res {
+                    Ok(resp) => {
+                        branches.set(resp.branches);
+                    }
+                    Err(err) => {
+                        branches_error.set(Some(err.to_string()));
+                    }
+                }
+            });
+        })
+    }
+
+    fn build_start_branch_cb(
+        &self,
+        sp: CodingSessionViewProps,
+        branch_picker_open: RwSignal<bool>,
+        launching_branch: RwSignal<Option<String>>,
+    ) -> Callback<String> {
+        let ctx = *self;
+        Callback::new(move |branch: String| {
+            if launching_branch.with_untracked(Option::is_some) {
+                return;
+            }
+            let pid = ctx.thread.project_id.get_untracked();
+            if pid.is_empty() {
+                return;
+            }
+            launching_branch.set(Some(branch.clone()));
+            spawn_local(async move {
+                let req = beamshift_contracts::StartBranchSessionRequest {
+                    branch: Some(branch.clone()),
+                    harness: None,
+                    model: None,
+                    reasoning_effort: None,
+                };
+                match api::start_branch_session(&pid, &req).await {
+                    Ok(resp) => {
+                        let conv_id = resp.conversation.id;
+                        if !launching_branch.is_disposed() {
+                            launching_branch.set(None);
+                            branch_picker_open.set(false);
+                        }
+                        sp.on_worktrees_changed.run(());
+                        ctx.set_local_refresh
+                            .update(|rev| *rev = rev.wrapping_add(1));
+                        ctx.show_toast
+                            .run((format!("Started Session #{conv_id} on {branch}"), false));
+                        ctx.build_select_conversation_callback().run(conv_id);
+                    }
+                    Err(err) => {
+                        if !launching_branch.is_disposed() {
+                            launching_branch.set(None);
+                        }
+                        ctx.show_toast.run((err.to_string(), true));
+                    }
+                }
+            });
         })
     }
 
@@ -5083,10 +5307,13 @@ fn build_create_conversation_selection(
     let effort = ctx.model.effort.try_get_untracked()?;
     let (worktree_id, branch, create_worktree) = match (ctx.role, ctx.session_props) {
         (ChatSurfaceRole::CodingSession, Some(sp)) => {
-            let managed = sp.is_managed_git.try_get_untracked().unwrap_or(false);
+            let git_backed = sp.is_managed_git.try_get_untracked().unwrap_or(false);
+            let is_local = sp.is_local_project.try_get_untracked().unwrap_or(false);
             let choice = ctx.pending_worktree.try_get_untracked().unwrap_or_default();
             sp.worktrees
-                .try_with_untracked(|list| choice.to_create_worktree_fields(managed, list))
+                .try_with_untracked(|list| {
+                    choice.to_create_worktree_fields_for_project(git_backed, is_local, list)
+                })
                 .unwrap_or((None, None, false))
         }
         _ => (None, None, false),
@@ -5817,11 +6044,14 @@ fn capture_session_worktree_fields(
         return None;
     }
     let sp = ctx.session_props?;
-    let managed = sp.is_managed_git.try_get_untracked().unwrap_or(false);
+    let git_backed = sp.is_managed_git.try_get_untracked().unwrap_or(false);
+    let is_local = sp.is_local_project.try_get_untracked().unwrap_or(false);
     let choice = ctx.pending_worktree.try_get_untracked().unwrap_or_default();
     let (worktree_id, branch, create_worktree) = sp
         .worktrees
-        .try_with_untracked(|list| choice.to_create_worktree_fields(managed, list))
+        .try_with_untracked(|list| {
+            choice.to_create_worktree_fields_for_project(git_backed, is_local, list)
+        })
         .unwrap_or((None, None, false));
     Some(SessionWorktreeCreateArgs {
         choice,
@@ -7499,6 +7729,8 @@ mod tests {
             is_running: false,
             worktree_id: None,
             worktree_branch: None,
+            task_id: None,
+            task_key: None,
             imported_origin: None,
         }
     }

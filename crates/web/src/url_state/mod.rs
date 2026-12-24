@@ -869,6 +869,23 @@ impl UrlState {
         };
     }
 
+    pub fn open_project_board_item(&mut self, project_id: String, item: BoardItem) {
+        let same_project = self.project_id() == Some(project_id.as_str());
+        let same_stage = same_project && self.stage() == Stage::Board;
+        if !same_project {
+            self.clear_project_scoped_overlays();
+        } else if !same_stage {
+            self.clear_stage_scoped_overlays();
+        }
+        self.target = WorkspaceTarget::Project {
+            id: project_id,
+            stage: Stage::Board,
+            manager_chat: ChatRouteTarget::Latest,
+            sessions_view: SessionsView::default(),
+            board_item: Some(item),
+        };
+    }
+
     pub fn open_project_terminal(&mut self, project_id: String, tab: Option<String>) {
         let same_project = self.project_id() == Some(project_id.as_str());
         let same_sessions_stage = same_project && self.stage() == Stage::Sessions;

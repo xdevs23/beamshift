@@ -309,6 +309,7 @@ mod tests {
                 root_path: String::from("/work/alpha"),
                 source_kind: ProjectSourceKindWire::Local,
                 remote_url: None,
+                git_backed: false,
                 created_at: 1,
                 updated_at: 1,
             }),

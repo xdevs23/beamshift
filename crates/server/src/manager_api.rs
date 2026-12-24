@@ -43,6 +43,8 @@ use beamshift_core::project::{Project, ProjectId, ProjectSourceKind, ProjectStor
 use beamshift_core::server_draft::{
     ClearServerDraftOutcome, DraftKey, DraftScopeKind, ServerDraftStore, is_valid_draft_target_id,
 };
+use beamshift_core::session_mutex::SessionLaunchKind;
+use beamshift_core::task_checkout::TaskCheckoutStore;
 use beamshift_core::worktree::{WorktreeId, WorktreeStore};
 use beamshift_harness::{COMPACT_COMMAND_NAME, HarnessAuthCheckTarget, normalize_slash_commands};
 use beamshift_ledger::agency::ratchet::{CursorPosition, evaluate as evaluate_ratchet};
@@ -65,6 +67,7 @@ use crate::agentd_bridge::AgentdBroker;
 use crate::api::{ApiError, require_worktree_write_if_creating};
 use crate::auth::AuthenticatedSession;
 use crate::bus::ChangeHub;
+use crate::git_repos;
 use crate::harness_auth::{
     HarnessAuthCheckOutcome, auth_required_message, check_harness_auth, resolve_model_provider,
 };
@@ -94,8 +97,10 @@ use crate::manager_runner::{
 use crate::manager_vm::{CatalogRefreshError, ConversationDirScope, ManagerVmPool};
 use crate::routes::ServerContext;
 use crate::scratch;
+use crate::session_mutex;
 use crate::staged_attachment_store::StagedAttachmentOwner;
 use crate::subagent_api::load_conversation_subagent_dtos;
+use crate::task_sessions;
 use crate::worktrees_api;
 
 const MAX_QUEUED_MESSAGES: usize = 20;
@@ -1005,6 +1010,12 @@ fn build_project_conversation_dtos_from_list(
         } else {
             HashMap::new()
         };
+    let task_links = if query.kind == ConversationKind::Coding {
+        task_sessions::resolve_project_conversation_task_links(store, project_id)
+            .map_err(ManagerApiError::Worktree)?
+    } else {
+        HashMap::new()
+    };
     let imported_origins = load_imported_origins_map(store, harnesses, project_id, query.kind)?;
     let mut active_dto = None;
     let mut dtos = Vec::with_capacity(conversations.len());
@@ -1023,13 +1034,18 @@ fn build_project_conversation_dtos_from_list(
             .cloned()
             .flatten();
         let imported_origin = imported_origins.get(&conv.id).cloned();
-        let dto = conversation_to_dto_full(
+        let task_link = task_links.get(&conv.id).cloned();
+        let mut dto = conversation_to_dto_full(
             conv,
             summary,
             conv_running,
             worktree_branch,
             imported_origin,
         );
+        if let Some((task_id, task_key)) = task_link {
+            dto.task_id = Some(task_id);
+            dto.task_key = Some(task_key);
+        }
         if is_active {
             active_dto = Some(dto.clone());
         }
@@ -1317,33 +1333,87 @@ async fn resolve_session_create_worktree(
     create_worktree: bool,
     lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<Option<worktrees_api::SessionWorktree>, ManagerApiError> {
+    let has_wt_opt = worktree_id
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || branch
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        || create_worktree;
+
     match project.source_kind {
-        ProjectSourceKind::ManagedGit => worktrees_api::resolve_or_create_for_session(
-            context,
-            project,
-            worktree_id,
-            branch,
-            create_worktree,
-            lifecycle_guard,
-        )
-        .await
-        .map(Some)
-        .map_err(ManagerApiError::Worktree),
-        ProjectSourceKind::Local => {
-            let has_wt_opt = worktree_id
-                .as_deref()
-                .is_some_and(|value| !value.trim().is_empty())
+        ProjectSourceKind::ManagedGit => {
+            let targets_isolated = create_worktree
                 || branch
                     .as_deref()
                     .is_some_and(|value| !value.trim().is_empty())
-                || create_worktree;
-            if has_wt_opt {
+                || match worktree_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    Some(raw_wt_id) => {
+                        let wt_id = WorktreeId::new(raw_wt_id);
+                        run_storage(&context.store, move |store| {
+                            store
+                                .get_worktree(&wt_id)
+                                .map_err(|err| ManagerApiError::from_store(&err))
+                        })
+                        .await?
+                        .is_some_and(|wt| !wt.is_primary)
+                    }
+                    None => false,
+                };
+            if targets_isolated {
+                session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
+                    .await
+                    .map_err(ManagerApiError::Worktree)?;
+            }
+            worktrees_api::resolve_or_create_for_session(
+                context,
+                project,
+                worktree_id,
+                branch,
+                create_worktree,
+                lifecycle_guard,
+            )
+            .await
+            .map(Some)
+            .map_err(ManagerApiError::Worktree)
+        }
+        ProjectSourceKind::Local => {
+            if !has_wt_opt {
+                session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Manual)
+                    .await
+                    .map_err(ManagerApiError::Worktree)?;
+                return Ok(None);
+            }
+            let project_for_git = project.clone();
+            let git_backed = task::spawn_blocking(move || {
+                git_repos::resolve_project_git_repo(&project_for_git).is_some()
+            })
+            .await
+            .map_err(|_| ManagerApiError::Storage)?;
+            if !git_backed {
                 return Err(ManagerApiError::Worktree(ApiError::bad_request(
                     "worktrees_not_supported",
-                    "Worktrees are only supported on managed Git projects.",
+                    "Worktrees require a Git-backed project.",
                 )));
             }
-            Ok(None)
+            session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
+                .await
+                .map_err(ManagerApiError::Worktree)?;
+            worktrees_api::resolve_or_create_for_session(
+                context,
+                project,
+                worktree_id,
+                branch,
+                create_worktree,
+                lifecycle_guard,
+            )
+            .await
+            .map(Some)
+            .map_err(ManagerApiError::Worktree)
         }
     }
 }
@@ -1753,6 +1823,9 @@ async fn send_message_for_kind(
     )
     .await?;
 
+    let coding_lifecycle_guard =
+        lock_and_enforce_coding_mutex(&context, kind, project_id.as_ref(), conversation_id).await?;
+
     let harnesses = Arc::clone(&context.harnesses);
     let manager_attachments = Arc::clone(&context.manager_attachments);
     let manager_vms = Arc::clone(&context.manager_vms);
@@ -1805,8 +1878,51 @@ async fn send_message_for_kind(
         verified_auth,
     )
     .await;
+    drop(coding_lifecycle_guard);
 
     Ok((StatusCode::CREATED, Json(response)))
+}
+
+async fn lock_and_enforce_coding_mutex<'a>(
+    context: &'a ServerContext,
+    kind: ConversationKind,
+    project_id: Option<&ProjectId>,
+    conversation_id: Option<i64>,
+) -> Result<Option<tokio::sync::MutexGuard<'a, ()>>, ManagerApiError> {
+    if kind != ConversationKind::Coding {
+        return Ok(None);
+    }
+    let guard = context.project_lifecycle_lock.lock().await;
+    if let Some(pid) = project_id {
+        enforce_coding_conversation_mutex_for_target(context, pid, conversation_id).await?;
+    }
+    Ok(Some(guard))
+}
+
+async fn enforce_coding_conversation_mutex_for_target(
+    context: &ServerContext,
+    project_id: &ProjectId,
+    conversation_id: Option<i64>,
+) -> Result<(), ManagerApiError> {
+    let worktree_id = match conversation_id {
+        Some(raw_cid) => {
+            let pid_lookup = project_id.clone();
+            let cid = ConversationId::new(raw_cid);
+            let conv = run_storage(&context.store, move |store| {
+                load_project_conversation_by_kind(store, &pid_lookup, ConversationKind::Coding, cid)
+            })
+            .await?;
+            conv.worktree_id
+        }
+        None => None,
+    };
+    session_mutex::enforce_coding_conversation_mutex_by_id(
+        context,
+        project_id,
+        worktree_id.as_ref(),
+    )
+    .await
+    .map_err(ManagerApiError::Worktree)
 }
 
 async fn record_auth_binding_and_wake(
@@ -2141,6 +2257,9 @@ async fn send_command_for_kind(
     )
     .await?;
 
+    let coding_lifecycle_guard =
+        lock_and_enforce_coding_mutex(&context, kind, project_id.as_ref(), conversation_id).await?;
+
     let harnesses = Arc::clone(&context.harnesses);
     let manager_runner = Arc::clone(&context.manager_runner);
     let agentd = Arc::clone(&context.agentd);
@@ -2184,6 +2303,7 @@ async fn send_command_for_kind(
         .bus
         .push(ChangeSignal::scoped(ChangeTopic::Ledger, bus_scope));
     context.manager_runner.wake(conv_id);
+    drop(coding_lifecycle_guard);
 
     let status = if created_conversation {
         StatusCode::CREATED
@@ -3214,40 +3334,17 @@ pub async fn update_session_worktree(
     let conv_id = ConversationId::new(raw_conv_id);
     let lifecycle_guard = context.project_lifecycle_lock.lock().await;
     let project = load_project_or_not_found(&context.store, project_id.clone()).await?;
-
-    if project.source_kind != ProjectSourceKind::ManagedGit {
-        return Err(ManagerApiError::Worktree(ApiError::bad_request(
-            "worktrees_not_supported",
-            "Worktrees are only supported on managed Git projects.",
-        )));
-    }
+    ensure_project_git_backed(&project).await?;
 
     let conversation = context
         .manager_runner
         .with_conversation_stop_lock(conv_id, || async {
-            let pid_check = project_id.clone();
-            let (existing_conv, has_streaming_tails) = run_storage(&context.store, move |store| {
-                let conv = load_project_conversation_by_kind(
-                    store,
-                    &pid_check,
-                    ConversationKind::Coding,
-                    conv_id,
-                )?;
-                let has_streaming_tails = !store
-                    .list_streaming_tails(conv_id)
-                    .map_err(|err| ManagerApiError::from_store(&err))?
-                    .is_empty();
-                Ok((conv, has_streaming_tails))
-            })
-            .await?;
-            if has_streaming_tails
-                || context.manager_runner.is_turn_running(conv_id)
-                || context.manager_runner.has_background_work(conv_id)
-            {
-                return Err(ManagerApiError::TurnAlreadyRunning {
-                    id: conv_id.as_i64(),
-                });
-            }
+            let existing_conv =
+                load_switchable_coding_conversation(&context, &project_id, conv_id).await?;
+
+            session_mutex::enforce_session_mutex(&context, &project, SessionLaunchKind::Managed)
+                .await
+                .map_err(ManagerApiError::Worktree)?;
 
             let session_wt = worktrees_api::resolve_or_create_for_session(
                 &context,
@@ -3301,6 +3398,63 @@ pub async fn update_session_worktree(
         .bus
         .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
     Ok(Json(UpdateSessionWorktreeResponse { conversation }))
+}
+
+async fn ensure_project_git_backed(project: &Project) -> Result<(), ManagerApiError> {
+    let project_for_git = project.clone();
+    let git_backed = task::spawn_blocking(move || {
+        git_repos::resolve_project_git_repo(&project_for_git).is_some()
+    })
+    .await
+    .map_err(|_| ManagerApiError::Storage)?;
+    if !git_backed {
+        return Err(ManagerApiError::Worktree(ApiError::bad_request(
+            "worktrees_not_supported",
+            "Worktrees require a Git-backed project.",
+        )));
+    }
+    Ok(())
+}
+
+async fn load_switchable_coding_conversation(
+    context: &ServerContext,
+    project_id: &ProjectId,
+    conv_id: ConversationId,
+) -> Result<beamshift_core::ledger::Conversation, ManagerApiError> {
+    let pid_check = project_id.clone();
+    let (existing_conv, has_streaming_tails, bound_task_checkout) =
+        run_storage(&context.store, move |store| {
+            let conv = load_project_conversation_by_kind(
+                store,
+                &pid_check,
+                ConversationKind::Coding,
+                conv_id,
+            )?;
+            let has_streaming_tails = !store
+                .list_streaming_tails(conv_id)
+                .map_err(|err| ManagerApiError::from_store(&err))?
+                .is_empty();
+            let bound_task_checkout = store
+                .get_task_checkout_by_conversation(conv_id)
+                .map_err(|err| ManagerApiError::from_store(&err))?;
+            Ok((conv, has_streaming_tails, bound_task_checkout))
+        })
+        .await?;
+    if bound_task_checkout.is_some() {
+        return Err(ManagerApiError::Worktree(ApiError::conflict(
+            "task_checkout_worktree_locked",
+            "Cannot change the worktree of a task checkout session.",
+        )));
+    }
+    if has_streaming_tails
+        || context.manager_runner.is_turn_running(conv_id)
+        || context.manager_runner.has_background_work(conv_id)
+    {
+        return Err(ManagerApiError::TurnAlreadyRunning {
+            id: conv_id.as_i64(),
+        });
+    }
+    Ok(existing_conv)
 }
 
 pub async fn fork_conversation(
@@ -8732,6 +8886,7 @@ mod session_routes_tests {
 
     async fn connect_ping_only_daemon(
         data_dir: &Path,
+        shutdown: CancellationToken,
     ) -> Result<(DaemonClient, JoinHandle<()>), SessionRouteTestError> {
         let socket_path = RunDirectory::new(data_dir).socket_path();
         if let Some(parent) = socket_path.parent() {
@@ -8739,25 +8894,35 @@ mod session_routes_tests {
         }
         let listener = UnixListener::bind(&socket_path)?;
         let server_task = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
+            loop {
+                let accepted = tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
                 let (read_half, write_half) = stream.split();
                 let mut reader = FrameReader::new(read_half);
                 let mut writer = FrameWriter::new(write_half);
-                if matches!(
-                    reader.read::<ClientHello>().await,
-                    Ok(Some(ClientHello::Rpc(RpcRequest::Ping)))
-                ) {
-                    let pong = RpcResponse::Pong {
+                let response = match reader.read::<ClientHello>().await {
+                    Ok(Some(ClientHello::Rpc(RpcRequest::Ping))) => Some(RpcResponse::Pong {
                         protocol_version: Some(beamshift_contracts::PROTOCOL_VERSION),
                         daemon_pid: std::process::id(),
                         capabilities: Some(vec![DaemonCapability::Tabs]),
                         build_hash: Some(
                             beamshift_server::build_info::DAEMON_BUILD_HASH.to_owned(),
                         ),
-                    };
-                    if let Err(err) = writer.write(&pong).await {
-                        eprintln!("fake daemon pong write failed: {err}");
+                    }),
+                    Ok(Some(ClientHello::Rpc(RpcRequest::ListTabs { .. }))) => {
+                        Some(RpcResponse::Tabs(Vec::new()))
                     }
+                    _ => None,
+                };
+                if let Some(reply) = response
+                    && let Err(err) = writer.write(&reply).await
+                {
+                    eprintln!("fake daemon reply write failed: {err}");
                 }
             }
         });
@@ -9020,8 +9185,9 @@ mod session_routes_tests {
                 .redeem_auth_token(&grant.token, SESSION_TTL_SECS)?
                 .ok_or(SessionRouteTestError::MissingActiveConversation)?;
             let cookie = format!("beamshift_session={}", session.session.expose_secret());
-            let (daemon, daemon_task) = connect_ping_only_daemon(&dir.path).await?;
             let shutdown = CancellationToken::new();
+            let (daemon, daemon_task) =
+                connect_ping_only_daemon(&dir.path, shutdown.clone()).await?;
             let parts =
                 build_test_server_context(&dir.path, Arc::clone(&store), daemon, shutdown.clone())
                     .await?;

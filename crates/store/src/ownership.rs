@@ -345,6 +345,7 @@ fn project_id_sql_for_table(table: &str) -> Option<&'static str> {
         "projects" => Some("SELECT id FROM projects WHERE rowid = ?1;"),
         "project_worktrees" => Some("SELECT project_id FROM project_worktrees WHERE rowid = ?1;"),
         "task_claims" => Some("SELECT project_id FROM task_claims WHERE rowid = ?1;"),
+        "task_checkouts" => Some("SELECT project_id FROM task_checkouts WHERE rowid = ?1;"),
         "schedules" => Some("SELECT project_id FROM schedules WHERE rowid = ?1;"),
         "standing_grants" => Some("SELECT project_id FROM standing_grants WHERE rowid = ?1;"),
         "subagents" => Some("SELECT project_id FROM subagents WHERE rowid = ?1;"),

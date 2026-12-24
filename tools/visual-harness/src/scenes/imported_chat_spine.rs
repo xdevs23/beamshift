@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use beamshift_contracts::{
-    AgentSessionStatusWire, HeadlessSessionSummary, HostCommandSnapshotRecord,
-    ImportedSessionOriginDto, ManagerBlockDto, ManagerBlockPayloadDto, ManagerConversationDto,
-    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHistoryWindowDto,
-    ManagerRole, ManagerToolKind, ManagerToolPresentationDto, ReasoningEffortLevel,
-    TerminalSessionImportModeWire,
+    AgentSessionStatusWire, GetServerDraftResponse, HeadlessSessionSummary,
+    HostCommandSnapshotRecord, ImportedSessionOriginDto, ManagerBlockDto, ManagerBlockPayloadDto,
+    ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
+    ManagerHistoryWindowDto, ManagerRole, ManagerToolKind, ManagerToolPresentationDto,
+    ProjectWorktreeRecord, ReasoningEffortLevel, TerminalSessionImportModeWire,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -753,6 +753,29 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
         FixturePolicy::Repeat,
         &default_catalog()?,
     )?);
+    fixtures.push(
+        ResponseFixture::get_json(
+            "imported.worktrees",
+            format!("/api/projects/{PROJECT_ID}/worktrees"),
+            FixturePolicy::Repeat,
+            &Vec::<ProjectWorktreeRecord>::new(),
+        )?
+        .with_optional(),
+    );
+    let empty_draft = GetServerDraftResponse {
+        draft: None,
+        revision: None,
+    };
+    fixtures.push(
+        ResponseFixture::get_json(
+            "imported.draft_102",
+            format!("/api/projects/{PROJECT_ID}/drafts"),
+            FixturePolicy::Repeat,
+            &empty_draft,
+        )?
+        .with_query(&[("scope_kind", "coding_chat"), ("target_id", "102")])
+        .with_optional(),
+    );
     append_shot_fixtures(&mut fixtures)?;
 
     let blocks = imported_spine_blocks();

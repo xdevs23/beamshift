@@ -8,7 +8,7 @@ use beamshift_contracts::{
     HostCommandSnapshotRecord, ImportedSessionOriginDto, ManagerBlockDto, ManagerBlockPayloadDto,
     ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
     ManagerHistoryWindowDto, ManagerRole, ManagerToolKind, ManagerToolPresentationDto,
-    ProjectWorktreeRecord, ReasoningEffortLevel, TerminalSessionImportModeWire,
+    ReasoningEffortLevel, TerminalSessionImportModeWire,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -753,15 +753,6 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
         FixturePolicy::Repeat,
         &default_catalog()?,
     )?);
-    fixtures.push(
-        ResponseFixture::get_json(
-            "imported.worktrees",
-            format!("/api/projects/{PROJECT_ID}/worktrees"),
-            FixturePolicy::Repeat,
-            &Vec::<ProjectWorktreeRecord>::new(),
-        )?
-        .with_optional(),
-    );
     let empty_draft = GetServerDraftResponse {
         draft: None,
         revision: None,

@@ -552,6 +552,13 @@ pub fn project_stage_fixtures(project_id: &str) -> HarnessResult<Vec<ResponseFix
             &mutex,
         )?
         .with_optional(),
+        ResponseFixture::get_json(
+            "project.worktrees",
+            format!("/api/projects/{project_id}/worktrees"),
+            FixturePolicy::Repeat,
+            &Vec::<beamshift_contracts::ProjectWorktreeRecord>::new(),
+        )?
+        .with_optional(),
     ])
 }
 

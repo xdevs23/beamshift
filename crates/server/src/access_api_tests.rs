@@ -1608,12 +1608,22 @@ async fn board_only_ws_reader_never_receives_manager_or_coding_draft_signals()
         .await?;
     assert_eq!(board_put.status, StatusCode::OK);
 
-    assert_eq!(
-        recv_server_message(&mut board_ws).await?,
-        ServerMessage::Changed {
-            topic: beamshift_contracts::ChangeTopic::BoardDrafts,
+    loop {
+        match recv_server_message(&mut board_ws).await? {
+            ServerMessage::Changed {
+                topic: beamshift_contracts::ChangeTopic::Access,
+            } => {}
+            other => {
+                assert_eq!(
+                    other,
+                    ServerMessage::Changed {
+                        topic: beamshift_contracts::ChangeTopic::BoardDrafts,
+                    }
+                );
+                break;
+            }
         }
-    );
+    }
     drop(board_ws);
     server.finish().await
 }

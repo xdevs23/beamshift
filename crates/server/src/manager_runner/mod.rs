@@ -1274,6 +1274,9 @@ impl ManagerRunner {
         if self.session.is_latched() {
             return Ok(WakeEligibility::Latched);
         }
+        if conversation.checkout_pruned {
+            return Ok(WakeEligibility::StoppedByUser);
+        }
         if unresumed_interrupt(&conversation, &blocks).is_some() {
             return Ok(WakeEligibility::StoppedByUser);
         }

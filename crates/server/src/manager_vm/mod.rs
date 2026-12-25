@@ -35,7 +35,7 @@ use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::schedule::ScheduleId;
-use beamshift_core::subagent::{ParentNotification, SubagentRun, SubagentStatus, SubagentStore};
+use beamshift_core::subagent::{SubagentRun, SubagentStatus, SubagentStore};
 use beamshift_core::worktree::WorktreeId;
 use beamshift_daemon_protocol::run_dir::RunDirectory;
 use beamshift_harness::{
@@ -46,7 +46,7 @@ use beamshift_isolated_vm::{
     LiveVmEntry, VmStopOutcome, VmToolchain, find_running_vms_for_workdir, scan_live_vm_entries,
     stop_vm_async, try_is_vm_running,
 };
-use beamshift_store::{SqliteStore, StoreError, SubagentStoreError};
+use beamshift_store::{SqliteStore, StoreError};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
@@ -2409,7 +2409,11 @@ impl ManagerVmPool {
                         subagent_id = run.id.as_i64(),
                         "missing persisted MCP config for running subagent during adoption; failing subagent"
                     );
-                    failed_subagents.push((run.id, run.ledger_conversation_id));
+                    failed_subagents.push((
+                        run.id,
+                        run.parent_subagent_id,
+                        run.ledger_conversation_id,
+                    ));
                 }
                 Err(err) => {
                     warn!(
@@ -2418,26 +2422,33 @@ impl ManagerVmPool {
                         error = &err as &dyn Error,
                         "failed to adopt persisted MCP config for running subagent; failing subagent"
                     );
-                    failed_subagents.push((run.id, run.ledger_conversation_id));
+                    failed_subagents.push((
+                        run.id,
+                        run.parent_subagent_id,
+                        run.ledger_conversation_id,
+                    ));
                 }
             }
         }
         if !failed_subagents.is_empty() {
             let store = Arc::clone(&self.store);
             match task::spawn_blocking(move || -> Result<(), StoreError> {
-                for (subagent_id, ledger_conv_id) in failed_subagents {
-                    match store.fail_subagent(
+                let failing_ids: HashSet<_> =
+                    failed_subagents.iter().map(|(id, _, _)| *id).collect();
+                for (subagent_id, parent_subagent_id, ledger_conv_id) in failed_subagents {
+                    let failed = crate::subagent_manager::fail_interrupted_subagent_in_store(
+                        &store,
                         subagent_id,
+                        parent_subagent_id,
+                        ledger_conv_id,
                         FAILED_ADOPTED_SUBAGENT_REASON,
-                        ParentNotification::Silent,
-                    ) {
-                        Ok(_) => store.clear_streaming_tails(ledger_conv_id)?,
-                        Err(StoreError::Subagent(
-                            SubagentStoreError::AlreadyTerminal { .. }
-                            | SubagentStoreError::NotFound { .. },
-                        )) => {}
-                        Err(err) => return Err(err),
-                    }
+                        &failing_ids,
+                    )?;
+                    debug!(
+                        subagent_id = subagent_id.as_i64(),
+                        updated = failed.is_some(),
+                        "processed unadopted running subagent failure"
+                    );
                 }
                 Ok(())
             })

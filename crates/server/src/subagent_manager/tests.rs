@@ -3315,3 +3315,148 @@ async fn subagent_spawn_prefers_consent_error_over_allowlist() -> Result<(), Sub
 
     fx.finish().await
 }
+
+#[tokio::test]
+async fn startup_recovery_notifies_and_wakes_idle_parent_for_interrupted_subagents()
+-> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-subagent-restart-wake")?;
+    let store = Arc::new(SqliteStore::open(&dir.path)?);
+    let project_id = ProjectId::new("proj-restart-wake");
+    let created = store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("Restart Wake"),
+        root_path: dir.path.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(created.id, project_id);
+    let conv = store.create_conversation(&project_id)?;
+
+    let first = store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: conv.id,
+        parent_subagent_id: None,
+        project_id: project_id.clone(),
+        role: String::from("worker-a"),
+        task_prompt: String::from("Interrupted task A"),
+        workspace_subdir: String::new(),
+        harness: HarnessId::parse("pi")?,
+        model: String::from("pi-fast"),
+        reasoning_effort: ReasoningEffort::Medium,
+        depth: 1,
+    })?;
+    let second = store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: conv.id,
+        parent_subagent_id: None,
+        project_id: project_id.clone(),
+        role: String::from("worker-b"),
+        task_prompt: String::from("Interrupted task B"),
+        workspace_subdir: String::new(),
+        harness: HarnessId::parse("pi")?,
+        model: String::from("pi-fast"),
+        reasoning_effort: ReasoningEffort::Medium,
+        depth: 1,
+    })?;
+    let nested_child = store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: conv.id,
+        parent_subagent_id: Some(first.id),
+        project_id: project_id.clone(),
+        role: String::from("nested-worker"),
+        task_prompt: String::from("Interrupted nested task"),
+        workspace_subdir: String::new(),
+        harness: HarnessId::parse("pi")?,
+        model: String::from("pi-fast"),
+        reasoning_effort: ReasoningEffort::Medium,
+        depth: 2,
+    })?;
+
+    let (bus, tabs) = ChangeHub::new();
+    drop(tabs);
+    let mut runtime =
+        TestSubagentRuntime::new_with_store(&dir.path, Arc::clone(&store), Arc::new(bus)).await?;
+
+    runtime.subagents.recover_on_startup().await;
+
+    let first_after = store
+        .get_subagent(first.id)?
+        .ok_or(SubagentTestError::Unexpected("missing first subagent"))?;
+    let second_after = store
+        .get_subagent(second.id)?
+        .ok_or(SubagentTestError::Unexpected("missing second subagent"))?;
+    let child_after = store
+        .get_subagent(nested_child.id)?
+        .ok_or(SubagentTestError::Unexpected("missing nested subagent"))?;
+    assert_eq!(first_after.status, SubagentStatus::Failed);
+    assert_eq!(second_after.status, SubagentStatus::Failed);
+    assert_eq!(child_after.status, SubagentStatus::Failed);
+    assert!(first_after.parent_notification_pending);
+    assert!(second_after.parent_notification_pending);
+    assert!(!child_after.parent_notification_pending);
+    assert!(runtime.wake_rx.try_recv().is_err());
+
+    runtime.manager_runner.unlatch();
+
+    let woke = timeout(TEST_TIMEOUT, runtime.wake_rx.recv()).await?.ok_or(
+        SubagentTestError::Unexpected("missing parent wake after restart recovery"),
+    )?;
+    assert_eq!(woke, conv.id);
+
+    let blocks = store.list_blocks(conv.id)?;
+    let notified_ids: Vec<SubagentId> = blocks
+        .iter()
+        .filter_map(|block| match &block.payload {
+            BlockPayload::SubagentNotification {
+                subagent_id: Some(id),
+                status: SubagentStatus::Failed,
+                summary,
+                ..
+            } if summary == "Interrupted by server restart." => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notified_ids, vec![first.id, second.id]);
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dead_adopted_vm_failure_notifies_and_wakes_idle_parent() -> Result<(), SubagentTestError> {
+    let mut fx = SubagentFixture::new("beamshift-subagent-dead-vm-wake").await?;
+    let run = fx.store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: fx.conv_id,
+        parent_subagent_id: None,
+        project_id: fx.project_id.clone(),
+        role: String::from("dead-vm-worker"),
+        task_prompt: String::from("Interrupted when adopted VM died"),
+        workspace_subdir: String::new(),
+        harness: fx.harness.clone(),
+        model: String::from("pi-fast"),
+        reasoning_effort: ReasoningEffort::Medium,
+        depth: 1,
+    })?;
+
+    fx.runtime
+        .subagents
+        .fail_running_for_dead_adopted_vm(fx.conv_id)
+        .await;
+
+    let woke = timeout(TEST_TIMEOUT, fx.runtime.wake_rx.recv())
+        .await?
+        .ok_or(SubagentTestError::Unexpected(
+            "missing parent wake after dead adopted VM",
+        ))?;
+    assert_eq!(woke, fx.conv_id);
+
+    let blocks = fx.store.list_blocks(fx.conv_id)?;
+    assert!(blocks.iter().any(|block| matches!(
+        &block.payload,
+        BlockPayload::SubagentNotification {
+            subagent_id: Some(id),
+            status: SubagentStatus::Failed,
+            summary,
+            ..
+        } if *id == run.id && summary == "Interrupted by server restart."
+    )));
+
+    fx.finish().await
+}

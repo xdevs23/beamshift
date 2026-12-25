@@ -68,6 +68,42 @@ use runner::{
     run_subagent_lifecycle,
 };
 
+pub(crate) fn fail_interrupted_subagent_in_store(
+    store: &SqliteStore,
+    subagent_id: SubagentId,
+    parent_subagent_id: Option<SubagentId>,
+    ledger_conv_id: ConversationId,
+    reason: &str,
+    failing_ids: &HashSet<SubagentId>,
+) -> Result<Option<SubagentRun>, StoreError> {
+    let parent_also_failing =
+        parent_subagent_id.is_some_and(|parent_id| failing_ids.contains(&parent_id));
+    let notification = if parent_also_failing {
+        ParentNotification::Silent
+    } else {
+        ParentNotification::Notify
+    };
+    match store.fail_subagent(subagent_id, reason, notification) {
+        Ok(mut updated) => {
+            if !parent_also_failing
+                && let Some(parent_id) = updated.parent_subagent_id
+                && store
+                    .get_subagent(parent_id)?
+                    .is_none_or(|parent| parent.status != SubagentStatus::Running)
+                && store.mark_parent_notification_pending(updated.id)?
+            {
+                updated.parent_notification_pending = true;
+            }
+            store.clear_streaming_tails(ledger_conv_id)?;
+            Ok(Some(updated))
+        }
+        Err(StoreError::Subagent(
+            SubagentStoreError::AlreadyTerminal { .. } | SubagentStoreError::NotFound { .. },
+        )) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 const RESTART_FAILED_SUBAGENT_REASON: &str = "Interrupted by server restart.";
 const EMPTY_TURN_FAILURE_MESSAGE: &str = "Harness turn failed without an error message.";
 
@@ -770,26 +806,23 @@ impl SubagentManager {
         let adopted = self.manager_vms.adopted_conversation_ids().await;
         let store = Arc::clone(&self.store);
         let recovered = task::spawn_blocking(move || -> Result<Vec<SubagentRun>, StoreError> {
-            let running = store.list_running_subagents()?;
+            let running: Vec<SubagentRun> = store
+                .list_running_subagents()?
+                .into_iter()
+                .filter(|run| !adopted.contains(&run.parent_conversation_id))
+                .collect();
+            let failing_ids: HashSet<SubagentId> = running.iter().map(|run| run.id).collect();
             let mut failed = Vec::new();
             for run in running {
-                if adopted.contains(&run.parent_conversation_id) {
-                    continue;
-                }
-                match store.fail_subagent(
+                if let Some(updated) = fail_interrupted_subagent_in_store(
+                    &store,
                     run.id,
+                    run.parent_subagent_id,
+                    run.ledger_conversation_id,
                     RESTART_FAILED_SUBAGENT_REASON,
-                    ParentNotification::Silent,
-                ) {
-                    Ok(updated) => {
-                        store.clear_streaming_tails(updated.ledger_conversation_id)?;
-                        failed.push(updated);
-                    }
-                    Err(StoreError::Subagent(
-                        SubagentStoreError::AlreadyTerminal { .. }
-                        | SubagentStoreError::NotFound { .. },
-                    )) => {}
-                    Err(err) => return Err(err),
+                    &failing_ids,
+                )? {
+                    failed.push(updated);
                 }
             }
             Ok(failed)
@@ -2220,28 +2253,30 @@ impl SubagentManager {
                 .collect()
         };
         drop(reconcile_write);
+        let failing_ids = Arc::new(
+            runs_to_fail
+                .iter()
+                .map(|run| run.id)
+                .collect::<HashSet<SubagentId>>(),
+        );
         let mut failed_any = false;
         for run in runs_to_fail {
             self.mcp_auth.revoke_subagent(run.id).await;
             let store = Arc::clone(&self.store);
+            let failing_ids = Arc::clone(&failing_ids);
             let run_id = run.id;
+            let parent_subagent_id = run.parent_subagent_id;
             let ledger_conv_id = run.ledger_conversation_id;
             match task::spawn_blocking(move || -> Result<bool, StoreError> {
-                match store.fail_subagent(
+                Ok(fail_interrupted_subagent_in_store(
+                    &store,
                     run_id,
+                    parent_subagent_id,
+                    ledger_conv_id,
                     RESTART_FAILED_SUBAGENT_REASON,
-                    ParentNotification::Silent,
-                ) {
-                    Ok(_) => {
-                        store.clear_streaming_tails(ledger_conv_id)?;
-                        Ok(true)
-                    }
-                    Err(StoreError::Subagent(
-                        SubagentStoreError::AlreadyTerminal { .. }
-                        | SubagentStoreError::NotFound { .. },
-                    )) => Ok(false),
-                    Err(err) => Err(err),
-                }
+                    &failing_ids,
+                )?
+                .is_some())
             })
             .await
             {
@@ -2268,6 +2303,7 @@ impl SubagentManager {
             self.manager_runner
                 .notify_background_work_changed(parent_conv_id)
                 .await;
+            self.schedule_notification_flush(parent_conv_id);
         }
     }
 

@@ -1698,24 +1698,38 @@ struct ComposerToolbarAuditPayload {
     model_button_width: Option<f64>,
     effort_button_width: Option<f64>,
     stop_button_width: Option<f64>,
+    queue_button_width: Option<f64>,
+    steer_button_width: Option<f64>,
+    footer_top_spread_px: Option<f64>,
+    textarea_overflow_px: Option<f64>,
+    stacked_beside_textarea: bool,
     overlap_pairs: Vec<(String, String)>,
 }
 
-async fn check_running_composer_toolbar(ctx: &mut SceneRunContext<'_>) -> HarnessResult<()> {
+async fn eval_composer_toolbar_audit(
+    ctx: &mut SceneRunContext<'_>,
+) -> HarnessResult<ComposerToolbarAuditPayload> {
     let raw = ctx
         .page
         .eval_json(
             r#"(() => {
-                const shell = document.querySelector('div:has(> .bs-draft-sync-wrap textarea[data-manager-composer-input="true"])');
+                const shell = document.querySelector('[data-manager-composer-shell="true"]');
                 if (!shell) {
                     return {
                         found: false,
                         modelButtonWidth: null,
                         effortButtonWidth: null,
                         stopButtonWidth: null,
+                        queueButtonWidth: null,
+                        steerButtonWidth: null,
+                        footerTopSpreadPx: null,
+                        textareaOverflowPx: null,
+                        stackedBesideTextarea: false,
                         overlapPairs: [],
                     };
                 }
+                const textarea = shell.querySelector('textarea[data-manager-composer-input="true"]');
+                const taRect = textarea ? textarea.getBoundingClientRect() : null;
                 const btns = Array.from(shell.querySelectorAll('button'))
                     .map(b => {
                         const r = b.getBoundingClientRect();
@@ -1743,29 +1757,144 @@ async fn check_running_composer_toolbar(ctx: &mut SceneRunContext<'_>) -> Harnes
                 const modelBtn = btns.find(b => b.label.startsWith('Select model:'));
                 const effortBtn = btns.find(b => b.label.startsWith('Reasoning effort:'));
                 const stopBtn = btns.find(b => b.label.toLowerCase().includes('stop'));
+                const queueBtn = btns.find(b => b.label.toLowerCase().includes('queue'));
+                const steerBtn = btns.find(b => b.label.toLowerCase().includes('steer'));
+                const footerBtns = [modelBtn, effortBtn, stopBtn].filter(Boolean);
+                const footerTopSpreadPx = footerBtns.length === 3
+                    ? Math.max(...footerBtns.map(b => b.top)) - Math.min(...footerBtns.map(b => b.top))
+                    : null;
+                const stackedBesideTextarea = Boolean(
+                    taRect
+                    && queueBtn
+                    && steerBtn
+                    && steerBtn.top >= queueBtn.bottom - 1
+                    && Math.abs(queueBtn.left - steerBtn.left) <= 2
+                    && queueBtn.left >= taRect.right - 2
+                    && queueBtn.bottom <= (modelBtn ? modelBtn.top + 2 : Infinity)
+                );
+                const textareaOverflowPx = textarea
+                    ? Math.max(0, textarea.scrollHeight - textarea.clientHeight)
+                    : null;
                 return {
                     found: true,
                     modelButtonWidth: modelBtn ? modelBtn.width : null,
                     effortButtonWidth: effortBtn ? effortBtn.width : null,
                     stopButtonWidth: stopBtn ? stopBtn.width : null,
+                    queueButtonWidth: queueBtn ? queueBtn.width : null,
+                    steerButtonWidth: steerBtn ? steerBtn.width : null,
+                    footerTopSpreadPx,
+                    textareaOverflowPx,
+                    stackedBesideTextarea,
                     overlapPairs,
                 };
             })()"#,
         )
         .await?;
 
-    let composer: ComposerToolbarAuditPayload = serde_json::from_value(raw)
-        .map_err(|err| HarnessError::json("decode composer toolbar audit", err))?;
+    serde_json::from_value(raw)
+        .map_err(|err| HarnessError::json("decode composer toolbar audit", err))
+}
 
+async fn check_running_composer_toolbar(ctx: &mut SceneRunContext<'_>) -> HarnessResult<()> {
+    let composer = eval_composer_toolbar_audit(ctx).await?;
     let model_readable = composer.model_button_width.is_some_and(|w| w >= 80.0);
+    let footer_single_row = composer.footer_top_spread_px.is_some_and(|s| s <= 4.0);
     ctx.check(MeasurementRecord {
         predicate: String::from(
-            "sessions-running-chain: running composer toolbar has zero overlapping buttons and keeps model selector readable (>= 80px)",
+            "sessions-running-chain: empty running composer hides Queue/Steer, keeps footer on one row, has zero overlaps, and keeps model selector >= 80px",
         ),
-        passed: composer.found && composer.overlap_pairs.is_empty() && model_readable,
+        passed: composer.found
+            && composer.queue_button_width.is_none()
+            && composer.steer_button_width.is_none()
+            && footer_single_row
+            && composer.overlap_pairs.is_empty()
+            && model_readable,
         actual: json!(composer),
         diagnostic: false,
     });
+    Ok(())
+}
+
+async fn set_composer_draft_text(ctx: &mut SceneRunContext<'_>, value: &str) -> HarnessResult<()> {
+    let encoded = serde_json::to_string(value)
+        .map_err(|err| HarnessError::json("encode composer draft value", err))?;
+    let script = format!(
+        r#"(() => {{
+            const ta = document.querySelector('textarea[data-manager-composer-input="true"]');
+            if (!ta) return false;
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+            setter.call(ta, {encoded});
+            ta.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            return true;
+        }})()"#
+    );
+    let updated = ctx.page.eval_json(&script).await?;
+    if updated != serde_json::Value::Bool(true) {
+        return Err(HarnessError::cdp(
+            "set composer draft",
+            "composer textarea not found while setting draft text",
+        ));
+    }
+    Ok(())
+}
+
+async fn check_running_composer_typed_stack(ctx: &mut SceneRunContext<'_>) -> HarnessResult<()> {
+    set_composer_draft_text(
+        ctx,
+        "Also verify the stacked queue and steer actions on mobile.",
+    )
+    .await?;
+
+    ctx.page
+        .wait_for_condition(
+            "Queue and Steer buttons appeared stacked beside the textarea after typing",
+            r#"(() => {
+                const shell = document.querySelector('[data-manager-composer-shell="true"]');
+                if (!shell) return false;
+                const btns = Array.from(shell.querySelectorAll('button')).filter(b => {
+                    const r = b.getBoundingClientRect();
+                    return r.width > 0.5 && r.height > 0.5;
+                });
+                const hasQueue = btns.some(b => (b.getAttribute('aria-label') || '').toLowerCase().includes('queue'));
+                const hasSteer = btns.some(b => (b.getAttribute('aria-label') || '').toLowerCase().includes('steer'));
+                return hasQueue && hasSteer;
+            })()"#,
+            Duration::from_secs(5),
+        )
+        .await?;
+
+    let composer = eval_composer_toolbar_audit(ctx).await?;
+    let model_readable = composer.model_button_width.is_some_and(|w| w >= 80.0);
+    let footer_single_row = composer.footer_top_spread_px.is_some_and(|s| s <= 4.0);
+    let textarea_unclipped = composer.textarea_overflow_px.is_some_and(|o| o <= 2.0);
+    ctx.check(MeasurementRecord {
+        predicate: String::from(
+            "sessions-running-composer-typed: typing reveals Queue/Steer stacked vertically beside unclipped textarea with single-row footer and zero overlaps",
+        ),
+        passed: composer.found
+            && composer.queue_button_width.is_some()
+            && composer.steer_button_width.is_some()
+            && footer_single_row
+            && textarea_unclipped
+            && composer.stacked_beside_textarea
+            && composer.overlap_pairs.is_empty()
+            && model_readable,
+        actual: json!(composer),
+        diagnostic: false,
+    });
+    audit_mobile_viewport(
+        ctx,
+        "sessions-running-composer-typed",
+        &["[data-manager-composer-shell=\"true\"]"],
+    )
+    .await?;
+    ctx.capture(
+        "sessions-running-composer-typed",
+        Some(r#"[data-manager-composer-shell="true"]"#),
+    )
+    .await?;
+
+    set_composer_draft_text(ctx, "").await?;
     Ok(())
 }
 
@@ -1811,11 +1940,12 @@ async fn run_sessions_running_chain(ctx: &mut SceneRunContext<'_>) -> HarnessRes
         "sessions-running-chain",
         &[
             "[data-stage-utility-bar=\"true\"]",
-            r#"div:has(> .bs-draft-sync-wrap textarea[data-manager-composer-input="true"])"#,
+            "[data-manager-composer-shell=\"true\"]",
         ],
     )
     .await?;
-    ctx.capture("sessions-running-chain", None).await
+    ctx.capture("sessions-running-chain", None).await?;
+    check_running_composer_typed_stack(ctx).await
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -2348,7 +2478,7 @@ async fn run_scratch_chat(ctx: &mut SceneRunContext<'_>) -> HarnessResult<()> {
         "scratch-chat",
         &[
             "[data-stage-utility-bar=\"true\"]",
-            r#"div:has(> .bs-draft-sync-wrap textarea[data-manager-composer-input="true"])"#,
+            "[data-manager-composer-shell=\"true\"]",
         ],
     )
     .await?;

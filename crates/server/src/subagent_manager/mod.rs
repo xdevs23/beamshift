@@ -1673,6 +1673,27 @@ impl SubagentManager {
             }
         };
 
+        let active_session = {
+            let state = lock_unpoison(&self.state);
+            state
+                .active
+                .get(&subagent_id)
+                .map(|handle| (handle.peer_id, handle.session_key.clone()))
+        };
+        if let Some((peer_id, session_key)) = active_session
+            && let Err(err) = self.agentd.send_close_session_nowait(peer_id, &session_key)
+        {
+            debug!(
+                peer_id = %peer_id,
+                session_key = %session_key,
+                error = &err as &dyn Error,
+                "agentd close_session for failed subagent returned error"
+            );
+        }
+        self.clear_subagent_streaming_tails(failed.ledger_conversation_id)
+            .await;
+        self.mcp_auth.revoke_subagent(subagent_id).await;
+
         let (removed, pending_guard) = {
             let mut state = lock_unpoison(&self.state);
             let guard = failed.parent_subagent_id.map(|parent_id| {
@@ -1684,12 +1705,6 @@ impl SubagentManager {
         if removed.is_some() && pending_guard.is_none() {
             self.notify_active_changed();
         }
-        if let Some(handle) = removed {
-            self.close_agentd_session(&handle);
-        }
-        self.clear_subagent_streaming_tails(failed.ledger_conversation_id)
-            .await;
-        self.mcp_auth.revoke_subagent(subagent_id).await;
 
         let manager = Arc::clone(self);
         let notify_handle = self.tasks.spawn(async move {
